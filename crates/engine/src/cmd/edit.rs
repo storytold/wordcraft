@@ -7,6 +7,9 @@ use wordcraft_doc::{Path, Pos, StoryRef};
 use super::{delete_selection, find_pattern, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
+/// Ribbon location of the linked Cut, Copy and Paste commands.
+pub const LINKED_CLIPBOARD_LOCATION: &str = "Home › Clipboard";
+
 /// Browsers reserve Mod+Shift+C for their inspector. Keep the desktop binding, but
 /// advertise a web alternative through the same registry/keymap as every other command.
 /// Mod+Alt+C already inserts copyright, and Mod+Alt+Shift+V is Keep Text Only.
@@ -72,8 +75,8 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .key("Mod+Y / Mod+Shift+Z")
         .pure(),
-        CommandSpec::new("edit.cut", "Cut", "Home › Clipboard", cut).key("Mod+X").when(has_sel),
-        CommandSpec::new("edit.copy", "Copy", "Home › Clipboard", copy).key("Mod+C / Mod+Insert").pure().when(has_sel),
+        CommandSpec::new("edit.cut", "Cut", LINKED_CLIPBOARD_LOCATION, cut).key("Mod+X").when(has_sel),
+        CommandSpec::new("edit.copy", "Copy", LINKED_CLIPBOARD_LOCATION, copy).key("Mod+C / Mod+Insert").pure().when(has_sel),
         // Word's Spike (Ctrl+F3, Ctrl+Shift+F3; ⌘ on the Mac): the AutoText entry "Spike", so Quick
         // Parts and AutoText insert it without emptying it, as in Word.
         CommandSpec::new("edit.spike", "Spike", "Editing", spike).key("Mod+F3").when(has_text_sel),
@@ -86,7 +89,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Some("the Spike is empty")
             }
         }),
-        CommandSpec::new("edit.paste", "Paste", "Home › Clipboard", paste)
+        CommandSpec::new("edit.paste", "Paste", LINKED_CLIPBOARD_LOCATION, paste)
             .key("Mod+V / Shift+Insert")
             .params(r#"{"text"?: string, "html"?: string, "rtf"?: string, "privateClipboard"?: bool}"#),
         CommandSpec::new("edit.pasteNestedTable", "Paste as Nested Table", "Home › Clipboard › Paste", paste_nested)
@@ -857,9 +860,20 @@ fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
         found.push(results);
     }
     let n: usize = found.iter().map(Vec::len).sum();
-    // The main text comes last, so under Track Changes the caret ends where it did before.
+    let saved_sel = s.sel.clone();
+    let orig_story = saved_sel.focus.story;
+    let mut orig_story_sel = None;
+    // The main text comes last, so under Track Changes keep the selection from the caret's own
+    // story (or restore the saved selection if that story had no match, #9063 / #9186).
     for results in found.into_iter().rev() {
+        let is_orig = results[0].a.story == orig_story;
         replace_found(s, results)?;
+        if s.doc.settings.track_changes && is_orig {
+            orig_story_sel = Some(s.sel.clone());
+        }
+    }
+    if s.doc.settings.track_changes {
+        s.sel = orig_story_sel.unwrap_or(saved_sel);
     }
     s.status = format!("All done. We made {n} replacements.");
     Ok(json!({"replaced": n}))

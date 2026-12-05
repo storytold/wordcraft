@@ -52,7 +52,12 @@ fn assignable(binding: &Binding) -> bool {
 
 /// The ribbon tab a command lives on, in English (the first part of its path).
 fn tab(def: &CommandDef) -> &str {
-    def.paths.first().and_then(|path| path.first()).map_or("", String::as_str)
+    def.paths
+        .first()
+        .and_then(|path| path.first())
+        .map(String::as_str)
+        .or_else(|| crate::app::command_board::linked_command_tab(&def.command.id))
+        .unwrap_or_default()
 }
 
 /// Tabs that come up with the selection or a view, besides the engine's contextual ones; they share one Categories entry.
@@ -317,6 +322,11 @@ mod tests {
         assert_eq!(listing(&on(&["Help", "Support"])), ["Help", "All Commands"], "every ribbon tab has its entry");
         assert_eq!(listing(&on(&["Table Design", "Styles"])), ["Contextual Tabs", "All Commands"]);
         assert_eq!(listing(&on(&[])), ["Other", "All Commands"]);
+        // Explicit paths still take precedence for linked commands, and unrelated pathless
+        // commands never inherit a location from the edit set.
+        let copy = CommandDef::new(CommandRef::new("edit.copy"), "Copy", Scope::app()).with_path(vec!["Insert".into()]);
+        assert_eq!(listing(&copy), ["Insert", "All Commands"]);
+        assert_eq!(listing(&CommandDef::new(CommandRef::new("format.bold"), "Bold", Scope::app())), ["Other", "All Commands"]);
         assert_eq!(areas.last().map(|a| a.id), Some("All Commands"), "All Commands comes last");
     }
 
@@ -366,5 +376,47 @@ mod tests {
         let catalog = a.catalog().expect("catalog");
         let bold = catalog.defs().iter().find(|def| def.command == CommandRef::new("format.bold")).expect("format.bold");
         assert_eq!(bold.paths.first().and_then(|p| p.first()).map(String::as_str), Some("Home"));
+    }
+
+    #[test]
+    fn linked_clipboard_commands_are_listed_once_under_home() {
+        let mut a = app();
+        a.ui.language = "en".into();
+        let app_catalog = a.catalog().expect("app catalog");
+        super::open(&mut a, KEY, &json!({}), None).expect("dialog opens");
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+        h.run_steps(2);
+        let keymap = craft::ui::runtime::commands::keymap(&h.ctx).expect("command board installs a keymap");
+        let areas = super::areas();
+
+        for (id, category, shortcut) in [
+            ("edit.cut", "Home", "Mod+X"),
+            ("edit.copy", "Home", "Mod+C"),
+            ("edit.paste", "Home", "Mod+V"),
+            ("edit.undo", "Other", "Mod+Z"),
+            ("edit.redo", "Other", "Mod+Y"),
+        ] {
+            let command = CommandRef::new(id);
+            assert!(app_catalog.defs().iter().all(|def| def.command != command), "{id} is owned by the linked set");
+            let mut rows = keymap.catalog().iter().filter(|def| def.command == command);
+            let row = rows.next().unwrap_or_else(|| panic!("{id} is listed"));
+            assert!(rows.next().is_none(), "{id} is listed once");
+            let categories: Vec<_> = areas.iter().filter(|area| (area.rows)(row)).map(|area| area.id).collect();
+            assert_eq!(categories, [category, "All Commands"], "{id} is filed under the expected tab");
+            let shortcut = Binding::parse(shortcut).unwrap();
+            assert!(keymap.bindings(&command).iter().any(|binding| binding.trigger == shortcut.trigger), "{id} retains its shortcut");
+        }
+        let ctx = h.ctx.clone();
+        let dlg = dialog_id(KEY);
+        let set = |h: &mut egui_kittest::Harness<'_, WordApp>, field: &str, value: &str| {
+            h.state_mut().dialog_host.set_json_field(&ctx, dlg, field, json!(value)).expect("dialog field");
+            h.run_steps(2);
+        };
+        let copies = |h: &egui_kittest::Harness<'_, WordApp>| h.query_all(By::new().role(Role::ListItem).label("Copy")).count();
+        set(&mut h, "search", "Copy");
+        set(&mut h, "area", "Home");
+        assert_eq!(copies(&h), 1, "Home shows exactly one Copy row in the dialog");
+        set(&mut h, "area", "Other");
+        assert_eq!(copies(&h), 0, "Other does not show Copy");
     }
 }

@@ -1,3 +1,6 @@
+use wordcraft_doc::numbering::NumberingIndex;
+use wordcraft_doc::section::NumFormat;
+
 use super::{
     Annotation, ClKind, DocPath, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkTag, Outline, OutlineNode, Placed, Point, StoryRef, Target,
     XyzDestination, krilla, write,
@@ -80,6 +83,7 @@ impl Exporter<'_> {
     /// The outline from body headings (outline levels 1–9) on the exported pages.
     pub(crate) fn outline(&self, pages: &[usize]) -> Option<Outline> {
         let mut flat: Vec<(u8, String, usize, f32, f32)> = Vec::new();
+        let numbering = NumberingIndex::new(&self.doc.numbering);
         for pi in pages {
             let Some((out, fit)) = self.out_index.get(pi) else { continue };
             let Some(page) = self.lay.pages.get(*pi) else { continue };
@@ -104,10 +108,27 @@ impl Exporter<'_> {
                 }
                 let Some(line) = para.lines.get(first) else { continue };
                 let Some(piece) = para.lines.get(*l0) else { continue };
-                let title: String = self.title_text(p, para).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
-                if title.is_empty() {
+                let text = self.title_text(p, para);
+                if text.trim().is_empty() {
                     continue;
                 }
+                // Layout already counted the label in document order, including headings on omitted pages.
+                let number = para.label.as_ref().filter(|_| {
+                    p.props
+                        .numbering
+                        .or(para.rp.numbering)
+                        .and_then(|n| numbering.level(n.num, n.level.min(8)))
+                        .is_some_and(|level| !matches!(level.format, NumFormat::Bullet | NumFormat::None))
+                });
+                let title: String = number
+                    .map_or("", |label| label.text.as_str())
+                    .split_whitespace()
+                    .chain(text.split_whitespace())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(200)
+                    .collect();
                 let (x, y) = fit.point(*x, *y + line.top - piece.top);
                 flat.push((level.min(8), title, *out, x, y));
             }

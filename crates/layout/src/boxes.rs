@@ -4,7 +4,7 @@ use super::floats::{
     wrap_area,
 };
 use super::flow::again;
-use super::page::PageFrame;
+use super::page::{PageFrame, margin_y};
 use super::placed::Placed;
 use super::table_flow::below;
 use super::{
@@ -336,7 +336,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     let h = ctx.float_height(o, w, h);
                     if let Some(pin) = ctx.pin.as_ref().filter(|pin| in_cell && pin.story == story && float.outside_cell && page_anchored(float)) {
                         let page =
-                            PageFrame { sect: &pin.sect, margin_top: pin.margin_top, origin: (0.0, 0.0), number: pin.number, mirror: pin.mirror };
+                            PageFrame { sect: &pin.sect, margin_area: pin.margin_area, origin: (0.0, 0.0), number: pin.number, mirror: pin.mirror };
                         pinned.insert(oi, float_rect(Some(page), (0.0, width), para_top, w, h, float));
                         continue;
                     }
@@ -562,11 +562,7 @@ fn box_float_table_rect(
         let s = fr.sect;
         match f.v_rel {
             Anchor::Page => Some((0.0, s.page_h)),
-            Anchor::Margin => {
-                let mut reference = s.clone();
-                reference.margin_top = fr.margin_top.unwrap_or(s.margin_top);
-                Some((reference.margin_top, reference.text_height()))
-            }
+            Anchor::Margin => Some(margin_y(fr)),
             _ => None,
         }
     };
@@ -813,7 +809,7 @@ impl Joint {
         let probe = again(ctx, eq, |ctx| ctx.para_labelled(q, width, table, &[], 0.0, None));
         let (gap, height) = probe.lines.first().map_or((0.0, self.height), |l| ((self.baseline - (l.baseline - l.top)).max(0.0), l.height));
         let rect = Rect::new(self.left, self.top, (self.end - self.left).max(0.0), (gap + height - 0.01).max(0.01));
-        let mut areas = vec![(rect, false, None, WrapText::Right, AreaKind::Object)];
+        let mut areas = vec![(rect, false, None, WrapText::Right, AreaKind::Joint)];
         // Just below the first row as the line breaker tests it: the breaker tests every row at
         // its estimate (`row_est`), not at the line's height, so the first row never meets this
         // area and every later row, starting lower, does and moves below it. The probe's own first
@@ -821,7 +817,7 @@ impl Joint {
         // line), so its height can't be used here.
         let below = self.top + gap + probe.row_est + 0.01;
         if self.bottom() > below {
-            areas.push((Rect::new(self.left, below, width.max(0.01), self.bottom() - below), true, None, WrapText::BothSides, AreaKind::Object));
+            areas.push((Rect::new(self.left, below, width.max(0.01), self.bottom() - below), true, None, WrapText::BothSides, AreaKind::Joint));
         }
         (gap, areas)
     }

@@ -2048,6 +2048,41 @@ fn ref_fields_export_cached_links() {
 }
 
 #[test]
+fn outline_keeps_numbered_heading_labels() {
+    use hayro_syntax::object::{Dict, String as PdfString};
+    use wordcraft_doc::numbering::Level;
+
+    let mut d = Document::new();
+    let numbering = Arc::make_mut(&mut d.numbering);
+    let sections = numbering
+        .try_add_levels(None, vec![Level { text: "%1".into(), ..Default::default() }, Level { text: "%1.%2".into(), ..Default::default() }])
+        .unwrap();
+    let bullets = numbering.add_list(ListKind::Bullet);
+    let mut overview = Paragraph::with_text("Overview", CharProps::default()).styled("Heading1");
+    overview.props.numbering = Some(NumRef { num: sections, level: 0 });
+    Arc::make_mut(&mut d.styles).get_mut("Heading2").unwrap().para.numbering = Some(NumRef { num: sections, level: 1 });
+    let details = Paragraph::with_text("Details", CharProps::default()).styled("Heading2");
+    let blank = Paragraph::new().styled("Heading2");
+    let summary = Paragraph::with_text("Summary", CharProps::default()).styled("Heading1");
+    let mut notes = Paragraph::with_text("Notes", CharProps::default()).styled("Heading1");
+    notes.props.numbering = Some(NumRef { num: bullets, level: 0 });
+    d.body = [overview, details, blank, summary, notes].into_iter().map(para_block).collect();
+
+    let pdf = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+    let outline = catalog.get::<Dict<'_>>(b"Outlines").unwrap();
+    let title = |node: &Dict<'_>| pdf_text_string(node.get::<PdfString<'_>>(b"Title").unwrap().as_bytes());
+    let overview = outline.get::<Dict<'_>>(b"First").unwrap();
+    let details = overview.get::<Dict<'_>>(b"First").unwrap();
+    assert_eq!(title(&overview), "1 Overview");
+    assert_eq!(title(&details), "1.1 Details");
+    assert!(details.get::<Dict<'_>>(b"Next").is_none(), "blank headings keep no outline entry");
+    let summary = overview.get::<Dict<'_>>(b"Next").unwrap();
+    assert_eq!(title(&summary), "Summary");
+    assert_eq!(title(&summary.get::<Dict<'_>>(b"Next").unwrap()), "Notes");
+}
+
+#[test]
 fn outline_after_leading_breaks() {
     use hayro_syntax::object::{Array, Dict};
 
@@ -3590,21 +3625,31 @@ fn figure_tags_keep_story_paths_and_reordered_pages() {
 /// as Word's export does, where the document stores "9" for both.
 #[test]
 fn exported_page_references_show_the_page_or_words_error() {
+    use hayro_syntax::object::{Array, Dict};
+
     let field =
         |instr: &str| InlineObject::Field { instr: instr.into(), result: "9".into(), locked: false, dirty: false, code: false, form: String::new() };
-    let mut d = Document::from_text("See \nMissing \nTarget");
-    for (i, instr) in [(0, "PAGEREF Target"), (1, "PAGEREF NoSuchMark")] {
+    let mut d = Document::from_text("See \nUnlinked \nMissing \nTarget");
+    for (i, instr) in [(0, r"PAGEREF Target \h"), (1, "PAGEREF Target"), (2, r"PAGEREF NoSuchMark \h")] {
         let p = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
         let n = p.len();
         p.insert_object(n, field(instr), &CharProps::default()).unwrap();
     }
-    let target = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(2)).unwrap();
+    let target = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(3)).unwrap();
     target.props.page_break_before = Some(true);
     target.insert_object(0, InlineObject::BookmarkStart { name: "Target".into() }, &CharProps::default()).unwrap();
-    let text = extract_text(&export(&d, &PdfOptions::default()).unwrap());
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    let text = extract_text(&bytes);
     let first = squash(&text[0]);
     assert!(first.contains("See 2"), "{first}");
+    assert!(first.contains("Unlinked 2"), "{first}");
     assert!(first.contains("Missing Error! Bookmark not defined."), "{first}");
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("the linked page reference produces an annotation");
+    let destinations: Vec<_> = annotations.iter::<Dict>().filter_map(|a| a.get::<Array>(b"Dest")).collect();
+    assert_eq!(destinations.len(), 1, "only the linked, existing bookmark has a destination");
+    let linked_page = destinations[0].raw_iter().next().unwrap().as_obj_ref().map(Into::into);
+    assert_eq!(linked_page, pdf.pages()[1].raw().obj_id());
 }
 
 #[test]

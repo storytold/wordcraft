@@ -1,4 +1,4 @@
-use super::select::{edit_obj, is_shape_or_canvas, obj_size, select_object, selected, target_objects, with_obj};
+use super::select::{edit_obj, has_picture, is_shape_or_canvas, obj_size, select_object, selected, target_objects, with_obj};
 use super::{CmdError, CmdResult, InlineObject, Pos, Rgb, Session, Value, Wrap, json, p};
 use wordcraft_doc::picfx::PicFx;
 
@@ -190,7 +190,7 @@ pub fn fit_size(w: f32, h: f32, keep: bool) -> (f32, f32) {
 /// Ctrl+click, #8832), one undo step. The selection is as it was afterwards.
 pub(super) fn each_picture(s: &mut Session, run: impl Fn(&mut Session) -> CmdResult) -> CmdResult {
     let picks = target_objects(s, |o| matches!(o, InlineObject::Image { .. }));
-    if picks.len() < 2 {
+    if picks.is_empty() || (picks.len() == 1 && has_picture(s).is_none()) {
         return run(s);
     }
     let (sel, also) = (s.sel.clone(), s.also_selected.clone());
