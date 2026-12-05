@@ -4,9 +4,9 @@ use super::picture::{
     adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
 };
 use super::select::{
-    all_objects, alt_text, can_group, edit_obj, has_any_movable, has_any_shape, has_floating, has_group, has_movable, has_object, has_picture,
-    has_placeable, has_shape, has_shape_or_canvas, has_sizable, is_shape_or_canvas, obj_size, objects_list, selected_or_text_box, target_objects,
-    with_float, with_floats_matching, with_movable_floats, with_obj,
+    all_objects, alt_text, can_group, edit_obj, has_any_movable, has_any_picture, has_any_shape, has_floating, has_group, has_movable, has_object,
+    has_picture, has_placeable, has_shape, has_shape_or_canvas, has_sizable, is_shape_or_canvas, obj_size, objects_list, selected_or_text_box,
+    target_objects, with_float, with_floats_matching, with_movable_floats, with_obj,
 };
 use super::shape::{NO_TEXT_BOX, can_link, has_text_box, link_text_box, set_text_body, shape_effects, text_box_target};
 use super::{CmdError, CommandSpec, InlineObject, Pos, Rgb, Selection, Spin, TextVert, VAlign, Wrap, WrapText, json, p, sel_result};
@@ -87,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .params(r#"{"brightness"?: -100..100, "contrast"?: -100..100, "sharpen"?: -100..100}"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.color", "Color", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
                 let mode = p::str(v, "mode").unwrap_or("grayscale").to_string();
@@ -101,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .params(r#"{"mode": "grayscale|sepia|washout|blackAndWhite|saturation|tint", "saturation"?: 0..400}"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.iconColor", "Icon Color", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
                 let c = p::str(v, "color").and_then(Rgb::parse).ok_or_else(|| CmdError::Params("`color` (RRGGBB) is required".into()))?;
@@ -117,7 +117,7 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .params(r#"{"color": "RRGGBB"}"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.effects", "Artistic Effects", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
                 // One effect at a time, as in Word: a second one replaces the first (#2052).
@@ -126,7 +126,7 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .params(r#"{"effect": "blur|sharpen|invert|posterize|pixelate|none"} (replaces the picture's effect)"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.transparency", "Transparency", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
                 let t = p::f32(v, "percent").unwrap_or(50.0).clamp(0.0, 100.0);
@@ -148,7 +148,7 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .params(r#"{"percent": 0..100}"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.removeBackground", "Remove Background", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
                 let tol = p::f32(v, "tolerance").unwrap_or(30.0).clamp(0.0, 255.0);
@@ -156,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .params(r#"{"tolerance"?: 0..255}"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.compress", "Compress Pictures", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
                 let max = p::u64(v, "maxPixels").unwrap_or(1600).clamp(32, 20000) as u32;
@@ -164,8 +164,8 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .params(r#"{"maxPixels"?: n}"#)
-        .when(has_picture),
-        CommandSpec::new("picture.reset", "Reset Picture", "Picture Format › Adjust", |s, v| each_picture(s, |s| reset(s, v))).when(has_picture),
+        .when(has_any_picture),
+        CommandSpec::new("picture.reset", "Reset Picture", "Picture Format › Adjust", |s, v| each_picture(s, |s| reset(s, v))).when(has_any_picture),
         CommandSpec::new("picture.change", "Change Picture", "Picture Format › Adjust", |s, v| {
             let bytes = if let Some(d) = p::str(v, "data") {
                 crate::cmd::insert::base64_decode(d).ok_or_else(|| CmdError::Params("bad base64".into()))?
@@ -210,7 +210,7 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .params(r#"{"style": "simpleFrame|thickFrame|rounded|softEdge|shadow"} (replaces the picture's style and border)"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.border", "Picture Border", "Picture Format › Picture Styles", |s, v| {
             each_picture(s, |s| {
                 let c = p::str(v, "color").and_then(Rgb::parse).unwrap_or(Rgb::BLACK);
@@ -220,7 +220,7 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .params(r#"{"color"?: "RRGGBB", "width"?: px} (replaces the picture's border)"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("arrange.rotate", "Rotate", "Layout › Arrange", |s, v| {
             // Turns and flips are the object's angle and mirroring (DrawingML `a:xfrm`): the
             // picture's pixels are never rewritten. A flip mirrors what is on the page, so a
