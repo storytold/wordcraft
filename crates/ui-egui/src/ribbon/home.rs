@@ -554,7 +554,9 @@ mod tests {
         h.app_frame();
         assert!(!tooltip_visible(&h), "just focused: hint should not show before tooltip delay");
 
-        let delay_frames = (craft::ui::contract::tooltip::DELAY / 0.25).ceil() as usize + 3;
+        let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+        assert!(step_dt > 0.0, "harness step_dt must be positive, got {step_dt}");
+        let delay_frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
         for _ in 0..delay_frames {
             h.step();
         }
