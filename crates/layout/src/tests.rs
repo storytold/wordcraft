@@ -20001,16 +20001,24 @@ fn a_split_cells_background_picture_is_drawn_on_both_parts() {
     }
 }
 
-/// #9192: a vertically merged cell with a background picture draws its picture on the
-/// continuation pages too, not only on the restart cell's first page.
+/// #9192 and #9362: a vertically merged cell draws its clipped background picture behind
+/// the text and borders on the first page and on continuation pages.
 #[test]
 fn a_merged_cells_background_picture_is_drawn_on_both_pages() {
-    use wordcraft_doc::props::{CellPicture, PictureRepeat, VMerge};
+    use display::Draw;
+    use wordcraft_doc::props::{Border, Borders, CellPicture, PictureRepeat, Rgb, VMerge};
     let mut d = Document::new();
     let mut t = wordcraft_doc::Table::new(50, 2, 100.0);
     let media = d.add_media(vec![0u8; 8], "png");
-    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
-    t.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media, size: [30.0, 6.0], repeat: PictureRepeat::Tile, align: [0.0, 0.0] }));
+    let shade = Rgb(240, 230, 150);
+    let border_color = Rgb(20, 40, 150);
+    let border = Some(Border { color: Some(border_color), ..Border::single(6.0) });
+    t.props.borders = Some(Borders { left: border, inside_v: border, ..Default::default() });
+    let restart = &mut t.rows[0].cells[0];
+    restart.props.vmerge = VMerge::Restart;
+    restart.props.shading = Some(shade);
+    restart.props.picture = Some(Box::new(CellPicture { media, size: [30.0, 6.0], repeat: PictureRepeat::Tile, align: [0.0, 0.0] }));
+    restart.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
     for (r, row) in t.rows.iter_mut().enumerate() {
         if r > 0 {
             row.cells[0].props.vmerge = VMerge::Continue;
@@ -20023,7 +20031,36 @@ fn a_merged_cells_background_picture_is_drawn_on_both_pages() {
     for (n, page) in l.pages.iter().take(2).enumerate() {
         let clips: Vec<Rect> = page.items.iter().filter_map(|it| if let Placed::Clip { rect, .. } = it { Some(*rect) } else { None }).collect();
         assert_eq!(clips.len(), 1, "page {n}: expected continued merged-cell picture clip, got {clips:?}");
-        assert!(clips[0].h > 0.0 && clips[0].bottom() <= page.h + 0.01, "page {n}: {:?}", clips[0]);
+        let picture_rect = clips[0];
+        assert!(picture_rect.h > 0.0 && picture_rect.bottom() <= page.h + 0.01, "page {n}: {picture_rect:?}");
+        let draws = display::page_display(&d, page, &display::DisplayOptions::default());
+        let fill = draws
+            .iter()
+            .position(|item| matches!(item, Draw::Fill { color, rect, .. } if *color == shade && *rect == picture_rect))
+            .expect("merged-cell shading");
+        let picture = draws
+            .iter()
+            .position(|item| {
+                matches!(item, Draw::Clip { rect, items }
+                if *rect == picture_rect && items.iter().any(|item| matches!(item, Draw::Image { .. })))
+            })
+            .expect("clipped background picture");
+        assert!(fill < picture, "page {n}: shading goes behind the picture");
+
+        for x in [picture_rect.x, picture_rect.right()] {
+            let side = draws
+                .iter()
+                .position(|item| {
+                    matches!(item, Draw::Line { color, width, x0, y0, x1, y1, .. }
+                    if *color == border_color && *width >= 6.0 && (*x0 - x).abs() < 0.01 && (*x1 - x).abs() < 0.01
+                        && (*y0 - picture_rect.y).abs() < 0.01 && *y1 > *y0)
+                })
+                .unwrap_or_else(|| panic!("page {n}: first-row border at x={x}"));
+            assert!(picture < side, "page {n}: the picture must be behind the first-row side border at x={x}");
+        }
+
+        let text = draws.iter().position(|item| matches!(item, Draw::Glyphs { text, .. } if !text.trim().is_empty())).expect("first row text");
+        assert!(picture < text, "page {n}: the picture goes behind the text");
     }
 }
 
