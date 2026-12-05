@@ -158,6 +158,10 @@ impl WordApp {
     }
 
     fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
+        // If the open edit is refused, the comment stays unresolved.
+        if id == "review.resolveComment" {
+            panes::commit_open_comment_edit(self)?;
+        }
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
