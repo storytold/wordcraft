@@ -38,7 +38,12 @@ impl WordPages {
     pub(super) fn new(app: &mut WordApp, layout: &Arc<DocLayout>, dim_body: bool, hidden: Option<(usize, Pos)>) -> Self {
         let view = view_key(app, dim_body, hidden.as_ref().map(|(_, p)| p));
         let options = page_render_options(app, dim_body);
-        let doc = if let Some((_, preview, _, _)) = &app.canvas.table_preview_layout {
+        // The raster shows the composition's pre-edit inserted, so the text on its right reflows
+        // instead of being covered by an overlay (#6916). a11y pairs this source with `page_doc`
+        // instead of `source.doc()` while composing, so it still describes the real document.
+        let doc = if let Some(p) = &app.canvas.ime_preview {
+            Arc::new(p.doc.clone())
+        } else if let Some((_, preview, _, _)) = &app.canvas.table_preview_layout {
             Arc::new(preview.clone())
         } else {
             let key = (app.session.document_id(), app.session.rev());
