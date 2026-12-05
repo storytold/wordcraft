@@ -8,9 +8,11 @@ use crate::test_harness::AppFrames as _;
 use std::collections::HashSet;
 
 /// Rests the pointer for as long as the framework's tooltip waits before it shows a tool's tip
-/// (`tooltip::DELAY`, the framework's look), at the harness's default step of a quarter second.
+/// (`tooltip::DELAY`, the framework's look), at the harness's configured step time (`predicted_dt`).
 fn rest_for_tip(h: &mut H) {
-    let frames = (craft::ui::contract::tooltip::DELAY / 0.25).ceil() as usize + 3;
+    let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+    assert!(step_dt > 0.0, "harness step_dt must be positive, got {step_dt}");
+    let frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
     steps(h, frames);
 }
 
