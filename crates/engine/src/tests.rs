@@ -8457,6 +8457,27 @@ fn styles_apply_multi_paragraph_selection() {
 
 /// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
 /// still reads the serialized forms, and rejects a bad colour without touching the style.
+/// #9203: `styles.modify` rejects unknown keys in `para` and `chr` (such as snake_case names)
+/// instead of silently dropping them, while applying camelCase `ParaProps` fields.
+#[test]
+fn styles_modify_rejects_unknown_para_and_chr_fields() {
+    let mut s = s();
+    let err = s
+        .run("styles.modify", &json!({"style": "Heading1", "para": {"space_before": 123, "page_break_before": true}, "chr": {"size": 33}}))
+        .unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error, got {err:?}");
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_ne!(h1.chr.size, Some(33.0), "rejected para block must not partially apply chr");
+
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "chr": {"unknownKey": true}})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error, got {err:?}");
+
+    s.run("styles.modify", &json!({"style": "Heading1", "para": {"spaceBefore": 123.0, "pageBreakBefore": true}})).unwrap();
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_eq!(h1.para.space_before, Some(123.0));
+    assert_eq!(h1.para.page_break_before, Some(true));
+}
+
 #[test]
 fn modify_style_takes_hex_colours_like_format_color() {
     use wordcraft_doc::{CharProps, Rgb, TextColor};
