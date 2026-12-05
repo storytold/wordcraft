@@ -2102,6 +2102,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-testkit"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=ad10c35ae545f0fb816364381a1a8154012b2359#ad10c35ae545f0fb816364381a1a8154012b2359"
+dependencies = [
+ "rustix 1.1.6",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "craft-text"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=ad10c35ae545f0fb816364381a1a8154012b2359#ad10c35ae545f0fb816364381a1a8154012b2359"
@@ -9423,6 +9433,7 @@ dependencies = [
  "craft",
  "craft-fonts-build",
  "craft-html",
+ "craft-testkit",
  "craft-ui-test-kit",
  "craft-zip",
  "eframe",
