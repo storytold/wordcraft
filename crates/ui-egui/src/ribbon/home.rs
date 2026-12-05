@@ -203,6 +203,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     painted_ibeam_over(ui, &out.edit.response);
                     if let Some(f) = out.picked {
                         let _ = app.run("format.font", json!({"name": f}));
+                        app.canvas.focus_page(ui.ctx());
                     }
                     // Given, not bound: a bound local rebuilt from the engine each frame cancels the typed draft (#8921).
                     let size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
@@ -214,6 +215,22 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         && let Ok(x) = v.trim().parse::<f64>()
                     {
                         let _ = app.run("format.size", json!({"size": x}));
+                    }
+                    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233). A commit
+                    // by clicking another control leaves focus on that control. Up, Down and the wheel step the size with a
+                    // `Set` too; the box keeps focus then, so repeated steps go on.
+                    let held = ui.ctx().memory(|m| m.focused());
+                    let stepped = ui.ctx().input(|i| {
+                        i.events.iter().any(|e| {
+                            matches!(e, egui::Event::MouseWheel { .. })
+                                || matches!(e, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, pressed: true, .. })
+                        })
+                    });
+                    if out.edit.events.committed().is_some()
+                        && !stepped
+                        && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), out.edit.response.id))
+                    {
+                        app.canvas.focus_page(ui.ctx());
                     }
                     for (icon, tip, id) in [("grow", "Increase Font Size", "format.growFont"), ("shrink", "Decrease Font Size", "format.shrinkFont")]
                     {
