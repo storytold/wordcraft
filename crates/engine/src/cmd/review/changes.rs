@@ -138,19 +138,16 @@ fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result
     Ok(true)
 }
 
-/// The style-definition change Next / Previous Change selected (#2697). Every style change sits
-/// at the same collapsed anchor at the start of the document, so the selection alone can't say
-/// which one it is: this does, for the Accept or Reject that follows, while the selection stays
-/// where the navigation left it.
+/// The formatting change selected by Next / Previous Change, for the following Accept or Reject.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StyleTarget {
     document: u64,
     sel: Selection,
-    style: String,
+    style: Option<String>,
     rev: u32,
 }
 
-/// The navigated style change, when the selection is still the one navigation made.
+/// The navigated formatting change, when the selection is still the one navigation made.
 fn navigated_style(s: &Session) -> Option<StyleTarget> {
     s.review_style.clone().filter(|t| t.document == s.document_id() && t.sel == s.sel)
 }
@@ -158,20 +155,54 @@ fn navigated_style(s: &Session) -> Option<StyleTarget> {
 /// Accept or reject the navigated style change alone: that revision in that style. Returns whether
 /// it was still there.
 fn resolve_style_change(s: &mut Session, t: &StyleTarget, accept: bool) -> bool {
+    let Some(style) = t.style.as_deref() else { return false };
     let revs = |st: &wordcraft_doc::styles::Style| [st.para_change.as_ref().map(|c| c.rev), st.chr_change.as_ref().map(|c| c.rev)];
-    if !s.doc.styles.styles.iter().any(|st| st.id == t.style && revs(st).contains(&Some(t.rev))) {
+    if !s.doc.styles.styles.iter().any(|st| st.id == style && revs(st).contains(&Some(t.rev))) {
         return false;
     }
-    for st in std::sync::Arc::make_mut(&mut s.doc.styles).styles.iter_mut().filter(|st| st.id == t.style) {
+    for st in std::sync::Arc::make_mut(&mut s.doc.styles).styles.iter_mut().filter(|st| st.id == style) {
         fmt_revisions::resolve_style_rev(st, t.rev, accept);
     }
     true
 }
 
-/// Select change `c` and remember which style change it is, if it is one.
+/// Resolve a navigated text-formatting revision without resolving insertions in the same range.
+fn resolve_text_format(s: &mut Session, t: &StyleTarget, accept: bool) -> Result<bool, CmdError> {
+    if t.style.is_some() || t.sel.anchor == t.sel.focus {
+        return Ok(false);
+    }
+    let (a, b) = t.sel.ordered();
+    let para = s.doc.para_mut(a.story, &a.path)?;
+    let mut changed = false;
+    if let Some(ch) = para.props.fmt_change.as_ref().filter(|ch| ch.rev == t.rev) {
+        // A paragraph style change (Define styles) also changed the mark under the same revision.
+        let restyled = ch.old.style != para.props.style;
+        fmt_revisions::resolve_para(&mut para.props, accept);
+        if restyled && para.mark.fmt_change.as_ref().is_some_and(|ch| ch.rev == t.rev) {
+            fmt_revisions::resolve_char(&mut para.mark, accept);
+        }
+        changed = true;
+    }
+    let ranges: Vec<_> = para
+        .run_ranges()
+        .filter(|(r, c)| r.end > a.off && r.start < b.off && c.fmt_change.as_ref().is_some_and(|ch| ch.rev == t.rev))
+        .map(|(r, _)| (r.start.max(a.off), r.end.min(b.off)))
+        .collect();
+    for (from, to) in ranges {
+        para.format(from, to, &|c| fmt_revisions::resolve_char(c, accept))?;
+        changed = true;
+    }
+    if changed {
+        para.touch();
+    }
+    Ok(changed)
+}
+
+/// Select change `c` and remember its formatting revision, if it has one.
 fn select_change(s: &mut Session, c: &Change) {
     s.sel = Selection { anchor: c.a.clone(), focus: c.b.clone() };
-    s.review_style = c.style.clone().zip(c.rev).map(|(style, rev)| StyleTarget { document: s.document_id(), sel: s.sel.clone(), style, rev });
+    s.review_style =
+        c.rev.filter(|_| c.kind == "format").map(|rev| StyleTarget { document: s.document_id(), sel: s.sel.clone(), style: c.style.clone(), rev });
 }
 
 /// A tracked change, for navigation and the Reviewing Pane: its range, kind (`insert`,
@@ -967,8 +998,9 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     let navigated = navigated_style(s);
     s.review_style = None;
     if let Some(t) = navigated
-        && resolve_style_change(s, &t, accept)
+        && (resolve_style_change(s, &t, accept) || resolve_text_format(s, &t, accept)?)
     {
+        s.sel = Selection::caret(t.sel.ordered().0);
         return if next { select_next_unresolved(s) } else { sel_result(s) };
     }
     let (a, b) = s.sel.ordered();
@@ -1214,7 +1246,9 @@ pub(super) fn nav_change(s: &mut Session, dir: i32) -> CmdResult {
     let list = changes(s);
     let caret = s.sel.ordered();
     // From a navigated style change, the one next to it in the list (they share their anchor).
-    let at = navigated_style(s).and_then(|t| list.iter().position(|c| c.style.as_deref() == Some(t.style.as_str()) && c.rev == Some(t.rev)));
+    let at = navigated_style(s).and_then(|t| {
+        list.iter().position(|c| c.kind == "format" && c.style == t.style && c.rev == Some(t.rev) && c.a == t.sel.anchor && c.b == t.sel.focus)
+    });
     let t = match at {
         Some(i) if dir > 0 && i + 1 < list.len() => list.get(i + 1),
         Some(i) if dir < 0 && i > 0 => list.get(i - 1),

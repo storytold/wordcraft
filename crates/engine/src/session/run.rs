@@ -60,7 +60,7 @@ impl Session {
             && !self.md_source.as_ref().is_some_and(|src| src.is_pending())
     }
 
-    /// A navigated style change is for the Accept or Reject that follows: a command that edits
+    /// A navigated formatting change is for the Accept or Reject that follows: a command that edits
     /// or moves the selection forgets it.
     fn forget_review_style(&mut self, id: &str, mutates: bool) {
         if (mutates && !matches!(id, "review.accept" | "review.reject")) || id.starts_with("caret.") || id.starts_with("select.") {
