@@ -392,7 +392,7 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>)
     }
     let mut props = s.typing_props();
     if s.sel.is_collapsed() {
-        s.sel = crate::Selection::caret(s.doc.past_field_ends(&s.sel.focus));
+        s.sel = crate::Selection::caret(s.doc.past_end_markers(&s.sel.focus));
     }
     // Content controls: a placeholder is replaced, locked ones refuse.
     let prepared = controls::prepare_edit(s)?;

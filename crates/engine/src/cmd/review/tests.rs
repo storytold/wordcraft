@@ -1,5 +1,5 @@
 use serde_json::json;
-use wordcraft_doc::Document;
+use wordcraft_doc::{Document, InlineObject, Pos};
 use wordcraft_layout::display::{DisplayOptions, Draw, page_display};
 
 use crate::Session;
@@ -298,6 +298,111 @@ fn track_moves_is_a_document_setting_with_one_undo_step() {
     // Documents saved before the setting existed keep tracking moves.
     let old: wordcraft_doc::Settings = serde_json::from_value(json!({"trackChanges": true})).unwrap();
     assert!(old.track_moves);
+}
+
+/// A comment's marked range is fixed once made: typing or breaking the paragraph at its invisible
+/// end marker must land after the marker, not grow the annotation.
+#[test]
+fn typing_at_a_comment_end_keeps_the_marked_range_fixed() {
+    let comment = |s: &mut Session| {
+        s.run("select.text", &json!({"text": "two"})).unwrap();
+        s.run("review.newComment", &json!({"text": "note"})).unwrap();
+        let marks: Vec<usize> = s
+            .doc
+            .para_at(&Pos::body(0, 0))
+            .unwrap()
+            .objects_with_offsets()
+            .filter(|(_, o)| matches!(o, InlineObject::CommentStart { .. } | InlineObject::CommentEnd { .. }))
+            .map(|(off, _)| off)
+            .collect();
+        assert_eq!(marks.len(), 2, "one start and one end marker");
+        (marks[0], marks[1])
+    };
+    let caret_at_end = |s: &mut Session, end: usize| {
+        s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": end}})).unwrap();
+    };
+
+    let mut s = Session::new(Document::from_text("one two three"));
+    let (start, end) = comment(&mut s);
+    // A click just after the marked text lands on the end marker, as it does for field ends.
+    caret_at_end(&mut s, end);
+    s.run("text.insert", &json!({"text": "111"})).unwrap();
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let marks: Vec<usize> = p
+        .objects_with_offsets()
+        .filter(|(_, o)| matches!(o, InlineObject::CommentStart { .. } | InlineObject::CommentEnd { .. }))
+        .map(|(off, _)| off)
+        .collect();
+    assert_eq!(marks, vec![start, end], "the marked range does not move");
+    assert!(p.text[end + 3..].starts_with("111"), "the typed text is outside the range: {:?}", p.text);
+
+    let mut s = Session::new(Document::from_text("one two three"));
+    let (start, end) = comment(&mut s);
+    caret_at_end(&mut s, end);
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let first = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let marks: Vec<usize> = first
+        .objects_with_offsets()
+        .filter(|(_, o)| matches!(o, InlineObject::CommentStart { .. } | InlineObject::CommentEnd { .. }))
+        .map(|(off, _)| off)
+        .collect();
+    assert_eq!(marks, vec![start, end], "Enter does not move the marked range");
+    assert_eq!(s.doc.body.iter().filter(|b| b.as_para().is_some()).count(), 2, "a new paragraph follows the comment");
+}
+
+/// Alternating end markers must all be skipped: each helper stops at the other kind's marker,
+/// so applying each once would leave the caret inside the second comment's range.
+#[test]
+fn typing_skips_alternating_comment_and_field_end_markers() {
+    let mut s = Session::new(Document::from_text("abc"));
+    let para = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let props = wordcraft_doc::CharProps::default();
+    para.insert_object(0, InlineObject::CommentEnd { id: 2 }, &props).unwrap();
+    para.insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+    para.insert_object(0, InlineObject::CommentEnd { id: 1 }, &props).unwrap();
+    s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 0}})).unwrap();
+    s.run("text.insert", &json!({"text": "X"})).unwrap();
+    assert_eq!(s.sel.focus.off, 10, "the caret is past all three markers and the typed letter");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(p.text.ends_with("Xabc"), "typed text follows the markers: {:?}", p.text);
+}
+
+/// Enter must still finish the word that ends at a comment's end marker, while splitting after
+/// the marker so the new paragraph stays outside the marked range.
+#[test]
+fn enter_after_a_commented_word_still_autocorrects_it() {
+    let mut s = Session::new(Document::from_text("teh"));
+    // An end marker alone stands for a comment that started in an earlier paragraph; the word
+    // before it must still be finished by AutoCorrect on Enter.
+    s.doc
+        .para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .insert_object(3, InlineObject::CommentEnd { id: 1 }, &wordcraft_doc::CharProps::default())
+        .unwrap();
+    s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 3}})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let first = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(first.text.to_lowercase().contains("the"), "the typo is still corrected: {:?}", first.text);
+    assert!(first.objects_with_offsets().any(|(_, o)| matches!(o, InlineObject::CommentEnd { .. })), "marker stays in the first paragraph");
+    assert_eq!(s.doc.body.iter().filter(|b| b.as_para().is_some()).count(), 2, "a new paragraph follows");
+}
+
+/// Enter at the very start of a paragraph whose first cell is a comment end must split after the
+/// marker, not move the whole marked range into the new paragraph.
+#[test]
+fn enter_at_a_leading_comment_end_splits_after_it() {
+    let mut s = Session::new(Document::from_text("body"));
+    s.doc
+        .para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .insert_object(0, InlineObject::CommentEnd { id: 1 }, &wordcraft_doc::CharProps::default())
+        .unwrap();
+    s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 0}})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let first = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(first.objects_with_offsets().any(|(_, o)| matches!(o, InlineObject::CommentEnd { .. })), "marker stays in the first paragraph");
+    let second = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert_eq!(second.text, "body", "the text moves to the new paragraph");
 }
 
 /// #1055: the caret's own comment is the one whose range holds it, not any in its paragraph.

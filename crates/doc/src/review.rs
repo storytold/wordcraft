@@ -1,4 +1,37 @@
-use super::{Blocks, Deserialize, Document, Serialize};
+use super::{Blocks, Deserialize, Document, Pos, Serialize};
+use crate::para::{InlineObject, OBJ};
+
+impl Document {
+    /// `p` moved past the comment-end markers right after it. A click at the end of text carrying a
+    /// comment lands before its invisible end marker; typing or breaking the paragraph there would
+    /// otherwise extend the marked range. A comment's range is fixed once made — change it by
+    /// commenting again. Mirrors [`Document::past_field_ends`].
+    pub fn past_comment_ends(&self, p: &Pos) -> Pos {
+        let Some(para) = self.para_at(p) else { return p.clone() };
+        let mut off = p.off;
+        for (at, o) in para.objects_with_offsets().skip_while(|(at, _)| *at < p.off) {
+            if at != off || !matches!(o, InlineObject::CommentEnd { .. }) {
+                break;
+            }
+            off += OBJ.len_utf8();
+        }
+        Pos { off, ..p.clone() }
+    }
+
+    /// `p` moved past any run of range-field and comment end markers, alternating kinds included.
+    /// Each helper stops at the other kind's marker, so one pass is not enough for `CommentEnd`,
+    /// `FieldEnd`, `CommentEnd`; every pass advances or we are done.
+    pub fn past_end_markers(&self, p: &Pos) -> Pos {
+        let mut at = p.clone();
+        loop {
+            let next = self.past_comment_ends(&self.past_field_ends(&at));
+            if next.off == at.off {
+                return at;
+            }
+            at = next;
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
