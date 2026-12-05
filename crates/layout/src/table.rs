@@ -2097,6 +2097,60 @@ fn autofit(grid: &mut [f32], content: &[(f32, f32)], t: &Table, avail: f32) {
 }
 
 #[cfg(test)]
+mod merged_min_height_tests {
+    use super::*;
+
+    // The vertical merge used by turned-text layout in #6529, with three rows
+    // in the right-hand column and a fourth row outside the merge.
+    fn three_row_merge() -> Table {
+        let mut table = Table::new(4, 2, 100.0);
+        for (row, (merge, height)) in
+            table.rows.iter_mut().zip([(VMerge::Restart, 24.0), (VMerge::Continue, 32.0), (VMerge::Continue, 40.0), (VMerge::None, 64.0)])
+        {
+            row.cells[1].props.vmerge = merge;
+            row.props.height_rule = HeightRule::AtLeast;
+            row.props.height = Some(height);
+        }
+        table
+    }
+
+    #[test]
+    fn merged_min_height_sums_all_three_rows() {
+        assert_eq!(merged_min_height(&three_row_merge(), 0, 1), Some(96.0));
+    }
+
+    #[test]
+    fn merged_min_height_requires_a_restart_followed_by_a_continuation() {
+        let mut table = three_row_merge();
+        assert_eq!(merged_min_height(&table, 1, 1), None, "a continuation is not a restart");
+        table.rows[1].cells[1].props.vmerge = VMerge::None;
+        assert_eq!(merged_min_height(&table, 0, 1), None, "a continuation below a gap does not count");
+    }
+
+    #[test]
+    fn merged_min_height_requires_valid_at_least_heights_throughout() {
+        let mut table = three_row_merge();
+        for i in 0..3 {
+            let original = table.rows[i].props.clone();
+            for (rule, height) in [
+                (HeightRule::Auto, Some(32.0)),
+                (HeightRule::Exact, Some(32.0)),
+                (HeightRule::AtLeast, None),
+                (HeightRule::AtLeast, Some(0.0)),
+                (HeightRule::AtLeast, Some(-1.0)),
+                (HeightRule::AtLeast, Some(f32::INFINITY)),
+                (HeightRule::AtLeast, Some(f32::NAN)),
+            ] {
+                table.rows[i].props.height_rule = rule;
+                table.rows[i].props.height = height;
+                assert_eq!(merged_min_height(&table, 0, 1), None, "row {i}: {rule:?}, {height:?}");
+            }
+            table.rows[i].props = original;
+        }
+    }
+}
+
+#[cfg(test)]
 mod width_tests {
     use super::*;
 
