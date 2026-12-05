@@ -1513,12 +1513,19 @@ fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
         .collect()
 }
 
-/// The fills of a merge's top edge for a continuation `by` points shorter than its row.
+/// Shorten a merge's continuation backgrounds by the height removed from its first row.
 fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
+    let shorten = |rect: &Rect| Rect::new(rect.x, rect.y, rect.w, rect.h - by);
     items
         .iter()
         .map(|it| match it {
-            Placed::Fill { rect, color } => Placed::Fill { rect: Rect::new(rect.x, rect.y, rect.w, (rect.h - by).max(0.0)), color: *color },
+            Placed::Fill { rect, color } => Placed::Fill { rect: shorten(rect), color: *color },
+            Placed::Clip { rect, spin, items } => {
+                let rect = shorten(rect);
+                // Keep the original picture geometry, including any tile that crosses the new bottom.
+                let items = items.iter().filter(|it| !matches!(it, Placed::Image { rect: image, .. } if !rect.intersects(image))).cloned().collect();
+                Placed::Clip { rect, spin: *spin, items }
+            }
             other => other.clone(),
         })
         .collect()
