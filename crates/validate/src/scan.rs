@@ -1734,7 +1734,7 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
 fn exit_alt(state: &mut State, sdt_scoped: bool, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.alt_stack*3,field.frames*9,field.pending_repeating_markers*3";
+        collections: "field.alt_stack*3,field.frames*8,field.pending_repeating_markers*3";
         scope: "leading mc:Fallback SDT nesting and repeating-section marker resolution at mc:AlternateContent close";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap; fact budget";
         fallback: "re-evaluate deferred repeating-section markers and buffered leading-Fallback SDT nesting candidates only when the AlternateContent closes with exactly one resolved Fallback, no Choice, no unresolved branch, no second resolved Fallback, and no direct-child entity reference with unexamined replacement markup (handing outward to the nearest pending outer block when nested); mark any open w:sdt whose properties contained an unresolved AlternateContent and otherwise withhold and mark Incomplete";
@@ -1775,7 +1775,7 @@ fn exit_alt(state: &mut State, sdt_scoped: bool, part: &str, acc: &mut Acc) {
                         &mut state.frames[marker.sdt_idx],
                     );
                 } else {
-                    apply_repeating_marker(&mut state.frames[marker.sdt_idx], marker.ns_resolved);
+                    apply_repeating_marker(state, marker.sdt_idx, marker.ns_resolved);
                 }
             } else {
                 state.frames[marker.sdt_idx].alt_unresolved_pr = true;
@@ -2370,13 +2370,91 @@ fn init_sdt_frame(state: &mut State, frame: &mut Frame) {
     }
 }
 
-/// Apply a definitively selected repeating-section marker to its owning `w:sdt` frame.
-fn apply_repeating_marker(sdt: &mut Frame, ns_resolved: bool) {
+/// Remove any deferred `STRUCT-SDT-NESTED` candidates queued on open leading `mc:Fallback`
+/// blocks whose outer `w:sdt` has just been proved a repeating-section control. Enclosing
+/// `mc:AlternateContent` branch selection remains deferred until block close.
+fn exempt_queued_sdt_candidates(state: &mut State, outer_sdt: (usize, u64)) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.alt_stack*2,field.pending_sdt_errors*3,field.pending_sdt_warnings*3,field.pending_sdt_withheld*3";
+        scope: "remove queued leading-Fallback SDT candidates exempted by a resolved outer repeating-section marker";
+        loss: "XML event/depth budget; per-rule finding cap; fact budget";
+        fallback: "discard exempted queued candidates and release their queue slots while leaving enclosing AlternateContent branch selection deferred until block close";
+        package_loss: "independent";
+    }
+    if state.alt_stack.is_empty() {
+        return;
+    }
+    for ctx in &mut state.alt_stack {
+        let err_before = ctx.pending_sdt_errors.len();
+        ctx.pending_sdt_errors.retain(|c| c.outer_sdt != outer_sdt);
+        state.pending_sdt_errors_total = state.pending_sdt_errors_total.saturating_sub(err_before - ctx.pending_sdt_errors.len());
+
+        let warn_before = ctx.pending_sdt_warnings.len();
+        ctx.pending_sdt_warnings.retain(|c| c.outer_sdt != outer_sdt);
+        state.pending_sdt_warnings_total = state.pending_sdt_warnings_total.saturating_sub(warn_before - ctx.pending_sdt_warnings.len());
+
+        let withheld_before = ctx.pending_sdt_withheld.len();
+        ctx.pending_sdt_withheld.retain(|c| c.outer_sdt != outer_sdt);
+        state.pending_sdt_withheld_total = state.pending_sdt_withheld_total.saturating_sub(withheld_before - ctx.pending_sdt_withheld.len());
+    }
+}
+
+/// Propagate a closing `w:sdt` frame's final repeating-section and property-MCE state onto any
+/// `STRUCT-SDT-NESTED` candidates still queued on enclosing leading `mc:Fallback` blocks before
+/// the outer frame is gone at Fallback close.
+fn finalize_closed_outer_sdt(state: &mut State, outer_sdt: (usize, u64), f: &Frame) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.alt_stack*2,field.pending_sdt_errors*1,field.pending_sdt_warnings*1,field.pending_sdt_withheld*1";
+        scope: "finalize queued leading-Fallback SDT candidates when their outer w:sdt closes";
+        loss: "XML event/depth budget; per-rule finding cap; fact budget";
+        fallback: "exempt queued candidates if the closing outer SDT is repeating, otherwise stamp final outer alt_unresolved_pr and unresolved_repeating_sdt onto them while leaving branch selection deferred";
+        package_loss: "independent";
+    }
+    if state.alt_stack.is_empty() {
+        return;
+    }
+    if f.is_repeating_sdt {
+        exempt_queued_sdt_candidates(state, outer_sdt);
+        return;
+    }
+    if !f.alt_unresolved_pr && !f.unresolved_repeating_sdt {
+        return;
+    }
+    for ctx in &mut state.alt_stack {
+        for cand in ctx.pending_sdt_errors.iter_mut().chain(ctx.pending_sdt_warnings.iter_mut()).chain(ctx.pending_sdt_withheld.iter_mut()) {
+            if cand.outer_sdt == outer_sdt {
+                if f.alt_unresolved_pr {
+                    cand.outer_alt_unresolved = true;
+                }
+                if f.unresolved_repeating_sdt {
+                    cand.kind = SdtNestingKind::UnresolvedNamespace;
+                }
+            }
+        }
+    }
+}
+
+/// Apply a definitively selected repeating-section marker to its owning `w:sdt` frame and
+/// immediately exempt any `STRUCT-SDT-NESTED` candidates already queued on enclosing leading
+/// `mc:Fallback` blocks for that outer `w:sdt`.
+fn apply_repeating_marker(state: &mut State, sdt_idx: usize, ns_resolved: bool) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.frames*4";
+        scope: "apply resolved repeating-section marker to owning w:sdt and exempt queued Fallback candidates";
+        loss: "XML event/depth budget; per-rule finding cap; fact budget";
+        fallback: "mark owning w:sdt repeating and discard already-queued candidates when resolved, or record unresolved-namespace repeating state";
+        package_loss: "independent";
+    }
+    let sdt_seq = state.frames[sdt_idx].sdt_seq;
     if ns_resolved {
-        sdt.is_repeating_sdt = true;
-        sdt.pending_sdt_nesting = None;
+        state.frames[sdt_idx].is_repeating_sdt = true;
+        state.frames[sdt_idx].pending_sdt_nesting = None;
+        exempt_queued_sdt_candidates(state, (sdt_idx, sdt_seq));
     } else {
-        sdt.unresolved_repeating_sdt = true;
+        state.frames[sdt_idx].unresolved_repeating_sdt = true;
     }
 }
 
@@ -2685,7 +2763,7 @@ fn flush_parent_sdt_if_past_pr(state: &mut State, id: &ElemId, is_mce_elem: bool
 fn record_repeating_sdt_marker(state: &mut State, id: &ElemId, sdt_scoped: bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*2,field.frames*7";
+        collections: "field.alt_stack*2,field.frames*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2714,7 +2792,7 @@ fn record_repeating_sdt_marker(state: &mut State, id: &ElemId, sdt_scoped: bool)
     let sdt_seq = sdt.sdt_seq;
     match alt_branch_selection_slice(state.alt_stack.get(d_sdt..).unwrap_or(&[])) {
         AltBranchSelection::Selected => {
-            apply_repeating_marker(&mut state.frames[sdt_idx], ns_resolved);
+            apply_repeating_marker(state, sdt_idx, ns_resolved);
         }
         AltBranchSelection::Unselected => {}
         AltBranchSelection::Unresolved => {
@@ -2735,7 +2813,7 @@ fn record_repeating_sdt_marker(state: &mut State, id: &ElemId, sdt_scoped: bool)
 fn on_close_sdt(state: &mut State, f: &Frame, sdt_scoped: bool, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "field.frames*1";
+        collections: "field.frames*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2749,6 +2827,9 @@ fn on_close_sdt(state: &mut State, f: &Frame, sdt_scoped: bool, part: &str, acc:
         let inner =
             InnerSdtFlags { repeating: f.is_repeating_sdt, unresolved_repeating: f.unresolved_repeating_sdt, alt_unresolved_pr: f.alt_unresolved_pr };
         commit_sdt_candidate(state, candidate, inner, part, acc);
+    }
+    if f.is_sdt || f.unresolved & U_SDT != 0 {
+        finalize_closed_outer_sdt(state, (state.frames.len(), f.sdt_seq), f);
     }
     if (f.is_sdt_pr || f.unresolved & U_SDT_PR != 0)
         && alt_branch_selection(state) != AltBranchSelection::Unselected

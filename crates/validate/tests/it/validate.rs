@@ -8038,6 +8038,56 @@ fn nested_sdt_reresolves_repeating_section_markers_in_sole_fallback() {
 }
 
 #[test]
+fn nested_sdt_late_repeating_marker_exempts_pair_closed_inside_sole_fallback() {
+    let run = "<w:r><w:t>Sample</w:t></w:r>";
+    let mut d = Doc::minimal();
+
+    // Finding 2 shape: inline pair inside a sole leading mc:Fallback where both SDTs close inside
+    // the Fallback, and a late repeating marker for the outer SDT arrives after the inner
+    // candidate has already queued. Updating queued candidates when the marker resolves must
+    // exempt the pair even though the outer frame is gone by Fallback close.
+    for (label, late_pr) in [
+        ("direct late repeatingSection", "<w:sdtPr><w15:repeatingSection/></w:sdtPr>"),
+        (
+            "nested sole-Fallback late repeatingSection",
+            "<w:sdtPr><mc:AlternateContent><mc:Fallback><w15:repeatingSection/></mc:Fallback></mc:AlternateContent></w:sdtPr>",
+        ),
+    ] {
+        d.set_document(&format!(
+            r#"<w:p xmlns:w15="{W15_NS}"><mc:AlternateContent><mc:Fallback><w:sdt><w:sdtContent><w:sdt><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent>{late_pr}</w:sdt></mc:Fallback></mc:AlternateContent></w:p>"#
+        ));
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(!has(&report, "STRUCT-SDT-NESTED"), "{label}: {report:?}");
+    }
+
+    // Control: exact same inline pair closed inside the sole leading mc:Fallback with NO repeating
+    // marker must still report STRUCT-SDT-NESTED Error / Observed.
+    d.set_document(&format!(
+        r#"<w:p xmlns:w15="{W15_NS}"><mc:AlternateContent><mc:Fallback><w:sdt><w:sdtContent><w:sdt><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></mc:Fallback></mc:AlternateContent></w:p>"#
+    ));
+    assert_nested_sdt(&d, "word/document.xml");
+
+    // Branch selection stays deferred until Fallback close: same unexempted pair inside a leading
+    // Fallback followed by a Choice (unresolved MCE) must withhold as Incomplete, not emit Error.
+    d.set_document(&format!(
+        r#"<w:p xmlns:w15="{W15_NS}"><mc:AlternateContent><mc:Fallback><w:sdt><w:sdtContent><w:sdt><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></mc:Fallback><mc:Choice Requires="w"><w:r><w:t>ok</w:t></w:r></mc:Choice></mc:AlternateContent></w:p>"#
+    ));
+    let trailing_choice = validate(&d);
+    assert_eq!(trailing_choice.verdict, Verdict::Incomplete, "{trailing_choice:?}");
+    assert!(!has(&trailing_choice, "STRUCT-SDT-NESTED"), "{trailing_choice:?}");
+
+    // Late unresolved MCE inside the closed outer SDT's w:sdtPr must also withhold as Incomplete
+    // rather than losing the outer property state when the outer SDT closes inside the Fallback.
+    d.set_document(&format!(
+        r#"<w:p xmlns:w15="{W15_NS}"><mc:AlternateContent><mc:Fallback><w:sdt><w:sdtContent><w:sdt><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent><w:sdtPr><mc:AlternateContent><mc:Choice Requires="vx" xmlns:vx="urn:example:vx"><w15:repeatingSection/></mc:Choice><mc:Fallback><w:text/></mc:Fallback></mc:AlternateContent></w:sdtPr></w:sdt></mc:Fallback></mc:AlternateContent></w:p>"#
+    ));
+    let late_unresolved_pr = validate(&d);
+    assert_eq!(late_unresolved_pr.verdict, Verdict::Incomplete, "{late_unresolved_pr:?}");
+    assert!(!has(&late_unresolved_pr, "STRUCT-SDT-NESTED"), "{late_unresolved_pr:?}");
+}
+
+#[test]
 fn nested_sdt_ignores_orphan_header_and_checks_referenced_header() {
     let pair = text_sdt(-8, &text_sdt(-7, "<w:r><w:t>Sample</w:t></w:r>"));
     let hdr_xml = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p>{pair}</w:p></w:hdr>"#);
