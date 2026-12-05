@@ -275,8 +275,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             if starts_page {
                 page_from.set(Some(pg.items.len()));
             }
+            // The continuing fill goes under the row's items (their borders), its top rules over them.
             let top = if starts_page { row.merge.top.as_slice() } else { &[] };
-            for it in row.items.iter().chain(top) {
+            let (fills, rules) = (top.iter().filter(|i| matches!(i, Placed::Fill { .. })), top.iter().filter(|i| !matches!(i, Placed::Fill { .. })));
+            for it in fills.chain(&row.items).chain(rules) {
                 let mut it = it.clone();
                 it.translate(x, y);
                 // The area ends at this page's bottom, #8872.
