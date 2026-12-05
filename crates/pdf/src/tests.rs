@@ -2087,6 +2087,19 @@ fn outline_after_leading_breaks() {
     }
 }
 
+#[test]
+fn numbered_heading_after_column_break_keeps_heading_tag() {
+    let mut d = Document::from_text("");
+    d.last_section.columns = wordcraft_doc::section::Columns { count: 2, space: 36.0, separator: false, widths: Vec::new() };
+    let list = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    let mut heading = Paragraph::with_text("\u{e}Second column heading", CharProps::default()).styled("Heading1");
+    heading.props.numbering = Some(NumRef { num: list, level: 0 });
+    d.body = vec![para_block(Paragraph::with_text("First column", CharProps::default())), para_block(heading)];
+    let bytes = export(&d, &PdfOptions { tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(heading_one_tags(&pdf), 1, "the heading is tagged where its text starts, though its number is drawn before the column break");
+}
+
 fn heading_one_tags(pdf: &hayro_syntax::Pdf) -> usize {
     use hayro_syntax::object::{Dict, Name, Object};
 

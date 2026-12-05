@@ -416,11 +416,6 @@ impl Exporter<'_> {
     fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout, lines: std::ops::Range<usize>) -> usize {
         let key = (story, path.clone());
         let existing = self.tag_index.get(&key).copied();
-        if let Some(i) = existing
-            && !self.tags[i].children.is_empty()
-        {
-            return i;
-        }
         let heading: Option<TagKind> = match self.doc.para(story, path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
             Some(Some(l)) if l < 6 && lines.contains(&nav::first_heading_line(pl)) => {
                 let title = self.doc.para(story, path).map(|p| self.title_text(p, pl).trim().chars().take(200).collect::<String>());
@@ -429,10 +424,15 @@ impl Exporter<'_> {
             _ => None,
         };
         if let Some(i) = existing {
-            // A break-only piece in an earlier column can already have opened an empty entry.
-            if let Some(kind) = heading {
+            // A break-only piece in an earlier column can already have opened an entry: empty, or
+            // holding only the list number the layout still draws before a column break.
+            if let Some(kind) = heading
+                && !matches!(self.tags[i].kind, TagKind::Hn(..))
+            {
                 self.tags[i].kind = kind;
-                self.tags[i].at = self.at;
+                if self.tags[i].children.is_empty() {
+                    self.tags[i].at = self.at;
+                }
             }
             return i;
         }
