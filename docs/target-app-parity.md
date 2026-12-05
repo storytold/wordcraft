@@ -264,6 +264,7 @@ can be used without committing Word output.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-05 | trivial | Pictures, shapes, text boxes: Picture Format › Border takes a colour and offers No Outline: the palette (theme colours, Recent Colors, More Colors…) sets the border's colour, No Outline takes the border away, a colour keeps the border's width and a width keeps its colour (#9231); the border is still drawn into the picture's bitmap, so it is not written as a DOCX outline |
 | 2026-10-15 | trivial | Complex scripts and right-to-left: Latin text with digits, hyphens, spaces and punctuation after a Persian or Arabic word reads as typed ("2-naphthol" no longer shows as "naphthol-2"), as in Word (#2150); no percentage change |
 | 2026-10-26 | trivial | View › Window across the native windows (#322): View catalog 26/29 → 29/29; View row text only, percentages unchanged |
 | 2026-10-30 | trivial | Equations: `\int`, `\sum` and the other n-ary operators typed with AutoCorrect wait for their limits: `_x^y` then Space gives the operator its limits, Space alone builds it without, and the operand typed next goes inside it; any character that can't continue `\name` corrects it (`\int_0^1`); observed in Word for Windows on #4938 (#4917); no percentage change |

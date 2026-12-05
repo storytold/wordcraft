@@ -307,6 +307,29 @@ pub struct PictureLook {
     pub drawn: std::sync::Arc<Vec<u8>>,
 }
 
+/// The border colour of the selected pictures, when they all have the same one: `None` when
+/// they have no border, or when they differ, so a colour drop-down shows no colour to pick
+/// from (#9231).
+pub fn selected_border_color(s: &Session) -> Option<Rgb> {
+    let mut out: Option<Rgb> = None;
+    for (_, o) in target_objects(s, |o| matches!(o, InlineObject::Image { .. })) {
+        let InlineObject::Image { media, .. } = &o else { continue };
+        // A look whose drawn bitmap is not the picture's own is stale (an undo replaced it).
+        let color = s
+            .picture_looks
+            .get(media)
+            .filter(|l| s.doc.media.get(media).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &l.drawn)))
+            .and_then(|l| l.border.map(|b| b.0));
+        match (out, color) {
+            (None, Some(c)) => out = Some(c),
+            (Some(a), Some(c)) if a == c => {}
+            // One has a border and the other has not, or the colours differ.
+            _ => return None,
+        }
+    }
+    out
+}
+
 /// Change the selected picture's effect, style or border and draw it again from the bitmap
 /// under them (effect, then style, then border).
 pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook)) -> CmdResult {

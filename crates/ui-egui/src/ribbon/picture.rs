@@ -90,6 +90,10 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
         let border = Button::new(tl!("Border")).icon(IconId::new("picture")).tooltip(tl!("Picture border")).arrangement(Arrangement::Stacked);
         menu_button(ui, border, tl!("Border"), Some("picture.border"), |ui, _| {
+            // No Outline takes the border away; the palette below sets its colour (#9231).
+            MenuItem::command(CommandRef::with_params("picture.border", json!({"color": null}))).label(tl!("No Outline")).show(ui);
+            crate::colors::menu(ui, app, Target::cmd("picture.border"));
+            Divider::horizontal().show(ui);
             for (l, w) in [("Thin", 2), ("Medium", 4), ("Thick", 8)] {
                 MenuItem::command(CommandRef::with_params("picture.border", json!({"width": w}))).label(tl!(l)).show(ui);
             }

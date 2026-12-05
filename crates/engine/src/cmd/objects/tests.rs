@@ -454,6 +454,74 @@ fn picture_border_applies_to_every_selected_picture() {
     assert_eq!(media(&s), [false, false]);
 }
 
+/// #9231: Picture Border takes a colour, which keeps the picture's border width, and a null
+/// colour, which takes the border away.
+#[test]
+fn picture_border_colour_keeps_the_width_and_null_removes_the_border() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 6})).unwrap();
+    let border = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        s.picture_looks.get(&media).and_then(|l| l.border)
+    };
+    assert_eq!(border(&s), Some((Rgb::BLACK, 6)), "a border of the default colour");
+    s.run("picture.border", &json!({"color": "FF0000"})).unwrap();
+    assert_eq!(border(&s), Some((Rgb(255, 0, 0), 6)), "the colour keeps the width");
+    // The band drawn around the picture is the colour that was picked.
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8();
+    assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255], "the band's corner is the border colour");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert_eq!(border(&s), None, "No Outline takes the border away");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(border(&s), Some((Rgb(255, 0, 0), 6)), "one undo step brings the border back");
+}
+
+/// #9231: a width pick keeps the picture's border colour.
+#[test]
+fn picture_border_width_keeps_the_colour() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "00FF00"})).unwrap();
+    s.run("picture.border", &json!({"width": 3})).unwrap();
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    assert_eq!(s.picture_looks.get(&media).and_then(|l| l.border), Some((Rgb(0, 255, 0), 3)), "the width keeps the colour");
+}
+
+/// #9231: a colour that is not a colour is refused, and the picture keeps its border.
+#[test]
+fn picture_border_refuses_a_colour_it_cannot_read() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 4})).unwrap();
+    let e = s.run("picture.border", &json!({"color": "not a colour"})).unwrap_err().to_string();
+    assert!(e.contains("RRGGBB"), "{e}");
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    assert_eq!(s.picture_looks.get(&media).and_then(|l| l.border), Some((Rgb::BLACK, 4)), "the border is as it was");
+}
+
+/// #9231: the colour drop-down reads the border colour of the selected pictures, and none when
+/// they differ or have no border.
+#[test]
+fn the_selected_pictures_border_colour_is_read_for_the_colour_menu() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    assert_eq!(selected_border_color(&s), None, "no border, no colour");
+    s.run("picture.border", &json!({"color": "123456"})).unwrap();
+    assert_eq!(selected_border_color(&s), Some(Rgb(0x12, 0x34, 0x56)), "the border's colour");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert_eq!(selected_border_color(&s), None, "No Outline: no colour to pick from");
+}
+
 /// #2019: Insert › Shapes adds each new shape beside the selected one, as Word draws it, so
 /// shapes inserted in a row are all kept (the second used to replace the first, which stays
 /// selected after its insert). Selected text stays too, and the new shape is selected.

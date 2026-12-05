@@ -212,14 +212,39 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"style": "simpleFrame|thickFrame|rounded|softEdge|shadow"} (replaces the picture's style and border)"#)
         .when(has_picture),
         CommandSpec::new("picture.border", "Picture Border", "Picture Format › Picture Styles", |s, v| {
+            // The colour and the width are each left as they are unless the params name them, so a
+            // colour pick keeps the picture's weight and a width pick keeps its colour. A null
+            // colour removes the border, as `shape.outline` does (#9231).
+            let color = match v.get("color") {
+                None => None,
+                Some(serde_json::Value::Null) => Some(None),
+                Some(_) => {
+                    let hex = p::str(v, "color")
+                        .and_then(Rgb::parse)
+                        .ok_or_else(|| CmdError::Params("`color`: \"RRGGBB\" or null".into()))?;
+                    Some(Some(hex))
+                }
+            };
+            let width = p::u64(v, "width").map(|w| w.clamp(1, 200) as u32);
             each_picture(s, |s| {
-                let c = p::str(v, "color").and_then(Rgb::parse).unwrap_or(Rgb::BLACK);
-                let w = p::u64(v, "width").unwrap_or(4).clamp(1, 200) as u32;
                 // Replaces the picture's border, keeping its style (#2052).
-                relook(s, move |l| l.border = Some((c, w)))
+                relook(s, move |l| match (color, width) {
+                    // No Outline: the picture keeps its style and loses its border.
+                    (Some(None), _) => l.border = None,
+                    (Some(Some(c)), w) => {
+                        let w = w.unwrap_or_else(|| l.border.map_or(4, |b| b.1));
+                        l.border = Some((c, w));
+                    }
+                    (None, Some(w)) => {
+                        let c = l.border.map_or(Rgb::BLACK, |b| b.0);
+                        l.border = Some((c, w));
+                    }
+                    // Neither: the border stays as it is.
+                    (None, None) => {}
+                })
             })
         })
-        .params(r#"{"color"?: "RRGGBB", "width"?: px} (replaces the picture's border)"#)
+        .params(r#"{"color"?: "RRGGBB" | null, "width"?: px} (sets the picture's border colour, or removes the border with a null colour; a colour keeps the width, a width keeps the colour)"#)
         .when(has_picture),
         CommandSpec::new("arrange.rotate", "Rotate", "Layout › Arrange", |s, v| {
             // Turns and flips are the object's angle and mirroring (DrawingML `a:xfrm`): the

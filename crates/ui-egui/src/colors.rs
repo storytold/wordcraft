@@ -304,6 +304,8 @@ fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
             InlineObject::Shape { stroke, .. } => *stroke,
             o => o.canvas_style().and_then(|c| c.stroke),
         })),
+        // A picture's border lives in the session's picture look, not in the document (#9231).
+        "picture.border" => wordcraft_engine::cmd::objects::selected_border_color(s),
         // Glow is applied to shapes only, so a canvas in the selection is not read.
         "shape.effects" => agree(objects().filter(|o| matches!(o, InlineObject::Shape { .. })).map(|o| match &o {
             InlineObject::Shape { effects, .. } => effects.glow.as_ref().map(|g| g.color),
