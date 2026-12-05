@@ -1624,3 +1624,23 @@ fn the_numbering_menu_offers_a_dot_b_dot_c_dot() {
     crate::test_harness::frames(&mut h, 3);
     assert_eq!(label(&mut h).as_deref(), Some("A."), "another preset changes the list");
 }
+
+/// #8921: a size typed in the Font Size box and committed with Enter formats the selection.
+#[test]
+fn a_size_typed_in_the_font_size_box_formats_the_selection() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("15".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(st.get("size").and_then(Value::as_f64), Some(15.0));
+}
