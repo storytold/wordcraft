@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 r#"{"width"?: pt, "height"?: pt, "lockAspect"?: bool, "scale"?: percent, "original"?: bool} (scale: of the current size, or with original of the picture's original size, its pixels at 96 ppi less what is cropped; original alone restores that size; one side alone keeps the proportions unless lockAspect is false; 1–4000 pt: when the proportions are kept (from the original, or with both sides having a length), a side past 4000 pt shrinks the other with it; a side the call leaves as it was keeps its size, a straight line's 0 too)"#,
             )
             .when(has_sizable),
-        CommandSpec::new("picture.crop", "Crop", "Picture Format › Size", |s, v| each_picture(s, |s| crop(s, v)))
+        CommandSpec::new("picture.crop", "Crop", "Picture Format › Size", crop)
             .params(
                 r#"{"left"?, "top"?, "right"?, "bottom"? (fractions of the source 0–0.95; the two sides of an axis keep at least 5% between them; a side left out is uncropped), "width"?: pt, "height"?: pt (the new display size, in the same undo step; a floating picture also moves by what a left/top crop trims, so the visible part stays put)}"#,
             )
@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
         // Kept for scripts written before every object had alt text: `object.altText` on a picture.
         CommandSpec::new("picture.altText", "Alt Text", "Picture Format › Accessibility", |s, v| {
             p::req_str(v, "text")?;
-            each_picture(s, |s| alt_text(s, v))
+            alt_text(s, v)
         })
         .params(r#"{"text": string, "title"?: string, "decorative"?: bool}"#)
         .when(has_picture),
