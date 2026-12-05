@@ -14,15 +14,15 @@ use craft::ui::patterns::form_dialogs::FormCx;
 use craft::ui::primitives::{ContentPainterCx, TextRun};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::sections::Section;
-use craft::ui::style::{Corners, SurfaceKind, TypeRole};
+use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
-use egui::{Rect, Ui, pos2, vec2};
+use egui::{Color32, Rect, Ui, pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wordcraft_doc::section::NumFormat;
 use wordcraft_engine::cmd::lists::{LEVELS, caret_list, level_json, levels_of};
 
-use super::dialogs_para::{color_row, pick, radios, srgba, word};
+use super::dialogs_para::{color_row, pick, radios, radios_in_section, srgba, word};
 use super::host::{Asks, ChildAnswer, WordForm, open_form};
 use crate::WordApp;
 use crate::colors::{AutoFace, ColorFieldEmpty, Palette};
@@ -272,7 +272,7 @@ impl ListForm {
                     .show_items(ui, &source, &mut |at, _| ListRow::new((*at + 1).to_string()))
                     .events;
                 for event in events {
-                    if let CollectionEvent::Selection(SelectionChange::Set(keys)) = event
+                    if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
                         && let Some(chosen) = keys.last()
                     {
                         self.level = *chosen;
@@ -282,7 +282,7 @@ impl ListForm {
             Stack::new().show(ui, |ui, _| {
                 Text::new(word(tl!("Preview"))).show(ui);
                 Picture::painter(word(tl!("Preview")), ThumbAspect::new(5, 3), preview(rows.clone(), level))
-                    .extent(PictureSize::Thumb(ThumbSize::Large))
+                    .extent(PictureSize::Sample(ThumbSize::Large))
                     .show(ui);
             });
         });
@@ -293,7 +293,10 @@ impl ListForm {
 /// being edited at full strength and the others faded.
 fn preview(rows: Vec<PreviewRow>, edited: usize) -> impl Fn(&ContentPainterCx, Rect) {
     move |cx: &ContentPainterCx, rect: Rect| {
-        cx.surface(rect, SurfaceKind::Sunken, Corners::All);
+        cx.data_shapes([
+            egui::Shape::rect_filled(rect, 2.0, Color32::WHITE),
+            egui::Shape::rect_stroke(rect, 2.0, egui::Stroke::new(1.0, Color32::from_gray(160)), egui::StrokeKind::Inside),
+        ]);
         let row = rect.height() / LEVELS as f32;
         // Positions are points, scaled so 4.5 inches fit.
         let scale = (rect.width() - 16.0).max(1.0) / 324.0;
@@ -302,14 +305,20 @@ fn preview(rows: Vec<PreviewRow>, edited: usize) -> impl Fn(&ContentPainterCx, R
             let top = rect.top() + row * i as f32;
             let paint = |cx: &ContentPainterCx| {
                 let run = TextRun::new(r.sample.clone()).role(TypeRole::Caption);
-                let width = cx.with_draw(|draw| draw.layout(&run, f32::INFINITY).size().x);
+                let layout = cx.with_draw(|draw| draw.layout(&run, f32::INFINITY));
+                let width = layout.size().x;
                 let x = x_of(r.aligned_at);
                 let number_x = match r.align.as_str() {
                     "center" => x - width / 2.0,
                     "right" => x - width,
                     _ => x,
                 };
-                cx.with_draw(|draw| draw.text(Rect::from_min_size(pos2(number_x, top), vec2(width + 1.0, row)), &run));
+                let spare = if layout.galley.rows.len() <= 1 { (row - layout.size().y).max(0.0) } else { 0.0 };
+                cx.data_shapes([egui::Shape::galley_with_override_text_color(
+                    pos2(number_x, top + spare / 2.0),
+                    layout.galley.clone(),
+                    Color32::BLACK,
+                )]);
                 let text_x = match r.follow.as_str() {
                     "space" => number_x + width + 3.0,
                     "nothing" => number_x + width,
@@ -317,7 +326,7 @@ fn preview(rows: Vec<PreviewRow>, edited: usize) -> impl Fn(&ContentPainterCx, R
                 };
                 let bar = Rect::from_min_max(pos2(text_x, top + row / 2.0 - 2.0), pos2(rect.right() - 8.0, top + row / 2.0 + 2.0));
                 if bar.width() > 0.0 {
-                    let draw_bar = |cx: &ContentPainterCx| cx.data_shapes([egui::Shape::rect_filled(bar, 1.0, cx.ink())]);
+                    let draw_bar = |cx: &ContentPainterCx| cx.data_shapes([egui::Shape::rect_filled(bar, 1.0, Color32::BLACK)]);
                     cx.faded(0.45, draw_bar);
                 }
             };
@@ -590,7 +599,7 @@ fn choose(ui: &mut Ui, salt: &'static str, label: Label, options: &[(&str, &str)
 /// A radio group over `options` setting `value`.
 fn choose_radio(ui: &mut Ui, label: Label, options: &[(&str, &str)], value: &mut String) {
     let current = index_of(options, value).unwrap_or(0);
-    if let Some((v, _)) = radios(ui, label, &labels(options), current).and_then(|at| options.get(at)) {
+    if let Some((v, _)) = radios_in_section(ui, label, &labels(options), current).and_then(|at| options.get(at)) {
         *value = v.to_string();
     }
 }
@@ -787,6 +796,112 @@ mod tests {
         }
         for (v, _) in MOVE_TO_MARKS {
             a.run("review.trackingOptions", json!({"moveToMark": v})).unwrap();
+        }
+    }
+
+    /// #7325: the Define New Multilevel List dialog preview renders an opaque white paper sheet
+    /// with a crisp stroke outline across both Light and Dark themes, and renders level samples
+    /// and text bars in fixed dark ink.
+    #[test]
+    fn define_new_multilevel_list_preview_opaque_paper_in_both_themes() {
+        use egui::epaint::ClippedShape;
+
+        fn collect_shapes<'a>(shapes: &'a [ClippedShape], out: &mut Vec<&'a egui::Shape>) {
+            for clipped in shapes {
+                fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+                    match shape {
+                        egui::Shape::Vec(children) => {
+                            for child in children {
+                                walk(child, out);
+                            }
+                        }
+                        other => out.push(other),
+                    }
+                }
+                walk(&clipped.shape, out);
+            }
+        }
+
+        for theme in ["light", "dark"] {
+            let mut a = app();
+            a.run("ui.theme", json!({"value": theme})).unwrap();
+            let mut h = harness(a);
+            assert_eq!(h.state_mut().run("list.define", json!({})).unwrap(), json!({"pending": "defineList"}));
+            h.run_steps(2);
+
+            // The sheet fills the Preview image's rect, which is larger than the 80 × 48 icon-side thumbnail it once
+            // shrank to (#7977).
+            let preview = egui_kittest::kittest::Queryable::get_by_role_and_label(&h, egui::accesskit::Role::Image, "Preview").rect();
+            assert!(preview.width() > 80.0 && preview.height() > 48.0, "{theme}: the preview is {preview:?}");
+            let is_sheet = |r: egui::Rect| (r.width() - preview.width()).abs() <= 2.0 && (r.height() - preview.height()).abs() <= 2.0;
+
+            let mut shapes = Vec::new();
+            collect_shapes(&h.output().shapes, &mut shapes);
+
+            // Verify the preview paper sheet is painted as an opaque white rect
+            let white_rects: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Rect(r) if r.fill == egui::Color32::WHITE && is_sheet(r.rect) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            assert!(!white_rects.is_empty(), "{theme}: preview sheet must have an opaque white paper background");
+
+            // Verify crisp stroke border (StrokeKind::Inside with gray 160)
+            let stroke_rects: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Rect(r) if r.stroke.color == egui::Color32::from_gray(160) && is_sheet(r.rect) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            assert!(!stroke_rects.is_empty(), "{theme}: preview sheet must have a crisp stroke border");
+
+            // Verify sample text has black override text color in both themes
+            let black_text_samples: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Text(t) if t.override_text_color == Some(egui::Color32::BLACK) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            assert!(!black_text_samples.is_empty(), "{theme}: preview text samples must override text color with black");
+        }
+    }
+
+    /// The By author colour choice's swatch shows the first three author colours side by side, as it did before the
+    /// port, not the first author's colour alone.
+    #[test]
+    fn track_changes_options_by_author_swatch_shows_three_author_colours() {
+        use egui_kittest::kittest::Queryable as _;
+        fn fills_in(shape: &egui::Shape, area: egui::Rect, out: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| fills_in(shape, area, out)),
+                egui::Shape::Rect(rect) if area.contains_rect(rect.rect) => out.push(rect.fill),
+                _ => {}
+            }
+        }
+        let mut h = harness(app());
+        h.state_mut().run("review.trackingOptions", json!({})).unwrap();
+        h.run_steps(3);
+        // The Insertions row's colour field, at By author.
+        // The first node named "Color: By author" is the field's body, or its arrow once the row's `Field` names the body
+        // "Color:" (#7525); the field is every part of either name in that row.
+        let first = h.query_all_by_label("Color: By author").next().expect("a By author colour field").rect();
+        let field = h
+            .query_all_by_label("Color: By author")
+            .chain(h.query_all_by_label("Color:"))
+            .map(|node| node.rect())
+            .filter(|rect| (rect.center().y - first.center().y).abs() < 1.0)
+            .fold(first, |all, rect| all.union(rect));
+        let mut fills = Vec::new();
+        for clipped in &h.output().shapes {
+            fills_in(&clipped.shape, field, &mut fills);
+        }
+        for k in 0..3 {
+            let c = wordcraft_layout::display::revision_color(k);
+            assert!(fills.contains(&egui::Color32::from_rgb(c.0, c.1, c.2)), "author {k}'s colour is in the swatch: {fills:?}");
         }
     }
 }
