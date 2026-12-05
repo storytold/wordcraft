@@ -195,6 +195,68 @@ fn enter_on_an_empty_nested_item_moves_it_up_a_level_first() {
     assert_eq!(paras(&s), vec![para("A", Some(0)), para("B", Some(1)), para("text", None)]);
 }
 
+#[test]
+fn enter_outdents_an_empty_list_item_and_drops_direct_indents() {
+    use wordcraft_doc::props::{NumRef, ParaProps};
+    use wordcraft_doc::styles::Style;
+
+    let fixture = typed("* One\n\tTwo\n");
+    let at = fixture.sel.focus.clone();
+    let item = fixture.doc.para_at(&at).unwrap();
+    assert!(item.is_empty());
+    let nested = item.props.numbering.unwrap();
+    assert_eq!(nested.level, 1);
+    let promoted = NumRef { level: 0, ..nested };
+
+    let mut doc = fixture.doc.clone();
+    Arc::make_mut(&mut doc.styles).upsert(Style {
+        id: "NestedFixture".into(),
+        name: "Nested Fixture".into(),
+        para: ParaProps { numbering: Some(nested), ..Default::default() },
+        ..Default::default()
+    });
+    let caret_x = |s: &mut Session| s.layout().caret(&at).expect("the empty list item's caret").x;
+    for inherited in [false, true] {
+        let mut doc = doc.clone();
+        let props = &mut doc.para_mut(at.story, &at.path).unwrap().props;
+        props.style = Some("NestedFixture".into());
+        props.numbering = (!inherited).then_some(nested);
+        props.indent_right = Some(12.0);
+        props.space_after = Some(9.0);
+        let mut expected = props.clone();
+        expected.numbering = Some(promoted);
+
+        let mut control = Session::new(doc.clone());
+        control.sel = crate::Selection::caret(at.clone());
+        typ(&mut control, "\n");
+        assert_eq!(control.doc.para_at(&at).unwrap().props, expected);
+        let promoted_x = caret_x(&mut control);
+
+        for chars in [false, true] {
+            let mut s = Session::new(doc.clone());
+            s.sel = crate::Selection::caret(at.clone());
+            let props = &mut s.doc.para_mut(at.story, &at.path).unwrap().props;
+            if chars {
+                props.indent_left_chars = Some(8.0);
+                props.indent_first_chars = Some(-2.0);
+            } else {
+                props.indent_left = Some(144.0);
+                props.indent_first = Some(-18.0);
+            }
+            let before = props.clone();
+            let depth = s.undo_depth();
+            typ(&mut s, "\n");
+
+            assert_eq!(s.doc.para_at(&at).unwrap().props, expected, "inherited={inherited}, chars={chars}");
+            assert_eq!(caret_x(&mut s), promoted_x, "indent matches the new level without an override");
+            assert_eq!(s.sel.focus, at);
+            assert_eq!(s.undo_depth(), depth + 1);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc.para_at(&at).unwrap().props, before, "Undo restores both numbering and indentation");
+        }
+    }
+}
+
 /// #2143: in a Word file whose list comes from the paragraph styles (List Number, List Number 2
 /// with `w:numPr` in styles.xml, none on the paragraphs), Enter on an empty nested item moves it
 /// up a level and then ends the list, as with direct numbering.
