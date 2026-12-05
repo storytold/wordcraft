@@ -665,7 +665,8 @@ impl<'a> Flow<'a> {
         // Not in the full-height fallback pass, which must keep the original layout.
         let column = pb.uncapped_bottom() - pb.top;
         let balancing = pb.balance.is_some_and(|(page, h)| page + 1 == pb.pages.len() && h + 0.01 < column);
-        if l0 == 0 || fit.l1 < n || fit.forced.is_some() || !rp.keep_next || !balancing || pb.web {
+        // A paragraph closing a section never shares its column with the next section's first block (#9206).
+        if l0 == 0 || fit.l1 < n || fit.forced.is_some() || !rp.keep_next || self.p.section.is_some() || !balancing || pb.web {
             return fit.l1;
         }
         let (Some(first), Some(last)) = (self.pl.lines.get(l0), self.pl.lines.last()) else { return fit.l1 };

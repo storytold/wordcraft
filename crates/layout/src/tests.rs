@@ -13332,6 +13332,44 @@ fn balanced_columns_keep_a_continued_tail_with_the_space_after_it() {
     assert!((q.2 - (tail_top + 28.0 + 28.0)).abs() < 0.5, "Q under P5's space after: Q {q:?}, P {pieces:?}");
 }
 
+/// #9206: a paragraph that closes a balanced section with `keep_next` must not reserve column
+/// room in `kept_tail_end` for the next section's first paragraph.
+#[test]
+fn balanced_columns_do_not_keep_a_section_closing_tail_with_the_next_section() {
+    crate::test_fonts();
+    use wordcraft_doc::props::LineSpacing;
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let lb = wordcraft_doc::para::LINE_BREAK;
+    let filler = 135;
+    let make_doc = |keep_next: bool| {
+        let mut text: Vec<String> = (0..filler).map(|i| format!("F{i}")).collect();
+        text.push("P1".into());
+        text.push("Q".into());
+        let mut d = Document::from_text(&text.join("\n"));
+        for block in &mut d.body {
+            if let Block::Para(para) = Arc::make_mut(block) {
+                para.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+                para.props.space_before = Some(0.0);
+                para.props.space_after = Some(0.0);
+            }
+        }
+        let mut s = SectionProps::default();
+        s.columns.count = 3;
+        let p = d.para_mut(StoryRef::Body, &Path::top(filler)).unwrap();
+        let rest: String = (2..=12).map(|i| format!("{lb}P{i}")).collect();
+        p.insert_text(2, &rest, &Default::default()).unwrap();
+        p.props.keep_next = Some(keep_next);
+        p.section = Some(Box::new(s));
+        d.last_section.start = SectionStart::Continuous;
+        d
+    };
+
+    let without = lay(&make_doc(false));
+    let with_keep = lay(&make_doc(true));
+    assert_eq!(pieces_of(&with_keep, filler), pieces_of(&without, filler), "keep_next on section-closing tail must not unbalance columns");
+    assert_eq!(para_boxes(&with_keep)[filler + 1], para_boxes(&without)[filler + 1], "Q below the balanced section must stay at the same y");
+}
+
 /// #6829: the lines going over with the next paragraph keep their row together. Text on the far
 /// side of a floating object is part of the same row (`settled_end`), and the end
 /// `kept_tail_end` picks must not split it: the whole row goes over with the next paragraph.
