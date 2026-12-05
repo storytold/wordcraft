@@ -205,12 +205,22 @@ fn turned_line_stays_in_its_table_cell() {
     d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
     let l = lay(&d);
     let at = |cell: u32, para: u32, off: usize| Pos { story: StoryRef::Body, path: Path(vec![1, 0, cell, para]), off };
+    // The row has no height, so it is one line tall and its text wraps at that, as in Word for
+    // Windows ("abc" and "def" run "ab", "c", "de", "f").
     let (next, _) = l.turned_line(&at(1, 0, 1), None, true, 0).unwrap();
-    assert_eq!((next.path, next.off), (Path(vec![1, 0, 1, 1]), 1));
-    assert!(l.turned_line(&at(1, 1, 1), None, true, 0).is_none());
+    assert!(next.path == Path(vec![1, 0, 1, 0]) && next.off >= 2, "{next:?}: the same paragraph's next line");
+    let (next, _) = l.turned_line(&at(1, 0, 2), None, true, 0).unwrap();
+    assert_eq!(next.path, Path(vec![1, 0, 1, 1]));
+    assert!(l.turned_line(&at(1, 1, 2), None, true, 0).is_none());
     assert!(l.turned_line(&at(1, 0, 1), None, false, 0).is_none());
     for cell in [0, 2] {
-        assert!(l.turned_line(&at(cell, 0, 1), None, true, 0).is_none());
-        assert!(l.turned_line(&at(cell, 0, 1), None, false, 0).is_none());
+        // Whether "xyz" wraps depends on the font: any next line is still its own.
+        for off in 0..=3 {
+            if let Some((next, _)) = l.turned_line(&at(cell, 0, off), None, true, 0) {
+                assert_eq!(next.path, Path(vec![1, 0, cell, 0]));
+            }
+        }
+        assert!(l.turned_line(&at(cell, 0, 3), None, true, 0).is_none());
+        assert!(l.turned_line(&at(cell, 0, 0), None, false, 0).is_none());
     }
 }
