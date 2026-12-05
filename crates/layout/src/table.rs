@@ -1063,10 +1063,11 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             if last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
             }
-            if c.vmerge == VMerge::Restart
-                && let Some(f) = c.fill
-            {
-                merge_fill.insert(c.g, f);
+            if c.vmerge == VMerge::Restart {
+                match c.fill {
+                    Some(f) => merge_fill.insert(c.g, f),
+                    None => merge_fill.remove(&c.g),
+                };
             }
             if !last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
                 merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
