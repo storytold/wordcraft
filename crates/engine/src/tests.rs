@@ -5683,6 +5683,55 @@ fn word_toc_control_with_the_field_end_after_the_entries_survives_update_and_sav
     }
 }
 
+/// A TOC imported as a range field whose end shares a paragraph with the text after it (a page
+/// break and the next text): Update Table keeps that text instead of deleting it with the old
+/// entries.
+#[test]
+fn update_table_keeps_the_text_after_the_field_end() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let body = [
+        p("TOC1", &format!("{begin}{}", t("Old\t1"))),
+        r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:br w:type="page"/></w:r><w:r><w:t>Between</w:t></w:r></w:p>"#.to_string(),
+        p("Heading1", &t("Overview")),
+    ]
+    .concat();
+    let styles = [style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""), style_xml("TOC1", "toc 1", "", "")].concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    run(&mut s, "references.updateToc", json!({}));
+    let updated = text(&s);
+    assert!(!updated.contains("Old"), "{updated}");
+    assert!(updated.contains("Overview\t"), "{updated}");
+    assert!(updated.contains("Between"), "{updated}");
+}
+
+/// The same with the field's end in the last entry's paragraph, styled as an entry: the text after
+/// the end survives two updates with a save and reopen after each, keeping the paragraph's direct
+/// alignment and indent.
+#[test]
+fn update_table_keeps_the_text_after_a_field_end_in_an_entry() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:br w:type="page"/></w:r><w:r><w:t>Between</w:t></w:r>"#;
+    let last = format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/><w:ind w:left="720"/><w:jc w:val="center"/></w:pPr>{}{end}</w:p>"#, t("Older\t1"));
+    let body = [p("TOC1", &format!("{begin}{}", t("Old\t1"))), last, p("Heading1", &t("Overview"))].concat();
+    let styles = [style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""), style_xml("TOC1", "toc 1", "", "")].concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    for round in 0..2 {
+        run(&mut s, "references.updateToc", json!({}));
+        s = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        let updated = text(&s);
+        assert!(!updated.contains("Old"), "round {round}: {updated}");
+        assert!(updated.contains("Overview\t"), "round {round}: {updated}");
+        assert!(updated.contains("Between"), "round {round}: {updated}");
+        let between = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.text.contains("Between")).unwrap();
+        assert_eq!(between.props.align, Some(wordcraft_doc::Align::Center), "round {round}");
+        assert_eq!(between.props.indent_left, Some(36.0), "round {round}");
+    }
+}
+
 /// A paragraph style `id` named `name`, based on Normal.
 fn style_xml(id: &str, name: &str, ppr: &str, rpr: &str) -> String {
     format!(
