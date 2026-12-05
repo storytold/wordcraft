@@ -70,6 +70,25 @@ fn conversion_font_notes_follow_the_output_format_and_pages() {
         std::fs::write(&input, serde_json::to_vec(&doc).unwrap()).unwrap();
         let stderr = convert(&input, &dir.join("used.png"), &[]);
         assert_eq!(stderr.lines().filter(|line| line.starts_with(&prefix)).count(), 1, "{stderr}");
+
+        // The two pages can share a single shaped paragraph. Its later font must still
+        // stay out of a first-page image's notices, but appear in the complete PDF.
+        let mut split = paragraph(&"Bundled line\n".repeat(16), "Source Sans 3");
+        split
+            .insert_text(split.len(), "Office family only on page two", &wordcraft_doc::CharProps { font: Some(font.into()), ..Default::default() })
+            .unwrap();
+        split.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(17.0));
+        let section = doc.last_section.clone();
+        doc.last_section.page_h = 240.0;
+        doc.last_section.margin_top = 24.0;
+        doc.last_section.margin_bottom = 24.0;
+        doc.body = vec![para_block(split)];
+        std::fs::write(&input, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let stderr = convert(&input, &dir.join("split.png"), &[]);
+        assert!(!stderr.contains(NOTE), "{stderr}");
+        let stderr = convert(&input, &dir.join("split.pdf"), &[]);
+        assert_eq!(stderr.lines().filter(|line| line.starts_with(&prefix)).count(), 1, "{stderr}");
+        doc.last_section = section;
     } else {
         assert!(notes.is_empty(), "{stderr}");
     }
