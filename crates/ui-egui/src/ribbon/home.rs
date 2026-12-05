@@ -1,4 +1,4 @@
-use craft::behavior::{IconId, keyed};
+use craft::behavior::{EditEvent, IconId, keyed};
 use craft::menu::{CommandRef, RibbonGroup, RibbonRow};
 use craft::theme::variant::Tone;
 use craft::theme::{Emphasis, Variant};
@@ -21,6 +21,27 @@ use serde_json::Value;
 
 use super::{Ui, WordApp, json};
 use crate::colors::{Remember, Target};
+
+/// Whether `edit` ended with a `Set` caused by a wheel over the box or Up/Down on the focused box,
+/// rather than an Enter commit or a list pick.
+fn stepped_in_box(ctx: &egui::Context, edit: &craft::ui::contract::EditResponse<String>) -> bool {
+    let is_set = edit
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EditEvent::Set { .. } => Some(true),
+            EditEvent::Commit { .. } => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    is_set
+        && ((edit.response.hovered() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. }))))
+            || (craft::ui::runtime::focus::has(ctx, edit.response.id)
+                && ctx.input(|i| {
+                    i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, pressed: true, .. }))
+                })))
+}
 
 /// A ribbon group titled `title`, with the Dialog Launcher `launcher` when it has one.
 fn ribbon_group(key: &'static str, title: &str, icon: &'static str, launcher: Option<&str>) -> RibbonGroup<'static> {
@@ -203,7 +224,13 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     painted_ibeam_over(ui, &out.edit.response);
                     if let Some(f) = out.picked {
                         let _ = app.run("format.font", json!({"name": f}));
-                        app.canvas.focus_page(ui.ctx());
+                        // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
+                        // Up, Down and the wheel step the font while keeping focus in the box (#9247).
+                        let held = ui.ctx().memory(|m| m.focused());
+                        if !stepped_in_box(ui.ctx(), &out.edit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), out.edit.response.id))
+                        {
+                            app.canvas.focus_page(ui.ctx());
+                        }
                     }
                     // Given, not bound: a bound local rebuilt from the engine each frame cancels the typed draft (#8921).
                     let size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
