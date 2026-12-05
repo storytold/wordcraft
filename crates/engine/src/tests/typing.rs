@@ -4812,3 +4812,34 @@ fn enter_in_a_drop_cap_paragraph_makes_a_normal_paragraph() {
         assert_eq!(second.drop_cap_font, None, "{position}");
     }
 }
+
+/// #6074, Word for Windows (build 16.0.20527): `a^b^c` + Space typed key by key, as the canvas
+/// sends each key to `equation.type` while an equation is edited, builds a^(b^c).
+#[test]
+fn stacked_scripts_typed_key_by_key_nest_to_the_right() {
+    use wordcraft_doc::InlineObject;
+    use wordcraft_doc::math::{MNode, ScriptKind, parse_linear};
+    let mut s = s();
+    run(&mut s, "insert.equation", json!({}));
+    for c in "a^b^c ".chars() {
+        run(&mut s, "equation.type", json!({"text": c.to_string()}));
+    }
+    let at = s.math.as_ref().expect("still editing the equation").at.clone();
+    let nodes = match s.doc.para_at(&at).and_then(|p| p.object_at(at.off)) {
+        Some(InlineObject::Equation { math, linear, .. }) => {
+            if math.nodes.is_empty() && !math.linear {
+                parse_linear(linear)
+            } else {
+                math.nodes.clone()
+            }
+        }
+        other => panic!("no equation at the caret: {other:?}"),
+    };
+    let [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }] = &nodes[..] else { panic!("{nodes:#?}") };
+    assert!(matches!(base.as_slice(), [MNode::Run(r)] if r.text == "a"), "{nodes:#?}");
+    assert!(
+        matches!(sup.as_slice(), [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }]
+            if matches!(base.as_slice(), [MNode::Run(r)] if r.text == "b") && matches!(sup.as_slice(), [MNode::Run(r)] if r.text == "c")),
+        "{nodes:#?}"
+    );
+}
