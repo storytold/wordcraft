@@ -133,8 +133,13 @@ fn run_and_style_emphasis_marks_survive_two_saves() {
     for (id, mark) in expected_styles {
         assert_eq!(doc.styles.get(id).and_then(|style| style.chr.emphasis), mark);
     }
-    assert_eq!(p.runs[4].props.emphasis, Some(EmphasisMark::None));
-    let expected_runs = [
+    let expected_run_marks = [
+        None,
+        None,
+        None,
+        None,
+        Some(EmphasisMark::None),
+        None,
         Some(EmphasisMark::Dot),
         Some(EmphasisMark::Comma),
         Some(EmphasisMark::Circle),
@@ -142,9 +147,7 @@ fn run_and_style_emphasis_marks_survive_two_saves() {
         Some(EmphasisMark::None),
         None,
     ];
-    for (run, mark) in p.runs.iter().skip(6).zip(expected_runs) {
-        assert_eq!(run.props.emphasis, mark);
-    }
+    assert_eq!(p.runs.iter().map(|run| run.props.emphasis).collect::<Vec<_>>(), expected_run_marks);
 
     for pass in 0..2 {
         let out = wordcraft_docx::write(&doc).unwrap();
@@ -160,13 +163,7 @@ fn run_and_style_emphasis_marks_survive_two_saves() {
             assert_eq!(doc.styles.get(id).and_then(|style| style.chr.emphasis), mark, "pass {pass}");
         }
         let p = doc.body.iter().find_map(|b| b.as_para()).unwrap();
-        for index in [0, 1, 2, 3, 5] {
-            assert_eq!(p.runs[index].props.emphasis, None, "pass {pass}: run {index}");
-        }
-        assert_eq!(p.runs[4].props.emphasis, Some(EmphasisMark::None), "pass {pass}: run 4",);
-        for (run, mark) in p.runs.iter().skip(6).zip(expected_runs) {
-            assert_eq!(run.props.emphasis, mark, "pass {pass}");
-        }
+        assert_eq!(p.runs.iter().map(|run| run.props.emphasis).collect::<Vec<_>>(), expected_run_marks, "pass {pass}");
     }
 }
 
