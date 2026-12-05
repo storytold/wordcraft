@@ -12,3 +12,4 @@ mod picture_then_typing;
 mod reproducible_pdf;
 mod strict;
 mod text_tracked;
+mod wrote_on_stdout;
