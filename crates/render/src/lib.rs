@@ -21,7 +21,7 @@ mod media;
 #[cfg(test)]
 use media::{CACHE_BYTES, MediaCache, OVERSIZED_GLYPHS_NOTED, cacheable, decode_pixmap_within, note_oversized_glyphs, shrink};
 pub use media::{decode_pixmap, decode_pixmap_fx, image_size, metafile_size};
-use media::{draw_page_picture, draw_vector, lock, pixmap_for, placed_for, premul_pixmap, vector_for};
+use media::{draw_page_picture, draw_vector, lock, pixmap_for, placed_for, premul_pixmap, vector_for, vectors};
 
 mod color_glyph;
 pub mod icon_lib;
@@ -876,8 +876,9 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     if !r.overlaps(*fr.visible) {
         return;
     }
-    if let Some(v) = vector_for(doc, media) {
-        let items = placed_for(doc, media, &v, &r, crop);
+    let vector_cache = vectors();
+    if let Some(v) = vector_for(vector_cache, doc, media) {
+        let items = placed_for(vector_cache, doc, media, &v, &r, crop);
         draw_vector(ctx, &v, &r, &items, *alpha, view);
         return;
     }

@@ -107,8 +107,10 @@ fn images() -> &'static Mutex<MediaCache<Decoded>> {
     C.get_or_init(|| Mutex::new(MediaCache::default()))
 }
 
-fn vectors() -> &'static Mutex<MediaCache<Option<Arc<Vector>>>> {
-    static C: std::sync::OnceLock<Mutex<MediaCache<Option<Arc<Vector>>>>> = std::sync::OnceLock::new();
+pub(crate) type VectorCache = Mutex<MediaCache<Option<Arc<Vector>>>>;
+
+pub(crate) fn vectors() -> &'static VectorCache {
+    static C: std::sync::OnceLock<VectorCache> = std::sync::OnceLock::new();
     C.get_or_init(|| Mutex::new(MediaCache::default()))
 }
 
@@ -224,7 +226,7 @@ impl Vector {
     /// The items placed into `r` (page points) with `crop`. A picture keeps its last placement, so a
     /// page drawn again with the picture in the same frame (an edit elsewhere on the page, another
     /// zoom, the next tile of a zoomed-in page) reuses it instead of rebuilding every path.
-    pub(crate) fn placed(&self, r: &kurbo::Rect, crop: &[f32; 4], reserve: impl FnOnce(usize) -> bool) -> Arc<Vec<PlacedItem>> {
+    fn placed(&self, r: &kurbo::Rect, crop: &[f32; 4], reserve: impl FnOnce(usize) -> bool) -> Arc<Vec<PlacedItem>> {
         let key = ([r.x0.to_bits(), r.y0.to_bits(), r.x1.to_bits(), r.y1.to_bits()], crop.map(f32::to_bits));
         let mut kept = lock(&self.placed);
         if let Some((_, items)) = kept.as_ref().filter(|(k, _)| *k == key) {
@@ -240,6 +242,7 @@ impl Vector {
 }
 
 /// Approximate memory of the items the placer actually returned, charging shared paths once.
+/// A borrowed BezPath exposes its elements but not its backing capacity.
 fn placed_bytes(items: &[PlacedItem]) -> usize {
     use std::mem::{size_of, size_of_val};
 
@@ -316,12 +319,12 @@ pub(crate) fn geometry_bytes(pic: &Picture) -> usize {
 
 /// The metafile picture for a media key. None when the bytes are not a metafile or do not parse, so
 /// the caller falls back to the raster path (and the grey box).
-pub(crate) fn vector_for(doc: &Document, key: &str) -> Option<Arc<Vector>> {
+pub(crate) fn vector_for(cache: &VectorCache, doc: &Document, key: &str) -> Option<Arc<Vector>> {
     let bytes = doc.media.get(key)?;
     if !craft_metafile::is_metafile(bytes) {
         return None;
     }
-    if let Some(v) = lock(vectors()).get(key, bytes) {
+    if let Some(v) = lock(cache).get(key, bytes) {
         return v;
     }
     let v = build_vector(bytes).map(Arc::new);
@@ -329,16 +332,23 @@ pub(crate) fn vector_for(doc: &Document, key: &str) -> Option<Arc<Vector>> {
         log::warn!("picture `{key}` is a metafile that could not be read");
     }
     let size = v.as_ref().map_or(0, |v| v.bytes());
-    lock(vectors()).insert(key, bytes, v.clone(), size);
+    lock(cache).insert(key, bytes, v.clone(), size);
     v
 }
 
 /// Place a cached vector and charge the retained placement to the same entry. If the combined
 /// result does not fit, the parsed vector stays reusable and the items live only for this draw.
-pub(crate) fn placed_for(doc: &Document, key: &str, vector: &Arc<Vector>, r: &kurbo::Rect, crop: &[f32; 4]) -> Arc<Vec<PlacedItem>> {
+pub(crate) fn placed_for(
+    cache: &VectorCache,
+    doc: &Document,
+    key: &str,
+    vector: &Arc<Vector>,
+    r: &kurbo::Rect,
+    crop: &[f32; 4],
+) -> Arc<Vec<PlacedItem>> {
     vector.placed(r, crop, |bytes| {
         let Some(src) = doc.media.get(key) else { return false };
-        let mut cache = lock(vectors());
+        let mut cache = lock(cache);
         if !cache.get(key, src).flatten().is_some_and(|cached| Arc::ptr_eq(&cached, vector)) {
             return false;
         }

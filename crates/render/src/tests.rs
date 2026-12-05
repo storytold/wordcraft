@@ -1156,11 +1156,11 @@ fn emf_with_1bpp_bitmap(w: i32, h: i32) -> Vec<u8> {
 fn a_metafile_with_a_huge_bitmap_is_parsed_once() {
     // 8000 x 5000 is 160 MB of RGBA, past the 128 MB cache, from a 5 MB file.
     let mut d = Document::new();
-    // A key of its own: the vector cache is global and tests running in threads share `image1.emf`.
     let key = "huge-parsed-once.emf";
     d.media.insert(key.to_string(), Arc::new(emf_with_1bpp_bitmap(8000, 5000)));
-    let first = vector_for(&d, key).expect("the metafile reads");
-    let again = vector_for(&d, key).expect("the metafile reads");
+    let cache = media::VectorCache::default();
+    let first = vector_for(&cache, &d, key).expect("the metafile reads");
+    let again = vector_for(&cache, &d, key).expect("the metafile reads");
     assert!(Arc::ptr_eq(&first, &again), "the second repaint reuses the parsed picture");
     assert!(first.bytes() <= CACHE_BYTES / 8, "{} bytes", first.bytes());
 }
@@ -1177,18 +1177,19 @@ fn huge_metafiles_do_not_push_a_small_one_out_of_the_cache() {
         // Distinct bytes per file (the width differs; 8000 x 5000 is the most pixels a metafile decodes), so each is its own cache entry.
         d.media.insert(k.clone(), Arc::new(emf_with_1bpp_bitmap(8000 - n as i32, 5000)));
     }
-    let small_first = vector_for(&d, small).expect("the small metafile reads");
+    let cache = media::VectorCache::default();
+    let small_first = vector_for(&cache, &d, small).expect("the small metafile reads");
     for round in 0..2 {
         for k in &huge {
-            assert!(vector_for(&d, k).is_some(), "round {round}");
+            assert!(vector_for(&cache, &d, k).is_some(), "round {round}");
         }
     }
-    let kept: Vec<_> = huge.iter().map(|k| vector_for(&d, k).unwrap()).collect();
-    let again: Vec<_> = huge.iter().map(|k| vector_for(&d, k).unwrap()).collect();
+    let kept: Vec<_> = huge.iter().map(|k| vector_for(&cache, &d, k).unwrap()).collect();
+    let again: Vec<_> = huge.iter().map(|k| vector_for(&cache, &d, k).unwrap()).collect();
     for (a, b) in kept.iter().zip(&again) {
         assert!(Arc::ptr_eq(a, b), "a huge metafile is parsed once while four are drawn together");
     }
-    assert!(Arc::ptr_eq(&small_first, &vector_for(&d, small).unwrap()), "the small metafile is still cached");
+    assert!(Arc::ptr_eq(&small_first, &vector_for(&cache, &d, small).unwrap()), "the small metafile is still cached");
 }
 
 /// Time of three repaints of a picture with a 160 MB bitmap:
@@ -1198,9 +1199,10 @@ fn huge_metafiles_do_not_push_a_small_one_out_of_the_cache() {
 fn huge_metafile_repaint_time() {
     let mut d = Document::new();
     let key = d.add_media(emf_with_1bpp_bitmap(8000, 5000), "emf");
+    let cache = media::VectorCache::default();
     for n in 1..=4 {
         let t = std::time::Instant::now();
-        assert!(vector_for(&d, &key).is_some());
+        assert!(vector_for(&cache, &d, &key).is_some());
         eprintln!("repaint {n}: vector_for {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     }
 }
@@ -1242,18 +1244,22 @@ fn placed_paths(items: &[PlacedItem]) -> Vec<BezPath> {
 /// or crop places it anew, and coming back to the first frame gives the first placement again.
 #[test]
 fn a_metafile_drawn_again_in_the_same_frame_reuses_its_placement() {
-    let v = media::build_vector(&emf_with_shapes(20)).expect("a picture");
+    let mut doc = Document::new();
+    let key = doc.add_media(emf_with_shapes(20), "emf");
+    let cache = media::VectorCache::default();
+    let v = vector_for(&cache, &doc, &key).expect("a picture");
+    let place = |rect, crop| placed_for(&cache, &doc, &key, &v, rect, crop);
     let (a, b) = (kurbo::Rect::new(10.0, 10.0, 80.0, 80.0), kurbo::Rect::new(10.0, 10.0, 45.0, 45.0));
     let (whole, cropped) = ([0.0; 4], [0.25, 0.0, 0.0, 0.0]);
-    let first = v.placed(&a, &whole, |_| true);
+    let first = place(&a, &whole);
     assert_eq!(placed_paths(&first).len(), 20);
-    assert!(Arc::ptr_eq(&first, &v.placed(&a, &whole, |_| true)), "the same frame and crop reuse the placement");
-    let smaller = v.placed(&b, &whole, |_| true);
+    assert!(Arc::ptr_eq(&first, &place(&a, &whole)), "the same frame and crop reuse the placement");
+    let smaller = place(&b, &whole);
     assert!(!Arc::ptr_eq(&first, &smaller));
     assert_ne!(placed_paths(&first), placed_paths(&smaller), "another frame is placed anew");
-    let cut = v.placed(&a, &cropped, |_| true);
+    let cut = place(&a, &cropped);
     assert_ne!(placed_paths(&first), placed_paths(&cut), "another crop is placed anew");
-    assert_eq!(placed_paths(&first), placed_paths(&v.placed(&a, &whole, |_| true)), "back in the first frame");
+    assert_eq!(placed_paths(&first), placed_paths(&place(&a, &whole)), "back in the first frame");
 }
 
 #[test]
@@ -1268,18 +1274,29 @@ fn a_detailed_metafile_is_charged_for_the_paths_that_are_placed() {
         emf.extend(&record);
     }
     emf.extend(emf_rec(14, &[0; 12]));
-    let vector = Arc::new(media::build_vector(&emf).expect("a detailed drawing"));
+    let mut doc = Document::new();
+    let key = doc.add_media(emf, "emf");
+    let cache = media::VectorCache::default();
+    let first = vector_for(&cache, &doc, &key).expect("a detailed drawing");
+    let parsed = lock(&cache).bytes;
     let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
-    let mut charged = 0;
-    let paths = vector.placed(&frame, &[0.0; 4], |bytes| {
-        charged = bytes;
-        true
-    });
+    let paths = placed_for(&cache, &doc, &key, &first, &frame, &[0.0; 4]);
     assert!(!paths.is_empty() && paths.len() < 5000, "only the placed part of the drawing is kept");
-    let src = Arc::new(emf);
-    let mut cache = MediaCache::default();
-    cache.insert("detailed.emf", &src, Arc::clone(&vector), vector.bytes() + charged);
-    assert!(cache.get("detailed.emf", &src).is_some(), "the drawing and its retained paths fit the cache");
+    let placed = lock(&cache).bytes;
+    let path_bytes: usize = paths
+        .iter()
+        .map(|item| match item {
+            PlacedItem::Path { path, .. } => std::mem::size_of_val(path.elements()),
+            _ => 0,
+        })
+        .sum();
+    assert!(path_bytes > 0 && placed >= parsed + path_bytes && placed <= CACHE_BYTES, "the cache charges for the retained paths");
+
+    let again = vector_for(&cache, &doc, &key).expect("the same detailed drawing");
+    assert!(Arc::ptr_eq(&first, &again), "a redraw reuses the parsed drawing");
+    let paths_again = placed_for(&cache, &doc, &key, &again, &frame, &[0.0; 4]);
+    assert!(Arc::ptr_eq(&paths, &paths_again), "a redraw reuses the placed paths");
+    assert_eq!(lock(&cache).bytes, placed, "a redraw does not charge for the same paths twice");
 }
 
 #[test]
@@ -1293,15 +1310,16 @@ fn the_metafile_placement_charge_counts_each_shared_region_once() {
             emf.extend(emf_rec(34, &le32(&[-1])));
         }
         emf.extend(emf_rec(14, &[0; 12]));
-        let vector = media::build_vector(&emf).expect("a clipped drawing");
+        let mut doc = Document::new();
+        let key = doc.add_media(emf, "emf");
+        let cache = media::VectorCache::default();
+        let vector = vector_for(&cache, &doc, &key).expect("a clipped drawing");
+        let parsed = lock(&cache).bytes;
         let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
-        let mut charged = 0;
-        let items = vector.placed(&frame, &[0.0; 4], |bytes| {
-            charged = bytes;
-            true
-        });
+        let items = placed_for(&cache, &doc, &key, &vector, &frame, &[0.0; 4]);
         assert_eq!(items.len(), 4);
-        charged
+        let placed = lock(&cache).bytes;
+        placed - parsed
     };
     let same = charge([10, 10, 10, 10]);
     let runs = charge([10, 10, 20, 20]);
