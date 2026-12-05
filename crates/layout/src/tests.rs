@@ -3654,6 +3654,67 @@ fn turned_lines(l: &DocLayout) -> &Placed {
     l.pages[0].items.iter().find(|it| matches!(it, Placed::Lines { path, .. } if path.0 == [1, 0, 1, 0])).unwrap()
 }
 
+#[test]
+fn a_nested_table_stays_upright_inside_a_turned_cell() {
+    for direction in [TextDirection::Up, TextDirection::Down] {
+        let mut doc = turned_table(direction, "Side label", Some(80.0));
+        let table = doc.table_mut(StoryRef::Body, &Path::top(1)).expect("outer table");
+        let mut inner = Table::new(1, 2, 100.0);
+        inner.rows[0].cells[0] = wordcraft_doc::Cell::with_text("left");
+        inner.rows[0].cells[1] = wordcraft_doc::Cell::with_text("right");
+        table.rows[0].cells[1].blocks.push(Arc::new(Block::Table(inner)));
+        let layout = lay(&doc);
+        let lines = |column| {
+            layout.pages[0]
+                .items
+                .iter()
+                .find_map(|it| match it {
+                    Placed::Lines { path, turn, x, y, .. } if path.0 == [1, 0, 1, 1, 0, column, 0] => Some((*turn, *x, *y)),
+                    _ => None,
+                })
+                .expect("nested cell text")
+        };
+        let (first_turn, first_x, first_y) = lines(0);
+        let (second_turn, second_x, second_y) = lines(1);
+        assert_eq!(first_turn, TextDirection::Horizontal);
+        assert_eq!(second_turn, TextDirection::Horizontal);
+        assert!(second_x > first_x && (second_y - first_y).abs() < 0.1);
+        assert!(matches!(turned_lines(&layout), Placed::Lines { turn, .. } if *turn == direction));
+    }
+}
+
+#[test]
+fn an_upright_nested_table_does_not_set_its_turned_cells_row_height() {
+    let mut doc = turned_table(TextDirection::Up, "", None);
+    let baseline = lay(&doc);
+    let table = doc.table_mut(StoryRef::Body, &Path::top(1)).expect("outer table");
+    let mut inner = Table::new(3, 2, 100.0);
+    inner.rows[2].cells[1] = wordcraft_doc::Cell::with_text("last nested cell");
+    table.rows[0].cells[1].blocks = vec![Arc::new(Block::Table(inner))];
+    let layout = lay(&doc);
+    let outer_cell = |layout: &DocLayout| {
+        layout.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { table, row: 0, cell: 1, rect, .. } if table.0 == [1] => Some(*rect),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let parent = outer_cell(&layout);
+    assert!((parent.h - outer_cell(&baseline).h).abs() < 0.1);
+    let last = layout.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Cell { table, row: 2, cell: 1, rect, .. } if table.0 == [1, 0, 1, 0] => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    assert!(last.bottom() > parent.bottom());
+}
+
 /// Table Layout › Text Direction (#226): turned cell text runs along the cell's height, the row
 /// grows to fit it, and caret, clicks and drawing follow the turn.
 #[test]
