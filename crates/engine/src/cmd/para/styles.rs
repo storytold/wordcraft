@@ -187,27 +187,69 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"id": id}))
 }
 
+struct EffCs<'a> {
+    bold: Option<bool>,
+    bold_cs: Option<bool>,
+    italic: Option<bool>,
+    italic_cs: Option<bool>,
+    font: Option<&'a str>,
+    font_cs: Option<&'a str>,
+    size: Option<f32>,
+    size_cs: Option<f32>,
+}
+
+/// Mirror Latin character properties onto their complex-script counterparts unless the style chain
+/// already carries a distinct complex-script override.
+fn mirror_cs_from_chain(styles: &wordcraft_doc::styles::StyleSheet, id: &str, c: &mut CharProps) {
+    let d = &styles.default_chr;
+    let mut eff = EffCs {
+        bold: d.bold,
+        bold_cs: d.bold_cs,
+        italic: d.italic,
+        italic_cs: d.italic_cs,
+        font: d.font.as_deref(),
+        font_cs: d.font_cs.as_deref(),
+        size: d.size,
+        size_cs: d.size_cs,
+    };
+    for st in styles.chain(id) {
+        eff.bold = st.chr.bold.or(eff.bold);
+        eff.bold_cs = st.chr.bold_cs.or(eff.bold_cs);
+        eff.italic = st.chr.italic.or(eff.italic);
+        eff.italic_cs = st.chr.italic_cs.or(eff.italic_cs);
+        eff.font = st.chr.font.as_deref().or(eff.font);
+        eff.font_cs = st.chr.font_cs.as_deref().or(eff.font_cs);
+        eff.size = st.chr.size.or(eff.size);
+        eff.size_cs = st.chr.size_cs.or(eff.size_cs);
+    }
+    if eff.bold_cs.filter(|&cs| Some(cs) != eff.bold).is_none() {
+        c.bold_cs = c.bold_cs.or(c.bold);
+    }
+    if eff.italic_cs.filter(|&cs| Some(cs) != eff.italic).is_none() {
+        c.italic_cs = c.italic_cs.or(c.italic);
+    }
+    if eff.font_cs.filter(|&cs| Some(cs) != eff.font).is_none() {
+        c.font_cs = c.font_cs.take().or_else(|| c.font.clone());
+    }
+    if eff.size_cs.filter(|&cs| Some(cs) != eff.size).is_none() {
+        c.size_cs = c.size_cs.or(c.size);
+    }
+}
+
 /// Modify a style's character and paragraph formatting, display name or next-paragraph style.
 pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let id = style_id(s, p::req_str(v, "style")?)?;
-    let chr: Option<CharProps> = v.get("chr").map(|c| serde_json::from_value(c.clone())).transpose().map_err(|e| CmdError::Params(e.to_string()))?;
+    let mut chr: Option<CharProps> =
+        v.get("chr").map(|c| serde_json::from_value(c.clone())).transpose().map_err(|e| CmdError::Params(e.to_string()))?;
     let para: Option<ParaProps> =
         v.get("para").map(|c| serde_json::from_value(c.clone())).transpose().map_err(|e| CmdError::Params(e.to_string()))?;
     let next = p::str(v, "next").map(str::to_string);
     let name = p::str(v, "name").map(str::to_string);
-    let d = &s.doc.styles.default_chr;
-    let (eff_b, eff_b_cs, eff_i, eff_i_cs) =
-        s.doc.styles.chain(&id).into_iter().fold((d.bold, d.bold_cs, d.italic, d.italic_cs), |(b, b_cs, i, i_cs), st| {
-            (st.chr.bold.or(b), st.chr.bold_cs.or(b_cs), st.chr.italic.or(i), st.chr.italic_cs.or(i_cs))
-        });
+    if let Some(c) = chr.as_mut() {
+        mirror_cs_from_chain(&s.doc.styles, &id, c);
+    }
     let st = Arc::make_mut(&mut s.doc.styles).get_mut(&id).ok_or_else(|| CmdError::Params("no such style".into()))?;
-    if let Some(mut c) = chr {
-        if eff_b_cs.filter(|&cs| Some(cs) != eff_b).is_none() {
-            c.bold_cs = c.bold_cs.or(c.bold);
-        }
-        if eff_i_cs.filter(|&cs| Some(cs) != eff_i).is_none() {
-            c.italic_cs = c.italic_cs.or(c.italic);
-        }
+    if let Some(c) = chr {
         st.chr.overlay(&c);
     }
     if let Some(pp) = para {

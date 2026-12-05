@@ -145,11 +145,16 @@ fn font_commands_override_inherited_complex_script_properties_explicitly() {
         assert_eq!((cs.size, cs.bold, cs.italic), (expected_size, false, false));
     }
     // The font dialog's command keeps formatting both scripts when given one value.
-    run(&mut s, "format.set", json!({"props": {"size": 10, "bold": true, "italic": true}}));
+    run(&mut s, "format.set", json!({"props": {"font": "TH SarabunIT๙", "size": 10, "bold": true, "italic": true}}));
     let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
     let c: &CharProps = p.props_of_char(0);
+    assert_eq!((c.font.as_deref(), c.font_cs.as_deref()), (Some("TH SarabunIT๙"), Some("TH SarabunIT๙")));
     assert_eq!((c.size_cs, c.bold_cs, c.italic_cs), (Some(10.0), Some(true), Some(true)));
     // Callers can still supply distinct values explicitly, including false.
+    run(&mut s, "format.set", json!({"props": {"font": "Aptos", "fontCs": "TH SarabunIT๙"}}));
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let c = p.props_of_char(0);
+    assert_eq!((c.font.as_deref(), c.font_cs.as_deref()), (Some("Aptos"), Some("TH SarabunIT๙")));
     run(&mut s, "format.set", json!({"props": {"size": 12, "sizeCs": 18, "bold": true, "boldCs": false, "italic": true, "italicCs": false}}));
     let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
     let c = p.props_of_char(0);
@@ -435,4 +440,68 @@ fn arabic_table_header_row_and_modified_styles_carry_complex_script_bold_and_ita
     run(&mut s, "styles.modify", json!({"style": "Normal", "chr": {"italic": true}}));
     let normal = s.doc.styles.get("Normal").unwrap();
     assert_eq!(normal.chr.italic_cs, None, "style keeps inheriting document default's distinct complex-script override");
+}
+
+#[test]
+fn modified_styles_and_table_styles_mirror_complex_script_font_and_size() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+
+    // Modifying a style's font and size mirrors onto font_cs/size_cs when no distinct override exists.
+    run(&mut s, "styles.modify", json!({"style": "Heading 1", "chr": {"font": "TH SarabunIT๙", "size": 16.0}}));
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_eq!(
+        (h1.chr.font.as_deref(), h1.chr.font_cs.as_deref(), h1.chr.size, h1.chr.size_cs),
+        (Some("TH SarabunIT๙"), Some("TH SarabunIT๙"), Some(16.0), Some(16.0))
+    );
+
+    // Explicit fontCs / sizeCs win over mirroring.
+    run(&mut s, "styles.modify", json!({"style": "Heading 1", "chr": {"font": "Georgia", "fontCs": "TH SarabunPSK", "size": 12.0, "sizeCs": 18.0}}));
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_eq!(
+        (h1.chr.font.as_deref(), h1.chr.font_cs.as_deref(), h1.chr.size, h1.chr.size_cs),
+        (Some("Georgia"), Some("TH SarabunPSK"), Some(12.0), Some(18.0))
+    );
+
+    // Omitting fontCs / sizeCs keeps an existing distinct complex-script override on the style.
+    run(&mut s, "styles.modify", json!({"style": "Heading 1", "chr": {"font": "Times New Roman", "size": 14.0}}));
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_eq!(
+        (h1.chr.font.as_deref(), h1.chr.font_cs.as_deref(), h1.chr.size, h1.chr.size_cs),
+        (Some("Times New Roman"), Some("TH SarabunPSK"), Some(14.0), Some(18.0)),
+        "omitted fontCs/sizeCs keeps a distinct complex-script override"
+    );
+
+    // Child style keeps inheriting parent's distinct complex-script font and size override.
+    run(&mut s, "styles.modify", json!({"style": "TOC Heading", "chr": {"font": "Calibri", "size": 13.0}}));
+    let toc = s.doc.styles.get("TOCHeading").unwrap();
+    assert_eq!((toc.chr.font_cs.as_deref(), toc.chr.size_cs), (None, None));
+
+    // Document default's distinct complex-script override is also preserved.
+    let styles = Arc::make_mut(&mut s.doc.styles);
+    styles.default_chr.font = Some("Calibri".into());
+    styles.default_chr.font_cs = Some("TH SarabunIT๙".into());
+    styles.default_chr.size = Some(11.0);
+    styles.default_chr.size_cs = Some(16.0);
+    run(&mut s, "styles.modify", json!({"style": "Normal", "chr": {"font": "Arial", "size": 12.0}}));
+    let normal = s.doc.styles.get("Normal").unwrap();
+    assert_eq!((normal.chr.font_cs.as_deref(), normal.chr.size_cs), (None, None));
+
+    // Table styles mirror font -> font_cs on set and clear both on null or empty string.
+    run(&mut s, "table.newStyle", json!({"name": "Thai Grid", "headerRow": {"font": "TH SarabunIT๙", "size": 16.0}}));
+    let id = s.doc.styles.find("Thai Grid").unwrap().id.clone();
+    let ts = s.doc.styles.table_style(&id).unwrap();
+    assert_eq!(
+        (ts.parts.header_chr.font.as_deref(), ts.parts.header_chr.font_cs.as_deref(), ts.parts.header_chr.size, ts.parts.header_chr.size_cs),
+        (Some("TH SarabunIT๙"), Some("TH SarabunIT๙"), Some(16.0), Some(16.0))
+    );
+    run(&mut s, "table.modifyStyle", json!({"style": "Thai Grid", "headerRow": {"font": "  TH SarabunPSK  "}}));
+    let ts = s.doc.styles.table_style(&id).unwrap();
+    assert_eq!((ts.parts.header_chr.font.as_deref(), ts.parts.header_chr.font_cs.as_deref()), (Some("TH SarabunPSK"), Some("TH SarabunPSK")));
+    run(&mut s, "table.modifyStyle", json!({"style": "Thai Grid", "headerRow": {"font": null}}));
+    let ts = s.doc.styles.table_style(&id).unwrap();
+    assert_eq!((ts.parts.header_chr.font.as_deref(), ts.parts.header_chr.font_cs.as_deref()), (None, None));
+    run(&mut s, "table.modifyStyle", json!({"style": "Thai Grid", "headerRow": {"font": "TH SarabunIT๙"}}));
+    run(&mut s, "table.modifyStyle", json!({"style": "Thai Grid", "headerRow": {"font": "   "}}));
+    let ts = s.doc.styles.table_style(&id).unwrap();
+    assert_eq!((ts.parts.header_chr.font.as_deref(), ts.parts.header_chr.font_cs.as_deref()), (None, None));
 }
