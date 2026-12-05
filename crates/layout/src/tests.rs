@@ -8593,12 +8593,12 @@ fn justified_line_with_non_left_tab_preserves_anchor_and_does_not_shrink() {
     // must keep its final edge at the stop rather than shrinking left of it.
     let right_text = "lead\tnnnn nnnn nnnn";
     let right_stop = 280.0;
-    let right_edge = 240.0;
+    let text_left = 240.0;
     let right_tabs = vec![TabStop { pos: right_stop, align: TabAlign::Right, leader: Default::default() }];
     let right_unconstrained = para(right_text, 0.0, right_tabs.clone());
     let full = right_unconstrained.last_section.text_width();
     let pl_right_unconstrained = first_pl(&right_unconstrained);
-    let pl_right = first_pl(&para(right_text, full - right_edge, right_tabs));
+    let pl_right = first_pl(&para(right_text, full - text_left, right_tabs));
     assert_eq!(pl_right.lines.len(), 1, "absorbed multiword run after right tab stays on line 0");
     assert!(
         (pl_right.x_of(0, right_text.len()).unwrap() - right_stop).abs() < 0.01,
@@ -20305,12 +20305,12 @@ fn a_floating_table_placed_by_an_offset_takes_its_indent_before_word_2013_only()
     assert!((text_x(15, Some(-5.4)) - (margin + 0.25 + 5.4)).abs() < 0.01, "mode 15, indent: {}", text_x(15, Some(-5.4)));
 }
 
-/// #8517: a floating right-to-left table placed by an offset has its left edge at the offset in
-/// every mode, whatever its first cell's margins, its indent or its left border (measured in
-/// Word for Windows: with `w:tblpX` 1 inch from the margin and cells of left 10 / right 2 pt,
-/// the leftmost cell's text is 10 pt in from 144 in modes 14 and 15, with or without a 36 pt
-/// indent or an 8 pt left border). A left-to-right one still moves out by its first cell's left
-/// margin before Word 2013.
+/// #8517: a floating right-to-left table placed by an offset has its left edge at the offset,
+/// whatever its first cell's margins, its indent or its left border (measured in Word for
+/// Windows: with `w:tblpX` 1 inch from the margin and cells of left 10 / right 2 pt, the leftmost
+/// cell's text is 10 pt in from 144 in modes 14 and 15, with or without a 36 pt indent or an 8 pt
+/// left border). From Word 2013 it is 0.72 pt further right without that border (#8949). A
+/// left-to-right one still moves out by its first cell's left margin before Word 2013.
 #[test]
 fn a_floating_right_to_left_table_has_its_edge_at_its_offset() {
     crate::test_fonts();
@@ -20319,6 +20319,7 @@ fn a_floating_right_to_left_table_has_its_edge_at_its_offset() {
     let left_edge = |mode: u32, rtl: bool, indent: Option<f32>, border: bool| {
         let mut t = Table::new(1, 2, 300.0);
         t.props.fixed = true;
+        t.props.style = None;
         t.props.bidi_visual = rtl;
         t.props.indent = indent;
         t.props.cell_margins = Some([0.0, 10.0, 0.0, 2.0]);
@@ -20346,11 +20347,136 @@ fn a_floating_right_to_left_table_has_its_edge_at_its_offset() {
         for indent in [None, Some(36.0)] {
             for border in [false, true] {
                 let x = left_edge(mode, true, indent, border);
-                assert!((x - offset).abs() < 0.01, "mode {mode}, indent {indent:?}, border {border}: {x}");
+                let want = if mode >= 15 && !border { offset + 0.72 } else { offset };
+                assert!((x - want).abs() < 0.01, "mode {mode}, indent {indent:?}, border {border}: {x}");
             }
         }
     }
     assert!((left_edge(14, false, None, false) - (offset - 10.0)).abs() < 0.01, "left to right, mode 14");
+}
+
+/// #8949: from Word 2013, Word moves a floating right-to-left table by the `w:left` borders of
+/// its first row's first and last cells (as XML names them). It moves it out by half the last
+/// cell's and in by 0.72 pt when the first cell has none. Measured in Word for Windows with
+/// `w:tblpX` 1 inch from the margin and 5.4 pt cell margins, the leftmost cell's text starts at:
+/// - 150.14 with no borders, 0.72 pt in;
+/// - 149.42 with a table `w:left` border of any width, at the offset;
+/// - 149.06 with a 2 pt `w:insideV` (or the second cell's `w:left`), 0.72 in and 1.08 out;
+/// - 148.34 with both, 1.08 out;
+/// - 148.34 for a single cell with a 2 pt `w:left`.
+///
+/// A table `w:right` border, the first cell's `w:right` and a second row's borders don't move it.
+/// Before Word 2013 none of these move it.
+#[test]
+fn a_floating_right_to_left_table_moves_by_its_first_rows_left_borders_from_word_2013() {
+    crate::test_fonts();
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::TableFloat;
+    let left_edge = |mode: u32, cols: usize, borders: Borders, first_cell_right: bool, second_row: bool| {
+        let mut t = Table::new(if second_row { 2 } else { 1 }, cols, 300.0);
+        t.props.fixed = true;
+        t.props.style = None;
+        t.props.bidi_visual = true;
+        t.props.cell_margins = Some([0.0, 5.4, 0.0, 5.4]);
+        t.props.borders = Some(borders);
+        t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, x: 72.0, ..Default::default() });
+        if first_cell_right {
+            t.rows[0].cells[0].props.borders = Some(Borders { right: Some(Border::single(2.0)), ..Default::default() });
+        }
+        if second_row {
+            t.rows[1].cells[cols - 1].props.borders = Some(Borders { left: Some(Border::single(6.0)), ..Default::default() });
+        }
+        for row in &mut t.rows {
+            for c in &mut row.cells {
+                c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
+            }
+        }
+        let mut d = Document::from_text("Below");
+        d.settings.compat_mode = mode;
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        lay(&d).pages[0]
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Placed::Cell { rect, .. } => Some(rect.x),
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
+    let offset = 72.0 + 72.0;
+    let left = Some(Border::single(2.0));
+    let none = Borders::default();
+    let outer = Borders { left, ..Default::default() };
+    let inner = Borders { inside_v: left, ..Default::default() };
+    let both = Borders { left, inside_v: left, ..Default::default() };
+    let right = Borders { right: left, ..Default::default() };
+    let cases = [
+        ("none", 2, none, false, false, 0.72),
+        ("outer", 2, outer, false, false, 0.0),
+        ("inner", 2, inner, false, false, 0.72 - 1.0),
+        ("both", 2, both, false, false, -1.0),
+        ("one cell", 1, outer, false, false, -1.0),
+        ("three, inner", 3, inner, false, false, 0.72 - 1.0),
+        ("table right", 2, right, false, false, 0.72),
+        ("first cell right", 2, none, true, false, 0.72),
+        ("second row", 2, none, false, true, 0.72),
+    ];
+    for (name, cols, borders, first_cell_right, second_row, shift) in cases {
+        let x = left_edge(15, cols, borders, first_cell_right, second_row);
+        assert!((x - (offset + shift)).abs() < 0.01, "mode 15, {name}: {x}");
+        let x = left_edge(14, cols, borders, first_cell_right, second_row);
+        assert!((x - offset).abs() < 0.01, "mode 14, {name}: {x}");
+    }
+}
+
+/// #8949: from Word 2013, an inline right-to-left table moves in from the right margin by half
+/// its first row's first cell's `w:left` border and half its last cell's (measured in Word for
+/// Windows on A4 with 5.4 pt cell margins and a 300 pt table: the leftmost cell's text starts
+/// at 228.77 without borders, 227.69 with a 2 pt table `w:left` or `w:insideV`, 226.73 with
+/// both, 225.77 with a 6 pt `w:insideV`). A left-to-right table doesn't move by its inside
+/// borders, and neither does a table before Word 2013.
+#[test]
+fn an_inline_right_to_left_table_moves_in_by_half_its_last_cells_left_border_from_word_2013() {
+    crate::test_fonts();
+    let text_left = |mode: u32, rtl: bool, borders: Borders| {
+        let mut t = Table::new(1, 2, 300.0);
+        t.props.fixed = true;
+        t.props.style = None;
+        t.props.bidi_visual = rtl;
+        t.props.cell_margins = Some([0.0, 5.4, 0.0, 5.4]);
+        t.props.borders = Some(borders);
+        for c in &mut t.rows[0].cells {
+            c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
+        }
+        let mut d = Document::from_text("Below");
+        d.settings.compat_mode = mode;
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        lay(&d).pages[0]
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Placed::Cell { rect, .. } => Some(rect.x),
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
+    let b = |w: f32| Some(Border::single(w));
+    let none = Borders::default();
+    let base = text_left(15, true, none);
+    let cases = [
+        ("left", Borders { left: b(2.0), ..Default::default() }, 1.0),
+        ("inside", Borders { inside_v: b(2.0), ..Default::default() }, 1.0),
+        ("both", Borders { left: b(2.0), inside_v: b(2.0), ..Default::default() }, 2.0),
+        ("inside 6", Borders { inside_v: b(6.0), ..Default::default() }, 3.0),
+        ("right", Borders { right: b(2.0), ..Default::default() }, 0.0),
+    ];
+    for (name, borders, shift) in cases {
+        let x = text_left(15, true, borders);
+        assert!((x - (base - shift)).abs() < 0.01, "mode 15, {name}: {x} vs {base}");
+        assert!((text_left(14, true, borders) - text_left(14, true, none)).abs() < 0.01, "mode 14, {name}");
+    }
+    let inside = Borders { inside_v: b(6.0), ..Default::default() };
+    assert!((text_left(15, false, inside) - text_left(15, false, none)).abs() < 0.01, "left to right");
 }
 
 /// From Word 2013 a table moves in by half its first cell's left border, and a first row's
