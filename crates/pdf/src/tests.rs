@@ -2692,7 +2692,7 @@ fn decomposed_sara_am_splits_into_base_nikhahit_and_sara_aa() {
     let glyphs = [(1, 0.0, 0.0), (2, 5.0, 0.0), (3, 10.0, 0.0)];
     let ranges = [0..6, 0..6, 0..6];
     let rev: std::collections::HashMap<u32, char> = [(1, 'น'), (2, '\u{0E4D}'), (3, '\u{0E32}')].into_iter().collect();
-    let (split_text, parts, actual) = split_clusters_with_actual(text, &glyphs, &ranges, &rev);
+    let (split_text, parts, actual) = split_clusters_with_actual(text, &glyphs, &ranges, &rev, true);
     assert_eq!(split_text, "น\u{0E4D}\u{0E32}");
     assert_eq!(parts, [0..3, 3..6, 6..9]);
     assert_eq!(actual, [(3..9, "\u{0E33}")]);
@@ -2701,7 +2701,7 @@ fn decomposed_sara_am_splits_into_base_nikhahit_and_sara_aa() {
     let lao_glyphs = [(1, 0.0, 0.0), (2, 4.0, 0.0), (3, 4.0, 0.0), (4, 8.0, 0.0)];
     let lao_ranges = [0..9, 0..9, 0..9, 0..9];
     let lao_rev: std::collections::HashMap<u32, char> = [(1, 'ນ'), (2, '\u{0ECD}'), (3, '\u{0EC9}'), (4, '\u{0EB2}')].into_iter().collect();
-    let (lao_split, lao_parts, lao_actual) = split_clusters_with_actual(lao_text, &lao_glyphs, &lao_ranges, &lao_rev);
+    let (lao_split, lao_parts, lao_actual) = split_clusters_with_actual(lao_text, &lao_glyphs, &lao_ranges, &lao_rev, true);
     assert_eq!(lao_split, "ນ\u{0EC9}\u{0ECD}\u{0EB2}");
     assert_eq!(lao_parts, [0..3, 6..9, 3..6, 9..12]);
     assert_eq!(lao_actual, [(6..12, "\u{0EB3}")]);
