@@ -824,6 +824,26 @@ fn picture_border_pixel_dots_are_drawn_again_when_the_picture_is_squashed() {
     assert!((wide - tall).abs() <= pixel + 0.001, "the dot is {wide} pt wide and {tall} pt tall on the page");
 }
 
+/// #9231: a style that grows the bitmap is measured against for a band in the older pixels too:
+/// the band keeps its own pixels, and the weight it is thick on the page is its share of the
+/// drawn bitmap, the style and both bands included.
+#[test]
+fn picture_border_pixel_width_follows_the_bitmap_a_style_grew() {
+    let data = super::super::insert::base64_encode(&png(400, 200));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 100.0})).unwrap();
+    s.run("picture.style", &json!({"style": "thickFrame"})).unwrap();
+    s.run("picture.border", &json!({"width": 4})).unwrap();
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { w, .. } = o else { panic!("a picture") };
+    let img = picture_bitmap(&s);
+    assert_eq!(band_px(&s), (4.0, 4.0), "the band keeps its own pixels");
+    let weight = super::selected_border(&s).expect("a border").weight;
+    let on_page = 4.0 * w / img.width() as f32;
+    assert!((weight - on_page).abs() < 0.01, "the weight is the band's thickness on the page: {weight} pt and {on_page} pt");
+}
+
 /// #9231: a crop that changes the size draws the border again, and the command returns the
 /// picture as it is afterwards.
 #[test]
