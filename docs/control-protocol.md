@@ -216,8 +216,9 @@ not activate the native window.
 `ui.capsLock`, `ui.drop` and `ui.focus` defer their successful replies (`"result": null`). The current app
 can send a deferred reply during the final input pass, before the UI has applied that pass.
 `ui.clickText` replies at once with the window point it clicks (`"screen": [x, y]`), before
-the click is processed. `ui.type` sent after it is queued behind the click, but other requests,
-such as `ui.inspect` or `engine.execute`, can run before the click lands. `ui.click` with
+the click is processed. A later `ui.type` is queued behind the click only when both requests
+target the same viewport; changing the active window can route them to separate queues. Other
+requests, such as `ui.inspect` or `engine.execute`, can run before the click lands. `ui.click` with
 `"coordinates": "document"` and the same `page`, `x` and `y` clicks the same point and defers
 its reply. Check that the resulting document or widget state is the one expected before
 continuing with an operation that depends on it; do not replay an edit merely because its
