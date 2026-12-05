@@ -1245,15 +1245,69 @@ fn a_metafile_drawn_again_in_the_same_frame_reuses_its_placement() {
     let v = media::build_vector(&emf_with_shapes(20)).expect("a picture");
     let (a, b) = (kurbo::Rect::new(10.0, 10.0, 80.0, 80.0), kurbo::Rect::new(10.0, 10.0, 45.0, 45.0));
     let (whole, cropped) = ([0.0; 4], [0.25, 0.0, 0.0, 0.0]);
-    let first = v.placed(&a, &whole);
+    let first = v.placed(&a, &whole, |_| true);
     assert_eq!(placed_paths(&first).len(), 20);
-    assert!(Arc::ptr_eq(&first, &v.placed(&a, &whole)), "the same frame and crop reuse the placement");
-    let smaller = v.placed(&b, &whole);
+    assert!(Arc::ptr_eq(&first, &v.placed(&a, &whole, |_| true)), "the same frame and crop reuse the placement");
+    let smaller = v.placed(&b, &whole, |_| true);
     assert!(!Arc::ptr_eq(&first, &smaller));
     assert_ne!(placed_paths(&first), placed_paths(&smaller), "another frame is placed anew");
-    let cut = v.placed(&a, &cropped);
+    let cut = v.placed(&a, &cropped, |_| true);
     assert_ne!(placed_paths(&first), placed_paths(&cut), "another crop is placed anew");
-    assert_eq!(placed_paths(&first), placed_paths(&v.placed(&a, &whole)), "back in the first frame");
+    assert_eq!(placed_paths(&first), placed_paths(&v.placed(&a, &whole, |_| true)), "back in the first frame");
+}
+
+#[test]
+fn a_detailed_metafile_is_charged_for_the_paths_that_are_placed() {
+    let mut emf = red_right_half_emf()[..88].to_vec();
+    let mut polyline = le32(&[0, 0, 100, 100, 500]);
+    for i in 0..500 {
+        polyline.extend(le32(&[i % 100, i % 99]));
+    }
+    let record = emf_rec(4, &polyline);
+    for _ in 0..5000 {
+        emf.extend(&record);
+    }
+    emf.extend(emf_rec(14, &[0; 12]));
+    let vector = Arc::new(media::build_vector(&emf).expect("a detailed drawing"));
+    let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut charged = 0;
+    let paths = vector.placed(&frame, &[0.0; 4], |bytes| {
+        charged = bytes;
+        true
+    });
+    assert!(!paths.is_empty() && paths.len() < 5000, "only the placed part of the drawing is kept");
+    let src = Arc::new(emf);
+    let mut cache = MediaCache::default();
+    cache.insert("detailed.emf", &src, Arc::clone(&vector), vector.bytes() + charged);
+    assert!(cache.get("detailed.emf", &src).is_some(), "the drawing and its retained paths fit the cache");
+}
+
+#[test]
+fn the_metafile_placement_charge_counts_each_shared_region_once() {
+    let charge = |lefts: [i32; 4]| {
+        let mut emf = red_right_half_emf()[..88].to_vec();
+        for left in lefts {
+            emf.extend(emf_rec(33, &[]));
+            emf.extend(emf_rec(30, &le32(&[left, 0, 100, 100])));
+            emf.extend(emf_rec(43, &le32(&[0, 0, 100, 100])));
+            emf.extend(emf_rec(34, &le32(&[-1])));
+        }
+        emf.extend(emf_rec(14, &[0; 12]));
+        let vector = media::build_vector(&emf).expect("a clipped drawing");
+        let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut charged = 0;
+        let items = vector.placed(&frame, &[0.0; 4], |bytes| {
+            charged = bytes;
+            true
+        });
+        assert_eq!(items.len(), 4);
+        charged
+    };
+    let same = charge([10, 10, 10, 10]);
+    let runs = charge([10, 10, 20, 20]);
+    let alternating = charge([10, 20, 10, 20]);
+    assert!(runs > same);
+    assert_eq!(alternating - runs, 2 * (runs - same));
 }
 
 /// Time of drawing a page with a metafile of 1,000, 10,000 and 100,000 shapes again (as after an

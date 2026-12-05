@@ -1,7 +1,7 @@
 use wordcraft_geom::picture::Refusal;
 
 use super::{Affine, Arc, Document, FontDb, HashMap, Item, Mutex, Page, Picture, Pixmap, PlacedItem, RenderContext, Seg, Shape, Weak, kurbo, peniko};
-use craft_metafile::{ClipPath, Tile};
+use craft_metafile::{ClipPath, PlacedClip, Tile};
 use std::collections::HashSet;
 
 /// Upper bound on the bytes the two decoded-media caches keep together (about 256 MB), half each;
@@ -209,49 +209,61 @@ pub(crate) struct Vector {
     pixmaps: Vec<Option<Arc<Pixmap>>>,
     averages: Vec<[u8; 4]>,
     placed: Mutex<Option<(PlacedKey, Arc<Vec<PlacedItem>>)>>,
+    bytes: usize,
 }
 
 /// The frame (page points) and crop a picture was placed for, by their bits.
 type PlacedKey = ([u64; 4], [u32; 4]);
 
 impl Vector {
-    /// Approximate memory held: pixels (a tile shared by several fills once), path segments, the
-    /// per-item bookkeeping and the placed items kept for drawing.
+    /// Approximate memory of the parsed vector and its decoded pixels, without its placement.
     pub(crate) fn bytes(&self) -> usize {
-        let mut seen: HashSet<*const Pixmap> = HashSet::new();
-        let px: usize = self.pixmaps.iter().flatten().filter(|p| seen.insert(Arc::as_ptr(p))).map(|p| bitmap_bytes(p)).sum();
-        px.saturating_add(self.averages.capacity() * 4).saturating_add(geometry_bytes(&self.pic)).saturating_add(placed_bytes(&self.pic))
+        self.bytes
     }
 
     /// The items placed into `r` (page points) with `crop`. A picture keeps its last placement, so a
     /// page drawn again with the picture in the same frame (an edit elsewhere on the page, another
     /// zoom, the next tile of a zoomed-in page) reuses it instead of rebuilding every path.
-    pub(crate) fn placed(&self, r: &kurbo::Rect, crop: &[f32; 4]) -> Arc<Vec<PlacedItem>> {
+    pub(crate) fn placed(&self, r: &kurbo::Rect, crop: &[f32; 4], reserve: impl FnOnce(usize) -> bool) -> Arc<Vec<PlacedItem>> {
         let key = ([r.x0.to_bits(), r.y0.to_bits(), r.x1.to_bits(), r.y1.to_bits()], crop.map(f32::to_bits));
-        let kept = lock(&self.placed).as_ref().filter(|(k, _)| *k == key).map(|(_, items)| Arc::clone(items));
-        if let Some(items) = kept {
-            return items;
+        let mut kept = lock(&self.placed);
+        if let Some((_, items)) = kept.as_ref().filter(|(k, _)| *k == key) {
+            return Arc::clone(items);
         }
-        let items = Arc::new(self.pic.place(*r, wordcraft_layout::crop_sides(*crop)));
-        *lock(&self.placed) = Some((key, Arc::clone(&items)));
+        let mut items = self.pic.place(*r, wordcraft_layout::crop_sides(*crop));
+        items.shrink_to_fit();
+        let bytes = placed_bytes(&items);
+        let items = Arc::new(items);
+        *kept = reserve(bytes).then(|| (key, Arc::clone(&items)));
         items
     }
 }
 
-/// Approximate memory of a picture's placed items (kept by [`Vector::placed`]): one placed item per
-/// item, each path and pattern segment as a path element, and each clip path once.
-pub(crate) fn placed_bytes(pic: &Picture) -> usize {
-    let el = std::mem::size_of::<kurbo::PathEl>();
-    let mut clip_paths: HashSet<*const ClipPath> = HashSet::new();
-    let mut total = 0usize;
-    for it in &pic.items {
-        let (segs, clips): (usize, &[Arc<ClipPath>]) = match it {
-            Item::Path { segs, clips, .. } | Item::Pattern { segs, clips, .. } => (segs.len(), clips),
-            Item::Bitmap { clips, .. } => (0, clips),
-            Item::Text(t) => (0, &t.clips),
+/// Approximate memory of the items the placer actually returned, charging shared paths once.
+fn placed_bytes(items: &[PlacedItem]) -> usize {
+    use std::mem::{size_of, size_of_val};
+
+    let arc_header = 2 * size_of::<usize>();
+    let mut regions = HashSet::new();
+    let mut clip_paths = HashSet::new();
+    let mut total = size_of_val(items) + size_of::<Vec<PlacedItem>>() + arc_header;
+    for it in items {
+        let (own, region, clips) = match it {
+            PlacedItem::Path { path, line, region, clips, .. } => {
+                (size_of_val(path.elements()) + line.dash.capacity() * size_of::<f32>(), region, clips)
+            }
+            PlacedItem::Pattern { path, region, clips, .. } => (size_of_val(path.elements()), region, clips),
+            PlacedItem::Bitmap { region, clips, .. } | PlacedItem::Text { region, clips, .. } => (0, region, clips),
         };
-        let clip_els: usize = clips.iter().filter(|c| clip_paths.insert(Arc::as_ptr(c))).map(|c| c.segs.len()).sum();
-        total = total.saturating_add(std::mem::size_of::<PlacedItem>()).saturating_add(segs.saturating_add(clip_els).saturating_mul(el));
+        total += own + clips.capacity() * size_of::<Arc<PlacedClip>>();
+        if let Some(region) = region
+            && regions.insert(Arc::as_ptr(region))
+        {
+            total += size_of::<kurbo::BezPath>() + arc_header + size_of_val(region.elements());
+        }
+        for clip in clips.iter().filter(|c| clip_paths.insert(Arc::as_ptr(c))) {
+            total += size_of::<PlacedClip>() + arc_header + size_of_val(clip.path.elements());
+        }
     }
     total
 }
@@ -321,6 +333,22 @@ pub(crate) fn vector_for(doc: &Document, key: &str) -> Option<Arc<Vector>> {
     v
 }
 
+/// Place a cached vector and charge the retained placement to the same entry. If the combined
+/// result does not fit, the parsed vector stays reusable and the items live only for this draw.
+pub(crate) fn placed_for(doc: &Document, key: &str, vector: &Arc<Vector>, r: &kurbo::Rect, crop: &[f32; 4]) -> Arc<Vec<PlacedItem>> {
+    vector.placed(r, crop, |bytes| {
+        let Some(src) = doc.media.get(key) else { return false };
+        let mut cache = lock(vectors());
+        if !cache.get(key, src).flatten().is_some_and(|cached| Arc::ptr_eq(&cached, vector)) {
+            return false;
+        }
+        let total = vector.bytes().saturating_add(bytes);
+        let fits = total <= CACHE_BYTES;
+        cache.insert(key, src, Some(Arc::clone(vector)), if fits { total } else { vector.bytes() });
+        fits
+    })
+}
+
 /// Parses a metafile and decodes its bitmaps and pattern tiles. None when the picture has no
 /// usable size.
 pub(crate) fn build_vector(bytes: &[u8]) -> Option<Vector> {
@@ -358,9 +386,11 @@ pub(crate) fn build_vector(bytes: &[u8]) -> Option<Vector> {
             averages.push([0; 4]);
         }
     }
-    let bitmaps = fit_cache(bitmaps, geometry_bytes(&pic).saturating_add(placed_bytes(&pic)).saturating_add(tile_bytes));
+    let fixed = geometry_bytes(&pic).saturating_add(tile_bytes).saturating_add(averages.capacity() * 4);
+    let bitmaps = fit_cache(bitmaps, fixed);
+    let bytes = bitmaps.iter().flatten().map(bitmap_bytes).fold(fixed, usize::saturating_add);
     let pixmaps = bitmaps.into_iter().zip(patterns).map(|(b, t)| b.map(Arc::new).or(t)).collect();
-    Some(Vector { pic, pixmaps, averages, placed: Mutex::new(None) })
+    Some(Vector { pic, pixmaps, averages, placed: Mutex::new(None), bytes })
 }
 
 /// The bitmaps of a metafile at a size its whole picture is kept in the cache. When geometry and
@@ -409,7 +439,7 @@ const MIN_TILE_PX: f64 = 1.5;
 /// pattern fills tiled, each item inside its clip region and clip paths, all clipped to `r` and
 /// faded by `alpha`. Strokes take the pen's caps, joins and dashes and are at least one device
 /// pixel wide, so cosmetic (width 0) pens show as hairlines at any zoom.
-pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, crop: &[f32; 4], alpha: f32, view: Affine) {
+pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, items: &[PlacedItem], alpha: f32, view: Affine) {
     ctx.set_transform(view);
     let alpha = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
     let faded = alpha < 1.0;
@@ -418,7 +448,7 @@ pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, 
     }
     ctx.push_clip_layer(&r.to_path(0.1));
     let pixel = device_pixel(view);
-    for it in v.placed(r, crop).iter() {
+    for it in items {
         match it {
             PlacedItem::Path { path, fill, stroke, line, even_odd, region, clips } => clipped(ctx, region.as_deref(), clips, |ctx| {
                 if let Some(f) = fill {
