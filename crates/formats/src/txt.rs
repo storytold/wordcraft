@@ -94,7 +94,12 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                     }
                     None => lists.reset(),
                 }
-                line.push_str(&p.shown_text().replace('\n', "\r\n").replace(['\u{000C}', '\u{000E}'], ""));
+                let text = p.shown_text();
+                if depth == 0 {
+                    line.push_str(&text.replace('\n', "\r\n").replace(['\u{000C}', '\u{000E}'], ""));
+                } else {
+                    line.push_str(&text.replace('\u{000C}', ""));
+                }
                 out.push(line);
             }
             FBlock::Table(t) => {
@@ -108,8 +113,8 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                         } else {
                             let mut v = Vec::new();
                             blocks_text(&c.blocks, &mut v, &mut ListCounter::default(), depth + 1);
-                            let text = v.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
-                            cells.push(text);
+                            // Flatten breaks and tabs inside a field without changing its spacing.
+                            cells.push(v.join(" ").replace("\r\n", " ").replace(['\t', '\r', '\n', '\u{000B}', '\u{000E}'], " "));
                         }
                         for _ in 1..c.colspan.clamp(1, 63) {
                             cells.push(String::new());
@@ -138,7 +143,7 @@ pub fn export(doc: &Document) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::model::{Cell, Fmt, Para};
-    use wordcraft_doc::StoryRef;
+    use wordcraft_doc::{Block, CharProps, Paragraph, StoryRef, Table, para_block};
 
     #[test]
     fn test_utf32_bom_decode_and_sniffing() {
@@ -171,11 +176,24 @@ mod tests {
     }
 
     #[test]
+    fn test_txt_export_preserves_spaces_inside_table_cells() {
+        let paragraph = |text| para_block(Paragraph::with_text(text, CharProps::default()));
+        let mut table = Table::new(2, 2, 200.0);
+        table.rows[0].cells[0].blocks = vec![paragraph("  A\u{00A0}B  C\tD\nE\u{000E}F"), paragraph("G\u{2009}H  ")];
+        table.rows[0].cells[1].blocks = vec![paragraph("Right")];
+        table.rows[1].cells[1].blocks = vec![paragraph("Last")];
+        let mut doc = Document::new();
+        doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+
+        assert_eq!(export(&doc), "  A\u{00A0}B  C D E F G\u{2009}H  \tRight\r\n\tLast".as_bytes());
+    }
+
+    #[test]
     fn test_table_export_colspan_covered_and_newline_cleaning() {
         let mut t = crate::model::FTable::default();
         let mut c1 = Cell { colspan: 2, ..Default::default() };
         let mut p1 = Para::default();
-        p1.push_text("Merged\nHeader\tItem", &Fmt::default());
+        p1.push_text("Merged\r\nHeader\tItem\rWith\u{000B}Breaks", &Fmt::default());
         c1.blocks.push(FBlock::Para(p1));
 
         let mut c2 = Cell::default();
@@ -203,8 +221,8 @@ mod tests {
         blocks_text(&blocks, &mut out, &mut ListCounter::default(), 0);
 
         assert_eq!(out.len(), 2);
-        // Row 1: Merged Header Item (colspan 2) -> "Merged Header Item\t\tCol 3"
-        assert_eq!(out[0], "Merged Header Item\t\tCol 3");
+        // The second field pads the two-column span of the first cell.
+        assert_eq!(out[0], "Merged Header Item With Breaks\t\tCol 3");
         // Row 2: Covered cell is empty -> "\tRow 2 Col 2\tRow 2 Col 3"
         assert_eq!(out[1], "\tRow 2 Col 2\tRow 2 Col 3");
     }
