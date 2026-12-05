@@ -79,3 +79,21 @@ fn dir_resets_leftover_state() {
     assert!(!d.join("second.png").exists(), "a stale second.png survived dir()");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[cfg(unix)]
+#[test]
+fn wrote_confirmation_escapes_newlines_and_control_chars_in_paths() {
+    let d = dir("escape");
+    let out = d.join("evil\nline\x1b.docx");
+    let run = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"))
+        .args(["run", "--template", "blank", "--cmd", r#"text.insert={"text":"x"}"#, "--save"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+    assert!(run.status.success(), "status {:?}, stderr: {stderr}", run.status);
+    assert!(out.is_file(), "{} was not written", out.display());
+    let expected = format!("wrote {}/evil\\nline\\u{{1b}}.docx", d.display());
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec![expected.as_str()]);
+    let _ = std::fs::remove_dir_all(&d);
+}
