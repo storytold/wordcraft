@@ -466,6 +466,45 @@ mod comment_wrapping {
         assert_eq!(read(&h, ids[0]), "First comment. Edited.");
         assert!(!crate::panes::has_comment_drafts(h.state()));
     }
+
+    /// #9196: resolving a comment while its pane field still holds an uncommitted draft commits
+    /// that draft first rather than hiding and dropping it.
+    #[test]
+    fn resolving_a_comment_while_editing_it_commits_the_pending_draft() {
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        const FIRST: &str = "First comment.";
+        const SECOND: &str = "Second comment.";
+        let mut h = pane(&[FIRST.to_owned(), SECOND.to_owned()]);
+        let ids: Vec<u32> = h.state().session.doc.comments.keys().copied().collect();
+        let read = |h: &H, id| {
+            let doc = &h.state().session.doc;
+            doc.plain_text(StoryRef::Part(doc.comments[&id].part))
+        };
+
+        let field = field_lines(&h, "Comment", FIRST).0.center();
+        click_at(&mut h, field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Typed.");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        h.state_mut().run("review.resolveComment", json!({"id": ids[0]})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        assert!(h.state().session.doc.comments[&ids[0]].resolved);
+        assert_eq!(read(&h, ids[0]), "First comment. Typed.");
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+
+        let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+        click_at(&mut h, page);
+        let second = field_lines(&h, "Comment", SECOND).0.center();
+        click_at(&mut h, second);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Edited.");
+        click_at(&mut h, page);
+        assert_eq!(read(&h, ids[0]), "First comment. Typed.");
+        assert_eq!(read(&h, ids[1]), "Second comment. Edited.");
+    }
 }
 
 /// Numbered headings are listed with the number they show, and numbered body paragraphs in

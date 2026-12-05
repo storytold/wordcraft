@@ -57,7 +57,15 @@ impl WordApp {
         // close, New or Open counts it as a change (#1348). A draft the document refuses is not
         // part of it: saving and exporting go on without it (the refusal stays on the status
         // line), and replacing the document asks Save / Don't Save / Cancel about it.
-        let refused = if flushes_comment_drafts(id, &params) { panes::flush_comment_drafts(self).err() } else { None };
+        let refused = if flushes_comment_drafts(id, &params) {
+            panes::flush_comment_drafts(self).err()
+        } else if id == "review.resolveComment"
+            && let Some(cid) = params.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+        {
+            panes::commit_comment(self, cid).err()
+        } else {
+            None
+        };
         if id == "file.recover" && params.as_object().is_none_or(|p| p.is_empty()) {
             self.ui.backstage = true;
             self.ui.backstage_page = "recover".into();
