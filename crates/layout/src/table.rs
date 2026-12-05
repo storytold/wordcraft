@@ -40,6 +40,8 @@ pub struct MergeEdges {
     pub top: Vec<Placed>,
     /// When the row is the last on a page: the closing bottom border of a merge running on.
     pub end: Vec<Placed>,
+    /// `(x, w)` of each vertical merge in this row that continues onto the following row.
+    pub spans: Vec<(f32, f32)>,
 }
 
 /// A cell of a [`RowLayout`].
@@ -941,6 +943,17 @@ struct TableRows<'a> {
     only: Option<(usize, f32)>,
 }
 
+/// Total height of a vertical merge from row `ri` (starting at `rh`) through its continuing rows.
+fn cont_height(cont: &[Vec<usize>], heights: &[f32], ri: usize, g: usize, rh: f32) -> f32 {
+    let mut total = rh;
+    let mut k = ri + 1;
+    while cont.get(k).is_some_and(|v| v.contains(&g)) {
+        total += heights.get(k).copied().unwrap_or(0.0);
+        k += 1;
+    }
+    total
+}
+
 /// Place the laid-out cells of every row: vertical alignment, turned text, borders and the cell
 /// rectangles, clipped where the row's exact height or a fixed table's column is too small for
 /// the cell's text.
@@ -979,14 +992,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         for (ci, c) in cells.into_iter().enumerate() {
             let first = items.len();
             // A restart cell spans several rows: its height is their sum.
-            let mut span_h = rh;
-            if c.vmerge == VMerge::Restart {
-                let mut k = ri + 1;
-                while cont.get(k).is_some_and(|v| v.contains(&c.g)) {
-                    span_h += heights.get(k).copied().unwrap_or(0.0);
-                    k += 1;
-                }
-            }
+            let span_h = if c.vmerge == VMerge::Restart { cont_height(&cont, &heights, ri, c.g, rh) } else { rh };
             let rect = Rect::new(c.x, 0.0, c.w, span_h);
             if c.vmerge != VMerge::Continue
                 && let Some(f) = c.fill
@@ -1076,25 +1082,22 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 items.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
             }
             let last_of_merge = c.vmerge == VMerge::None || !cont.get(ri + 1).is_some_and(|v| v.contains(&c.g));
-            if last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
-                items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
-            }
             if c.vmerge == VMerge::Restart {
                 match c.fill {
                     Some(f) => merge_fill.insert(c.g, f),
                     None => merge_fill.remove(&c.g),
                 };
             }
-            if !last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
-                merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+            if !last_of_merge {
+                merge.spans.push((c.x, c.w));
+                if let Some(e) = b.bottom.filter(Border::is_visible) {
+                    merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+                }
+            } else if let Some(e) = b.bottom.filter(Border::is_visible) {
+                items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
             }
             if c.vmerge == VMerge::Continue {
-                let mut left = rh;
-                let mut k = ri + 1;
-                while cont.get(k).is_some_and(|v| v.contains(&c.g)) {
-                    left += heights.get(k).copied().unwrap_or(0.0);
-                    k += 1;
-                }
+                let left = cont_height(&cont, &heights, ri, c.g, rh);
                 if let Some(color) = merge_fill.get(&c.g) {
                     merge.top.push(Placed::Fill { rect: Rect::new(c.x, 0.0, c.w, left), color: *color });
                 }
@@ -1434,7 +1437,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             bottom: row.bottom,
             edge: 0.0,
             cells: Vec::new(),
-            merge: MergeEdges { top: row.merge.top.clone(), end: at_y(&row.merge.end, cut) },
+            merge: MergeEdges { top: row.merge.top.clone(), end: at_y(&row.merge.end, cut), spans: row.merge.spans.clone() },
         },
         RowLayout {
             height,
@@ -1442,7 +1445,11 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             bottom: row.bottom,
             edge: row.edge,
             cells: parts,
-            merge: MergeEdges { top: shorter(&row.merge.top, row.height - height), end: at_y(&row.merge.end, height) },
+            merge: MergeEdges {
+                top: shorter(&row.merge.top, row.height - height),
+                end: at_y(&row.merge.end, height),
+                spans: row.merge.spans.clone(),
+            },
         },
     ))
 }

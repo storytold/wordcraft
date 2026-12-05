@@ -19837,6 +19837,68 @@ fn a_split_cells_background_picture_is_drawn_on_both_parts() {
     }
 }
 
+/// #9191: page-end trimming in `table_flow` must cut only continuing merged-cell areas, not
+/// unrelated `Clip` items (such as a floating drawing canvas anchored in a row).
+#[test]
+fn page_end_trimming_does_not_cut_a_floating_canvas_clip_in_a_table_row() {
+    use wordcraft_doc::para::{Anchor, CanvasStyle, Float, GroupChild, ShapeKind, Wrap};
+    use wordcraft_doc::props::{Rgb, VMerge};
+    let mut d = Document::new();
+    let mut t = wordcraft_doc::Table::new(50, 2, 200.0);
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[0].cells[0].props.shading = Some(Rgb(10, 20, 30));
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        if r > 0 {
+            row.cells[0].props.vmerge = VMerge::Continue;
+        }
+        row.cells[1].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Row {r}"), Default::default()))];
+    }
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+    let probe = lay(&d);
+    assert!(probe.pages.len() >= 2);
+    let last_row = probe.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Cell { row, .. } => Some(*row),
+            _ => None,
+        })
+        .max()
+        .expect("page 0 has table rows");
+
+    let member = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 40.0,
+        h: 30.0,
+        fill: Some(Fill::solid(Rgb(40, 50, 60))),
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float::default(),
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    let canvas = InlineObject::Group {
+        w: 80.0,
+        h: 120.0,
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: 40.0, ..Default::default() },
+        ch_w: 80.0,
+        ch_h: 120.0,
+        children: vec![GroupChild { x: 10.0, y: 10.0, obj: member }],
+        canvas: Some(CanvasStyle { fill: Some(Fill::solid(Rgb(0xF0, 0xF4, 0xFF))), stroke: None, stroke_width: 0.0 }),
+    };
+    let mut p = wordcraft_doc::Paragraph::with_text(&format!("Row {last_row}"), Default::default());
+    p.insert_object(0, canvas, &Default::default()).unwrap();
+    if let wordcraft_doc::Block::Table(tbl) = std::sync::Arc::make_mut(&mut d.body[0]) {
+        tbl.rows[last_row].cells[1].blocks = vec![wordcraft_doc::para_block(p)];
+    }
+
+    let l = lay(&d);
+    let clips: Vec<Rect> = l.pages[0].items.iter().filter_map(|it| if let Placed::Clip { rect, .. } = it { Some(*rect) } else { None }).collect();
+    assert!(clips.iter().any(|r| (r.h - 120.0).abs() < 0.01), "floating canvas clip must keep its full 120 pt height: {clips:?}");
+}
+
 /// A table moved to a new page by a page break before its first paragraph shows the number of
 /// the page it lands on in that cell's PAGE field, not the page it was laid out for.
 #[test]
