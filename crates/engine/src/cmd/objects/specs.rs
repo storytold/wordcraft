@@ -1,7 +1,8 @@
 use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, unalign};
 use super::group::{add_object, group, ungroup};
 use super::picture::{
-    PictureBorder, adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
+    DEFAULT_BORDER_WEIGHT, PictureBorder, adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background,
+    reset, shape_size, size,
 };
 use super::select::{
     all_objects, alt_text, can_group, edit_obj, has_any_movable, has_any_shape, has_floating, has_group, has_movable, has_object, has_picture,
@@ -68,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // restores the original pixels instead of stacking on the last pass.
                 // The file's own brightness and contrast (`fx`) are replaced, not stacked on.
                 let base = original_media(s)?;
-                adjust_media(s, &base, clear_lum, move |img| {
+                adjust_media(s, &base, false, clear_lum, move |img| {
                     let mut img = img;
                     if b != 0.0 {
                         img = image::DynamicImage::ImageRgba8(image::imageops::colorops::brighten(&img, (b * 2.55) as i32));
@@ -97,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // as brightness and contrast (`a:lum`), replaces the file's own (`fx`).
                 let base = original_media(s)?;
                 let fx: fn(&mut PicFx) = if mode == "washout" { clear_lum } else { |_| {} };
-                adjust_media(s, &base, fx, move |img| Ok(recolor(img, &mode, sat)))
+                adjust_media(s, &base, false, fx, move |img| Ok(recolor(img, &mode, sat)))
             })
         })
         .params(r#"{"mode": "grayscale|sepia|washout|blackAndWhite|saturation|tint", "saturation"?: 0..400}"#)
@@ -138,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // The file's own transparency (`fx`, `a:alphaModFix`) is replaced too: it's baked
                 // into the pixels from here on.
                 let base = original_media(s)?;
-                adjust_media(s, &base, |fx: &mut PicFx| fx.transparency = 0, move |img| {
+                adjust_media(s, &base, false, |fx: &mut PicFx| fx.transparency = 0, move |img| {
                     let mut rgba = img.to_rgba8();
                     for px in rgba.pixels_mut() {
                         px.0[3] = (px.0[3] as f32 * (1.0 - t / 100.0)) as u8;
@@ -254,21 +255,28 @@ pub fn specs() -> Vec<CommandSpec> {
                     color => {
                         let b = l.border.clone().unwrap_or(PictureBorder {
                             color: Rgb::BLACK,
-                            weight: m.weight_of(4),
+                            weight: DEFAULT_BORDER_WEIGHT,
                             dash: wordcraft_doc::line_dash::LineDash::Solid,
+                            px: None,
                         });
-                        // A width in the bitmap's pixels is the weight that thick on the page.
-                        let weight = weight.or_else(|| width.map(|px| m.weight_of(px)));
+                        // A width in the bitmap's own pixels keeps the band that thick, and a
+                        // weight in points is measured against the picture's size on the page.
+                        let (weight, px) = match (weight, width) {
+                            (Some(w), _) => (w, None),
+                            (None, Some(px)) => (m.weight_of(px), Some(px)),
+                            (None, None) => (b.weight, b.px),
+                        };
                         l.border = Some(PictureBorder {
                             color: color.flatten().unwrap_or(b.color),
-                            weight: weight.unwrap_or(b.weight),
+                            weight,
                             dash: dash.clone().unwrap_or(b.dash),
+                            px,
                         });
                     }
                 })
             })
         })
-        .params(r#"{"color"?: "RRGGBB" | null, "weight"?: pt, "dash"?: "solid|dot|dash|lgDash|dashDot|lgDashDot|lgDashDotDot|sysDash|sysDot|sysDashDot|sysDashDotDot", "width"?: px} (sets the picture's border; a null colour removes it, and each part that is not named keeps the one it has)"#)
+        .params(r#"{"color"?: "RRGGBB" | null, "weight"?: pt, "dash"?: "solid|dot|dash|lgDash|dashDot|lgDashDot|lgDashDotDot|sysDash|sysDot|sysDashDot|sysDashDotDot", "width"?: px} (sets the picture's border; a null colour removes it, and each part that is not named keeps the one it has; the weight is in points on the page, the width in the picture's own pixels)"#)
         .when(has_picture),
         CommandSpec::new("arrange.rotate", "Rotate", "Layout › Arrange", |s, v| {
             // Turns and flips are the object's angle and mirroring (DrawingML `a:xfrm`): the

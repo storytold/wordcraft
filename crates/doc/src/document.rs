@@ -861,6 +861,26 @@ impl Document {
         key
     }
 
+    /// Adds `bytes` as media under a key of its own, even when the same bytes are already in the
+    /// document: a picture that draws a border keeps its own bitmap, so two pictures that draw
+    /// the same one keep their own borders (#9231).
+    pub fn add_media_own(&mut self, bytes: Vec<u8>, ext: &str) -> String {
+        let n = self.media.len().saturating_add(1);
+        let mut i = n.max(self.media_index.next);
+        let mut key = format!("image{i}.{ext}");
+        while self.media.contains_key(&key) {
+            i = i.saturating_add(1);
+            key = format!("image{i}.{ext}");
+        }
+        let bytes = std::sync::Arc::new(bytes);
+        self.media.insert(key.clone(), bytes.clone());
+        // The index still points the same bytes at the first key that holds them.
+        self.media_index.by_bytes.entry(bytes).or_insert_with(|| key.clone());
+        self.media_index.len = self.media.len();
+        self.media_index.next = i.saturating_add(1);
+        key
+    }
+
     /// The value of a custom property (names compare case-insensitively, as in Word).
     pub fn custom_prop(&self, name: &str) -> Option<&str> {
         self.custom_props.iter().find(|p| p.name.eq_ignore_ascii_case(name)).map(|p| p.value.as_str())

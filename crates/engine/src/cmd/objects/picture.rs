@@ -15,7 +15,7 @@ pub(super) fn crop(s: &mut Session, v: &Value) -> CmdResult {
     c[3] = c[3].min(0.95 - c[1]);
     let size = |k: &str| p::f32(v, k).map(|x| x.clamp(1.0, 4000.0));
     let (nw, nh) = (size("width"), size("height"));
-    with_obj(s, |o| {
+    let out = with_obj(s, |o| {
         if let InlineObject::Image { crop, w, h, float, .. } = o {
             // The source's full size at the new display size (the visible part is 1-lo-hi of it).
             let full = |len: f32, lo: f32, hi: f32| len / (1.0 - lo - hi).max(0.05);
@@ -35,7 +35,13 @@ pub(super) fn crop(s: &mut Session, v: &Value) -> CmdResult {
             }
             *crop = c;
         }
-    })
+    })?;
+    // A crop with a size changes the picture's size on the page, and the border is measured
+    // against it (#9231).
+    if nw.is_some() || nh.is_some() {
+        resize_border(s)?;
+    }
+    Ok(out)
 }
 
 /// A picture's original size: its image's pixels at 96 ppi (the size Insert › Pictures gives it)
@@ -135,14 +141,23 @@ fn size_matching(s: &mut Session, v: &Value, pred: impl Fn(&InlineObject) -> boo
     // SmartArt graphic lays itself out again at the new size.
     let theme = s.doc.settings.theme_colors.clone();
     let mut last = Value::Null;
+    let sel = s.sel.clone();
     for (pos, w, h) in &planned {
-        let o = edit_obj(s, pos, |o| {
+        let mut o = edit_obj(s, pos, |o| {
             o.set_size(*w, *h);
             crate::cmd::chart::redraw(o, &theme);
             crate::cmd::smart_art::redraw(o, &theme);
         })?;
+        // A picture's border is measured against its size on the page, so it is drawn again
+        // after a resize, and keeps its weight in points (#9231).
+        if matches!(o, InlineObject::Image { .. }) {
+            select_object(s, pos);
+            resize_border(s)?;
+            o = selected(s).map_or(o, |(_, o)| o);
+        }
         last = serde_json::to_value(o).unwrap_or(Value::Null);
     }
+    s.sel = sel;
     Ok(json!({"object": last, "count": planned.len()}))
 }
 
@@ -212,10 +227,10 @@ pub(super) fn each_picture(s: &mut Session, run: impl Fn(&mut Session) -> CmdRes
 }
 
 /// Apply an image operation to the selected picture's bitmap (stored as a new PNG).
-pub(super) fn adjust(s: &mut Session, f: impl Fn(image::DynamicImage) -> Result<image::DynamicImage, CmdError>) -> CmdResult {
+pub(super) fn adjust(s: &mut Session, f: impl FnMut(image::DynamicImage) -> Result<image::DynamicImage, CmdError>) -> CmdResult {
     let (_, o) = selected(s).ok_or_else(|| CmdError::Disabled("no picture".into()))?;
     let InlineObject::Image { media, .. } = o else { return Err(CmdError::Disabled("not a picture".into())) };
-    adjust_media(s, &media, |_| {}, f)
+    adjust_media(s, &media, false, |_| {}, f)
 }
 
 /// The selected picture's pre-edit media key (itself when never edited).
@@ -236,11 +251,14 @@ pub(super) fn clear_lum(fx: &mut PicFx) {
 /// Picture keeps working.
 /// `fx` changes the picture's brightness, contrast and transparency from the file (see
 /// [`PicFx`]) for an edit that bakes its own.
+/// `own` gives the picture a bitmap of its own, even when another picture already holds the
+/// same bytes: two pictures that draw the same border keep their own borders (#9231).
 pub(super) fn adjust_media(
     s: &mut Session,
     base: &str,
+    own: bool,
     fx: impl Fn(&mut PicFx),
-    f: impl Fn(image::DynamicImage) -> Result<image::DynamicImage, CmdError>,
+    mut f: impl FnMut(image::DynamicImage) -> Result<image::DynamicImage, CmdError>,
 ) -> CmdResult {
     let bytes = s.doc.media.get(base).cloned().ok_or_else(|| CmdError::Failed("picture data missing".into()))?;
     // Within the budget pictures are drawn within, checked from the header first (#3644, #3647).
@@ -250,13 +268,23 @@ pub(super) fn adjust_media(
     })?;
     let out = f(img)?;
     let png = wordcraft_geom::picture::encode_png(&out).map_err(CmdError::Failed)?;
-    let key = s.doc.add_media(png, "png");
-    // Chain onto the ultimate original (the base's, or the current picture's when the base
-    // is itself derived), so Reset Picture always finds it.
+    // The bitmap the picture shows now.
     let cur = selected(s).and_then(|(_, o)| match o {
         InlineObject::Image { media, .. } => Some(media),
         _ => None,
     });
+    let key = if own {
+        match &cur {
+            // The picture already shows these bytes: it keeps its bitmap, so an unchanged
+            // border does not fill the file with copies of the same picture (#9231).
+            Some(m) if s.doc.media.get(m).is_some_and(|b| **b == png) => m.clone(),
+            _ => s.doc.add_media_own(png, "png"),
+        }
+    } else {
+        s.doc.add_media(png, "png")
+    };
+    // Chain onto the ultimate original (the base's, or the current picture's when the base
+    // is itself derived), so Reset Picture always finds it.
     let orig = s
         .originals
         .get(base)
@@ -319,45 +347,84 @@ pub struct PictureBorder {
     pub weight: f32,
     /// The dash pattern; solid unless another was picked.
     pub dash: LineDash,
+    /// The band in the bitmap's own pixels, when the border was set by the older width in
+    /// pixels: the band is that thick, whatever the picture's size on the page.
+    pub px: Option<u32>,
 }
 
-/// What a picture's border is measured against: the picture's width on the page (in points)
-/// and the width of the bitmap the band is drawn around (in the bitmap's own pixels).
+/// The weight a picture's border gets when it is given a colour and nothing else: three
+/// quarters of a point, one of the weights Word's list offers.
+pub(super) const DEFAULT_BORDER_WEIGHT: f32 = 0.75;
+
+/// What a picture's border is measured against: the picture's size on the page (in points)
+/// and the size of the bitmap the band is drawn around (in the bitmap's own pixels).
 pub(super) struct Metrics {
     /// The picture's width on the page, in points.
     display_w: f32,
+    /// The picture's height on the page, in points.
+    display_h: f32,
     /// The bitmap's width, in its own pixels.
     bitmap_w: u32,
+    /// The bitmap's height, in its own pixels.
+    bitmap_h: u32,
 }
 
 impl Metrics {
-    /// The weight in points that draws a band of `px` pixels thick around the bitmap.
+    /// The metrics of the bitmap `base` holds, for a picture `w` × `h` points on the page.
+    fn of(s: &Session, base: &str, w: f32, h: f32) -> Self {
+        let (bitmap_w, bitmap_h) = s.doc.media.get(base).and_then(|b| wordcraft_render::image_size(b)).unwrap_or((0, 0));
+        Metrics { display_w: w, display_h: h, bitmap_w, bitmap_h }
+    }
+
+    /// The weight in points that a band of `px` pixels is thick on the page: the band's own
+    /// pixels are a little less there, as the framed bitmap is scaled to the picture's size.
     pub(super) fn weight_of(&self, px: u32) -> f32 {
         if self.bitmap_w == 0 || self.display_w <= 0.0 {
             return 1.0;
         }
-        // The band is drawn around the bitmap and the whole bitmap is scaled to the picture's
-        // size on the page, so the band's thickness there is a little less than its width.
-        (px as f32 * self.display_w / (self.bitmap_w as f32 + 2.0 * px as f32)).max(0.25)
+        px as f32 * self.display_w / (self.bitmap_w as f32 + 2.0 * px as f32)
     }
 
     /// The thickness of a border `weight` points thick on the page, in the bitmap's own
-    /// pixels: the same on every side, so the picture keeps its proportions.
-    fn band(&self, weight: f32) -> u32 {
-        if self.bitmap_w == 0 || self.display_w <= 0.0 {
-            return 1;
-        }
-        // The band is `weight` points thick on the page, where the framed bitmap is scaled to
-        // the picture's width: `px` pixels of the bitmap are `px * w / (w + 2 px)` points.
-        let room = self.display_w - 2.0 * weight;
-        let px = if room > 0.0 {
-            weight * self.bitmap_w as f32 / room
-        } else {
-            // The picture is too narrow for the border: the thinnest band that fits.
-            1.0
+    /// pixels: one band on each axis, so the border is as thick on the page on both sides.
+    fn bands(&self, weight: f32) -> (u32, u32) {
+        let axis = |display: f32, bitmap: u32| {
+            if bitmap == 0 || display <= 0.0 {
+                return 1;
+            }
+            // The band is `weight` points thick on the page, where the framed bitmap is
+            // scaled to the picture's size: `px` pixels of the bitmap are
+            // `px * w / (w + 2 px)` points.
+            let room = display - 2.0 * weight;
+            let px = if room > 0.0 {
+                weight * bitmap as f32 / room
+            } else {
+                // The picture is too narrow for the border: the thinnest band that fits.
+                1.0
+            };
+            px.round().max(1.0) as u32
         };
-        (px.round().max(1.0) as u32).clamp(1, 200)
+        (axis(self.display_w, self.bitmap_w), axis(self.display_h, self.bitmap_h))
     }
+}
+
+/// The band's thickness in the bitmap's own pixels: the older width in pixels when the border
+/// was set by one, and the weight in points otherwise, measured against the picture's size on
+/// the page.
+fn band_of(b: &PictureBorder, m: &Metrics) -> (u32, u32) {
+    match b.px {
+        Some(px) => (px, px),
+        None => m.bands(b.weight),
+    }
+}
+
+/// The border of the picture whose bitmap is `media`: None when the look that drew it is
+/// not the one the picture shows now (an undo replaced it), or when it drew no border.
+fn border_of(s: &Session, media: &str) -> Option<PictureBorder> {
+    s.picture_looks
+        .get(media)
+        .filter(|l| s.doc.media.get(media).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &l.drawn)))
+        .and_then(|l| l.border.clone())
 }
 
 /// The border of the selected pictures, when they all have the same one: `None` when they
@@ -366,12 +433,7 @@ pub fn selected_border(s: &Session) -> Option<PictureBorder> {
     let mut out: Option<PictureBorder> = None;
     for (_, o) in target_objects(s, |o| matches!(o, InlineObject::Image { .. })) {
         let InlineObject::Image { media, .. } = &o else { continue };
-        // A look whose drawn bitmap is not the picture's own is stale (an undo replaced it).
-        let border = s
-            .picture_looks
-            .get(media)
-            .filter(|l| s.doc.media.get(media).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &l.drawn)))
-            .and_then(|l| l.border.clone());
+        let border = border_of(s, media);
         match (&out, &border) {
             (None, Some(b)) => out = Some(b.clone()),
             (Some(a), Some(b)) if a == b => {}
@@ -384,9 +446,21 @@ pub fn selected_border(s: &Session) -> Option<PictureBorder> {
 
 /// The border colour of the selected pictures, when they all have the same one: `None` when
 /// they have no border, or when they differ, so a colour drop-down shows no colour to pick
-/// from (#9231).
+/// from (#9231). The colours are compared on their own, so pictures whose borders differ in
+/// weight still show the colour to pick from.
 pub fn selected_border_color(s: &Session) -> Option<Rgb> {
-    selected_border(s).map(|b| b.color)
+    let mut out: Option<Rgb> = None;
+    for (_, o) in target_objects(s, |o| matches!(o, InlineObject::Image { .. })) {
+        let InlineObject::Image { media, .. } = &o else { continue };
+        let color = border_of(s, media).map(|b| b.color);
+        match (&out, &color) {
+            (None, Some(c)) => out = Some(*c),
+            (Some(a), Some(c)) if a == c => {}
+            // One has a border and the other has not, or the colours differ.
+            _ => return None,
+        }
+    }
+    out
 }
 
 /// Change the selected picture's effect, style or border and draw it again from the bitmap
@@ -394,7 +468,7 @@ pub fn selected_border_color(s: &Session) -> Option<Rgb> {
 /// against, so a weight in points can be turned into the bitmap's own pixels.
 pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook, &Metrics)) -> CmdResult {
     let (_, o) = selected(s).ok_or_else(|| CmdError::Disabled("no picture".into()))?;
-    let InlineObject::Image { media, w, .. } = o else { return Err(CmdError::Disabled("not a picture".into())) };
+    let InlineObject::Image { media, w, h, .. } = o else { return Err(CmdError::Disabled("not a picture".into())) };
     let cur = s.doc.media.get(&media).cloned();
     let mut look = s
         .picture_looks
@@ -402,10 +476,9 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook, &Met
         .filter(|l| cur.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, &l.drawn)) && s.doc.media.contains_key(&l.base))
         .cloned()
         .unwrap_or_else(|| PictureLook { base: media.clone(), ..Default::default() });
-    // The bitmap the band is drawn around, and the picture's width on the page: the band is
+    // The bitmap the band is drawn around, and the picture's size on the page: the band is
     // `weight` points thick there, however many pixels of the bitmap that is.
-    let bitmap_w = s.doc.media.get(&look.base).and_then(|b| wordcraft_render::image_size(b)).map_or(0, |(pw, _)| pw);
-    let metrics = Metrics { display_w: w, bitmap_w };
+    let metrics = Metrics::of(s, &look.base, w, h);
     change(&mut look, &metrics);
     if look.effect.is_none() && look.style.is_none() && look.border.is_none() {
         // Nothing left on it: the bitmap as it was.
@@ -416,22 +489,33 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook, &Met
             }
         });
     }
-    let l = look.clone();
+    let mut l = look.clone();
+    let (display_w, display_h) = (w, h);
+    let (effect, style) = (l.effect.clone(), l.style.clone());
     // Styles, borders and effects leave the file's brightness, contrast and transparency alone.
     let out = adjust_media(
         s,
         &look.base,
+        true,
         |_| {},
-        move |img| {
-            let mut img = match &l.effect {
+        |img| {
+            let mut img = match &effect {
                 Some(e) => artistic_effect(img, e),
                 None => img,
             };
-            if let Some(st) = &l.style {
+            if let Some(st) = &style {
                 img = picture_style(img, st)?;
             }
-            if let Some(b) = &l.border {
-                let band = metrics.band(b.weight);
+            if let Some(b) = &mut l.border {
+                // A style can grow the bitmap (a frame around it), so the band is measured
+                // against the bitmap it is drawn around (#9231).
+                let m = Metrics { display_w, display_h, bitmap_w: img.width(), bitmap_h: img.height() };
+                if let Some(px) = b.px {
+                    // A band in the older pixels keeps its own thickness; the weight it is
+                    // thick on the page follows the picture's size.
+                    b.weight = m.weight_of(px);
+                }
+                let band = band_of(b, &m);
                 img = frame(img, band, [b.color.0, b.color.1, b.color.2, 255], &b.dash)?;
             }
             Ok(img)
@@ -440,9 +524,33 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook, &Met
     if let Some((_, InlineObject::Image { media, .. })) = selected(s)
         && let Some(drawn) = s.doc.media.get(&media).cloned()
     {
-        s.picture_looks.insert(media, PictureLook { drawn, ..look });
+        s.picture_looks.insert(media, PictureLook { drawn, ..l });
     }
     Ok(out)
+}
+
+/// The selected picture's border after its size on the page changed: a border in points is
+/// drawn again, so it keeps its thickness on the page, and a border in the older pixels keeps
+/// its own band but is measured again (#9231).
+fn resize_border(s: &mut Session) -> CmdResult {
+    let Some((_, o)) = selected(s) else { return Ok(Value::Null) };
+    let InlineObject::Image { media, w, h, .. } = o else { return Ok(Value::Null) };
+    let Some(look) = s.picture_looks.get(&media).cloned() else { return Ok(Value::Null) };
+    let Some(border) = look.border.clone() else { return Ok(Value::Null) };
+    if let Some(px) = border.px {
+        // The band keeps its own thickness; only the weight it is thick on the page follows
+        // the picture's new size.
+        let metrics = Metrics::of(s, &look.base, w, h);
+        if let Some(l) = s.picture_looks.get_mut(&media)
+            && let Some(b) = l.border.as_mut()
+        {
+            b.weight = metrics.weight_of(px);
+        }
+        return Ok(Value::Null);
+    }
+    // A border in points is drawn again against the picture's new size, so it is as thick on
+    // the page as it was.
+    relook(s, |_, _| {})
 }
 
 fn artistic_effect(img: image::DynamicImage, effect: &str) -> image::DynamicImage {
@@ -603,16 +711,29 @@ fn push_open_runs(stack: &mut Vec<(u32, u32)>, x0: u32, x1: u32, ny: u32, open: 
     }
 }
 
-fn frame(img: image::DynamicImage, border: u32, color: [u8; 4], dash: &LineDash) -> Result<image::DynamicImage, CmdError> {
-    let (w, h) = grown(img.width(), img.height(), border).ok_or_else(too_large)?;
+fn frame(img: image::DynamicImage, band: Band, color: [u8; 4], dash: &LineDash) -> Result<image::DynamicImage, CmdError> {
+    let (bx, by) = band;
+    let w = img.width().checked_add(bx.checked_mul(2).ok_or_else(too_large)?).ok_or_else(too_large)?;
+    let h = img.height().checked_add(by.checked_mul(2).ok_or_else(too_large)?).ok_or_else(too_large)?;
     // A dashed band leaves its gaps empty, so the page shows through them.
     let mut out = if dash.is_solid() { canvas(w, h, color)? } else { canvas(w, h, [0, 0, 0, 0])? };
-    image::imageops::overlay(&mut out, &img.to_rgba8(), border as i64, border as i64);
+    image::imageops::overlay(&mut out, &img.to_rgba8(), bx as i64, by as i64);
     if !dash.is_solid() {
-        paint_dashes(&mut out, border, color, &dash.pattern(border as f32));
+        // The dashes are as long as the band's own thickness times the pattern, as Word's are
+        // times the line's width.
+        let pattern = dash.pattern(band.0.max(band.1) as f32);
+        if matches!(dash, LineDash::Dot) {
+            // A round dot is a disc, not a square: its corners are not corners on the page.
+            paint_round_dots(&mut out, band, color, &pattern);
+        } else {
+            paint_dashes(&mut out, band, color, &pattern);
+        }
     }
     Ok(image::DynamicImage::ImageRgba8(out))
 }
+
+/// The band a border is drawn with: its thickness on each axis, in the bitmap's own pixels.
+type Band = (u32, u32);
 
 /// The dashes of a border, walked along its perimeter: the stretches that are painted and the
 /// gaps between them, in the order they come.
@@ -647,14 +768,15 @@ impl Dashes {
     }
 }
 
-/// Paints the dashes of a border `band` pixels thick around a bitmap, along the perimeter: the
-/// top edge from the left, the right edge down, the bottom edge back and the left edge up, so
-/// the dashes carry on around the corners.
-fn paint_dashes(out: &mut image::RgbaImage, band: u32, color: [u8; 4], pattern: &[f32]) {
+/// Paints the dashes of a border around a bitmap, along the perimeter: the top edge from
+/// the left, the right edge down, the bottom edge back and the left edge up, so the dashes
+/// carry on around the corners. The top and the bottom are as thick as the band's height and
+/// the sides as thick as its width.
+fn paint_dashes(out: &mut image::RgbaImage, band: Band, color: [u8; 4], pattern: &[f32]) {
     let Some(mut dashes) = Dashes::new(pattern) else { return };
     let (w, h) = out.dimensions();
     let (w, h) = (w as i64, h as i64);
-    let b = band as i64;
+    let (bx, by) = (band.0 as i64, band.1 as i64);
     let fill = |out: &mut image::RgbaImage, x: i64, y: i64, w: i64, h: i64| {
         for py in y..y + h {
             for px in x..x + w {
@@ -665,22 +787,82 @@ fn paint_dashes(out: &mut image::RgbaImage, band: u32, color: [u8; 4], pattern: 
     };
     for x in 0..w {
         if dashes.painted() {
-            fill(out, x, 0, 1, b);
+            fill(out, x, 0, 1, by);
         }
     }
-    for y in b..h {
+    for y in by..h {
         if dashes.painted() {
-            fill(out, w - b, y, b, 1);
+            fill(out, w - bx, y, bx, 1);
         }
     }
     for x in (0..w).rev() {
         if dashes.painted() {
-            fill(out, x, h - b, 1, b);
+            fill(out, x, h - by, 1, by);
         }
     }
-    for y in (b..h).rev() {
+    for y in (by..h).rev() {
         if dashes.painted() {
-            fill(out, 0, y, b, 1);
+            fill(out, 0, y, bx, 1);
+        }
+    }
+}
+
+/// Paints the round dots of a border around a bitmap: each dot is a disc as thick as the band
+/// it sits in, so its edge is round and not a corner (#9231).
+fn paint_round_dots(out: &mut image::RgbaImage, band: Band, color: [u8; 4], pattern: &[f32]) {
+    let lengths: Vec<f32> = pattern.iter().copied().filter(|v| *v > 0.0).collect();
+    if lengths.is_empty() {
+        return;
+    }
+    let (w, h) = out.dimensions();
+    let (w, h) = (w as f32, h as f32);
+    let (bx, by) = (band.0 as f32, band.1 as f32);
+    // The perimeter the dots are placed along, as the dashes walk it: the top edge from the
+    // left, the right edge down, the bottom edge back and the left edge up.
+    let side = h - by;
+    let total = 2.0 * w + 2.0 * side;
+    let place = |d: f32| {
+        if d < w {
+            (d + 0.5, by / 2.0, by / 2.0)
+        } else if d < w + side {
+            (w - bx / 2.0, by + (d - w) + 0.5, bx / 2.0)
+        } else if d < 2.0 * w + side {
+            (w - (d - w - side) + 0.5, h - by / 2.0, by / 2.0)
+        } else {
+            (bx / 2.0, h - 1.0 - (d - 2.0 * w - side) + 0.5, bx / 2.0)
+        }
+    };
+    let mut at = 0.0f32;
+    let mut i = 0usize;
+    while at < total {
+        let len = lengths[i % lengths.len()];
+        if i.is_multiple_of(2) {
+            // The dot sits in the middle of the stretch that is painted.
+            let (cx, cy, r) = place(at + len / 2.0);
+            dot(out, cx, cy, r, color);
+        }
+        at += len;
+        i += 1;
+    }
+}
+
+/// A disc of radius `r` at (`cx`, `cy`), painted with its edge softened.
+fn dot(out: &mut image::RgbaImage, cx: f32, cy: f32, r: f32, color: [u8; 4]) {
+    let (w, h) = out.dimensions();
+    let x0 = (cx - r - 1.0).floor().max(0.0) as i64;
+    let x1 = (cx + r + 1.0).ceil().min(w as f32) as i64;
+    let y0 = (cy - r - 1.0).floor().max(0.0) as i64;
+    let y1 = (cy + r + 1.0).ceil().min(h as f32) as i64;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let dy = py as f32 + 0.5 - cy;
+            let k = (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            if k <= 0.0 {
+                continue;
+            }
+            let p = out.get_pixel_mut(px as u32, py as u32);
+            p.0 = [color[0], color[1], color[2], (color[3] as f32 * k).round() as u8];
         }
     }
 }
@@ -688,7 +870,9 @@ fn paint_dashes(out: &mut image::RgbaImage, band: u32, color: [u8; 4], pattern: 
 pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<image::DynamicImage, CmdError> {
     let m = (img.width().max(img.height()) / 40).max(4);
     Ok(match style {
-        "thickFrame" => frame(frame(img, m * 2, [255, 255, 255, 255], &LineDash::Solid)?, m / 2, [40, 40, 40, 255], &LineDash::Solid)?,
+        "thickFrame" => {
+            frame(frame(img, (m * 2, m * 2), [255, 255, 255, 255], &LineDash::Solid)?, (m / 2, m / 2), [40, 40, 40, 255], &LineDash::Solid)?
+        }
         "rounded" | "softEdge" => {
             let mut rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
@@ -725,7 +909,7 @@ pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<ima
             image::imageops::overlay(&mut out, &img.to_rgba8(), 0, 0);
             image::DynamicImage::ImageRgba8(out)
         }
-        _ => frame(img, m, [255, 255, 255, 255], &LineDash::Solid)?,
+        _ => frame(img, (m, m), [255, 255, 255, 255], &LineDash::Solid)?,
     })
 }
 
