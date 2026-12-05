@@ -1,6 +1,6 @@
 use super::boxes::{BoxInput, clear_of_float_tables, layout_box};
 use super::ctx::{Ctx, with_pct_base};
-use super::floats::{WrapArea, align_in, body_wraps};
+use super::floats::{AreaKind, WrapArea, align_in, body_wraps};
 use super::flow::again;
 use super::headers::{begins_section, header_items_cap, header_table_areas, placed_cost};
 use super::notes::table_notes;
@@ -51,7 +51,7 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
             let story = StoryRef::Part(id);
             let h = layout_box(ctx, BoxInput::other(story, &blocks, sect.text_width(), 0, None)).height;
             let y = sect.page_h - sect.footer - h;
-            let frame = PageFrame { sect, margin_top: None, origin: (x, y), number: page.number, mirror: ctx.mirror };
+            let frame = PageFrame { sect, margin_area: None, origin: (x, y), number: page.number, mirror: ctx.mirror };
             let mut areas = layout_box(ctx, BoxInput::other(story, &blocks, sect.text_width(), 0, Some(frame))).page_table_wraps;
             for (rect, ..) in &mut areas {
                 rect.x += x;
@@ -247,17 +247,69 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         }
     }
     let repeated_height: f32 = header_rows.iter().filter_map(|i| tl.rows.get(*i)).map(|r| r.height).sum();
-    let place = |pb: &mut PageBuilder, row: &table::RowLayout| {
+    // The page of the last body row placed, and the closing borders of its merges that run on
+    // (drawn if the next row starts a new page).
+    let last_page = std::cell::Cell::new((0u32, usize::MAX));
+    // Where the items of this table's rows on the page and column start; none before a row is placed.
+    let page_from = std::cell::Cell::new(None::<usize>);
+    let pending_end: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
+    let place = |pb: &mut PageBuilder, row: &table::RowLayout, body: bool| {
         let (x, y) = (pb.col_x() + tl.x, pb.y);
+        let limit = pb.bottom.max(y + row.height);
+        // A merged cell runs over the pages of its rows: on each its area is the rows there.
+        let starts_page = body && last_page.get() != (pb.number, pb.col);
+        if body {
+            last_page.set((pb.number, pb.col));
+            *pending_end.borrow_mut() = row
+                .merge
+                .end
+                .iter()
+                .map(|it| {
+                    let mut it = it.clone();
+                    it.translate(x, y);
+                    it
+                })
+                .collect();
+        }
         if let Some(pg) = pb.page() {
-            for it in &row.items {
+            if starts_page {
+                page_from.set(Some(pg.items.len()));
+            }
+            // The continuing fill goes under the row's items (their borders), its top rules over them.
+            let top = if starts_page { row.merge.top.as_slice() } else { &[] };
+            let (fills, rules) = (top.iter().filter(|i| matches!(i, Placed::Fill { .. })), top.iter().filter(|i| !matches!(i, Placed::Fill { .. })));
+            for it in fills.chain(&row.items).chain(rules) {
                 let mut it = it.clone();
                 it.translate(x, y);
+                // The area ends at this page's bottom, #8872.
+                if let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = &mut it
+                    && rect.bottom() > limit
+                {
+                    rect.h = (limit - rect.y).max(0.0);
+                }
                 pg.items.push(it);
             }
         }
         pb.y += row.height;
         pb.content_bottom = pb.content_bottom.max(pb.y);
+    };
+    // The page ends here: close the merges running on to the next one.
+    let close_merges = |pb: &mut PageBuilder| {
+        let end = std::mem::take(&mut *pending_end.borrow_mut());
+        let bottom = pb.y;
+        if let Some(pg) = pb.page() {
+            // The merged cells' areas end with the last row on the page.
+            for it in pg.items.iter_mut().skip(page_from.get().unwrap_or(usize::MAX)) {
+                if let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = it
+                    && rect.y < bottom
+                    && rect.bottom() > bottom
+                {
+                    rect.h = bottom - rect.y;
+                }
+            }
+            pg.items.extend(end);
+        }
+        page_from.set(None);
     };
     // Measured in Word: an at-least row's minimum height is reserved, not split. Where less room
     // than that is left on a page that already holds something, the row starts the next page
@@ -350,7 +402,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             };
             match split {
                 Some((a, b)) => {
-                    place(pb, &a);
+                    place(pb, &a, true);
                     table_notes(ctx, pb, &a.items);
                     rest = Some(b);
                 }
@@ -359,18 +411,19 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 None if pb.at_top() || fresh => break,
                 None => {}
             }
+            close_merges(pb);
             pb.advance(block, body_top);
             // Repeat header rows, up to the layout's cap.
             if ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap {
                 ctx.header_repeats = ctx.header_repeats.saturating_add(header_cost);
                 for h in header_rows.iter().filter_map(|hr| tl.rows.get(*hr)) {
-                    place(pb, h);
+                    place(pb, h, false);
                 }
             }
             fresh = true;
         }
         let last = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
-        place(pb, last);
+        place(pb, last, true);
         table_notes(ctx, pb, &last.items);
     }
     // Its own space below (ODT).
@@ -435,7 +488,7 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
             pg.float_tables.push(Path::top(block));
         }
         let area = r.inset(-dl, -dt, -dr, -db);
-        pb.excl.push((area, false, None, WrapText::BothSides, true));
+        pb.excl.push((area, false, None, WrapText::BothSides, AreaKind::Table));
         pb.float_tables.push(area);
         return;
     }

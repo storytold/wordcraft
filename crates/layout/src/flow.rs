@@ -118,7 +118,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     add_notes(pb, new_notes, &notes, pl.lines.last().map_or(0, |line| line.c1));
     let height = fr.h.map_or(pl.height, |h| if fr.h_exact { h } else { h.max(pl.height) });
     let float = frame_float(&fr);
-    let page = PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
+    let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let rect = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height, &float);
     let path = [block as u32];
     if let Some(page) = pb.page() {
@@ -652,6 +652,39 @@ impl<'a> Flow<'a> {
         true
     }
 
+    /// Keep with next for the end of a paragraph begun in an earlier column (#6829): in columns
+    /// being balanced, the piece holding its last line must leave room below for the next
+    /// paragraph to start (as [`Self::keep_together`] asks of a paragraph's start), or its last
+    /// lines (two under widow/orphan control) go over with that paragraph, as in Word. All of
+    /// them going over returns `l0`, and the caller moves on even from a column's top: the
+    /// balancing pass then runs onto another page and the columns are tried taller. Nothing
+    /// moves in the full-height pass that is the balancing's fallback, nor when the paragraph's
+    /// tail and the next paragraph's start could not fit a full column.
+    fn kept_tail_end(&self, ctx: &mut Ctx, pb: &PageBuilder, rooms: Rooms, fit: &Fit) -> usize {
+        let (rp, n, l0) = (&self.pl.rp, self.n(), self.l0);
+        // Not in the full-height fallback pass, which must keep the original layout.
+        let column = pb.uncapped_bottom() - pb.top;
+        let balancing = pb.balance.is_some_and(|(page, h)| page + 1 == pb.pages.len() && h + 0.01 < column);
+        if l0 == 0 || fit.l1 < n || fit.forced.is_some() || !rp.keep_next || !balancing || pb.web {
+            return fit.l1;
+        }
+        let (Some(first), Some(last)) = (self.pl.lines.get(l0), self.pl.lines.last()) else { return fit.l1 };
+        let tail = last.top + last.height - first.top + rooms.bottom;
+        let need = tail
+            + gap_after(ctx, self.block, rp, self.label.is_some())
+            + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone());
+        // A need no column can hold is left alone, as `keep_together` leaves it.
+        if pb.y + need <= pb.bottom + 0.01 || need > column + 0.01 {
+            return fit.l1;
+        }
+        let mut l1 = n.saturating_sub(if rp.widow_control { 2 } else { 1 }).max(l0);
+        // A row (text both sides of a floating object) stays together (`settled_end`).
+        while l1 > l0 && self.pl.lines.get(l1).is_some_and(|l| l.beside) {
+            l1 -= 1;
+        }
+        l1
+    }
+
     /// The end of the lines on this page after widow/orphan control, and keeping the rows beside
     /// floating objects together.
     /// Also says whether, balancing from Word 2013's layout, widow/orphan control alone moved every
@@ -753,7 +786,7 @@ impl<'a> Flow<'a> {
         self.space_here = 0.0;
         // Pictures, shapes and text boxes in these lines (web view: floats placed by this piece).
         let at = ObjFrame {
-            page: Some(PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror }),
+            page: Some(PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror }),
             col: (x, self.width),
             para_y: if pb.web { y } else { self.anchor_y },
             table_chr: None,
@@ -1080,11 +1113,14 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         let notes = para_notes(ctx.doc, p, &f.pl);
         let mut fit = f.fit_lines(ctx, pb, &notes, lead);
         let (end, widowed) = f.settled_end(ctx, pb, &fit);
+        let settled = end;
         fit.l1 = end;
+        fit.l1 = f.kept_tail_end(ctx, pb, rooms, &fit);
+        let kept_over = fit.l1 < settled;
         // On a fresh column an unfitting line can overflow. Strict widow control instead moves
         // the lines on without emitting anything and must release their late floats as well.
-        let overflow = end == f.l0 && f.fresh(pb) && !widowed;
-        if f.settle_late(pb, end, overflow) {
+        let overflow = fit.l1 == f.l0 && f.fresh(pb) && !widowed && !kept_over;
+        if f.settle_late(pb, fit.l1, overflow) {
             continue;
         }
         if fit.l1 == f.l0 {
@@ -1156,7 +1192,7 @@ pub(crate) fn place_outline_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragr
     let mut items = Vec::new();
     push_para(&mut items, (StoryRef::Body, &[block as u32]), &pl, (0, l1), (x, y), width, edges);
     let at = ObjFrame {
-        page: Some(PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror }),
+        page: Some(PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror }),
         col: (x, width),
         para_y: y,
         table_chr: None,
@@ -1224,6 +1260,24 @@ fn space_after_kept(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::Resolv
         }
     }
     after
+}
+
+/// The room the space after body paragraph `block` adds between it and the paragraph after it,
+/// beyond that paragraph's own space before (which [`next_first_line`] counts): the merged gap
+/// (the larger of the two, ISO/IEC 29500-1 §17.3.1.9), or both when they are summed. Nothing when
+/// contextual spacing or automatic spacing between list items drops it.
+fn gap_after(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara, listed: bool) -> f32 {
+    let after = space_after_kept(ctx, block, rp, listed);
+    if after <= 0.0 {
+        return 0.0;
+    }
+    let Some(Block::Para(next)) = ctx.doc.body.get(block + 1).map(|b| &**b) else { return after };
+    let nrp = ctx.doc.styles.resolve_para(&next.props);
+    // The next paragraph's contextual spacing, and automatic spacing between two list items,
+    // drop its own space before.
+    let dropped = (nrp.style == rp.style && nrp.contextual_spacing) || (listed && nrp.before_auto && ctx.has_label(next));
+    let before = if dropped { 0.0 } else { nrp.space_before.max(0.0) };
+    if ctx.doc.settings.sum_paragraph_spacing { after } else { (after - before).max(0.0) }
 }
 
 /// The room the paragraphs after `block` need on the page for keep with next: enough of the
@@ -1332,7 +1386,7 @@ mod tests {
             pb.cap_columns();
             // A preceding floating object leaves a narrow strip of the first column, but does
             // not occupy the second column. The same kept paragraph fits there in one line.
-            pb.excl.push((Rect::new(pb.col_x(), top, pb.col_w() - 26.0, 100.0), false, None, WrapText::BothSides, false));
+            pb.excl.push((Rect::new(pb.col_x(), top, pb.col_w() - 26.0, 100.0), false, None, WrapText::BothSides, crate::floats::AreaKind::Object));
             place_para_in_flow(ctx, pb, p, 0, top);
 
             assert_eq!(pb.pages.len(), 1, "a fitting candidate kept the balance attempt on its page");

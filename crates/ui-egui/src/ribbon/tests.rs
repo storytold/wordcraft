@@ -439,6 +439,14 @@ fn ribbon_groups_fit_above_their_labels() {
     // app's groups; they are never drawn, so they cannot run into a label. Only what lies on screen is checked.
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(2560.0, 900.0));
     for lang in crate::i18n::Lang::all() {
+        let missing_script = match lang.code() {
+            "ar" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (ar)", "Arab"),
+            "hi" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (hi)", "Deva"),
+            _ => false,
+        };
+        if missing_script {
+            continue;
+        }
         h.state_mut().run("ui.language", json!({"value": lang.code()})).unwrap();
         for tab in super::TABS.iter().filter(|t| **t != "File") {
             h.state_mut().run("ui.tab", json!({"tab": tab})).unwrap();
@@ -471,6 +479,11 @@ fn ribbon_groups_fit_above_their_labels() {
 /// Language Preferences… opens Options › Language, and French text shows by name, checked.
 #[test]
 fn language_menu_reaches_every_language() {
+    if crate::i18n::Lang::all().any(|l| l.code() == "ar")
+        && crate::test_harness::skip_without_embedded_script("ribbon::tests::language_menu_reaches_every_language", "Arab")
+    {
+        return;
+    }
     let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Bonjour")), crate::Services::default());
     let mut h = tab_harness(app, "Review");
     click_button(&mut h, "Language");
@@ -1592,4 +1605,55 @@ fn picture_and_shape_size_fields_show_unit_hints() {
         crate::test_harness::frames(&mut h, 40);
         assert!(h.query_by_label_contains(expected).is_some(), "{tab} W: hover tooltip shows unit hint");
     }
+}
+
+/// #4281: the Numbering drop-down lists "a. b. c." and applies it, then switching to another
+/// preset changes the list instead of turning it off.
+#[test]
+fn the_numbering_menu_offers_a_dot_b_dot_c_dot() {
+    use egui_kittest::kittest::{By, Queryable};
+    let item = |label: &'static str| By::new().label_contains(label);
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("text.insert", json!({"text": "One"})).unwrap();
+    let mut h = app_harness(a, vec2(2560.0, 900.0));
+    let label = |h: &mut egui_kittest::Harness<'_, crate::WordApp>| {
+        let l = h.state_mut().session.layout();
+        l.pages.iter().flat_map(|p| &p.items).find_map(|i| match i {
+            wordcraft_layout::Placed::Lines { para, l0: 0, .. } => para.label.as_ref().map(|lb| lb.text.clone()),
+            _ => None,
+        })
+    };
+    h.query_all(By::new().role(egui::accesskit::Role::Button).label("Numbering options")).last().expect("the Numbering arrow").click();
+    crate::test_harness::frames(&mut h, 3);
+    for want in ["1. 2. 3.", "a) b) c)", "a. b. c.", "i. ii. iii."] {
+        assert!(h.query(item(want)).is_some(), "the menu lists {want}");
+    }
+    h.get(item("a. b. c.")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(label(&mut h).as_deref(), Some("a."));
+    h.query_all(By::new().role(egui::accesskit::Role::Button).label("Numbering options")).last().expect("the Numbering arrow").click();
+    crate::test_harness::frames(&mut h, 3);
+    h.get(item("A. B. C.")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(label(&mut h).as_deref(), Some("A."), "another preset changes the list");
+}
+
+/// #8921: a size typed in the Font Size box and committed with Enter formats the selection.
+#[test]
+fn a_size_typed_in_the_font_size_box_formats_the_selection() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("15".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(st.get("size").and_then(Value::as_f64), Some(15.0));
 }

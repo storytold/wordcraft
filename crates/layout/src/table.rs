@@ -28,6 +28,18 @@ pub struct RowLayout {
     pub edge: f32,
     /// The row's cells: the items each one owns and where its content ends.
     pub cells: Vec<CellPart>,
+    /// What a vertical merge running over a page break adds to this row.
+    pub merge: MergeEdges,
+}
+
+/// Items of a row for vertical merges crossing a page break (#8872). Rows are laid out before
+/// they meet a page, so these are placed only when the row starts or ends one.
+#[derive(Default)]
+pub struct MergeEdges {
+    /// When the row is the first on a page: the continuing merge's fill and top border.
+    pub top: Vec<Placed>,
+    /// When the row is the last on a page: the closing bottom border of a merge running on.
+    pub end: Vec<Placed>,
 }
 
 /// A cell of a [`RowLayout`].
@@ -336,8 +348,12 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 /// How far left of its offset (`w:tblpX`) a floating table placed by one has its edge. Before
 /// Word 2013 layout the first cell's text is at the offset, moved by the table's indent; from it
 /// the edge is, moved in by half its left border, the indent ignored (measured in Word for
-/// Windows). A right-to-left table (`w:bidiVisual`) has its left edge at the offset in every
-/// mode: Word moves it by neither a cell margin nor the indent nor a border (#8517).
+/// Windows). A right-to-left table (`w:bidiVisual`) is put with its left edge at the offset in
+/// every mode, because Word moves it by neither a cell margin nor the indent nor a border (#8517).
+/// That matches Word before Word 2013 layout. From it Word still puts the table slightly off the
+/// offset: 0.72 pt to the right with no `w:left` border at its start, and 0.36 pt to the left
+/// with a 2 pt `w:left` border on its second cell. No rule for this was found, so it isn't
+/// modelled (#8949).
 pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
     if t.props.bidi_visual {
         return 0.0;
@@ -899,6 +915,16 @@ fn grow_vertical_merges(rows: &[Vec<CellBox>], heights: &mut [f32]) {
     }
 }
 
+/// Remember the fill (or none) each restart cell gives its merge's continuation.
+fn note_restart_fills(merge_fill: &mut std::collections::HashMap<usize, Rgb>, cells: &[CellBox]) {
+    for c in cells.iter().filter(|c| c.vmerge == VMerge::Restart) {
+        match c.fill {
+            Some(f) => merge_fill.insert(c.g, f),
+            None => merge_fill.remove(&c.g),
+        };
+    }
+}
+
 struct TableRows<'a> {
     story: StoryRef,
     table: &'a Table,
@@ -938,13 +964,17 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         .collect();
     // Second pass: place cells with their row height, fills and borders.
     let mut out = Vec::with_capacity(rows.len());
+    let mut merge_fill: std::collections::HashMap<usize, Rgb> = std::collections::HashMap::new();
     for (ri, cells) in rows.into_iter().enumerate() {
         if only.is_some_and(|(row, _)| row != ri) {
+            // The restart fills of earlier rows still shade the continuation of a merge.
+            note_restart_fills(&mut merge_fill, &cells);
             continue;
         }
         let rh = heights.get(ri).copied().unwrap_or(0.0);
         let exact = t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0));
         let mut items = Vec::new();
+        let mut merge = MergeEdges::default();
         let mut parts = Vec::with_capacity(cells.len());
         for (ci, c) in cells.into_iter().enumerate() {
             let first = items.len();
@@ -1049,6 +1079,29 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             if last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
             }
+            if c.vmerge == VMerge::Restart {
+                match c.fill {
+                    Some(f) => merge_fill.insert(c.g, f),
+                    None => merge_fill.remove(&c.g),
+                };
+            }
+            if !last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
+                merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+            }
+            if c.vmerge == VMerge::Continue {
+                let mut left = rh;
+                let mut k = ri + 1;
+                while cont.get(k).is_some_and(|v| v.contains(&c.g)) {
+                    left += heights.get(k).copied().unwrap_or(0.0);
+                    k += 1;
+                }
+                if let Some(color) = merge_fill.get(&c.g) {
+                    merge.top.push(Placed::Fill { rect: Rect::new(c.x, 0.0, c.w, left), color: *color });
+                }
+                if let Some(e) = b.top.filter(Border::is_visible) {
+                    merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
+                }
+            }
             if let Some(e) = b.left.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0, y0, x1: x0, y1, border: e });
             }
@@ -1075,6 +1128,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             bottom: bottoms.get(ri).copied().unwrap_or(0.0),
             edge: edges.get(ri).copied().unwrap_or(0.0),
             cells: parts,
+            merge,
         });
     }
     TableLayout { x, width: total, rows: out }
@@ -1374,9 +1428,50 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     }
     // The part left on the page is placed and never split again.
     Some((
-        RowLayout { height: cut, items: a, bottom: row.bottom, edge: 0.0, cells: Vec::new() },
-        RowLayout { height, items: b, bottom: row.bottom, edge: row.edge, cells: parts },
+        RowLayout {
+            height: cut,
+            items: a,
+            bottom: row.bottom,
+            edge: 0.0,
+            cells: Vec::new(),
+            merge: MergeEdges { top: row.merge.top.clone(), end: at_y(&row.merge.end, cut) },
+        },
+        RowLayout {
+            height,
+            items: b,
+            bottom: row.bottom,
+            edge: row.edge,
+            cells: parts,
+            merge: MergeEdges { top: shorter(&row.merge.top, row.height - height), end: at_y(&row.merge.end, height) },
+        },
     ))
+}
+
+/// Horizontal rules of a merge's edge moved to `y`.
+fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
+    items
+        .iter()
+        .map(
+            |it| {
+                if let Placed::Rule { x0, x1, border, .. } = it {
+                    Placed::Rule { x0: *x0, y0: y, x1: *x1, y1: y, border: *border }
+                } else {
+                    it.clone()
+                }
+            },
+        )
+        .collect()
+}
+
+/// The fills of a merge's top edge for a continuation `by` points shorter than its row.
+fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
+    items
+        .iter()
+        .map(|it| match it {
+            Placed::Fill { rect, color } => Placed::Fill { rect: Rect::new(rect.x, rect.y, rect.w, (rect.h - by).max(0.0)), color: *color },
+            other => other.clone(),
+        })
+        .collect()
 }
 
 type CellItems<'a> = Vec<std::borrow::Cow<'a, [Placed]>>;
@@ -1775,7 +1870,10 @@ fn apply_cell_widths(t: &Table, grid: &mut [f32]) {
     grid.copy_from_slice(&widths);
 }
 
-// An autofit table whose width matches its complete point-width rows but not its grid takes the rows.
+/// An autofit table whose width matches its complete point-width rows but not its grid takes the
+/// rows. Because `preferred_grid` fills in equal shares of `avail` when `tblGrid` is missing or
+/// has the wrong column count, this also covers tables with no usable grid whose width differs
+/// from `avail`: they take their column widths from the cells instead of equal shares.
 fn stale_grid_widths(t: &Table, grid: &[f32]) -> Option<Vec<f32>> {
     const WIDTH_EPSILON: f32 = 0.5;
     const EDGE_EPSILON: f32 = 0.01;
@@ -2033,6 +2131,61 @@ mod width_tests {
         grid.copy_from_slice(&table.grid);
         apply_cell_widths(&table, &mut grid);
         assert_eq!(grid, [100.0, 200.0, 250.0, 100.0], "a fixed table keeps its grid");
+    }
+
+    #[test]
+    fn grid_before_row_keeps_grid() {
+        let mut table = Table::new(2, 3, 300.0);
+        let cell_widths = [80.0, 100.0, 120.0];
+        for row in &mut table.rows {
+            for (cell, width) in row.cells.iter_mut().zip(cell_widths) {
+                cell.props.width = Some(width);
+            }
+        }
+        table.grid = vec![150.0, 150.0, 150.0];
+        table.props.width = Some(300.0);
+        assert_eq!(stale_grid_widths(&table, &table.grid).as_deref(), Some(cell_widths.as_slice()));
+
+        // Omit the first grid column. The cells still end at the same two edges as row one.
+        let row = &mut table.rows[1];
+        row.cells.remove(0);
+        row.props.grid_before = 1;
+        row.props.w_before = Some(cell_widths[0]);
+        assert_eq!(stale_grid_widths(&table, &table.grid), None);
+    }
+
+    #[test]
+    fn grid_after_row_keeps_grid() {
+        let mut table = Table::new(2, 3, 300.0);
+        for row in &mut table.rows {
+            for cell in &mut row.cells {
+                cell.props.width = Some(100.0);
+            }
+        }
+        table.rows[1].props.grid_after = 1;
+        table.grid = vec![150.0, 150.0, 150.0];
+        table.props.width = Some(300.0);
+        let mut grid = table.grid.clone();
+
+        apply_cell_widths(&table, &mut grid);
+        assert_eq!(grid, [150.0, 150.0, 150.0]);
+    }
+
+    #[test]
+    fn disagreeing_row_edges_keep_grid() {
+        let mut table = Table::new(2, 3, 300.0);
+        for (cell, width) in table.rows[0].cells.iter_mut().zip([100.0, 100.0, 100.0]) {
+            cell.props.width = Some(width);
+        }
+        for (cell, width) in table.rows[1].cells.iter_mut().zip([120.0, 80.0, 100.0]) {
+            cell.props.width = Some(width);
+        }
+        table.grid = vec![150.0, 150.0, 150.0];
+        table.props.width = Some(300.0);
+        let mut grid = table.grid.clone();
+
+        apply_cell_widths(&table, &mut grid);
+        assert_eq!(grid, [150.0, 150.0, 150.0]);
     }
 
     #[test]
