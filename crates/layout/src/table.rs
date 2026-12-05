@@ -129,7 +129,9 @@ fn valign_offset(valign: VAlign, cw: f32, across: f32) -> f32 {
 /// areas where the lines end up. A turned cell inside another turned cell's text is laid out
 /// once: the outer cell's own layouts lay it out again, and retrying at every level would
 /// multiply the layouts with each level of nesting. So is a draft (its row has no height): it is
-/// laid out again at the row's height.
+/// laid out again at the row's height. With the layout comes, when objects in it keep its text
+/// clear, the offset its lines were laid out at: they are placed there, clear of the objects,
+/// even when their alignment would move them on again.
 fn turned_box_aligned(
     ctx: &mut Ctx,
     (turn, cw, len): (TextDirection, f32, f32),
@@ -137,22 +139,25 @@ fn turned_box_aligned(
     mut off: f32,
     snap: &(Counters, u32),
     mut lay: impl FnMut(&mut Ctx, TurnedCell) -> BoxLayout,
-) -> BoxLayout {
+) -> (BoxLayout, Option<f32>) {
+    let wraps = |b: &BoxLayout| {
+        b.items.iter().any(|it| {
+            matches!(it, Placed::Object { wrap, .. } if !matches!(wrap, wordcraft_doc::para::Wrap::Inline | wordcraft_doc::para::Wrap::InFrontOfText | wordcraft_doc::para::Wrap::BehindText))
+        })
+    };
     let mut b = lay(ctx, TurnedCell::new(turn, cw, len, off));
     let retries = if ctx.turned_depth > 0 || ctx.turned_draft > 0 { 0 } else { 2 };
     for _ in 0..retries {
-        let wraps = b.items.iter().any(|it| {
-            matches!(it, Placed::Object { wrap, .. } if !matches!(wrap, wordcraft_doc::para::Wrap::Inline | wordcraft_doc::para::Wrap::InFrontOfText | wordcraft_doc::para::Wrap::BehindText))
-        });
         let next = valign_offset(valign, cw, b.height.max(b.floats_bottom));
-        if !wraps || (next - off).abs() < 0.1 {
+        if !wraps(&b) || (next - off).abs() < 0.1 {
             break;
         }
         off = next;
         (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
         b = lay(ctx, TurnedCell::new(turn, cw, len, off));
     }
-    b
+    let at = wraps(&b).then_some(off);
+    (b, at)
 }
 
 /// The stories of the text boxes of the floating objects among `items` (a group's each by the
@@ -184,9 +189,16 @@ fn stands_upright(it: &Placed, boxes: &[StoryRef]) -> bool {
     }
 }
 
-/// The thickness of the first line among `items` (none: 0).
-fn first_line_height(items: &[Placed]) -> f32 {
-    items.iter().find_map(|it| if let Placed::Lines { para, l0, .. } = it { para.lines.get(*l0).map(|l| l.height) } else { None }).unwrap_or(0.0)
+/// The thickness of the first line of `story` among `items` (none: 0), so a floating text box's
+/// lines laid out with a cell's text don't count.
+fn first_line_height(items: &[Placed], story: StoryRef) -> f32 {
+    items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { para, l0, story: s, .. } if *s == story => para.lines.get(*l0).map(|l| l.height),
+            _ => None,
+        })
+        .unwrap_or(0.0)
 }
 
 /// A turned cell's text laid out with line length `len`, its floating objects' wrap areas in its
@@ -215,6 +227,9 @@ struct Turned {
     len: f32,
     draft: bool,
     across: f32,
+    /// Where its lines were laid out across the cell, when objects in it keep its text clear
+    /// (see [`turned_box_aligned`]).
+    at: Option<f32>,
     /// The height it gives its row: one line's thickness in a row with no height, else none.
     least: f32,
     /// List counters and equation count before the cell, to lay it out again the same way.
@@ -911,15 +926,15 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 let len = set.unwrap_or(4.0);
                 let valign = cell.props.valign.or_else(|| look.and_then(|l| l.v_align)).unwrap_or_default();
                 ctx.turned_draft += u32::from(draft);
-                let BoxLayout { items, height, floats_bottom, .. } = turned_box_aligned(ctx, (turn, cw, len), valign, 0.0, &snap, |ctx, tc| {
+                let (BoxLayout { items, height, floats_bottom, .. }, at) = turned_box_aligned(ctx, (turn, cw, len), valign, 0.0, &snap, |ctx, tc| {
                     turned_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth), tc)
                 });
                 ctx.turned_draft -= u32::from(draft);
                 let across = height.max(floats_bottom);
                 // A row with no height is at least one of its lines thick (Word for Windows: a row
                 // of turned cells with nothing upright is as tall as one line of their text).
-                let least = if draft { first_line_height(&items) } else { 0.0 };
-                turned = Some(Turned { turn, len, draft, across, least, snap, region, ci, top: margins[0] + band_t });
+                let least = if draft { first_line_height(&items, story) } else { 0.0 };
+                turned = Some(Turned { turn, len, draft, across, at, least, snap, region, ci, top: margins[0] + band_t });
                 (items, least)
             } else {
                 let BoxLayout { mut items, mut height, floats_bottom, last_top, .. } = layout_box(
@@ -1133,7 +1148,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 // The lines run the cell's whole height (laid out again if the row grew): the
                 // cell's height so far is only its margins and borders.
                 let len = (align_span - (c.h - tn.least)).clamp(4.0, TURNED_LIMIT);
-                let mut across = tn.across;
+                let (mut across, mut at) = (tn.across, tn.at);
                 // Inside a draft the whole table is laid out again: no need to now.
                 if (tn.draft || (len - tn.len).abs() > 0.01)
                     && ctx.turned_draft == 0
@@ -1149,7 +1164,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     // least).
                     let cw = (c.w - m[1] - m[3]).max(4.0);
                     let off = valign_offset(c.valign, cw, tn.across);
-                    let b = turned_box_aligned(ctx, (tn.turn, cw, len), c.valign, off, &tn.snap, |ctx, tc| {
+                    let b;
+                    (b, at) = turned_box_aligned(ctx, (tn.turn, cw, len), c.valign, off, &tn.snap, |ctx, tc| {
                         turned_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth), tc)
                     });
                     (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
@@ -1158,7 +1174,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 // Lines stack across the cell from its start edge (right for top-to-bottom text,
                 // left for bottom-to-top); the vertical alignment moves them across it.
                 let cw = (c.w - m[1] - m[3]).max(0.0);
-                let off = valign_offset(c.valign, cw, across);
+                let off = at.unwrap_or_else(|| valign_offset(c.valign, cw, across));
                 let (ox, oy) = match tn.turn {
                     TextDirection::Up => (c.x + m[1] + off, tn.top + len),
                     _ => (c.x + m[1] + cw - off, tn.top),

@@ -4249,6 +4249,43 @@ fn a_row_of_turned_cells_alone_is_one_line_tall() {
     }
 }
 
+/// A floating text box in a turned cell doesn't size its row: a row of turned cells with no height
+/// is one line of their own text tall, not of the box's (a 48pt line in a box behind the text
+/// made it 48pt).
+#[test]
+fn a_floating_text_box_does_not_size_a_row_of_turned_cells() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let mut d = Document::from_text("After");
+    let mut t = Table::new(1, 2, 300.0);
+    t.props.style = None;
+    for c in &mut t.rows[0].cells {
+        c.props.text_direction = TextDirection::Down;
+        c.blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("xyz", Default::default()))];
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let big = wordcraft_doc::CharProps { size: Some(48.0), ..Default::default() };
+    let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::para_block(Paragraph::with_text("Box", big))]);
+    let shape = InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 100.0,
+        h: 60.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.75,
+        float: Float { wrap: Wrap::BehindText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: -150.0, y: 0.0, ..Default::default() },
+        story: Some(id),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 }, shape, &Default::default()).unwrap();
+    let l = lay(&d);
+    assert!(l.pages[0].items.iter().any(|i| matches!(i, Placed::Lines { story: StoryRef::Part(b), .. } if *b == id)), "the box's text is laid out");
+    let rect = l.pages[0].items.iter().find_map(|it| if let Placed::Cell { rect, cell: 0, .. } = it { Some(*rect) } else { None }).unwrap();
+    assert!(rect.h > 10.0 && rect.h < 20.0, "a line of the cell's text tall: {rect:?}");
+}
+
 /// Turned text in a narrow cell wraps at an at-least row's minimum height too, and what doesn't
 /// fit across the cell is cut off: the row doesn't grow (Word for Windows, two 30pt columns, a row
 /// at least 80pt, 12 words turned up or down: the row is 80.5pt border to border, four lines, no
