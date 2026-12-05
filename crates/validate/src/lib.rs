@@ -401,6 +401,36 @@ pub(crate) const STRUCT_TC_NO_P: RuleSpec = RuleSpec { id: "STRUCT-TC-NO-P", sev
 /// hold a terminal paragraph, so their ending is treated as unknown. Desktop behaviour
 /// unrecorded.
 pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::Observed };
+/// `STRUCT-SDT-NESTED`: a `w:sdt` directly nested inside another `w:sdt`'s `w:sdtContent`
+/// (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element) in relationship-reachable
+/// story parts (consumed-only reachability guard local to this check).
+/// Observed (issue #8234): a corpus document with directly nested run-level placeholder SDTs
+/// was refused by Word for Windows and prompted recovery in Word for Mac (refusal side under
+/// the binary-open ruling), while either SDT alone or both removed opened clean; a minimal
+/// synthetic directly nesting one run-level `w:sdt` inside another's `w:sdtContent` refused
+/// in Word for Mac while a single run-level SDT opened clean. Follow-up Windows Word probe
+/// batches measured run-level pairs in selected `mc:Choice` (`P1`), sole `mc:Fallback` (`P2`),
+/// referenced header (`P4`), glossary (`P5`), footer (`Q1`), footnotes (`Q2`), endnotes (`Q3`),
+/// and comments (`Q4`) as refused across two fresh sessions each, while `P3` (unresolved
+/// `mc:Choice` with clean `mc:Fallback`), `P6` (unselected `mc:Fallback`), and single-SDT
+/// validity controls (`P0`, `P5b`, `Q0`, `Q1s`–`Q4s`) opened clean. Direct run-level nesting
+/// across all seven relationship-reachable story parts in a selected branch reports `Error` /
+/// `Observed`.
+///
+/// EXPEDIENT INTERIM (measurement owed): direct nesting where the outer `w:sdt` is
+/// block-level (body, row, cell, text box, or glossary `w:docPartBody`) is unmeasured in
+/// desktop Word and reports `Warning` / `MsDocumented` (see `scan.rs`).
+///
+/// Counter-case (#5811 parity record, `crates/docx/tests/it/nested_block_controls.rs`): Word
+/// opens the saved repeating-section form (`w15:repeatingSection` owning
+/// `w15:repeatingSectionItem` owning a paragraph with an inline text control). Indirect
+/// ancestry (through `w:p`, tables, text boxes, or any other intervening element),
+/// repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`),
+/// relationship-unreachable orphan parts, and unselected `mc:AlternateContent` branches produce
+/// no finding. Unresolved `mc:AlternateContent` selection intersecting the pair (including inside
+/// either SDT's properties) or unresolved required namespaces withhold the finding and take the
+/// `Incomplete` path.
+pub(crate) const STRUCT_SDT_NESTED: RuleSpec = RuleSpec { id: "STRUCT-SDT-NESTED", severity: Severity::Error, evidence: Evidence::Observed };
 /// `MATH-PLACEMENT`: math elements where Word refuses them — an `m:oMath` nested in
 /// another `m:oMath`, math content outside any `m:oMath`, an `m:oMath` or `m:oMathPara`
 /// outside any `w:p`, or an `m:oMathPara` descended from a math element. MS-OI29500
@@ -555,6 +585,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     XML_UNDECLARED_PREFIX,
     XML_INVALID_CHAR,
     STRUCT_END_P,
+    STRUCT_SDT_NESTED,
     MATH_PLACEMENT,
     COMMENT_RANGE_COUNT,
     BOOKMARK_COUNT,
@@ -615,6 +646,9 @@ pub(crate) struct Acc {
     dml_coordinate_checked: bool,
     /// Document-wide count of measured `DML-COORDINATE` Error findings seen across all XML parts.
     dml_coordinate_errors: usize,
+    /// Document-wide count of measured `STRUCT-SDT-NESTED` run-level Error findings seen across all XML parts.
+    sdt_nesting_errors: usize,
+    sdt_nesting_ran: bool,
     incomplete: bool,
     limits: Limits,
     rule_counts: HashMap<&'static str, usize>,
@@ -674,6 +708,37 @@ impl Acc {
         self.dml_coordinate_errors = self.dml_coordinate_errors.saturating_add(1);
         if self.dml_coordinate_errors <= self.limits.findings_per_rule.saturating_add(1) {
             self.add(DML_COORDINATE.id, Some(part), message);
+        }
+    }
+
+    /// Record the SDT rule on its first WordprocessingML SDT, across all scanned parts.
+    pub(crate) fn ran_sdt_nesting(&mut self) {
+        if !self.sdt_nesting_ran {
+            self.ran(STRUCT_SDT_NESTED.id);
+            self.sdt_nesting_ran = true;
+        }
+    }
+
+    /// Total measured `STRUCT-SDT-NESTED` run-level Error findings seen across all XML parts so far.
+    pub(crate) fn sdt_nesting_errors(&self) -> usize {
+        self.sdt_nesting_errors
+    }
+
+    /// Count a measured `STRUCT-SDT-NESTED` run-level Error across the whole document and emit it
+    /// via [`Acc::add`] at most `findings_per_rule + 1` times so repeated overflow Errors cannot
+    /// append duplicate truncation coverage notes.
+    pub(crate) fn add_sdt_nesting_error(&mut self, part: String, message: String) {
+        observation_contract! {
+            rules: "STRUCT-SDT-NESTED";
+            collections: "-";
+            scope: "document-wide measured STRUCT-SDT-NESTED error count and capped emission";
+            loss: "per-rule finding cap";
+            fallback: "count every measured error across all XML parts and emit at most cap + 1 times so truncation is noted once";
+            package_loss: "independent";
+        }
+        self.sdt_nesting_errors = self.sdt_nesting_errors.saturating_add(1);
+        if self.sdt_nesting_errors <= self.limits.findings_per_rule.saturating_add(1) {
+            self.add(STRUCT_SDT_NESTED.id, Some(part), message);
         }
     }
 
@@ -1548,7 +1613,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.reachable*1,field.refs*5,field.sdt_nesting_warnings*1,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1592,6 +1657,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut refs_pooled_capped = false;
     let mut refs_pooled_part: Option<String> = None;
     let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
+    let mut sdt_nesting_warnings: Vec<DeferredSdtWarning> = Vec::new();
+    let mut sdt_nesting_warning_overflow_part: Option<String> = None;
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         if !package::is_xml_part(pkg, &e.name) {
             continue;
@@ -1622,9 +1689,17 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             continue;
         }
         let Some(text) = &e.decoded else { continue };
-        let mut scanned = scan::scan_part(&e.name, text, role, acc);
+        let mut scanned = scan::scan_part(&e.name, text, role, pkg.reachable.contains(&l), acc);
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
+        append_sdt_nesting_warnings(
+            &mut sdt_nesting_warnings,
+            &mut sdt_nesting_warning_overflow_part,
+            &e.name,
+            scanned.sdt_nesting_warnings,
+            scanned.sdt_nesting_warning_overflow,
+            acc.limits.findings_per_rule,
+        );
 
         *note_incomplete_parts.entry(l.clone()).or_default() |= scanned.note_loss;
         if append_note_items(&mut note_listings, &mut special_notes, &e.name, scanned.note_listings, scanned.special_notes, acc.limits.facts) {
@@ -1719,6 +1794,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
     }
     flush_dml_coordinate_warnings(dml_coordinate_warnings, acc);
+    flush_sdt_nesting_warnings(sdt_nesting_warnings, sdt_nesting_warning_overflow_part, acc);
     if pooled_capped {
         let part = facts_pooled_part.as_deref().unwrap_or("an unknown part");
         acc.note(format!("the pooled story facts exceeded {} entries at {part}; later facts were not recorded", acc.limits.facts));
@@ -1789,6 +1865,64 @@ fn flush_dml_coordinate_warnings(deferred: Vec<DeferredDmlWarning>, acc: &mut Ac
             scan::DmlWarnEvidence::Unmeasured => Evidence::MsDocumented,
         };
         acc.add_graded(DML_COORDINATE.id, Severity::Warning, evidence, Some(part), message);
+    }
+}
+
+type DeferredSdtWarning = (String, String);
+
+/// Buffer deferred `STRUCT-SDT-NESTED` block-level Warnings across XML parts up to one past the
+/// finding cap so Warnings can be emitted after all parts have been scanned without crowding out
+/// measured run-level Errors, and retain the first part that dropped a pending Warning candidate
+/// onto a selected sole leading `mc:Fallback`.
+fn append_sdt_nesting_warnings(
+    out: &mut Vec<DeferredSdtWarning>,
+    overflow_part: &mut Option<String>,
+    part: &str,
+    part_warnings: Vec<String>,
+    part_warning_overflow: bool,
+    cap: usize,
+) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*2";
+        scope: "bounded deferred STRUCT-SDT-NESTED block warnings across XML parts";
+        loss: "per-rule finding cap";
+        fallback: "retain up to one warning past the cap to exercise truncation after measured errors";
+        package_loss: "independent";
+    }
+
+    if part_warning_overflow && overflow_part.is_none() {
+        *overflow_part = Some(part.to_string());
+    }
+    let budget = cap.saturating_add(1).saturating_sub(out.len());
+    out.extend(part_warnings.into_iter().take(budget).map(|message| (part.to_string(), message)));
+}
+
+/// Emit deferred `STRUCT-SDT-NESTED` block-level Warnings after all XML parts have been scanned,
+/// keeping at most one overflow Warning when measured run-level Errors have not already exceeded
+/// the cap. If a selected leading `mc:Fallback` dropped a pending Warning candidate at cap and
+/// retained findings did not already trigger normal per-rule truncation, mark the run `Incomplete`.
+fn flush_sdt_nesting_warnings(deferred: Vec<DeferredSdtWarning>, warning_overflow_part: Option<String>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "type.Vec*1";
+        scope: "deferred STRUCT-SDT-NESTED block warnings emitted after all XML parts";
+        loss: "per-rule finding cap";
+        fallback: "emit measured run-level errors ahead of interim block warnings, trigger truncation at most once, and mark Incomplete if pending warning admission loss is not already covered by normal truncation";
+        package_loss: "independent";
+    }
+
+    let errors_seen = acc.sdt_nesting_errors;
+    let deferred_len = deferred.len();
+    let remaining = if errors_seen > acc.limits.findings_per_rule { 0 } else { (acc.limits.findings_per_rule - errors_seen).saturating_add(1) };
+    for (part, message) in deferred.into_iter().take(remaining) {
+        acc.add_graded(STRUCT_SDT_NESTED.id, Severity::Warning, Evidence::MsDocumented, Some(part), message);
+    }
+    if let Some(part) = warning_overflow_part
+        && errors_seen.saturating_add(deferred_len) <= acc.limits.findings_per_rule
+    {
+        acc.note(format!("{part}: STRUCT-SDT-NESTED deferred warning candidate queue reached the per-rule cap; further candidates were withheld"));
+        acc.set_incomplete();
     }
 }
 
@@ -7259,6 +7393,391 @@ mod budget_tests {
     }
 
     #[test]
+    fn nested_sdt_budget_keeps_run_errors_ahead_of_block_warnings_across_orderings_and_parts() {
+        let wrap_doc = |body: &str| format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body>{body}</w:body></w:document>"#).into_bytes();
+        let wrap_hdr = |body: &str| format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}">{body}</w:hdr>"#).into_bytes();
+        let zip_doc = |body: &str| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", wrap_doc(body)),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+        let block_warn = "<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:sdtContent></w:sdt>";
+        let inline_err = "<w:p><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>";
+        let limits = Limits { findings_per_rule: 3, ..Limits::default() };
+
+        // Warnings-first, Errors-first, and interleaved orderings all keep measured run-level
+        // Errors ahead of block-level Warnings and bound total STRUCT-SDT-NESTED findings to cap.
+        for (label, body) in [
+            ("warnings then error", format!("{block_warn}{block_warn}{block_warn}{block_warn}{inline_err}")),
+            ("error then warnings", format!("{inline_err}{block_warn}{block_warn}{block_warn}{block_warn}")),
+            ("interleaved", format!("{block_warn}{block_warn}{inline_err}{block_warn}{block_warn}")),
+        ] {
+            let report = validate_bytes_limited(&zip_doc(&body), limits);
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+            let sdt: Vec<_> = report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+            assert_eq!(sdt.len(), 3, "{label}: {sdt:?}");
+            assert_eq!(sdt.iter().filter(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed).count(), 1, "{label}: {sdt:?}");
+            assert_eq!(sdt.iter().filter(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented).count(), 2, "{label}: {sdt:?}");
+            assert_eq!(
+                report.coverage_notes.iter().filter(|n| n.starts_with("more than 3 STRUCT-SDT-NESTED")).count(),
+                1,
+                "{label}: {:?}",
+                report.coverage_notes
+            );
+        }
+
+        // Cross-part: block Warnings in word/document.xml exhaust the cap before a run-level Error
+        // in a referenced header part; the Error must still be reported and Fail.
+        let cross_part = tiny_zip(&[
+            (
+                "[Content_Types].xml",
+                content_types_with_override("word/header1.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"),
+            ),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", wrap_doc(&format!("{block_warn}{block_warn}{block_warn}{block_warn}"))),
+            (
+                "word/_rels/document.xml.rels",
+                rels(
+                    r#"<Relationship Id="rHdr1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+                ),
+            ),
+            ("word/header1.xml", wrap_hdr(inline_err)),
+        ]);
+        let cross_report = validate_bytes_limited(&cross_part, limits);
+        assert_eq!(cross_report.verdict, Verdict::Fail, "{cross_report:?}");
+        let cross_sdt: Vec<_> = cross_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(cross_sdt.len(), 3, "{cross_sdt:?}");
+        assert_eq!(
+            cross_sdt
+                .iter()
+                .filter(|f| f.part.as_deref() == Some("word/header1.xml") && f.severity == Severity::Error && f.evidence == Evidence::Observed)
+                .count(),
+            1,
+            "{cross_sdt:?}"
+        );
+        assert_eq!(cross_report.coverage_notes.iter().filter(|n| n.starts_with("more than 3 STRUCT-SDT-NESTED")).count(), 1);
+
+        // Block-only documents retain their Warning diagnostics (Pass within cap, Incomplete at overflow).
+        let block_within_cap = validate_bytes_limited(&zip_doc(&format!("{block_warn}{block_warn}")), limits);
+        assert_eq!(block_within_cap.verdict, Verdict::Pass, "{block_within_cap:?}");
+        let block_within_sdt: Vec<_> = block_within_cap.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(block_within_sdt.len(), 2, "{block_within_sdt:?}");
+        assert!(block_within_sdt.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented));
+
+        let block_overflow = validate_bytes_limited(&zip_doc(&format!("{block_warn}{block_warn}{block_warn}{block_warn}")), limits);
+        assert_eq!(block_overflow.verdict, Verdict::Incomplete, "{block_overflow:?}");
+        let block_overflow_sdt: Vec<_> = block_overflow.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(block_overflow_sdt.len(), 3, "{block_overflow_sdt:?}");
+        assert!(block_overflow_sdt.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented));
+        assert_eq!(block_overflow.coverage_notes.iter().filter(|n| n.starts_with("more than 3 STRUCT-SDT-NESTED")).count(), 1);
+
+        // Run-level Error overflow with extra block Warnings retains only Errors up to the cap
+        // and emits the truncation coverage note once.
+        let err_overflow =
+            validate_bytes_limited(&zip_doc(&format!("{block_warn}{inline_err}{inline_err}{inline_err}{inline_err}{block_warn}")), limits);
+        assert_eq!(err_overflow.verdict, Verdict::Fail, "{err_overflow:?}");
+        let err_sdt: Vec<_> = err_overflow.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(err_sdt.len(), 3, "{err_sdt:?}");
+        assert!(err_sdt.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed));
+        assert_eq!(err_overflow.coverage_notes.iter().filter(|n| n.starts_with("more than 3 STRUCT-SDT-NESTED")).count(), 1);
+    }
+
+    #[test]
+    fn nested_sdt_pending_fallback_withheld_candidates_do_not_starve_reportable_errors() {
+        let zip_doc = |body: &str| {
+            let xml =
+                format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><w:body>{body}</w:body></w:document>"#).into_bytes();
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", xml),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+        let withheld_pair = r#"<w:p xmlns:q="&unexpanded;"><q:sdt><w:sdtContent><w:sdt/></w:sdtContent></q:sdt></w:p>"#;
+        let block_warn = "<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:sdtContent></w:sdt>";
+        let inline_err = "<w:p><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>";
+        let cap_one = Limits { findings_per_rule: 1, ..Limits::default() };
+
+        // Core Finding 2 regression: sole leading mc:Fallback with two namespace-withheld
+        // candidates followed by a resolved run-level nested pair at cap=1 must report the
+        // Error and Fail, while also retaining the unresolved-namespace withholding note.
+        let withheld_then_error =
+            format!("<mc:AlternateContent><mc:Fallback>{withheld_pair}{withheld_pair}{inline_err}</mc:Fallback></mc:AlternateContent>");
+        let report = validate_bytes_limited(&zip_doc(&withheld_then_error), cap_one);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        let sdt: Vec<_> = report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(sdt.len(), 1, "{sdt:?}");
+        assert_eq!((sdt[0].severity, sdt[0].evidence), (Severity::Error, Evidence::Observed));
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("namespace")),
+            "withholding note must still be emitted when withheld candidates survive close: {:?}",
+            report.coverage_notes
+        );
+
+        // Withheld-only in sole leading mc:Fallback marks Incomplete with no SDT finding.
+        let withheld_only = format!("<mc:AlternateContent><mc:Fallback>{withheld_pair}{withheld_pair}</mc:Fallback></mc:AlternateContent>");
+        let withheld_report = validate_bytes_limited(&zip_doc(&withheld_only), cap_one);
+        assert_eq!(withheld_report.verdict, Verdict::Incomplete, "{withheld_report:?}");
+        assert!(!withheld_report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED"), "{withheld_report:?}");
+        assert!(
+            withheld_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("namespace")),
+            "{:?}",
+            withheld_report.coverage_notes
+        );
+
+        // Withholding must NOT be recorded at queue time: when a trailing Choice makes the
+        // leading Fallback's selection unresolved, close reports the MCE unresolved note rather
+        // than namespace withholding.
+        let leading_fallback_then_choice = format!(
+            r#"<mc:AlternateContent><mc:Fallback>{withheld_pair}{withheld_pair}</mc:Fallback><mc:Choice Requires="w"><w:p/></mc:Choice></mc:AlternateContent>"#
+        );
+        let mce_report = validate_bytes_limited(&zip_doc(&leading_fallback_then_choice), cap_one);
+        assert_eq!(mce_report.verdict, Verdict::Incomplete, "{mce_report:?}");
+        assert!(!mce_report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED"), "{mce_report:?}");
+        assert!(
+            mce_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("mc:AlternateContent")),
+            "{:?}",
+            mce_report.coverage_notes
+        );
+        assert!(
+            !mce_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("namespace")),
+            "withheld state must not be recorded before close: {:?}",
+            mce_report.coverage_notes
+        );
+
+        // Combined: inside a sole leading mc:Fallback at cap=1, two block Warnings AND two
+        // withheld candidates before a run-level Error must still retain the Error and Fail.
+        let combined = format!(
+            "<mc:AlternateContent><mc:Fallback>{block_warn}{block_warn}{withheld_pair}{withheld_pair}{inline_err}</mc:Fallback></mc:AlternateContent>"
+        );
+        let combined_report = validate_bytes_limited(&zip_doc(&combined), cap_one);
+        assert_eq!(combined_report.verdict, Verdict::Fail, "{combined_report:?}");
+        let combined_sdt: Vec<_> = combined_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(combined_sdt.len(), 1, "{combined_sdt:?}");
+        assert_eq!((combined_sdt[0].severity, combined_sdt[0].evidence), (Severity::Error, Evidence::Observed));
+        assert!(
+            combined_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("namespace")),
+            "{:?}",
+            combined_report.coverage_notes
+        );
+        assert_eq!(combined_report.coverage_notes.iter().filter(|n| n.starts_with("more than 1 STRUCT-SDT-NESTED")).count(), 1);
+    }
+
+    #[test]
+    fn nested_sdt_pending_repeating_candidates_do_not_starve_independent_errors() {
+        const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
+        let zip_doc = |body: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:w15="{NS_W15}"><w:body>{body}</w:body></w:document>"#
+            )
+            .into_bytes();
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", xml),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+        let resolved_pair = r#"<w:p><mc:AlternateContent><mc:Choice Requires="w"><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></mc:Choice></mc:AlternateContent></w:p>"#;
+        let cap_one = Limits { findings_per_rule: 1, ..Limits::default() };
+
+        // Core Fix 1 regression: outer SDT has a pending repeating-section marker inside a sole
+        // leading mc:Fallback whose two child SDT candidates would fill the cap=1 pending Error
+        // budget, followed by an independent nested pair inside a resolved mc:Choice. At close,
+        // the repeating marker exempts the first two candidates and the independent pair's Error
+        // must be emitted.
+        let repeating_then_independent = format!(
+            "<w:p><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtPr><w15:repeatingSection/></w:sdtPr><w:sdtContent><w:sdt/><w:sdt/>{resolved_pair}</w:sdtContent></mc:Fallback></mc:AlternateContent></w:sdt></w:p>"
+        );
+        let report = validate_bytes_limited(&zip_doc(&repeating_then_independent), cap_one);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        let sdt: Vec<_> = report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(sdt.len(), 1, "{sdt:?}");
+        assert_eq!((sdt[0].severity, sdt[0].evidence), (Severity::Error, Evidence::Observed));
+
+        // Nested leading mc:Fallback inside the repeating SDT's sdtContent: the outer SDT's
+        // pending marker lives on an ancestor AltCtx, yet candidates inside the inner Fallback
+        // must still not starve the independent resolved pair.
+        let nested_fallback = format!(
+            "<w:p><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtPr><w15:repeatingSection/></w:sdtPr><w:sdtContent><mc:AlternateContent><mc:Fallback><w:sdt/><w:sdt/>{resolved_pair}</mc:Fallback></mc:AlternateContent></w:sdtContent></mc:Fallback></mc:AlternateContent></w:sdt></w:p>"
+        );
+        let nested_report = validate_bytes_limited(&zip_doc(&nested_fallback), cap_one);
+        assert_eq!(nested_report.verdict, Verdict::Fail, "{nested_report:?}");
+        let nested_sdt: Vec<_> = nested_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(nested_sdt.len(), 1, "{nested_sdt:?}");
+        assert_eq!((nested_sdt[0].severity, nested_sdt[0].evidence), (Severity::Error, Evidence::Observed));
+
+        // Pure repeating-section SDT with >cap candidates in a sole leading Fallback stays clean.
+        let repeating_only = "<w:p><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtPr><w15:repeatingSection/></w:sdtPr><w:sdtContent><w:sdt/><w:sdt/><w:sdt/></w:sdtContent></mc:Fallback></mc:AlternateContent></w:sdt></w:p>";
+        let repeating_only_report = validate_bytes_limited(&zip_doc(repeating_only), cap_one);
+        assert_eq!(repeating_only_report.verdict, Verdict::Pass, "{repeating_only_report:?}");
+        assert!(repeating_only_report.findings.is_empty(), "{repeating_only_report:?}");
+
+        // Unresolved-namespace repeating marker in sole leading Fallback + independent pair:
+        // independent pair's Error survives AND namespace withholding is retained.
+        let unresolved_marker_then_independent = format!(
+            r#"<w:p xmlns:q="&unexpanded;"><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtPr><q:repeatingSection/></w:sdtPr><w:sdtContent><w:sdt/><w:sdt/>{resolved_pair}</w:sdtContent></mc:Fallback></mc:AlternateContent></w:sdt></w:p>"#
+        );
+        let unresolved_report = validate_bytes_limited(&zip_doc(&unresolved_marker_then_independent), cap_one);
+        assert_eq!(unresolved_report.verdict, Verdict::Fail, "{unresolved_report:?}");
+        let unresolved_sdt: Vec<_> = unresolved_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(unresolved_sdt.len(), 1, "{unresolved_sdt:?}");
+        assert_eq!((unresolved_sdt[0].severity, unresolved_sdt[0].evidence), (Severity::Error, Evidence::Observed));
+        assert!(
+            unresolved_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("namespace")),
+            "{:?}",
+            unresolved_report.coverage_notes
+        );
+
+        // Backstop: even if earlier candidates filled the pending Error queue before a late
+        // out-of-order w:sdtPr repeating marker exempted them, refusing admission to a later
+        // InlineError candidate must degrade to Incomplete rather than silently Passing.
+        let late_marker_backstop = format!(
+            "<w:p><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtContent><w:sdt/><w:sdt/>{resolved_pair}</w:sdtContent><w:sdtPr><w15:repeatingSection/></w:sdtPr></mc:Fallback></mc:AlternateContent></w:sdt></w:p>"
+        );
+        let backstop_report = validate_bytes_limited(&zip_doc(&late_marker_backstop), cap_one);
+        assert_eq!(backstop_report.verdict, Verdict::Incomplete, "{backstop_report:?}");
+        assert!(
+            backstop_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED")),
+            "admission refusal must leave a withholding record: {:?}",
+            backstop_report.coverage_notes
+        );
+
+        // Ordinary overflow (3 real InlineErrors in a sole leading Fallback at cap=1) still Fails
+        // with one finding and a single standard truncation note.
+        let inline_err = "<w:p><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>";
+        let ordinary_overflow = format!("<mc:AlternateContent><mc:Fallback>{inline_err}{inline_err}{inline_err}</mc:Fallback></mc:AlternateContent>");
+        let overflow_report = validate_bytes_limited(&zip_doc(&ordinary_overflow), cap_one);
+        assert_eq!(overflow_report.verdict, Verdict::Fail, "{overflow_report:?}");
+        let overflow_sdt: Vec<_> = overflow_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(overflow_sdt.len(), 1, "{overflow_sdt:?}");
+        assert_eq!(overflow_report.coverage_notes.iter().filter(|n| n.starts_with("more than 1 STRUCT-SDT-NESTED")).count(), 1);
+    }
+
+    #[test]
+    fn nested_sdt_pending_warning_overflow_marks_incomplete_without_duplicating_truncation() {
+        const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
+        let zip_doc = |body: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:w15="{NS_W15}"><w:body>{body}</w:body></w:document>"#
+            )
+            .into_bytes();
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", xml),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+        let resolved_block_pair = r#"<mc:AlternateContent><mc:Choice Requires="w"><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p><w:r><w:t>x</w:t></w:r></w:p></w:sdtContent></w:sdt></w:sdtContent></w:sdt></mc:Choice></mc:AlternateContent>"#;
+        let cap_one = Limits { findings_per_rule: 1, ..Limits::default() };
+
+        // Block-level analogue of the late-marker test: two block-level candidates fill the
+        // cap=1 pending Warning queue, causing the later independent block pair to be refused
+        // admission; the late w:sdtPr repeating marker then exempts the first two at Fallback
+        // close. The scan must degrade to Incomplete with a coverage note (never silent Pass).
+        let late_marker_block = format!(
+            "<w:sdt><mc:AlternateContent><mc:Fallback><w:sdtContent><w:sdt/><w:sdt/>{resolved_block_pair}</w:sdtContent><w:sdtPr><w15:repeatingSection/></w:sdtPr></mc:Fallback></mc:AlternateContent></w:sdt>"
+        );
+        let late_report = validate_bytes_limited(&zip_doc(&late_marker_block), cap_one);
+        assert_eq!(late_report.verdict, Verdict::Incomplete, "{late_report:?}");
+        assert!(!late_report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED"), "{late_report:?}");
+        assert!(
+            late_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("deferred warning")),
+            "pending Warning admission refusal must leave a withholding record: {:?}",
+            late_report.coverage_notes
+        );
+
+        // Nested sole leading mc:Fallback propagates pending Warning overflow outward too.
+        let nested_late_marker_block = format!(
+            "<w:sdt><mc:AlternateContent><mc:Fallback><w:sdtContent><mc:AlternateContent><mc:Fallback><w:sdt/><w:sdt/>{resolved_block_pair}</mc:Fallback></mc:AlternateContent></w:sdtContent><w:sdtPr><w15:repeatingSection/></w:sdtPr></mc:Fallback></mc:AlternateContent></w:sdt>"
+        );
+        let nested_late_report = validate_bytes_limited(&zip_doc(&nested_late_marker_block), cap_one);
+        assert_eq!(nested_late_report.verdict, Verdict::Incomplete, "{nested_late_report:?}");
+        assert!(!nested_late_report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED"), "{nested_late_report:?}");
+        assert!(
+            nested_late_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("deferred warning")),
+            "{:?}",
+            nested_late_report.coverage_notes
+        );
+
+        // Ordinary block-level Warning overflow (3 surviving block pairs in a sole leading
+        // Fallback at cap=1): normal per-rule truncation already accounts for the loss, so no
+        // extra deferred-warning overflow note may be emitted.
+        let block_warn = "<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p><w:r><w:t>x</w:t></w:r></w:p></w:sdtContent></w:sdt></w:sdtContent></w:sdt>";
+        let ordinary_block_overflow =
+            format!("<mc:AlternateContent><mc:Fallback>{block_warn}{block_warn}{block_warn}</mc:Fallback></mc:AlternateContent>");
+        let ordinary_report = validate_bytes_limited(&zip_doc(&ordinary_block_overflow), cap_one);
+        assert_eq!(ordinary_report.verdict, Verdict::Incomplete, "{ordinary_report:?}");
+        let ordinary_sdt: Vec<_> = ordinary_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(ordinary_sdt.len(), 1, "{ordinary_sdt:?}");
+        assert_eq!((ordinary_sdt[0].severity, ordinary_sdt[0].evidence), (Severity::Warning, Evidence::MsDocumented));
+        assert_eq!(ordinary_report.coverage_notes.iter().filter(|n| n.starts_with("more than 1 STRUCT-SDT-NESTED")).count(), 1);
+        assert!(
+            !ordinary_report.coverage_notes.iter().any(|n| n.contains("deferred warning")),
+            "normal truncation already records overflow: {:?}",
+            ordinary_report.coverage_notes
+        );
+
+        // Mixed Error + Warning across parts at cap=1: 1 surviving block Warning + 1 late-exempted
+        // block Warning + 1 dropped block Warning in document.xml, plus 1 run-level Error in
+        // header1.xml. Total retained findings (1 Error + 1 Warning) exceed cap=1 and trigger
+        // normal truncation, so no extra deferred-warning overflow note may be emitted.
+        let doc_xml = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:w15="{NS_W15}"><w:body><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtContent>{block_warn}<w:sdt/>{resolved_block_pair}</w:sdtContent><w:sdtPr><w15:repeatingSection/></w:sdtPr></mc:Fallback></mc:AlternateContent></w:sdt></w:body></w:document>"#
+        )
+        .into_bytes();
+        let hdr_xml = format!(
+            r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p></w:hdr>"#
+        )
+        .into_bytes();
+        let mixed_zip = tiny_zip(&[
+            (
+                "[Content_Types].xml",
+                content_types_with_override("word/header1.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"),
+            ),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", doc_xml),
+            (
+                "word/_rels/document.xml.rels",
+                rels(
+                    r#"<Relationship Id="rHdr1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+                ),
+            ),
+            ("word/header1.xml", hdr_xml),
+        ]);
+        let mixed_report = validate_bytes_limited(&mixed_zip, cap_one);
+        assert_eq!(mixed_report.verdict, Verdict::Fail, "{mixed_report:?}");
+        let mixed_sdt: Vec<_> = mixed_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(mixed_sdt.len(), 1, "{mixed_sdt:?}");
+        assert_eq!((mixed_sdt[0].severity, mixed_sdt[0].evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!(mixed_report.coverage_notes.iter().filter(|n| n.starts_with("more than 1 STRUCT-SDT-NESTED")).count(), 1);
+        assert!(
+            !mixed_report.coverage_notes.iter().any(|n| n.contains("deferred warning")),
+            "cross-part normal truncation already records overflow: {:?}",
+            mixed_report.coverage_notes
+        );
+
+        // Non-sole leading mc:Fallback (malformed MCE: Fallback followed by Choice) where a
+        // dropped pending Warning was the only non-exempted signal still marks Incomplete.
+        let non_sole_fallback = format!(
+            r#"<w:sdt><mc:AlternateContent><mc:Fallback><w:sdtContent><w:sdt/><w:sdt/>{resolved_block_pair}</w:sdtContent><w:sdtPr><w15:repeatingSection/></w:sdtPr></mc:Fallback><mc:Choice Requires="w"><w:sdtContent><w:p/></w:sdtContent></mc:Choice></mc:AlternateContent></w:sdt>"#
+        );
+        let non_sole_report = validate_bytes_limited(&zip_doc(&non_sole_fallback), cap_one);
+        assert_eq!(non_sole_report.verdict, Verdict::Incomplete, "{non_sole_report:?}");
+        assert!(!non_sole_report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED"), "{non_sole_report:?}");
+        assert!(
+            non_sole_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("mc:AlternateContent")),
+            "{:?}",
+            non_sole_report.coverage_notes
+        );
+    }
+
+    #[test]
     fn dml_coordinate_deferred_unselected_branch_warnings_preserve_observed_evidence_and_error_priority() {
         let wrap_doc = |body: &str| {
             format!(
@@ -8399,7 +8918,7 @@ mod budget_tests {
         xml.push_str("</w:document>");
         let mut acc = Acc::with_limits(Limits { depth: 512, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, true, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
         assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{:?}", report.findings);
@@ -8411,7 +8930,7 @@ mod budget_tests {
         let xml = format!(r#"<w:document xmlns:w="{}">{}</w:document>"#, NS_W, "<w:p/>".repeat(10_000));
         let mut acc = Acc::with_limits(Limits { events: 1000, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, true, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     }
