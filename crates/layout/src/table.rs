@@ -28,6 +28,18 @@ pub struct RowLayout {
     pub edge: f32,
     /// The row's cells: the items each one owns and where its content ends.
     pub cells: Vec<CellPart>,
+    /// What a vertical merge running over a page break adds to this row.
+    pub merge: MergeEdges,
+}
+
+/// Items of a row for vertical merges crossing a page break (#8872). Rows are laid out before
+/// they meet a page, so these are placed only when the row starts or ends one.
+#[derive(Default)]
+pub struct MergeEdges {
+    /// When the row is the first on a page: the continuing merge's fill and top border.
+    pub top: Vec<Placed>,
+    /// When the row is the last on a page: the closing bottom border of a merge running on.
+    pub end: Vec<Placed>,
 }
 
 /// A cell of a [`RowLayout`].
@@ -938,6 +950,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         .collect();
     // Second pass: place cells with their row height, fills and borders.
     let mut out = Vec::with_capacity(rows.len());
+    let mut merge_fill: std::collections::HashMap<usize, Rgb> = std::collections::HashMap::new();
     for (ri, cells) in rows.into_iter().enumerate() {
         if only.is_some_and(|(row, _)| row != ri) {
             continue;
@@ -945,6 +958,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         let rh = heights.get(ri).copied().unwrap_or(0.0);
         let exact = t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0));
         let mut items = Vec::new();
+        let mut merge = MergeEdges::default();
         let mut parts = Vec::with_capacity(cells.len());
         for (ci, c) in cells.into_iter().enumerate() {
             let first = items.len();
@@ -1049,6 +1063,28 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             if last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
             }
+            if c.vmerge == VMerge::Restart
+                && let Some(f) = c.fill
+            {
+                merge_fill.insert(c.g, f);
+            }
+            if !last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
+                merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+            }
+            if c.vmerge == VMerge::Continue {
+                let mut left = rh;
+                let mut k = ri + 1;
+                while cont.get(k).is_some_and(|v| v.contains(&c.g)) {
+                    left += heights.get(k).copied().unwrap_or(0.0);
+                    k += 1;
+                }
+                if let Some(color) = merge_fill.get(&c.g) {
+                    merge.top.push(Placed::Fill { rect: Rect::new(c.x, 0.0, c.w, left), color: *color });
+                }
+                if let Some(e) = b.top.filter(Border::is_visible) {
+                    merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
+                }
+            }
             if let Some(e) = b.left.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0, y0, x1: x0, y1, border: e });
             }
@@ -1075,6 +1111,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             bottom: bottoms.get(ri).copied().unwrap_or(0.0),
             edge: edges.get(ri).copied().unwrap_or(0.0),
             cells: parts,
+            merge,
         });
     }
     TableLayout { x, width: total, rows: out }
@@ -1374,9 +1411,50 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     }
     // The part left on the page is placed and never split again.
     Some((
-        RowLayout { height: cut, items: a, bottom: row.bottom, edge: 0.0, cells: Vec::new() },
-        RowLayout { height, items: b, bottom: row.bottom, edge: row.edge, cells: parts },
+        RowLayout {
+            height: cut,
+            items: a,
+            bottom: row.bottom,
+            edge: 0.0,
+            cells: Vec::new(),
+            merge: MergeEdges { top: row.merge.top.clone(), end: at_y(&row.merge.end, cut) },
+        },
+        RowLayout {
+            height,
+            items: b,
+            bottom: row.bottom,
+            edge: row.edge,
+            cells: parts,
+            merge: MergeEdges { top: shorter(&row.merge.top, row.height - height), end: at_y(&row.merge.end, height) },
+        },
     ))
+}
+
+/// Horizontal rules of a merge's edge moved to `y`.
+fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
+    items
+        .iter()
+        .map(
+            |it| {
+                if let Placed::Rule { x0, x1, border, .. } = it {
+                    Placed::Rule { x0: *x0, y0: y, x1: *x1, y1: y, border: *border }
+                } else {
+                    it.clone()
+                }
+            },
+        )
+        .collect()
+}
+
+/// The fills of a merge's top edge for a continuation `by` points shorter than its row.
+fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
+    items
+        .iter()
+        .map(|it| match it {
+            Placed::Fill { rect, color } => Placed::Fill { rect: Rect::new(rect.x, rect.y, rect.w, (rect.h - by).max(0.0)), color: *color },
+            other => other.clone(),
+        })
+        .collect()
 }
 
 type CellItems<'a> = Vec<std::borrow::Cow<'a, [Placed]>>;
