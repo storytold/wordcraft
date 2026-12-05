@@ -1098,6 +1098,65 @@ fn resolving_a_comment_mid_edit_keeps_the_typed_text() {
     assert!(text.contains("Typed "), "{text:?}");
 }
 
+/// Undoing Reopen locks the comment again without leaving its draft in an editable field
+/// or writing the draft into the resolved comment.
+#[test]
+fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().run("review.resolveComment", json!({"id": id, "value": true})).unwrap();
+    h.state_mut().run("review.resolveComment", json!({"id": id, "value": false})).unwrap();
+    steps(&mut h, 3);
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Draft to keep ");
+    let draft = draft_text(h.state()).expect("the balloon has an uncommitted draft");
+    assert!(draft.contains("Draft to keep"));
+    assert_eq!(comment_text(h.state(), id), "Original");
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().session.doc.comments[&id].resolved, "Undo takes back Reopen");
+    assert!(h.state().session.can_redo());
+    steps(&mut h, 3);
+    assert!(edit_field(&h).is_none(), "a resolved comment still has no editor");
+    leave_field(&mut h);
+    assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
+    assert!(h.state().status.as_ref().is_some_and(|s| s.text.contains("Reopen")));
+
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    assert!(!h.state().session.doc.comments[&id].resolved, "Redo reopens the same comment");
+    assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    steps(&mut h, 3);
+
+    let path = std::env::temp_dir().join(format!("wordcraft-9446-draft-{}.docx", std::process::id()));
+    h.state_mut().run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let saved = wordcraft_engine::io::open_path(&path).unwrap();
+    let saved_comment = saved.comments.values().next().unwrap();
+    assert!(saved_comment.resolved);
+    assert_eq!(saved.plain_text(StoryRef::Part(saved_comment.part)), "Original");
+    assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
+    assert!(h.state().status.as_ref().is_some_and(|s| s.text.contains("Reopen")));
+    assert!(!h.state_mut().close_requested(), "the retained draft still counts as unsaved");
+    let close = h.state_mut().run("ui.saveChanges", json!({"answer": "save"}));
+    assert!(close.is_err(), "Save and Close cannot silently discard a refused draft");
+    assert!(h.state().has_document());
+    assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
+
+    h.state_mut().run("review.resolveComment", json!({"id": id})).unwrap();
+    assert!(!h.state().session.doc.comments[&id].resolved);
+    let before_edit = h.state().session.undo_depth();
+    h.state_mut().run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let saved = wordcraft_engine::io::open_path(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let saved_comment = saved.comments.values().next().unwrap();
+    assert!(!saved_comment.resolved);
+    assert_eq!(saved.plain_text(StoryRef::Part(saved_comment.part)), draft);
+    assert!(draft_text(h.state()).is_none());
+    assert_eq!(h.state().session.undo_depth(), before_edit + 1, "the saved edit is its own undo step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(comment_text(h.state(), id), "Original");
+    assert!(!h.state().session.doc.comments[&id].resolved);
+}
+
 /// #9190: double-clicking a resolved comment balloon must not open it for editing.
 #[test]
 fn double_clicking_a_resolved_comment_balloon_does_not_open_edit() {

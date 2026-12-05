@@ -175,10 +175,9 @@ impl WordApp {
         if let Some(r) = self.ui_command(id, &params) {
             return r;
         }
-        // Resolve takes a whole thread, found from a reply's id or the caret, and its fields turn read-only: every
-        // draft is written first, for scripts and agents too (#9196). A refused draft stays.
+        // The open edit was handled before Resolve. Give the reply draft the same chance to land.
         if id == "review.resolveComment" {
-            let _ = panes::flush_comment_drafts(self);
+            let _ = panes::flush_reply_draft(self);
         }
         if id == "file.close" {
             return self.close_document(&params);
@@ -379,6 +378,14 @@ impl WordApp {
             self.keep_web_font(id, &params, v);
         }
         self.after_command(id);
+        if r.is_ok()
+            && matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo")
+            && let Some(comment) = panes::resolved_comment_draft(self)
+        {
+            // The history command still acts on its own step. A draft excluded from the
+            // restored comment stays pending and the status line explains how to recover it.
+            let _ = panes::commit_comment(self, comment);
+        }
         if let Err(e) = &r {
             self.status(e.clone());
         }

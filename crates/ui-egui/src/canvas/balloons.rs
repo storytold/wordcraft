@@ -57,8 +57,14 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     let scale = out.pages.first().map_or(1.0, |p| p.scale as f32);
     let (place, width) = if mw > 0.0 { (BalloonPlace::Column, mw * scale) } else { (BalloonPlace::Floating, FLOAT_WIDTH * scale) };
     let editable = crate::app::command_board::command_enabled(app, "review.editComment");
+    // The shared cards render an inline editor for any draft they receive. Keep a refused
+    // draft off the cards until Reopen, even when selection changes to another balloon.
+    let blocked_edit = if crate::panes::resolved_comment_draft(app).is_some() { app.canvas.comments.editing.take() } else { None };
     let shown =
         CommentBalloons::new(tl!("Comments"), &out.pages, &items, &mut app.canvas.comments).place(place).width(width).read_only(!editable).show(ui);
+    if let Some(edit) = blocked_edit {
+        app.canvas.comments.editing = Some(edit);
+    }
     app.canvas.balloon_rects = shown.cards.iter().filter_map(|(t, r)| Some((app_id(*t)?, *r))).collect();
     for edit in shown.edits {
         apply(app, &cards, edit);
@@ -106,6 +112,8 @@ fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit) {
         CommentEdit::Edit { thread, index, text, .. } => {
             let Some(id) = app_id(thread).and_then(|t| message_id(app, t, index)) else { return };
             if app.session.doc.comments.get(&id).is_some_and(|c| c.resolved) {
+                app.canvas.comments.edit(thread, index, text);
+                let _ = crate::panes::commit_comment(app, id);
                 return;
             }
             // An empty comment is deleted, as Word does.
