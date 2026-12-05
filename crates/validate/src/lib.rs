@@ -2067,6 +2067,13 @@ fn commit_deferred_sdt_part(
         acc.note(format!("{part}: STRUCT-SDT-NESTED deferred error candidate queue reached the per-rule cap; further candidates were withheld"));
         acc.set_incomplete();
     }
+    if deferred.fact_overflow {
+        acc.note(format!(
+            "{part}: STRUCT-SDT-NESTED deferred candidate queue reached the {}-entry fact budget; further candidates were withheld",
+            acc.limits.facts
+        ));
+        acc.set_incomplete();
+    }
 }
 
 /// Emit deferred `STRUCT-SDT-NESTED` block-level Warnings after all XML parts have been scanned,
@@ -7963,6 +7970,58 @@ mod budget_tests {
             non_sole_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("mc:AlternateContent")),
             "{:?}",
             non_sole_report.coverage_notes
+        );
+    }
+
+    #[test]
+    fn nested_sdt_withheld_fact_overflow_clears_on_exemption_and_reports_fact_budget() {
+        const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
+        let zip_doc = |body: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:w15="{NS_W15}"><w:body>{body}</w:body></w:document>"#
+            )
+            .into_bytes();
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", xml),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+        let facts_one = Limits { facts: 1, ..Limits::default() };
+
+        // Finding 3 shape: with facts = 1, a block-level outer SDT has a pending repeating marker
+        // in an outer sole leading Fallback. Candidate 1 fills the facts=1 withheld slot on the
+        // outer Fallback, and candidate 2 from the SAME outer SDT inside a nested sole leading
+        // Fallback is refused by the withheld queue's fact budget. When the outer Fallback closes
+        // and the repeating marker exempts both pairs, the overflow record must clear cleanly (Pass,
+        // no findings, no Incomplete).
+        let same_outer_exempted = "<w:sdt><mc:AlternateContent><mc:Fallback><w:sdtPr><w15:repeatingSection/></w:sdtPr><w:sdtContent><w:sdt/><mc:AlternateContent><mc:Fallback><w:sdt/></mc:Fallback></mc:AlternateContent></w:sdtContent></mc:Fallback></mc:AlternateContent></w:sdt>";
+        let exempt_report = validate_bytes_limited(&zip_doc(same_outer_exempted), facts_one);
+        assert_eq!(exempt_report.verdict, Verdict::Pass, "{exempt_report:?}");
+        assert!(exempt_report.findings.is_empty(), "{exempt_report:?}");
+        assert!(
+            !exempt_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED")),
+            "exempted outer SDT must clear its withheld-queue overflow: {:?}",
+            exempt_report.coverage_notes
+        );
+
+        // Control: same facts = 1 withheld-queue refusal when the refused candidate remains
+        // undecidable (unresolved-namespace repeating marker on the outer SDT so it is not proved
+        // exempt). Must degrade to Incomplete and cite the fact budget — NOT the per-rule cap.
+        let undecidable_fact_overflow = r#"<w:sdt xmlns:q="&unexpanded;"><mc:AlternateContent><mc:Fallback><w:sdtPr><q:repeatingSection/></w:sdtPr><w:sdtContent><w:sdt/><mc:AlternateContent><mc:Fallback><w:sdt/></mc:Fallback></mc:AlternateContent></w:sdtContent></mc:Fallback></mc:AlternateContent></w:sdt>"#;
+        let undecidable_report = validate_bytes_limited(&zip_doc(undecidable_fact_overflow), facts_one);
+        assert_eq!(undecidable_report.verdict, Verdict::Incomplete, "{undecidable_report:?}");
+        assert!(!undecidable_report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED"), "{undecidable_report:?}");
+        assert!(
+            undecidable_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("1-entry fact budget")),
+            "undecidable withheld-queue refusal must report the fact budget: {:?}",
+            undecidable_report.coverage_notes
+        );
+        assert!(
+            !undecidable_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("per-rule cap")),
+            "fact-budget refusal must not be misattributed to the per-rule cap: {:?}",
+            undecidable_report.coverage_notes
         );
     }
 

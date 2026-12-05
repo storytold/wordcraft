@@ -417,6 +417,7 @@ pub(crate) struct DeferredSdtPart {
     pub sdt_warnings: Vec<String>,
     pub warning_overflow: bool,
     pub error_overflow: bool,
+    pub fact_overflow: bool,
     pub ns_withheld: bool,
     pub alt_unresolved: bool,
 }
@@ -878,6 +879,9 @@ struct State {
     /// At least one deferred `STRUCT-SDT-NESTED` block-level Warning candidate was refused
     /// admission onto a selected sole leading `mc:Fallback` at the pending queue cap.
     sdt_nesting_warning_overflow_withheld: bool,
+    /// At least one deferred `STRUCT-SDT-NESTED` candidate was refused admission to the withheld
+    /// queue at the fact budget and remained undecidable after exemption resolution.
+    sdt_nesting_fact_overflow_withheld: bool,
     /// Deferred `STRUCT-SDT-NESTED` block-level warning messages collected in this part, bounded
     /// to one entry past the per-rule finding cap so Warnings cannot crowd out run-level Errors.
     sdt_nesting_warnings: Vec<String>,
@@ -1475,6 +1479,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, sdt_scope: SdtSc
             sdt_warnings: std::mem::take(&mut state.sdt_nesting_warnings),
             warning_overflow: state.sdt_nesting_warning_overflow_withheld,
             error_overflow: state.sdt_nesting_overflow_withheld,
+            fact_overflow: state.sdt_nesting_fact_overflow_withheld,
             ns_withheld: state.sdt_nesting_ns_withheld,
             alt_unresolved: state.sdt_nesting_alt_unresolved,
         });
@@ -1700,9 +1705,10 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             pending_sdt_errors: Vec::new(),
             pending_sdt_warnings: Vec::new(),
             pending_sdt_withheld: Vec::new(),
-            pending_sdt_withheld_closed: false,
-            pending_sdt_error_overflow: false,
-            pending_sdt_warning_overflow: false,
+            pending_sdt_withheld_closed: PendingOverflow::None,
+            pending_sdt_error_overflow: PendingOverflow::None,
+            pending_sdt_warning_overflow: PendingOverflow::None,
+            pending_sdt_fact_overflow: PendingOverflow::None,
             pending_repeating_markers: Vec::new(),
         });
         if !state.alt_noted {
@@ -1826,28 +1832,34 @@ fn resolve_closed_sdt_candidate(state: &mut State, mut cand: PendingSdtCandidate
 fn resolve_closed_pending_sdt(state: &mut State, closed: AltCtx, sole_fallback_selected: bool, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.alt_stack*4,field.frames*1,field.pending_sdt_errors*4,field.pending_sdt_warnings*4,field.pending_sdt_withheld*4,field.sdt_deferred_errors*1";
+        collections: "field.alt_stack*5,field.frames*5,field.pending_sdt_errors*4,field.pending_sdt_warnings*4,field.pending_sdt_withheld*4,field.sdt_deferred_errors*1";
         scope: "closing mc:AlternateContent deferred SDT nesting candidate resolution";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap; fact budget";
-        fallback: "re-evaluate buffered errors, warnings, and withheld candidates at AlternateContent close without letting withheld, pending-repeating, or warning candidates crowd out errors, and record Incomplete if any error or warning candidate was refused admission without normal truncation";
+        fallback: "re-evaluate buffered errors, warnings, and withheld candidates at AlternateContent close without letting withheld, pending-repeating, or warning candidates crowd out errors; clear overflow records whose sole outer SDT was proved exempt and report undecidable admission loss against the budget that actually refused it";
         package_loss: "independent";
     }
     state.pending_sdt_errors_total = state.pending_sdt_errors_total.saturating_sub(closed.pending_sdt_errors.len());
     state.pending_sdt_warnings_total = state.pending_sdt_warnings_total.saturating_sub(closed.pending_sdt_warnings.len());
     state.pending_sdt_withheld_total = state.pending_sdt_withheld_total.saturating_sub(closed.pending_sdt_withheld.len());
+    let withheld_closed = closed.pending_sdt_withheld_closed.resolve_against_frames(&state.frames);
+    let error_overflow = closed.pending_sdt_error_overflow.resolve_against_frames(&state.frames);
+    let warning_overflow = closed.pending_sdt_warning_overflow.resolve_against_frames(&state.frames);
+    let fact_overflow = closed.pending_sdt_fact_overflow.resolve_against_frames(&state.frames);
     if closed.pending_sdt_errors.is_empty()
         && closed.pending_sdt_warnings.is_empty()
         && closed.pending_sdt_withheld.is_empty()
-        && !closed.pending_sdt_withheld_closed
-        && !closed.pending_sdt_error_overflow
-        && !closed.pending_sdt_warning_overflow
+        && !withheld_closed.is_some()
+        && !error_overflow.is_some()
+        && !warning_overflow.is_some()
+        && !fact_overflow.is_some()
     {
         return;
     }
     if !sole_fallback_selected {
-        let any_unresolved = closed.pending_sdt_withheld_closed
-            || closed.pending_sdt_error_overflow
-            || closed.pending_sdt_warning_overflow
+        let any_unresolved = withheld_closed.is_some()
+            || error_overflow.is_some()
+            || warning_overflow.is_some()
+            || fact_overflow.is_some()
             || closed
                 .pending_sdt_errors
                 .iter()
@@ -1860,9 +1872,9 @@ fn resolve_closed_pending_sdt(state: &mut State, closed: AltCtx, sole_fallback_s
         return;
     }
     let outer_pending_idx = state.alt_stack.iter().rposition(|ctx| ctx.in_pending_fallback);
-    if closed.pending_sdt_withheld_closed {
+    if withheld_closed.is_some() {
         if let Some(outer_idx) = outer_pending_idx {
-            state.alt_stack[outer_idx].pending_sdt_withheld_closed = true;
+            state.alt_stack[outer_idx].pending_sdt_withheld_closed.merge(withheld_closed);
         } else {
             emit_sdt_nesting(state, SdtNestingKind::UnresolvedNamespace, part, acc);
         }
@@ -1871,9 +1883,9 @@ fn resolve_closed_pending_sdt(state: &mut State, closed: AltCtx, sole_fallback_s
     for cand in all_candidates {
         resolve_closed_sdt_candidate(state, cand, outer_pending_idx, part, acc);
     }
-    if closed.pending_sdt_error_overflow {
+    if error_overflow.is_some() {
         if let Some(outer_idx) = outer_pending_idx {
-            state.alt_stack[outer_idx].pending_sdt_error_overflow = true;
+            state.alt_stack[outer_idx].pending_sdt_error_overflow.merge(error_overflow);
         } else {
             let emitted = if state.sdt_deferred { state.sdt_deferred_errors.len() } else { acc.sdt_nesting_errors() };
             if emitted <= acc.limits.findings_per_rule {
@@ -1881,11 +1893,18 @@ fn resolve_closed_pending_sdt(state: &mut State, closed: AltCtx, sole_fallback_s
             }
         }
     }
-    if closed.pending_sdt_warning_overflow {
+    if warning_overflow.is_some() {
         if let Some(outer_idx) = outer_pending_idx {
-            state.alt_stack[outer_idx].pending_sdt_warning_overflow = true;
+            state.alt_stack[outer_idx].pending_sdt_warning_overflow.merge(warning_overflow);
         } else {
             state.sdt_nesting_warning_overflow_withheld = true;
+        }
+    }
+    if fact_overflow.is_some() {
+        if let Some(outer_idx) = outer_pending_idx {
+            state.alt_stack[outer_idx].pending_sdt_fact_overflow.merge(fact_overflow);
+        } else {
+            state.sdt_nesting_fact_overflow_withheld = true;
         }
     }
 }
@@ -1930,9 +1949,10 @@ fn flush_unclosed_pending_sdt(state: &mut State) {
         let has_pending_sdt = !ctx.pending_sdt_errors.is_empty()
             || !ctx.pending_sdt_warnings.is_empty()
             || !ctx.pending_sdt_withheld.is_empty()
-            || ctx.pending_sdt_withheld_closed
-            || ctx.pending_sdt_error_overflow
-            || ctx.pending_sdt_warning_overflow;
+            || ctx.pending_sdt_withheld_closed.is_some()
+            || ctx.pending_sdt_error_overflow.is_some()
+            || ctx.pending_sdt_warning_overflow.is_some()
+            || ctx.pending_sdt_fact_overflow.is_some();
         if has_pending_sdt {
             state.pending_sdt_errors_total = state.pending_sdt_errors_total.saturating_sub(ctx.pending_sdt_errors.len());
             state.pending_sdt_warnings_total = state.pending_sdt_warnings_total.saturating_sub(ctx.pending_sdt_warnings.len());
@@ -2055,6 +2075,13 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
     }
     if !state.sdt_deferred && state.sdt_nesting_overflow_withheld {
         acc.note(format!("{part}: STRUCT-SDT-NESTED deferred error candidate queue reached the per-rule cap; further candidates were withheld"));
+        acc.set_incomplete();
+    }
+    if !state.sdt_deferred && state.sdt_nesting_fact_overflow_withheld {
+        acc.note(format!(
+            "{part}: STRUCT-SDT-NESTED deferred candidate queue reached the {}-entry fact budget; further candidates were withheld",
+            acc.limits.facts
+        ));
         acc.set_incomplete();
     }
 }
@@ -2287,6 +2314,68 @@ enum SdtNestingKind {
     UnresolvedNamespace,
 }
 
+/// Tracks which outer `w:sdt` owns deferred-queue admission loss on an [`AltCtx`].
+///
+/// Retaining a single outer `(frame_idx, sdt_seq)` lets the loss clear cleanly if every refused
+/// candidate in the bucket belonged to one outer `w:sdt` that is later proved repeating; once a
+/// second distinct outer `w:sdt` overflows or the recorded outer `w:sdt` closes non-exempt, the
+/// state becomes [`PendingOverflow::Multiple`] and cannot be cleared by a single SDT's exemption.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PendingOverflow {
+    #[default]
+    None,
+    Single((usize, u64)),
+    Multiple,
+}
+
+impl PendingOverflow {
+    fn is_some(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn record(&mut self, outer_sdt: (usize, u64)) {
+        *self = match *self {
+            Self::None => Self::Single(outer_sdt),
+            Self::Single(existing) if existing == outer_sdt => Self::Single(existing),
+            Self::Single(_) | Self::Multiple => Self::Multiple,
+        };
+    }
+
+    fn merge(&mut self, other: Self) {
+        match other {
+            Self::None => {}
+            Self::Single(sdt) => self.record(sdt),
+            Self::Multiple => *self = Self::Multiple,
+        }
+    }
+
+    fn clear_if_exempt(&mut self, outer_sdt: (usize, u64)) {
+        if *self == Self::Single(outer_sdt) {
+            *self = Self::None;
+        }
+    }
+
+    fn promote_closed(&mut self, outer_sdt: (usize, u64)) {
+        if *self == Self::Single(outer_sdt) {
+            *self = Self::Multiple;
+        }
+    }
+
+    fn resolve_against_frames(self, frames: &[Frame]) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Single(outer) => {
+                if let Some(f) = frames.get(outer.0).filter(|f| f.sdt_seq == outer.1) {
+                    if f.is_repeating_sdt { Self::None } else { Self::Single(outer) }
+                } else {
+                    Self::Multiple
+                }
+            }
+            Self::Multiple => Self::Multiple,
+        }
+    }
+}
+
 /// Deferred `STRUCT-SDT-NESTED` candidate awaiting properties/MCE resolution before commit.
 #[derive(Clone, Copy)]
 struct PendingSdtCandidate {
@@ -2397,6 +2486,11 @@ fn exempt_queued_sdt_candidates(state: &mut State, outer_sdt: (usize, u64)) {
         let withheld_before = ctx.pending_sdt_withheld.len();
         ctx.pending_sdt_withheld.retain(|c| c.outer_sdt != outer_sdt);
         state.pending_sdt_withheld_total = state.pending_sdt_withheld_total.saturating_sub(withheld_before - ctx.pending_sdt_withheld.len());
+
+        ctx.pending_sdt_withheld_closed.clear_if_exempt(outer_sdt);
+        ctx.pending_sdt_error_overflow.clear_if_exempt(outer_sdt);
+        ctx.pending_sdt_warning_overflow.clear_if_exempt(outer_sdt);
+        ctx.pending_sdt_fact_overflow.clear_if_exempt(outer_sdt);
     }
 }
 
@@ -2419,17 +2513,20 @@ fn finalize_closed_outer_sdt(state: &mut State, outer_sdt: (usize, u64), f: &Fra
         exempt_queued_sdt_candidates(state, outer_sdt);
         return;
     }
-    if !f.alt_unresolved_pr && !f.unresolved_repeating_sdt {
-        return;
-    }
     for ctx in &mut state.alt_stack {
-        for cand in ctx.pending_sdt_errors.iter_mut().chain(ctx.pending_sdt_warnings.iter_mut()).chain(ctx.pending_sdt_withheld.iter_mut()) {
-            if cand.outer_sdt == outer_sdt {
-                if f.alt_unresolved_pr {
-                    cand.outer_alt_unresolved = true;
-                }
-                if f.unresolved_repeating_sdt {
-                    cand.kind = SdtNestingKind::UnresolvedNamespace;
+        ctx.pending_sdt_withheld_closed.promote_closed(outer_sdt);
+        ctx.pending_sdt_error_overflow.promote_closed(outer_sdt);
+        ctx.pending_sdt_warning_overflow.promote_closed(outer_sdt);
+        ctx.pending_sdt_fact_overflow.promote_closed(outer_sdt);
+        if f.alt_unresolved_pr || f.unresolved_repeating_sdt {
+            for cand in ctx.pending_sdt_errors.iter_mut().chain(ctx.pending_sdt_warnings.iter_mut()).chain(ctx.pending_sdt_withheld.iter_mut()) {
+                if cand.outer_sdt == outer_sdt {
+                    if f.alt_unresolved_pr {
+                        cand.outer_alt_unresolved = true;
+                    }
+                    if f.unresolved_repeating_sdt {
+                        cand.kind = SdtNestingKind::UnresolvedNamespace;
+                    }
                 }
             }
         }
@@ -2575,9 +2672,9 @@ fn queue_pending_sdt_withheld(state: &mut State, ctx_idx: usize, candidate: Pend
     let ctx = &mut state.alt_stack[ctx_idx];
     if !outer_still_open_at_close {
         match candidate.kind {
-            SdtNestingKind::UnresolvedNamespace => ctx.pending_sdt_withheld_closed = true,
-            SdtNestingKind::InlineError => ctx.pending_sdt_error_overflow = true,
-            SdtNestingKind::BlockWarning => ctx.pending_sdt_warning_overflow = true,
+            SdtNestingKind::UnresolvedNamespace => ctx.pending_sdt_withheld_closed.record(candidate.outer_sdt),
+            SdtNestingKind::InlineError => ctx.pending_sdt_error_overflow.record(candidate.outer_sdt),
+            SdtNestingKind::BlockWarning => ctx.pending_sdt_warning_overflow.record(candidate.outer_sdt),
         }
         return;
     }
@@ -2587,11 +2684,7 @@ fn queue_pending_sdt_withheld(state: &mut State, ctx_idx: usize, candidate: Pend
         ctx.pending_sdt_withheld.push(candidate);
         state.pending_sdt_withheld_total = state.pending_sdt_withheld_total.saturating_add(1);
     } else {
-        match candidate.kind {
-            SdtNestingKind::UnresolvedNamespace => ctx.pending_sdt_withheld_closed = true,
-            SdtNestingKind::InlineError => ctx.pending_sdt_error_overflow = true,
-            SdtNestingKind::BlockWarning => ctx.pending_sdt_warning_overflow = true,
-        }
+        ctx.pending_sdt_fact_overflow.record(candidate.outer_sdt);
     }
 }
 
@@ -2619,7 +2712,7 @@ fn queue_pending_sdt_candidate(state: &mut State, ctx_idx: usize, candidate: Pen
                 state.alt_stack[ctx_idx].pending_sdt_errors.push(candidate);
                 state.pending_sdt_errors_total = state.pending_sdt_errors_total.saturating_add(1);
             } else {
-                state.alt_stack[ctx_idx].pending_sdt_error_overflow = true;
+                state.alt_stack[ctx_idx].pending_sdt_error_overflow.record(candidate.outer_sdt);
             }
         }
         SdtNestingKind::BlockWarning => {
@@ -2627,7 +2720,7 @@ fn queue_pending_sdt_candidate(state: &mut State, ctx_idx: usize, candidate: Pen
                 state.alt_stack[ctx_idx].pending_sdt_warnings.push(candidate);
                 state.pending_sdt_warnings_total = state.pending_sdt_warnings_total.saturating_add(1);
             } else {
-                state.alt_stack[ctx_idx].pending_sdt_warning_overflow = true;
+                state.alt_stack[ctx_idx].pending_sdt_warning_overflow.record(candidate.outer_sdt);
             }
         }
         SdtNestingKind::UnresolvedNamespace => {
@@ -3757,17 +3850,20 @@ struct AltCtx {
     /// `mc:AlternateContent` (so it is still open at block close and could still be discarded as a
     /// repeating section), deduplicated per outer `w:sdt`.
     pending_sdt_withheld: Vec<PendingSdtCandidate>,
-    /// Whether at least one unresolved-namespace `STRUCT-SDT-NESTED` candidate whose outer `w:sdt`
-    /// opened inside this `mc:AlternateContent` (already closed by block close) was deferred here.
-    pending_sdt_withheld_closed: bool,
-    /// Whether at least one deferred `STRUCT-SDT-NESTED` run-level Error candidate was refused
-    /// admission onto this block at the pending cap (backstop: degrades to `Incomplete` unless
-    /// emitted error truncation already records overflow).
-    pending_sdt_error_overflow: bool,
-    /// Whether at least one deferred `STRUCT-SDT-NESTED` block-level Warning candidate was refused
-    /// admission onto this block at the pending cap (backstop: degrades to `Incomplete` unless
-    /// normal per-rule truncation already accounts for the loss).
-    pending_sdt_warning_overflow: bool,
+    /// Unresolved-namespace `STRUCT-SDT-NESTED` candidate(s) whose outer `w:sdt` opened inside
+    /// this `mc:AlternateContent`, retaining outer-SDT identity so a late repeating marker before
+    /// the outer SDT closes can clear the record.
+    pending_sdt_withheld_closed: PendingOverflow,
+    /// Deferred `STRUCT-SDT-NESTED` run-level Error admission loss at the per-rule cap, retaining
+    /// outer-SDT identity so exemption of a sole overflowing SDT clears it.
+    pending_sdt_error_overflow: PendingOverflow,
+    /// Deferred `STRUCT-SDT-NESTED` block-level Warning admission loss at the per-rule cap,
+    /// retaining outer-SDT identity so exemption of a sole overflowing SDT clears it.
+    pending_sdt_warning_overflow: PendingOverflow,
+    /// Deferred `STRUCT-SDT-NESTED` withheld-queue admission loss at the fact budget, retaining
+    /// outer-SDT identity so exemption of a sole overflowing SDT clears it and undecidable loss
+    /// reports the fact budget rather than the per-rule cap.
+    pending_sdt_fact_overflow: PendingOverflow,
     /// Repeating-section markers recorded on enclosing `w:sdt` frames while inside a leading
     /// `mc:Fallback` strictly nested inside those SDTs, re-evaluated when this block closes.
     pending_repeating_markers: Vec<PendingRepeatingMarker>,
