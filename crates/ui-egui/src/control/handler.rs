@@ -70,7 +70,19 @@ pub fn inspect(app: &mut WordApp, ctx: &egui::Context) -> Value {
         "document": app.session.document_id(),
         "documents": app.session.documents(),
         "perf": {"frameMs": app.frame_ms, "layoutMs": app.session.layout().ms},
+        "agentLink": agent_link(app),
     })
+}
+
+/// The agent link for `ui.inspect` ([`crate::agents`]); `null` without one.
+fn agent_link(app: &WordApp) -> Value {
+    #[cfg(not(target_arch = "wasm32"))]
+    return app.agent_link_json();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        Value::Null
+    }
 }
 
 /// Programmatic calls never open the Save prompt, so closing unsaved work must be explicit:

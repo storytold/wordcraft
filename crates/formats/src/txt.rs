@@ -4,7 +4,7 @@
 //! Export writes UTF-8 with CRLF line ends; list paragraphs get their label and a tab, table
 //! cells are separated by tabs.
 
-use wordcraft_doc::Document;
+use wordcraft_doc::{Document, Paragraph, para_block};
 
 pub use wordcraft_doc::encoding::cp1252;
 
@@ -66,12 +66,24 @@ pub fn decode_as(b: &[u8], label: &str) -> Option<String> {
     Some(enc.decode(b).0.into_owned())
 }
 
-/// A document with one paragraph per line.
+/// A document with one paragraph per line, with vertical tabs as manual line breaks.
 pub fn import(bytes: &[u8]) -> Document {
     let text = decode(bytes);
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let clean: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t' | '\u{000B}' | '\u{000C}' | '\u{000E}')).collect();
-    Document::from_text(&clean)
+    let mut doc = Document::new();
+    doc.body = clean
+        .split('\n')
+        .map(|line| {
+            let paragraph = if line.contains('\u{000B}') {
+                Paragraph::with_text(&line.replace('\u{000B}', "\n"), Default::default())
+            } else {
+                Paragraph::with_text(line, Default::default())
+            };
+            para_block(paragraph)
+        })
+        .collect();
+    doc
 }
 
 /// [`import`] onto `page`: plain text gives no page size (#1381).
@@ -94,7 +106,12 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                     }
                     None => lists.reset(),
                 }
-                line.push_str(&p.shown_text().replace('\n', "\r\n").replace(['\u{000C}', '\u{000E}'], ""));
+                let text = p.shown_text();
+                if depth == 0 {
+                    line.push_str(&text.replace('\n', "\r\n").replace(['\u{000C}', '\u{000E}'], ""));
+                } else {
+                    line.push_str(&text.replace('\u{000C}', ""));
+                }
                 out.push(line);
             }
             FBlock::Table(t) => {
@@ -108,8 +125,8 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                         } else {
                             let mut v = Vec::new();
                             blocks_text(&c.blocks, &mut v, &mut ListCounter::default(), depth + 1);
-                            let text = v.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
-                            cells.push(text);
+                            // Flatten breaks and tabs inside a field without changing its spacing.
+                            cells.push(v.join(" ").replace("\r\n", " ").replace(['\t', '\r', '\n', '\u{000B}', '\u{000E}'], " "));
                         }
                         for _ in 1..c.colspan.clamp(1, 63) {
                             cells.push(String::new());
@@ -138,7 +155,8 @@ pub fn export(doc: &Document) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::model::{Cell, Fmt, Para};
-    use wordcraft_doc::StoryRef;
+    use wordcraft_doc::para::{COLUMN_BREAK, LINE_BREAK, PAGE_BREAK};
+    use wordcraft_doc::{Block, CharProps, Paragraph, SectionProps, Table, para_block};
 
     #[test]
     fn test_utf32_bom_decode_and_sniffing() {
@@ -164,10 +182,39 @@ mod tests {
 
     #[test]
     fn test_import_preserves_soft_breaks() {
-        let raw = b"Line 1\x0BSoft break\x0ECol break";
-        let doc = import(raw);
-        let text = doc.plain_text(StoryRef::Body);
-        assert_eq!(text, "Line 1\u{000B}Soft break\u{000E}Col break");
+        let page = SectionProps { page_w: 432.0, ..Default::default() };
+        let doc = import_on(b"A\x0BB\nC\x0CD\x0EE\r\nF", &page);
+        let first = format!("A{LINE_BREAK}B");
+        let second = format!("C{PAGE_BREAK}D{COLUMN_BREAK}E");
+        assert_eq!(doc.body.len(), 3);
+        assert_eq!(doc.body[0].as_para().map(|p| p.text.as_str()), Some(first.as_str()));
+        assert_eq!(doc.body[1].as_para().map(|p| p.text.as_str()), Some(second.as_str()));
+        assert_eq!(doc.body[2].as_para().map(|p| p.text.as_str()), Some("F"));
+        assert_eq!(doc.last_section, page);
+    }
+
+    #[test]
+    fn imported_vertical_tab_round_trips_as_docx_line_break() -> Result<(), wordcraft_docx::DocxError> {
+        let doc = import(b"A\x0BB\nC");
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&doc)?)?;
+        let first = format!("A{LINE_BREAK}B");
+        assert_eq!(reopened.body.len(), 2);
+        assert_eq!(reopened.body[0].as_para().map(|p| p.text.as_str()), Some(first.as_str()));
+        assert_eq!(reopened.body[1].as_para().map(|p| p.text.as_str()), Some("C"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_txt_export_preserves_spaces_inside_table_cells() {
+        let paragraph = |text| para_block(Paragraph::with_text(text, CharProps::default()));
+        let mut table = Table::new(2, 2, 200.0);
+        table.rows[0].cells[0].blocks = vec![paragraph("  A\u{00A0}B  C\tD\nE\u{000E}F"), paragraph("G\u{2009}H  ")];
+        table.rows[0].cells[1].blocks = vec![paragraph("Right")];
+        table.rows[1].cells[1].blocks = vec![paragraph("Last")];
+        let mut doc = Document::new();
+        doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+
+        assert_eq!(export(&doc), "  A\u{00A0}B  C D E F G\u{2009}H  \tRight\r\n\tLast".as_bytes());
     }
 
     #[test]
@@ -175,7 +222,7 @@ mod tests {
         let mut t = crate::model::FTable::default();
         let mut c1 = Cell { colspan: 2, ..Default::default() };
         let mut p1 = Para::default();
-        p1.push_text("Merged\nHeader\tItem", &Fmt::default());
+        p1.push_text("Merged\r\nHeader\tItem\rWith\u{000B}Breaks", &Fmt::default());
         c1.blocks.push(FBlock::Para(p1));
 
         let mut c2 = Cell::default();
@@ -203,8 +250,8 @@ mod tests {
         blocks_text(&blocks, &mut out, &mut ListCounter::default(), 0);
 
         assert_eq!(out.len(), 2);
-        // Row 1: Merged Header Item (colspan 2) -> "Merged Header Item\t\tCol 3"
-        assert_eq!(out[0], "Merged Header Item\t\tCol 3");
+        // The second field pads the two-column span of the first cell.
+        assert_eq!(out[0], "Merged Header Item With Breaks\t\tCol 3");
         // Row 2: Covered cell is empty -> "\tRow 2 Col 2\tRow 2 Col 3"
         assert_eq!(out[1], "\tRow 2 Col 2\tRow 2 Col 3");
     }

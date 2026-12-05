@@ -52,7 +52,7 @@ fn anchor_skips_rects_scrolled_offscreen_and_clips_partial_ones() {
 
 /// #7317: a viewport narrower than the bar still places the mini toolbar inside the canvas and viewport on all four sides.
 #[test]
-fn a_viewport_narrower_than_the_bar_still_yields_a_rect() {
+fn the_bar_stays_inside_a_narrow_window() {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("text.insert", json!({"text": "The quick brown fox"})).unwrap();
     a.run("select.text", json!({"text": "quick"})).unwrap();
