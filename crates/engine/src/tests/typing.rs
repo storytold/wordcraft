@@ -209,7 +209,7 @@ fn enter_outdents_an_empty_list_item_and_drops_direct_indents() {
     let promoted = NumRef { level: 0, ..nested };
 
     let mut doc = fixture.doc.clone();
-    doc.styles.upsert(Style {
+    Arc::make_mut(&mut doc.styles).upsert(Style {
         id: "NestedFixture".into(),
         name: "Nested Fixture".into(),
         para: ParaProps { numbering: Some(nested), ..Default::default() },
