@@ -424,16 +424,25 @@ fn a_refused_comment_edit_keeps_the_draft() {
 /// #1348: Escape in a balloon throws the draft away and shows the comment's text again, and leaving the field writes nothing.
 #[test]
 fn escape_reverts_a_comment_draft() {
+    use egui_kittest::kittest::Queryable;
     // No settle frames of its own (`click_balloon` settles before it clicks) keep the test fast. The window stays
     // wide enough for the click on the page's centre to land on the page, not on a balloon.
     let (mut h, id) = comment_harness_in(egui::vec2(1440.0, 900.0), 0);
     click_balloon(&mut h, id);
+    fn edit_field(h: &H) -> Option<egui_kittest::Node<'_>> {
+        use egui::accesskit::Role;
+        h.query_by_role_and_label(Role::MultilineTextInput, "Edit").or_else(|| h.query_by_role_and_label(Role::TextInput, "Edit"))
+    }
     type_in(&mut h, "Discarded ");
     assert!(draft_text(h.state()).is_some_and(|d| d.contains("Discarded")), "the draft was recorded before Escape");
+    assert!(edit_field(&h).and_then(|n| n.value()).is_some_and(|v| v.contains("Discarded")), "the Edit field showed the typed draft before Escape");
     h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
     h.app_frame();
     assert_eq!(draft_text(h.state()), None, "the draft is gone");
     assert_eq!(comment_text(h.state(), id), "Original", "nothing was written");
+    assert!(edit_field(&h).is_none(), "Escape closes the inline Edit field");
+    assert!(h.query_by_label_contains("Original").is_some(), "the balloon shows the comment's original text again");
+    assert!(h.query_by_label_contains("Discarded").is_none(), "no discarded draft remains shown in the balloon");
     leave_field(&mut h);
     assert_eq!(h.state().canvas.selected_balloon(), None, "the click on the page left the balloon");
     assert_eq!(comment_text(h.state(), id), "Original", "and nothing is written later");
