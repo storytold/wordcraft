@@ -3407,6 +3407,38 @@ fn a_vertical_merge_lays_out_as_one_cell() {
     assert_eq!((hit.2, hit.3), (0, 0));
 }
 
+/// #8872: a merge running over a page break ends at the page's bottom; the rest is the
+/// continuation rows' own.
+#[test]
+fn a_vertical_merge_across_a_page_break_stays_inside_the_page() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(40, 2, 468.0);
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.props.height = Some(40.0);
+        row.props.height_rule = HeightRule::Exact;
+        row.cells[0].props.vmerge = match i {
+            14 => VMerge::Restart,
+            15..=18 => VMerge::Continue,
+            _ => VMerge::None,
+        };
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let body = l.pages[0].body;
+    let mut spanning = false;
+    for item in &l.pages[0].items {
+        if let Placed::Cell { rect, row: 14, cell: 0, .. } = item {
+            spanning = rect.h > 40.0 * 1.5;
+        }
+        if let Placed::Cell { rect, .. } | Placed::Fill { rect, .. } = item {
+            assert!(rect.bottom() <= body.bottom() + 0.01, "{rect:?} past the page's content area {body:?}");
+        }
+    }
+    assert!(spanning, "the merge still spans the rows left on the page");
+}
+
 #[test]
 fn a_vertical_merge_aligns_its_text_with_the_first_page() {
     crate::test_fonts();

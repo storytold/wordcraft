@@ -249,10 +249,18 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let repeated_height: f32 = header_rows.iter().filter_map(|i| tl.rows.get(*i)).map(|r| r.height).sum();
     let place = |pb: &mut PageBuilder, row: &table::RowLayout| {
         let (x, y) = (pb.col_x() + tl.x, pb.y);
+        let limit = pb.bottom.max(y + row.height);
         if let Some(pg) = pb.page() {
             for it in &row.items {
                 let mut it = it.clone();
                 it.translate(x, y);
+                // A merged cell spans rows that may land on later pages: its area ends at this
+                // page's bottom (the continuation rows draw their own part), #8872.
+                if let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = &mut it
+                    && rect.bottom() > limit
+                {
+                    rect.h = (limit - rect.y).max(0.0);
+                }
                 pg.items.push(it);
             }
         }
