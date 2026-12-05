@@ -241,15 +241,46 @@ pub(super) fn adjust_media(
     fx: impl Fn(&mut PicFx),
     f: impl Fn(image::DynamicImage) -> Result<image::DynamicImage, CmdError>,
 ) -> CmdResult {
-    let bytes = s.doc.media.get(base).cloned().ok_or_else(|| CmdError::Failed("picture data missing".into()))?;
+    // The style and the border are drawn into the picture's bitmap. An edit that starts from
+    // the picture's current bitmap bakes them into its result, and the border could not be
+    // taken away afterwards. Such an edit starts from the bitmap the look was drawn on, and
+    // the look is drawn again on the result, so the border is still a border (#9231).
+    let carried = s
+        .picture_looks
+        .get(base)
+        .filter(|l| s.doc.media.get(base).is_some_and(|c| std::sync::Arc::ptr_eq(c, &l.drawn)))
+        .filter(|l| l.effect.is_some() || l.style.is_some() || l.border.is_some())
+        .cloned();
+    let start = carried.as_ref().map(|l| l.base.clone()).unwrap_or_else(|| base.to_string());
+    let bytes = s.doc.media.get(&start).cloned().ok_or_else(|| CmdError::Failed("picture data missing".into()))?;
     // Within the budget pictures are drawn within, checked from the header first (#3644, #3647).
     let img = wordcraft_geom::picture::decode(&bytes, wordcraft_geom::MAX_DECODED_BYTES).map_err(|e| match e {
         wordcraft_geom::picture::Refusal::TooLarge { .. } => too_large(),
         e => CmdError::Failed(format!("can't decode the picture: {e}")),
     })?;
     let out = f(img)?;
-    let png = wordcraft_geom::picture::encode_png(&out).map_err(CmdError::Failed)?;
-    let key = s.doc.add_media(png, "png");
+    // The bitmap the look is drawn on, and the one the picture shows.
+    let (raw_key, drawn) = match &carried {
+        Some(l) => {
+            let raw = wordcraft_geom::picture::encode_png(&out).map_err(CmdError::Failed)?;
+            let raw_key = s.doc.add_media(raw, "png");
+            (raw_key, draw_look(out, l)?)
+        }
+        None => (start.clone(), out),
+    };
+    let png = wordcraft_geom::picture::encode_png(&drawn).map_err(CmdError::Failed)?;
+    // A picture that draws a look keeps a bitmap of its own, so two pictures of the same image
+    // keep their own borders (#9231).
+    let key = match carried {
+        Some(_) => s.doc.add_media_own(png, "png"),
+        None => s.doc.add_media(png, "png"),
+    };
+    // The look moves to the bitmap the picture shows now, over the bitmap it is drawn on.
+    if let Some(l) = &carried
+        && let Some(drawn_bytes) = s.doc.media.get(&key).cloned()
+    {
+        s.picture_looks.insert(key.clone(), PictureLook { base: raw_key, drawn: drawn_bytes, ..l.clone() });
+    }
     // Chain onto the ultimate original (the base's, or the current picture's when the base
     // is itself derived), so Reset Picture always finds it.
     let cur = selected(s).and_then(|(_, o)| match o {
@@ -354,30 +385,29 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook)) -> 
     }
     let l = look.clone();
     // Styles, borders and effects leave the file's brightness, contrast and transparency alone.
-    let out = adjust_media(
-        s,
-        &look.base,
-        |_| {},
-        move |img| {
-            let mut img = match &l.effect {
-                Some(e) => artistic_effect(img, e),
-                None => img,
-            };
-            if let Some(st) = &l.style {
-                img = picture_style(img, st)?;
-            }
-            if let Some((c, w)) = l.border {
-                img = frame(img, w, [c.0, c.1, c.2, 255])?;
-            }
-            Ok(img)
-        },
-    )?;
+    let out = adjust_media(s, &look.base, |_| {}, move |img| draw_look(img, &l))?;
     if let Some((_, InlineObject::Image { media, .. })) = selected(s)
         && let Some(drawn) = s.doc.media.get(&media).cloned()
     {
         s.picture_looks.insert(media, PictureLook { drawn, ..look });
     }
     Ok(out)
+}
+
+/// What a picture's look draws on its bitmap: the effect, then the style, then the border,
+/// in that order (#9231).
+fn draw_look(img: image::DynamicImage, l: &PictureLook) -> Result<image::DynamicImage, CmdError> {
+    let mut img = match &l.effect {
+        Some(e) => artistic_effect(img, e),
+        None => img,
+    };
+    if let Some(st) = &l.style {
+        img = picture_style(img, st)?;
+    }
+    if let Some((c, w)) = l.border {
+        img = frame(img, w, [c.0, c.1, c.2, 255])?;
+    }
+    Ok(img)
 }
 
 fn artistic_effect(img: image::DynamicImage, effect: &str) -> image::DynamicImage {

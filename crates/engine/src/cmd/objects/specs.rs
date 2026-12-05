@@ -225,7 +225,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(Some(hex))
                 }
             };
-            let width = p::u64(v, "width").map(|w| w.clamp(1, 200) as u32);
+            // The width in the bitmap's own pixels. A width that is there but not a number is
+            // refused, and one that is out of range is clamped: it is a width, not a bare
+            // invocation that would draw the default border (#9231).
+            let width = match v.get("width") {
+                None => None,
+                Some(val) => {
+                    let w = val
+                        .as_f64()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| CmdError::Params("`width`: 1..200 pixels".into()))?;
+                    Some(w.round().clamp(1.0, 200.0) as u32)
+                }
+            };
             each_picture(s, |s| {
                 // Replaces the picture's border, keeping its style (#2052).
                 relook(s, move |l| match (color, width) {
