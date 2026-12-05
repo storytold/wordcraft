@@ -1200,6 +1200,11 @@ fn the_height_box_commits_typing_and_scrubs_live() {
         h.key_press(egui::Key::Delete);
         crate::test_harness::frames(&mut h, 2);
         assert_eq!((rows(h.state()), h.state().session.undo_depth()), (before.clone(), undo), "Delete at the end changes nothing");
+        h.key_press(egui::Key::Enter);
+        crate::test_harness::frames(&mut h, 3);
+        assert_eq!((rows(h.state()), h.state().session.undo_depth()), (before.clone(), undo), "committing unchanged text keeps Auto and undo depth");
+        h.get_by_role_and_label(Role::SpinButton, "Height:").click();
+        crate::test_harness::frames(&mut h, 2);
 
         let type_height = |h: &mut Harness| {
             let focused = h.ctx.memory(|m| m.focused()).expect("Height took keyboard focus");
