@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use wordcraft_fonts::FaceRef;
 
-use crate::{DocLayout, Placed};
+use crate::{DocLayout, Page, Placed};
 
 /// Most (font, face) pairs [`DocLayout::substituted_fonts`] returns: a hostile file naming a
 /// new font in every paragraph can't make the list (and the status bar reading it) unbounded.
@@ -20,8 +20,13 @@ impl DocLayout {
     /// out no headers or footers). Chart and SmartArt labels, drawn apart from paragraphs, aren't
     /// included. Each (font, face) pair once, in the order first met, at most [`MAX_SUBSTITUTED`].
     pub fn substituted_fonts(&self) -> Vec<(String, FaceRef)> {
+        Self::substituted_fonts_on(&self.pages)
+    }
+
+    /// As [Self::substituted_fonts], for the selected output pages.
+    pub fn substituted_fonts_on(pages: &[Page]) -> Vec<(String, FaceRef)> {
         let mut w = Walk { paras: HashSet::new(), pairs: HashSet::new(), out: Vec::new() };
-        for p in &self.pages {
+        for p in pages {
             for items in [&p.items, &p.header, &p.footer] {
                 w.walk(items);
             }

@@ -494,35 +494,11 @@ fn substitute(db: &FontDb, family: &str) -> Option<&'static str> {
         .or_else(|| installed.first().copied())
 }
 
-/// Word's core families, each with the open fonts that share its metrics. Without the family or
-/// a twin, text set in it wraps and paginates differently from Word (Times New Roman drawn in a
-/// wider serif fits fewer lines to a page).
-const CORE_METRIC_FONTS: &[(&str, &[&str])] = &[
-    ("Times New Roman", &["Liberation Serif", "Tinos"]),
-    ("Arial", &["Liberation Sans", "Arimo"]),
-    ("Courier New", &["Liberation Mono", "Cousine"]),
-    ("Calibri", &["Carlito"]),
-    ("Cambria", &["Caladea"]),
-];
-
-/// Word's core families not drawn with themselves or a metric twin, paired with the primary
-/// resolved family. Glyphs the primary family cannot draw may still use glyph fallback.
-pub fn missing_metric_fonts() -> Vec<(&'static str, String)> {
-    missing_metric_fonts_in(FontDb::global())
-}
-
-pub(crate) fn missing_metric_fonts_in(db: &FontDb) -> Vec<(&'static str, String)> {
-    CORE_METRIC_FONTS
-        .iter()
-        .filter_map(|(word, twins)| {
-            let resolved = resolve_with_db(db, word, false, false);
-            if has_metric_resolution(db.has_family(word), twins, &resolved.face.family) { None } else { Some((*word, resolved.face.family.clone())) }
-        })
-        .collect()
-}
-
-fn has_metric_resolution(installed_word_font: bool, twins: &[&str], resolved_family: &str) -> bool {
-    installed_word_font || twins.iter().any(|twin| resolved_family.eq_ignore_ascii_case(twin))
+/// The core Word family this name refers to, if it is one covered by the conversion notice.
+pub fn core_metric_font(family: &str) -> Option<&'static str> {
+    const CORE: &[&str] = &["Times New Roman", "Arial", "Courier New", "Calibri", "Cambria"];
+    let family = charset_base_family(family.trim());
+    CORE.iter().copied().find(|word| word.eq_ignore_ascii_case(family))
 }
 
 fn style_name(bold: bool, italic: bool) -> &'static str {
@@ -757,7 +733,7 @@ pub fn resolve(family: &str, bold: bool, italic: bool) -> Resolved {
     r
 }
 
-fn resolve_with_db(db: &FontDb, family: &str, bold: bool, italic: bool) -> Resolved {
+pub(crate) fn resolve_with_db(db: &FontDb, family: &str, bold: bool, italic: bool) -> Resolved {
     let (fam, substituted) = resolve_family(db, family);
     let face = db.face(&fam, style_name(bold, italic));
     Resolved { synth_bold: bold && face.weight < 600.0, synth_italic: italic && !face.italic, substituted, face: FaceRef::of(&face) }
@@ -1130,45 +1106,28 @@ mod tests {
     }
 
     #[test]
-    fn core_font_notice_uses_the_actual_installed_face() {
-        const SERIF: &[u8] = include_bytes!("../../../assets/fonts/SourceSerif4-Regular.ttf");
-        let database = |name: Option<&str>| {
-            let db = FontDb::with_font_dirs(Vec::new());
-            db.set_system_fallback(false);
-            if let Some(name) = name {
-                assert_eq!(db.add_document_fonts(vec![(SERIF.to_vec(), name.to_owned())]), 1);
-            }
-            db
-        };
+    fn installed_helvetica_is_a_metric_twin_for_the_arial_notice() {
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        db.remove_document_fonts(&["Arial", "Helvetica", "Liberation Sans", "Arimo"]);
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Helvetica".to_owned())]), 1);
+        let face = resolve_with_db(&db, "Arial", false, false).face;
+        assert_eq!(face.family, "Helvetica");
+        let core = core_metric_font(" Arial CE ").unwrap();
+        assert_eq!(core, "Arial");
+        assert!(metric_compatible(core, &face.family));
+        assert!(metric_compatible(core, "Liberation Sans"));
+        assert!(!metric_compatible(core, "Source Sans 3"));
+        assert_eq!(core_metric_font("Helvetica"), None);
 
-        let original = database(Some("Times New Roman"));
-        assert!(missing_metric_fonts_in(&original).iter().all(|(family, _)| *family != "Times New Roman"));
-        assert_eq!(resolve_with_db(&original, "Times New Roman", false, false).face.family, "Times New Roman");
-
-        let twin = database(Some("Liberation Serif"));
-        assert!(missing_metric_fonts_in(&twin).iter().all(|(family, _)| *family != "Times New Roman"));
-        assert_eq!(resolve_with_db(&twin, "Times New Roman", false, false).face.family, "Liberation Serif");
-
-        let fallback = database(None);
-        assert_eq!(
-            missing_metric_fonts_in(&fallback).iter().find(|(family, _)| *family == "Times New Roman"),
-            Some(&("Times New Roman", "Source Serif 4".to_owned()))
-        );
-        assert_eq!(resolve_with_db(&fallback, "Times New Roman", false, false).face.family, "Source Serif 4");
-
-        let no_carlito = database(Some("DejaVu Sans"));
-        assert!(!no_carlito.has_family("Carlito"));
-        assert_eq!(resolve_with_db(&no_carlito, "Calibri", false, false).face.family, "DejaVu Sans");
-        assert_eq!(
-            missing_metric_fonts_in(&no_carlito).iter().find(|(family, _)| *family == "Calibri"),
-            Some(&("Calibri", "DejaVu Sans".to_owned()))
-        );
-    }
-
-    #[test]
-    fn a_listed_but_uninstalled_carlito_does_not_hide_the_chosen_fallback() {
-        assert!(!has_metric_resolution(false, &["Carlito"], "DejaVu Sans"));
-        assert!(has_metric_resolution(false, &["Carlito"], "Carlito"));
+        let original = FontDb::with_font_dirs(Vec::new());
+        original.set_system_fallback(false);
+        assert_eq!(original.add_document_fonts(vec![(SANS.to_vec(), "Times New Roman".to_owned())]), 1);
+        let requested = core_metric_font("Times New Roman").unwrap();
+        let resolved = resolve_with_db(&original, requested, false, false);
+        assert_eq!(resolved.face.family, requested);
+        assert!(metric_compatible(requested, &resolved.face.family));
     }
 
     /// Semicolon-separated fallback lists resolve to the first installed family, or to a

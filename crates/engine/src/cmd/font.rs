@@ -186,6 +186,34 @@ pub fn missing_fonts(doc: &Document, layout: &DocLayout) -> Vec<MissingFont> {
     out.into_values().collect()
 }
 
+/// Core Word fonts that actually need a non-metric substitute in a PDF or first-page PNG.
+pub fn output_metric_font_notices(s: &Session, markup: bool, first_page_png: bool) -> Vec<(&'static str, String)> {
+    if first_page_png {
+        let layout = s.export_layout_with(markup);
+        return metric_font_notices(&s.doc, layout.pages.get(..1).unwrap_or(&[]));
+    }
+    let opts = super::file::export_options(s, &json!({"markup": markup}));
+    let out = super::references::output_fields(&s.doc);
+    let doc = out.as_ref().unwrap_or(&s.doc);
+    let layout = crate::strict::pdf_layout(doc, &crate::strict::pdf_options(&opts));
+    metric_font_notices(doc, &layout.pages)
+}
+
+fn metric_font_notices(doc: &Document, pages: &[wordcraft_layout::Page]) -> Vec<(&'static str, String)> {
+    let mut notices = std::collections::BTreeMap::new();
+    for (recorded, _) in DocLayout::substituted_fonts_on(pages) {
+        let Some(word) = wordcraft_fonts::word::core_metric_font(shown_name(&recorded)) else { continue };
+        // Judge the document's primary substitute, not a fallback for an individual glyph.
+        if let std::collections::btree_map::Entry::Vacant(entry) = notices.entry(word)
+            && let Some(used) = shown_as(doc, &recorded)
+            && warns(word, &used)
+        {
+            entry.insert(used);
+        }
+    }
+    notices.into_iter().collect()
+}
+
 /// A font name as [`missing_fonts`] lists it: as layout records it (at most 256 characters),
 /// trimmed.
 fn shown_name(font: &str) -> &str {
