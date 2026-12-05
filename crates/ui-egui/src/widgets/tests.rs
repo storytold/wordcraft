@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use craft::font_manager::Catalog;
 use craft::font_manager::craft_font_catalog::{FontEnv, Os};
+use craft::font_manager::picker::FontPickerSettings;
 use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::contract::{Bind, Props as _, Show as _};
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::kittest::{By, NodeT, Queryable};
@@ -333,21 +334,11 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
     );
 }
 
-/// Fixed font catalog restricted to the repo's pinned `assets/fonts/` set (no host system fonts).
-fn fixed_font_catalog() -> Arc<Catalog> {
-    let env = FontEnv { os: Os::None, ..Default::default() };
-    let catalog = Arc::new(Catalog::new(env).with_font_service(false));
-    let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
-    catalog.set_app_dirs(vec![fonts_dir]);
-    catalog.rescan();
-    catalog
-}
-
 /// #6722: clicking the dropdown arrow in `font_picker` opens Recently Used Fonts and All Fonts;
 /// clicking inside the field keeps the dropdown open; clicking the arrow again closes it.
 #[test]
 fn clicking_the_font_arrow_toggles_dropdown_and_field_click_keeps_it_open() {
-    let catalog = fixed_font_catalog();
+    let catalog = fixed_catalog();
     assert!(catalog.families().iter().any(|f| f == "Inter"), "fixed catalog loaded assets/fonts");
     let recent_family = "Source Serif 4".to_string();
     let mut settings = FontPickerSettings::default();
