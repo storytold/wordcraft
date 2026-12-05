@@ -1376,8 +1376,13 @@ mod tests {
     #[test]
     fn kept_paragraphs_reserve_no_room_for_suppressed_spacing() {
         crate::test_fonts();
-        let room =
-            |doc: &Document| crate::pass::with_flow_page(doc, |ctx, pb| next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ctx.counters.clone()));
+        let room = |doc: &Document| {
+            let mut reserved = None;
+            crate::pass::with_flow_page(doc, |ctx, pb| {
+                reserved = Some(next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ctx.counters.clone()));
+            });
+            reserved.expect("the flow page was measured")
+        };
         for automatic_list in [false, true] {
             let mut base = Document::from_text("Kept paragraph\nFollowing paragraph");
             if automatic_list {
