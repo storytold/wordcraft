@@ -385,12 +385,9 @@ mod tests {
         let keymap = craft::ui::runtime::commands::keymap(&h.ctx).expect("command board installs a keymap");
         let areas = super::areas();
 
-        for (id, category, shortcut) in [
-            ("edit.cut", "Home", "Mod+X"),
-            ("edit.copy", "Home", "Mod+C"),
-            ("edit.paste", "Home", "Mod+V"),
-            ("edit.undo", "Other", "Mod+Z"),
-        ] {
+        for (id, category, shortcut) in
+            [("edit.cut", "Home", "Mod+X"), ("edit.copy", "Home", "Mod+C"), ("edit.paste", "Home", "Mod+V"), ("edit.undo", "Other", "Mod+Z")]
+        {
             let command = CommandRef::new(id);
             assert!(app_catalog.defs().iter().all(|def| def.command != command), "{id} is owned by the linked set");
             let mut rows = keymap.catalog().iter().filter(|def| def.command == command);
