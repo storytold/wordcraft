@@ -330,6 +330,13 @@ pub fn recent_fonts_from<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<St
     out
 }
 
+/// Start cataloging system font families on background threads so first document layout and font
+/// pickers find cached metadata ready without stalling startup.
+pub fn warm_font_catalog() {
+    wordcraft_fonts::FontDb::global().scan_in_background();
+    craft::font_manager::Catalog::global().scan_in_background();
+}
+
 /// An unknown saved position reads as the default.
 pub(crate) fn lenient_styles_pane_dock<'de, D: serde::Deserializer<'de>>(d: D) -> Result<wordcraft_engine::StylesPaneDock, D::Error> {
     let v = Value::deserialize(d)?;
