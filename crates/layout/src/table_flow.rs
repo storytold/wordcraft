@@ -278,10 +278,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             if starts_page {
                 page_from.set(Some(pg.items.len()));
             }
-            // The continuing fill goes under the row's items (their borders), its top rules over them.
+            // Continuing shading and pictures go under the row's content and borders.
+            // The merge's opening border still goes above the row.
             let top = if starts_page { row.merge.top.as_slice() } else { &[] };
-            let (fills, rules) = (top.iter().filter(|i| matches!(i, Placed::Fill { .. })), top.iter().filter(|i| !matches!(i, Placed::Fill { .. })));
-            for it in fills.chain(&row.items).chain(rules) {
+            let is_background = |it: &&Placed| matches!(it, Placed::Fill { .. } | Placed::Clip { .. });
+            let backgrounds = top.iter().filter(is_background);
+            let rules = top.iter().filter(|it| !is_background(it));
+            for it in backgrounds.chain(&row.items).chain(rules) {
                 let mut it = it.clone();
                 let is_merge = match &it {
                     Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } => in_spans(&row.merge.spans, rect),
