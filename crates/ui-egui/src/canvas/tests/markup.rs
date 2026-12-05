@@ -477,6 +477,8 @@ fn a_refused_comment_edit_keeps_the_draft() {
 /// #1348: Escape in a balloon throws the draft away and shows the comment's text again, and leaving the field writes nothing.
 #[test]
 fn escape_reverts_a_comment_draft() {
+    use egui_kittest::kittest::NodeT;
+
     // Zero post-build settle frames keep the test fast (`sized_window` with `with_max_steps(0)` still runs kittest's
     // initial build frame, which populates `balloon_rects` before `click_balloon` clicks). The window stays wide enough
     // for the click on the page's centre to land on the page, not on a balloon.
