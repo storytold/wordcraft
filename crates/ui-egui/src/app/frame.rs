@@ -98,7 +98,11 @@ impl WordApp {
                 |_| None,
                 |ui, _cx, app: &mut WordApp| {
                     if !stale(app) {
+                        let blur_slot = app.ribbon_glass().then(|| crate::ribbon_blur::BlurState::reserve(ui));
                         *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
+                        if let Some(slot) = blur_slot {
+                            app.canvas.blur.set_ribbon(slot, ui.min_rect());
+                        }
                     }
                 },
             )
@@ -107,7 +111,11 @@ impl WordApp {
                 |_| None,
                 |ui, _cx, app: &mut WordApp| {
                     if !stale(app) {
+                        let blur_slot = app.ribbon_glass().then(|| crate::ribbon_blur::BlurState::reserve(ui));
                         *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
+                        if let Some(slot) = blur_slot {
+                            app.canvas.blur.set_ribbon(slot, ui.min_rect());
+                        }
                     }
                 },
             )
@@ -143,6 +151,7 @@ impl WordApp {
         if stale(self) {
             return ShellRegions::new(egui::Rect::NOTHING);
         }
+        crate::ribbon_blur::update(self, ui.ctx());
         // `follow_screen_mode` maps one mode onto three view flags: write it back only on a change.
         if out.screen_mode != mode {
             self.follow_screen_mode(out.screen_mode);
