@@ -54,7 +54,8 @@ impl ThumbSource<usize> for SheetSource<'_> {
 
     fn render(&self, key: &usize, request: &ThumbRequest) -> ThumbRender {
         let Some(sheet) = self.sheets.get(*key) else { return ThumbRender::Blank };
-        let side = request.side.max(1) as usize;
+        // The 2 px border below is added on top of `side`, so the bordered image stays within the requested side.
+        let side = (request.side as usize).saturating_sub(2).max(1);
         let scale = side as f32 / sheet.width.max(sheet.height).max(1.0);
         let w = ((sheet.width * scale).round() as usize).clamp(1, side);
         let h = ((sheet.height * scale).round() as usize).clamp(1, side);
