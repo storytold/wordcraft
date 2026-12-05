@@ -1689,6 +1689,80 @@ fn down_in_the_font_size_box_steps_the_size_again_and_keeps_focus() {
     assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
 }
 
+/// #9247: Up and Down in the focused Font box step the font and leave the box focused, so a second press steps again.
+#[test]
+fn down_in_the_font_box_steps_the_font_again_and_keeps_focus() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.font_catalog = Some(crate::test_harness::fixed_catalog());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all(By::new().role(Role::ComboBox).label("Font"))
+        .min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .expect("the ribbon font box")
+        .focus();
+    crate::test_harness::frames(&mut h, 2);
+    let font = |h: &egui_kittest::Harness<'_, WordApp>| {
+        wordcraft_engine::cmd::format::cached_state(&h.state().session).get("font").and_then(Value::as_str).map(str::to_owned)
+    };
+    let initial = font(&h);
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 3);
+    let first = font(&h);
+    assert_ne!(first, initial, "one Down steps the font");
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 3);
+    let second = font(&h);
+    assert_ne!(second, first, "a second Down steps again");
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
+}
+
+/// #9247: the wheel over the focused Font box steps the font once the wheel stops and leaves the box focused.
+#[test]
+fn the_wheel_in_the_font_box_steps_the_font_and_keeps_focus() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.font_catalog = Some(crate::test_harness::fixed_catalog());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    let node = h
+        .get_all(By::new().role(Role::ComboBox).label("Font"))
+        .min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .expect("the ribbon font box");
+    node.focus();
+    let at = node.rect().center();
+    crate::test_harness::frames(&mut h, 2);
+    let font = |h: &egui_kittest::Harness<'_, WordApp>| {
+        wordcraft_engine::cmd::format::cached_state(&h.state().session).get("font").and_then(Value::as_str).map(str::to_owned)
+    };
+    let notch = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+        h.event(egui::Event::PointerMoved(at));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        // Long enough for the wheel gesture to end, which commits the step.
+        crate::test_harness::frames(h, 8);
+    };
+    let initial = font(&h);
+    notch(&mut h);
+    let first = font(&h);
+    assert_ne!(first, initial, "one notch steps the font");
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
+    notch(&mut h);
+    assert_ne!(font(&h), first, "a second notch steps again");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard after the second notch");
+}
+
 /// #9248: a stray MouseWheel event in the same frame as Enter must not keep focus in the Font Size box.
 #[test]
 fn enter_in_the_font_size_box_returns_focus_even_with_a_stray_wheel_event() {
