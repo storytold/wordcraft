@@ -8501,6 +8501,7 @@ fn styles_modify_checks_tagged_text_fill_fields_before_changing_the_style() {
 
 #[test]
 fn styles_modify_checks_text_fills_in_positional_arguments() {
+    use serde_json::Value;
     use wordcraft_doc::wordart::TextFill;
 
     let chr_with = |text_effects: Value, positional: bool| {
