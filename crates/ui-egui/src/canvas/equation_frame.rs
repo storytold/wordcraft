@@ -66,7 +66,7 @@ pub(crate) struct EquationFrameStyle {
     line: StyleColor,
     accent: StyleColor,
     soft: StyleColor,
-    /// Behind the equation's text, so translucent: the argument the caret is in.
+    /// Painted over the equation's text (so must stay translucent): the argument the caret is in.
     shade: StyleColor,
     handle_fill: StyleColor,
     handle_stroke: StyleColor,
