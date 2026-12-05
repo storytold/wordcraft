@@ -18,8 +18,11 @@ use crate::{WordApp, panes};
 /// What the window keeps for an open document while another one is shown.
 #[derive(Default)]
 pub(crate) struct Parked {
-    /// [`WordApp`]'s `autosave_path`: the file AutoSave writes this document to.
+    /// [`WordApp`]'s `autosave_path`: the file this document was explicitly saved to.
     autosave_path: Option<std::path::PathBuf>,
+    autosave_choice: Option<bool>,
+    /// [`WordApp`]'s `read_from`: the file on disk this document was read from or saved to.
+    read_from: Option<std::path::PathBuf>,
     /// The comment panel's selection and the comment and reply text typed in this document and not
     /// yet written to it.
     comments: craft::review::ui::CommentsPanelState,
@@ -47,6 +50,7 @@ impl WordApp {
     /// With native windows ([`crate::windows`]) the window that shows the document comes to the
     /// front instead, or a new one opens for it.
     pub(crate) fn sync_document(&mut self) {
+        self.reconcile_closing();
         let id = self.session.document_id();
         if self.windows.native() {
             self.prune_windows();
@@ -60,14 +64,9 @@ impl WordApp {
         let left = std::mem::replace(&mut self.shown_document, id);
         let seen = self.carry_document_state(left, id);
         self.window_shows(id);
+        self.reconcile_closing();
 
         self.canvas.show_other_document(seen);
-        // A Save Changes prompt asked about the document that left: it goes, and its answer with it. The
-        // operation stays (a quit closing documents one by one moves on), and an answer that arrives anyway
-        // is refused as being about a replaced document (`apply_close_answer`).
-        if let Some(id) = self.closing.as_mut().and_then(|c| c.prompt.take()) {
-            self.close_prompt(id);
-        }
         if let Some(ctx) = self.ctx.clone() {
             crate::dialogs::host::close_all(self, &ctx);
         }
@@ -82,6 +81,7 @@ impl WordApp {
         self.info_editing = None;
         // Caches keyed by the revision alone: another document's revision can be the same number.
         self.status_counts = crate::window_ui::NOT_COUNTED;
+        self.chrome.status_words = None;
         self.previews.document_changed();
         // The Start screen's placeholder (#1129) goes once a document is open beside it.
         if let Some(placeholder) = self.no_document
@@ -105,7 +105,12 @@ impl WordApp {
         if from == to {
             return false;
         }
-        let leaving = Parked { autosave_path: self.autosave_path.take(), comments: std::mem::take(&mut self.canvas.comments) };
+        let leaving = Parked {
+            autosave_path: self.autosave_path.take(),
+            autosave_choice: self.autosave_choice.take(),
+            read_from: self.read_from.take(),
+            comments: std::mem::take(&mut self.canvas.comments),
+        };
         if self.session.is_open(from) {
             self.parked.insert(from, leaving);
         }
@@ -113,6 +118,8 @@ impl WordApp {
         let seen = back.is_some();
         let back = back.unwrap_or_default();
         self.autosave_path = back.autosave_path;
+        self.autosave_choice = back.autosave_choice;
+        self.read_from = back.read_from;
         self.canvas.comments = back.comments;
         let session = &self.session;
         self.parked.retain(|d, _| session.is_open(*d));
@@ -237,10 +244,15 @@ pub fn is_word_template(path: &str) -> bool {
 /// The name an open document goes by in the window: the engine's title, with an untitled
 /// document's `Document2` in the interface language.
 pub fn display_title(d: &DocInfo) -> String {
-    if d.path.is_none() {
-        return untitled_title(&d.title).unwrap_or_else(|| d.title.clone());
+    // NUL cannot go into an X11 window title (C string); a title of only NUL reads as untitled (#3634).
+    let title: String = d.title.chars().filter(|&c| c != '\0').collect();
+    if title.is_empty() && !d.title.is_empty() {
+        return tl!("Document1").into();
     }
-    d.title.clone()
+    if d.path.is_none() {
+        return untitled_title(&title).unwrap_or(title);
+    }
+    title
 }
 
 /// `Document2` (the engine's English name for an untitled document) in the interface language,
@@ -335,7 +347,7 @@ mod tests {
         // The ribbon's stacked label breaks the line after "Switch".
         // A split button's main part runs its command; its arrow part, the inner node of the same name (the label
         // and chevron), opens the menu.
-        let at = h.query_all_by_label("Switch\nWindows").last().expect("the Switch Windows arrow").rect().center();
+        let at = h.query_all_by_label("Switch Windows options").next().expect("the Switch Windows arrow").rect().center();
         // Pressed the way a person does, so the framework opens the menu: the pointer rests a frame over the arrow, and
         // the press and the release are frames of their own (kittest's `click` sends all three in one).
         h.event(egui::Event::PointerMoved(at));
@@ -433,5 +445,29 @@ mod tests {
         assert_eq!(titles(&a), ["Document1"]);
         a.run("file.new", json!({})).unwrap();
         assert_eq!(titles(&a), ["Document1", "Document2"]);
+    }
+
+    /// #7672: a template opened from File › Home after Ctrl+W takes typing without a click on the page. The tile's
+    /// press moves egui focus at the end of its pass, so a focus request made in that pass was lost.
+    #[test]
+    fn a_template_opened_from_home_after_closing_takes_typing() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = harness(app());
+        crate::test_harness::frames(&mut h, 3);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
+        crate::test_harness::frames(&mut h, 4);
+        h.state_mut().run("ui.backstage", json!({"page": "home"})).unwrap();
+        crate::test_harness::frames(&mut h, 4);
+        let at = h.get_by_label("Studio handbook").rect().center();
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.input_mut().events.extend([egui::Event::PointerMoved(at), button(true)]);
+        crate::test_harness::frames(&mut h, 1);
+        h.event(button(false));
+        crate::test_harness::frames(&mut h, 6);
+        assert!(!h.state().ui.backstage, "the tile opened the template");
+        h.event(egui::Event::Text("QQ".into()));
+        crate::test_harness::frames(&mut h, 3);
+        assert!(text(h.state()).contains("QQ"), "the typing reached the page");
     }
 }
