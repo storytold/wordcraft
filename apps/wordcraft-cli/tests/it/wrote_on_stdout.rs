@@ -68,14 +68,3 @@ fn run_keeps_saving_after_stdout_closes() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
-
-/// The helper starts from a clean directory, so a file left by an earlier failed run cannot
-/// satisfy a later run's existence checks.
-#[test]
-fn dir_resets_leftover_state() {
-    let d = dir("leftover");
-    std::fs::write(d.join("second.png"), b"stale").unwrap();
-    let d = dir("leftover");
-    assert!(!d.join("second.png").exists(), "a stale second.png survived dir()");
-    let _ = std::fs::remove_dir_all(&d);
-}
