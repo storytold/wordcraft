@@ -25,6 +25,7 @@ pub use cross_refs::{caption_labels, ref_targets};
 use generated::ENTRY_STYLE;
 pub(crate) use generated::generated_list;
 use generated::table_of_figures;
+pub(super) use generated::wrapped_list;
 pub use generated::{figures_instr, update_generated};
 pub use render::{cite, entry};
 pub use sources::update_citations;

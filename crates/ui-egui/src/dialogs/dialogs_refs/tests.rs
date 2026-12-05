@@ -242,21 +242,36 @@ fn index_and_mark_entry_dialogs_write_switches() {
 fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
     use egui::accesskit::{Role, Toggled};
     use egui_kittest::kittest::{NodeT, Queryable};
-    use wordcraft_doc::{Block, Paragraph, Path};
+    use wordcraft_doc::Path;
+    use wordcraft_doc::props::{TabAlign, TabLeader};
 
     let mut a = app("Kilns are hot.");
     a.run("select.text", json!({"text": "Kilns"})).unwrap();
     a.session.run("references.markEntry", &json!({})).unwrap();
 
-    // Original synthetic range field with non-default type, columns, alignment and headings.
+    // Wrap a generated entry so the imported field has a real result with a non-dot leader.
+    a.session.run("caret.docEnd", &json!({})).unwrap();
+    a.session
+        .run("references.index", &json!({"type": "runIn", "columns": 3, "rightAlign": true, "headings": false, "tabLeader": "hyphen"}))
+        .unwrap();
     let instr = "INDEX \\c \"3\" \\e \"\t\" \\r";
-    let mut para = Paragraph::new();
-    para.insert_object(0, InlineObject::FieldEnd, &Default::default()).unwrap();
-    para.insert_object(0, InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false }, &Default::default()).unwrap();
-    let last = a.session.doc.body.len();
-    a.session.doc.insert_block(StoryRef::Body, &Path::top(last), Block::Para(para)).unwrap();
+    let is_index = |o: &InlineObject| matches!(o, InlineObject::Field { instr: code, .. } if code == instr);
+    let header = a.session.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.objects.iter().any(is_index))).unwrap();
+    let p = a.session.doc.para_mut(StoryRef::Body, &Path::top(header)).unwrap();
+    let field_offset = p.objects_with_offsets().find(|(_, o)| is_index(o)).unwrap().0;
+    p.delete(0, field_offset).unwrap();
+    *p.objects.iter_mut().find(|o| is_index(o)).unwrap() = InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false };
+    let entry = a.session.doc.para_mut(StoryRef::Body, &Path::top(header + 1)).unwrap();
+    entry.insert_object(entry.len(), InlineObject::FieldEnd, &Default::default()).unwrap();
     a.session.touch();
 
+    let entry_tab = |a: &WordApp| {
+        let p = a.session.doc.body.get(header + 1).and_then(|b| b.as_para()).expect("the generated entry");
+        assert!(p.plain_text().contains("Kilns\t"));
+        *p.props.tabs.as_ref().unwrap().last().unwrap()
+    };
+    let expected_tab = entry_tab(&a);
+    assert_eq!((expected_tab.align, expected_tab.leader), (TabAlign::Right, TabLeader::Hyphen));
     assert_eq!(a.run("references.index", json!({})).unwrap(), json!({"pending": "index"}));
     let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {
@@ -270,6 +285,7 @@ fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
     h.get_by_role_and_label(Role::Dialog, "Index");
     let opened = form::<IndexForm>(h.state());
     assert_eq!((opened.kind.as_str(), opened.columns, opened.right_align, opened.headings), ("runIn", 3, true, false));
+    assert_eq!(opened.leader, "hyphen");
     assert_eq!(h.state().session.doc.field_ranges(StoryRef::Body)[0].instr, instr, "opening leaves the range field intact");
     let right_aligned = h.get_by_role_and_label(Role::CheckBox, "Page numbers at the right margin").accesskit_node().toggled();
     assert_eq!(right_aligned, Some(Toggled::True));
@@ -280,6 +296,27 @@ fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
     let indexes: Vec<_> = instrs(h.state()).into_iter().filter(|i| i.starts_with("INDEX")).collect();
     assert_eq!(indexes, [instr.to_string()], "the rebuilt index keeps the same switches");
     assert!(h.state().session.doc.field_ranges(StoryRef::Body).is_empty(), "the range was replaced in place");
+    assert_eq!(entry_tab(h.state()), expected_tab, "OK preserves the leader, alignment and stop");
+
+    // The converted inline index keeps the leader on a second unedited confirmation.
+    h.state_mut().run("references.index", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(form::<IndexForm>(h.state()).leader, "hyphen");
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(entry_tab(h.state()), expected_tab);
+
+    h.state_mut().run("references.index", json!({})).unwrap();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    let id = craft::ui::dialog::dialog_id("index");
+    h.state_mut().dialog_host.set_json_field(&ctx, id, "leader", json!("underscore")).unwrap();
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    let changed_tab = entry_tab(h.state());
+    assert_eq!(changed_tab.leader, TabLeader::Underscore);
+    assert_eq!((changed_tab.align, changed_tab.pos), (expected_tab.align, expected_tab.pos));
+    assert_eq!(instrs(h.state()).into_iter().filter(|i| i.starts_with("INDEX")).collect::<Vec<_>>(), [instr.to_string()]);
 }
 
 /// #402: Custom Table of Contents and its Options make the TOC switches, and the dialog
