@@ -2834,23 +2834,12 @@ fn typing_rtl_letters_into_an_empty_paragraph_makes_it_rtl() {
 #[test]
 fn select_all_then_delete_removes_tables() {
     let tables = |s: &Session| s.doc.body.iter().filter(|b| b.as_table().is_some()).count();
-    // With the caret in a table, Select All grows the selection a step at a time (cell, row,
-    // table, document; #1478): press it until the whole document is selected.
-    let select_whole_document = |s: &mut Session| {
-        for _ in 0..6 {
-            let before = s.sel.clone();
-            run(s, "select.all", json!({}));
-            if s.sel == before {
-                break;
-            }
-        }
-    };
     for key in ["text.delete", "text.backspace"] {
         let mut s = typed("");
         run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
         typ(&mut s, "cell");
         assert_eq!(tables(&s), 1);
-        select_whole_document(&mut s);
+        run(&mut s, "select.all", json!({}));
         run(&mut s, key, json!({}));
         assert_eq!(tables(&s), 0, "{key}: a table at the start of the document goes");
         assert_eq!(s.doc.plain_text(StoryRef::Body), "", "{key}");
@@ -2859,7 +2848,7 @@ fn select_all_then_delete_removes_tables() {
         run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
         typ(&mut s, "cell");
         assert_eq!(tables(&s), 1);
-        select_whole_document(&mut s);
+        run(&mut s, "select.all", json!({}));
         run(&mut s, key, json!({}));
         assert_eq!(tables(&s), 0, "{key}: a table after text goes");
         assert_eq!(s.doc.plain_text(StoryRef::Body), "", "{key}");
