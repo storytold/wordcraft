@@ -1249,3 +1249,31 @@ fn diagram_fallback_skips_stale_cache_publish_when_add_font_arrives_between_sele
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn parallel_scan_catalogs_large_multi_directory_font_tree() {
+    let dir = font_dir("parallel-scan");
+    let _ = std::fs::remove_file(dir.join("Sysfont-Regular.ttf"));
+    let _ = std::fs::remove_file(dir.join("Sub/Sysfont-Bold.TTF"));
+    let regular = "SourceSans3-Regular.ttf";
+    let expected: Vec<String> = (0..24)
+        .map(|i| {
+            let family = format!("Parallel F {i:02}");
+            let sub = dir.join(format!("group-{}", i % 4));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(format!("Font{i:02}.ttf")), mapping(regular, &family, 0xF_0100 + i, 0xF_0100 + i)).unwrap();
+            family
+        })
+        .collect();
+    std::fs::write(dir.join("ignored.txt"), b"not a font").unwrap();
+
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert_eq!(db.load_system_fonts(), expected.len());
+    let listed = db.families();
+    for family in &expected {
+        assert!(has(&listed, family), "missing {family} in {listed:?}");
+        assert_eq!(db.face(family, "Regular").family, *family);
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
