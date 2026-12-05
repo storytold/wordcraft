@@ -30,6 +30,7 @@ enum Reply {
 struct Recorder {
     reply: Arc<Mutex<Reply>>,
     sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    job_options: Arc<Mutex<Vec<craft::print::Job>>>,
     cancels: Arc<AtomicUsize>,
     held: Arc<Mutex<Vec<mpsc::Sender<()>>>>,
     never_sent: bool,
@@ -42,6 +43,7 @@ impl Recorder {
         Recorder {
             reply: Arc::new(Mutex::new(reply)),
             sent: Arc::default(),
+            job_options: Arc::default(),
             cancels: Arc::default(),
             held: Arc::default(),
             never_sent: true,
@@ -101,8 +103,9 @@ impl SpoolBackend for Recorder {
         )
     }
 
-    fn prepare(&self, pdf: Vec<u8>, _job: craft::print::Job) -> Pending {
+    fn prepare(&self, pdf: Vec<u8>, job: craft::print::Job) -> Pending {
         self.sent.lock().unwrap().push(pdf);
+        self.job_options.lock().unwrap().push(job);
         let reply = self.reply.lock().unwrap().clone();
         let (keep, wait) = mpsc::channel::<()>();
         if matches!(reply, Reply::Hold) {
@@ -535,6 +538,105 @@ fn print_page_harness(message: Option<Feedback>, rec: &Recorder) -> egui_kittest
     h.state_mut().print.said = None;
     h.state_mut().print.hidden = None;
     h
+}
+
+#[test]
+fn printer_properties_open_for_the_selected_queue_and_apply_to_one_submission() {
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue", "Second queue"]);
+    let mut h = print_page_harness(None, &rec);
+    let opened = Arc::new(AtomicUsize::new(0));
+    let seen = opened.clone();
+    h.state_mut().services.print_properties = Some(Box::new(move |job, _, owner| {
+        assert_eq!(owner, egui::ViewportId::ROOT);
+        assert_eq!(job.printer.as_deref(), Some("Test queue"));
+        let mut bytes = vec![0; 160];
+        bytes[68..70].copy_from_slice(&156u16.to_le_bytes());
+        bytes[70..72].copy_from_slice(&4u16.to_le_bytes());
+        bytes[156..].copy_from_slice(&[1, 2, 3, 4]);
+        let native = craft::print::rgb::DevMode::from_bytes(bytes).unwrap();
+        job.driver_settings = Some(craft::print::DriverSettings::new("Test queue", native));
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }));
+    let ctx = h.ctx.clone();
+    let open = || By::new().role(egui::accesskit::Role::Button).label("Printer Properties…");
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.query(open()).expect("the selected printer has a Properties button").click();
+    h.run_steps(3);
+    assert_eq!(opened.load(Ordering::SeqCst), 0, "the host owns the native dialog");
+    h.state_mut().show_print_properties(&ctx);
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    assert_eq!(rec.sent_count(), 0, "opening Properties does not print");
+
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.query(open()).expect("the selected printer has a Properties button").click();
+    h.run_steps(3);
+    h.state_mut().show_print_properties(&ctx);
+    h.state_mut().run("ui.printSettings", json!({"printer": "Second queue"})).unwrap();
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    h.state_mut().run("ui.printSettings", json!({"printer": "Test queue"})).unwrap();
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+
+    let jobs = rec.job_options.lock().unwrap();
+    let [first, second, third, fourth] = jobs.as_slice() else { panic!("expected four jobs") };
+    let properties = first.driver_settings.as_ref().expect("the first job carries the accepted properties");
+    assert_eq!(properties.printer(), "Test queue");
+    assert!(properties.dev_mode().to_hex().ends_with("01020304"), "the private driver fields reach the job");
+    assert_eq!(second.printer.as_deref(), Some("Test queue"));
+    assert!(second.driver_settings.is_none(), "the settings were for one submission");
+    assert_eq!(third.printer.as_deref(), Some("Second queue"));
+    assert!(third.driver_settings.is_none(), "properties do not follow a printer change");
+    assert!(fourth.driver_settings.is_none(), "switching back does not recover the former properties");
+}
+
+#[test]
+fn printer_properties_failure_blocks_print_until_the_driver_returns_matching_settings() {
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue", "Second queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    let attempts = AtomicUsize::new(0);
+    h.state_mut().services.print_properties = Some(Box::new(move |job, _, _| match attempts.fetch_add(1, Ordering::SeqCst) {
+        0 => Err("driver unavailable".into()),
+        1 => Ok(false),
+        2 => Ok(true),
+        attempt => {
+            let mut bytes = vec![0; 156];
+            bytes[68..70].copy_from_slice(&156u16.to_le_bytes());
+            let native = craft::print::rgb::DevMode::from_bytes(bytes).unwrap();
+            let queue = if attempt == 3 { "Second queue" } else { "Test queue" };
+            job.driver_settings = Some(craft::print::DriverSettings::new(queue, native));
+            Ok(true)
+        }
+    }));
+    for attempt in 0..5 {
+        crate::printing::request_properties(h.state_mut(), &ctx);
+        h.state_mut().show_print_properties(&ctx);
+        if attempt < 4 {
+            if attempt == 0 {
+                leave_and_reopen_print(&mut h);
+            }
+            let settings = h.state_mut().run("ui.printSettings", json!({})).unwrap();
+            assert_eq!(settings["ready"], false);
+            assert!(h.state_mut().run("ui.printSubmit", json!({})).is_err());
+            crate::print_page::print_requested(h.state_mut(), &ctx);
+            assert_eq!(rec.sent_count(), 0);
+        }
+    }
+    assert_eq!(h.state_mut().run("ui.printSettings", json!({})).unwrap()["ready"], true);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    assert_eq!(rec.sent_count(), 1);
+    assert_eq!(rec.job_options.lock().unwrap()[0].driver_settings.as_ref().unwrap().printer(), "Test queue");
 }
 
 /// A job message that arrives without the app's own `print_feedback` acting on it (a submitted job

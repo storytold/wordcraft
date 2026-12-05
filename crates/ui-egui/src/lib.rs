@@ -415,6 +415,7 @@ pub struct WordApp {
     /// Only a successfully published copy may reuse this window's private fragment.
     pub clipboard_published: bool,
     pub printing: printing::State,
+    pending_print_properties: Option<printing::PropertiesRequest>,
     print_feedback_seen: Option<printing::Feedback>,
     /// Which job message is current: bumped when a job starts and whenever the message changes,
     /// so a window can tell a new result from one it already said even when the text is the same.
