@@ -44,8 +44,7 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
             Text::new(tl!("Resolved").to_owned()).show(ui);
         }
     });
-    // Editable comment text (one undo step per edit, like the balloons).
-    comment_field(app, ui, document, id);
+    comment_field(app, ui, document, id, resolved);
     let open_key = egui::Id::unique(("comment_reply_open", document, id));
     let mut replying = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -134,15 +133,16 @@ pub(crate) const COMMENT_ROWS: usize = 10;
 /// at its own, narrower length would come out lines short of its text.
 const FIELD_LINES: usize = 2;
 
-/// A comment's text, editable in place. Typing stays in a draft until the field's value lands (focus leaves it);
+/// An open comment's text is editable in place. Typing stays in a draft until the field's value lands (focus leaves it);
 /// then [`commit_comment`] writes it back with one `review.editComment`, so each editing session is one undo step.
 /// Escape gives back the text from before, so the draft goes.
-fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) {
+fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolved: bool) {
     let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part) else { return };
     let (thread, index) = (thread_of(app, id), message_index(app, id));
-    let shown = draft_of(app, id).unwrap_or_else(|| app.session.doc.plain_text(StoryRef::Part(part)));
-    // Read-only where comments can't change (a protected document), so nothing is typed in vain.
-    let editable = crate::app::command_board::command_enabled(app, "review.editComment");
+    let draft = if resolved { None } else { draft_of(app, id) };
+    let shown = draft.unwrap_or_else(|| app.session.doc.plain_text(StoryRef::Part(part)));
+    // Resolved text stays visible, but the card cannot start or commit an edit until reopened.
+    let editable = !resolved && crate::app::command_board::command_enabled(app, "review.editComment");
     let field = ui.make_persistent_id(("comment_edit", document, id));
     let out = TextField::new(tl!("Comment").to_owned(), Bind::given(shown))
         .id(field)
@@ -152,6 +152,9 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) {
         .placeholder(tl!("Add a comment").to_owned())
         .enabled(editable)
         .show(ui);
+    if resolved {
+        return;
+    }
     for event in out.events.iter() {
         match event {
             EditEvent::Update { value, .. } => drafts(app).editing = Some((thread, index, value.clone())),

@@ -211,8 +211,7 @@ impl Strings {
 pub(crate) struct OptionsModel<'a> {
     app: &'a mut WordApp,
     strings: Strings,
-    /// Whether the runtime's resolved motion runs animations in full: what "Use system setting"
-    /// comes to while the app's choice is System.
+    /// Whether the runtime runs animations in full after applying the app's motion policy.
     motion_full: bool,
 }
 
@@ -449,7 +448,8 @@ impl PreferencesModel for OptionsModel<'_> {
             vec![
                 GroupSpec::new(Some(tl!("Save documents")), {
                     // The browser can't write to the user's files, so AutoSave can't be turned on there (#176).
-                    let row = b("save.autosave", tl!("AutoSave documents you have saved in WordCraft"), app.autosave && !browser).enabled(!browser);
+                    let autosaving = !browser && app.autosave && app.autosave_choice != Some(false);
+                    let row = b("save.autosave", tl!("AutoSave documents you have saved in WordCraft"), autosaving).enabled(!browser);
                     vec![row.help(if browser {
                         &s.autosave_reason
                     } else {
@@ -504,10 +504,12 @@ impl PreferencesModel for OptionsModel<'_> {
         );
 
         let animations_help = if app.ui.animations == Animations::System {
-            Some(if self.motion_full {
-                tl!("Your system has animation effects turned on.")
-            } else {
+            Some(if !app.system_animations() {
                 tl!("Your system has animation effects turned off.")
+            } else if app.software_drawing && !self.motion_full {
+                tl!("Animation effects are turned off because the window is drawn using software rendering.")
+            } else {
+                tl!("Your system has animation effects turned on.")
             })
         } else {
             None
@@ -665,6 +667,11 @@ impl PreferencesModel for OptionsModel<'_> {
                 if self.app.autosave_block() != Some(crate::AutoSaveBlock::Browser) {
                     self.app.autosave = v;
                     self.app.session.autosave = v;
+                    // The Options row clears a document opt-out so ticking it re-enables saved
+                    // documents; an opened-only file's switch approval (`Some(true)`) is kept.
+                    if v && self.app.autosave_choice == Some(false) {
+                        self.app.autosave_choice = None;
+                    }
                 }
             }
             ("save.removePersonalInfo", Bool(v)) => self.run("file.privacyOptions", json!({"removePersonalInfo": v})),
@@ -737,11 +744,19 @@ impl PreferencesModel for OptionsModel<'_> {
     }
 
     fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
-        if page == "agents" {
+        if page != "agents" {
+            return false;
+        }
+        // The launcher's switch, the link's state, the port, the agent folders and the closed-app
+        // choice: the framework's Agents page, as in every Craft app.
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::agents::page(self.app, ui);
+        #[cfg(target_arch = "wasm32")]
+        {
             Text::new(tl!("Every command is available to scripts and AI agents: run `wordcraft-cli mcp` for an MCP server, or start the app with `--control <port>` for the JSON control channel."))
                 .show(ui);
+            false
         }
-        false
     }
 
     fn reset_page(&mut self, page: &str) {
@@ -966,8 +981,6 @@ pub fn page(app: &mut WordApp, ui: &mut Ui) {
     Text::new(tl!("Options")).role(TypeRole::Display).show(ui);
     let current = if PANES.contains(&app.ui.options_pane.as_str()) { app.ui.options_pane.clone() } else { "general".to_string() };
     let native = ui.ctx().native_pixels_per_point().unwrap_or(1.0);
-    // The page says what the system answered, so it reads the resolved choice: the env's own
-    // motion still holds `System` while that is followed.
     let motion_full = app.resolved_root().motion == MotionMode::Full;
     // The page list is the state's; a command that set `options_pane` since the last pass wins.
     // PLAN: assumed field `options_state: PreferencesState` on WordApp (app-hub)
