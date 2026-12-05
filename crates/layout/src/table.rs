@@ -30,6 +30,9 @@ pub struct RowLayout {
     pub cells: Vec<CellPart>,
     /// What a vertical merge running over a page break adds to this row.
     pub merge: MergeEdges,
+    /// Its turned cells that don't run on into the rows below: when the row splits, their text
+    /// is laid out again in the part left on the page ([`lay_turned_in_part`]).
+    pub(crate) turned: Vec<TurnedPart>,
 }
 
 /// Items of a row for vertical merges crossing a page break (#8872). Rows are laid out before
@@ -69,6 +72,36 @@ pub(crate) struct CellAlign {
     pub height: f32,
 }
 
+/// A row's turned cell (see [`RowLayout::turned`]): what laying its text out again takes.
+#[derive(Clone)]
+pub(crate) struct TurnedPart {
+    /// Its index in the row's `cells`, and its row and cell in the table.
+    part: usize,
+    ri: usize,
+    ci: usize,
+    turn: TextDirection,
+    valign: VAlign,
+    /// List counters and equation count before the cell, and its table style parts.
+    snap: (Counters, u32),
+    region: Region,
+    /// The cell's left edge, width and margins; its margins and border bands top and bottom
+    /// together; its top margin and border band.
+    x: f32,
+    w: f32,
+    margins: [f32; 4],
+    insets: f32,
+    top: f32,
+    /// How far its lines reach across the cell.
+    across: f32,
+    /// Its items in the row's `items`, and which of them stand upright (its floating objects and
+    /// their text, [`stands_upright`]): those are split with the row like any cell's.
+    content: std::ops::Range<usize>,
+    upright: Vec<bool>,
+    /// Where its turned text goes back in the items of the part left on the page (counted before any turned
+    /// text is put back): where they were among their cell's, so they're drawn in the same order.
+    at: usize,
+}
+
 pub struct TableLayout {
     /// Table x offset within the column.
     pub x: f32,
@@ -78,18 +111,221 @@ pub struct TableLayout {
 
 const DEFAULT_MARGINS: [f32; 4] = [0.0, 5.4, 0.0, 5.4];
 
-/// The longest line turned text gets when its row height isn't exact (a Letter page's body
-/// height): longer text wraps.
-const TURNED_MAX: f32 = 648.0;
 /// The longest line turned text ever gets (Word's largest page, 22 inches).
 const TURNED_LIMIT: f32 = 1584.0;
 
 /// A cell whose text is turned, between the two passes of [`layout_table`].
+/// A turned cell's text frame on the page, relative to the cell's content box (left edge, top
+/// margin): its lines' start point. A floating object in it stands upright at its offsets from
+/// that box ([`TurnedCell::frame_rect`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TurnedCell {
+    turn: TextDirection,
+    x: f32,
+    y: f32,
+    /// The cell's width less its margins: what an upright floating object in it aligns in.
+    pub(crate) cw: f32,
+}
+
+impl TurnedCell {
+    /// The frame of text turned `turn` with line length `len`, in a cell `cw` wide whose lines
+    /// sit `off` in from their start edge (vertical alignment).
+    fn new(turn: TextDirection, cw: f32, len: f32, off: f32) -> TurnedCell {
+        match turn {
+            TextDirection::Up => TurnedCell { turn, x: off, y: len, cw },
+            _ => TurnedCell { turn, x: cw - off, y: 0.0, cw },
+        }
+    }
+
+    /// Where upright rectangle `r` (from the cell's content box) lies in the turned text's frame.
+    pub(crate) fn frame_rect(&self, r: Rect) -> Rect {
+        let (u0, v0) = crate::placed::unturn_point(self.turn, self.x, self.y, r.x, r.y);
+        let (u1, v1) = crate::placed::unturn_point(self.turn, self.x, self.y, r.right(), r.bottom());
+        Rect::new(u0.min(u1), v0.min(v1), (u1 - u0).abs(), (v1 - v0).abs())
+    }
+}
+
+/// How far vertically aligned turned lines reaching `across` sit in from their start edge in a
+/// cell `cw` wide.
+fn valign_offset(valign: VAlign, cw: f32, across: f32) -> f32 {
+    match valign {
+        VAlign::Top => 0.0,
+        VAlign::Center => ((cw - across) / 2.0).max(0.0),
+        VAlign::Bottom => (cw - across).max(0.0),
+    }
+}
+
+/// A turned cell's text laid out (`lay`) in the frame its lines sit in (turned `turn`, lines
+/// `len` long, the cell `cw` wide), `off` in from their start edge at first. Lines aligned to the
+/// cell's centre or end move once their depth is known, so when objects in it keep text clear,
+/// it is laid out again at the offset its alignment gives (twice at most), the objects' wrap
+/// areas where the lines end up. A turned cell inside another turned cell's text is laid out
+/// once: the outer cell's own layouts lay it out again, and retrying at every level would
+/// multiply the layouts with each level of nesting. So is a draft (its row has no height): it is
+/// laid out again at the row's height. With the layout comes, when objects in it keep its text
+/// clear and it was aligned, the offset its lines were laid out at: they are placed there, clear
+/// of the objects, even when their alignment would move them on again.
+fn turned_box_aligned(
+    ctx: &mut Ctx,
+    (turn, cw, len): (TextDirection, f32, f32),
+    valign: VAlign,
+    mut off: f32,
+    snap: &(Counters, u32),
+    mut lay: impl FnMut(&mut Ctx, TurnedCell) -> BoxLayout,
+) -> (BoxLayout, Option<f32>) {
+    let wraps = |b: &BoxLayout| {
+        b.items.iter().any(|it| {
+            matches!(it, Placed::Object { wrap, .. } if !matches!(wrap, wordcraft_doc::para::Wrap::Inline | wordcraft_doc::para::Wrap::InFrontOfText | wordcraft_doc::para::Wrap::BehindText))
+        })
+    };
+    let mut b = lay(ctx, TurnedCell::new(turn, cw, len, off));
+    let retries = if ctx.turned_depth > 0 || ctx.turned_draft > 0 { 0 } else { 2 };
+    for _ in 0..retries {
+        let next = valign_offset(valign, cw, b.height.max(b.floats_bottom));
+        if !wraps(&b) || (next - off).abs() < 0.1 {
+            break;
+        }
+        off = next;
+        (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
+        b = lay(ctx, TurnedCell::new(turn, cw, len, off));
+    }
+    // Laid out once (see above), its lines go where their alignment puts them, as before.
+    let at = (retries > 0 && wraps(&b)).then_some(off);
+    (b, at)
+}
+
+/// Turned cell text laid out again with line length `len`, from the list counters and equation
+/// count it started with (`snap`), so it keeps the same numbers: its items in the turned frame,
+/// how far its lines reach across the cell, and where they were laid out across it when objects
+/// in it keep its text clear. `cell` is its story, blocks, path, table style text and nesting
+/// depth; `off` where its lines sat across the cell last time (see [`turned_box_aligned`]).
+fn relay_turned(
+    ctx: &mut Ctx,
+    (story, blocks, cpath, text, depth): (StoryRef, &Blocks, &[u32], Option<&CellText>, usize),
+    (turn, cw, len): (TextDirection, f32, f32),
+    valign: VAlign,
+    off: f32,
+    snap: &(Counters, u32),
+) -> (Vec<Placed>, f32, Option<f32>) {
+    // Same list numbers as the first layout: lay it out from the same counters.
+    let now = (std::mem::replace(&mut ctx.counters, snap.0.clone()), std::mem::replace(&mut ctx.eq_count, snap.1));
+    ctx.turned_relay += 1;
+    let (b, at) = turned_box_aligned(ctx, (turn, cw, len), valign, off, snap, |ctx, tc| {
+        turned_box(ctx, BoxInput::cell(story, blocks, cpath, len, text, depth), tc)
+    });
+    ctx.turned_relay -= 1;
+    (ctx.counters, ctx.eq_count) = now;
+    (b.items, b.height.max(b.floats_bottom), at)
+}
+
+/// Place turned cell text (`items`, in its turned frame, its lines reaching `across`, laid out
+/// `at` across the cell when objects in it keep them clear) in its cell (left edge `x`, `w`
+/// wide, margins `m`) in the row: its lines turned onto the row, `len` long from `top` below the
+/// row's top; its floating objects upright.
+fn turn_onto_row(
+    ctx: &mut Ctx,
+    items: &mut [Placed],
+    turn: TextDirection,
+    (x, w, m): (f32, f32, [f32; 4]),
+    valign: VAlign,
+    (across, at): (f32, Option<f32>),
+    (top, len): (f32, f32),
+) {
+    // Lines stack across the cell from its start edge (right for top-to-bottom text,
+    // left for bottom-to-top); the vertical alignment moves them across it.
+    let cw = (w - m[1] - m[3]).max(0.0);
+    let off = at.unwrap_or_else(|| valign_offset(valign, cw, across));
+    let (ox, oy) = match turn {
+        TextDirection::Up => (x + m[1] + off, top + len),
+        _ => (x + m[1] + cw - off, top),
+    };
+    // Floating pictures, shapes and text boxes anchored in the cell don't turn with
+    // its text: they stand upright at their offsets from the cell (a vertical form's
+    // text box anchored in a turned cell, placed beside the table). Word for Windows keeps them
+    // upright too, but places them from where the turned text starts; that isn't matched.
+    // Inline objects are drawn with their lines; a floating one's drawing, its area
+    // and its text box's text are placed apart from them.
+    let boxes = floating_box_stories(ctx, items);
+    for it in items {
+        if stands_upright(it, &boxes) {
+            it.translate(x + m[1], top);
+        } else {
+            it.turn(turn, ox, oy);
+        }
+    }
+}
+
+/// The stories of the text boxes of the floating objects among `items` (a group's each by the
+/// story it shows, a linked box's chain's).
+fn floating_box_stories(ctx: &mut Ctx, items: &[Placed]) -> Vec<StoryRef> {
+    let mut boxes: Vec<StoryRef> = Vec::new();
+    for it in items {
+        let Placed::Object { wrap, text_box, story: s, path: p, off, .. } = it else { continue };
+        if *wrap == wordcraft_doc::para::Wrap::Inline {
+            continue;
+        }
+        let members = ctx.doc.para(*s, p).and_then(|para| para.object_at(*off)).map(|o| o.text_boxes()).unwrap_or_default();
+        for id in members {
+            boxes.push(StoryRef::Part(crate::textbox::shown_story(ctx, id)));
+        }
+        boxes.extend(text_box.map(StoryRef::Part));
+    }
+    boxes
+}
+
+/// Whether an item of a turned cell stands upright rather than turning with its text: a floating
+/// object's drawing and its text box's text (`boxes`, [`floating_box_stories`]).
+fn stands_upright(it: &Placed, boxes: &[StoryRef]) -> bool {
+    match it {
+        Placed::Object { wrap, .. } => *wrap != wordcraft_doc::para::Wrap::Inline,
+        Placed::Shape { .. } | Placed::Image { .. } | Placed::Graphic { .. } | Placed::Clip { .. } => true,
+        Placed::Lines { story: s, .. } => boxes.contains(s),
+        _ => false,
+    }
+}
+
+/// The thickness of the first line of `story` among `items` (none: 0), so a floating text box's
+/// lines laid out with a cell's text don't count.
+fn first_line_height(items: &[Placed], story: StoryRef) -> f32 {
+    items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { para, l0, story: s, .. } if *s == story => para.lines.get(*l0).map(|l| l.height),
+            _ => None,
+        })
+        .unwrap_or(0.0)
+}
+/// A turned cell's text laid out with line length `len`, its floating objects' wrap areas in its
+/// frame ([`TurnedCell`]).
+fn turned_box(ctx: &mut Ctx, input: BoxInput<'_>, cell: TurnedCell) -> BoxLayout {
+    #[cfg(test)]
+    TURNED_LAYOUTS.with(|n| n.set(n.get() + 1));
+    ctx.turned_cell = Some(cell);
+    ctx.turned_depth += 1;
+    let b = layout_box(ctx, input);
+    ctx.turned_depth -= 1;
+    ctx.turned_cell = None;
+    b
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Turned cells laid out on this thread, to pin how often they are laid out.
+    pub(crate) static TURNED_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Turned {
     turn: TextDirection,
-    /// Line length it was laid out with, and how far its lines reach across the cell.
+    /// Line length it was laid out with, whether that layout was a draft (laid out again in any
+    /// case: its row has no height, say), and how far its lines reach across the cell.
     len: f32,
+    draft: bool,
     across: f32,
+    /// Where its lines were laid out across the cell, when objects in it keep its text clear
+    /// (see [`turned_box_aligned`]).
+    at: Option<f32>,
+    /// The height it gives its row: one line's thickness in a row with no height, else none.
+    least: f32,
     /// List counters and equation count before the cell, to lay it out again the same way.
     snap: (Counters, u32),
     /// Its table style parts and cell index in the row.
@@ -124,34 +360,6 @@ fn merged_min_height(t: &Table, ri: usize, g: usize) -> Option<f32> {
 fn grid_cols(t: &Table) -> usize {
     crate::work::steps(t.rows.len());
     t.cols()
-}
-
-/// How long the lines laid out in `items` are without the room they didn't use: the length
-/// turned text needs so that nothing wraps.
-fn natural_length(items: &[Placed]) -> f32 {
-    let mut len = 0.0f32;
-    for it in items {
-        let Placed::Lines { para, l0, l1, x, .. } = it else { continue };
-        let indents = para.rp.indent_left.max(0.0) + para.rp.indent_right.max(0.0) + para.rp.indent_first.max(0.0);
-        for l in para.lines.get(*l0..*l1).unwrap_or(&[]) {
-            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-            for v in &l.vis {
-                lo = lo.min(v.x);
-                hi = hi.max(v.x + v.w);
-            }
-            if l.vis.is_empty()
-                && let (Some(a), Some(b)) = (l.xs.first(), l.xs.last())
-            {
-                (lo, hi) = (*a, *b);
-            }
-            let hy = l.hyphen.map_or(0.0, |h| h.2);
-            if hi >= lo {
-                len = len.max(x.max(0.0) + hi - lo + hy + indents);
-            }
-        }
-    }
-    // A little slack, so laying the text out again at this length doesn't wrap it.
-    len + 0.5
 }
 
 /// The table's style with its based-on chain merged.
@@ -791,36 +999,41 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 (Vec::new(), 0.0)
             } else if turn.is_turned() {
                 collapsed = false;
-                // Turned text: its lines run along the cell's height. An exact row height sets
-                // their length, and a minimum height (`AtLeast`, or the combined minimum of a
-                // vertical merge) does when the lines fit across the column; otherwise they get
-                // the length the text needs unwrapped and the row grows to fit (the second pass
-                // lays them out again if the row ends up taller). Checked in Word (#6528): in an
-                // "At least" row, turned text wraps to the minimum height instead of growing the
-                // row, and a word longer than that minimum runs past the row (tested at 0.3 cm)
-                // without growing it.
+                // Turned text: its lines run along the cell's height, and the row's height sets
+                // their length: turned text never makes a row taller (Word for Windows: rows at
+                // least 50pt holding 5 to 80 turned words, and nothing upright but a short label,
+                // stay 50pt; rows with no height are as tall as the label). They are laid out here
+                // at the height the row has so far and again in the second pass at its final
+                // height; what doesn't fit across the cell is cut off at its edges.
                 let snap = (ctx.counters.clone(), ctx.eq_count);
-                let merged = merged_min_height(t, ri, g);
-                let preferred = merged.or(row.props.height.filter(|h| h.is_finite() && *h > 0.0)).map(|h| h.clamp(4.0, TURNED_LIMIT));
-                let at_least = merged.is_some() || row.props.height_rule == HeightRule::AtLeast;
-                let wrapped = preferred.filter(|_| !ctx.boxes.inside() && at_least).filter(|h| {
-                    let probe = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, *h, text, depth));
-                    (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
-                    probe.height.max(probe.floats_bottom) <= cw + 0.01
-                });
-                let len = match (row.props.height, row.props.height_rule, wrapped) {
-                    (Some(h), HeightRule::Exact, _) if h > 0.0 => (h + row_bottom - insets).clamp(4.0, TURNED_LIMIT),
-                    (_, _, Some(h)) => h,
-                    _ => {
-                        let probe = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, TURNED_MAX, text, depth)).items;
-                        (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
-                        natural_length(&probe).clamp(4.0, TURNED_MAX)
-                    }
+                // An exact height runs to the bottom of the text area; the cells' margins and
+                // borders add to an at-least one (so the text has all of it).
+                let set = match (row.props.height, row.props.height_rule) {
+                    (Some(h), HeightRule::Exact) if h > 0.0 => Some((h + row_bottom - insets).clamp(4.0, TURNED_LIMIT)),
+                    // A merged cell's text has the rows' combined minimum height.
+                    _ => merged_min_height(t, ri, g).or(row.props.height.filter(|h| h.is_finite() && *h > 0.0)).map(|h| h.clamp(4.0, TURNED_LIMIT)),
                 };
-                let BoxLayout { items, height, floats_bottom, .. } = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
+                // A row with no height: this layout is a draft, always laid out again in the second
+                // pass, so tables in it leave out their own second pass (with each level of
+                // nesting it would double the layouts). So is one holding a table, in a row that
+                // may still grow past its minimum, inside a turned cell laid out again for its own
+                // grown row: laid out in full here and again for its own row, each level would
+                // double the layouts of the levels inside it.
+                let exact = matches!((row.props.height, row.props.height_rule), (Some(h), HeightRule::Exact) if h > 0.0);
+                let draft = set.is_none() || (ctx.turned_relay > 0 && !exact && cell.blocks.iter().any(|b| matches!(**b, Block::Table(_))));
+                let len = set.unwrap_or(4.0);
+                let valign = cell.props.valign.or_else(|| look.and_then(|l| l.v_align)).unwrap_or_default();
+                ctx.turned_draft += u32::from(draft);
+                let (BoxLayout { items, height, floats_bottom, .. }, at) = turned_box_aligned(ctx, (turn, cw, len), valign, 0.0, &snap, |ctx, tc| {
+                    turned_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth), tc)
+                });
+                ctx.turned_draft -= u32::from(draft);
                 let across = height.max(floats_bottom);
-                turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
-                (items, len)
+                // A row with no height is at least one of its lines thick (Word for Windows: a row
+                // of turned cells with nothing upright is as tall as one line of their text).
+                let least = if set.is_none() { first_line_height(&items, story) } else { 0.0 };
+                turned = Some(Turned { turn, len, draft, across, at, least, snap, region, ci, top: margins[0] + band_t });
+                (items, least)
             } else {
                 let BoxLayout { mut items, mut height, floats_bottom, last_top, .. } = layout_box(
                     ctx,
@@ -976,6 +1189,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         let mut items = Vec::new();
         let mut merge = MergeEdges::default();
         let mut parts = Vec::with_capacity(cells.len());
+        let mut turned = Vec::new();
         for (ci, c) in cells.into_iter().enumerate() {
             let first = items.len();
             // A restart cell spans several rows: its height is their sum.
@@ -1024,45 +1238,67 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 VAlign::Bottom => (align_span - align_h).max(0.0),
             };
             let end = (c.vmerge != VMerge::Continue && c.turned.is_none()).then_some(c.end + dy);
+            // Turned text that doesn't fit across its cell is cut off at the cell's edges.
+            let clip_turned = c.turned.is_some();
+            let last_of_merge = c.vmerge == VMerge::None || !cont.get(ri + 1).is_some_and(|v| v.contains(&c.g));
             let mut cell_items = c.items;
+            let mut turned_part = None;
             if let Some(tn) = c.turned {
                 dy = 0.0;
                 let m = c.margins;
-                // The lines run the cell's whole height (laid out again if the row grew).
-                let len = (align_span - (c.h - tn.len)).clamp(4.0, TURNED_LIMIT);
-                let mut across = tn.across;
-                if (len - tn.len).abs() > 0.01
+                // The lines run the cell's whole height (laid out again if the row grew): the
+                // cell's height so far is only its margins and borders.
+                let len = (align_span - (c.h - tn.least)).clamp(4.0, TURNED_LIMIT);
+                let (mut across, mut at) = (tn.across, tn.at);
+                // Inside a draft the whole table is laid out again: no need to now.
+                if (tn.draft || (len - tn.len).abs() > 0.01)
+                    && ctx.turned_draft == 0
                     && let Some(cell) = t.rows.get(ri).and_then(|r| r.cells.get(tn.ci))
                 {
                     let mut cpath = path.to_vec();
                     cpath.extend([ri as u32, tn.ci as u32]);
                     let text = cell_text.iter().find(|(r, _)| *r == tn.region).map(|(_, c)| c);
-                    // Same list numbers as the first layout: lay it out from the same counters.
-                    let now = (std::mem::replace(&mut ctx.counters, tn.snap.0), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
-                    let b = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
-                    (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
-                    (ctx.counters, ctx.eq_count) = now;
+                    // From where its lines sat across the cell last time, for its objects' wrap
+                    // areas, in the frame the first layout had (as wide as the cell, 4pt at
+                    // least).
+                    let cw = (c.w - m[1] - m[3]).max(4.0);
+                    let off = valign_offset(c.valign, cw, tn.across);
+                    (cell_items, across, at) =
+                        relay_turned(ctx, (story, &cell.blocks, &cpath, text, depth), (tn.turn, cw, len), c.valign, off, &tn.snap);
                 }
-                // Lines stack across the cell from its start edge (right for top-to-bottom text,
-                // left for bottom-to-top); the vertical alignment moves them across it.
-                let cw = (c.w - m[1] - m[3]).max(0.0);
-                let off = match c.valign {
-                    VAlign::Top => 0.0,
-                    VAlign::Center => ((cw - across) / 2.0).max(0.0),
-                    VAlign::Bottom => (cw - across).max(0.0),
-                };
-                let (ox, oy) = match tn.turn {
-                    TextDirection::Up => (c.x + m[1] + off, tn.top + len),
-                    _ => (c.x + m[1] + cw - off, tn.top),
-                };
-                for it in &mut cell_items {
-                    it.turn(tn.turn, ox, oy);
+                turn_onto_row(ctx, &mut cell_items, tn.turn, (c.x, c.w, m), c.valign, (across, at), (tn.top, len));
+                // A cell merged with the rows below keeps its turned text whole; a merge's start
+                // that nothing continues is a cell of its own row.
+                if last_of_merge {
+                    let boxes = floating_box_stories(ctx, &cell_items);
+                    turned_part = Some(TurnedPart {
+                        part: ci,
+                        ri,
+                        ci: tn.ci,
+                        turn: tn.turn,
+                        valign: c.valign,
+                        snap: tn.snap,
+                        region: tn.region,
+                        x: c.x,
+                        w: c.w,
+                        margins: m,
+                        insets: c.h - tn.least,
+                        top: tn.top,
+                        across,
+                        content: 0..0,
+                        upright: cell_items.iter().map(|it| stands_upright(it, &boxes)).collect(),
+                        at: 0,
+                    });
                 }
             }
             let content = items.len();
             for mut it in cell_items {
                 it.translate(0.0, dy);
                 items.push(it);
+            }
+            if let Some(mut tp) = turned_part {
+                tp.content = content..items.len();
+                turned.push(tp);
             }
             let align = (dy > 0.0).then_some(CellAlign { content: content..items.len(), valign: c.valign, dy, height: align_h });
             let b = c.borders;
@@ -1075,7 +1311,6 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             if top_vis && let Some(e) = b.top.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
             }
-            let last_of_merge = c.vmerge == VMerge::None || !cont.get(ri + 1).is_some_and(|v| v.contains(&c.g));
             if last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
             }
@@ -1117,7 +1352,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 story,
                 // A fixed table's cell too narrow for any text (its lines are laid out 4 pt wide)
                 // clips them, as Word does, rather than letting them run past its edges.
-                clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
+                clip: (exact && c.h > span_h + 0.01) || clip_turned || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
             });
             let top = c.margins[0] + c.borders.top.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
             parts.push(CellPart { top, items: first..items.len(), end, align });
@@ -1129,6 +1364,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             edge: edges.get(ri).copied().unwrap_or(0.0),
             cells: parts,
             merge,
+            turned,
         });
     }
     TableLayout { x, width: total, rows: out }
@@ -1145,9 +1381,46 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
 /// the part left on the page when all its text fits there, and starts at the top of the cell
 /// otherwise. Each cell's text goes on at the top of the continuation, and the
 /// continuation is as tall as the cell needing the most room, and at least the rest of the row
-/// (a minimum height holds over the pages).
+/// (a minimum height holds over the pages). The row's turned cells keep their text in the part
+/// left on the page, to be laid out again at its height ([`lay_turned_in_part`]); the
+/// continuation has none of it.
 pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
     split_row_with(row, cut, false)
+}
+
+/// Lay out the text of the turned cells of `part`, the part of a row [`split_row`] left on a
+/// page, again at the part's height: table `t` is at `path` in `story`, nested `depth` deep.
+/// Word keeps a split row's turned text in that part, its lines as long as the part is tall
+/// (starting at its bottom for bottom-to-top text), and puts none in the continuation (Word for
+/// Windows: a row of 70 upright lines beside a turned caption, split from the first page).
+/// Turned text otherwise moved on whole like a picture, and being as long as the whole row, it
+/// never fitted: the row was pushed on page after page.
+pub(crate) fn lay_turned_in_part(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], depth: usize, part: &mut RowLayout) {
+    let turned = std::mem::take(&mut part.turned);
+    if turned.is_empty() {
+        return;
+    }
+    let style = table_style(ctx, t);
+    // Items already put back before the next cell's place.
+    let mut added = 0usize;
+    for tp in turned {
+        let Some(cell) = t.rows.get(tp.ri).and_then(|r| r.cells.get(tp.ci)) else { continue };
+        let text = style.as_ref().map(|st| region_text(st, tp.region));
+        let mut cpath = path.to_vec();
+        cpath.extend([tp.ri as u32, tp.ci as u32]);
+        let cw = (tp.w - tp.margins[1] - tp.margins[3]).max(4.0);
+        let len = (part.height - tp.insets).clamp(4.0, TURNED_LIMIT);
+        let off = valign_offset(tp.valign, cw, tp.across);
+        let (mut items, across, at) =
+            relay_turned(ctx, (story, &cell.blocks, &cpath, text.as_ref(), depth), (tp.turn, cw, len), tp.valign, off, &tp.snap);
+        turn_onto_row(ctx, &mut items, tp.turn, (tp.x, tp.w, tp.margins), tp.valign, (across, at), (tp.top, len));
+        // Its floating objects stayed with the row's other items, split like them.
+        let boxes = floating_box_stories(ctx, &items);
+        items.retain(|it| !stands_upright(it, &boxes));
+        let at = tp.at.saturating_add(added).min(part.items.len());
+        added += items.len();
+        part.items.splice(at..at, items);
+    }
 }
 
 /// [`split_row`] for the first part of a row on a page that already holds something: `None`
@@ -1174,6 +1447,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let background = |it: &Placed| matches!(it, Placed::Clip { rect, .. } if areas.contains(rect));
     // Each cell's items: every item of a row is in one of its cells.
     let (mut cells, mut ends, realign) = cells_from_top(row, limit);
+    let turned_at = without_turned_text(row, &mut cells);
     // A nested table's cell is deeper than the row's own.
     let own_depth = row.items.iter().filter_map(|it| if let Placed::Cell { table, .. } = it { Some(table.0.len()) } else { None }).min();
     // The first line of each paragraph that moves on (`l1` when all of them stay), by cell and
@@ -1312,9 +1586,12 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let geo_shift = |bottom: f32, shift: f32| if bottom >= row.height - 0.01 { rest } else { shift };
     let (mut a, mut b) = (Vec::new(), Vec::new());
     let mut parts = Vec::with_capacity(cells.len());
-    for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
+    // Where each cell's turned text goes back in `a`.
+    let mut put_back = vec![usize::MAX; cells.len()];
+    for (ci, ((((c, items), splits), &shift), end)) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends).enumerate() {
         let start = b.len();
-        for (it, &split) in items.iter().zip(splits) {
+        for (k, (it, &split)) in items.iter().zip(splits).enumerate() {
+            mark_put_back(&mut put_back[ci], turned_at.get(ci) == Some(&Some(k)), a.len());
             // A background picture: the part above the cut stays, and the continuation's area
             // shows the rest of it, from the cut down.
             if let Placed::Clip { rect, spin, items: pictures } = it
@@ -1424,8 +1701,11 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 }
             }
         }
+        // Turned text that came last in its cell goes back after what the cell keeps.
+        put_back[ci] = put_back[ci].min(a.len());
         parts.push(CellPart { top: c.top, items: start..b.len(), end: end.map(|e| e - shift), align: None });
     }
+    let turned = row.turned.iter().map(|tp| TurnedPart { at: put_back.get(tp.part).copied().unwrap_or(usize::MAX), ..tp.clone() }).collect();
     // The part left on the page is placed and never split again.
     Some((
         RowLayout {
@@ -1434,6 +1714,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             bottom: row.bottom,
             edge: 0.0,
             cells: Vec::new(),
+            turned,
             merge: MergeEdges { top: row.merge.top.clone(), end: at_y(&row.merge.end, cut) },
         },
         RowLayout {
@@ -1442,6 +1723,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             bottom: row.bottom,
             edge: row.edge,
             cells: parts,
+            turned: Vec::new(),
             merge: MergeEdges { top: shorter(&row.merge.top, row.height - height), end: at_y(&row.merge.end, height) },
         },
     ))
@@ -1475,6 +1757,35 @@ fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
 }
 
 type CellItems<'a> = Vec<std::borrow::Cow<'a, [Placed]>>;
+
+/// Where a cell's turned text goes back in the part left on the page: `at` when it was `here`.
+fn mark_put_back(slot: &mut usize, here: bool, at: usize) {
+    if here {
+        *slot = at;
+    }
+}
+
+/// Leave the text of `row`'s own turned cells out of their items (`cells`, by cell): when the
+/// row splits it is neither kept nor moved on, but laid out again in the part left on the page
+/// ([`lay_turned_in_part`]). By cell, where the text was among the cell's items left.
+fn without_turned_text(row: &RowLayout, cells: &mut CellItems<'_>) -> Vec<Option<usize>> {
+    let mut at = vec![None; cells.len()];
+    for tp in &row.turned {
+        let (Some(c), Some(items)) = (row.cells.get(tp.part), cells.get_mut(tp.part)) else { continue };
+        let start = tp.content.start.saturating_sub(c.items.start).min(items.len());
+        let end = tp.content.end.saturating_sub(c.items.start).min(items.len());
+        if start < end {
+            // Only its turned text: its upright objects are split with the row.
+            let kept = |k: usize| k < start || k >= end || tp.upright.get(k - start).copied().unwrap_or(false);
+            *items = items.iter().enumerate().filter(|(k, _)| kept(*k)).map(|(_, it)| it.clone()).collect();
+        }
+        // After the upright objects that came before it (pictures behind the text go first).
+        if let Some(a) = at.get_mut(tp.part) {
+            *a = Some(start + tp.upright.iter().take_while(|u| **u).count().min(end.saturating_sub(start)));
+        }
+    }
+    at
+}
 
 /// The items of each cell of a row being split, with each cell's content end, and the cells
 /// aligned to the middle or bottom that fit above `limit`. Those cells go back to the top first:

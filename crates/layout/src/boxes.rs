@@ -223,6 +223,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     // Deletions in balloons leave the body's text only: a header, note or text box keeps its own
     // inline (restored for the story around this box when it's done).
     let outer_hide = std::mem::replace(&mut ctx.hide_deleted, ctx.opts.hides_deleted(story));
+    // A turned cell's text (boxes and cells inside it lay out their own text upright).
+    let turned = ctx.turned_cell.take();
     let empty_cell = para::CellText::default();
     let (in_cell, table, cell_edges) = match context {
         BoxContext::Other => (false, None, None),
@@ -343,7 +345,10 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     // Only paragraph-relative placement excludes space-before. Line anchors
                     // and frameless page/margin fallbacks retain the text-top origin.
                     let float_y = if float.v_rel == Anchor::Paragraph { para_top } else { y };
-                    let mut r = float_rect(frame, (0.0, width), float_y, w, h, float);
+                    // In a turned cell `width` is the line length; the object stands upright in
+                    // the cell, so it aligns across the cell's width.
+                    let col = turned.map_or(width, |tc| tc.cw);
+                    let mut r = float_rect(frame, (0.0, col), float_y, w, h, float);
                     // Only move an offset-positioned float when its box crosses the outer
                     // cell edge. Cell text margins and wrap distances do not move the object.
                     if let Some((left, right)) = cell_edges
@@ -359,8 +364,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         // These objects do not reflow the legacy header's own text in Word.
                         legacy_reach.extend(legacy_reach_of(float, r));
                     } else {
-                        let outline = ctx.wrap_outline(o);
-                        excl.extend(wrap_area(r, float, outline.as_deref().map(Vec::as_slice)));
+                        excl.extend(object_wrap_area(ctx, o, r, float, turned));
                     }
                     floats.insert(oi, AnchoredFloat::new(r));
                 }
@@ -464,7 +468,25 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
+    ctx.turned_cell = turned;
     BoxLayout { items, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), table_areas, page_table_wraps }
+}
+
+/// The area text keeps clear of around a floating object at `r`. In a turned cell the object
+/// stands upright while the text turns: text keeps clear of where it stands, in the text's own
+/// frame (its outline left aside); its distances from text are on the object's own sides, so
+/// they're added before the area turns into the text's frame.
+fn object_wrap_area(ctx: &mut Ctx, o: &wordcraft_doc::InlineObject, r: Rect, float: &Float, turned: Option<table::TurnedCell>) -> Option<WrapArea> {
+    match turned {
+        Some(tc) => wrap_area(r, float, None).map(|mut a| {
+            a.0 = tc.frame_rect(a.0);
+            a
+        }),
+        None => {
+            let outline = ctx.wrap_outline(o);
+            wrap_area(r, float, outline.as_deref().map(Vec::as_slice))
+        }
+    }
 }
 
 /// The width a text frame without one takes: its widest line, with the paragraph's indents.
