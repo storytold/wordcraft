@@ -150,6 +150,42 @@ fn dragging_the_bottom_margin_on_the_ruler_keeps_the_view_and_follows_the_pointe
     assert_eq!(h.state().session.undo_depth(), depth + 1, "one undo step for the drag");
 }
 
+/// #7107: an exact (negative) top or bottom margin counts at its size on the vertical ruler, so a
+/// drag of the opposite edge keeps an inch of text beside it and `layout.margins` accepts it, and
+/// the exact margin, not dragged, stays exact.
+#[test]
+fn ruler_margin_drags_clamp_against_an_exact_opposite_margin() {
+    use crate::canvas::rulers::{margin_params, page_edges};
+    use craft::pages::ui::{MarginEdge, MarginRules, dragged_margin};
+
+    let s = wordcraft_doc::section::SectionProps {
+        page_w: 612.0,
+        page_h: 792.0,
+        margin_left: 72.0,
+        margin_right: 72.0,
+        margin_top: -72.0,
+        margin_bottom: -72.0,
+        gutter: 0.0,
+        ..Default::default()
+    };
+    let rules = MarginRules::new((612.0, 792.0), page_edges(&s));
+    assert_eq!(dragged_margin(MarginEdge::Bottom, 72.0, &rules).points, 792.0 - 72.0 - 72.0);
+    assert_eq!(dragged_margin(MarginEdge::Top, 720.0, &rules).points, 792.0 - 72.0 - 72.0);
+
+    // Through the command: the clamped value fits beside the exact top margin, which stays exact.
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.session.doc.last_section.margin_top = -72.0;
+    let sect = wordcraft_engine::cmd::page::sect(&app.session);
+    let shown = page_edges(&sect);
+    let moved = shown.with(dragged_margin(MarginEdge::Bottom, 72.0, &MarginRules::new((f64::from(sect.page_w), f64::from(sect.page_h)), shown)));
+    let p = margin_params(&shown, &moved).expect("the bottom margin moved");
+    assert!(p.get("top").is_none(), "the exact top margin is not sent: {p}");
+    app.run("layout.margins", p).unwrap();
+    let after = wordcraft_engine::cmd::page::sect(&app.session);
+    assert_eq!(after.margin_top, -72.0);
+    assert!(after.page_h - after.margin_top.abs() - after.margin_bottom >= 72.0 - 0.01);
+}
+
 /// #1878: in Multiple Pages both rulers belong to the caret's page: the margin splitters of the
 /// horizontal ruler lie over that page's width and the vertical ruler's over its height, and
 /// they follow the caret to another page of the row and to the next row.
@@ -1043,4 +1079,36 @@ fn context_menu_paste_inserts_system_clipboard_text() {
     pick(&mut h, &["Paste"]);
     steps(&mut h, 3);
     assert_eq!(h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hello pasted text");
+}
+
+/// #9190: resolving a comment while its balloon is being edited keeps what was typed.
+#[test]
+fn resolving_a_comment_mid_edit_keeps_the_typed_text() {
+    let (mut h, id) = comment_harness();
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Typed ");
+    let resolve = h.get_by_label("Resolve").rect().center();
+    click_at(&mut h, resolve);
+    assert!(h.state().session.doc.comments[&id].resolved);
+    assert_eq!(draft_text(h.state()), None, "resolving ends the edit");
+    h.app_frame();
+    assert!(edit_field(&h).is_none(), "the resolved balloon shows no edit field");
+    leave_field(&mut h);
+    let text = comment_text(h.state(), id);
+    assert!(text.contains("Typed "), "{text:?}");
+}
+
+/// #9190: double-clicking a resolved comment balloon must not open it for editing.
+#[test]
+fn double_clicking_a_resolved_comment_balloon_does_not_open_edit() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().run("review.resolveComment", json!({"id": id})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.state().session.doc.comments[&id].resolved);
+
+    select_balloon_card(&mut h, id);
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    double_click_at(&mut h, card.left_top() + vec2(30.0, 8.0));
+    assert!(h.state().canvas.comments.editing.is_none(), "a resolved balloon must not enter edit mode");
+    assert!(edit_field(&h).is_none(), "no inline edit field should open for a resolved balloon");
 }

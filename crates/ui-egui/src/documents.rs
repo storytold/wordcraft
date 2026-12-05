@@ -25,7 +25,7 @@ pub(crate) struct Parked {
     read_from: Option<std::path::PathBuf>,
     /// The comment panel's selection and the comment and reply text typed in this document and not
     /// yet written to it.
-    comments: craft::review::ui::CommentsPanelState,
+    pub(crate) comments: craft::review::ui::CommentsPanelState,
 }
 
 impl WordApp {

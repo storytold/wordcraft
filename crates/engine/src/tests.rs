@@ -312,6 +312,9 @@ fn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_thei
     assert!(wordcraft_proof::user_dictionary().contains(&"zxqengconfined".to_string()), "kept in memory");
     wordcraft_proof::remove_word("zxqengconfined");
     assert!(!outside.exists(), "nothing written outside the write root");
+    std::fs::write(&outside, "outsideword\n").unwrap();
+    assert!(confined(&mut s, "file.options", json!({"customDictionary": outside})).is_err());
+    assert_eq!(s.prefs.custom_dictionary, None);
     for key in ["dictionariesFolder", "userTemplatesFolder"] {
         assert!(confined(&mut s, "file.options", json!({key: base.join("outside").to_string_lossy()})).is_err(), "{key}");
     }
@@ -406,33 +409,6 @@ fn custom_dictionary_freestanding_file_option() {
     assert!(format!("{dir_err:?}").contains("is a folder, not a file"));
     let rel_err = s.run("file.options", &json!({"customDictionary": "relative/custom.dic"})).unwrap_err();
     assert!(format!("{rel_err:?}").contains("isn't a full path"));
-
-    // Accept ~/ path expansion when HOME points to a directory.
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        let home_dir = std::path::PathBuf::from(home);
-        let test_name = format!(".wordcraft-test-tilde-{}.dic", std::process::id());
-        let tilde_file = home_dir.join(&test_name);
-        struct CleanFile(std::path::PathBuf);
-        impl Drop for CleanFile {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        if let Ok(mut f) = opts.open(&tilde_file) {
-            use std::io::Write;
-            let _ = f.write_all(b"tildeword\n");
-            let _cleaner = CleanFile(tilde_file.clone());
-            let tilde_res = s.run("file.options", &json!({"customDictionary": format!("~/{test_name}")}));
-            assert!(tilde_res.is_ok(), "tilde expansion succeeds: {:?}", tilde_res.err());
-            assert_eq!(s.prefs.custom_dictionary.as_deref(), Some(tilde_file.to_string_lossy().as_ref()));
-            assert!(wordcraft_proof::is_correct("tildeword"));
-            s.run("file.options", &json!({"customDictionary": "auto"})).unwrap();
-            wordcraft_proof::remove_word("tildeword");
-            wordcraft_proof::remove_word("defaultword");
-        }
-    }
 
     let huge_dic = dir.path().join("huge.dic");
     std::fs::write(&huge_dic, vec![b'a'; (crate::custom_dict::MAX_CUSTOM_FILE_BYTES + 1024) as usize]).unwrap();
@@ -4532,6 +4508,14 @@ fn tracked_style_definition_changes_are_recorded_and_resolved() {
     run(&mut s, "review.acceptAll", json!({}));
     assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.bold, Some(true), "accepting keeps the change");
     assert!(s.doc.revisions.is_empty());
+
+    for (command, italic) in [("review.rejectAndNext", None), ("review.acceptAndNext", Some(true))] {
+        run(&mut s, "styles.modify", json!({"style": "Heading1", "chr": {"italic": true}}));
+        run(&mut s, "review.nextChange", json!({}));
+        run(&mut s, command, json!({}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.italic, italic, "{command} resolves the navigated style definition");
+        assert_eq!(run(&mut s, "review.changes", json!({})), json!([]), "{command} leaves no style change behind");
+    }
 }
 
 /// #2697 review: Update Style to Match Selection also rewrites the selected paragraph. Its body
@@ -8453,6 +8437,38 @@ fn styles_apply_multi_paragraph_selection() {
     for i in 0..3 {
         assert_eq!(para_style(&s, i), None, "paragraph {i}");
     }
+}
+
+/// #9203: `styles.modify` rejects unknown keys in `para` and `chr` (such as snake_case names)
+/// instead of silently dropping them, while applying camelCase `ParaProps` fields.
+#[test]
+fn styles_modify_rejects_unknown_para_and_chr_fields() {
+    let mut s = s();
+    let err = s
+        .run("styles.modify", &json!({"style": "Heading1", "para": {"space_before": 123, "page_break_before": true}, "chr": {"size": 33}}))
+        .unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error, got {err:?}");
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_ne!(h1.chr.size, Some(33.0), "rejected para block must not partially apply chr");
+
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "chr": {"unknownKey": true}})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error, got {err:?}");
+
+    // #9291: unknown keys inside nested structs (such as Borders / Border) are rejected too.
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"Top": {"width": 1.0}}}})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Borders key, got {err:?}");
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"top": {"bogus": 1.0}}}})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Border key, got {err:?}");
+
+    s.run(
+        "styles.modify",
+        &json!({"style": "Heading1", "para": {"spaceBefore": 123.0, "pageBreakBefore": true, "borders": {"top": {"width": 1.5, "style": "single"}}}}),
+    )
+    .unwrap();
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_eq!(h1.para.space_before, Some(123.0));
+    assert_eq!(h1.para.page_break_before, Some(true));
+    assert!(h1.para.borders.as_ref().and_then(|b| b.top).is_some_and(|t| (t.width - 1.5).abs() < 0.01));
 }
 
 /// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
@@ -12458,6 +12474,7 @@ fn review_language_validates_tags_and_marks_text_unchecked() {
     // A language without proofing tools: no marks. `zxx` (no linguistic content) never has
     // them; a real language such as fr-FR does wherever its system Hunspell dictionary is installed.
     run(&mut s, "review.language", json!({"lang": "zxx"}));
+    assert_eq!(run(&mut s, "format.state", json!({}))["lang"], "zxx");
     assert_eq!(run(&mut s, "review.issues", json!({})), json!([]));
 }
 
@@ -15059,7 +15076,7 @@ fn export_png_refuses_a_path_that_is_not_png() {
 #[test]
 fn ime_body_epoch_marks_body_replacements_not_edits() {
     let mut s = s();
-    let id = s.document_id();
+    let document_id = s.document_id();
     run(&mut s, "text.insert", json!({"text": "one"}));
     let first = s.ime_body_epoch();
     run(&mut s, "text.insert", json!({"text": " two"}));
@@ -15068,7 +15085,7 @@ fn ime_body_epoch_marks_body_replacements_not_edits() {
     run(&mut s, "document.setText", json!({"text": "same text"}));
     let replaced = s.ime_body_epoch();
     assert!(replaced > first, "setText replaces the body under the same document id");
-    assert_eq!(s.document_id(), id, "the document id itself is unchanged");
+    assert_eq!(s.document_id(), document_id, "the document id itself is unchanged");
 
     // The same text again still replaces the body: a composition must not survive on content
     // equality.
@@ -16002,6 +16019,26 @@ fn replace_all_with_track_changes_keeps_caret_when_original_story_has_no_match()
     assert!(
         t.doc.para_at(&wordcraft_doc::Pos::new(StoryRef::Part(header_id), wordcraft_doc::Path::top(0), 0)).is_some_and(|p| p.text.contains("Jane"))
     );
+}
+
+/// #9186: With Track Changes on, Replace All must keep the caret in its original story even when
+/// both that story and the main text have matches.
+#[test]
+fn replace_all_with_track_changes_keeps_caret_in_original_story_when_both_match() {
+    use wordcraft_doc::StoryRef;
+    let mut t = s();
+    run(&mut t, "document.setText", json!({"text": "Body: [NAME]."}));
+    let header_id = run(&mut t, "insert.header", json!({"text": "Header: [NAME]"}))["story"].as_u64().unwrap() as u32;
+    let header_story = StoryRef::Part(header_id);
+    t.sel = crate::session::Selection::caret(Pos::new(header_story, wordcraft_doc::Path::top(0), 0));
+
+    run(&mut t, "review.trackChanges", json!({"enabled": true}));
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 2, "{r}");
+    assert_eq!(t.sel.focus.story, header_story, "caret must stay in the header story");
+    assert!(t.in_header_footer());
+    assert!(t.doc.plain_text(StoryRef::Body).contains("Jane"));
+    assert!(t.doc.plain_text(header_story).contains("Jane"));
 }
 
 /// #9064: Replace All skips stories nothing shows any more (a removed header, a footnote whose

@@ -798,23 +798,44 @@ impl DocLayout {
     /// In turned text, the position on the next (`next`) or previous line in reading order, at
     /// `goal` along the line (its own frame; `None` keeps the caret's). Returns it with that
     /// along-line coordinate. Only lines of the same flow count (the paragraphs of one story
-    /// level or of one table cell, not another cell's), so `None` at the first/last line of the
-    /// caret's flow on the page.
+    /// level or of one table cell, not another cell's). In the body the step crosses page
+    /// boundaries, so `None` only at the first/last line of the flow; in any other story (laid
+    /// out again on every page) it stops at the first/last line on the page.
     pub fn turned_line(&self, pos: &Pos, goal: Option<f32>, next: bool, page_hint: usize) -> Option<(Pos, f32)> {
+        // Only the body flows from page to page: a header, a footer or a text box in one is laid
+        // out again on every page, so the adjacent page holds the caret's own lines again.
+        let crosses_pages = pos.story == StoryRef::Body;
+        let page_lines = |page_idx: usize| -> Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)> {
+            let Some(page) = self.pages.get(page_idx) else { return Vec::new() };
+            items_of(page, pos.story)
+                .filter_map(|it| match it {
+                    Placed::Lines { story, path, para, l0, l1, turn, .. }
+                        if *story == pos.story && turn.is_turned() && path.parent() == pos.path.parent() =>
+                    {
+                        Some((path, para, *l0, *l1))
+                    }
+                    _ => None,
+                })
+                .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
+                .collect()
+        };
         let c = self.caret_on(pos, page_hint)?;
-        let lines: Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)> = items_of(self.pages.get(c.page)?, pos.story)
-            .filter_map(|it| match it {
-                Placed::Lines { story, path, para, l0, l1, turn, .. }
-                    if *story == pos.story && turn.is_turned() && path.parent() == pos.path.parent() =>
-                {
-                    Some((path, para, *l0, *l1))
-                }
-                _ => None,
-            })
-            .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
-            .collect();
+        let lines = page_lines(c.page);
         let here = lines.iter().position(|(path, para, li)| *path == &pos.path && *li == para.line_of(pos.off))?;
-        let (path, para, li) = lines.get(if next { here + 1 } else { here.checked_sub(1)? })?;
+        let adjacent;
+        let (path, para, li) = if next {
+            if let Some(t) = lines.get(here + 1) {
+                t
+            } else {
+                adjacent = if crosses_pages { page_lines(c.page + 1) } else { Vec::new() };
+                adjacent.first()?
+            }
+        } else if let Some(prev) = here.checked_sub(1).and_then(|i| lines.get(i)) {
+            prev
+        } else {
+            adjacent = if crosses_pages { page_lines(c.page.checked_sub(1)?) } else { Vec::new() };
+            adjacent.last()?
+        };
         let gx = match goal {
             Some(g) => g,
             None => lines[here].1.x_of(lines[here].2, pos.off)?,

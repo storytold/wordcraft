@@ -3463,6 +3463,39 @@ fn a_vertical_merge_across_a_page_break_stays_inside_the_page() {
     assert!(spanning, "the merge still spans the rows left on the page");
 }
 
+/// The same when the merge's last row is the one split: on each page its area ends with the
+/// part of that row there, whether the merge starts on that page or runs on from an earlier one.
+#[test]
+fn a_vertical_merge_whose_last_row_splits_ends_with_each_part() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{Rgb, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(20, 2, 468.0);
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = match i {
+            10 => VMerge::Restart,
+            11..=13 => VMerge::Continue,
+            _ => VMerge::None,
+        };
+    }
+    t.rows[10].cells[0].props.shading = Some(Rgb(200, 0, 0));
+    t.rows[13].cells[1].blocks = (0..80).map(|_| wordcraft_doc::para_block(Paragraph::with_text("line", Default::default()))).collect();
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let mut shaded_pages = 0;
+    for page in &l.pages {
+        // Where the rows on this page end, by the unmerged column.
+        let rows_end =
+            page.items.iter().filter_map(|i| if let Placed::Cell { rect, cell: 1, .. } = i { Some(rect.bottom()) } else { None }).fold(0.0, f32::max);
+        let fills: Vec<Rect> = page.items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some(*rect) } else { None }).collect();
+        shaded_pages += usize::from(!fills.is_empty());
+        for rect in fills {
+            assert!(rect.bottom() <= rows_end + 0.01, "{rect:?} runs past the rows on its page, which end at {rows_end}");
+        }
+    }
+    assert!(shaded_pages >= 3, "the last row splits over more than one page break: {shaded_pages}");
+}
+
 #[test]
 fn a_vertical_merge_aligns_its_text_with_the_first_page() {
     crate::test_fonts();
@@ -10449,10 +10482,13 @@ fn multiple_spacing_adds_a_multiple_of_the_tallest_run_not_of_the_mixed_line() {
     // run's own height to it, not (m - 1) x the line's (Word for Mac and Windows: 10pt Times New
     // Roman with 10pt Courier New, 18.09pt at 1.5 spacing where 1.5 x the 12.34pt line gives 18.51).
     let font = |(f, size): (&str, f32)| wordcraft_doc::CharProps { font: Some(f.into()), size: Some(size), ..Default::default() };
-    let height = |fonts: &[(&str, f32)], m: f32| {
+    let height = |fonts: &[(&str, f32)], m: f32, with_picture: bool| {
         let mut p = wordcraft_doc::Paragraph::with_text("run ", font(fonts[0]));
         for &f in &fonts[1..] {
             p.append(wordcraft_doc::Paragraph::with_text("run ", font(f)));
+        }
+        if with_picture {
+            p.insert_object(p.len(), picture(30.0, 40.0, Default::default()), &font(fonts[0])).unwrap();
         }
         p.props = ParaProps { line_spacing: Some(wordcraft_doc::props::LineSpacing::Multiple(m)), ..Default::default() };
         let mut d = Document::new();
@@ -10462,12 +10498,19 @@ fn multiple_spacing_adds_a_multiple_of_the_tallest_run_not_of_the_mixed_line() {
     };
     // The larger sans has the taller ascent, the serif the deeper descent.
     let (sans, serif) = (("Inter", 12.0), ("Source Serif 4", 10.5));
-    let tallest = height(&[sans], 1.0).max(height(&[serif], 1.0));
-    let mixed = height(&[sans, serif], 1.0);
+    let tallest = height(&[sans], 1.0, false).max(height(&[serif], 1.0, false));
+    let mixed = height(&[sans, serif], 1.0, false);
     assert!(mixed > tallest + 0.1, "the fonts don't make a taller line together: {mixed} vs {tallest}");
-    for m in [1.5, 2.0] {
-        let got = height(&[sans, serif], m);
-        assert!((got - (mixed + (m - 1.0) * tallest)).abs() < 0.01, "{m}: {got}, line {mixed}, tallest run {tallest}");
+    let with_picture = height(&[sans, serif], 1.0, true);
+    assert!(with_picture > mixed, "the tall picture raises the line height");
+    for (with_picture, single_height) in [(false, mixed), (true, with_picture)] {
+        for m in [1.5, 2.0] {
+            let got = height(&[sans, serif], m, with_picture);
+            assert!(
+                (got - (single_height + (m - 1.0) * tallest)).abs() < 0.01,
+                "{m}, picture {with_picture}: {got}, line {single_height}, tallest run {tallest}"
+            );
+        }
     }
 }
 
@@ -13332,6 +13375,66 @@ fn balanced_columns_keep_a_continued_tail_with_the_space_after_it() {
     assert!((q.2 - (tail_top + 28.0 + 28.0)).abs() < 0.5, "Q under P5's space after: Q {q:?}, P {pieces:?}");
 }
 
+/// #9206: a paragraph that closes a balanced section with `keep_next` must not reserve column
+/// room in `kept_tail_end` for the next section's first paragraph.
+#[test]
+fn balanced_columns_do_not_keep_a_section_closing_tail_with_the_next_section() {
+    crate::test_fonts();
+    use wordcraft_doc::props::LineSpacing;
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let lb = wordcraft_doc::para::LINE_BREAK;
+    let filler = 135;
+    let make_doc = |keep_next: bool| {
+        let mut text: Vec<String> = (0..filler).map(|i| format!("F{i}")).collect();
+        text.push("P1".into());
+        text.push("Q".into());
+        let mut d = Document::from_text(&text.join("\n"));
+        for block in &mut d.body {
+            if let Block::Para(para) = Arc::make_mut(block) {
+                para.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+                para.props.space_before = Some(0.0);
+                para.props.space_after = Some(0.0);
+            }
+        }
+        let mut s = SectionProps::default();
+        s.columns.count = 3;
+        let p = d.para_mut(StoryRef::Body, &Path::top(filler)).unwrap();
+        let rest: String = (2..=12).map(|i| format!("{lb}P{i}")).collect();
+        p.insert_text(2, &rest, &Default::default()).unwrap();
+        p.props.keep_next = Some(keep_next);
+        p.section = Some(Box::new(s));
+        d.last_section.start = SectionStart::Continuous;
+        d
+    };
+
+    let without = lay(&make_doc(false));
+    let with_keep = lay(&make_doc(true));
+    assert_eq!(pieces_of(&with_keep, filler), pieces_of(&without, filler), "keep_next on section-closing tail must not unbalance columns");
+    assert_eq!(para_boxes(&with_keep)[filler + 1], para_boxes(&without)[filler + 1], "Q below the balanced section must stay at the same y");
+}
+
+/// #9208: when the next paragraph's `space_before` is dropped by contextual spacing, `kept_tail_end`
+/// must not count it on top of `gap_after`.
+#[test]
+fn balanced_columns_keep_a_continued_tail_without_dropped_space_before() {
+    crate::test_fonts();
+    let (base_doc, filler) = continued_tail_doc(14.0);
+    let base_layout = lay(&base_doc);
+    let base_pieces = pieces_of(&base_layout, filler);
+    let base_q = para_boxes(&base_layout)[filler + 1];
+
+    let (mut ctx_doc, _) = continued_tail_doc(14.0);
+    let q = ctx_doc.para_mut(StoryRef::Body, &Path::top(filler + 1)).unwrap();
+    q.props.space_before = Some(28.0);
+    q.props.contextual_spacing = Some(true);
+    let ctx_layout = lay(&ctx_doc);
+    let ctx_pieces = pieces_of(&ctx_layout, filler);
+    let ctx_q = para_boxes(&ctx_layout)[filler + 1];
+
+    assert_eq!(ctx_pieces, base_pieces, "dropped space_before must not change tail placement");
+    assert_eq!(ctx_q, base_q, "dropped space_before must not change Q placement");
+}
+
 /// #6829: the lines going over with the next paragraph keep their row together. Text on the far
 /// side of a floating object is part of the same row (`settled_end`), and the end
 /// `kept_tail_end` picks must not split it: the whole row goes over with the next paragraph.
@@ -13663,8 +13766,8 @@ fn unproofed_languages_and_no_proof_runs_are_not_marked() {
     let text = "Nous écrivons beaucoup aujourd'hui.";
     let mut d = Document::from_text(text);
     assert!(issues(&d) > 0, "French words are English misspellings in an English document");
-    Arc::make_mut(&mut d.styles).default_chr.lang = Some("fr-FR".into());
-    assert_eq!(issues(&d), 0, "no French dictionary: no marks");
+    Arc::make_mut(&mut d.styles).default_chr.lang = Some("zxx".into());
+    assert_eq!(issues(&d), 0, "no linguistic content (`zxx`): no marks");
     Arc::make_mut(&mut d.styles).default_chr.lang = Some("pl-PL".into());
     let mut pl = Document::from_text("Płynie żeka.");
     Arc::make_mut(&mut pl.styles).default_chr.lang = Some("pl-PL".into());
@@ -19608,6 +19711,89 @@ fn header_margin_wrap_retry_counts_labels_once() {
     assert_eq!(retried, labels(Wrap::BehindText), "the retried header counts like the one laid out once");
 }
 
+/// #9226: an even-page header is never measured for `page.body.y`, so it keeps its rendered
+/// margin-area layout instead of retrying with the declared margins.
+#[test]
+fn even_page_header_does_not_retry_with_declared_margins() {
+    use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
+    let even_shape_y = |wrap: Wrap| {
+        let mut doc = Document::from_text(&"Body\n".repeat(120));
+        doc.settings.even_odd_headers = true;
+        let s = &mut doc.last_section;
+        s.margin_top = 20.0;
+        s.margin_bottom = 20.0;
+        s.header = 36.0;
+        s.footer = 36.0;
+        let (pw, ph) = (s.page_w, s.page_h);
+        // Short default header/footer so `page.body.y == 36.0 + 10.0 = 46.0` (smaller than the even header).
+        let def_h = doc.add_part(
+            wordcraft_doc::PartKind::Header,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Odd", Default::default()))],
+        );
+        let def_f = doc.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(boundary_header_para())]);
+        let mut hp = boundary_header_para();
+        let float = Float { wrap, h_rel: Anchor::Page, v_rel: Anchor::Margin, v_align: Some(FloatAlign::End), ..Default::default() };
+        hp.insert_object(0, rect_shape(pw, ph - 136.0, float), &Default::default()).unwrap();
+        let even_h = doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+        let s = &mut doc.last_section;
+        s.headers.default = Some(def_h);
+        s.headers.even = Some(even_h);
+        s.footers.default = Some(def_f);
+        let laid = lay(&doc);
+        assert!(laid.pages.len() >= 2);
+        shapes(&laid.pages[1].header)[0].y
+    };
+    assert!((even_shape_y(Wrap::Square) - even_shape_y(Wrap::BehindText)).abs() < 0.01);
+}
+
+#[test]
+fn header_table_areas_match_retried_header_margin_fallback() {
+    use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
+    use wordcraft_doc::props::{HeightRule, TableFloat};
+
+    let mut doc = Document::from_text("Body");
+    let s = &mut doc.last_section;
+    s.margin_top = 20.0;
+    s.margin_bottom = 20.0;
+    s.header = 36.0;
+    s.footer = 36.0;
+    let (pw, ph) = (s.page_w, s.page_h);
+
+    // Header has a wrapping Margin-bottom picture that triggers the retry with declared margins,
+    // plus a Margin-bottom floating table.
+    let mut hp = boundary_header_para();
+    let float = Float { wrap: Wrap::Square, h_rel: Anchor::Page, v_rel: Anchor::Margin, v_align: Some(FloatAlign::End), ..Default::default() };
+    hp.insert_object(0, rect_shape(pw, ph - 136.0, float), &Default::default()).unwrap();
+    let mut header_table = Table::new(1, 1, 80.0);
+    header_table.rows[0].props.height = Some(20.0);
+    header_table.rows[0].props.height_rule = HeightRule::Exact;
+    header_table.props.float =
+        Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Margin, v_align: Some(FloatAlign::End), x: 300.0, ..Default::default() });
+    let header = doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp), Arc::new(Block::Table(header_table))]);
+    doc.last_section.headers.default = Some(header);
+
+    let footer = doc.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(boundary_header_para())]);
+    doc.last_section.footers.default = Some(footer);
+
+    // Place a body floating table at the rendered-area bottom position (ph - 86 - 20). Because the
+    // drawn header falls back to declared margins (ph - 20 - 20), the two tables do not overlap
+    // and the body table must stay at ph - 106.0.
+    let mut body_table = Table::new(1, 1, 80.0);
+    body_table.rows[0].props.height = Some(20.0);
+    body_table.rows[0].props.height_rule = HeightRule::Exact;
+    let rendered_y = ph - 86.0 - 20.0;
+    body_table.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Page, x: 300.0, y: rendered_y, ..Default::default() });
+    doc.body.insert(0, Arc::new(Block::Table(body_table)));
+
+    let laid = lay(&doc);
+    let page = &laid.pages[0];
+    let cell_y = |items: &[Placed]| items.iter().find_map(|it| if let Placed::Cell { rect, .. } = it { Some(rect.y) } else { None }).unwrap();
+    let header_tbl_y = cell_y(&page.header);
+    let body_tbl_y = cell_y(&page.items);
+    assert!((header_tbl_y - (ph - 20.0 - 20.0)).abs() < 0.01, "header table at declared margin: {header_tbl_y}");
+    assert!((body_tbl_y - rendered_y).abs() < 0.01, "body table should not avoid ghost rendered-area header table: {body_tbl_y} vs {rendered_y}");
+}
+
 #[test]
 fn header_boundary_obstacle() {
     use wordcraft_doc::para::Anchor;
@@ -19813,6 +19999,94 @@ fn a_split_cells_background_picture_is_drawn_on_both_parts() {
         let first = page.items.iter().find_map(|it| if let Placed::Lines { y, .. } = it { Some(*y) } else { None }).unwrap_or(f32::MAX);
         assert!(first - clip.y < 20.0, "page {n}: text at {first}, cell at {clip:?}");
     }
+}
+
+/// #9192: a vertically merged cell with a background picture draws its picture on the
+/// continuation pages too, not only on the restart cell's first page.
+#[test]
+fn a_merged_cells_background_picture_is_drawn_on_both_pages() {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat, VMerge};
+    let mut d = Document::new();
+    let mut t = wordcraft_doc::Table::new(50, 2, 100.0);
+    let media = d.add_media(vec![0u8; 8], "png");
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media, size: [30.0, 6.0], repeat: PictureRepeat::Tile, align: [0.0, 0.0] }));
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        if r > 0 {
+            row.cells[0].props.vmerge = VMerge::Continue;
+        }
+        row.cells[1].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Row {r}"), Default::default()))];
+    }
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the merged table spans at least two pages");
+    for (n, page) in l.pages.iter().take(2).enumerate() {
+        let clips: Vec<Rect> = page.items.iter().filter_map(|it| if let Placed::Clip { rect, .. } = it { Some(*rect) } else { None }).collect();
+        assert_eq!(clips.len(), 1, "page {n}: expected continued merged-cell picture clip, got {clips:?}");
+        assert!(clips[0].h > 0.0 && clips[0].bottom() <= page.h + 0.01, "page {n}: {:?}", clips[0]);
+    }
+}
+
+/// #9191: page-end trimming in `table_flow` must cut only continuing merged-cell areas, not
+/// unrelated `Clip` items (such as a floating drawing canvas anchored in a row).
+#[test]
+fn page_end_trimming_does_not_cut_a_floating_canvas_clip_in_a_table_row() {
+    use wordcraft_doc::para::{Anchor, CanvasStyle, Float, GroupChild, ShapeKind, Wrap};
+    use wordcraft_doc::props::{Rgb, VMerge};
+    let mut d = Document::new();
+    let mut t = wordcraft_doc::Table::new(50, 2, 200.0);
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[0].cells[0].props.shading = Some(Rgb(10, 20, 30));
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        if r > 0 {
+            row.cells[0].props.vmerge = VMerge::Continue;
+        }
+        row.cells[1].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Row {r}"), Default::default()))];
+    }
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+    let probe = lay(&d);
+    assert!(probe.pages.len() >= 2);
+    let last_row = probe.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Cell { row, .. } => Some(*row),
+            _ => None,
+        })
+        .max()
+        .expect("page 0 has table rows");
+
+    let member = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 40.0,
+        h: 30.0,
+        fill: Some(Fill::solid(Rgb(40, 50, 60))),
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float::default(),
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    let canvas = InlineObject::Group {
+        w: 80.0,
+        h: 120.0,
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: 40.0, ..Default::default() },
+        ch_w: 80.0,
+        ch_h: 120.0,
+        children: vec![GroupChild { x: 10.0, y: 10.0, obj: member }],
+        canvas: Some(CanvasStyle { fill: Some(Fill::solid(Rgb(0xF0, 0xF4, 0xFF))), stroke: None, stroke_width: 0.0 }),
+    };
+    let mut p = wordcraft_doc::Paragraph::with_text(&format!("Row {last_row}"), Default::default());
+    p.insert_object(0, canvas, &Default::default()).unwrap();
+    if let wordcraft_doc::Block::Table(tbl) = std::sync::Arc::make_mut(&mut d.body[0]) {
+        tbl.rows[last_row].cells[1].blocks = vec![wordcraft_doc::para_block(p)];
+    }
+
+    let l = lay(&d);
+    let clips: Vec<Rect> = l.pages[0].items.iter().filter_map(|it| if let Placed::Clip { rect, .. } = it { Some(*rect) } else { None }).collect();
+    assert!(clips.iter().any(|r| (r.h - 120.0).abs() < 0.01), "floating canvas clip must keep its full 120 pt height: {clips:?}");
 }
 
 /// A table moved to a new page by a page break before its first paragraph shows the number of

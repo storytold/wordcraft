@@ -189,6 +189,34 @@ pub(crate) fn placed_cost_by(it: &Placed, limit: usize, cost: impl Fn(&Placed) -
     }
 }
 
+/// Whether a header laid out with the rendered body area grows past `body_top` and retrying
+/// with the declared margins (`margin_area: None`) produces a shorter layout. Both
+/// [`header_table_areas`] and [`headers_footers`] use this so body table avoidance matches the
+/// header actually drawn.
+fn lay_header_box<T>(
+    ctx: &mut Ctx,
+    frame: PageFrame<'_>,
+    header_y: f32,
+    body_top: f32,
+    measured: bool,
+    mut lay: impl FnMut(&mut Ctx, PageFrame<'_>) -> (f32, T),
+) -> T {
+    // List counters and equation numbers before the header, so a second layout counts from the
+    // same place and only the layout kept advances them.
+    let before = (ctx.counters.clone(), ctx.eq_count);
+    let (laid_h, laid) = lay(ctx, frame);
+    if measured && header_y + laid_h > body_top + 0.01 {
+        let rendered = (std::mem::replace(&mut ctx.counters, before.0), ctx.eq_count);
+        ctx.eq_count = before.1;
+        let (measured_h, measured) = lay(ctx, PageFrame { margin_area: None, ..frame });
+        if measured_h < laid_h - 0.01 {
+            return measured;
+        }
+        (ctx.counters, ctx.eq_count) = rendered;
+    }
+    laid
+}
+
 /// Header tables can displace a non-overlapping body table. Page-positioned drawings keep
 /// their own wrapping rules, so only table areas are retained from the header layout.
 pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
@@ -207,9 +235,10 @@ pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
         return Vec::new();
     }
     let set = hf.heads.set(page.section);
+    let even_page = !(sect.title_page && first) && ctx.doc.settings.even_odd_headers && page.number.is_multiple_of(2);
     let id = if sect.title_page && first {
         set.first
-    } else if ctx.doc.settings.even_odd_headers && page.number.is_multiple_of(2) {
+    } else if even_page {
         set.even.or(set.default)
     } else {
         set.default
@@ -217,6 +246,8 @@ pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
     let Some(id) = id else { return Vec::new() };
     let Some(part) = ctx.doc.parts.get(&id) else { return Vec::new() };
     let blocks = part.blocks.clone();
+    // As in `headers_footers`: an even-page header with its own part was never measured for the body top.
+    let header_measured = !even_page || set.even.is_none();
     let x = sect.margin_left + sect.gutter;
     let frame =
         PageFrame { sect, margin_area: Some((page.body.y, page.body.bottom())), origin: (x, sect.header), number: page.number, mirror: ctx.mirror };
@@ -229,8 +260,11 @@ pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
     let track = std::mem::replace(&mut ctx.track_totals, false);
     ctx.fields.page_format = sect.page_num_format;
     ctx.fields.page = page.number;
-    let mut areas = again(ctx, 0, |ctx| {
-        with_pct_base(ctx, base, |ctx| layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, sect.text_width(), 0, Some(frame)))).table_areas
+    let mut areas = lay_header_box(ctx, frame, sect.header, page.body.y, header_measured, |ctx, frame| {
+        let res = again(ctx, 0, |ctx| {
+            with_pct_base(ctx, base, |ctx| layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, sect.text_width(), 0, Some(frame))))
+        });
+        (res.height, res.table_areas)
     });
     ctx.counters = counters;
     ctx.boxes = boxes;
@@ -485,23 +519,15 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
                     with_pct_base(ctx, base, |c| layout_box(c, BoxInput::other(StoryRef::Part(id), &blocks, w, 0, Some(frame))))
                 })
             };
-            // List counters and equation numbers before the header, so a second layout counts
-            // from the same place and only the layout kept advances them.
-            let before = (ctx.counters.clone(), ctx.eq_count);
-            let (mut laid, mut behind, mut front) = lay_header(ctx, frame);
-            // The body top was measured with the declared margins (`body_top_for`). If the rendered
-            // area moves a wrapping Margin-anchored object into the header's text and the header
-            // grows past that body top, keep the measured layout: its text can't run into the body.
-            if sect.header + laid.height > page.body.y + 0.01 {
-                let rendered = (std::mem::replace(&mut ctx.counters, before.0), ctx.eq_count);
-                ctx.eq_count = before.1;
-                let measured = lay_header(ctx, PageFrame { margin_area: None, ..frame });
-                if measured.0.height < laid.height - 0.01 {
-                    (laid, behind, front) = measured;
-                } else {
-                    (ctx.counters, ctx.eq_count) = rendered;
-                }
-            }
+            // The body top was measured with the declared margins (`body_top_for`), only for the
+            // default and first-page headers of non-turned sections (`section_tops`). Even-page
+            // headers and fixed-margin sections were never measured for `page.body.y`, so skip
+            // the retry (#9226).
+            let header_measured = !sect.text_direction.is_turned() && (page.hf_slot != HfSlot::Even || hf.heads.set(page.section).even.is_none());
+            let (laid, behind, front) = lay_header_box(ctx, frame, sect.header, page.body.y, header_measured, |ctx, frame| {
+                let res = lay_header(ctx, frame);
+                (res.0.height, res)
+            });
             let mut items = laid.items;
             for it in &mut items {
                 it.translate(x, sect.header);

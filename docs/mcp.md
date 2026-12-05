@@ -106,6 +106,11 @@ open another one and make it active; later commands and the saves work on the ac
 `view.switchWindows={"id": n}` makes one active. A failing command stops the run with `command N (id): …` and exit
 status 1, and nothing is saved. Every output is checked (known extension, folder exists) before the first is written. Paths inside command params (a picture to insert, say) are relative to the working folder, not the script's. Scripts are capped at 4 MiB.
 
+With `--print`, successful commands write `id: <JSON>` records to stdout. Successful saves then
+write `wrote <path>` confirmations on the same stream, including when `--print` is absent. A script
+that consumes command results should parse the JSON only in the result records. Use the MCP server
+for framed JSON responses.
+
 ## Tracked changes by an agent
 
 Tracked changes and comments are recorded under the session's user name ("WordCraft User" by
@@ -153,8 +158,10 @@ config works across the suite) keep the agent to the folders you give it:
   its nearest existing folder's links are followed and the rest must be plain names, so `..` below a
   folder that doesn't exist is refused, as is a link that leads nowhere (writing through it would
   create its target). The result is compared with the root by whole folder names: `/work2/x` is not
-  inside `/work`. On Windows case is ignored, UNC paths (`\\server\share\...`) are resolved like
-  drive-letter ones, and device names (`CON`, `NUL`, `COM1`...) are refused.
+  inside `/work`. On Windows names are compared exactly after what exists is resolved to its real
+  case (so `OUT\x` reaches the root `out` on an ordinary volume, but not in a case-sensitive
+  folder), UNC paths (`\\server\share\...`) are resolved like drive-letter ones, and device names
+  (`CON`, `NUL`, `COM1`, `COM¹`..., also followed by an extension or a colon) are refused.
 - A refused path is an ordinary tool error the agent can read and correct, for example
   `automation path rejected: outside the write root /work/project/out: /etc/x.docx` or
   `automation filesystem access is not granted: write authority is absent: /work/project/out/x.docx`.
@@ -262,9 +269,11 @@ The acceptance test `crates/mcp/src/tests.rs` writes a formatted document using 
 `format.set {"props": CharProps}`, `para.set {"props": ParaProps}`,
 `styles.modify {"style": …, "chr"?: CharProps, "para"?: ParaProps}` and the `para` of
 `table.newStyle` / `table.modifyStyle` take these two objects. Every field is optional: a field
-left out keeps what the style chain gives. A field name the object doesn't know is ignored, not
-refused, so check the spelling. Lengths are points. A colour is a hex string `"RRGGBB"` or
-`"#RRGGBB"`, or `[r, g, b]` (three numbers 0–255); it reads back as `[r, g, b]` (#865).
+left out keeps what the style chain gives. `styles.modify` refuses unknown top-level keys in
+`chr` and `para` with a `Params` error (#9203); in `format.set`, `para.set` and `table.newStyle` /
+`table.modifyStyle`, a field name the object doesn't know is ignored, not refused, so check the
+spelling. Lengths are points. A colour is a hex string `"RRGGBB"` or `"#RRGGBB"`, or `[r, g, b]`
+(three numbers 0–255); it reads back as `[r, g, b]` (#865).
 
 ```json
 {"command": "styles.modify", "params": {"style": "Heading1",
