@@ -13332,26 +13332,34 @@ fn balanced_columns_keep_a_continued_tail_with_the_space_after_it() {
     assert!((q.2 - (tail_top + 28.0 + 28.0)).abs() < 0.5, "Q under P5's space after: Q {q:?}, P {pieces:?}");
 }
 
-/// #9208: when the next paragraph's `space_before` is dropped by contextual spacing, `kept_tail_end`
-/// must not count it on top of `gap_after`.
+/// #9208: spacing the next paragraph discards must not move the preceding kept tail.
 #[test]
 fn balanced_columns_keep_a_continued_tail_without_dropped_space_before() {
     crate::test_fonts();
-    let (base_doc, filler) = continued_tail_doc(14.0);
-    let base_layout = lay(&base_doc);
-    let base_pieces = pieces_of(&base_layout, filler);
-    let base_q = para_boxes(&base_layout)[filler + 1];
+    for automatic_list in [false, true] {
+        let (mut base, filler) = continued_tail_doc(14.0);
+        if automatic_list {
+            let num = Arc::make_mut(&mut base.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+            for block in [filler, filler + 1] {
+                base.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+            }
+        }
+        let mut with_spacing = base.clone();
+        let q = with_spacing.para_mut(StoryRef::Body, &Path::top(filler + 1)).unwrap();
+        // Counting this spacing would move the kept tail to another column.
+        q.props.space_before = Some(112.0);
+        q.props.contextual_spacing = Some(!automatic_list);
+        q.props.space_before_auto = Some(automatic_list);
 
-    let (mut ctx_doc, _) = continued_tail_doc(14.0);
-    let q = ctx_doc.para_mut(StoryRef::Body, &Path::top(filler + 1)).unwrap();
-    q.props.space_before = Some(28.0);
-    q.props.contextual_spacing = Some(true);
-    let ctx_layout = lay(&ctx_doc);
-    let ctx_pieces = pieces_of(&ctx_layout, filler);
-    let ctx_q = para_boxes(&ctx_layout)[filler + 1];
-
-    assert_eq!(ctx_pieces, base_pieces, "dropped space_before must not change tail placement");
-    assert_eq!(ctx_q, base_q, "dropped space_before must not change Q placement");
+        let base = lay(&base);
+        let spaced = lay(&with_spacing);
+        assert_eq!(pieces_of(&spaced, filler), pieces_of(&base, filler), "dropped space must preserve the tail's position (list: {automatic_list})");
+        assert_eq!(
+            para_boxes(&spaced)[filler + 1],
+            para_boxes(&base)[filler + 1],
+            "dropped space must preserve Q's position (list: {automatic_list})"
+        );
+    }
 }
 
 /// #6829: the lines going over with the next paragraph keep their row together. Text on the far
