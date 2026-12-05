@@ -308,11 +308,35 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
     T::deserialize(StrictDe(v)).map_err(|e| CmdError::Params(format!("`{section}`: {e}")))
 }
 
+/// Serde buffers internally tagged enums before it checks their variant fields, so
+/// the strict struct deserializer never sees a text fill's fields or gradient stops.
+fn validate_text_fill(fill: &Value) -> Result<(), CmdError> {
+    let Some(map) = fill.as_object() else { return Ok(()) };
+    let fields: &[_] = match map.get("type").and_then(Value::as_str) {
+        Some("none") => &["type"],
+        Some("solid") => &["type", "color", "transparency"],
+        Some("gradient") => &["type", "stops", "angle"],
+        _ => return Ok(()), // The regular decoder reports missing or unknown tags.
+    };
+    if let Some(key) = map.keys().find(|key| !fields.contains(&key.as_str())) {
+        return Err(CmdError::Params(format!("`chr.textEffects.fill`: unknown field `{key}`")));
+    }
+    if let Some(stops) = map.get("stops").and_then(Value::as_array) {
+        for stop in stops {
+            deserialize_strict::<wordcraft_doc::wordart::GradStop>("chr.textEffects.fill.stops", stop)?;
+        }
+    }
+    Ok(())
+}
+
 /// Modify a style's character and paragraph formatting, display name or next-paragraph style.
 pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let id = style_id(s, p::req_str(v, "style")?)?;
     let chr: Option<CharProps> = v.get("chr").map(|c| deserialize_strict("chr", c)).transpose()?;
     let para: Option<ParaProps> = v.get("para").map(|c| deserialize_strict("para", c)).transpose()?;
+    if let Some(fill) = v.pointer("/chr/textEffects/fill") {
+        validate_text_fill(fill)?;
+    }
     let next = p::str(v, "next").map(str::to_string);
     let name = p::str(v, "name").map(str::to_string);
     let d = &s.doc.styles.default_chr;

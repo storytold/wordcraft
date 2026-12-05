@@ -8463,6 +8463,42 @@ fn styles_modify_rejects_unknown_para_and_chr_fields() {
     assert!(h1.para.borders.as_ref().and_then(|b| b.top).is_some_and(|t| (t.width - 1.5).abs() < 0.01));
 }
 
+#[test]
+fn styles_modify_checks_tagged_text_fill_fields_before_changing_the_style() {
+    use wordcraft_doc::wordart::TextFill;
+
+    let mut s = s();
+    let before = s.doc.styles.get("Heading1").unwrap().clone();
+    let gradient_stops = json!([{"pos": 0, "color": "112233"}, {"pos": 100, "color": "445566", "transparency": 25}]);
+    for (fill, field) in [
+        (json!({"type": "solid", "color": "FF0000", "bogus": 1}), "bogus"),
+        (json!({"type": "none", "color": "FF0000"}), "color"),
+        (json!({"type": "gradient", "stops": gradient_stops, "color": "FF0000"}), "color"),
+        (json!({"type": "gradient", "stops": [{"pos": 0, "color": "112233", "bogus": 1}]}), "bogus"),
+    ] {
+        let err = s
+            .run(
+                "styles.modify",
+                &json!({"style": "Heading1", "name": "Renamed", "para": {"spaceBefore": 123}, "chr": {"textEffects": {"fill": fill}}}),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(ref detail) if detail.contains(field)), "{err:?}");
+        assert_eq!(s.doc.styles.get("Heading1"), Some(&before), "rejected fill must leave the style unchanged");
+    }
+
+    let fill = |s: &Session| s.doc.styles.get("Heading1").unwrap().chr.text_effects.as_ref().unwrap().fill.clone().unwrap();
+    s.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": {"type": "solid", "color": "FF0000"}}}})).unwrap();
+    assert_eq!(fill(&s), TextFill::Solid { color: wordcraft_doc::Rgb(255, 0, 0), transparency: 0.0 });
+    s.run(
+        "styles.modify",
+        &json!({"style": "Heading1", "chr": {"textEffects": {"fill": {"type": "gradient", "angle": 45, "stops": gradient_stops}}}}),
+    )
+    .unwrap();
+    assert!(matches!(fill(&s), TextFill::Gradient { stops, angle } if angle == 45.0 && stops.len() == 2 && stops[1].transparency == 25.0));
+    s.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": {"type": "none"}}}})).unwrap();
+    assert_eq!(fill(&s), TextFill::None);
+}
+
 /// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
 /// still reads the serialized forms, and rejects a bad colour without touching the style.
 #[test]
