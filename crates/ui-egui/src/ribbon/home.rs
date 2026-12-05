@@ -312,6 +312,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                                 ("I. II. III.", "outline"),
                                 ("A. B. C.", "upperLetter"),
                                 ("a) b) c)", "lowerLetter"),
+                                ("a. b. c.", "lowerLetterDot"),
                                 ("i. ii. iii.", "lowerRoman"),
                             ] {
                                 MenuItem::command(CommandRef::with_params("para.numbering", json!({"kind": k}))).label(tl!(l).to_string()).show(ui);
