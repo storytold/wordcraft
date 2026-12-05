@@ -519,10 +519,8 @@ fn pen(width: f64, pixel: f64, line: &craft_metafile::LineStyle, path: &kurbo::B
 /// Draws a metafile text run: `tf` maps its text space (`craft_metafile::Text::transform`) to the
 /// device.
 fn draw_vector_text(ctx: &mut RenderContext, t: &craft_metafile::Text, tf: Affine) {
-    let (face, shaped) = wordcraft_layout::metafile_text_run(t);
-    let glyphs: Vec<_> = shaped.iter().map(|g| (g.cluster, f64::from(g.x_advance), f64::from(g.x_offset), f64::from(g.y_offset))).collect();
-    let Some(lay) = wordcraft_layout::layout_metafile_text(t, face.upem, face.ascent, face.descent, &glyphs) else { return };
-    let k = lay.em / face.upem.max(1.0);
+    let run = wordcraft_layout::metafile_text_run(t);
+    let Some(lay) = run.layout(t) else { return };
     let canvas = kurbo::Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
     // An opaque background mode fills the character cells first.
     if let Some(bg) = t.background {
@@ -538,7 +536,8 @@ fn draw_vector_text(ctx: &mut RenderContext, t: &craft_metafile::Text, tf: Affin
     ctx.set_paint(rgba_color(t.color));
     let db = FontDb::global();
     let mut oversized = 0usize;
-    for (g, (x, y)) in shaped.iter().zip(&lay.glyphs) {
+    for ((face, g), (x, y)) in run.glyphs().zip(&lay.glyphs) {
+        let k = lay.em / face.upem.max(1.0);
         let o = db.outline(&face, g.gid);
         let m = tf * Affine::translate((*x, *y)) * Affine::scale(k);
         // A record's font size is file data: a glyph many canvases tall (or off the canvas) would
