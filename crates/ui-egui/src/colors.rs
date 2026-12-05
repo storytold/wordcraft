@@ -38,6 +38,20 @@ const MORE_KEY: &str = "wordcraft.moreColors";
 /// Cells to a row of the theme colours.
 const THEME_PER_ROW: usize = 10;
 
+/// Word's Standard Colors row: the ten preset colours, in Word's order (#9231).
+pub const STANDARD_COLORS: [Rgb; 10] = [
+    Rgb(0xC0, 0x00, 0x00), // Dark Red
+    Rgb(0xFF, 0x00, 0x00), // Red
+    Rgb(0xFF, 0xC0, 0x00), // Orange
+    Rgb(0xFF, 0xFF, 0x00), // Yellow
+    Rgb(0x92, 0xD0, 0x50), // Light Green
+    Rgb(0x00, 0xB0, 0x50), // Green
+    Rgb(0x00, 0xB0, 0xF0), // Light Blue
+    Rgb(0x00, 0x70, 0xC0), // Blue
+    Rgb(0x00, 0x20, 0x60), // Dark Blue
+    Rgb(0x70, 0x30, 0xA0), // Purple
+];
+
 /// Rings of the Standard tab's honeycomb around its white centre.
 const HONEYCOMB_RINGS: i32 = 6;
 
@@ -416,9 +430,15 @@ fn item_preview(ctx: &egui::Context, key: egui::Id, hovered: bool, open: bool) -
     }
 }
 
-/// The theme and recent swatches of `palette`; the colour in effect carries the selection mark.
-fn swatches(ui: &mut Ui, palette: &Palette, current: Option<Rgb>) -> (Option<Rgb>, craft::behavior::Preview<Rgb>) {
+/// The theme, standard and recent swatches of `palette`; the colour in effect carries the
+/// selection mark. `standard` adds Word's Standard Colors row (#9231).
+fn swatches(ui: &mut Ui, palette: &Palette, current: Option<Rgb>, standard: bool) -> (Option<Rgb>, craft::behavior::Preview<Rgb>) {
     let (mut picked, mut preview, _) = swatch_table(ui, "Theme Colors", &palette.theme, THEME_PER_ROW, current);
+    if standard {
+        let (p, v, _) = swatch_table(ui, "Standard Colors", &STANDARD_COLORS, THEME_PER_ROW, current);
+        picked = picked.or(p);
+        preview = merge_preview(preview, v);
+    }
     if !palette.recent.is_empty() {
         let (p, v, _) = swatch_table(ui, "Recent Colors", &palette.recent, RECENT_MAX, current);
         picked = picked.or(p);
@@ -437,9 +457,20 @@ fn more_row(ui: &mut Ui) -> MenuItemOutput {
 /// returned `response` is the More Colors… row's. The body's owner closes the drop-down when
 /// `picked` is set or the response is clicked (`BodyCx::request_close`).
 pub fn palette(ui: &mut Ui, app: &mut WordApp, target: Target) -> ColorPick {
+    palette_body(ui, app, target, false)
+}
+
+/// The palette with Word's Standard Colors row between the theme colours and Recent Colors
+/// (#9231).
+pub fn palette_with_standard(ui: &mut Ui, app: &mut WordApp, target: Target) -> ColorPick {
+    palette_body(ui, app, target, true)
+}
+
+/// The drop-down's body, with Word's Standard Colors row when `standard` is set.
+fn palette_body(ui: &mut Ui, app: &mut WordApp, target: Target, standard: bool) -> ColorPick {
     let current = current_of(app, &target);
     let theme = Palette::of(app);
-    let (picked, preview) = swatches(ui, &theme, current);
+    let (picked, preview) = swatches(ui, &theme, current, standard);
     let more = more_row(ui);
     if let Some(c) = picked {
         apply(app, &target, &c.hex());
@@ -456,7 +487,7 @@ pub fn menu(ui: &mut Ui, app: &mut WordApp, target: Target) -> ColorPick {
 }
 
 /// Closes the drop-down through its body after a pick or More Colors….
-fn close_after(pick: &ColorPick, cx: &mut BodyCx<'_>) {
+pub(crate) fn close_after(pick: &ColorPick, cx: &mut BodyCx<'_>) {
     if pick.picked.is_some() || clicked(&pick.response) {
         cx.request_close();
     }
@@ -777,7 +808,7 @@ pub fn color_field(ui: &mut Ui, label: &Label, value: &mut String, empty: &Color
             resp.changed = true;
             cx.request_close();
         }
-        let (picked, _) = swatches(ui, palette, current);
+        let (picked, _) = swatches(ui, palette, current, false);
         if let Some(c) = picked {
             *value = c.hex();
             resp.changed = true;
