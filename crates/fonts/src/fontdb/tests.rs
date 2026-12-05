@@ -483,3 +483,44 @@ fn named_instances_and_collection_members_are_capped() {
     // (under 0.1 s on a loaded machine) only backs up "read once", with room for a busy CI.
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
 }
+
+#[test]
+#[cfg_attr(coverage, ignore = "coverage instrumentation skews the measured time")]
+fn hostile_whitespace_name_records_stay_bounded() {
+    // A crafted `name` table with thousands of Windows English and localized records sharing one
+    // 64 KB whitespace buffer must stay bounded in CPU time and memory.
+    let space_bytes: Vec<u8> = " ".repeat(32_000).encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let real_name: Vec<u8> = "Bounded Test".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let real_style: Vec<u8> = "Regular".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let mut records: Vec<(u16, u16, u16, u16, u16, u16)> = Vec::new();
+    let name_off = space_bytes.len() as u16;
+    let style_off = name_off + real_name.len() as u16;
+    for _ in 0..2000 {
+        records.push((3, 1, 0x0409, 16, space_bytes.len() as u16, 0));
+        records.push((3, 1, 0x040C, 1, space_bytes.len() as u16, 0));
+    }
+    records.push((3, 1, 0x0409, 1, real_name.len() as u16, name_off));
+    records.push((3, 1, 0x0409, 2, real_style.len() as u16, style_off));
+    records.sort_by_key(|&(pid, eid, lid, id, _, _)| (pid, eid, lid, id));
+
+    let mut name_table = Vec::new();
+    for v in [0u16, records.len() as u16, (6 + 12 * records.len()) as u16] {
+        name_table.extend_from_slice(&v.to_be_bytes());
+    }
+    for (pid, eid, lid, id, len, off) in records {
+        for v in [pid, eid, lid, id, len, off] {
+            name_table.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    name_table.extend_from_slice(&space_bytes);
+    name_table.extend_from_slice(&real_name);
+    name_table.extend_from_slice(&real_style);
+
+    let font = mini_font(&[(*b"name", name_table)]);
+    let started = std::time::Instant::now();
+    let faces = enumerate_faces(&font, MAX_FILE_FACES);
+    assert_eq!(faces.len(), 1);
+    assert_eq!(faces[0].family, "Bounded Test");
+    assert!(faces[0].local.is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+}
