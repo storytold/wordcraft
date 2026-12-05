@@ -181,7 +181,7 @@ pub enum Target {
         /// What the pick is remembered as.
         remember: Remember,
     },
-    /// Run nothing: the pick is only reported in [`ColorPick::picked`] (a gradient stop's colour).
+    /// Run nothing: the pick is only reported in [`ColorPick::picked`].
     Pick,
 }
 
@@ -258,7 +258,10 @@ fn cell_shading(table: &wordcraft_doc::Table, cells: impl IntoIterator<Item = (u
 /// differs across the selection, or cannot be read (a picture's icon colour is not stored).
 fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
     use wordcraft_doc::InlineObject;
-    let Target::Run { cmd, .. } = target else { return None };
+    let Target::Run { cmd, params, at, .. } = target else { return None };
+    if let Some(c) = params.pointer(at).and_then(Value::as_str).and_then(parse) {
+        return Some(c);
+    }
     let s = &app.session;
     let shapes = |o: &InlineObject| matches!(o, InlineObject::Shape { .. }) || o.is_canvas();
     let objects = || wordcraft_engine::cmd::objects::target_objects(s, shapes).into_iter().map(|(_, o)| o);

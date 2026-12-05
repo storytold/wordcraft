@@ -1593,3 +1593,34 @@ fn picture_and_shape_size_fields_show_unit_hints() {
         assert!(h.query_by_label_contains(expected).is_some(), "{tab} W: hover tooltip shows unit hint");
     }
 }
+
+/// #4281: the Numbering drop-down lists "a. b. c." and applies it, then switching to another
+/// preset changes the list instead of turning it off.
+#[test]
+fn the_numbering_menu_offers_a_dot_b_dot_c_dot() {
+    use egui_kittest::kittest::{By, Queryable};
+    let item = |label: &'static str| By::new().label_contains(label);
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("text.insert", json!({"text": "One"})).unwrap();
+    let mut h = app_harness(a, vec2(2560.0, 900.0));
+    let label = |h: &mut egui_kittest::Harness<'_, crate::WordApp>| {
+        let l = h.state_mut().session.layout();
+        l.pages.iter().flat_map(|p| &p.items).find_map(|i| match i {
+            wordcraft_layout::Placed::Lines { para, l0: 0, .. } => para.label.as_ref().map(|lb| lb.text.clone()),
+            _ => None,
+        })
+    };
+    h.query_all(By::new().role(egui::accesskit::Role::Button).label("Numbering options")).last().expect("the Numbering arrow").click();
+    crate::test_harness::frames(&mut h, 3);
+    for want in ["1. 2. 3.", "a) b) c)", "a. b. c.", "i. ii. iii."] {
+        assert!(h.query(item(want)).is_some(), "the menu lists {want}");
+    }
+    h.get(item("a. b. c.")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(label(&mut h).as_deref(), Some("a."));
+    h.query_all(By::new().role(egui::accesskit::Role::Button).label("Numbering options")).last().expect("the Numbering arrow").click();
+    crate::test_harness::frames(&mut h, 3);
+    h.get(item("A. B. C.")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(label(&mut h).as_deref(), Some("A."), "another preset changes the list");
+}

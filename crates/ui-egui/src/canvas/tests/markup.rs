@@ -977,3 +977,29 @@ fn a_footnote_link_shows_its_tip_with_the_caret_in_the_body() {
     assert!(h.query_all_by_label_contains("https://example.com/note").count() > 0, "the footnote's link shows its tip (pointer at {at:?})");
     assert_eq!(h.query_all_by_label_contains("Inserted ").count(), 0, "not the tracked insertion's tip");
 }
+
+/// #8849: choosing Paste in the right-click context menu pastes from the system clipboard
+/// directly without relying on a platform `RequestPaste` round-trip.
+#[test]
+fn context_menu_paste_inserts_system_clipboard_text() {
+    use craft::platform::clipboard::{Clipboard, Flavor, MemoryClipboard};
+    let mut clipboard = Clipboard::new(MemoryClipboard::default());
+    let _ = clipboard.write(&[Flavor::text("pasted text")]).unwrap();
+    let mut h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().clipboard(clipboard))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello ")), Default::default()),
+        );
+    steps(&mut h, 6);
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    assert!(h.state().canvas.context_menu_open, "menu open");
+    pick(&mut h, &["Paste"]);
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hello pasted text");
+}

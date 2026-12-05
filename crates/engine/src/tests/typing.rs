@@ -1598,11 +1598,20 @@ fn a_new_selection_drops_the_formatting_left_after_a_link() {
 #[test]
 fn a_link_over_two_paragraphs_keeps_their_text() {
     // Word shows <<Selection in Document>> for such a selection: the text to display is ignored.
+    // The caller is told the text was not applied, not left to think it was (#8541).
     let mut s = typed("one\ntwo");
     run(&mut s, "select.all", json!({}));
-    run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "both"}));
+    let r = s.run("insert.link", &json!({"url": "https://example.org/", "text": "both"})).unwrap();
     assert_eq!(texts(&s), ["one", "two"]);
     assert_eq!(links(&s), [("One".into(), false), ("two".into(), false)]);
+    let warning = r.get("warning").and_then(|w| w.as_str()).unwrap_or_default();
+    assert!(!warning.is_empty(), "the result says the text was kept: {r}");
+    assert_eq!(s.status, warning, "the status line says the same");
+    // Text to display left as the selection shows it is no change, so there is nothing to report.
+    let mut s = typed("go see kiln now");
+    run(&mut s, "select.text", json!({"text": "see"}));
+    let r = s.run("insert.link", &json!({"url": "https://example.org/", "text": "see"})).unwrap();
+    assert!(r.get("warning").is_none(), "{r}");
 }
 
 #[test]
@@ -4637,6 +4646,60 @@ fn issues_1281_1045_english_dialects_proof_typed_text() {
     let issues = s.run("review.issues", &json!({})).unwrap();
     let words: Vec<&str> = issues.as_array().unwrap().iter().filter(|i| i["kind"] == "spelling").filter_map(|i| i["text"].as_str()).collect();
     assert_eq!(words, ["21th"]);
+}
+
+/// #4281: Home › Numbering offers every preset, "a. b. c." among them, and picking another preset
+/// for a list that is already numbered changes its style (only picking the same one again turns it off).
+#[test]
+fn the_numbering_gallery_presets_each_apply_and_switch_between_each_other() {
+    let labels = |s: &mut Session| numbers(s).into_iter().map(|(l, _)| l.unwrap_or_default()).collect::<Vec<_>>();
+    for (kind, want) in [
+        ("numbered", ["1.", "2.", "3."]),
+        ("numberedParen", ["1)", "2)", "3)"]),
+        ("outline", ["I.", "II.", "III."]),
+        ("upperLetter", ["A.", "B.", "C."]),
+        ("lowerLetter", ["a)", "b)", "c)"]),
+        ("lowerLetterDot", ["a.", "b.", "c."]),
+        ("lowerRoman", ["i.", "ii.", "iii."]),
+    ] {
+        let mut s = s();
+        typ(&mut s, "One\nTwo\nThree");
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "para.numbering", json!({"kind": kind}));
+        assert_eq!(labels(&mut s), want, "{kind}");
+        // Picking the same preset again turns the list off.
+        run(&mut s, "para.numbering", json!({"kind": kind}));
+        assert_eq!(labels(&mut s), ["", "", ""], "{kind} again");
+    }
+    // From one preset to another: the list changes style, it doesn't go off.
+    let mut s = s();
+    typ(&mut s, "One\nTwo\nThree");
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.numbering", json!({"kind": "numbered"}));
+    for (kind, want) in [("upperLetter", "A."), ("lowerLetterDot", "a."), ("lowerRoman", "i."), ("outline", "I."), ("numbered", "1.")] {
+        run(&mut s, "para.numbering", json!({"kind": kind}));
+        assert_eq!(labels(&mut s)[0], want, "to {kind}");
+    }
+}
+
+/// #4281: whatever level a list item is on, picking a different Numbering preset changes the list
+/// and never turns it off; deeper levels of two presets can look alike.
+#[test]
+fn another_numbering_preset_never_switches_a_list_off_at_any_level() {
+    let kinds = ["numbered", "numberedParen", "outline", "upperLetter", "lowerLetter", "lowerLetterDot", "lowerRoman"];
+    for a in kinds {
+        for b in kinds.into_iter().filter(|b| *b != a) {
+            for level in 0..9 {
+                let mut s = s();
+                typ(&mut s, "One");
+                run(&mut s, "para.numbering", json!({"kind": a}));
+                run(&mut s, "para.listLevel", json!({"level": level}));
+                run(&mut s, "para.numbering", json!({"kind": b}));
+                let label = numbers(&mut s).into_iter().next().and_then(|(l, _)| l);
+                assert!(label.is_some(), "{a} -> {b} at level {level} turned the list off");
+            }
+        }
+    }
 }
 
 /// Where the first paragraph's list label starts (points from the page's text edge), and where its text starts.
