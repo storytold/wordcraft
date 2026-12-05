@@ -125,6 +125,8 @@ pub(crate) enum AreaKind {
     Tight,
     /// A floating table.
     Table,
+    /// A paragraph continuing after a hidden paragraph mark (`Joint::fit`).
+    Joint,
 }
 
 /// Wrap areas a page starts with (#2048): by page index, the floating objects (block, object
@@ -242,6 +244,7 @@ pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32, space_before: 
             side: *side,
             table: *kind == AreaKind::Table,
             tight: *kind == AreaKind::Tight,
+            joint: *kind == AreaKind::Joint,
         })
         // Top-and-Bottom areas ending within the paragraph's applied space before can still take
         // room, with that space laid out again below them (#7143). Any ending at or above it
