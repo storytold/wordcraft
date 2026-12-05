@@ -490,12 +490,18 @@ mod tests {
         let e = roots.check(&s(base.join("out/COM¹.txt")), Access::Write).unwrap_err();
         assert!(e.contains("reserved device names"), "{e}");
         assert_eq!(roots.check(&s(base.join("out/console.txt")), Access::Write), Ok(()));
-        #[cfg(unix)]
-        {
-            let link = base.join("evil");
-            std::os::unix::fs::symlink(base.join("out"), &link).unwrap();
-            assert!(roots.check(&s(&link), Access::Write).is_err(), "sibling symlink into write root must be rejected");
-        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A symlink beside the write root that leads into it is not inside the root: writing would replace the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_sibling_symlink_into_the_write_root_is_rejected() {
+        let (base, roots) = folders("sibling-link");
+        let link = base.join("evil");
+        std::os::unix::fs::symlink(base.join("out"), &link).unwrap();
+        let e = roots.check(&s(link), Access::Write).unwrap_err();
+        assert!(e.contains("outside the write root"), "{e}");
         let _ = std::fs::remove_dir_all(base);
     }
 
