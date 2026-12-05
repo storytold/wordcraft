@@ -413,11 +413,6 @@ fn smart_art_design_layouts_are_one_strip_and_size_is_labelled() {
 /// control lies inside its group's access node.
 #[test]
 fn ribbon_groups_fit_above_their_labels() {
-    if crate::i18n::Lang::all().any(|l| l.code() == "ar")
-        && crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels", "Arab")
-    {
-        return;
-    }
     fn rects(node: &egui_kittest::Node<'_>, out: &mut Vec<egui::Rect>) {
         for child in node.children() {
             // The framework's parts (a split button's arrow, a field's adornments) can be nodes with no
@@ -444,6 +439,14 @@ fn ribbon_groups_fit_above_their_labels() {
     // app's groups; they are never drawn, so they cannot run into a label. Only what lies on screen is checked.
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(2560.0, 900.0));
     for lang in crate::i18n::Lang::all() {
+        let missing_script = match lang.code() {
+            "ar" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (ar)", "Arab"),
+            "hi" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (hi)", "Deva"),
+            _ => false,
+        };
+        if missing_script {
+            continue;
+        }
         h.state_mut().run("ui.language", json!({"value": lang.code()})).unwrap();
         for tab in super::TABS.iter().filter(|t| **t != "File") {
             h.state_mut().run("ui.tab", json!({"tab": tab})).unwrap();
