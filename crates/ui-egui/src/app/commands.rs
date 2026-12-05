@@ -166,6 +166,37 @@ impl WordApp {
         Ok(())
     }
 
+    /// The IME state after a command: a composition belongs to the content it began in.
+    fn interrupt_ime_after_replacement(&mut self, body_epoch: u64, math_session: Option<u64>, composing_before: bool) {
+        if self.session.ime_body_epoch() != body_epoch {
+            self.canvas.ime_interrupted_preedit |= composing_before;
+            // The body (or the whole document) was replaced under the same id — setText, a
+            // version restore, compare, Undo/Redo. A composition belongs to the old content:
+            // drop its pre-edit and ask the platform to interrupt it, even when the new bounded
+            // window happens to be identical.
+            self.canvas.ime_preedit.clear();
+            self.canvas.ime_preedit_range = None;
+            self.canvas.ime_window_cache = None;
+            self.canvas.ime_interrupt_now = true;
+        }
+        if self.session.math.as_ref().map(|m| m.session) != math_session {
+            self.canvas.ime_interrupted_preedit |= composing_before;
+            // Entering, leaving or replacing the edited equation changes the IME target's
+            // replacement epoch under the same document id. The old composition belongs to a
+            // tree this session no longer edits.
+            self.canvas.ime_preedit.clear();
+            self.canvas.ime_preedit_range = None;
+            self.canvas.ime_interrupt_now = true;
+        }
+    }
+
+    /// The open edit was handled before Resolve. Give the reply draft the same chance to land.
+    fn flush_reply_before(&mut self, id: &str) {
+        if id == "review.resolveComment" {
+            let _ = panes::flush_reply_draft(self);
+        }
+    }
+
     fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
         self.save_comment_edit_before(id)?;
         self.clear_command_targets(id);
@@ -175,10 +206,7 @@ impl WordApp {
         if let Some(r) = self.ui_command(id, &params) {
             return r;
         }
-        // The open edit was handled before Resolve. Give the reply draft the same chance to land.
-        if id == "review.resolveComment" {
-            let _ = panes::flush_reply_draft(self);
-        }
+        self.flush_reply_before(id);
         if id == "file.close" {
             return self.close_document(&params);
         }
@@ -312,26 +340,7 @@ impl WordApp {
             return paste_picture::insert_bitmap(self, &png);
         }
         let r = r.map_err(|e| e.to_string());
-        if self.session.ime_body_epoch() != body_epoch {
-            self.canvas.ime_interrupted_preedit |= composing_before;
-            // The body (or the whole document) was replaced under the same id — setText, a
-            // version restore, compare, Undo/Redo. A composition belongs to the old content:
-            // drop its pre-edit and ask the platform to interrupt it, even when the new bounded
-            // window happens to be identical.
-            self.canvas.ime_preedit.clear();
-            self.canvas.ime_preedit_range = None;
-            self.canvas.ime_window_cache = None;
-            self.canvas.ime_interrupt_now = true;
-        }
-        if self.session.math.as_ref().map(|m| m.session) != math_session {
-            self.canvas.ime_interrupted_preedit |= composing_before;
-            // Entering, leaving or replacing the edited equation changes the IME target's
-            // replacement epoch under the same document id. The old composition belongs to a
-            // tree this session no longer edits.
-            self.canvas.ime_preedit.clear();
-            self.canvas.ime_preedit_range = None;
-            self.canvas.ime_interrupt_now = true;
-        }
+        self.interrupt_ime_after_replacement(body_epoch, math_session, composing_before);
         // Copy and Cut put what they took on the system clipboard, whichever control ran them
         // (the ribbon, a context menu, the native menu, or the Cmd+C/X event). Only the key event
         // used to write it, so a Cut button deleted the words without copying them.
