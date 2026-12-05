@@ -3546,6 +3546,79 @@ fn a_vertical_merge_keeps_center_bottom_and_turned_text_in_first_page_body() {
     }
 }
 
+/// #8526: adjusting only the restart row's merged cells keeps multi-page grouped merges aligned
+/// inside the page where each restart row lands, without disturbing adjacent non-merged cells.
+#[test]
+fn grouped_vertical_merges_align_within_each_page_and_keep_neighbour_cells() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, VAlign, VMerge};
+    for valign in [VAlign::Center, VAlign::Bottom] {
+        for direction in [TextDirection::Horizontal, TextDirection::Up, TextDirection::Down] {
+            let mut d = Document::from_text("before");
+            let mut t = Table::new(60, 2, 468.0);
+            for (i, row) in t.rows.iter_mut().enumerate() {
+                row.props.height = Some(40.0);
+                row.props.height_rule = HeightRule::Exact;
+                let start = i % 5 == 0;
+                row.cells[0].props.vmerge = if start { VMerge::Restart } else { VMerge::Continue };
+                if start {
+                    row.cells[0].props.valign = Some(valign);
+                    row.cells[0].props.text_direction = direction;
+                    row.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&format!("GROUP {i} LABEL"), Default::default()))];
+                }
+                row.cells[1].props.valign = Some(VAlign::Center);
+                row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("neighbour", Default::default()))];
+            }
+            d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+            let l = lay(&d);
+            assert!(l.pages.len() >= 3, "table spans several pages: {}", l.pages.len());
+            let mut crossed = 0usize;
+            for page in &l.pages {
+                let body = page.body;
+                for item in &page.items {
+                    let Placed::Cell { rect, row, cell: 0, covered: false, .. } = item else { continue };
+                    if *row % 5 != 0 {
+                        continue;
+                    }
+                    let room = body.bottom() - rect.y;
+                    let crosses = rect.h > room + 0.01;
+                    if crosses {
+                        crossed += 1;
+                    }
+                    let label = page.items.iter().find(|it| matches!(it, Placed::Lines { path, .. } if path.0 == [1, *row as u32, 0, 0]));
+                    let Some(label) = label else {
+                        panic!("{valign:?} {direction:?} row {row}: label missing on page {}", page.number);
+                    };
+                    if direction.is_turned() {
+                        let b = label.turned_bounds().unwrap();
+                        assert!(
+                            b.y >= rect.y - 0.5 && b.bottom() <= body.bottom() + 0.5,
+                            "{valign:?} {direction:?} row {row}: turned bounds {b:?} outside {rect:?} / {body:?}"
+                        );
+                    } else if let Placed::Lines { para, l0, l1, y: top, .. } = label {
+                        let bottom = top + para.lines[*l1 - 1].top + para.lines[*l1 - 1].height - para.lines[*l0].top;
+                        assert!(
+                            *top >= rect.y - 0.5 && bottom <= body.bottom() + 0.5,
+                            "{valign:?} {direction:?} row {row}: {top}..{bottom} outside {rect:?} / {body:?}"
+                        );
+                    }
+                    // Adjacent non-merged cell stays inside its own row and vertically centred.
+                    let neighbour = page.items.iter().find_map(|it| match it {
+                        Placed::Lines { path, para, l0, y, .. } if path.0 == [1, *row as u32, 1, 0] => Some((*y, para.lines[*l0].height)),
+                        _ => None,
+                    });
+                    let Some((ny, nh)) = neighbour else {
+                        panic!("{valign:?} {direction:?} row {row}: neighbour missing on page {}", page.number);
+                    };
+                    let expected_ny = rect.y + (40.0 - nh) / 2.0;
+                    assert!((ny - expected_ny).abs() < 1.0, "{valign:?} {direction:?} row {row}: neighbour shifted to {ny}, expected {expected_ny}");
+                }
+            }
+            assert!(crossed >= 2, "{valign:?} {direction:?}: expected multiple crossing merges, saw {crossed}");
+        }
+    }
+}
+
 /// A 1×3 table after "before" whose middle cell holds `text` running `dir`.
 fn turned_table(dir: TextDirection, text: &str, row: Option<f32>) -> Document {
     let mut d = Document::from_text("before\nafter");
