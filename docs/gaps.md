@@ -184,6 +184,8 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
+Up/Down caret navigation across a table page boundary (#3591) skips repeated header copies, retains the column when destination text is shorter, and reaches split-cell continuation lines. Shift+Down extends the selection without changing the document, revision or dirty state. The existing fallback outside table navigation is preserved.
+
 ## Revision history
 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.
@@ -204,6 +206,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-02 | trivial | Table page navigation (#3591): repeated headings, short destination cells and split-cell lines; readiness unchanged. |
 | 2026-11-18 | trivial | Pagination gap #4: the note on pictures lowered past their height says that with exact spacing, lowering beyond the picture's height doesn't move the baseline further (#5796 review). |
 | 2026-10-30 | trivial | #29: Left and Right step into an equation next to the caret and leave it on the far side (#4138); right-to-left paragraphs stay open in typing-parity's known gaps; readiness estimates unchanged |
 | 2026-11-21 | trivial | Pagination gap #4: strict column balancing measures kept paragraphs again after moving them to account for wrap areas in the new column (#6821). Readiness estimates unchanged |
