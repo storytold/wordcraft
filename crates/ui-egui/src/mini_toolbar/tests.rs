@@ -341,6 +341,39 @@ fn formatting_controls_stack_into_two_rows() {
     assert!(align_left.min.y >= size.max.y, "Align Left ({align_left:?}) must sit strictly below Font Size ({size:?})");
 }
 
+/// #9350: each wheel step in the floating Font box changes the selection's font when the wheel stops.
+#[test]
+fn the_wheel_in_the_floating_font_box_steps_the_font_and_keeps_focus() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().run("format.font", json!({"name": "Inter"})).unwrap();
+    steps(&mut h);
+    let viewport = canvas(&h);
+    let box_node = h
+        .query_all_by_role(Role::ComboBox)
+        .find(|n| viewport.contains_rect(n.rect()) && n.accesskit_node().label().as_deref() == Some("Font"))
+        .expect("the floating toolbar has a Font box");
+    box_node.focus();
+    steps(&mut h);
+
+    let notch = |h: &mut H, dy| {
+        h.event(egui::Event::PointerMoved(font_box(h).center()));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        crate::test_harness::frames(h, 8);
+    };
+    assert_eq!(format_state(&mut h)["font"], "Inter");
+    notch(&mut h, -1.0);
+    assert_ne!(format_state(&mut h)["font"], "Inter", "one notch changes the font");
+    assert!(!h.state().canvas.focused(&h.ctx), "a wheel commit leaves the keyboard in the toolbar");
+    notch(&mut h, 1.0);
+    assert_eq!(format_state(&mut h)["font"], "Inter", "the opposite notch steps back while the box keeps focus");
+}
+
 /// #7482: Hovering the split buttons for highlight and font colour previews their command.
 #[test]
 fn hovering_the_colour_buttons_previews_their_colour() {
