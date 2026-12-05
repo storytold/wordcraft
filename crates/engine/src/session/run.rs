@@ -63,7 +63,10 @@ impl Session {
     /// A navigated style change is for the Accept or Reject that follows: a command that edits
     /// or moves the selection forgets it.
     fn forget_review_style(&mut self, id: &str, mutates: bool) {
-        if (mutates && !matches!(id, "review.accept" | "review.reject")) || id.starts_with("caret.") || id.starts_with("select.") {
+        if (mutates && !matches!(id, "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"))
+            || id.starts_with("caret.")
+            || id.starts_with("select.")
+        {
             self.review_style = None;
         }
     }
@@ -155,6 +158,8 @@ impl Session {
         // Commands may leave an equation (a whole-body replacement) even after they fail; put
         // the editing session back with the document.
         let math_before = spec.mutates.then(|| self.math.clone());
+        // A header or footer edit can take its saved body selection before the protection check.
+        let hf_return_before = spec.mutates.then(|| self.hf_return.clone()).flatten();
         let before_doc: Option<RunSnapshot> = if spec.mutates {
             Some((
                 self.doc.clone(),
@@ -300,6 +305,7 @@ impl Session {
                 if let Some((d, s, h, r, t, ev, c)) = before_doc {
                     self.doc = d;
                     self.sel = s;
+                    self.hf_return = hf_return_before;
                     self.history = h;
                     self.redo = r;
                     self.typing_open = t;
@@ -465,6 +471,16 @@ impl Session {
                         | "shape.size"
                         | "shape.rotation"
                         | "picture.size"
+                        | "picture.reset"
+                        | "picture.corrections"
+                        | "picture.color"
+                        | "picture.iconColor"
+                        | "picture.effects"
+                        | "picture.transparency"
+                        | "picture.removeBackground"
+                        | "picture.compress"
+                        | "picture.style"
+                        | "picture.border"
                         | "arrange.rotate"
                         | "arrange.rotation"
                         | "shape.alignText"

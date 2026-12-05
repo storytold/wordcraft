@@ -48,6 +48,9 @@ fn read_markup(clip: &ClipboardHandle, mime: &str) -> Option<String> {
 }
 
 /// The image URLs in a srcset, following its candidate URL and descriptor syntax.
+///
+/// A candidate URL ends at ASCII whitespace, as that syntax says; any other space is part of the
+/// URL (#8940).
 fn srcset_urls(srcset: &str) -> impl Iterator<Item = &str> {
     let mut rest = srcset;
     std::iter::from_fn(move || {
@@ -56,7 +59,7 @@ fn srcset_urls(srcset: &str) -> impl Iterator<Item = &str> {
             if rest.is_empty() {
                 return None;
             }
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let end = rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len());
             let (raw_url, tail) = rest.split_at(end);
             let url = raw_url.trim_end_matches(',');
             rest = tail;
@@ -115,7 +118,7 @@ fn single_image_offer(html: &str, text: Option<&str>) -> bool {
         || text == alt
         || text == title
         || text == src
-        || srcset_urls(srcset).any(|url| url == text)
+        || srcset_urls(srcset).any(|url| url.trim() == text)
         || text.split_once('\n').is_some_and(|(address, description)| address.trim() == src && description.trim() == alt)
 }
 
@@ -600,5 +603,25 @@ mod tests {
         assert!(!a2.clipboard_published);
         assert!(a2.run("edit.copy", json!({})).is_err(), "Copy with nothing selected is refused");
         assert!(!a2.clipboard_published, "empty copy must not change published-copy state when false");
+    }
+
+    /// A srcset candidate URL ends at ASCII whitespace, so a space of another kind stays in the
+    /// URL, and a candidate that starts with one is read instead of looped over forever (#8940).
+    #[test]
+    fn srcset_candidate_urls_end_at_ascii_whitespace() {
+        // A candidate that starts with a non-breaking space used to spin in the parser forever, so
+        // the reading happens on its own thread and the test waits for it.
+        let urls = |srcset: &str| {
+            let srcset = srcset.to_string();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(srcset_urls(&srcset).map(str::to_string).collect::<Vec<_>>());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(10)).expect("reading a srcset should finish")
+        };
+        assert_eq!(urls("a.png,\u{a0}b.png"), ["a.png,\u{a0}b.png"]);
+        assert_eq!(urls("https://ex.test/a\u{a0}b.png"), ["https://ex.test/a\u{a0}b.png"]);
+        assert_eq!(urls("a.png 1x,\u{a0}b.png 2x"), ["a.png", "\u{a0}b.png"]);
+        assert_eq!(urls("a.png 1x, b.png 2x"), ["a.png", "b.png"]);
     }
 }

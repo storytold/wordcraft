@@ -8,9 +8,11 @@ use crate::test_harness::AppFrames as _;
 use std::collections::HashSet;
 
 /// Rests the pointer for as long as the framework's tooltip waits before it shows a tool's tip
-/// (`tooltip::DELAY`, the framework's look), at the harness's default step of a quarter second.
+/// (`tooltip::DELAY`, the framework's look), at the harness's configured step time (`predicted_dt`).
 fn rest_for_tip(h: &mut H) {
-    let frames = (craft::ui::contract::tooltip::DELAY / 0.25).ceil() as usize + 3;
+    let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+    assert!(step_dt > 0.0, "harness step_dt must be positive, got {step_dt}");
+    let frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
     steps(h, frames);
 }
 
@@ -1247,6 +1249,54 @@ fn a_handled_press_skips_the_link_tooltip() {
     assert!(tips(&h) > 0, "hovering again shows the tooltip");
 }
 
+/// Hovering a link with Ctrl/⌘ held shows the pointing hand cursor (while plain hover keeps
+/// the text cursor, plain text with Ctrl/⌘ keeps the text cursor, and Format Painter still takes
+/// precedence).
+#[test]
+fn holding_command_over_a_link_shows_the_hand_cursor() {
+    use craft::behavior::cursor::{Cursor, CursorIcon, PaintedCursor};
+    use egui::{Event, Modifiers};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("See here")), Default::default());
+    a.run("select.text", json!({"text": "here"})).unwrap();
+    a.run("insert.link", json!({"url": "https://example.com/"})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let caret_at = |h: &mut H, off: usize| {
+        let c = h.state_mut().session.layout().caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off }).expect("caret");
+        screen(h, c.x, c.top + c.height / 2.0)
+    };
+    let over_plain = caret_at(&mut h, 1);
+    let over_link = caret_at(&mut h, 5);
+    let painted = {
+        let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+        let shell = env.view().shell();
+        shell.os == craft::host::target::Os::Windows && shell.runtime == craft::host::target::Runtime::Native
+    };
+    let text = if painted { Cursor::Painted(PaintedCursor::IBeam) } else { Cursor::System(CursorIcon::Text) };
+    let cursor_at = |h: &mut H, at: Pos2, mods: Modifiers| -> Option<Cursor> {
+        h.event(Event::ModifiersChanged(mods));
+        h.event(Event::PointerMoved(at));
+        h.app_frame();
+        craft::ui::runtime::cursor::current(&h.ctx)
+    };
+    assert_eq!(cursor_at(&mut h, over_link, Modifiers::NONE), Some(text.clone()), "plain hover over link keeps text cursor");
+    assert_eq!(cursor_at(&mut h, over_link, Modifiers::COMMAND), Some(Cursor::System(CursorIcon::PointingHand)), "Ctrl/Cmd over link shows hand");
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.app_frame();
+    assert_eq!(craft::ui::runtime::cursor::current(&h.ctx), Some(text.clone()), "releasing Ctrl/Cmd over link restores text cursor");
+    assert_eq!(cursor_at(&mut h, over_plain, Modifiers::COMMAND), Some(text), "Ctrl/Cmd over plain text keeps text cursor");
+    h.state_mut().run("edit.formatPainter", json!({})).unwrap();
+    assert_eq!(cursor_at(&mut h, over_link, Modifiers::COMMAND), Some(Cursor::System(CursorIcon::Copy)), "Format Painter still wins over link");
+}
+
 /// With Hide White Space on, a click in a page's band puts the caret on that page, and a click
 /// on the cut margins either side of the seam lands on the page whose band it is nearest to.
 #[test]
@@ -2469,6 +2519,75 @@ fn a_picture_linked_from_its_context_menu_shows_and_follows_its_link() {
     }
 }
 
+/// #9145: Ctrl/⌘ over a linked picture or shape shows the pointing hand (even when selected),
+/// while Ctrl/⌘+Shift keeps the object drag/copy cursor since Shift suppresses link following.
+#[test]
+fn ctrl_over_linked_object_shows_pointing_hand() {
+    use craft::behavior::cursor::{Cursor, CursorIcon};
+
+    for case in ["inline-picture", "floating-picture", "shape"] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        if case == "shape" {
+            a.run("insert.shape", json!({"kind": "rectangle", "width": 160, "height": 80})).unwrap();
+        } else {
+            let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+            let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+            a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 160})).unwrap();
+            if case == "floating-picture" {
+                a.run("arrange.wrap", json!({"wrap": "inFrontOfText"})).unwrap();
+            }
+        }
+        let pos = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+        let end = Pos { off: pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..pos.clone() };
+        a.run("insert.link", json!({"url": "https://example.com/obj"})).unwrap();
+        // Also test when unselected (caret back in body text).
+        a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        steps(&mut h, 6);
+        let rect = h.state_mut().session.layout().object(&pos, 0).expect("the object is laid out").rect;
+        let at = page_to_screen(h.state_mut(), 0, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).expect("on screen");
+        let cursor_at = |h: &mut H, mods: egui::Modifiers| {
+            h.event(egui::Event::ModifiersChanged(mods));
+            h.event(egui::Event::PointerMoved(at));
+            h.app_frame();
+            craft::ui::runtime::cursor::current(&h.ctx)
+        };
+
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND),
+            Some(Cursor::System(CursorIcon::PointingHand)),
+            "{case} unselected: Ctrl/Cmd shows hand"
+        );
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+            Some(Cursor::System(CursorIcon::Move)),
+            "{case} unselected: Ctrl/Cmd+Shift keeps move cursor"
+        );
+
+        // Now select the object and verify Ctrl/Cmd still shows the hand, while Ctrl/Cmd+Shift shows Copy.
+        h.state_mut().run("select.range", json!({"anchor": pos, "focus": end})).unwrap();
+        steps(&mut h, 2);
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND),
+            Some(Cursor::System(CursorIcon::PointingHand)),
+            "{case} selected: Ctrl/Cmd shows hand"
+        );
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+            Some(Cursor::System(CursorIcon::Copy)),
+            "{case} selected: Ctrl/Cmd+Shift keeps copy cursor"
+        );
+    }
+}
+
 /// #5267: inside a linked text box, hovering shows the box's link and Ctrl/⌘+click follows it,
 /// although a click there reaches the box's text rather than the box.
 #[test]
@@ -2515,6 +2634,72 @@ fn a_linked_text_box_shows_and_follows_its_link_from_inside() {
     let s = &h.state().session;
     let (start, _) = wordcraft_engine::cmd::insert::bookmark_range(&s.doc, "Spot").unwrap();
     assert!(s.sel.is_collapsed() && s.sel.focus == start, "the caret went to the bookmark: {:?}", s.sel);
+}
+
+/// #9146: Ctrl/⌘+Shift inside a linked text box does not follow the box's link on click, so it
+/// shows the text cursor over plain text inside the box while still showing the hand over inner
+/// text links (which Ctrl/⌘+Shift+click follows) and on plain Ctrl/⌘.
+#[test]
+fn ctrl_shift_inside_linked_text_box_shows_text_cursor() {
+    use craft::behavior::cursor::{Cursor, CursorIcon, PaintedCursor};
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("insert.textBox", json!({"text": "Plain inner"})).unwrap();
+    let bx = a.session.layout().find_object(0, |o| o.text_box.is_some()).expect("the box");
+    let box_story = StoryRef::Part(bx.text_box.expect("text box id"));
+    let end = Pos { off: bx.off + wordcraft_doc::para::OBJ.len_utf8(), ..bx.pos() };
+    a.run("select.range", json!({"anchor": bx.pos(), "focus": end})).unwrap();
+    a.run("insert.link", json!({"url": "https://example.com/box"})).unwrap();
+    a.run("select.range", json!({"anchor": Pos::new(box_story, wordcraft_doc::Path::top(0), "Plain ".len()), "focus": Pos::new(box_story, wordcraft_doc::Path::top(0), "Plain inner".len())})).unwrap();
+    a.run("insert.link", json!({"url": "https://example.com/inner"})).unwrap();
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+
+    let plain_caret = h.state_mut().session.layout().caret(&Pos::new(box_story, wordcraft_doc::Path::top(0), 2)).expect("plain text caret");
+    let over_plain =
+        page_to_screen(h.state_mut(), plain_caret.page, plain_caret.x, plain_caret.top + plain_caret.height / 2.0).expect("plain on screen");
+    let inner_caret =
+        h.state_mut().session.layout().caret(&Pos::new(box_story, wordcraft_doc::Path::top(0), "Plain in".len())).expect("inner link caret");
+    let over_inner =
+        page_to_screen(h.state_mut(), inner_caret.page, inner_caret.x, inner_caret.top + inner_caret.height / 2.0).expect("inner on screen");
+
+    let painted = {
+        let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+        let shell = env.view().shell();
+        shell.os == craft::host::target::Os::Windows && shell.runtime == craft::host::target::Runtime::Native
+    };
+    let text = if painted { Cursor::Painted(PaintedCursor::IBeam) } else { Cursor::System(CursorIcon::Text) };
+    let cursor_at = |h: &mut H, pos: Pos2, mods: egui::Modifiers| {
+        h.event(egui::Event::ModifiersChanged(mods));
+        h.event(egui::Event::PointerMoved(pos));
+        h.app_frame();
+        craft::ui::runtime::cursor::current(&h.ctx)
+    };
+
+    assert_eq!(
+        cursor_at(&mut h, over_plain, egui::Modifiers::COMMAND),
+        Some(Cursor::System(CursorIcon::PointingHand)),
+        "Ctrl/Cmd over plain text inside linked text box shows hand"
+    );
+    assert_eq!(
+        cursor_at(&mut h, over_plain, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+        Some(text),
+        "Ctrl/Cmd+Shift over plain text inside linked text box shows text cursor"
+    );
+    assert_eq!(
+        cursor_at(&mut h, over_inner, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+        Some(Cursor::System(CursorIcon::PointingHand)),
+        "Ctrl/Cmd+Shift over inner hyperlink still shows hand"
+    );
 }
 
 /// Unit-level checks for #7742 (`hostile_numbers_are_ignored` logic): invalid `ScrollSpeed`
@@ -2898,4 +3083,174 @@ fn shift_clicking_a_picture_does_not_scroll_the_view() {
     let picked = wordcraft_engine::cmd::objects::picked_objects(&h.state().session);
     assert!(picked.contains(&first) && picked.contains(&second), "both pictures are selected: {picked:?} {:?} at {at:?}", h.state().session.sel);
     assert_eq!(h.state().canvas.view.offset, before, "the view stayed where it was");
+}
+
+/// Mouse-wheel notches scroll by WordCraft's document line distance (`NOTCH_PX`, 56 pt) rather than the framework's
+/// 16 pt default, and rapid flick notches accelerate when animations are enabled (#8840).
+#[test]
+fn mouse_wheel_notch_scrolls_document_line_distance_and_accelerates_on_flick() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "lorem ipsum dolor sit amet consectetur ".repeat(2000)})).unwrap();
+    a.run("caret.docStart", json!({})).unwrap();
+    a.ui.animations = crate::theme::Animations::Off;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 4);
+    let center = h.state().canvas.view_rect().expect("the canvas laid out").center();
+    let wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    };
+
+    // With animations off, one notch jumps the full document line distance in a single frame.
+    let start_y = h.state().canvas.view.offset.1;
+    h.event(egui::Event::PointerMoved(center));
+    h.event(wheel());
+    h.app_frame();
+    let one_notch = h.state().canvas.view.offset.1 - start_y;
+    assert!(
+        (one_notch - f64::from(crate::scroll::NOTCH_PX)).abs() < 2.0,
+        "one mouse-wheel notch should scroll ~{} pt, got {one_notch}",
+        crate::scroll::NOTCH_PX
+    );
+
+    // With animations on, a single notch eases to the same distance, and a rapid flick accelerates past it.
+    h.state_mut().ui.animations = crate::theme::Animations::On;
+    h.state_mut().canvas.view.offset.1 = 0.0;
+    steps(&mut h, 4);
+    let eased_start = h.state().canvas.view.offset.1;
+    h.event(wheel());
+    steps(&mut h, 30);
+    let eased_notch = h.state().canvas.view.offset.1 - eased_start;
+    assert!(
+        (eased_notch - f64::from(crate::scroll::NOTCH_PX)).abs() < 2.0,
+        "an eased notch should settle at ~{} pt, got {eased_notch}",
+        crate::scroll::NOTCH_PX
+    );
+
+    h.state_mut().canvas.view.offset.1 = 0.0;
+    steps(&mut h, 30);
+    let flick_start = h.state().canvas.view.offset.1;
+    for _ in 0..5 {
+        h.event(wheel());
+        h.app_frame();
+    }
+    steps(&mut h, 40);
+    let flicked = h.state().canvas.view.offset.1 - flick_start;
+    assert!(flicked > 5.0 * eased_notch, "a rapid 5-notch flick ({flicked}) should accelerate past 5 single notches ({})", 5.0 * eased_notch);
+}
+
+#[test]
+fn context_menu_spelling_suggestion_opens_with_shift_f10_and_keeps_focus() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    assert!(h.state().canvas.focused(&h.ctx), "canvas starts focused");
+    // Shift+F10 opens the context menu with spelling suggestions.
+    h.event(egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT });
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "Shift+F10 opens the context menu");
+    let suggestion = h
+        .state()
+        .canvas
+        .context_issue
+        .as_ref()
+        .and_then(|v| v.get("suggestions"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .expect("spelling suggestion for 'teh'")
+        .to_string();
+    let btn = h.get_by_label(&suggestion).rect().center();
+    h.event(egui::Event::PointerMoved(btn));
+    steps(&mut h, 2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: btn, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    // The very next pass is the one that has to keep the keyboard: the page was drawn before the
+    // menu, so it only takes focus back then, and a character typed before that used to be lost.
+    h.event(egui::Event::Text("x".into()));
+    h.app_frame();
+    assert!(!h.state().canvas.context_menu_open, "applying a suggestion closes the context menu");
+    assert_eq!(
+        h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body),
+        format!("{suggestion}x"),
+        "a character typed in the frame after the click lands in the document"
+    );
+    assert!(h.state().canvas.focused(&h.ctx), "canvas keeps focus after applying a spelling suggestion so the caret remains visible");
+}
+
+#[test]
+fn context_menu_spelling_suggestion_returns_focus_when_opened_unfocused() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let size_box =
+        h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").rect();
+    h.event(egui::Event::PointerMoved(size_box.center()));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: size_box.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    h.app_frame();
+    assert!(!h.state().canvas.focused(&h.ctx), "canvas starts unfocused before opening the menu");
+    h.state_mut().canvas.context_request = Some(super::context_menu::ContextAsk::AtCaret);
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "context menu opens");
+    let suggestion = h
+        .state()
+        .canvas
+        .context_issue
+        .as_ref()
+        .and_then(|v| v.get("suggestions"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .expect("spelling suggestion for 'teh'")
+        .to_string();
+    let btn = h.get_by_label(&suggestion).rect().center();
+    h.event(egui::Event::PointerMoved(btn));
+    steps(&mut h, 2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: btn, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    h.event(egui::Event::Text("x".into()));
+    h.app_frame();
+    assert!(!h.state().canvas.context_menu_open, "applying a suggestion closes the context menu");
+    assert_eq!(
+        h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body),
+        format!("{suggestion}x"),
+        "a character typed in the frame after the click lands in the document"
+    );
+    assert!(h.state().canvas.focused(&h.ctx), "canvas takes focus after applying a spelling suggestion even when opened unfocused");
 }

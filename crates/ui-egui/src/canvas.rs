@@ -633,12 +633,19 @@ fn mark_area(page: usize, r: &wordcraft_geom::Rect, kind: MarkKind) -> MarkArea 
 }
 
 /// The selection, Find › Reading Highlight and Read Aloud marks, in page points.
-fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usize, wordcraft_geom::Rect)]) -> Vec<MarkArea> {
+pub(crate) fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usize, wordcraft_geom::Rect)]) -> Vec<MarkArea> {
     let mut areas: Vec<MarkArea> = selected.iter().map(|(page, r)| mark_area(*page, r, MarkKind::Selection)).collect();
     // Find's places are the document's, not the preview's.
     if preview_sel(app).is_none() {
         let hint = app.session.page_hint;
-        let found: Vec<(Pos, Pos)> = app.session.find_highlights().iter().take(5000).cloned().collect();
+        // Highlight Navigation pane search results across all tabs while the pane is open (#9229).
+        let found: Vec<(Pos, Pos)> = if app.session.find.highlight {
+            app.session.find_highlights().iter().take(5000).cloned().collect()
+        } else if app.session.view.nav_pane && !app.session.find.results.is_empty() {
+            app.session.find.results.iter().take(5000).cloned().collect()
+        } else {
+            Vec::new()
+        };
         for (a, b) in &found {
             for (page, r) in layout.selection_rects(&app.session.doc, a, b, hint) {
                 areas.push(mark_area(page, &r, MarkKind::Found));
@@ -653,13 +660,20 @@ fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usize, wordcra
     areas
 }
 
-/// The navigation options of WordCraft's canvas: the document wheel scheme, and middle-click autoscroll where the
-/// platform has the gesture (not macOS, iOS or the web, whose middle button has its own meaning).
-fn navigation_options() -> NavigationOptions {
+/// The navigation options of WordCraft's canvas: the document wheel scheme, the document wheel notch
+/// ([`crate::scroll::NOTCH_PX`]), eased wheel scrolling when animations are enabled, and middle-click autoscroll
+/// where the platform has the gesture (not macOS, iOS or the web, whose middle button has its own meaning).
+fn navigation_options(animations: bool) -> NavigationOptions {
     let mut options = NavigationOptions::default();
     options.middle_button =
         if cfg!(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")) { MiddleButton::Pan } else { MiddleButton::AutoScroll };
     options.wheel = WheelScheme::Document;
+    // Browsers report three lines per notch where native platforms report one.
+    options.wheel_line = if cfg!(target_arch = "wasm32") { crate::scroll::NOTCH_PX / 3.0 } else { crate::scroll::NOTCH_PX };
+    options.eased_wheel = animations;
+    // macOS, Windows and the web send their own touchpad momentum; elsewhere (Wayland, X11) the lift ends the scroll
+    // and the app glides on (#8855).
+    options.touchpad_glide = !cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32"));
     options
 }
 
@@ -862,11 +876,12 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .into_iter()
         .filter(|(_, id)| !crate::app::command_board::command_enabled(app, id))
         .fold(EditSet::NONE, |set, (command, _)| set.with(command));
+    let animations = app.animations_on();
     let out = PageView::new(tl!("Document"), &source, &mut state, paper)
         .options(options)
         // Hide White Space cuts each page to its text area: without the bodies the pages show whole.
         .bodies(&bodies)
-        .navigation(navigation_options())
+        .navigation(navigation_options(animations))
         .editor(craft::ui::primitives::EditorPurpose::Text)
         .inactive_edits(inactive_edits)
         .rulers(show_rulers)
@@ -1054,7 +1069,12 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         app.canvas.mini_dismissed = None;
     }
     balloons::balloons(app, ui, &out, layout);
-    rulers::page_rulers(app, ui, &out, layout);
+    if show_rulers {
+        rulers::page_rulers(app, ui, &out, layout);
+    } else if app.canvas.table_resize.as_ref().is_some_and(crate::table_resize::ResizeDrag::on_ruler) {
+        // Hidden rulers can't finish a border drag they started: drop it with its preview.
+        app.canvas.table_resize = None;
+    }
     // The one context-menu ask of the pass: Shift+F10 or `ui.contextMenu` (below the caret), a click on the equation
     // frame's options strip, then the tool host's own request by how it was asked for.
     let ask = app.canvas.context_request.take().or_else(|| strip_click.map(ContextAsk::AtPointer));

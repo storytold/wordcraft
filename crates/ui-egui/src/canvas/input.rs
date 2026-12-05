@@ -158,16 +158,21 @@ impl<'a> PageTextTool<'a> {
         }
     }
 
-    /// The tip for the link under `pos`: where it goes and how to follow it.
-    fn link_tip(&self, pos: Pos2) -> Option<String> {
+    /// The hyperlink under `pos`: an object or text-box link when `allow_object` is true, or a text link.
+    fn link_at(&self, pos: Pos2, allow_object: bool) -> Option<String> {
         let app = &*self.app;
         let (page, x, y) = page_of(self.body.pages, pos)?;
         let layout = &*self.layout;
         // A linked picture or shape under the pointer comes first: it lies over the text (#5267).
         // The text is the story under the pointer, as for the tracked change tip that follows.
         let story = pointer_story(app, layout, page, x, y, app.session.sel.focus.story);
-        let link = crate::objects::link_at(app, layout, self.body, pos)
-            .or_else(|| layout.hit(page, x, y, story).and_then(|at| link_under(app, layout, page, x, y, &at)))?;
+        let object = allow_object.then(|| crate::objects::link_at(app, layout, self.body, pos)).flatten();
+        object.or_else(|| layout.hit(page, x, y, story).and_then(|at| link_under(app, layout, page, x, y, &at)))
+    }
+
+    /// The tip for the link under `pos`: where it goes and how to follow it.
+    fn link_tip(&self, pos: Pos2) -> Option<String> {
+        let link = self.link_at(pos, true)?;
         let target = if is_generated_bookmark_link(&link) { tl!("Current Document").to_string() } else { link };
         Some(format!("{target}\n{}", crate::i18n::fmt(tl!("{key}+Click to follow link"), &[("key", self.link_key)])))
     }
@@ -299,6 +304,11 @@ impl CanvasTool for PageTextTool<'_> {
         }
         if self.app.session.painter.is_some() {
             return Cursor::System(CursorIcon::Copy);
+        }
+        // Word: Ctrl/⌘ held over a link shows the hand, as a click there follows it.
+        // A text box's own link only follows when Shift is not held; inner text links follow either way.
+        if pointer.mods.cmd && self.link_at(pointer.pos, !pointer.mods.shift).is_some() {
+            return Cursor::System(CursorIcon::PointingHand);
         }
         text()
     }

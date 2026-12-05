@@ -103,6 +103,8 @@ pub use dialogs::dialogs_ribbon;
 pub use dialogs::dialogs_smart_art;
 pub use file_dialogs::open_filters;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 mod announce;
 mod app;
 mod services;
@@ -455,6 +457,13 @@ pub struct WordApp {
     pub(crate) packs_rt: language_packs::Runtime,
     /// The control channel's requests and replies, once a host started it.
     pub(crate) control: Option<craft::automation::control::ControlChannel>,
+    /// Agents in the open window: the agent link, the launcher's switch and the folders agent
+    /// requests are confined to ([`agents`]); `None` in a window without them (tests, the web).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) agents: Option<agents::Agents>,
+    /// The agent's folders while this pass plays input an agent sent ([`WordApp::logic`]); the
+    /// commands its keys fired run inside them at the next `frame_input`.
+    pub(crate) pass_roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
     /// The last screenshot token handed out; tokens start at 1.
     pub(crate) capture_token: u64,
     /// The Navigation pane's search box takes the keyboard on its next frame (Ctrl+F, #712).
@@ -481,6 +490,9 @@ pub struct WordApp {
     /// Escape may leave full screen. Read before anything handles the frame's keys.
     escape_free: bool,
     pub quit_requested: bool,
+    /// A quit ([`WordApp::quit`]) went ahead with nothing unsaved. The root close that ends it checks once more,
+    /// because a focused field's typed text commits to its document only on that close (#8790).
+    pub(crate) quit_recheck: bool,
     pub autosave: bool,
     /// The document's fonts that aren't installed, for the status bar and the font box, and the
     /// layout they were read from.

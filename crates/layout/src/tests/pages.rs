@@ -1167,3 +1167,83 @@ fn a_page_reference_into_nested_text_boxes_stops_where_layout_does() {
     let output = layout(&d, &mut LayoutCache::new(), &LayoutOptions { output_page_refs: true, ..Default::default() });
     assert_eq!(shown_in(&output, 0, StoryRef::Body), ["2", "2", "9"]);
 }
+
+/// Word's exact margins: a negative top (bottom) margin starts (ends) the body at its size from
+/// the page edge even when the header (footer) is taller, and the two overlap (ECMA-376
+/// §17.6.11, `w:pgMar` below zero; DOC `dyaTop` / `dyaBottom`), so the same text fits on fewer
+/// pages. Positive margins stay "at least": a taller header or footer pushes the body.
+#[test]
+fn negative_margins_are_exact_and_let_the_header_and_footer_overlap_the_body() {
+    crate::test_fonts();
+    let make = |top: f32, bottom: f32| {
+        let mut d = Document::from_text(&"Body line\n".repeat(100));
+        d.last_section.page_w = 595.3;
+        d.last_section.page_h = 841.9;
+        d.last_section.margin_top = top;
+        d.last_section.margin_bottom = bottom;
+        d.last_section.header = 36.0;
+        d.last_section.footer = 36.0;
+        let head = d.add_part(PartKind::Header, paras("Header line", 6));
+        let foot = d.add_part(PartKind::Footer, paras("Footer line", 6));
+        d.last_section.headers.default = Some(head);
+        d.last_section.footers.default = Some(foot);
+        let l = lay(&d);
+        let body = extent(&l.pages[0].items, StoryRef::Body).unwrap();
+        let header = extent(&l.pages[0].header, StoryRef::Part(head)).unwrap();
+        let footer = extent(&l.pages[0].footer, StoryRef::Part(foot)).unwrap();
+        (l.pages.len(), body, header, footer)
+    };
+    let (pages, body, header, footer) = make(-60.0, -60.0);
+    assert!(header.1 > 60.0 && footer.0 < 841.9 - 60.0, "the bands reach past the margins: {header:?} {footer:?}");
+    assert!((body.0 - 60.0).abs() < 0.5, "the body starts at the exact top margin, over the header: {body:?}");
+    assert!(
+        body.1 <= 841.9 - 60.0 + 0.01 && body.1 > footer.0,
+        "the body runs down to the exact bottom margin, over the footer: {body:?} {footer:?}"
+    );
+    let (at_least_pages, at_least_body, at_least_header, at_least_footer) = make(60.0, 60.0);
+    assert!(at_least_body.0 >= at_least_header.1 - 0.01 && at_least_body.1 <= at_least_footer.0 + 0.01, "{at_least_body:?}");
+    assert!(pages < at_least_pages, "exact margins: {pages} pages, at least: {at_least_pages}");
+}
+
+#[test]
+fn a_page_keeps_a_multiple_spaced_picture_line_while_the_picture_fits() {
+    // A paragraph holding only a picture, at 1.15 spacing, as the page's last line stays on the
+    // page while the picture itself ends above the bottom margin; the font's descent and the
+    // spacing's leading below it may run into the margin. Only the picture's own extent counts:
+    // ending 1 pt above the margin it stays, reaching past the margin it moves on.
+    crate::test_fonts();
+    use wordcraft_doc::props::LineSpacing;
+    let make = |h: f32| {
+        let mut d = Document::from_text("A line of text\n");
+        for b in &mut d.body {
+            if let wordcraft_doc::Block::Para(p) = Arc::make_mut(b) {
+                p.props.line_spacing = Some(LineSpacing::Multiple(1.15));
+                p.props.space_after = Some(0.0);
+                p.props.space_before = Some(0.0);
+            }
+        }
+        d.insert_object(&Pos::body(1, 0), super::rect_shape(200.0, h, Default::default()), &Default::default()).unwrap();
+        lay(&d)
+    };
+    let bottom = {
+        let s = &Document::from_text("").last_section;
+        s.page_h - s.margin_bottom
+    };
+    // Where the picture's line starts: below the text line, whatever the test font's height.
+    let control = make(10.0);
+    assert_eq!(control.pages.len(), 1);
+    let pic_top = control.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Body, y, para, l0, .. } if para.lines.get(*l0).is_some() => Some(*y),
+            _ => None,
+        })
+        .fold(f32::MIN, f32::max);
+    let room = bottom - pic_top;
+    assert!(room > 500.0, "{room}");
+    let fits = make(room - 1.0);
+    assert_eq!(fits.pages.len(), 1, "a picture ending 1 pt above the margin stays on the page ({room})");
+    let too_tall = make(room + 0.5);
+    assert_eq!(too_tall.pages.len(), 2, "a picture reaching past the margin moves on ({room})");
+}
