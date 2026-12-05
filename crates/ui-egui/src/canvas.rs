@@ -1056,6 +1056,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     balloons::balloons(app, ui, &out, layout);
     if show_rulers {
         rulers::page_rulers(app, ui, &out, layout);
+    } else if app.canvas.table_resize.as_ref().is_some_and(crate::table_resize::ResizeDrag::on_ruler) {
+        // Hidden rulers can't finish a border drag they started: drop it with its preview.
+        app.canvas.table_resize = None;
     }
     // The one context-menu ask of the pass: Shift+F10 or `ui.contextMenu` (below the caret), a click on the equation
     // frame's options strip, then the tool host's own request by how it was asked for.
