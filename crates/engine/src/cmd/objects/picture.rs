@@ -194,12 +194,15 @@ pub(super) fn each_picture(s: &mut Session, run: impl Fn(&mut Session) -> CmdRes
         return run(s);
     }
     let (sel, also) = (s.sel.clone(), s.also_selected.clone());
+    // The failed command's rollback restores the document but not these maps: put them back too.
+    let (originals, looks) = (s.originals.clone(), s.picture_looks.clone());
     let mut out = Ok(Value::Null);
     for (pos, _) in &picks {
         select_object(s, pos);
         s.also_selected.clear();
         out = run(s);
         if out.is_err() {
+            (s.originals, s.picture_looks) = (originals, looks);
             break;
         }
     }
