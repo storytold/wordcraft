@@ -73,6 +73,11 @@ struct App {
     /// The app binary's last step as the app leaves, run once at the end of `finish` (a Nightly
     /// quit ends the process inside AppKit's terminate, after eframe's `on_exit`).
     exit: Option<Box<dyn FnOnce()>>,
+    /// The system account's name, still being looked up on its worker thread after the first frame;
+    /// `None` once the answer is in (applied, or not applicable) so the deadline work is not polled
+    /// again. `author_prefs_on` is the `prefs::enabled` decision made at start-up.
+    system_user_name: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    author_prefs_on: bool,
 }
 
 impl App {
@@ -87,6 +92,21 @@ impl App {
     /// One frame's logic: what the OS asked, the app, its file dialogs, then the root window's close
     /// path. Without `frame` (a test over no window) the dialogs have no parent window.
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
+        if let Some(rx) = &self.system_user_name {
+            match rx.try_recv() {
+                Ok(answer) => {
+                    use_system_user_name(&mut self.app, self.author_prefs_on, answer);
+                    self.system_user_name = None;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    // A repaint keeps `logic` running until the worker answers; a bounded wait
+                    // rather than a spin, since the lookup has its own two-second deadline.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.system_user_name = None,
+            }
+        }
         self.app.logic(ctx);
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
@@ -830,9 +850,6 @@ fn main() -> eframe::Result {
             app.use_launcher_updates();
         } else {
             app.set_startup_update_check(true);
-            // The settings applied above, so the name check sees the saved name (the loaded
-            // settings' own) rather than the placeholder alone.
-            use_system_user_name(&mut app, prefs::enabled(), user_name::system);
             // After the preferences, so the reason it gives is in the interface language.
             if updates_unsafe {
                 app.disable_self_update();
@@ -896,6 +913,12 @@ fn main() -> eframe::Result {
                 );
             noticed_in_window.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        // A stable start names the next comment after the system account (#2209), unless a name is
+        // already chosen or this run keeps no preferences. The lookup can take up to its
+        // two-second deadline on a machine whose directory service does not answer, so it runs on a
+        // worker thread; `App::logic_pass` applies the answer once the window is up.
+        let author_prefs_on = !nightly && prefs::enabled();
+        let system_user_name = author_prefs_on.then(spawn_system_user_name);
         Ok(Box::new(App {
             #[cfg(target_os = "macos")]
             native_menu: native_menu::install(&ctx, &app),
@@ -905,6 +928,8 @@ fn main() -> eframe::Result {
             settings,
             spool,
             control: control_server,
+            system_user_name,
+            author_prefs_on,
             exit: Some(Box::new(move || {
                 nightly_session::finish_once(&session_for_exit, noticed_for_exit.load(std::sync::atomic::Ordering::Relaxed));
             })),
@@ -928,15 +953,31 @@ fn main() -> eframe::Result {
 /// way. A run without preferences never asks the system, so what it saves or shows stays the same
 /// on every machine; that decision arrives as `prefs_on` (the caller's [`prefs::enabled`]) rather
 /// than being read from the environment here, so the tests cover both kinds of run.
-fn use_system_user_name(app: &mut WordApp, prefs_on: bool, system: impl FnOnce() -> Option<String>) {
+///
+/// `system` is the already-asked answer ([`spawn_system_user_name`]), not asked here: the lookup
+/// can take up to its two-second deadline on a machine whose directory service does not answer, and
+/// it must not hold up the window, so it runs on its own thread and this only applies what that
+/// thread found.
+fn use_system_user_name(app: &mut WordApp, prefs_on: bool, system: Option<String>) {
     if !prefs_on || app.session.author != DEFAULT_AUTHOR {
         return;
     }
-    if let Some(name) = system()
+    if let Some(name) = system
         && let Err(e) = app.session.run("file.setAuthor", &serde_json::json!({ "name": name }))
     {
         log::debug!("user name: the system's isn't usable: {e}");
     }
+}
+
+/// Asks [`user_name::system`] on a worker thread and returns the receiver the name arrives on. The
+/// window is shown without waiting for it; [`App::logic_pass`] takes the answer when it is there
+/// and asks for a repaint meanwhile.
+fn spawn_system_user_name() -> std::sync::mpsc::Receiver<Option<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(user_name::system());
+    });
+    rx
 }
 
 // Not on macOS: APFS refuses file names that aren't valid UTF-8, so no such file can exist there.
@@ -1144,6 +1185,8 @@ mod smoke {
                     settings,
                     spool,
                     control: None,
+                    system_user_name: None,
+                    author_prefs_on: false,
                     exit: None,
                 },
                 frames,
@@ -1384,23 +1427,18 @@ mod user_name_tests {
     fn the_system_user_name_replaces_only_the_default() {
         let mut a = app();
         let undo = a.session.undo_depth();
-        use_system_user_name(&mut a, true, || Some(" Ada\u{7} Lovelace\n".into()));
+        use_system_user_name(&mut a, true, Some(" Ada\u{7} Lovelace\n".into()));
         assert_eq!(a.session.author, "Ada Lovelace", "cleaned as a name typed in Options is");
         assert_eq!(a.session.user_initials(), "AL");
         assert_eq!(a.session.undo_depth(), undo, "no undo step");
         assert!(!a.session.dirty, "the document is unchanged");
 
-        // A chosen name, saved or set this run, never asks the system.
-        let mut asked = false;
-        use_system_user_name(&mut a, true, || {
-            asked = true;
-            Some("Grace Hopper".into())
-        });
-        assert!(!asked);
-        assert_eq!(a.session.author, "Ada Lovelace");
+        // A chosen name, saved or set this run, keeps the answer from being applied.
+        use_system_user_name(&mut a, true, Some("Grace Hopper".into()));
+        assert_eq!(a.session.author, "Ada Lovelace", "never replaced once there is a name");
         let mut b = app();
         b.apply_prefs(serde_json::from_str(r#"{"author": "Grace Hopper"}"#).unwrap());
-        use_system_user_name(&mut b, true, || Some("Ada Lovelace".into()));
+        use_system_user_name(&mut b, true, Some("Ada Lovelace".into()));
         assert_eq!(b.session.author, "Grace Hopper", "a saved name wins");
     }
 
@@ -1411,7 +1449,7 @@ mod user_name_tests {
         for saved in [r#"{"author": "WordCraft User"}"#, r#"{"author": "  "}"#, r#"{"dark": true}"#] {
             let mut a = app();
             a.apply_prefs(serde_json::from_str(saved).unwrap());
-            use_system_user_name(&mut a, true, || Some("Ada Lovelace".into()));
+            use_system_user_name(&mut a, true, Some("Ada Lovelace".into()));
             assert_eq!(a.session.author, "Ada Lovelace", "{saved}");
             assert_eq!(a.prefs().author.as_deref(), Some("Ada Lovelace"), "saved from now on: {saved}");
         }
@@ -1422,21 +1460,17 @@ mod user_name_tests {
         // #4368: an empty saved name is the person's own choice, not a missing name.
         let mut a = app();
         a.apply_prefs(serde_json::from_str(r#"{"author": ""}"#).unwrap());
-        use_system_user_name(&mut a, true, || Some("Ada Lovelace".into()));
+        use_system_user_name(&mut a, true, Some("Ada Lovelace".into()));
         assert_eq!(a.session.author, "", "the cleared name stays cleared");
     }
 
     #[test]
-    fn a_run_without_preferences_never_asks_the_system() {
+    fn a_run_without_preferences_never_takes_the_name() {
         // Agents' and screenshot runs (`WORDCRAFT_NO_PREFS`, which `prefs::enabled` reads) keep
-        // the default, so what they save or show stays the same on every machine.
-        let mut asked = false;
+        // the default, so what they save or show stays the same on every machine, even if a
+        // worker had asked.
         let mut a = app();
-        use_system_user_name(&mut a, false, || {
-            asked = true;
-            Some("Ada Lovelace".into())
-        });
-        assert!(!asked, "no lookup at all");
+        use_system_user_name(&mut a, false, Some("Ada Lovelace".into()));
         assert_eq!(a.session.author, DEFAULT_AUTHOR);
         assert_eq!(a.prefs().author.as_deref(), Some(DEFAULT_AUTHOR), "and it is saved as the default");
     }
@@ -1445,7 +1479,7 @@ mod user_name_tests {
     fn no_usable_system_name_keeps_the_default() {
         for system in [None, Some(String::new()), Some(" \t\n".into()), Some("\u{0}\u{1b}".into())] {
             let mut a = app();
-            use_system_user_name(&mut a, true, || system.clone());
+            use_system_user_name(&mut a, true, system.clone());
             assert_eq!(a.session.author, DEFAULT_AUTHOR, "{system:?}");
         }
     }
