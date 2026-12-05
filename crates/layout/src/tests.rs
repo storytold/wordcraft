@@ -3975,6 +3975,40 @@ fn a_split_row_keeps_its_turned_text_in_the_part_on_the_page() {
     }
 }
 
+/// A floating picture in a split row's turned cell is split with the row like any cell's, not
+/// put back with the turned text: one anchored below the cut goes on with the continuation, once.
+/// It was put back in the part on the page, below that part's bottom, and in neither part.
+#[test]
+fn a_picture_in_a_split_turned_cell_goes_on_with_the_row() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    let mut d = turned_table(TextDirection::Up, "Side caption", None);
+    if let Some(Block::Table(t)) = d.body.get_mut(1).map(Arc::make_mut) {
+        t.rows[0].cells[0].blocks =
+            (1..=70).map(|i| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("entry {i}"), Default::default()))).collect();
+    }
+    let float = Float { wrap: Wrap::BehindText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 0.0, y: 800.0, ..Default::default() };
+    d.insert_object(&Pos { story: StoryRef::Body, path: Path(vec![1, 0, 1, 0]), off: 0 }, picture(20.0, 20.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2, "split from the first page");
+    let found: Vec<(usize, Rect)> = l
+        .pages
+        .iter()
+        .enumerate()
+        .flat_map(|(p, page)| {
+            page.items
+                .iter()
+                .filter_map(move |i| if let Placed::Object { rect, path, .. } = i { (path.0 == [1, 0, 1, 0]).then_some((p, *rect)) } else { None })
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "the picture once: {found:?}");
+    let (p, rect) = found[0];
+    assert_eq!(p, 1, "with the continuation: {rect:?}");
+    assert!(rect.bottom() <= l.pages[1].h, "on the page: {rect:?}");
+    // The caption is still put back in the part on the first page.
+    assert!(l.pages[0].items.iter().any(|it| matches!(it, Placed::Lines { path, .. } if path.0 == [1, 0, 1, 0])));
+}
+
 /// Turned cells in at-least rows nested in one another are laid out a bounded number of times
 /// (an earlier search for each one's line length multiplied the layouts per level, so a few
 /// nested levels took millions of layouts and opening the file hung).

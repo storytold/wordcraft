@@ -93,9 +93,11 @@ pub(crate) struct TurnedPart {
     top: f32,
     /// How far its lines reach across the cell.
     across: f32,
-    /// Its text's items in the row's `items`.
+    /// Its items in the row's `items`, and which of them stand upright (its floating objects and
+    /// their text, [`stands_upright`]): those are split with the row like any cell's.
     content: std::ops::Range<usize>,
-    /// Where they go back in the items of the part left on the page (counted before any turned
+    upright: Vec<bool>,
+    /// Where its turned text goes back in the items of the part left on the page (counted before any turned
     /// text is put back): where they were among their cell's, so they're drawn in the same order.
     at: usize,
 }
@@ -1268,6 +1270,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 // A cell merged with the rows below keeps its turned text whole; a merge's start
                 // that nothing continues is a cell of its own row.
                 if last_of_merge {
+                    let boxes = floating_box_stories(ctx, &cell_items);
                     turned_part = Some(TurnedPart {
                         part: ci,
                         ri,
@@ -1283,6 +1286,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                         top: tn.top,
                         across,
                         content: 0..0,
+                        upright: cell_items.iter().map(|it| stands_upright(it, &boxes)).collect(),
                         at: 0,
                     });
                 }
@@ -1410,6 +1414,9 @@ pub(crate) fn lay_turned_in_part(ctx: &mut Ctx, story: StoryRef, t: &Table, path
         let (mut items, across, at) =
             relay_turned(ctx, (story, &cell.blocks, &cpath, text.as_ref(), depth), (tp.turn, cw, len), tp.valign, off, &tp.snap);
         turn_onto_row(ctx, &mut items, tp.turn, (tp.x, tp.w, tp.margins), tp.valign, (across, at), (tp.top, len));
+        // Its floating objects stayed with the row's other items, split like them.
+        let boxes = floating_box_stories(ctx, &items);
+        items.retain(|it| !stands_upright(it, &boxes));
         let at = tp.at.saturating_add(added).min(part.items.len());
         added += items.len();
         part.items.splice(at..at, items);
@@ -1768,10 +1775,13 @@ fn without_turned_text(row: &RowLayout, cells: &mut CellItems<'_>) -> Vec<Option
         let start = tp.content.start.saturating_sub(c.items.start).min(items.len());
         let end = tp.content.end.saturating_sub(c.items.start).min(items.len());
         if start < end {
-            items.to_mut().drain(start..end);
+            // Only its turned text: its upright objects are split with the row.
+            let kept = |k: usize| k < start || k >= end || tp.upright.get(k - start).copied().unwrap_or(false);
+            *items = items.iter().enumerate().filter(|(k, _)| kept(*k)).map(|(_, it)| it.clone()).collect();
         }
+        // After the upright objects that came before it (pictures behind the text go first).
         if let Some(a) = at.get_mut(tp.part) {
-            *a = Some(start);
+            *a = Some(start + tp.upright.iter().take_while(|u| **u).count().min(end.saturating_sub(start)));
         }
     }
     at
