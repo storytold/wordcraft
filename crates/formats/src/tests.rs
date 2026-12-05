@@ -1418,3 +1418,26 @@ fn odt_list_item_later_paragraphs_stay_in_the_item() {
     assert!(one < still && still < two, "{html}");
     assert!(html[one..still].matches("</li>").count() == 0, "later paragraph left item 1: {html}");
 }
+
+/// A package whose first paragraph holds an attribute and an element WordCraft has no place for.
+fn odt_with_extension_markup(para: &str) -> Vec<u8> {
+    let ns = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:ext="urn:example:extension" office:version="1.3""#;
+    let content = format!(
+        r#"<office:document-content {ns}><office:automatic-styles><style:style style:name="P1" style:family="paragraph"><style:paragraph-properties fo:margin-left="0.5in"/></style:style><style:style style:name="T1" style:family="text"><style:text-properties fo:font-style="italic"/></style:style></office:automatic-styles><office:body><office:text>{para}<text:p>Closing line.</text:p></office:text></office:body></office:document-content>"#
+    );
+    let mut z = craft_odf::PackageWriter::new("application/vnd.oasis.opendocument.text");
+    z.file("content.xml", "text/xml", content.as_bytes());
+    z.finish().unwrap()
+}
+
+#[test]
+fn an_odt_paragraph_nobody_edited_is_saved_as_it_was_read() {
+    // What the model has no place for (an attribute and an element of another namespace) is in the
+    // saved paragraph only if the markup kept when the file was read reaches the writer.
+    let para = r#"<text:p text:style-name="P1" ext:weight="3">Alpha <text:span text:style-name="T1">beta</text:span><ext:marker ext:level="2"/> gamma.</text:p>"#;
+    let doc = crate::odt::import(&odt_with_extension_markup(para)).unwrap();
+    let saved = crate::odt::export(&doc).unwrap();
+    let content = craft_odf::Package::open(&saved, &craft_odf::Limits::default()).unwrap().read("content.xml").unwrap().unwrap();
+    let content = String::from_utf8(content).unwrap();
+    assert!(content.contains(para), "{content}");
+}
