@@ -3775,14 +3775,14 @@ fn select_all_keeps_the_whole_story_when_it_ends_in_a_table() {
     run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
     run(&mut s, "text.insert", json!({"text": "A1"}));
     s.doc.body.pop();
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "select.all", json!({}));
+    run(&mut s, "select.all", json!({"whole": false}));
+    run(&mut s, "select.all", json!({"whole": false}));
+    run(&mut s, "select.all", json!({"whole": false}));
+    run(&mut s, "select.all", json!({"whole": false}));
     let whole = (s.doc.start_of(StoryRef::Body), s.doc.end_of(StoryRef::Body));
     assert!(s.doc.end_of(StoryRef::Body).path.cell().is_some());
     assert_eq!(s.sel.ordered(), whole);
-    run(&mut s, "select.all", json!({}));
+    run(&mut s, "select.all", json!({"whole": false}));
     assert!(s.column.is_none());
     assert_eq!(s.sel.ordered(), whole);
 }
@@ -5231,6 +5231,132 @@ fn horizontal_caret_skips_hidden_tracked_deletions() {
     s.sel = crate::Selection::caret(far_end);
     run(&mut s, "caret.left", json!({}));
     assert_eq!(s.sel.focus, Pos::body(0, "Aé🧪ZU".len()), "Left also skips the later deletion");
+}
+
+#[test]
+fn word_caret_skips_hidden_tracked_deletions() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "one two three"}));
+    let two_start = Pos::body(0, "one ".len());
+    let two_mid = Pos::body(0, "one tw".len());
+    let three_start = Pos::body(0, "one two ".len());
+    let end = Pos::body(0, "one two three".len());
+    // Keep the deleted word split across two formatting runs.
+    s.doc.format_range(&two_start, &two_mid, &|c| c.bold = Some(true)).unwrap();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "two "}));
+    run(&mut s, "text.delete", json!({}));
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, two_start, "visible markup still stops at the deleted word");
+
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({"extend": true}));
+    assert_eq!(s.sel.anchor, Pos::body(0, 0));
+    assert_eq!(s.sel.focus, three_start, "Ctrl+Right skips the hidden deleted word in one press");
+
+    s.sel = crate::Selection::caret(two_start.clone());
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, end, "Ctrl+Right from the hidden start moves across the next visible word");
+
+    s.sel = crate::Selection::caret(end.clone());
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, three_start);
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0), "Ctrl+Left skips the hidden deleted word in one press");
+
+    s.sel = crate::Selection::caret(two_start);
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0));
+
+    // A deleted space between two visible word fragments joins them into one visible word.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "foot ball next"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": " "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    let next_start = Pos::body(0, "foot ball ".len());
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, next_start, "Ctrl+Right crosses a hidden deleted space inside a word");
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0), "Ctrl+Left crosses back over the joined word");
+
+    // Trailing and leading hidden deletions step to the neighbouring paragraph once no visible text remains.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "alpha beta\ngamma delta"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "beta"}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.text", json!({"text": "gamma "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "alpha ".len()));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, 0), "Ctrl+Right before a trailing deletion crosses to the next paragraph");
+
+    s.sel = crate::Selection::caret(Pos::body(1, "gamma delta".len()));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, "gamma ".len()));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "alpha beta".len()), "Ctrl+Left after a leading deletion crosses to the previous paragraph");
+
+    // Multi-run paragraph with separately formatted words, a far-away deletion, and adjacent deleted runs.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "alpha beta gamma delta epsilon zeta"}));
+    for word in ["alpha", "gamma", "epsilon"] {
+        run(&mut s, "select.text", json!({"text": word}));
+        run(&mut s, "format.bold", json!({}));
+    }
+    let beta_mid = Pos::body(0, "alpha be".len());
+    let gamma_start = Pos::body(0, "alpha beta ".len());
+    s.doc.format_range(&Pos::body(0, "alpha ".len()), &beta_mid, &|c| c.italic = Some(true)).unwrap();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "beta "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.text", json!({"text": "epsilon "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    let expected_right = [
+        Pos::body(0, "alpha beta ".len()),
+        Pos::body(0, "alpha beta gamma ".len()),
+        Pos::body(0, "alpha beta gamma delta epsilon ".len()),
+        Pos::body(0, "alpha beta gamma delta epsilon zeta".len()),
+    ];
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    for expected in &expected_right {
+        run(&mut s, "caret.wordRight", json!({}));
+        assert_eq!(s.sel.focus, *expected, "Ctrl+Right keeps the same visible word stops across formatted runs and far-away/adjacent deletions");
+    }
+
+    let expected_left =
+        [Pos::body(0, "alpha beta gamma delta epsilon ".len()), Pos::body(0, "alpha beta gamma ".len()), gamma_start, Pos::body(0, 0)];
+    for expected in &expected_left {
+        run(&mut s, "caret.wordLeft", json!({}));
+        assert_eq!(s.sel.focus, *expected, "Ctrl+Left keeps the same visible word stops across formatted runs and far-away/adjacent deletions");
+    }
+
+    // Word boundaries at paragraph edges preserve step_to_neighbor (do not skip a wholly deleted neighbor paragraph).
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "AB\nCD\nEF"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 1), "focus": Pos::body(2, 1)}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    s.sel = crate::Selection::caret(Pos::body(0, 1));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, 0), "Ctrl+Right at paragraph edge uses step_to_neighbor(skip_deleted=false)");
+    s.sel = crate::Selection::caret(Pos::body(2, 1));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, "CD".len()), "Ctrl+Left at paragraph edge uses step_to_neighbor(skip_deleted=false)");
 }
 
 #[test]
@@ -15788,6 +15914,56 @@ fn page_down_extends_a_selection_that_ends_in_collapsed_outline_text() {
     assert_eq!(s.sel.anchor, anchor, "the anchor stays");
     assert!(s.sel.focus.path.0[0] > 6, "Page Down extends the selection a page on: {:?}", s.sel.focus);
     assert!(s.layout().caret(&s.sel.focus).is_some(), "to a place the outline shows");
+}
+
+/// #3300: Replace All, as in Word, replaces in the main text, headers, footers, footnotes,
+/// endnotes and text boxes, wherever the caret is. Comments keep their words.
+#[test]
+fn replace_all_replaces_in_every_story() {
+    use wordcraft_doc::{CharProps, Paragraph, PartKind, StoryRef, para_block};
+    let story_text = |t: &Session, story: StoryRef| {
+        let first = wordcraft_doc::Pos::new(story, wordcraft_doc::Path::top(0), 0);
+        if story == StoryRef::Body { t.doc.plain_text(story) } else { t.doc.para_at(&first).map(|p| p.text.clone()).unwrap_or_default() }
+    };
+    let build = || {
+        let mut t = s();
+        run(&mut t, "document.setText", json!({"text": "Body: [NAME] and [NAME]."}));
+        // A text box the body shows (one nothing shows is pruned with the next command).
+        let boxed = run(&mut t, "insert.textBox", json!({"text": "Text box: [NAME]"}))["story"].as_u64().unwrap() as u32;
+        let mut add = |kind, text: &str| t.doc.add_part(kind, vec![para_block(Paragraph::with_text(text, CharProps::default()))]);
+        let ids = [
+            add(PartKind::Header, "Header: [NAME]"),
+            add(PartKind::Footer, "Footer: [NAME]"),
+            add(PartKind::Footnote, " Footnote: [NAME]"),
+            add(PartKind::Endnote, " Endnote: [NAME]"),
+            boxed,
+            add(PartKind::Comment, "Comment: [NAME]"),
+        ];
+        (t, ids)
+    };
+    let (mut t, ids) = build();
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 7, "{r}");
+    assert_eq!(story_text(&t, StoryRef::Body), "Body: Jane and Jane.");
+    let texts: Vec<String> = ids.iter().map(|id| story_text(&t, StoryRef::Part(*id))).collect();
+    assert_eq!(texts, ["Header: Jane", "Footer: Jane", " Footnote: Jane", " Endnote: Jane", "Text box: Jane", "Comment: [NAME]"]);
+    // One undo step brings every story back.
+    run(&mut t, "edit.undo", json!({}));
+    assert_eq!(story_text(&t, StoryRef::Body), "Body: [NAME] and [NAME].");
+    assert_eq!(story_text(&t, StoryRef::Part(ids[0])), "Header: [NAME]");
+    assert_eq!(story_text(&t, StoryRef::Part(ids[2])), " Footnote: [NAME]");
+    // From the caret in a footnote the body is replaced too.
+    let (mut t, ids) = build();
+    t.sel = crate::session::Selection::caret(wordcraft_doc::Pos::new(StoryRef::Part(ids[2]), wordcraft_doc::Path::top(0), 0));
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 7, "{r}");
+    assert_eq!(story_text(&t, StoryRef::Body), "Body: Jane and Jane.");
+    // Under Track Changes the replacements are revisions in every story, and nothing breaks.
+    let (mut t, ids) = build();
+    run(&mut t, "review.trackChanges", json!({"enabled": true}));
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 7, "{r}");
+    assert!(story_text(&t, StoryRef::Part(ids[0])).contains("Jane"));
 }
 
 #[test]

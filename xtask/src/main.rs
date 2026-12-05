@@ -163,6 +163,10 @@ fn wasm_test_set(set: &[String]) -> Vec<String> {
     set.iter().filter(|pkg| !WASM_TEST_EXCLUDED.contains(&layers::short_name(pkg))).cloned().collect()
 }
 
+fn wasm_summary(set: &[String], test_set: &[String]) -> String {
+    format!("wasm32-unknown-unknown check: ok ({} crates, {} test crates: {})", set.len(), test_set.len(), test_set.join(", "))
+}
+
 /// Checks the wasm-safe crates for `wasm32-unknown-unknown` (first all library
 /// targets together so features unify across the set, then `--tests` for the
 /// subset whose test targets compile on wasm32). `--keep-going` still reports
@@ -187,7 +191,7 @@ fn cmd_wasm() -> Result<(), String> {
         }
         run(t, &format!("cargo check --target wasm32-unknown-unknown --tests --keep-going -p {}", test_set.join(" -p ")))?;
     }
-    println!("\nwasm32-unknown-unknown check: ok ({} crates, {} test crates: {})", set.len(), test_set.len(), test_set.join(", "));
+    println!("\n{}", wasm_summary(&set, &test_set));
     Ok(())
 }
 
@@ -325,4 +329,17 @@ Tests that use a corpus skip cleanly when it is absent.
     let n = std::fs::read_dir(&dest).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "png")).count()).unwrap_or(0);
     println!("PngSuite: {n} PNG files in {}", dest.display());
     if n == 0 { Err("no PNG files extracted".into()) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_summary_lists_only_crates_with_checked_test_targets() {
+        let set = vec!["wordcraft-geom".to_string(), "wordcraft-doc".to_string(), "wordcraft-layout".to_string(), "wordcraft-ui-egui".to_string()];
+        let test_set = wasm_test_set(&set);
+        assert_eq!(test_set, vec!["wordcraft-geom", "wordcraft-layout"]);
+        assert_eq!(wasm_summary(&set, &test_set), "wasm32-unknown-unknown check: ok (4 crates, 2 test crates: wordcraft-geom, wordcraft-layout)");
+    }
 }

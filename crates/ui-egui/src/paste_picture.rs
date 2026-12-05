@@ -220,6 +220,7 @@ mod tests {
         let html = format!(r#"<meta http-equiv="content-type" content="text/html; charset=utf-8"><img src="{url}" alt="A &amp; B">"#);
         let url_and_alt = format!("{url}\r\nA & B");
         let title = "Picture title";
+        let first_srcset_url = "https://example.test/picture-1x.png";
         let srcset_url = "https://example.test/picture-2x.png";
         let comma_srcset_url = "https://example.test/a,b.png";
         let offers = [
@@ -228,7 +229,10 @@ mod tests {
             (&url_and_alt, html.clone()),
             (title, format!(r#"<img src="{url}" title="{title}">"#)),
             (srcset_url, format!(r#"<img src="{url}" srcset="{srcset_url} 2x">"#)),
-            (comma_srcset_url, format!(r#"<img src="{url}" srcset="{comma_srcset_url} 2x">"#)),
+            (srcset_url, format!(r#"<img src="{url}" srcset="{first_srcset_url} 1x, {srcset_url} 2x">"#)),
+            (srcset_url, format!(r#"<img src="{url}" srcset="{first_srcset_url}, {srcset_url} 2x">"#)),
+            (srcset_url, format!(r#"<img src="{url}" srcset="{comma_srcset_url} 1x, {srcset_url} 2x">"#)),
+            (comma_srcset_url, format!(r#"<img src="{url}" srcset="{comma_srcset_url} 1x, {srcset_url} 2x">"#)),
         ];
         for (text, html) in offers {
             let mut app = app_holding(&[Flavor::text(text), Flavor::new(HTML, html.as_bytes().to_vec()), rgba8(4, 4, 200)]);
@@ -239,12 +243,17 @@ mod tests {
             assert_eq!(pictures(&mut app), 0);
         }
 
-        let false_match = "b.png";
-        let html = format!(r#"<img src="{url}" srcset="{comma_srcset_url} 2x">"#);
-        let mut app = app_holding(&[Flavor::text(false_match), Flavor::new(HTML, html.into_bytes()), rgba8(4, 4, 200)]);
-        app.run("edit.paste", json!({})).unwrap();
-        assert_eq!(pictures(&mut app), 0);
-        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), false_match);
+        let false_matches = [
+            ("b.png", format!(r#"<img src="{url}" srcset="{comma_srcset_url} 2x">"#)),
+            ("1x", format!(r#"<img src="{url}" srcset="{first_srcset_url} 1x, {srcset_url} 2x">"#)),
+            ("2x", format!(r#"<img src="{url}" srcset="{first_srcset_url} 1x, {srcset_url} 2x">"#)),
+        ];
+        for (false_match, html) in false_matches {
+            let mut app = app_holding(&[Flavor::text(false_match), Flavor::new(HTML, html.into_bytes()), rgba8(4, 4, 200)]);
+            app.run("edit.paste", json!({})).unwrap();
+            assert_eq!(pictures(&mut app), 0, "clipboard text {false_match:?}");
+            assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), false_match);
+        }
     }
 
     #[test]
