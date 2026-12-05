@@ -190,7 +190,7 @@ pub fn fit_size(w: f32, h: f32, keep: bool) -> (f32, f32) {
 /// Ctrl+click, #8832), one undo step. The selection is as it was afterwards.
 pub(super) fn each_picture(s: &mut Session, run: impl Fn(&mut Session) -> CmdResult) -> CmdResult {
     let picks = target_objects(s, |o| matches!(o, InlineObject::Image { .. }));
-    if picks.len() < 2 {
+    if picks.is_empty() || (picks.len() == 1 && selected(s).is_some_and(|(pos, _)| pos == picks[0].0)) {
         return run(s);
     }
     let (sel, also) = (s.sel.clone(), s.also_selected.clone());

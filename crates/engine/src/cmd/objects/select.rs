@@ -1,10 +1,7 @@
 use super::{CmdError, CmdResult, Float, GraphicKind, InlineObject, Pos, Selection, Session, Spin, StoryRef, Value, Wrap, json, p};
 
 pub(super) fn has_picture(s: &Session) -> Option<&'static str> {
-    match selected(s) {
-        Some((_, InlineObject::Image { .. })) => None,
-        _ => Some("select a picture first"),
-    }
+    if target_objects(s, |o| matches!(o, InlineObject::Image { .. })).is_empty() { Some("select a picture first") } else { None }
 }
 
 /// Guard returning `None` when a picture, shape, or active text box is selected.

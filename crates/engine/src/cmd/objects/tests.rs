@@ -2267,3 +2267,34 @@ fn shape_size_and_rotation_only_affect_shapes_in_mixed_selection() {
     assert_eq!(objs2[1].1.frame().unwrap().0, 180.0);
     assert_eq!(objs2[2].1.frame().unwrap().0, 180.0);
 }
+
+#[test]
+fn picture_format_commands_stay_enabled_when_shape_is_selected_first() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 60.0})).unwrap();
+    let data = super::super::insert::base64_encode(&png(12, 12));
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+
+    // Shape clicked first, then one picture added.
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "width": 3})).unwrap();
+    assert!(matches!(
+        &all_objects(&s)[1].1,
+        InlineObject::Image { media, .. } if s.picture_looks.get(media).is_some_and(|l| l.border.is_some())
+    ));
+
+    // Shape clicked first, then two pictures added.
+    s.run("select.addObject", &json!({"index": 2})).unwrap();
+    s.run("picture.style", &json!({"style": "rounded"})).unwrap();
+    let objs = all_objects(&s);
+    for idx in [1, 2] {
+        assert!(
+            matches!(&objs[idx].1, InlineObject::Image { media, .. } if s.picture_looks.get(media).is_some_and(|l| l.style.as_deref() == Some("rounded"))),
+            "picture {idx} should get rounded style"
+        );
+    }
+}
