@@ -146,7 +146,17 @@ fn list_autoformat(s: &mut Session) -> Result<bool, CmdError> {
         return Ok(false);
     }
     let Some(prefix) = para.text.get(..f.off) else { return Ok(false) };
-    let kind = match prefix {
+    let Some(kind) = list_kind(prefix) else { return Ok(false) };
+    if !apply_list(s, f.story, &f.path, f.off, kind)? {
+        return Ok(false);
+    }
+    s.sel = Selection::caret(Pos { off: 0, ..f });
+    Ok(true)
+}
+
+/// The list a typed label ("* ", "1. "…) at the start of a paragraph starts.
+pub(super) fn list_kind(prefix: &str) -> Option<ListKind> {
+    Some(match prefix {
         "* " => ListKind::Bullet,
         "- " => ListKind::BulletChar('-'),
         // Arrow bullets (Word draws these from a symbol font; we use the Unicode arrows).
@@ -160,8 +170,31 @@ fn list_autoformat(s: &mut Session) -> Result<bool, CmdError> {
         "A. " => ListKind::UpperLetter,
         "i. " => ListKind::LowerRoman,
         "I. " => ListKind::Outline,
-        _ => return Ok(false),
-    };
+        _ => return None,
+    })
+}
+
+/// Make the paragraph at `path` a `kind` list item and delete its first `len` bytes (the label),
+/// when the AutoFormat option for bullets or numbering is on. Returns whether it did.
+pub(super) fn apply_list(s: &mut Session, story: StoryRef, path: &Path, len: usize, kind: ListKind) -> Result<bool, CmdError> {
+    if !make_list_item(s, story, path, kind)? {
+        return Ok(false);
+    }
+    s.doc.para_mut(story, path)?.delete(0, len)?;
+    Ok(true)
+}
+
+/// Make the paragraph at `path` a `kind` list item, leaving its text alone, when the AutoFormat
+/// option for bullets or numbering is on. Returns whether it did. AutoFormat Now removes the
+/// label itself, so that it can be a tracked deletion.
+pub(super) fn make_list_item(s: &mut Session, story: StoryRef, path: &Path, kind: ListKind) -> Result<bool, CmdError> {
+    let Some(para) = s.doc.para(story, path) else { return Ok(false) };
+    // A style-linked list (a heading-linked Multilevel List preset, #1793) numbers the paragraph
+    // without `props.numbering` itself being set: resolve it, so autoformat doesn't paper over an
+    // already-numbered heading with a fresh bullet.
+    if s.doc.styles.resolve_para(&para.props).numbering.is_some_and(|n| n.num != 0) {
+        return Ok(false);
+    }
     let ac = &s.prefs.autocorrect;
     if !(if kind.is_bullet() { ac.bullets } else { ac.numbering }) {
         return Ok(false);
@@ -173,14 +206,12 @@ fn list_autoformat(s: &mut Session) -> Result<bool, CmdError> {
         Some(n) => n,
         None => Arc::make_mut(&mut s.doc.numbering).try_add_list(kind)?,
     };
-    let para = s.doc.para_mut(f.story, &f.path)?;
-    para.delete(0, f.off)?;
+    let para = s.doc.para_mut(story, path)?;
     para.props.numbering = Some(NumRef { num, level: 0 });
     // A heading stays a heading (Word: "1. " in a Heading 1 gives a numbered Heading 1).
     if para.props.style.as_deref().is_none_or(|st| st == "Normal") {
         para.props.style = Some("ListParagraph".into());
     }
-    s.sel = Selection::caret(Pos { off: 0, ..f });
     Ok(true)
 }
 
