@@ -250,6 +250,26 @@ pub fn section_index_of_focus(s: &Session) -> usize {
     }
 }
 
+/// The caret's section, for the header and footer commands. In a header or footer it is the
+/// section of the caret's page when that page shows it: a section linked to the previous one
+/// shows that section's header, so the header alone names the earlier section (#3639).
+pub fn hf_section_of_focus(s: &mut Session) -> usize {
+    let wordcraft_doc::StoryRef::Part(id) = s.sel.focus.story else { return section_index_of_focus(s) };
+    let layout = s.layout();
+    match layout.pages.get(s.page_hint) {
+        Some(pg) if pg.header_story == Some(id) || pg.footer_story == Some(id) => pg.section,
+        _ => section_of_part(s, id),
+    }
+}
+
+/// The last body block of the caret's section ([`hf_section_of_focus`]), the block
+/// [`wordcraft_doc::Document::section_mut`] takes. In a header or footer the caret's block index
+/// counts that story's paragraphs, not the body's, so it would name another section (#3639).
+pub fn section_end_of_focus(s: &mut Session) -> usize {
+    let i = hf_section_of_focus(s);
+    s.doc.sections().get(i).map(|(end, _)| *end).unwrap_or(0)
+}
+
 pub fn sect(s: &Session) -> SectionProps {
     let i = section_index_of_focus(s);
     s.doc.sections().get(i).map(|(_, x)| (*x).clone()).unwrap_or_default()
@@ -500,20 +520,22 @@ fn margins(s: &mut Session, v: &Value) -> CmdResult {
             None => return Err(CmdError::Params(format!("unknown preset `{x}`"))),
         },
         None => {
+            // A negative margin given counts as zero; one left out keeps its value, so an exact
+            // (negative) top or bottom from the file stays exact when another side changes, as
+            // in Word.
             let c = sect(s);
+            let given = |k: &str| p::f32(v, k).map(|m| m.max(0.0));
             (
-                p::f32(v, "top").unwrap_or(c.margin_top),
-                p::f32(v, "bottom").unwrap_or(c.margin_bottom),
-                p::f32(v, "left").unwrap_or(c.margin_left),
-                p::f32(v, "right").unwrap_or(c.margin_right),
+                given("top").unwrap_or(c.margin_top),
+                given("bottom").unwrap_or(c.margin_bottom),
+                given("left").unwrap_or(c.margin_left.max(0.0)),
+                given("right").unwrap_or(c.margin_right.max(0.0)),
             )
         }
     };
-    // Negative margins count as zero before the fit check, so one can't offset another.
-    let (t, b, l, r) = (t.max(0.0), b.max(0.0), l.max(0.0), r.max(0.0));
     let gutter = p::f32(v, "gutter").map(|g| g.max(0.0));
     let cur = sect(s);
-    if !margins_fit((cur.page_w, cur.page_h), (t, b, l, r), gutter.unwrap_or(cur.gutter)) {
+    if !margins_fit((cur.page_w, cur.page_h), (t.abs(), b.abs(), l, r), gutter.unwrap_or(cur.gutter)) {
         return Err(CmdError::Params("margins leave no room for text".into()));
     }
     // A preset picks mirrored or not, as does `mirror` (Page Setup's Multiple pages); plain numbers
@@ -568,7 +590,7 @@ fn size(s: &mut Session, v: &Value) -> CmdResult {
         sections
             .iter()
             .find(|(e, _)| *e == block)
-            .is_none_or(|(_, x)| margins_fit(oriented(x), (x.margin_top, x.margin_bottom, x.margin_left, x.margin_right), x.gutter))
+            .is_none_or(|(_, x)| margins_fit(oriented(x), (x.margin_top.abs(), x.margin_bottom.abs(), x.margin_left, x.margin_right), x.gutter))
     };
     if !selected_section_ends(s).into_iter().all(fits) {
         return Err(CmdError::Params(MARGINS_DONT_FIT.into()));

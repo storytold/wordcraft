@@ -26,7 +26,8 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
 }
 
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
-/// the section break on it), `props` the paragraph's own formatting change.
+/// the section break on it), `props` the paragraph's own formatting change. If the next
+/// paragraph moves into this path, return how many bytes of this paragraph precede it.
 fn resolve_para(
     s: &mut Session,
     story: StoryRef,
@@ -34,11 +35,11 @@ fn resolve_para(
     (from, to): (usize, usize),
     (mark, props): (bool, bool),
     accept: bool,
-) -> Result<(), CmdError> {
+) -> Result<Option<usize>, CmdError> {
     let para = s.doc.para_mut(story, path)?;
     resolve_runs(para, from, to, props, accept)?;
     if !mark {
-        return Ok(());
+        return Ok(None);
     }
     if para.mark.fmt_change.is_some() || para.section.as_ref().is_some_and(|x| x.fmt_change.is_some()) {
         fmt_revisions::resolve_char(&mut para.mark, accept);
@@ -49,14 +50,16 @@ fn resolve_para(
     }
     let (ins, del) = (para.mark.ins, para.mark.del);
     if ins.is_none() && del.is_none() {
-        return Ok(());
+        return Ok(None);
     }
+    let prefix_len = para.len();
     // An inserted paragraph mark that is rejected, or a deleted one that is accepted, goes away:
     // the next paragraph joins this one (the split is undone). A paragraph left empty goes away
-    // whole, so the next one keeps its own style and numbering, as in Word. The mark at the end
-    // of a story or cell can't go, so it just stops being a revision. An empty paragraph whose
-    // mark carries a section break goes whole too: its section joins the following one, as when
-    // the break is deleted (#5667). Joining instead gave the next paragraph its properties.
+    // whole, so the next one keeps its own style and numbering, as in Word. The end mark of a
+    // story or cell has no follower to join here; `resolve_all` removes the whole paragraph
+    // instead when one is left over (see `remove_trailing_para`). An empty paragraph whose mark
+    // carries a section break goes whole too: its section joins the following one, as when the
+    // break is deleted (#5667). Joining instead gave the next paragraph its properties.
     if (del.is_some() && accept) || (ins.is_some() && !accept) {
         let sectioned = story == StoryRef::Body
             && path.0.len() == 1
@@ -65,15 +68,35 @@ fn resolve_para(
         if sectioned {
             s.doc.remove_section_break(path.last());
         }
-        if crate::cmd::remove_empty_para(s, story, path)? || crate::cmd::join_next_para(s, story, path)? {
-            return Ok(());
+        if crate::cmd::remove_empty_para(s, story, path)? {
+            return Ok(Some(0));
+        }
+        if crate::cmd::join_next_para(s, story, path)? {
+            return Ok(Some(prefix_len));
         }
     }
     let para = s.doc.para_mut(story, path)?;
     para.mark.ins = None;
     para.mark.del = None;
     para.touch();
-    Ok(())
+    Ok(None)
+}
+
+/// Remove the whole paragraph at `path` when a whole-paragraph revision on its mark resolved to
+/// removal and it is the last paragraph in its container and carries no section break: it goes
+/// away, as long as the container keeps another paragraph (a story or cell must never end up
+/// with none). `false`, changing nothing, otherwise.
+fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
+    let Some(p) = s.doc.para(story, path) else { return Ok(false) };
+    if !p.is_empty() || p.section.is_some() {
+        return Ok(false);
+    }
+    let Some(container) = s.doc.container(story, path) else { return Ok(false) };
+    if container.iter().filter(|b| b.as_para().is_some()).count() <= 1 {
+        return Ok(false);
+    }
+    s.doc.remove_block(story, path)?;
+    Ok(true)
 }
 
 /// Accept or reject the changes of the table cell `path` is in: the table's, its row's and the
@@ -241,12 +264,73 @@ fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, accept: bool) -> Res
     Ok(())
 }
 
+/// Byte offset after resolving the runs in the endpoint's original paragraph.
+fn resolved_offset(s: &Session, end: &Pos, accept: bool) -> usize {
+    let Some(para) = s.doc.para_at(end) else { return end.off };
+    let removed: usize = para
+        .run_ranges()
+        .filter(|(_, c)| if accept { c.del.is_some() } else { c.ins.is_some() })
+        .map(|(range, _)| end.off.min(range.end).saturating_sub(range.start))
+        .sum();
+    end.off - removed
+}
+
+/// The next paragraph has moved into `path` (empty removal) or been appended to its surviving
+/// prefix (join). Later siblings, including a table containing an endpoint, shift one block back.
+fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, prefix_len: usize, offsets: &mut [usize; 2]) {
+    let depth = path.parent().len();
+    for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(offsets) {
+        if end.story != story || !end.path.0.starts_with(path.parent()) {
+            continue;
+        }
+        let Some(&block) = end.path.0.get(depth) else { continue };
+        if block as usize > path.last() {
+            let mut dest = end.path.clone();
+            dest.0[depth] -= 1;
+            // An endpoint in a terminal paragraph removed earlier still uses terminal clamping.
+            if s.doc.para(story, &dest).is_none() {
+                continue;
+            }
+            if &dest == path {
+                *offset = offset.saturating_add(prefix_len);
+            }
+            end.path = dest;
+        } else if &end.path == path {
+            *offset = (*offset).min(prefix_len);
+        } else {
+            continue;
+        }
+        end.off = *offset;
+    }
+}
+
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
+    let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, accept));
+    s.sel.anchor.off = offsets[0];
+    s.sel.focus.off = offsets[1];
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
+            // A whole-paragraph mark that resolves to removal at the end of its container takes
+            // the paragraph with it (there is no follower for `resolve_para` to join). A paragraph
+            // followed by a table is not the end: removing it could make two tables adjacent.
+            let is_last = s.doc.block(st, &path.with_last(path.last().saturating_add(1))).is_none();
+            let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| (p.mark.del.is_some() && accept) || (p.mark.ins.is_some() && !accept));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            resolve_para(s, st, &path, (0, len), (true, true), accept)?;
+            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), accept)?;
+            if trailing && remove_trailing_para(s, st, &path)? {
+                // Selection ends in the removed paragraph go to the end of the one before it;
+                // keep that offset through any later remapping when earlier edits resolve.
+                for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
+                    if end.story == st && end.path == path {
+                        *end = s.doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
+                        *offset = end.off;
+                    }
+                }
+            }
+            if let Some(prefix_len) = prefix_len {
+                remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
+            }
         }
     }
     // Tables, rows, cells, sections and style definitions.
@@ -267,9 +351,562 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             resolve_loose_blocks(blocks, accept)?;
         }
     }
-    s.doc.revisions.clear();
+    // Keep revision entries still referenced by surviving stories or metadata (e.g., Ruby or
+    // content-control run properties) and compact/remap the table; clear it directly when none
+    // survive.
+    retain_referenced_revisions(&mut s.doc);
     s.clamp_selection();
     sel_result(s)
+}
+
+fn lookup_rev(idx: u32, remap: &[Option<u32>]) -> Option<u32> {
+    remap.get(idx as usize).copied().flatten()
+}
+
+fn remap_opt_rev(slot: &mut Option<u32>, remap: &[Option<u32>]) -> bool {
+    let Some(old) = *slot else { return false };
+    let next = lookup_rev(old, remap);
+    if next != *slot {
+        *slot = next;
+        true
+    } else {
+        false
+    }
+}
+
+fn step_prop_change<'a, T>(
+    slot: &'a mut Option<Box<wordcraft_doc::props::PropChange<T>>>,
+    remap: &[Option<u32>],
+    changed: &mut bool,
+) -> Option<&'a mut T> {
+    let old = slot.as_ref()?.rev;
+    let Some(new) = lookup_rev(old, remap) else {
+        *slot = None;
+        *changed = true;
+        return None;
+    };
+    let ch = slot.as_deref_mut()?;
+    if ch.rev != new {
+        ch.rev = new;
+        *changed = true;
+    }
+    Some(&mut ch.old)
+}
+
+fn collect_char(mut c: &wordcraft_doc::CharProps, f: &mut impl FnMut(u32) -> bool) {
+    loop {
+        if let Some(i) = c.ins {
+            f(i);
+        }
+        if let Some(i) = c.del {
+            f(i);
+        }
+        let Some(ch) = c.fmt_change.as_deref() else { break };
+        if !f(ch.rev) {
+            break;
+        }
+        c = &ch.old;
+    }
+}
+
+fn remap_char(mut c: &mut wordcraft_doc::CharProps, remap: &[Option<u32>]) -> bool {
+    let mut changed = false;
+    loop {
+        changed |= remap_opt_rev(&mut c.ins, remap);
+        changed |= remap_opt_rev(&mut c.del, remap);
+        let Some(old) = step_prop_change(&mut c.fmt_change, remap, &mut changed) else { break };
+        c = old;
+    }
+    changed
+}
+
+fn collect_para_props(mut p: &wordcraft_doc::ParaProps, f: &mut impl FnMut(u32) -> bool) {
+    loop {
+        if let Some(nc) = p.num_change.as_deref() {
+            f(nc.rev);
+        }
+        let Some(ch) = p.fmt_change.as_deref() else { break };
+        if !f(ch.rev) {
+            break;
+        }
+        p = &ch.old;
+    }
+}
+
+fn remap_para_props(mut p: &mut wordcraft_doc::ParaProps, remap: &[Option<u32>]) -> bool {
+    let mut changed = false;
+    loop {
+        if let Some(old) = p.num_change.as_deref().map(|nc| nc.rev) {
+            match lookup_rev(old, remap) {
+                Some(new) => {
+                    if let Some(nc) = p.num_change.as_deref_mut()
+                        && nc.rev != new
+                    {
+                        nc.rev = new;
+                        changed = true;
+                    }
+                }
+                None => {
+                    p.num_change = None;
+                    changed = true;
+                }
+            }
+        }
+        let Some(old) = step_prop_change(&mut p.fmt_change, remap, &mut changed) else { break };
+        p = old;
+    }
+    changed
+}
+
+fn collect_section(mut s: &wordcraft_doc::SectionProps, f: &mut impl FnMut(u32) -> bool) {
+    while let Some(ch) = s.fmt_change.as_deref() {
+        if !f(ch.rev) {
+            break;
+        }
+        s = &ch.old;
+    }
+}
+
+fn remap_section(mut s: &mut wordcraft_doc::SectionProps, remap: &[Option<u32>]) -> bool {
+    let mut changed = false;
+    while let Some(old) = step_prop_change(&mut s.fmt_change, remap, &mut changed) {
+        s = old;
+    }
+    changed
+}
+
+fn collect_table_props(mut t: &wordcraft_doc::props::TableProps, f: &mut impl FnMut(u32) -> bool) {
+    while let Some(ch) = t.fmt_change.as_deref() {
+        if !f(ch.rev) {
+            break;
+        }
+        t = &ch.old;
+    }
+}
+
+fn remap_table_props(mut t: &mut wordcraft_doc::props::TableProps, remap: &[Option<u32>]) -> bool {
+    let mut changed = false;
+    while let Some(old) = step_prop_change(&mut t.fmt_change, remap, &mut changed) {
+        t = old;
+    }
+    changed
+}
+
+fn collect_row_props(mut r: &wordcraft_doc::props::RowProps, f: &mut impl FnMut(u32) -> bool) {
+    loop {
+        if let Some(ex) = r.exceptions.as_deref() {
+            collect_table_props(ex, f);
+        }
+        let Some(ch) = r.fmt_change.as_deref() else { break };
+        if !f(ch.rev) {
+            break;
+        }
+        r = &ch.old;
+    }
+}
+
+fn remap_row_props(mut r: &mut wordcraft_doc::props::RowProps, remap: &[Option<u32>]) -> bool {
+    let mut changed = false;
+    loop {
+        if let Some(ex) = r.exceptions.as_deref_mut() {
+            changed |= remap_table_props(ex, remap);
+        }
+        let Some(old) = step_prop_change(&mut r.fmt_change, remap, &mut changed) else { break };
+        r = old;
+    }
+    changed
+}
+
+fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMut(u32) -> bool) {
+    while let Some(ch) = c.fmt_change.as_deref() {
+        if !f(ch.rev) {
+            break;
+        }
+        c = &ch.old;
+    }
+}
+
+fn remap_cell_props(mut c: &mut wordcraft_doc::props::CellProps, remap: &[Option<u32>]) -> bool {
+    let mut changed = false;
+    while let Some(old) = step_prop_change(&mut c.fmt_change, remap, &mut changed) {
+        c = old;
+    }
+    changed
+}
+
+fn collect_leaf_object(obj: &InlineObject, f: &mut impl FnMut(u32) -> bool) {
+    match obj {
+        InlineObject::Ruby { props, .. } => collect_char(props, f),
+        InlineObject::ControlStart { control } => {
+            if let Some(rp) = &control.run_props {
+                collect_char(rp, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_object(obj: &InlineObject, f: &mut impl FnMut(u32) -> bool) {
+    let InlineObject::Group { children, .. } = obj else {
+        collect_leaf_object(obj, f);
+        return;
+    };
+    let mut stack = Vec::new();
+    let mut cur = children.as_slice();
+    loop {
+        for ch in cur {
+            match &ch.obj {
+                InlineObject::Group { children: inner, .. } => {
+                    if !inner.is_empty() {
+                        stack.push(inner.as_slice());
+                    }
+                }
+                other => collect_leaf_object(other, f),
+            }
+        }
+        let Some(next) = stack.pop() else { break };
+        cur = next;
+    }
+}
+
+fn remap_leaf_object(obj: &mut InlineObject, remap: &[Option<u32>]) -> bool {
+    match obj {
+        InlineObject::Ruby { props, .. } => remap_char(props, remap),
+        InlineObject::ControlStart { control } => control.run_props.as_mut().is_some_and(|rp| remap_char(rp, remap)),
+        _ => false,
+    }
+}
+
+fn remap_object(obj: &mut InlineObject, remap: &[Option<u32>]) -> bool {
+    let InlineObject::Group { children, .. } = obj else {
+        return remap_leaf_object(obj, remap);
+    };
+    let mut changed = false;
+    let mut stack = Vec::new();
+    let mut cur = children.as_mut_slice();
+    loop {
+        for ch in cur {
+            match &mut ch.obj {
+                InlineObject::Group { children: inner, .. } => {
+                    if !inner.is_empty() {
+                        stack.push(inner.as_mut_slice());
+                    }
+                }
+                other => changed |= remap_leaf_object(other, remap),
+            }
+        }
+        let Some(next) = stack.pop() else { break };
+        cur = next;
+    }
+    changed
+}
+
+fn collect_controls(wrap: &wordcraft_doc::ControlWrap, f: &mut impl FnMut(u32) -> bool) {
+    for c in &wrap.open {
+        if let Some(rp) = &c.run_props {
+            collect_char(rp, f);
+        }
+    }
+}
+
+fn remap_controls(wrap: &mut wordcraft_doc::ControlWrap, remap: &[Option<u32>]) -> bool {
+    let mut changed = false;
+    for c in &mut wrap.open {
+        if let Some(rp) = &mut c.run_props {
+            changed |= remap_char(rp, remap);
+        }
+    }
+    changed
+}
+
+fn collect_para(p: &Paragraph, f: &mut impl FnMut(u32) -> bool) {
+    collect_para_props(&p.props, f);
+    for r in &p.runs {
+        collect_char(&r.props, f);
+    }
+    collect_char(&p.mark, f);
+    if let Some(sec) = p.section.as_deref() {
+        collect_section(sec, f);
+    }
+    for obj in &p.objects {
+        collect_object(obj, f);
+    }
+}
+
+fn collect_table(table: &wordcraft_doc::table::Table, f: &mut impl FnMut(u32) -> bool) {
+    let mut stack = Vec::new();
+    let mut cur = table;
+    loop {
+        collect_table_props(&cur.props, f);
+        collect_controls(&cur.controls, f);
+        for row in &cur.rows {
+            collect_row_props(&row.props, f);
+            collect_controls(&row.controls, f);
+            for cell in &row.cells {
+                collect_cell_props(&cell.props, f);
+                collect_controls(&cell.controls, f);
+                for b in &cell.blocks {
+                    match b.as_ref() {
+                        wordcraft_doc::Block::Para(p) => collect_para(p, f),
+                        wordcraft_doc::Block::Table(nested) => stack.push(nested),
+                    }
+                }
+            }
+        }
+        let Some(next) = stack.pop() else { break };
+        cur = next;
+    }
+}
+
+fn collect_block(block: &wordcraft_doc::Block, f: &mut impl FnMut(u32) -> bool) {
+    match block {
+        wordcraft_doc::Block::Para(p) => collect_para(p, f),
+        wordcraft_doc::Block::Table(t) => collect_table(t, f),
+    }
+}
+
+fn collect_blocks(blocks: &wordcraft_doc::Blocks, f: &mut impl FnMut(u32) -> bool) {
+    for b in blocks {
+        collect_block(b, f);
+    }
+}
+
+fn block_needs_rewrite(block: &wordcraft_doc::Block, remap: &[Option<u32>]) -> bool {
+    let mut needs = false;
+    collect_block(block, &mut |idx| {
+        let next = lookup_rev(idx, remap);
+        if next != Some(idx) {
+            needs = true;
+        }
+        next.is_some()
+    });
+    needs
+}
+
+fn remap_blocks(blocks: &mut wordcraft_doc::Blocks, remap: &[Option<u32>]) {
+    let mut stack: Vec<&mut std::sync::Arc<wordcraft_doc::Block>> = blocks.iter_mut().collect();
+    while let Some(arc_b) = stack.pop() {
+        if !block_needs_rewrite(arc_b, remap) {
+            continue;
+        }
+        match std::sync::Arc::make_mut(arc_b) {
+            wordcraft_doc::Block::Para(p) => {
+                let mut changed = remap_para_props(&mut p.props, remap);
+                for r in &mut p.runs {
+                    changed |= remap_char(&mut r.props, remap);
+                }
+                changed |= remap_char(&mut p.mark, remap);
+                if let Some(sec) = p.section.as_deref_mut() {
+                    changed |= remap_section(sec, remap);
+                }
+                for obj in &mut p.objects {
+                    changed |= remap_object(obj, remap);
+                }
+                if changed {
+                    p.touch();
+                }
+            }
+            wordcraft_doc::Block::Table(t) => {
+                remap_table_props(&mut t.props, remap);
+                remap_controls(&mut t.controls, remap);
+                for row in &mut t.rows {
+                    remap_row_props(&mut row.props, remap);
+                    remap_controls(&mut row.controls, remap);
+                    for cell in &mut row.cells {
+                        remap_cell_props(&mut cell.props, remap);
+                        remap_controls(&mut cell.controls, remap);
+                        stack.extend(cell.blocks.iter_mut());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_styles(styles: &wordcraft_doc::styles::StyleSheet, f: &mut impl FnMut(u32) -> bool) {
+    collect_char(&styles.default_chr, f);
+    collect_para_props(&styles.default_para, f);
+    for st in &styles.styles {
+        collect_para_props(&st.para, f);
+        collect_char(&st.chr, f);
+        if let Some(ch) = st.para_change.as_deref()
+            && f(ch.rev)
+        {
+            collect_para_props(&ch.old, f);
+        }
+        if let Some(ch) = st.chr_change.as_deref()
+            && f(ch.rev)
+        {
+            collect_char(&ch.old, f);
+        }
+        if let Some(tbl) = &st.table {
+            for c in [&tbl.header_chr, &tbl.band_chr, &tbl.first_col_chr, &tbl.total_chr, &tbl.last_col_chr, &tbl.col_band_chr] {
+                collect_char(c, f);
+            }
+            for pf in tbl.regions.values() {
+                collect_char(&pf.chr, f);
+            }
+        }
+    }
+}
+
+fn remap_styles(styles: &mut std::sync::Arc<wordcraft_doc::styles::StyleSheet>, remap: &[Option<u32>]) {
+    let mut needs = false;
+    collect_styles(styles, &mut |idx| {
+        let next = lookup_rev(idx, remap);
+        if next != Some(idx) {
+            needs = true;
+        }
+        next.is_some()
+    });
+    if !needs {
+        return;
+    }
+    let styles = std::sync::Arc::make_mut(styles);
+    remap_char(&mut styles.default_chr, remap);
+    remap_para_props(&mut styles.default_para, remap);
+    for st in &mut styles.styles {
+        remap_para_props(&mut st.para, remap);
+        remap_char(&mut st.chr, remap);
+        let mut dummy = false;
+        if let Some(old) = step_prop_change(&mut st.para_change, remap, &mut dummy) {
+            remap_para_props(old, remap);
+        }
+        if let Some(old) = step_prop_change(&mut st.chr_change, remap, &mut dummy) {
+            remap_char(old, remap);
+        }
+        if let Some(tbl) = &mut st.table {
+            for c in
+                [&mut tbl.header_chr, &mut tbl.band_chr, &mut tbl.first_col_chr, &mut tbl.total_chr, &mut tbl.last_col_chr, &mut tbl.col_band_chr]
+            {
+                remap_char(c, remap);
+            }
+            for pf in tbl.regions.values_mut() {
+                remap_char(&mut pf.chr, remap);
+            }
+        }
+    }
+}
+
+fn collect_numbering(numbering: &wordcraft_doc::numbering::Numbering, f: &mut impl FnMut(u32) -> bool) {
+    for abs in &numbering.abstracts {
+        for lvl in &abs.levels {
+            collect_char(&lvl.chr, f);
+        }
+    }
+    for num in &numbering.nums {
+        for (_, lvl) in &num.level_overrides {
+            collect_char(&lvl.chr, f);
+        }
+    }
+}
+
+fn remap_numbering(numbering: &mut std::sync::Arc<wordcraft_doc::numbering::Numbering>, remap: &[Option<u32>]) {
+    let mut needs = false;
+    collect_numbering(numbering, &mut |idx| {
+        let next = lookup_rev(idx, remap);
+        if next != Some(idx) {
+            needs = true;
+        }
+        next.is_some()
+    });
+    if !needs {
+        return;
+    }
+    let numbering = std::sync::Arc::make_mut(numbering);
+    for abs in &mut numbering.abstracts {
+        for lvl in &mut abs.levels {
+            remap_char(&mut lvl.chr, remap);
+        }
+    }
+    for num in &mut numbering.nums {
+        for (_, lvl) in &mut num.level_overrides {
+            remap_char(&mut lvl.chr, remap);
+        }
+    }
+}
+
+fn collect_doc_revisions(doc: &wordcraft_doc::Document, f: &mut impl FnMut(u32) -> bool) {
+    collect_blocks(&doc.body, f);
+    collect_section(&doc.last_section, f);
+    for part in doc.parts.values() {
+        collect_blocks(&part.blocks, f);
+    }
+    for sep in [&doc.footnote_separators, &doc.endnote_separators] {
+        for blocks in [&sep.separator, &sep.continuation_separator, &sep.continuation_notice].into_iter().flatten() {
+            collect_blocks(blocks, f);
+        }
+    }
+    for bb in &doc.glossary {
+        collect_blocks(&bb.blocks, f);
+    }
+    collect_styles(&doc.styles, f);
+    collect_numbering(&doc.numbering, f);
+}
+
+fn rewrite_doc_revisions(doc: &mut wordcraft_doc::Document, remap: &[Option<u32>]) {
+    remap_blocks(&mut doc.body, remap);
+    remap_section(&mut doc.last_section, remap);
+    for part in doc.parts.values_mut() {
+        remap_blocks(&mut part.blocks, remap);
+    }
+    for sep in [&mut doc.footnote_separators, &mut doc.endnote_separators] {
+        for blocks in [&mut sep.separator, &mut sep.continuation_separator, &mut sep.continuation_notice].into_iter().flatten() {
+            remap_blocks(blocks, remap);
+        }
+    }
+    for bb in &mut doc.glossary {
+        remap_blocks(&mut bb.blocks, remap);
+    }
+    remap_styles(&mut doc.styles, remap);
+    remap_numbering(&mut doc.numbering, remap);
+}
+
+/// Retain only revision entries still referenced by `doc`, compacting `doc.revisions` and remapping
+/// surviving references (or clearing invalid out-of-bounds ones). On the common path with no
+/// surviving references, the walk avoids heap allocation for paragraphs, non-nested tables, and
+/// non-nested inline objects (an iterative stack allocates only for tables inside tables or groups
+/// inside groups), `BTreeSet::new()` never allocates, and `doc.revisions.clear()` runs directly
+/// without allocating `remap`/`kept` or running the rewrite pass.
+fn retain_referenced_revisions(doc: &mut wordcraft_doc::Document) {
+    let old_len = doc.revisions.len();
+    let mut used = std::collections::BTreeSet::new();
+    let mut has_invalid = false;
+    // The callback returns whether the visited index is valid; PropChange walkers stop descending
+    // into `ch.old` when an outer `ch.rev` is out of bounds because `step_prop_change` discards the
+    // whole outer PropChange (including any nested indices buried inside it). That keeps the table
+    // at its exact fixed point in a single pass.
+    collect_doc_revisions(doc, &mut |idx| {
+        if (idx as usize) < old_len {
+            used.insert(idx);
+            true
+        } else {
+            has_invalid = true;
+            false
+        }
+    });
+    if used.is_empty() && !has_invalid {
+        doc.revisions.clear();
+        return;
+    }
+    if !has_invalid && used.len() == old_len {
+        return;
+    }
+    let mut remap = vec![None; old_len];
+    let mut kept = Vec::with_capacity(used.len());
+    let mut needs_rewrite = has_invalid;
+    for old in used {
+        let new = kept.len() as u32;
+        remap[old as usize] = Some(new);
+        if new != old {
+            needs_rewrite = true;
+        }
+        kept.push(doc.revisions[old as usize].clone());
+    }
+    doc.revisions = kept;
+    if needs_rewrite {
+        rewrite_doc_revisions(doc, &remap);
+    }
 }
 
 /// Accept or Reject All; with `stopTracking`, Track Changes is turned off as well.
@@ -378,7 +1015,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
+        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }
