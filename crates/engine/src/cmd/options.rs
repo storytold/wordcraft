@@ -301,7 +301,7 @@ fn home_from(home: Option<std::ffi::OsString>, userprofile: Option<std::ffi::OsS
     set(first).or_else(|| set(second))
 }
 
-/// Expand a folder path under the home folder with the saved settings' platform-specific prefix.
+/// Expand a file or folder path under the home folder with the saved settings' platform-specific prefix.
 fn expand_home(key: &str, f: &str, home: Option<&std::path::Path>) -> Result<std::path::PathBuf, CmdError> {
     let prefix = if cfg!(windows) && f.starts_with("~\\") { "~\\" } else { "~/" };
     let Some(rest) = f.strip_prefix(prefix) else { return Ok(std::path::PathBuf::from(f)) };
@@ -413,5 +413,16 @@ mod tests {
     fn a_tilde_path_without_a_home_folder_is_refused() {
         let err = expand_home("dictionariesFolder", "~/dic", None).unwrap_err();
         assert!(format!("{err:?}").contains("cannot expand"), "{err:?}");
+    }
+
+    #[test]
+    fn custom_dictionary_expands_tilde_with_the_same_platform_prefix() {
+        let home = if cfg!(windows) { Path::new("C:\\Users\\u") } else { Path::new("/home/u") };
+        assert_eq!(expand_home("customDictionary", "~/custom.dic", Some(home)).unwrap(), home.join("custom.dic"));
+        if cfg!(windows) {
+            assert_eq!(expand_home("customDictionary", "~\\custom.dic", Some(home)).unwrap(), home.join("custom.dic"));
+        } else {
+            assert_eq!(expand_home("customDictionary", "~\\custom.dic", Some(home)).unwrap(), PathBuf::from("~\\custom.dic"));
+        }
     }
 }
