@@ -227,8 +227,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             };
             // The width in the bitmap's own pixels, the older unit; the weight in points is what
-            // Word's Weight list gives.
-            let width = p::u64(v, "width").map(|w| w.clamp(1, 200) as u32);
+            // Word's Weight list gives. A width that is there but not a number is refused, and
+            // one that is out of range is clamped: it is a width, not a bare invocation (#9231).
+            let width = match v.get("width") {
+                None => None,
+                Some(val) => {
+                    let w = val
+                        .as_f64()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| CmdError::Params("`width`: 1..200 pixels".into()))?;
+                    Some(w.round().clamp(1.0, 200.0) as u32)
+                }
+            };
             let weight = p::f32(v, "weight").map(|w| w.clamp(0.25, 72.0));
             let dash = match v.get("dash") {
                 None => None,

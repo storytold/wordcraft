@@ -862,6 +862,46 @@ fn picture_border_pixel_width_follows_the_bitmap_a_style_grew() {
     assert!((weight - on_page).abs() < 0.01, "the weight is the band's thickness on the page: {weight} pt and {on_page} pt");
 }
 
+/// #9231: an edit that starts from the picture's current bitmap (Compress Pictures) draws
+/// the border again on its result, so No Outline still takes the border away afterwards.
+#[test]
+fn picture_border_survives_an_edit_that_derives_a_new_bitmap() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "width": 4})).unwrap();
+    let corner = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8();
+        img.get_pixel(0, 0).0
+    };
+    assert_eq!(corner(&s), [255, 0, 0, 255], "the band's corner is the border colour");
+    s.run("picture.compress", &json!({"maxPixels": 32})).unwrap();
+    assert_eq!(corner(&s), [255, 0, 0, 255], "the compressed picture keeps the border");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert_ne!(corner(&s), [255, 0, 0, 255], "No Outline takes the border away after the compression");
+}
+
+/// #9231: a width that is not a number is refused, and a width out of range is clamped: the
+/// picture keeps its border colour either way.
+#[test]
+fn picture_border_refuses_a_width_it_cannot_read() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "00FF00"})).unwrap();
+    assert!(s.run("picture.border", &json!({"width": "wide"})).is_err(), "a width that is not a number is refused");
+    let border = super::selected_border(&s).expect("a border");
+    assert_eq!(border.color, Rgb(0, 255, 0), "the border keeps its colour");
+    s.run("picture.border", &json!({"width": -1})).unwrap();
+    let border = super::selected_border(&s).expect("a border");
+    assert_eq!(border.px, Some(1), "a negative width is the narrowest border");
+    s.run("picture.border", &json!({"width": 5000})).unwrap();
+    let border = super::selected_border(&s).expect("a border");
+    assert_eq!(border.px, Some(200), "a width out of range is clamped");
+}
+
 /// #9231: a crop that changes the size draws the border again, and the command returns the
 /// picture as it is afterwards.
 #[test]

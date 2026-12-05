@@ -265,29 +265,69 @@ pub(super) fn adjust_media(
     fx: impl Fn(&mut PicFx),
     mut f: impl FnMut(image::DynamicImage) -> Result<image::DynamicImage, CmdError>,
 ) -> CmdResult {
-    let bytes = s.doc.media.get(base).cloned().ok_or_else(|| CmdError::Failed("picture data missing".into()))?;
+    // The style and the border are drawn into the picture's bitmap. An edit that starts from
+    // the picture's current bitmap bakes them into its result, and the border could not be
+    // taken away afterwards. Such an edit starts from the bitmap the look was drawn on, and
+    // the look is drawn again on the result, so the border is still a border (#9231).
+    let carried = s
+        .picture_looks
+        .get(base)
+        .filter(|l| s.doc.media.get(base).is_some_and(|c| std::sync::Arc::ptr_eq(c, &l.drawn)))
+        .filter(|l| l.effect.is_some() || l.style.is_some() || l.border.is_some())
+        .cloned();
+    let start = carried.as_ref().map(|l| l.base.clone()).unwrap_or_else(|| base.to_string());
+    let bytes = s.doc.media.get(&start).cloned().ok_or_else(|| CmdError::Failed("picture data missing".into()))?;
     // Within the budget pictures are drawn within, checked from the header first (#3644, #3647).
     let img = wordcraft_geom::picture::decode(&bytes, wordcraft_geom::MAX_DECODED_BYTES).map_err(|e| match e {
         wordcraft_geom::picture::Refusal::TooLarge { .. } => too_large(),
         e => CmdError::Failed(format!("can't decode the picture: {e}")),
     })?;
     let out = f(img)?;
-    let png = wordcraft_geom::picture::encode_png(&out).map_err(CmdError::Failed)?;
     // The bitmap the picture shows now.
     let cur = selected(s).and_then(|(_, o)| match o {
         InlineObject::Image { media, .. } => Some(media),
         _ => None,
     });
-    let key = if own {
-        match &cur {
+    // The bitmap the look is drawn on, and the one the picture shows.
+    let (raw_key, drawn, updated) = match &carried {
+        Some(l) => {
+            let raw = wordcraft_geom::picture::encode_png(&out).map_err(CmdError::Failed)?;
+            let raw_key = s.doc.add_media(raw, "png");
+            // The page's size of the picture, which the border's band is measured against.
+            let (dw, dh) = selected(s)
+                .and_then(|(_, o)| match o {
+                    InlineObject::Image { w, h, .. } => Some((w, h)),
+                    _ => None,
+                })
+                .unwrap_or((0.0, 0.0));
+            let mut l = l.clone();
+            let drawn = draw_look(out, &mut l, dw, dh)?;
+            (raw_key, drawn, Some(l))
+        }
+        None => (start.clone(), out, None),
+    };
+    let png = wordcraft_geom::picture::encode_png(&drawn).map_err(CmdError::Failed)?;
+    let key = match &carried {
+        // A picture that draws a border keeps a bitmap of its own, so two pictures of the
+        // same image keep their own borders (#9231).
+        Some(_) => match &cur {
             // The picture already shows these bytes: it keeps its bitmap, so an unchanged
             // border does not fill the file with copies of the same picture (#9231).
             Some(m) if s.doc.media.get(m).is_some_and(|b| **b == png) => m.clone(),
             _ => s.doc.add_media_own(png, "png"),
-        }
-    } else {
-        s.doc.add_media(png, "png")
+        },
+        None if own => match &cur {
+            Some(m) if s.doc.media.get(m).is_some_and(|b| **b == png) => m.clone(),
+            _ => s.doc.add_media_own(png, "png"),
+        },
+        None => s.doc.add_media(png, "png"),
     };
+    // The look moves to the bitmap the picture shows now, over the bitmap it is drawn on.
+    if let Some(l) = updated
+        && let Some(drawn_bytes) = s.doc.media.get(&key).cloned()
+    {
+        s.picture_looks.insert(key.clone(), PictureLook { base: raw_key, drawn: drawn_bytes, ..l });
+    }
     // Chain onto the ultimate original (the base's, or the current picture's when the base
     // is itself derived), so Reset Picture always finds it.
     let orig = s
@@ -322,6 +362,44 @@ fn canvas(w: u32, h: u32, fill: [u8; 4]) -> Result<image::RgbaImage, CmdError> {
 pub(super) fn grown(w: u32, h: u32, pad: u32) -> Option<(u32, u32)> {
     let twice = pad.checked_mul(2)?;
     Some((w.checked_add(twice)?, h.checked_add(twice)?))
+}
+
+/// What a picture's look draws on its bitmap: the effect, then the style, then the border, in
+/// that order (#9231). The border's band is measured against the bitmap it is drawn around, and
+/// the ratio between the page's scale on the two axes is remembered, so a resize that changes
+/// it draws a dashed band again.
+fn draw_look(img: image::DynamicImage, l: &mut PictureLook, display_w: f32, display_h: f32) -> Result<image::DynamicImage, CmdError> {
+    let mut ratio = None;
+    let mut img = match &l.effect {
+        Some(e) => artistic_effect(img, e),
+        None => img,
+    };
+    if let Some(st) = &l.style.clone() {
+        img = picture_style(img, st)?;
+    }
+    if let Some(b) = &mut l.border {
+        // A style can grow the bitmap (a frame around it), so the band is measured
+        // against the bitmap it is drawn around (#9231).
+        let m = Metrics { display_w, display_h, bitmap_w: img.width(), bitmap_h: img.height() };
+        if let Some(px) = b.px {
+            // A band in the older pixels keeps its own thickness; the weight it is
+            // thick on the page follows the picture's size.
+            b.weight = m.weight_of(px);
+        }
+        let band = band_of(b, &m);
+        // The framed bitmap is scaled onto the page, so that is the scale a round
+        // dot has to keep its shape against (#9231).
+        let scale = Scale::of(
+            img.width().saturating_add(band.0.saturating_mul(2)),
+            img.height().saturating_add(band.1.saturating_mul(2)),
+            display_w,
+            display_h,
+        );
+        img = frame(img, band, [b.color.0, b.color.1, b.color.2, 255], &b.dash, scale)?;
+        ratio = (scale.y > 0.0).then(|| scale.x / scale.y);
+    }
+    l.scale_ratio = ratio;
+    Ok(img)
 }
 
 /// What Artistic Effects, Picture Styles and Picture Border drew on a picture's bitmap: the
@@ -513,47 +591,8 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook, &Met
     }
     let mut l = look.clone();
     let (display_w, display_h) = (w, h);
-    let (effect, style) = (l.effect.clone(), l.style.clone());
     // Styles, borders and effects leave the file's brightness, contrast and transparency alone.
-    let out = adjust_media(
-        s,
-        &look.base,
-        true,
-        |_| {},
-        |img| {
-            let mut ratio = None;
-            let mut img = match &effect {
-                Some(e) => artistic_effect(img, e),
-                None => img,
-            };
-            if let Some(st) = &style {
-                img = picture_style(img, st)?;
-            }
-            if let Some(b) = &mut l.border {
-                // A style can grow the bitmap (a frame around it), so the band is measured
-                // against the bitmap it is drawn around (#9231).
-                let m = Metrics { display_w, display_h, bitmap_w: img.width(), bitmap_h: img.height() };
-                if let Some(px) = b.px {
-                    // A band in the older pixels keeps its own thickness; the weight it is
-                    // thick on the page follows the picture's size.
-                    b.weight = m.weight_of(px);
-                }
-                let band = band_of(b, &m);
-                // The framed bitmap is scaled onto the page, so that is the scale a round
-                // dot has to keep its shape against (#9231).
-                let scale = Scale::of(
-                    img.width().saturating_add(band.0.saturating_mul(2)),
-                    img.height().saturating_add(band.1.saturating_mul(2)),
-                    display_w,
-                    display_h,
-                );
-                img = frame(img, band, [b.color.0, b.color.1, b.color.2, 255], &b.dash, scale)?;
-                ratio = (scale.y > 0.0).then(|| scale.x / scale.y);
-            }
-            l.scale_ratio = ratio;
-            Ok(img)
-        },
-    )?;
+    let out = adjust_media(s, &look.base, true, |_| {}, |img| draw_look(img, &mut l, display_w, display_h))?;
     if let Some((_, InlineObject::Image { media, .. })) = selected(s)
         && let Some(drawn) = s.doc.media.get(&media).cloned()
     {
