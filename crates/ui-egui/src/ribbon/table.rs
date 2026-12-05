@@ -1,4 +1,4 @@
-use craft::behavior::{ColumnWidth, EditEvent, IconId, Mixed};
+use craft::behavior::{ColumnWidth, EditEvent, EditEvents, IconId, Mixed};
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
 use craft::theme::ControlSize;
@@ -153,28 +153,36 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
     // As the old ribbon and Layout › Paragraph: a visible label beside each field, two decimals ("0.20"). The fields are
     // as tall as the small buttons, so their rows line up with Distribute Rows and Distribute Columns beside them.
     let caption = |label: &'static str| Text::new(tl!(label)).role(TypeRole::Caption);
+    let edit_field = |ui: &mut Ui, app: &WordApp, field: NumberField<'_>| -> EditEvents<Option<f64>> {
+        let out = field
+            .range(CELL_SIZE_RANGE)
+            .edit_target((&app.session.sel.anchor, &app.session.sel.focus))
+            .fixed_decimals(2)
+            .size(ControlSize::Md)
+            .show(ui);
+        // Keep typing in the field until commit, while a scrub updates the table during the drag.
+        let typing = focus::focused_rec(ui.ctx()).is_some_and(|rec| rec.stop.id == out.edit.response.id && rec.stop.text);
+        out.edit
+            .events
+            .into_iter()
+            .filter(|event| match event {
+                EditEvent::Update { .. } => !typing,
+                EditEvent::Set { before: Mixed::Same(before), after, .. } => before != after,
+                _ => true,
+            })
+            .collect()
+    };
     Grid::new(&[ColumnWidth::Content; 2]).gap(Gap::Tight).show(ui, |ui, _| {
         caption("Height:").show(ui);
-        let field = NumberField::length(tl!("Height:").to_string(), Bind::given(Some(f64::from(h0))), height_units).range(CELL_SIZE_RANGE);
-        let out = field.fixed_decimals(2).size(ControlSize::Md).show(ui);
-        apply_edits(app, out.edit.events, |app, v| {
+        let events = edit_field(ui, app, NumberField::length(tl!("Height:").to_string(), Bind::given(Some(f64::from(h0))), height_units));
+        apply_edits(app, events, |app, v| {
             if let Some(h) = v {
                 let _ = app.run("table.rowHeight", json!({"height": h, "rule": if exact { "exact" } else { "atLeast" }}));
             }
         });
         caption("Width:").show(ui);
-        let field = NumberField::length(tl!("Width:").to_string(), Bind::given(Some(f64::from(w0))), width_units)
-            .range(CELL_SIZE_RANGE)
-            .edit_target((&app.session.sel.anchor, &app.session.sel.focus));
-        let out = field.fixed_decimals(2).size(ControlSize::Md).show(ui);
-        // Keep typed numbers in the field until commit. A scrub still updates the table during the drag.
-        let typing = focus::focused_rec(ui.ctx()).is_some_and(|rec| rec.stop.id == out.edit.response.id && rec.stop.text);
-        let events = out.edit.events.into_iter().filter(|event| match event {
-            EditEvent::Update { .. } => !typing,
-            EditEvent::Set { before: Mixed::Same(before), after, .. } => before != after,
-            _ => true,
-        });
-        apply_edits(app, events.collect(), |app, v| {
+        let events = edit_field(ui, app, NumberField::length(tl!("Width:").to_string(), Bind::given(Some(f64::from(w0))), width_units));
+        apply_edits(app, events, |app, v| {
             if let Some(w) = v {
                 let _ = app.run("table.columnWidth", json!({"width": w}));
             }
