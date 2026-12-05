@@ -1294,16 +1294,22 @@ fn row_spans(
         return Ok(VecDeque::from([(lo, hi)]));
     }
     // Each span with the minimum of what borders it on the left and on the right (nothing at the
-    // row's ends): an object cutting a span becomes the new edge of both pieces.
+    // row's ends): an object cutting a span becomes the new edge of both pieces, and an object
+    // ending right at a span's edge borders it too, the larger minimum winning (a picture and a
+    // table both ending at 70: the span after them needs the table's).
     let mut spans = vec![(lo, hi, 0.0_f32, 0.0_f32)];
     for &(left, right, _, min) in &taken {
         spans = spans
             .into_iter()
-            .flat_map(
-                |(a, b, ml, mr)| {
-                    if right <= a || left >= b { vec![(a, b, ml, mr)] } else { vec![(a, left.min(b), ml, min), (right.max(a), b, min, mr)] }
-                },
-            )
+            .flat_map(|(a, b, ml, mr)| {
+                if right <= a || left >= b {
+                    let ml = if (right - a).abs() < 0.01 { ml.max(min) } else { ml };
+                    let mr = if (left - b).abs() < 0.01 { mr.max(min) } else { mr };
+                    vec![(a, b, ml, mr)]
+                } else {
+                    vec![(a, left.min(b), ml, min), (right.max(a), b, min, mr)]
+                }
+            })
             .collect();
     }
     let spans: VecDeque<(f32, f32)> = spans.into_iter().filter(|(a, b, ml, mr)| b - a >= ml.max(*mr)).map(|(a, b, ..)| (a, b)).collect();
@@ -1353,6 +1359,24 @@ mod tests {
         for order in [[table.clone(), picture.clone()], [picture.clone(), table.clone()]] {
             let spans = row_spans(&order, (0.0, 12.0, 12.0), (0.0, 119.0), false, true);
             assert_eq!(spans, Ok(VecDeque::from([(100.0, 119.0)])), "{order:?}");
+        }
+    }
+
+    /// A picture and a table ending at the same edge: the span after them needs the table's 20,
+    /// whichever comes first, and on the other side too.
+    #[test]
+    fn objects_sharing_an_edge_need_the_larger_minimum() {
+        let row = (0.0, 12.0, 12.0);
+        let (picture, table) = (area(70.0, false, false), area(70.0, true, false));
+        for order in [[picture.clone(), table.clone()], [table.clone(), picture.clone()]] {
+            assert!(row_spans(&order, row, (0.0, 89.0), false, true).is_err(), "19pt: {order:?}");
+            assert_eq!(row_spans(&order, row, (0.0, 90.0), false, true), Ok(VecDeque::from([(70.0, 90.0)])), "20pt: {order:?}");
+        }
+        let picture = Exclusion { left: 30.0, right: 100.0, ..picture };
+        let table = Exclusion { left: 30.0, right: 100.0, ..table };
+        for order in [[picture.clone(), table.clone()], [table.clone(), picture.clone()]] {
+            assert!(row_spans(&order, row, (11.0, 100.0), false, true).is_err(), "19pt: {order:?}");
+            assert_eq!(row_spans(&order, row, (10.0, 100.0), false, true), Ok(VecDeque::from([(10.0, 30.0)])), "20pt: {order:?}");
         }
     }
 }
