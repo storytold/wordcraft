@@ -2463,29 +2463,36 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
 /// I-beam on a native Windows shell; other shells keep the system text cursor.
 #[test]
 fn the_ribbon_font_size_box_shows_a_painted_ibeam_on_windows() {
-    use craft::host::target::{Os, Runtime};
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
     use egui::accesskit::Role;
 
-    let mut h = harness(app());
-    h.run_steps(4);
-    let size =
-        h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").rect();
-    h.hover_at(size.center());
-    h.step();
-    h.step();
+    let hover_font_size = |os: Os| {
+        let shell = ShellInfo::current().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+        let spec = move || InstallSpec::new(shell, std::sync::Arc::new(craft::ui::testing::windows::NoWindows));
+        let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+        h.run_steps(4);
+        let size = h
+            .get_all_by_role(Role::TextInput)
+            .find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok()))
+            .expect("the font size box")
+            .rect();
+        h.hover_at(size.center());
+        h.step();
+        h.step();
+        h
+    };
 
-    let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
-    let shell = env.view().shell();
-    if shell.os == Os::Windows && shell.runtime == Runtime::Native {
-        assert!(h.output().platform_output.cursor_image.is_some(), "the font size box asks for the painted I-beam on Windows native");
-        assert_eq!(
-            craft::ui::runtime::cursor::current(&h.ctx),
-            Some(craft::behavior::cursor::Cursor::Painted(craft::behavior::cursor::PaintedCursor::IBeam)),
-            "the font size box asks for the painted I-beam"
-        );
-    } else {
-        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Text, "other shells keep the text cursor");
-    }
+    let win = hover_font_size(Os::Windows);
+    assert!(win.output().platform_output.cursor_image.is_some(), "the font size box asks for the painted I-beam on Windows native");
+    assert_eq!(
+        craft::ui::runtime::cursor::current(&win.ctx),
+        Some(craft::behavior::cursor::Cursor::Painted(craft::behavior::cursor::PaintedCursor::IBeam)),
+        "the font size box asks for the painted I-beam"
+    );
+
+    let linux = hover_font_size(Os::Linux);
+    assert_eq!(linux.output().platform_output.cursor_icon, egui::CursorIcon::Text, "other shells keep the text cursor");
 }
 
 /// #1538: inserting WordArt leaves its text selected, so Delete erased only the text and the
