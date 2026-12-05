@@ -104,6 +104,27 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     }
 }
 
+/// A menu row for `edit.paste` that runs `WordApp::run("edit.paste", ...)` directly instead of
+/// `MenuItem::command`: `edit.paste` is linked to the framework's `EditCommands::Paste`, which
+/// routes through `ViewportCommand::RequestPaste` when the page canvas has focus and silently does
+/// nothing if the platform paste event never arrives or carries no text (#8849).
+pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
+    let resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste"));
+    let mut row = MenuItem::new(tl!("Paste").to_string()).enabled(resolved.enabled);
+    if let Some(chord) = &resolved.chord {
+        row = row.shortcut(chord.display(craft::ui::runtime::windows::os_of(ui.ctx())));
+    }
+    if !resolved.enabled
+        && let Some(hint) = &resolved.hint
+    {
+        row = row.tooltip(craft::ui::contract::TooltipSpec::new(hint.clone()).disabled_text(hint.clone()));
+    }
+    if row.show(ui).ran {
+        let _ = app.run("edit.paste", json!({}));
+        app.canvas.focus_page(ui.ctx());
+    }
+}
+
 /// A row labelled `label` that runs command `id` with `params`; its chord, enabled state and
 /// action come from the command, its wording from the menu (one command id serves several rows).
 fn item(ui: &mut Ui, label: &str, id: &str, params: Value) {
@@ -142,7 +163,7 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     item(ui, "Copy", "edit.copy", json!({}));
     // How to paste, chosen before pasting (#2583): the ribbon's Paste menu, item for item. Paste
     // keeps the clipboard's formatting (Word's Keep Source Formatting).
-    item(ui, "Paste", "edit.paste", json!({}));
+    paste_menu_item(app, ui);
     item(ui, "Keep Text Only", "edit.pasteText", json!({}));
     item(ui, "Merge Formatting", "edit.pasteMerge", json!({}));
     item(ui, "Paste Special…", "edit.pasteSpecial", json!({}));

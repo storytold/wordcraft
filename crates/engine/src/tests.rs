@@ -5269,6 +5269,132 @@ fn horizontal_caret_skips_hidden_tracked_deletions() {
 }
 
 #[test]
+fn word_caret_skips_hidden_tracked_deletions() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "one two three"}));
+    let two_start = Pos::body(0, "one ".len());
+    let two_mid = Pos::body(0, "one tw".len());
+    let three_start = Pos::body(0, "one two ".len());
+    let end = Pos::body(0, "one two three".len());
+    // Keep the deleted word split across two formatting runs.
+    s.doc.format_range(&two_start, &two_mid, &|c| c.bold = Some(true)).unwrap();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "two "}));
+    run(&mut s, "text.delete", json!({}));
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, two_start, "visible markup still stops at the deleted word");
+
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({"extend": true}));
+    assert_eq!(s.sel.anchor, Pos::body(0, 0));
+    assert_eq!(s.sel.focus, three_start, "Ctrl+Right skips the hidden deleted word in one press");
+
+    s.sel = crate::Selection::caret(two_start.clone());
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, end, "Ctrl+Right from the hidden start moves across the next visible word");
+
+    s.sel = crate::Selection::caret(end.clone());
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, three_start);
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0), "Ctrl+Left skips the hidden deleted word in one press");
+
+    s.sel = crate::Selection::caret(two_start);
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0));
+
+    // A deleted space between two visible word fragments joins them into one visible word.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "foot ball next"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": " "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    let next_start = Pos::body(0, "foot ball ".len());
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, next_start, "Ctrl+Right crosses a hidden deleted space inside a word");
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0), "Ctrl+Left crosses back over the joined word");
+
+    // Trailing and leading hidden deletions step to the neighbouring paragraph once no visible text remains.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "alpha beta\ngamma delta"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "beta"}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.text", json!({"text": "gamma "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "alpha ".len()));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, 0), "Ctrl+Right before a trailing deletion crosses to the next paragraph");
+
+    s.sel = crate::Selection::caret(Pos::body(1, "gamma delta".len()));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, "gamma ".len()));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "alpha beta".len()), "Ctrl+Left after a leading deletion crosses to the previous paragraph");
+
+    // Multi-run paragraph with separately formatted words, a far-away deletion, and adjacent deleted runs.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "alpha beta gamma delta epsilon zeta"}));
+    for word in ["alpha", "gamma", "epsilon"] {
+        run(&mut s, "select.text", json!({"text": word}));
+        run(&mut s, "format.bold", json!({}));
+    }
+    let beta_mid = Pos::body(0, "alpha be".len());
+    let gamma_start = Pos::body(0, "alpha beta ".len());
+    s.doc.format_range(&Pos::body(0, "alpha ".len()), &beta_mid, &|c| c.italic = Some(true)).unwrap();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "beta "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.text", json!({"text": "epsilon "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    let expected_right = [
+        Pos::body(0, "alpha beta ".len()),
+        Pos::body(0, "alpha beta gamma ".len()),
+        Pos::body(0, "alpha beta gamma delta epsilon ".len()),
+        Pos::body(0, "alpha beta gamma delta epsilon zeta".len()),
+    ];
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    for expected in &expected_right {
+        run(&mut s, "caret.wordRight", json!({}));
+        assert_eq!(s.sel.focus, *expected, "Ctrl+Right keeps the same visible word stops across formatted runs and far-away/adjacent deletions");
+    }
+
+    let expected_left =
+        [Pos::body(0, "alpha beta gamma delta epsilon ".len()), Pos::body(0, "alpha beta gamma ".len()), gamma_start, Pos::body(0, 0)];
+    for expected in &expected_left {
+        run(&mut s, "caret.wordLeft", json!({}));
+        assert_eq!(s.sel.focus, *expected, "Ctrl+Left keeps the same visible word stops across formatted runs and far-away/adjacent deletions");
+    }
+
+    // Word boundaries at paragraph edges preserve step_to_neighbor (do not skip a wholly deleted neighbor paragraph).
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "AB\nCD\nEF"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 1), "focus": Pos::body(2, 1)}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    s.sel = crate::Selection::caret(Pos::body(0, 1));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, 0), "Ctrl+Right at paragraph edge uses step_to_neighbor(skip_deleted=false)");
+    s.sel = crate::Selection::caret(Pos::body(2, 1));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, "CD".len()), "Ctrl+Left at paragraph edge uses step_to_neighbor(skip_deleted=false)");
+}
+
+#[test]
 fn replace_all_is_tracked() {
     let mut s = s();
     let original = "We walked towards the light, then towards home.";
