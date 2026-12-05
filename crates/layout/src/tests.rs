@@ -13332,6 +13332,28 @@ fn balanced_columns_keep_a_continued_tail_with_the_space_after_it() {
     assert!((q.2 - (tail_top + 28.0 + 28.0)).abs() < 0.5, "Q under P5's space after: Q {q:?}, P {pieces:?}");
 }
 
+/// #9208: when the next paragraph's `space_before` is dropped by contextual spacing, `kept_tail_end`
+/// must not count it on top of `gap_after`.
+#[test]
+fn balanced_columns_keep_a_continued_tail_without_dropped_space_before() {
+    crate::test_fonts();
+    let (base_doc, filler) = continued_tail_doc(14.0);
+    let base_layout = lay(&base_doc);
+    let base_pieces = pieces_of(&base_layout, filler);
+    let base_q = para_boxes(&base_layout)[filler + 1];
+
+    let (mut ctx_doc, _) = continued_tail_doc(14.0);
+    let q = ctx_doc.para_mut(StoryRef::Body, &Path::top(filler + 1)).unwrap();
+    q.props.space_before = Some(28.0);
+    q.props.contextual_spacing = Some(true);
+    let ctx_layout = lay(&ctx_doc);
+    let ctx_pieces = pieces_of(&ctx_layout, filler);
+    let ctx_q = para_boxes(&ctx_layout)[filler + 1];
+
+    assert_eq!(ctx_pieces, base_pieces, "dropped space_before must not change tail placement");
+    assert_eq!(ctx_q, base_q, "dropped space_before must not change Q placement");
+}
+
 /// #6829: the lines going over with the next paragraph keep their row together. Text on the far
 /// side of a floating object is part of the same row (`settled_end`), and the end
 /// `kept_tail_end` picks must not split it: the whole row goes over with the next paragraph.
