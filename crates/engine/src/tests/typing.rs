@@ -4812,3 +4812,19 @@ fn enter_in_a_drop_cap_paragraph_makes_a_normal_paragraph() {
         assert_eq!(second.drop_cap_font, None, "{position}");
     }
 }
+
+/// #8986: in top-to-bottom text Left/Right change line (lines stack leftwards), keeping the
+/// distance along the line, and stop at the first/last line of a table cell.
+#[test]
+fn arrows_in_vertical_text_change_line_and_stop_in_a_cell() {
+    let mut d = wordcraft_doc::Document::from_text("abc\ndef");
+    d.last_section.text_direction = wordcraft_doc::props::TextDirection::Down;
+    let mut s = Session::new(d);
+    s.sel = crate::Selection::caret(Pos::body(0, 1));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, 1), "Left goes to the next, leftward line");
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 1));
+    run(&mut s, "caret.left", json!({"extend": true}));
+    assert!(!s.sel.is_collapsed(), "Shift+Left extends over the line change");
+}

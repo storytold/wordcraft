@@ -128,7 +128,7 @@ fn turn(s: &mut Session) -> Option<TextDirection> {
 }
 
 /// Vertical text: to the next (`next`) or previous line, at the same distance along it. With no
-/// such line in the caret's flow (a table cell's only line, the last column), Left/Right step along
+/// such line in the caret's flow, Left/Right stop in a table cell or text box and otherwise step along
 /// the text as they did before (`is_left`: backwards).
 fn line_step(s: &mut Session, v: &Value, next: bool, is_left: bool) -> CmdResult {
     let ext = extend(v);
@@ -145,6 +145,8 @@ fn line_step(s: &mut Session, v: &Value, next: bool, is_left: bool) -> CmdResult
             s.goal_x = Some(g);
             p
         }
+        // Inside a table cell or text box the caret stops at the edge rather than leaving it.
+        None if from.path.0.len() > 1 => return sel_result(s),
         None => return lr_along(s, v, is_left),
     };
     let gx = s.goal_x;

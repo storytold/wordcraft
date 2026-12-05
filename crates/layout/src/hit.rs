@@ -801,25 +801,38 @@ impl DocLayout {
     /// caret's flow on the page.
     pub fn turned_line(&self, pos: &Pos, goal: Option<f32>, next: bool, page_hint: usize) -> Option<(Pos, f32)> {
         let c = self.caret_on(pos, page_hint)?;
-        let lines: Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)> = items_of(self.pages.get(c.page)?, pos.story)
-            .filter_map(|it| match it {
-                Placed::Lines { story, path, para, l0, l1, turn, .. }
-                    if *story == pos.story && turn.is_turned() && path.parent() == pos.path.parent() =>
-                {
-                    Some((path, para, *l0, *l1))
-                }
-                _ => None,
-            })
-            .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
-            .collect();
+        let flow = |pi: usize| -> Option<Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)>> {
+            Some(
+                items_of(self.pages.get(pi)?, pos.story)
+                    .filter_map(|it| match it {
+                        Placed::Lines { story, path, para, l0, l1, turn, .. }
+                            if *story == pos.story && turn.is_turned() && path.parent() == pos.path.parent() =>
+                        {
+                            Some((path, para, *l0, *l1))
+                        }
+                        _ => None,
+                    })
+                    .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
+                    .collect(),
+            )
+        };
+        let lines = flow(c.page)?;
         let here = lines.iter().position(|(path, para, li)| *path == &pos.path && *li == para.line_of(pos.off))?;
-        let (path, para, li) = lines.get(if next { here + 1 } else { here.checked_sub(1)? })?;
+        // Past the page's first/last line, the flow goes on at the adjacent page's last/first.
+        let target = if next { lines.get(here + 1).copied() } else { here.checked_sub(1).and_then(|i| lines.get(i).copied()) }.or_else(|| {
+            let other = flow(if next { c.page + 1 } else { c.page.checked_sub(1)? })?;
+            if next { other.first().copied() } else { other.last().copied() }
+        });
+        let (path, para, li) = target?;
         let gx = match goal {
             Some(g) => g,
-            None => lines[here].1.x_of(lines[here].2, pos.off)?,
+            None => {
+                let x = lines[here].1.x_of(lines[here].2, pos.off)?;
+                lines[here].1.caret_limit(lines[here].2).map_or(x, |m| x.min(m))
+            }
         };
-        let off = para.off_at_x(*li, gx);
-        Some((Pos { story: pos.story, path: (*path).clone(), off }, gx))
+        let off = para.off_at_x(li, gx);
+        Some((Pos { story: pos.story, path: path.clone(), off }, gx))
     }
 
     /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x).
