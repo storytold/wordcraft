@@ -512,7 +512,13 @@ fn nav_pane_switching_tabs_keeps_search_highlights() {
 
     for (label, key) in [("Headings", "headings"), ("Pages", "pages"), ("Results", "results")] {
         h.get_by_role_and_label(egui::accesskit::Role::Tab, label).click();
-        h.run();
+        // Wait for the tab and its marks; page textures can still be requesting repaints.
+        for _ in 0..8 {
+            h.step();
+            if h.state().ui.nav_tab == key && found_count(&mut h) == 2 {
+                break;
+            }
+        }
         assert_eq!(h.state().ui.nav_tab, key);
         assert_eq!(found_count(&mut h), 2, "tab `{label}` must keep both search highlights");
     }
