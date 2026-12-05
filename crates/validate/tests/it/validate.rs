@@ -7476,6 +7476,77 @@ fn dml_coordinate_unresolved_alternate_content_withholds_error() {
 }
 
 #[test]
+fn dml_coordinate_defers_pending_leading_fallback_until_alt_close() {
+    let shape = |radius: &str| {
+        format!(
+            r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+            <a:arcTo wR="{radius}" hR="{radius}" stAng="0" swAng="cd4"/>
+            </a:path></a:pathLst></a:custGeom>"#
+        )
+    };
+    let ok = shape("407");
+    let bad = shape("407.666666666667");
+    let run_doc = |inner: &str| {
+        let mut d = Doc::minimal();
+        d.set_document_raw(&format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+              <w:body><w:p><w:r>{inner}</w:r></w:p></w:body>
+            </w:document>"#
+        ));
+        validate(&d)
+    };
+
+    // Sole leading mc:Fallback (single and nested): selection resolves as selected at close ->
+    // Error / Observed and Fail.
+    for (label, body) in [
+        ("sole leading Fallback", format!("<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>")),
+        (
+            "nested sole leading Fallback",
+            format!(
+                "<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"
+            ),
+        ),
+    ] {
+        let report = run_doc(&body);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
+        assert!(dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{label}: {dml:?}");
+    }
+
+    // Leading mc:Fallback followed by mc:Choice (single and nested outer trailing Choice):
+    // assign_alt_branch marks selection unresolved at the trailing Choice -> deferred findings
+    // must downgrade to Warning / MsDocumented (never Fail / Error).
+    for (label, body) in [
+        (
+            "leading Fallback followed by Choice",
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#),
+        ),
+        (
+            "nested leading Fallback under outer Fallback followed by Choice",
+            format!(
+                r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "leading Fallback followed by second Fallback",
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+    ] {
+        let report = run_doc(&body);
+        assert_ne!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        assert!(!report.findings.iter().any(|f| f.severity == Severity::Error), "{label}: {:?}", report.findings);
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
+        assert!(dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented), "{label}: {dml:?}");
+    }
+}
+
+#[test]
 fn dml_coordinate_profile_branch_decision_table() {
     #[derive(Clone, Copy)]
     enum ProfileKind {

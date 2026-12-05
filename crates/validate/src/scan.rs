@@ -885,6 +885,9 @@ struct State {
     /// Deferred `STRUCT-SDT-NESTED` block-level warning messages collected in this part, bounded
     /// to one entry past the per-rule finding cap so Warnings cannot crowd out run-level Errors.
     sdt_nesting_warnings: Vec<String>,
+    /// Total deferred `DML-COORDINATE` measured Error candidates currently buffered across open
+    /// leading-`mc:Fallback` frames in `alt_stack`, capped at `findings_per_rule + 1`.
+    pending_dml_errors_total: usize,
     /// Total deferred `STRUCT-SDT-NESTED` run-level Error candidates currently buffered across
     /// open leading-`mc:Fallback` frames in `alt_stack`, capped at `findings_per_rule + 1`.
     pending_sdt_errors_total: usize,
@@ -1285,7 +1288,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, sdt_scope: SdtSc
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
-                check_dml_coordinates(&state, &id, &attrs, part, &mut out, acc);
+                check_dml_coordinates(&mut state, &id, &attrs, part, &mut out, acc);
                 let pending_sdt = on_sdt_event(&mut state, &id, is_alt || branch_prev.is_some(), sdt_scoped, part, false, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
@@ -1339,7 +1342,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, sdt_scope: SdtSc
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
-                check_dml_coordinates(&state, &id, &attrs, part, &mut out, acc);
+                check_dml_coordinates(&mut state, &id, &attrs, part, &mut out, acc);
                 let _ = on_sdt_event(&mut state, &id, is_alt || branch_prev.is_some(), sdt_scoped, part, true, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
@@ -1358,7 +1361,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, sdt_scope: SdtSc
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                 }
                 if is_alt {
-                    exit_alt(&mut state, sdt_scoped, part, acc);
+                    exit_alt(&mut state, sdt_scoped, part, &mut out, acc);
                 }
                 // An empty branch element opens and closes at once:
                 // restore the block's previous branch value.
@@ -1369,7 +1372,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, sdt_scope: SdtSc
                 if let Some(f) = state.frames.pop() {
                     on_close_sdt(&mut state, &f, sdt_scoped, part, acc);
                     if f.alt {
-                        exit_alt(&mut state, sdt_scoped, part, acc);
+                        exit_alt(&mut state, sdt_scoped, part, &mut out, acc);
                     }
                     // A closing branch element restores the block's
                     // previous branch value (branch membership is
@@ -1426,6 +1429,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, sdt_scope: SdtSc
         }
         buf.clear();
     }
+    flush_unclosed_pending_dml(&mut state, &mut out, acc.limits.findings_per_rule);
     flush_unclosed_pending_sdt(&mut state);
     if out.malformed.is_none() && !budget_stopped {
         if !state.frames.is_empty() {
@@ -1678,7 +1682,7 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
 fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1,type.Vec*4";
+        collections: "field.alt_stack*1,field.frames*1,type.Vec*5";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1702,6 +1706,7 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             selection_unresolved: !is_mc,
             in_selected_branch: false,
             in_pending_fallback: false,
+            pending_dml_errors: Vec::new(),
             pending_sdt_errors: Vec::new(),
             pending_sdt_warnings: Vec::new(),
             pending_sdt_withheld: Vec::new(),
@@ -1727,9 +1732,71 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
     is_alt
 }
 
-/// Close the innermost `mc:AlternateContent` block, mark any open `w:sdt` whose properties
-/// contained an unresolved `mc:AlternateContent`, and re-evaluate any repeating-section markers
-/// and `STRUCT-SDT-NESTED` candidates buffered inside a leading `mc:Fallback`.
+/// Resolve `DML-COORDINATE` measured fractional candidates deferred inside a closing leading
+/// `mc:Fallback`: forward outward or emit `Error` / `Observed` when the enclosing block closed as
+/// a sole selected `mc:Fallback`, and otherwise downgrade them to `Warning` / `MsDocumented`.
+fn resolve_closed_pending_dml(state: &mut State, pending: Vec<String>, sole_fallback_selected: bool, part: &str, out: &mut PartScan, acc: &mut Acc) {
+    observation_contract! {
+        rules: "DML-COORDINATE";
+        collections: "field.alt_stack*2,field.dml_coordinate_warnings*2,field.pending_dml_errors*1,type.Vec*1";
+        scope: "closing mc:AlternateContent deferred DML-COORDINATE measured fractional candidates";
+        loss: "XML event/depth budget; per-rule finding cap";
+        fallback: "emit or forward as Error/Observed only when the leading mc:Fallback closes as sole selected branch; downgrade to Warning/MsDocumented whenever selection becomes unresolved";
+        package_loss: "independent";
+    }
+    if pending.is_empty() {
+        return;
+    }
+    state.pending_dml_errors_total = state.pending_dml_errors_total.saturating_sub(pending.len());
+    if sole_fallback_selected {
+        if let Some(outer_idx) = state.alt_stack.iter().rposition(|ctx| ctx.in_pending_fallback) {
+            for msg in pending {
+                if state.pending_dml_errors_total <= acc.limits.findings_per_rule {
+                    state.alt_stack[outer_idx].pending_dml_errors.push(msg);
+                    state.pending_dml_errors_total = state.pending_dml_errors_total.saturating_add(1);
+                }
+            }
+        } else {
+            for msg in pending {
+                acc.add_dml_coordinate_error(part.to_string(), msg);
+            }
+        }
+    } else {
+        for msg in pending {
+            if out.dml_coordinate_warnings.len() <= acc.limits.findings_per_rule {
+                out.dml_coordinate_warnings.push((DmlWarnEvidence::Unmeasured, msg));
+            }
+        }
+    }
+}
+
+/// Downgrade any `DML-COORDINATE` candidates left pending inside unclosed leading `mc:Fallback`
+/// blocks at scan exit (malformed XML or budget stop) to `Warning` / `MsDocumented`.
+fn flush_unclosed_pending_dml(state: &mut State, out: &mut PartScan, cap: usize) {
+    observation_contract! {
+        rules: "DML-COORDINATE";
+        collections: "field.alt_stack*1,field.dml_coordinate_warnings*2,field.pending_dml_errors*3";
+        scope: "unclosed leading mc:Fallback DML-COORDINATE findings at scan exit";
+        loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
+        fallback: "when an enclosing leading mc:Fallback does not close before scan exit, selection is unresolved so downgrade buffered candidates to Warning/MsDocumented";
+        package_loss: "independent";
+    }
+    for ctx in &mut state.alt_stack {
+        if !ctx.pending_dml_errors.is_empty() {
+            state.pending_dml_errors_total = state.pending_dml_errors_total.saturating_sub(ctx.pending_dml_errors.len());
+            for msg in ctx.pending_dml_errors.drain(..) {
+                if out.dml_coordinate_warnings.len() <= cap {
+                    out.dml_coordinate_warnings.push((DmlWarnEvidence::Unmeasured, msg));
+                }
+            }
+        }
+    }
+}
+
+/// Close the innermost `mc:AlternateContent` block, resolve any deferred `DML-COORDINATE` leading
+/// `mc:Fallback` candidates, mark any open `w:sdt` whose properties contained an unresolved
+/// `mc:AlternateContent`, and re-evaluate any repeating-section markers and `STRUCT-SDT-NESTED`
+/// candidates buffered inside a leading `mc:Fallback`.
 ///
 /// An otherwise-selected block (closed with exactly one resolved `mc:Fallback`, no `Choice`, no
 /// unresolved branch, no second resolved `mc:Fallback`, and no direct-child entity reference with
@@ -1737,10 +1804,10 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
 /// remaining candidates to the nearest pending outer block if one exists, or emits them as
 /// selected otherwise; any other closing state marks affected SDTs / withholds Error/Warning and
 /// takes the `Incomplete` path.
-fn exit_alt(state: &mut State, sdt_scoped: bool, part: &str, acc: &mut Acc) {
+fn exit_alt(state: &mut State, sdt_scoped: bool, part: &str, out: &mut PartScan, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.alt_stack*3,field.frames*8,field.pending_repeating_markers*3";
+        collections: "field.alt_stack*3,field.frames*8,field.pending_dml_errors*1,field.pending_repeating_markers*3";
         scope: "leading mc:Fallback SDT nesting and repeating-section marker resolution at mc:AlternateContent close";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap; fact budget";
         fallback: "re-evaluate deferred repeating-section markers and buffered leading-Fallback SDT nesting candidates only when the AlternateContent closes with exactly one resolved Fallback, no Choice, no unresolved branch, no second resolved Fallback, and no direct-child entity reference with unexamined replacement markup (handing outward to the nearest pending outer block when nested); mark any open w:sdt whose properties contained an unresolved AlternateContent and otherwise withhold and mark Incomplete";
@@ -1750,10 +1817,11 @@ fn exit_alt(state: &mut State, sdt_scoped: bool, part: &str, acc: &mut Acc) {
     let Some(mut closed) = state.alt_stack.pop() else {
         return;
     };
+    let sole_fallback_selected = !closed.choice_seen && !closed.selection_unresolved;
+    resolve_closed_pending_dml(state, std::mem::take(&mut closed.pending_dml_errors), sole_fallback_selected, part, out, acc);
     if !sdt_scoped {
         return;
     }
-    let sole_fallback_selected = !closed.choice_seen && !closed.selection_unresolved;
 
     if closed.selection_unresolved
         && let Some(sdt_idx) = sdt_owner_for_pr_alt(&state.frames)
@@ -3605,7 +3673,7 @@ fn choice_requires_state(attrs: &[Attribute], res: &NamespaceResolver, declared:
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DmlBranchSelection {
     /// Outside every `mc:AlternateContent`, or inside the Supported-selected branch of every
-    /// enclosing `mc:AlternateContent` (including a choice-less `mc:Fallback`).
+    /// enclosing `mc:AlternateContent`.
     Selected,
     /// Inside a definitively unselected branch of at least one enclosing `mc:AlternateContent`.
     Unselected,
@@ -3613,10 +3681,14 @@ enum DmlBranchSelection {
     /// unlisted `Requires` capability, a `Fallback` behind a Choice, or an entity-obscured
     /// `xmlns` / `Requires`) and none is definitively unselected.
     Unresolved,
+    /// No enclosing block is definitively unselected or unresolved, and at least one enclosing
+    /// block is a leading `mc:Fallback` whose selection awaits `</mc:AlternateContent>`.
+    PendingLeadingFallback,
 }
 
 /// Determine whether the current XML event sits in an established Supported-selected branch, a
-/// definitively unselected branch, or an unresolved `AlternateContent` context.
+/// definitively unselected branch, an unresolved `AlternateContent` context, or a leading
+/// `mc:Fallback` whose selection awaits block close.
 fn dml_branch_selection(state: &State) -> DmlBranchSelection {
     observation_contract! {
         rules: "-";
@@ -3626,25 +3698,23 @@ fn dml_branch_selection(state: &State) -> DmlBranchSelection {
         fallback: "evaluate enclosing AlternateContent frames already scanned";
         package_loss: "independent";
     }
-    let mut unresolved = false;
-    for ctx in &state.alt_stack {
-        if ctx.is_mc && !ctx.selection_unresolved {
-            if !ctx.in_selected_branch && !ctx.in_pending_fallback {
-                return DmlBranchSelection::Unselected;
-            }
-        } else {
-            unresolved = true;
-        }
+    match alt_branch_selection_slice(&state.alt_stack) {
+        AltBranchSelection::Selected => DmlBranchSelection::Selected,
+        AltBranchSelection::Unselected => DmlBranchSelection::Unselected,
+        AltBranchSelection::Unresolved => DmlBranchSelection::Unresolved,
+        AltBranchSelection::PendingLeadingFallback => DmlBranchSelection::PendingLeadingFallback,
     }
-    if unresolved { DmlBranchSelection::Unresolved } else { DmlBranchSelection::Selected }
 }
 
 /// Report invalid custom geometry literals from the XML events in every branch.
 /// Measured Errors require ALL of: Transitional part profile + Supported-selected branch (bare
 /// drawing, Supported `mc:Choice`, or choice-less `mc:Fallback` at every enclosing level) +
-/// measured fractional geometry (`a:arcTo` `wR`/`hR`). Everything else is Warning, buffered in
-/// `out` (bounded to one entry past the per-rule finding cap) and flushed after all XML parts
-/// have been scanned so Warnings cannot crowd out measured Errors at the cap.
+/// measured fractional geometry (`a:arcTo` `wR`/`hR`). Candidates inside a leading `mc:Fallback`
+/// are deferred until the enclosing `mc:AlternateContent` closes so a trailing `mc:Choice`
+/// downgrades them to `Warning` / `MsDocumented` instead of an unretractable `Error`. Everything
+/// else is Warning, buffered in `out` (bounded to one entry past the per-rule finding cap) and
+/// flushed after all XML parts have been scanned so Warnings cannot crowd out measured Errors at
+/// the cap.
 ///
 /// Warning grade precedence for measured fractional geometry:
 /// 1. Strict part profile OR definitively unselected enclosing `mc:AlternateContent` branch
@@ -3652,13 +3722,13 @@ fn dml_branch_selection(state: &State) -> DmlBranchSelection {
 /// 2. Unresolved part profile OR unresolved `AlternateContent` selection (only in a non-Strict
 ///    part with no definitively unselected enclosing branch)
 ///    -> `Warning` / `MsDocumented` (`DmlWarnEvidence::Unmeasured`).
-fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: &str, out: &mut PartScan, acc: &mut Acc) {
+fn check_dml_coordinates(state: &mut State, id: &ElemId, attrs: &[Attribute], part: &str, out: &mut PartScan, acc: &mut Acc) {
     observation_contract! {
         rules: "DML-COORDINATE";
-        collections: "field.dml_coordinate_warnings*2,field.frames*1";
+        collections: "field.alt_stack*2,field.dml_coordinate_warnings*2,field.frames*1,field.pending_dml_errors*1";
         scope: "source-local custom geometry attribute values";
         loss: "source unavailable or malformed; XML event/depth budget";
-        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is Supported-selected (bare drawing, Supported Choice, or choice-less Fallback); Warning grade precedence: Strict parts and definitively unselected enclosing AlternateContent branches report Warning with Observed evidence, while unresolved part profiles and unresolved AlternateContent selections report Warning with MsDocumented evidence only in a non-Strict part with no definitively unselected enclosing branch; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
+        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is Supported-selected (bare drawing, Supported Choice, or choice-less Fallback, with leading Fallback deferred until AlternateContent close); Warning grade precedence: Strict parts and definitively unselected enclosing AlternateContent branches report Warning with Observed evidence, while unresolved part profiles and unresolved AlternateContent selections report Warning with MsDocumented evidence only in a non-Strict part with no definitively unselected enclosing branch; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
         package_loss: "independent";
     }
     if !id.a() || !in_custom_geometry(state, id) {
@@ -3682,9 +3752,23 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
                         );
                         continue;
                     }
+                    (PartProfile::Transitional, DmlBranchSelection::PendingLeadingFallback) => {
+                        let msg = format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local);
+                        if let Some(ctx_idx) = state.alt_stack.iter().rposition(|ctx| ctx.in_pending_fallback) {
+                            if state.pending_dml_errors_total <= acc.limits.findings_per_rule {
+                                state.alt_stack[ctx_idx].pending_dml_errors.push(msg);
+                                state.pending_dml_errors_total = state.pending_dml_errors_total.saturating_add(1);
+                            }
+                            continue;
+                        }
+                        DmlWarnEvidence::Unmeasured
+                    }
                     (PartProfile::Strict, _) | (_, DmlBranchSelection::Unselected) => DmlWarnEvidence::ObservedContext,
                     (PartProfile::Transitional, DmlBranchSelection::Unresolved)
-                    | (PartProfile::Unresolved, DmlBranchSelection::Selected | DmlBranchSelection::Unresolved) => DmlWarnEvidence::Unmeasured,
+                    | (
+                        PartProfile::Unresolved,
+                        DmlBranchSelection::Selected | DmlBranchSelection::Unresolved | DmlBranchSelection::PendingLeadingFallback,
+                    ) => DmlWarnEvidence::Unmeasured,
                 }
             }
             CoordLiteral::MeasuredDecimalFraction | CoordLiteral::OtherInvalid => DmlWarnEvidence::Unmeasured,
@@ -3840,6 +3924,11 @@ struct AltCtx {
     in_selected_branch: bool,
     /// Whether the scanner is currently inside a leading `mc:Fallback` whose selection awaits close.
     in_pending_fallback: bool,
+    /// `DML-COORDINATE` measured fractional Error messages captured while inside a leading
+    /// `mc:Fallback` in a Transitional part, deferred until block close (downgraded to
+    /// `Warning` / `MsDocumented` if a trailing `mc:Choice` or other construct makes selection
+    /// unresolved).
+    pending_dml_errors: Vec<String>,
     /// `STRUCT-SDT-NESTED` run-level Error candidates captured while inside a leading `mc:Fallback`,
     /// deferred until block close (or handed to the nearest pending outer block when nested).
     pending_sdt_errors: Vec<PendingSdtCandidate>,
