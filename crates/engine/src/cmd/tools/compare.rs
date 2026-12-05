@@ -27,6 +27,34 @@ impl CompareOptions {
         let t = if self.white_space { t.to_string() } else { t.split_whitespace().collect::<Vec<_>>().join(" ") };
         if self.case { t } else { t.to_lowercase() }
     }
+
+    /// Normalizes a Ruby object's base text for comparison. When `white_space` is ignored, a
+    /// leading or trailing space that separates the base from non-whitespace text elsewhere in
+    /// the paragraph is preserved as a single space; paragraph-edge whitespace is trimmed and
+    /// repeated internal whitespace is collapsed, matching [`Self::key`] on ordinary text.
+    fn ruby_base_key(&self, base: &str, boundary: RubyBoundary) -> String {
+        let core = self.key(base);
+        if self.white_space {
+            return core;
+        }
+        if core.is_empty() {
+            return if !base.is_empty() && boundary.before && boundary.after { " ".to_string() } else { core };
+        }
+        let lead = boundary.before && base.chars().next().is_some_and(char::is_whitespace);
+        let trail = boundary.after && base.chars().next_back().is_some_and(char::is_whitespace);
+        if !lead && !trail {
+            return core;
+        }
+        let mut out = String::with_capacity(core.len() + usize::from(lead) + usize::from(trail));
+        if lead {
+            out.push(' ');
+        }
+        out.push_str(&core);
+        if trail {
+            out.push(' ');
+        }
+        out
+    }
 }
 
 /// Context and tracking counters for diffing document blocks and paragraph contents.
@@ -100,11 +128,14 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
+            strip_block_revisions(b);
             remap_block_media(b, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
-                remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+                let block = Arc::make_mut(b);
+                strip_block_revisions(block);
+                remap_block_media(block, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
             }
         }
         // The revised document's text boxes get stories of their own in the result, so its
@@ -112,7 +143,9 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         s.doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
     } else {
         for b in &mut revised.body {
-            remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+            let block = Arc::make_mut(b);
+            strip_block_revisions(block);
+            remap_block_media(block, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         std::mem::take(&mut revised.body)
     };
@@ -270,6 +303,105 @@ fn diff_notes(
     }
 }
 
+/// Clears source revision metadata (`ins`, `del`, `fmt_change`) from character properties while
+/// preserving current formatting, returning whether any slot was cleared.
+fn strip_char_revisions(c: &mut CharProps) -> bool {
+    let mut changed = false;
+    if c.ins.take().is_some() {
+        changed = true;
+    }
+    if c.del.take().is_some() {
+        changed = true;
+    }
+    if c.fmt_change.take().is_some() {
+        changed = true;
+    }
+    changed
+}
+
+/// Clears source revision metadata from a content control's typed `run_props` and verbatim OOXML
+/// `rpr_xml` / `end_pr_xml` fragments while preserving current formatting.
+///
+/// When a property bag is emptied by stripping (or when `canonicalize` is true for equality
+/// comparison), the empty bag is removed (`run_props = None`, empty XML wrappers cleared) so
+/// identical visible controls compare equal regardless of source revision history.
+fn strip_control_revisions(ctl: &mut wordcraft_doc::control::ContentControl, canonicalize: bool) -> bool {
+    let mut changed = false;
+    let (cleaned_rpr, rpr_changed) = wordcraft_docx::clean_control_xml(&ctl.rpr_xml, canonicalize);
+    if rpr_changed {
+        ctl.rpr_xml = cleaned_rpr;
+        changed = true;
+    }
+    let (cleaned_end, end_changed) = wordcraft_docx::clean_control_xml(&ctl.end_pr_xml, canonicalize);
+    if end_changed {
+        ctl.end_pr_xml = cleaned_end;
+        changed = true;
+    }
+    if let Some(props) = ctl.run_props.as_mut() {
+        let stripped_props = strip_char_revisions(props);
+        if (stripped_props || rpr_changed || canonicalize) && props.is_empty() {
+            ctl.run_props = None;
+            changed = true;
+        } else if stripped_props {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Clears source revision metadata from every inline-object variant that carries property records
+/// (iteratively walking grouped children), preserving current formatting.
+fn strip_object_revisions(root: &mut InlineObject) -> bool {
+    strip_object_revisions_with(root, false)
+}
+
+fn strip_object_revisions_with(root: &mut InlineObject, canonicalize: bool) -> bool {
+    let mut changed = false;
+    let mut stack = vec![root];
+    while let Some(o) = stack.pop() {
+        match o {
+            InlineObject::Ruby { props, .. } => {
+                changed |= strip_char_revisions(props);
+            }
+            InlineObject::ControlStart { control } => {
+                changed |= strip_control_revisions(control, canonicalize);
+            }
+            InlineObject::Group { children, .. } => {
+                for child in children {
+                    stack.push(&mut child.obj);
+                }
+            }
+            InlineObject::Image { .. }
+            | InlineObject::Graphic { .. }
+            | InlineObject::Shape { .. }
+            | InlineObject::Field { .. }
+            | InlineObject::FieldStart { .. }
+            | InlineObject::FieldEnd
+            | InlineObject::ControlEnd
+            | InlineObject::NoteRef { .. }
+            | InlineObject::BookmarkStart { .. }
+            | InlineObject::BookmarkEnd { .. }
+            | InlineObject::CommentStart { .. }
+            | InlineObject::CommentEnd { .. }
+            | InlineObject::PermStart { .. }
+            | InlineObject::PermEnd { .. }
+            | InlineObject::Equation { .. }
+            | InlineObject::PositionalTab { .. }
+            | InlineObject::Opaque { .. } => {}
+        }
+    }
+    changed
+}
+
+/// Clears source revision metadata from content controls wrapping a table, row, or cell.
+fn strip_control_wrap_revisions(wrap: &mut wordcraft_doc::control::ControlWrap) -> bool {
+    let mut changed = false;
+    for ctl in &mut wrap.open {
+        changed |= strip_control_revisions(ctl, false);
+    }
+    changed
+}
+
 /// Clears tracked revision metadata from a block tree so foreign revision indices from `revised`
 /// never leak into the comparison result document.
 fn strip_block_revisions(b: &mut Block) {
@@ -279,19 +411,12 @@ fn strip_block_revisions(b: &mut Block) {
             Block::Para(p) => {
                 let mut changed = false;
                 for r in &mut p.runs {
-                    if r.props.ins.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.del.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.fmt_change.take().is_some() {
-                        changed = true;
-                    }
+                    changed |= strip_char_revisions(&mut r.props);
                 }
-                changed |= p.mark.ins.take().is_some();
-                changed |= p.mark.del.take().is_some();
-                changed |= p.mark.fmt_change.take().is_some();
+                changed |= strip_char_revisions(&mut p.mark);
+                for o in &mut p.objects {
+                    changed |= strip_object_revisions(o);
+                }
                 changed |= p.props.fmt_change.take().is_some();
                 changed |= p.props.num_change.take().is_some();
                 if let Some(sect) = p.section.as_deref_mut() {
@@ -304,13 +429,16 @@ fn strip_block_revisions(b: &mut Block) {
             }
             Block::Table(t) => {
                 t.props.fmt_change = None;
+                strip_control_wrap_revisions(&mut t.controls);
                 for row in &mut t.rows {
                     row.props.fmt_change = None;
                     if let Some(ex) = row.props.exceptions.as_deref_mut() {
                         ex.fmt_change = None;
                     }
+                    strip_control_wrap_revisions(&mut row.controls);
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
+                        strip_control_wrap_revisions(&mut cell.controls);
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }
@@ -1341,16 +1469,37 @@ fn diff_matched_table(
     }
 }
 
+/// Whether two control wrappers match up to source revision metadata in `run_props`, `rpr_xml`,
+/// and `end_pr_xml`.
+fn same_control_wrap(a: &wordcraft_doc::control::ControlWrap, b: &wordcraft_doc::control::ControlWrap) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.close != b.close || a.open.len() != b.open.len() {
+        return false;
+    }
+    a.open.iter().zip(&b.open).all(|(x, y)| {
+        if x == y {
+            return true;
+        }
+        let mut x = x.clone();
+        let mut y = y.clone();
+        strip_control_revisions(&mut x, true);
+        strip_control_revisions(&mut y, true);
+        x == y
+    })
+}
+
 /// Whether two tables have compatible grid widths, content controls, row counts, cell counts,
 /// spans and vertical merges so their properties and cells can be diffed 1-to-1 without losing
 /// untrackable layout changes.
 fn same_table_cells(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::Table, ctx: &DiffCtx<'_>) -> bool {
     let track_fmt = ctx.opts.formatting && !ctx.plain_revised;
     (!track_fmt || a.grid == b.grid)
-        && a.controls == b.controls
+        && same_control_wrap(&a.controls, &b.controls)
         && a.rows.len() == b.rows.len()
         && a.rows.iter().zip(&b.rows).all(|(ra, rb)| {
-            ra.controls == rb.controls
+            same_control_wrap(&ra.controls, &rb.controls)
                 && ra.props.grid_before == rb.props.grid_before
                 && ra.props.grid_after == rb.props.grid_after
                 && ra.cells.len() == rb.cells.len()
@@ -1358,7 +1507,7 @@ fn same_table_cells(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::T
                     .cells
                     .iter()
                     .zip(&rb.cells)
-                    .all(|(ca, cb)| ca.controls == cb.controls && ca.span() == cb.span() && ca.props.vmerge == cb.props.vmerge)
+                    .all(|(ca, cb)| same_control_wrap(&ca.controls, &cb.controls) && ca.span() == cb.span() && ca.props.vmerge == cb.props.vmerge)
         })
 }
 
@@ -1843,12 +1992,64 @@ enum Key {
     Obj(Box<InlineObject>, Vec<String>),
 }
 
-/// Computes a comparison key for an inline object, taking text box content from `parts` into account.
-fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
+/// Whether non-whitespace plain text appears before or after a Ruby object in its paragraph.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct RubyBoundary {
+    before: bool,
+    after: bool,
+}
+
+/// Byte offsets of the first and last non-whitespace plain-text positions in a paragraph, used to
+/// distinguish interior Ruby boundary spaces (which separate the base from neighbouring text) from
+/// paragraph-edge spaces (which [`CompareOptions::key`] trims for ordinary text).
+#[derive(Clone, Copy)]
+struct ParaTextSpan {
+    first_non_ws: Option<usize>,
+    last_non_ws: Option<usize>,
+}
+
+impl ParaTextSpan {
+    fn of(p: &Paragraph) -> Self {
+        let mut first = None;
+        let mut last = None;
+        let mut objects = p.objects.iter();
+        for (i, c) in p.text.char_indices() {
+            let has_non_ws =
+                if c == OBJ { objects.next().is_some_and(|o| o.plain_text().chars().any(|ch| !ch.is_whitespace())) } else { !c.is_whitespace() };
+            if has_non_ws {
+                first.get_or_insert(i);
+                last = Some(i);
+            }
+        }
+        Self { first_non_ws: first, last_non_ws: last }
+    }
+
+    fn boundary(self, obj_offset: usize) -> RubyBoundary {
+        RubyBoundary {
+            before: self.first_non_ws.is_some_and(|first| first < obj_offset),
+            after: self.last_non_ws.is_some_and(|last| last > obj_offset),
+        }
+    }
+}
+
+/// Computes `ParaTextSpan` only when `opts` ignores white space and `p` contains a Ruby object.
+fn ruby_text_span(p: &Paragraph, opts: &CompareOptions) -> Option<ParaTextSpan> {
+    (!opts.white_space && p.objects.iter().any(|o| matches!(o, InlineObject::Ruby { .. }))).then(|| ParaTextSpan::of(p))
+}
+
+/// Computes a comparison key for an inline object, taking text box content from `parts` into
+/// account, ignoring source-only revision metadata carried in annotation properties, and
+/// normalizing Ruby base text through `opts` while preserving a single boundary space where it
+/// separates the base from adjacent text.
+fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, o: &InlineObject, boundary: RubyBoundary) -> Key {
     let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
     let mut o = o.clone();
     for story in o.text_box_slots() {
         *story = None;
+    }
+    strip_object_revisions_with(&mut o, true);
+    if let InlineObject::Ruby { base, .. } = &mut o {
+        *base = opts.ruby_base_key(base, boundary);
     }
     Key::Obj(Box::new(o), texts)
 }
@@ -1877,8 +2078,22 @@ fn note_ref_positions(p: &Paragraph, opts: &CompareOptions) -> Vec<String> {
 /// Whether two paragraphs hold the same objects, as compared, with note references at the same
 /// normalized text positions.
 fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, a: &Paragraph, b: &Paragraph) -> bool {
-    if a.objects.len() != b.objects.len() || !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || obj_key(parts, x) == obj_key(parts, y)) {
+    if a.objects.len() != b.objects.len() {
         return false;
+    }
+    if a.objects.is_empty() {
+        return true;
+    }
+    let (span_a, span_b) = (ruby_text_span(a, opts), ruby_text_span(b, opts));
+    let mut offs_a = span_a.map(|_| a.text.match_indices(OBJ).map(|(i, _)| i));
+    let mut offs_b = span_b.map(|_| b.text.match_indices(OBJ).map(|(i, _)| i));
+    for (x, y) in a.objects.iter().zip(&b.objects) {
+        let ba = span_a.zip(offs_a.as_mut().and_then(Iterator::next)).map(|(s, off)| s.boundary(off)).unwrap_or_default();
+        let bb = span_b.zip(offs_b.as_mut().and_then(Iterator::next)).map(|(s, off)| s.boundary(off)).unwrap_or_default();
+        let identical = x == y && (opts.white_space || !matches!(x, InlineObject::Ruby { .. }) || ba == bb);
+        if !identical && obj_key(parts, opts, x, ba) != obj_key(parts, opts, y, bb) {
+            return false;
+        }
     }
     if a.text != b.text && a.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })) {
         return note_ref_positions(a, opts) == note_ref_positions(b, opts);
@@ -1887,10 +2102,12 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
 }
 
 /// Words with the spaces after them ("The ", "cat "), or single characters, and the objects
-/// between them. Objects with text (fields, equations…) count as their text. Each token records
-/// the byte range it came from in `p`, so its output segment can take that source run's
-/// formatting. An object's flattened text (or a broken marker's placeholder) maps to the marker's
-/// own range, which is the nearest formatting the object has.
+/// between them. Objects with text (fields, equations…) count as their text, except Ruby guides
+/// which stay atomic objects so a guide formatting or reading change is tracked without losing the
+/// annotation at either endpoint. Each token records the byte range it came from in `p`, so its
+/// output segment can take that source run's formatting. An object's flattened text (or a broken
+/// marker's placeholder) maps to the marker's own range, which is the nearest formatting the
+/// object has.
 fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
     fn push(v: &mut Vec<Tok<'_>>, cur: &mut String, start: usize, end: usize, c: char, characters: bool) {
         cur.push(c);
@@ -1912,7 +2129,7 @@ fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
             continue;
         }
         match objects.next() {
-            Some(o) if o.plain_text().is_empty() => {
+            Some(o) if o.plain_text().is_empty() || matches!(o, InlineObject::Ruby { .. }) => {
                 if !cur.is_empty() {
                     v.push(Tok::Text(std::mem::take(&mut cur), cur_start..i));
                 }
@@ -2012,7 +2229,9 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
             let _ = p.insert_text(at, t, props);
         }
         Some(Tok::Obj(o, _)) => {
-            let _ = p.insert_object(at, (*o).clone(), props);
+            let mut obj = (*o).clone();
+            strip_object_revisions(&mut obj);
+            let _ = p.insert_object(at, obj, props);
         }
         None => {}
     }
@@ -2048,12 +2267,17 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let plain_revised = ctx.plain_revised;
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
     let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
+    let (span_a, span_b) = (ruby_text_span(a, ctx.opts), ruby_text_span(b, ctx.opts));
     let (ka, kb): (Vec<_>, Vec<_>) = {
-        let key = |t: &Tok<'_>| match t {
-            Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
-            Tok::Obj(o, _) => obj_key(&doc.parts, o),
+        let keys = |toks: &[Tok<'_>], span: Option<ParaTextSpan>| -> Vec<Key> {
+            toks.iter()
+                .map(|t| match t {
+                    Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
+                    Tok::Obj(o, range) => obj_key(&doc.parts, ctx.opts, o, span.map(|s| s.boundary(range.start)).unwrap_or_default()),
+                })
+                .collect()
         };
-        (ta.iter().map(&key).collect(), tb.iter().map(&key).collect())
+        (keys(&ta, span_a), keys(&tb, span_b))
     };
     let ops = lcs_ops(&ka, &kb, ctx.budget);
     // Only at character granularity: a matched whole word almost never happens by coincidence,
