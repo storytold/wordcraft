@@ -334,6 +334,48 @@ fn shift_tab_and_tab_change_list_levels() {
 }
 
 #[test]
+fn tab_anywhere_in_bullet_item_indents_to_nested_levels() {
+    let mut s = typed("* One\nTwo\t");
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(1))]);
+    typ(&mut s, "\t");
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(2))]);
+    // Shift+Tab promotes back, and Undo reverts the last Tab step.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(1))]);
+    run(&mut s, "text.backTab", json!({}));
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(0))]);
+
+    // Bullets whose numbering comes from a paragraph style also demote from any caret offset.
+    let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Bullet, false);
+    let levels = |s: &Session| -> Vec<Option<u8>> {
+        s.doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .map(|p| s.doc.styles.resolve_para(&p.props).numbering.filter(|n| n.num != 0).map(|n| n.level))
+            .collect()
+    };
+    s.sel = crate::Selection::caret(Pos::body(1, 2));
+    typ(&mut s, "\t");
+    assert_eq!(levels(&s), [Some(0), Some(1)]);
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Beta");
+
+    // An explicit num=0 override still suppresses style numbering and inserts a literal tab.
+    s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+    s.sel = crate::Selection::caret(Pos::body(0, 2));
+    typ(&mut s, "\t");
+    assert_eq!(levels(&s), [None, Some(1)]);
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "Al\tpha");
+
+    // Non-bullet numbering (direct or style-inherited) still inserts a tab when caret is not at offset 0.
+    let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Numbered, false);
+    s.sel = crate::Selection::caret(Pos::body(1, 2));
+    typ(&mut s, "\t");
+    assert_eq!(levels(&s), [Some(0), Some(0)]);
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Be\tta");
+}
+
+#[test]
 fn backspace_at_the_start_of_an_item_removes_the_number_then_the_indent() {
     let mut s = typed("* One\nTwo");
     run(&mut s, "caret.home", json!({}));

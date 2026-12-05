@@ -174,9 +174,9 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
     Ok(())
 }
 
-/// In a table: next cell (adds a row at the end). At the start of a list item: demote. With "Set
-/// left- and first-indent with tabs and backspaces" on, at the start of a line of a paragraph with
-/// text: indent. Else a tab.
+/// In a table: next cell (adds a row at the end). At the start of a list item (or anywhere in a
+/// bulleted list item): demote. With "Set left- and first-indent with tabs and backspaces" on, at
+/// the start of a line of a paragraph with text: indent. Else a tab.
 pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
     if let Some((tpath, r, c)) = s.sel.focus.path.cell() {
         let story = s.sel.focus.story;
@@ -201,9 +201,10 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
     }
     let f = s.sel.focus.clone();
     if s.sel.is_collapsed()
-        && f.off == 0
-        && let Some(n) = s.doc.para_at(&f).and_then(|x| x.props.numbering)
-        && n.num != 0
+        && let Some(para) = s.doc.para_at(&f)
+        && let Some(n) = s.doc.styles.resolve_para(&para.props).numbering.filter(|n| n.num != 0)
+        && ((f.off == 0 && para.props.numbering.is_some())
+            || s.doc.numbering.level(n.num, n.level).is_some_and(|l| l.format == wordcraft_doc::section::NumFormat::Bullet))
     {
         let para = s.doc.para_mut(f.story, &f.path)?;
         let level = n.level.saturating_add(1).min(8);
