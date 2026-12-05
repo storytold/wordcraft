@@ -521,8 +521,12 @@ impl P {
         } else if self.peek() == Some('〖') {
             self.i += 1;
             let g = self.group(Some('〖'), &['〗']);
+            // Before a script the closed group stays whole, so `attach_script` takes it as the
+            // grouping it is: `〖a_b〗^c` is a_b with a superscript, and in `〖〖a〗〗^2` only the
+            // outer pair goes. Elsewhere the brackets are dropped here.
+            let scripted = self.after_group() && matches!(self.peek(), Some('^' | '_'));
             out = match g {
-                MNode::Delim { elems, .. } if elems.len() == 1 => elems.into_iter().next().unwrap_or_default(),
+                MNode::Delim { elems, .. } if elems.len() == 1 && !scripted => elems.into_iter().next().unwrap_or_default(),
                 other => vec![other],
             };
             self.postfix(&mut out, stops, true);

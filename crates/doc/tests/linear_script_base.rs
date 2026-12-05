@@ -79,3 +79,27 @@ fn invisible_brackets_before_a_space_stay_a_delimiter() {
     let n = parse_linear("〖a+b〗 ^2");
     assert!(matches!(&n[..], [MNode::Delim { beg: None, end: None, .. }, ..]), "{n:?}");
 }
+
+#[test]
+fn invisible_brackets_group_a_script_base_inside_an_operand() {
+    // A radical's operand reads `〖…〗` itself; the grouping must hold until the script attaches,
+    // as it does outside an operand.
+    let rad_e = |s: &str| match &parse_linear(s)[..] {
+        [MNode::Rad { e, .. }] => e.clone(),
+        other => panic!("{s}: {other:?}"),
+    };
+    // `√〖a_b〗^c`: a superscript on the base a_b, not a_b^c.
+    let a_b = MNode::Script { kind: ScriptKind::Sub, base: a("a"), sub: a("b"), sup: Vec::new() };
+    assert_eq!(rad_e("√〖a_b〗^c"), vec![sup(vec![a_b.clone()], a("c"))]);
+    assert_eq!(parse_linear("〖a_b〗^c"), rad_e("√〖a_b〗^c"), "same as outside the radical");
+    // `√〖〖a〗〗^2`: the outer pair groups, the inner one stays as a delimiter.
+    let invisible = MNode::Delim { beg: None, end: None, sep: None, grow: true, shp_match: false, elems: vec![a("a")] };
+    assert_eq!(rad_e("√〖〖a〗〗^2"), vec![sup(vec![invisible], a("2"))]);
+    // Both print back the same inside a radical.
+    for e in [vec![sup(vec![a_b], a("c"))], rad_e("√〖〖a〗〗^2")] {
+        let n = vec![MNode::Rad { deg: Vec::new(), deg_hide: true, e }];
+        assert_eq!(parse_linear(&to_linear(&n)), n, "{}", to_linear(&n));
+    }
+    // A lone grouped operand without a script still loses its brackets.
+    assert_eq!(rad_e("√〖a+b〗"), a("a+b"));
+}
