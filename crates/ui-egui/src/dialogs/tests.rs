@@ -946,6 +946,112 @@ fn font_dialog_formats_a_bullet_and_hands_it_back() {
     }
 }
 
+/// The Font dialog's missing-font notes update when the font in either box changes.
+#[test]
+fn font_dialog_missing_font_note_updates_when_font_changes() {
+    use egui::accesskit::Role;
+
+    // `FontPicker` stays disabled while `Catalog::global()` scans in a fresh nextest process.
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut app = app_with("Hello 你好");
+    let _ = app.run("select.all", json!({}));
+    let _ = app.run("format.set", json!({"props": {"font": "JetBrains Mono", "fontEa": "JetBrains Mono"}}));
+    let mut h = app_harness(app);
+    h.run_steps(2);
+
+    let id = open_named(&mut h, "font", json!({}));
+    h.run_steps(2);
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as(), None, "installed Latin font starts with no note");
+        assert_eq!(form.shown_as_ea(), None, "installed Asian font starts with no note");
+    }
+
+    let commit_box = |h: &mut egui_kittest::Harness<'_, WordApp>, label: &str, value: &str| {
+        h.get_by_role_and_label(Role::ComboBox, label).click();
+        h.step();
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.event(egui::Event::Text(value.into()));
+        h.step();
+        h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+    };
+
+    commit_box(&mut h, "Latin text font:", "Wordcraft Dialog Gone");
+    let want_latin = h.state_mut().font_dialog_warning("Wordcraft Dialog Gone");
+    assert!(want_latin.is_some(), "missing Latin font has a substitute");
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as(), want_latin.as_deref(), "Latin missing-font note updates when the font changes");
+    }
+
+    commit_box(&mut h, "Asian text font:", "Wordcraft Mincho Gone");
+    let want_ea = h.state_mut().east_asian_font_box_warning("Wordcraft Mincho Gone", "Wordcraft Dialog Gone");
+    assert!(want_ea.is_some(), "missing Asian font has a substitute");
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as_ea(), want_ea.as_deref(), "Asian missing-font note updates when the font changes");
+    }
+
+    commit_box(&mut h, "Latin text font:", " JetBrains Mono ");
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as(), None, "restoring an installed Latin font clears its note");
+    }
+}
+
+/// A font added or removed while the Font dialog is open (Add Font…, the control channel, another window) leaves
+/// the font the user left alone: OK sent the name the box shows (宋体 for SimSun) once the font list changed under it.
+#[test]
+fn font_dialog_ok_keeps_the_font_when_fonts_change_while_it_is_open() {
+    // A font named as the box shows the selection's font, so the box's name now goes to a font of its own.
+    const SHOWN: &str = "Wcsong Shown 4";
+    let mut font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/JetBrainsMono-Regular.ttf")).unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [(utf16("JetBrains Mono"), utf16(SHOWN)), (b"JetBrains Mono".to_vec(), SHOWN.as_bytes().to_vec())] {
+        let mut i = 0;
+        while let Some(at) = font[i..].windows(from.len()).position(|w| w == from) {
+            font[i + at..i + at + to.len()].copy_from_slice(&to);
+            i += at + to.len();
+        }
+    }
+    let data = wordcraft_engine::cmd::insert::base64_encode(&font);
+    let mut app = app_with("Hello");
+    let _ = app.run("select.all", json!({}));
+    let _ = app.run("format.set", json!({"props": {"font": "SimSun", "fontCs": "SimSun"}}));
+    let fonts = |app: &WordApp| {
+        let c = char_props_at_start(app);
+        (c.font, c.font_cs)
+    };
+    let before = fonts(&app);
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let listed = |h: &mut egui_kittest::Harness<'_, WordApp>| h.state_mut().previews.families().iter().any(|f| f == SHOWN);
+    assert!(!listed(&mut h), "{SHOWN} is not installed yet");
+
+    // Added while the dialog is open, then removed while it is open again: OK sends no font either time.
+    for (change, params) in [("font.add", json!({"data": data, "name": "WcsongShown4-Regular.ttf"})), ("font.remove", json!({"family": SHOWN}))] {
+        let id = open_named(&mut h, "font", json!({}));
+        h.state_mut().dialog_host.get_mut_by_id::<FontHost>(id).expect("font dialog open").form_mut().open_on_localized(SHOWN, "SimSun");
+        h.run_steps(2);
+        h.state_mut().run(change, params).unwrap_or_else(|e| panic!("{change}: {e}"));
+        h.run_steps(2);
+        assert_eq!(listed(&mut h), change == "font.add", "{change} changed the font list while the dialog is open");
+        confirm(&mut h, id);
+        assert!(!is_open(h.state(), "font"), "OK closes the dialog");
+        assert_eq!(fonts(h.state()), before, "OK after {change} keeps the font the user left alone");
+    }
+}
+
 // ---------------------------------------------------------------- Find and Replace
 
 /// #4177: Replace All in the Find and Replace dialog, with Regular expressions on, expands
