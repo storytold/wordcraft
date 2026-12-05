@@ -227,6 +227,14 @@ test source in File › Options › Language and on the bar's Install.
 | `screenshot`, `click`, `key`, `ui_inspect` | the open window only |
 | `agent_folders` | where agents put files to open and find what they saved: `read_folder`, `write_folder` (a path or `null`) |
 
+With `type_text` and `paragraphs: true`, paragraph breaks also apply Define styles based on
+your formatting when enabled. The option defaults to `false`. Enable it with
+`execute` using `{"command": "tools.autocorrect", "params": {"defineStyles": true}}`.
+Enter gives a manually formatted Normal paragraph the matching Heading 1, 2, or 3 style
+when exactly one heading matches and conversion preserves its appearance and proofing settings.
+A heading that would change the text's language or proofing setting does not count as a match.
+The `defineStyles` parameter accepts only a boolean.
+
 ### Several documents
 
 `new_document` and `open_document` (the commands `file.new` and `file.open`) open another
