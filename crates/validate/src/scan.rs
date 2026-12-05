@@ -396,6 +396,31 @@ pub(crate) enum DmlWarnEvidence {
     Unmeasured,
 }
 
+/// `STRUCT-SDT-NESTED` scan scoping mode for a single XML part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SdtScope {
+    /// Out of scope (non-story part, orphan part, or unreferenced header part).
+    Off,
+    /// Actively consumed story part: emit errors and withholding notes onto `acc` directly.
+    Active,
+    /// Header part visited before the main document part: buffer `STRUCT-SDT-NESTED` outputs on
+    /// [`PartScan::deferred_sdt`] and commit them after `word/document.xml` establishes whether an
+    /// active `w:headerReference` binds this header.
+    Deferred,
+}
+
+/// Buffered `STRUCT-SDT-NESTED` outputs for a header part scanned before the main document part.
+#[derive(Default)]
+pub(crate) struct DeferredSdtPart {
+    pub ran: bool,
+    pub sdt_errors: Vec<String>,
+    pub sdt_warnings: Vec<String>,
+    pub warning_overflow: bool,
+    pub error_overflow: bool,
+    pub ns_withheld: bool,
+    pub alt_unresolved: bool,
+}
+
 /// The result of scanning one XML or `.rels` part.
 pub(crate) struct PartScan {
     pub malformed: Option<String>,
@@ -448,6 +473,9 @@ pub(crate) struct PartScan {
     /// admission onto a selected sole leading `mc:Fallback` at the pending cap (checked after all
     /// parts finish so normal truncation is not duplicated).
     pub sdt_nesting_warning_overflow: bool,
+    /// Buffered `STRUCT-SDT-NESTED` outputs for a header part scanned before the main document
+    /// part (`SdtScope::Deferred`), committed only when an active `w:headerReference` binds it.
+    pub deferred_sdt: Option<DeferredSdtPart>,
     /// All XML events and story facts were examined; absence joins may use this part.
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
@@ -829,8 +857,18 @@ struct State {
     part_profile: PartProfile,
     /// Monotonic sequence number source for `w:sdt` (and unresolved `sdt`) frames.
     sdt_seq: u64,
-    /// Whether this part is in `STRUCT-SDT-NESTED` scope (relationship-reachable story part).
+    /// Whether this part is in `STRUCT-SDT-NESTED` scope (actively consumed story part).
     sdt_scoped: bool,
+    /// Whether `STRUCT-SDT-NESTED` outputs for this part are buffered onto `PartScan::deferred_sdt`
+    /// rather than emitted directly to `acc` (for header parts visited before the main part).
+    sdt_deferred: bool,
+    /// Whether `STRUCT-SDT-NESTED` ran in this part (buffered when `sdt_deferred`).
+    sdt_nesting_ran: bool,
+    /// Buffered `STRUCT-SDT-NESTED` run-level error messages when `sdt_deferred`, capped at
+    /// `findings_per_rule + 1`.
+    sdt_deferred_errors: Vec<String>,
+    /// Whether an unresolved namespace withheld `STRUCT-SDT-NESTED` when `sdt_deferred`.
+    sdt_nesting_ns_withheld: bool,
     /// A direct nested SDT pair was encountered under an `mc:AlternateContent` block whose branch
     /// selection is unresolved: withhold `STRUCT-SDT-NESTED` Error/Warning and mark the run Incomplete.
     sdt_nesting_alt_unresolved: bool,
@@ -1140,10 +1178,10 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 /// Scan one part. Well-formedness, illegal characters, namespace findings, structural findings and
 /// `XML-INVALID-CHAR` reference findings are added to `acc`; the collected story facts and every
 /// `r:id`/`r:embed`/`r:link` value come back on the `PartScan`.
-pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, reachable: bool, acc: &mut Acc) -> PartScan {
+pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, sdt_scope: SdtScope, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.sdt_nesting_warnings*2,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*11";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.sdt_deferred_errors*1,field.sdt_nesting_warnings*3,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*11";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1152,11 +1190,12 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, reachable: bool,
 
     let mut reader = XmlReader::new(text);
     let mut buf = Vec::new();
-    // Consumed-only scoping local to STRUCT-SDT-NESTED: only story parts reachable by
-    // relationships from package rels or a consumed part's rels are checked. The shared
-    // story_roles classifier grants roles from content type alone for other checks.
-    let sdt_scoped = role.is_story() && reachable;
-    let mut state = State { fact_cap: acc.limits.facts, sdt_scoped, ..State::default() };
+    // Consumed-only scoping local to STRUCT-SDT-NESTED: only consumed story parts are checked
+    // (relationship-reachable story parts, and for header-only parts only those bound by an
+    // active w:headerReference in the main document).
+    let sdt_scoped = role.is_story() && sdt_scope != SdtScope::Off;
+    let sdt_deferred = sdt_scoped && sdt_scope == SdtScope::Deferred;
+    let mut state = State { fact_cap: acc.limits.facts, sdt_scoped, sdt_deferred, ..State::default() };
     let mut out = PartScan {
         malformed: None,
         unknown_prefixes: Vec::new(),
@@ -1181,6 +1220,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, reachable: bool,
         dml_coordinate_warnings: Vec::new(),
         sdt_nesting_warnings: Vec::new(),
         sdt_nesting_warning_overflow: false,
+        deferred_sdt: None,
         facts_complete: false,
         syntax_complete: false,
     };
@@ -1428,8 +1468,20 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, reachable: bool,
     out.content_part_unresolved = state.content_part_unresolved;
     out.fact_capped = state.fact_capped;
     out.refs_capped = state.refs_capped;
-    out.sdt_nesting_warnings = std::mem::take(&mut state.sdt_nesting_warnings);
-    out.sdt_nesting_warning_overflow = state.sdt_nesting_warning_overflow_withheld;
+    if state.sdt_deferred {
+        out.deferred_sdt = Some(DeferredSdtPart {
+            ran: state.sdt_nesting_ran,
+            sdt_errors: std::mem::take(&mut state.sdt_deferred_errors),
+            sdt_warnings: std::mem::take(&mut state.sdt_nesting_warnings),
+            warning_overflow: state.sdt_nesting_warning_overflow_withheld,
+            error_overflow: state.sdt_nesting_overflow_withheld,
+            ns_withheld: state.sdt_nesting_ns_withheld,
+            alt_unresolved: state.sdt_nesting_alt_unresolved,
+        });
+    } else {
+        out.sdt_nesting_warnings = std::mem::take(&mut state.sdt_nesting_warnings);
+        out.sdt_nesting_warning_overflow = state.sdt_nesting_warning_overflow_withheld;
+    }
     out.unknown_prefixes.sort_unstable();
     out.unknown_prefixes.dedup();
     out
@@ -1774,7 +1826,7 @@ fn resolve_closed_sdt_candidate(state: &mut State, mut cand: PendingSdtCandidate
 fn resolve_closed_pending_sdt(state: &mut State, closed: AltCtx, sole_fallback_selected: bool, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.alt_stack*4,field.frames*1,field.pending_sdt_errors*4,field.pending_sdt_warnings*4,field.pending_sdt_withheld*4";
+        collections: "field.alt_stack*4,field.frames*1,field.pending_sdt_errors*4,field.pending_sdt_warnings*4,field.pending_sdt_withheld*4,field.sdt_deferred_errors*1";
         scope: "closing mc:AlternateContent deferred SDT nesting candidate resolution";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap; fact budget";
         fallback: "re-evaluate buffered errors, warnings, and withheld candidates at AlternateContent close without letting withheld, pending-repeating, or warning candidates crowd out errors, and record Incomplete if any error or warning candidate was refused admission without normal truncation";
@@ -1822,8 +1874,11 @@ fn resolve_closed_pending_sdt(state: &mut State, closed: AltCtx, sole_fallback_s
     if closed.pending_sdt_error_overflow {
         if let Some(outer_idx) = outer_pending_idx {
             state.alt_stack[outer_idx].pending_sdt_error_overflow = true;
-        } else if acc.sdt_nesting_errors() <= acc.limits.findings_per_rule {
-            state.sdt_nesting_overflow_withheld = true;
+        } else {
+            let emitted = if state.sdt_deferred { state.sdt_deferred_errors.len() } else { acc.sdt_nesting_errors() };
+            if emitted <= acc.limits.findings_per_rule {
+                state.sdt_nesting_overflow_withheld = true;
+            }
         }
     }
     if closed.pending_sdt_warning_overflow {
@@ -1994,11 +2049,11 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
         ));
         acc.set_incomplete();
     }
-    if state.sdt_nesting_alt_unresolved {
+    if !state.sdt_deferred && state.sdt_nesting_alt_unresolved {
         acc.note(format!("{part}: STRUCT-SDT-NESTED could not be decided because mc:AlternateContent branch selection is unresolved"));
         acc.set_incomplete();
     }
-    if state.sdt_nesting_overflow_withheld {
+    if !state.sdt_deferred && state.sdt_nesting_overflow_withheld {
         acc.note(format!("{part}: STRUCT-SDT-NESTED deferred error candidate queue reached the per-rule cap; further candidates were withheld"));
         acc.set_incomplete();
     }
@@ -2374,7 +2429,7 @@ fn sdt_context(frames: &[Frame], outer_idx: usize) -> SdtContext {
 fn emit_sdt_nesting(state: &mut State, kind: SdtNestingKind, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.sdt_nesting_warnings*2,field.withheld*1";
+        collections: "field.sdt_deferred_errors*2,field.sdt_nesting_warnings*2,field.withheld*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
         fallback: "emit measured run-level errors ahead of buffered interim block warnings; withhold and mark Incomplete on unresolved namespaces";
@@ -2383,7 +2438,14 @@ fn emit_sdt_nesting(state: &mut State, kind: SdtNestingKind, part: &str, acc: &m
 
     match kind {
         SdtNestingKind::InlineError => {
-            acc.add_sdt_nesting_error(part.to_string(), format!("w:sdt in {part} is directly nested inside another run-level w:sdt's w:sdtContent"));
+            let msg = format!("w:sdt in {part} is directly nested inside another run-level w:sdt's w:sdtContent");
+            if state.sdt_deferred {
+                if state.sdt_deferred_errors.len() <= acc.limits.findings_per_rule {
+                    state.sdt_deferred_errors.push(msg);
+                }
+            } else {
+                acc.add_sdt_nesting_error(part.to_string(), msg);
+            }
         }
         SdtNestingKind::BlockWarning => {
             // EXPEDIENT INTERIM (measurement owed): direct nesting where the outer w:sdt is
@@ -2396,7 +2458,11 @@ fn emit_sdt_nesting(state: &mut State, kind: SdtNestingKind, part: &str, acc: &m
             }
         }
         SdtNestingKind::UnresolvedNamespace => {
-            state.withheld.insert("STRUCT-SDT-NESTED");
+            if state.sdt_deferred {
+                state.sdt_nesting_ns_withheld = true;
+            } else {
+                state.withheld.insert("STRUCT-SDT-NESTED");
+            }
         }
     }
 }
@@ -2728,12 +2794,13 @@ fn on_sdt_event(
 }
 
 /// `STRUCT-SDT-NESTED`: direct nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening
-/// non-MCE element) in relationship-reachable story parts only (consumed-only guard local to this
-/// check), evaluated under `mc:AlternateContent` branch selection.
+/// non-MCE element) in actively consumed story parts only (consumed-only guard local to this
+/// check: relationship-reachable story parts, and for header parts only those bound by an active
+/// `w:headerReference`), evaluated under `mc:AlternateContent` branch selection.
 /// - Direct run-level (inline) nesting in a selected branch: `Error` / `Observed` (issue #8234;
-///   measured refused across all seven story parts — main document, header `P4`, glossary `P5`,
-///   footer `Q1`, footnotes `Q2`, endnotes `Q3`, comments `Q4` — and selected MCE branches:
-///   selected `mc:Choice` `P1` and sole `mc:Fallback` `P2`).
+///   measured refused across all seven story parts — main document, actively referenced header
+///   `P4`, glossary `P5`, footer `Q1`, footnotes `Q2`, endnotes `Q3`, comments `Q4` — and selected
+///   MCE branches: selected `mc:Choice` `P1` and sole `mc:Fallback` `P2`).
 /// - Direct block-level nesting (body, row, cell, text box, glossary) in a selected branch:
 ///   `Warning` / `MsDocumented`, EXPEDIENT INTERIM (measurement owed).
 /// - Unresolved `mc:AlternateContent` selection intersecting the pair (including inside either
@@ -2741,7 +2808,8 @@ fn on_sdt_event(
 ///   (P3 confirms Word opens when an unresolved `Choice` is skipped to a clean `Fallback`).
 /// - Indirect ancestry (through `w:p`, `w:tbl`/`w:tr`/`w:tc`, `w:txbxContent`, etc.),
 ///   repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`, #5811),
-///   non-story or relationship-unreachable orphan parts, and definitively unselected
+///   non-story parts, relationship-unreachable orphan parts, relationship-only headers with no
+///   active `w:headerReference` (measured open in Word), and definitively unselected
 ///   `mc:AlternateContent` branches (P6): no finding.
 ///
 /// Runs before the element's own frame is pushed.
@@ -2763,7 +2831,11 @@ fn check_sdt_nesting(state: &mut State, id: &ElemId, sdt_scoped: bool, part: &st
         return None;
     }
     if id.w() {
-        acc.ran_sdt_nesting();
+        if state.sdt_deferred {
+            state.sdt_nesting_ran = true;
+        } else {
+            acc.ran_sdt_nesting();
+        }
     }
     let (outer_idx, content_idx) = effective_parent_pair(&state.frames)?;
     let outer = &state.frames[outer_idx];
@@ -6550,7 +6622,7 @@ mod tests {
     fn entity_replacement_with_markup_or_refs_marks_syntax_and_facts_incomplete() {
         let mut acc = Acc::with_limits(crate::Limits::default());
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY m "<w:p/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>&m;</w:t></w:r></w:p></w:body></w:document>"#;
-        let scan = scan_part("word/document.xml", xml, PartRole::Main, true, &mut acc);
+        let scan = scan_part("word/document.xml", xml, PartRole::Main, SdtScope::Active, &mut acc);
         assert!(scan.malformed.is_none());
         assert!(!scan.syntax_complete);
         assert!(!scan.facts_complete);
@@ -6562,7 +6634,7 @@ mod tests {
         // Entity supplies begin, visible markup supplies end -> no FLD-UNBALANCED, verdict Incomplete.
         let mut acc = Acc::with_limits(crate::Limits::default());
         let balanced_via_entity = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY b "<w:fldChar w:fldCharType='begin'/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>&b;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
-        let _ = scan_part("word/document.xml", balanced_via_entity, PartRole::Main, true, &mut acc);
+        let _ = scan_part("word/document.xml", balanced_via_entity, PartRole::Main, SdtScope::Active, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
         assert!(!report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "{report:?}");
@@ -6570,7 +6642,7 @@ mod tests {
         // Extra end BEFORE unchecked replacement stays proven (1 extra end, not 2).
         let mut acc2 = Acc::with_limits(crate::Limits::default());
         let earlier_and_later = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY b "<w:fldChar w:fldCharType='begin'/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&b;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
-        let _ = scan_part("word/document.xml", earlier_and_later, PartRole::Main, true, &mut acc2);
+        let _ = scan_part("word/document.xml", earlier_and_later, PartRole::Main, SdtScope::Active, &mut acc2);
         let report2 = acc2.finish();
         let f = report2.findings.iter().find(|f| f.rule == "FLD-UNBALANCED").expect("earlier extra end survives");
         assert!(f.message.contains("1 w:fldChar end(s)"), "unexpected count: {f:?}");
@@ -6589,7 +6661,7 @@ mod tests {
         );
         let start = std::time::Instant::now();
         let mut acc = Acc::with_limits(crate::Limits::default());
-        let scan = scan_part("word/document.xml", &xml, PartRole::Main, true, &mut acc);
+        let scan = scan_part("word/document.xml", &xml, PartRole::Main, SdtScope::Active, &mut acc);
         assert!(scan.malformed.is_none(), "{:?}", scan.malformed);
         assert!(start.elapsed() < std::time::Duration::from_secs(2), "entity traversal took {:?}", start.elapsed());
 
@@ -6634,7 +6706,7 @@ mod tests {
     fn unresolved_comment_range_note_names_comment_pairing() {
         let mut acc = Acc::with_limits(crate::Limits::default());
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "http://schemas.openxmlformats.org/wordprocessingml/2006/main">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:u="&ns;"><w:body><w:p><w:commentRangeStart w:id="1"/><u:commentRangeEnd w:id="1"/></w:p></w:body></w:document>"#;
-        let _ = scan_part("word/document.xml", xml, PartRole::Main, true, &mut acc);
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, SdtScope::Active, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
         assert!(
@@ -6651,7 +6723,7 @@ mod tests {
         // claiming a range was open across the skipped AlternateContent.
         let mut acc = Acc::with_limits(crate::Limits::default());
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><mc:AlternateContent><mc:Choice Requires="w14"><w:r/></mc:Choice><mc:Fallback><w:r/></mc:Fallback></mc:AlternateContent><w:commentRangeStart w:id="1"/></w:p></w:body></w:document>"#;
-        let _ = scan_part("word/document.xml", xml, PartRole::Main, true, &mut acc);
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, SdtScope::Active, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
         let pairing_notes: Vec<&str> =
@@ -6719,7 +6791,7 @@ mod tests {
             ),
         ] {
             let mut acc = Acc::with_limits(crate::Limits::default());
-            let _ = scan_part("word/document.xml", &xml, PartRole::Main, true, &mut acc);
+            let _ = scan_part("word/document.xml", &xml, PartRole::Main, SdtScope::Active, &mut acc);
             let report = acc.finish();
             assert_eq!(report.verdict, crate::Verdict::Incomplete, "{label}: {report:?}");
             assert!(!report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED"), "{label}: {report:?}");
@@ -6774,7 +6846,7 @@ mod tests {
             ),
         ] {
             let mut acc = Acc::with_limits(crate::Limits::default());
-            let _ = scan_part("word/document.xml", &xml, PartRole::Main, true, &mut acc);
+            let _ = scan_part("word/document.xml", &xml, PartRole::Main, SdtScope::Active, &mut acc);
             let report = acc.finish();
             assert_eq!(report.verdict, crate::Verdict::Fail, "{label}: {report:?}");
             assert!(report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED" && f.severity == crate::Severity::Error), "{label}: {report:?}");
@@ -6792,7 +6864,7 @@ mod tests {
             "<w:p><w:sdt><w:sdtPr><w:date>&rep;</w:date></w:sdtPr><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:p>",
         );
         let mut acc = Acc::with_limits(crate::Limits::default());
-        let _ = scan_part("word/document.xml", &clean_with_date_entity, PartRole::Main, true, &mut acc);
+        let _ = scan_part("word/document.xml", &clean_with_date_entity, PartRole::Main, SdtScope::Active, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
         assert!(report.findings.is_empty(), "{report:?}");

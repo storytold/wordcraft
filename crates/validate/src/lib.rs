@@ -402,20 +402,22 @@ pub(crate) const STRUCT_TC_NO_P: RuleSpec = RuleSpec { id: "STRUCT-TC-NO-P", sev
 /// unrecorded.
 pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::Observed };
 /// `STRUCT-SDT-NESTED`: a `w:sdt` directly nested inside another `w:sdt`'s `w:sdtContent`
-/// (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element) in relationship-reachable
-/// story parts (consumed-only reachability guard local to this check).
+/// (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element) in actively consumed
+/// story parts (consumed-only reachability guard local to this check: relationship-reachable
+/// story parts, and for header parts only those bound by an active `w:headerReference` in the
+/// main document).
 /// Observed (issue #8234): a corpus document with directly nested run-level placeholder SDTs
 /// was refused by Word for Windows and prompted recovery in Word for Mac (refusal side under
 /// the binary-open ruling), while either SDT alone or both removed opened clean; a minimal
 /// synthetic directly nesting one run-level `w:sdt` inside another's `w:sdtContent` refused
 /// in Word for Mac while a single run-level SDT opened clean. Follow-up Windows Word probe
 /// batches measured run-level pairs in selected `mc:Choice` (`P1`), sole `mc:Fallback` (`P2`),
-/// referenced header (`P4`), glossary (`P5`), footer (`Q1`), footnotes (`Q2`), endnotes (`Q3`),
-/// and comments (`Q4`) as refused across two fresh sessions each, while `P3` (unresolved
-/// `mc:Choice` with clean `mc:Fallback`), `P6` (unselected `mc:Fallback`), and single-SDT
-/// validity controls (`P0`, `P5b`, `Q0`, `Q1s`–`Q4s`) opened clean. Direct run-level nesting
-/// across all seven relationship-reachable story parts in a selected branch reports `Error` /
-/// `Observed`.
+/// actively referenced header (`P4`), glossary (`P5`), footer (`Q1`), footnotes (`Q2`), endnotes
+/// (`Q3`), and comments (`Q4`) as refused across two fresh sessions each, while `P3` (unresolved
+/// `mc:Choice` with clean `mc:Fallback`), `P6` (unselected `mc:Fallback`), relationship-only
+/// headers with no active `w:headerReference`, and single-SDT validity controls (`P0`, `P5b`,
+/// `Q0`, `Q1s`–`Q4s`) opened clean. Direct run-level nesting across all seven actively consumed
+/// story parts in a selected branch reports `Error` / `Observed`.
 ///
 /// EXPEDIENT INTERIM (measurement owed): direct nesting where the outer `w:sdt` is
 /// block-level (body, row, cell, text box, or glossary `w:docPartBody`) is unmeasured in
@@ -426,9 +428,10 @@ pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severit
 /// `w15:repeatingSectionItem` owning a paragraph with an inline text control). Indirect
 /// ancestry (through `w:p`, tables, text boxes, or any other intervening element),
 /// repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`),
-/// relationship-unreachable orphan parts, and unselected `mc:AlternateContent` branches produce
-/// no finding. Unresolved `mc:AlternateContent` selection intersecting the pair (including inside
-/// either SDT's properties) or unresolved required namespaces withhold the finding and take the
+/// relationship-unreachable orphan parts, relationship-only header parts with no active
+/// `w:headerReference`, and unselected `mc:AlternateContent` branches produce no finding.
+/// Unresolved `mc:AlternateContent` selection intersecting the pair (including inside either
+/// SDT's properties) or unresolved required namespaces withhold the finding and take the
 /// `Incomplete` path.
 pub(crate) const STRUCT_SDT_NESTED: RuleSpec = RuleSpec { id: "STRUCT-SDT-NESTED", severity: Severity::Error, evidence: Evidence::Observed };
 /// `MATH-PLACEMENT`: math elements where Word refuses them — an `m:oMath` nested in
@@ -1613,7 +1616,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.reachable*1,field.refs*5,field.sdt_nesting_warnings*1,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
+        collections: "access.prefix*2,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.header_refs*1,field.ink_content_parts*2,field.note_listings*1,field.reachable*1,field.refs*5,field.sdt_nesting_warnings*1,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*4,type.Vec*19";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1628,6 +1631,14 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
     let roles = story_roles(pkg);
+    let header_only = header_only_parts(pkg, &roles);
+    let main_lower = match &pkg.main {
+        Resolution::One(main) => Some(main.to_ascii_lowercase()),
+        _ => None,
+    };
+    let mut main_scanned = main_lower.is_none();
+    let mut active_headers: HashSet<String> = HashSet::new();
+    let mut deferred_header_sdt: Vec<(String, scan::DeferredSdtPart)> = Vec::new();
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {
         acc.note(
@@ -1685,10 +1696,33 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
                     acc.set_incomplete();
                 }
             }
+            if main_lower.as_deref() == Some(l.as_str()) {
+                main_scanned = true;
+            }
             continue;
         }
         let Some(text) = &e.decoded else { continue };
-        let mut scanned = scan::scan_part(&e.name, text, role, pkg.reachable.contains(&l), acc);
+        let sdt_scope = if role.is_story() && pkg.reachable.contains(&l) {
+            if header_only.contains(&l) {
+                if main_scanned {
+                    if active_headers.contains(&l) { scan::SdtScope::Active } else { scan::SdtScope::Off }
+                } else {
+                    scan::SdtScope::Deferred
+                }
+            } else {
+                scan::SdtScope::Active
+            }
+        } else {
+            scan::SdtScope::Off
+        };
+        let mut scanned = scan::scan_part(&e.name, text, role, sdt_scope, acc);
+        if let Some(deferred) = scanned.deferred_sdt.take() {
+            deferred_header_sdt.push((e.name.clone(), deferred));
+        }
+        if main_lower.as_deref() == Some(l.as_str()) {
+            active_headers = active_header_parts(pkg, &e.name, scanned.facts.header_refs.prefix());
+            main_scanned = true;
+        }
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
         append_sdt_nesting_warnings(
@@ -1790,6 +1824,11 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         if let Some(desc) = scan::invalid_literal_char(text) {
             acc.add("XML-INVALID-CHAR", Some(e.name.clone()), format!("{} contains {desc}, which is illegal in XML 1.0", e.name));
+        }
+    }
+    for (part, deferred) in deferred_header_sdt {
+        if active_headers.contains(&part.to_ascii_lowercase()) {
+            commit_deferred_sdt_part(&part, deferred, &mut sdt_nesting_warnings, &mut sdt_nesting_warning_overflow_part, acc);
         }
     }
     flush_dml_coordinate_warnings(dml_coordinate_warnings, acc);
@@ -1895,6 +1934,139 @@ fn append_sdt_nesting_warnings(
     }
     let budget = cap.saturating_add(1).saturating_sub(out.len());
     out.extend(part_warnings.into_iter().take(budget).map(|message| (part.to_string(), message)));
+}
+
+/// Identify lowercased story parts whose only story evidence is as a header part (header content
+/// type and/or `"header"` relationship, with no footer or other story-part role). Header parts are
+/// materialized by Word only when actively bound by `w:headerReference`, so `STRUCT-SDT-NESTED`
+/// requires an active `w:headerReference` binding for these parts rather than relationship
+/// reachability alone.
+fn header_only_parts(pkg: &Package, roles: &HashMap<String, scan::PartRole>) -> HashSet<String> {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.content_types*2,field.entries*2,field.rels*4,lookup.canonical_entry*2,type.HashMap*1,type.HashSet*2";
+        scope: "package header-only part classification for STRUCT-SDT-NESTED active-reference scoping";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "classify parts with header evidence and no footer or other story role as header-only";
+        package_loss: "independent";
+    }
+
+    let mut headers = HashSet::new();
+    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+        if pkg.content_types.of(&e.name) == Some(package::HEADER_CONTENT_TYPE) {
+            headers.insert(e.name.to_ascii_lowercase());
+        }
+    }
+    for rp in &pkg.rels {
+        for r in &rp.rels {
+            let Some(target) = &r.target_abs else { continue };
+            if r.role.kind() == Some("header")
+                && let Resolution::One(name) = package::canonical_entry(pkg, target)
+            {
+                headers.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+        if pkg.content_types.of(&e.name) == Some(package::FOOTER_CONTENT_TYPE) {
+            headers.remove(&e.name.to_ascii_lowercase());
+        }
+    }
+    for rp in &pkg.rels {
+        for r in &rp.rels {
+            let Some(target) = &r.target_abs else { continue };
+            if r.role.kind() == Some("footer")
+                && let Resolution::One(name) = package::canonical_entry(pkg, target)
+            {
+                headers.remove(&name.to_ascii_lowercase());
+            }
+        }
+    }
+    headers.retain(|name| {
+        roles
+            .get(name)
+            .is_some_and(|role| !role.is_main() && !role.is_glossary() && !role.is_comments() && !role.is_footnotes() && !role.is_endnotes())
+    });
+    headers
+}
+
+/// Return the lowercased canonical entry names of header parts actively bound by a
+/// `w:headerReference` in the main document part through the main part's relationships.
+fn active_header_parts(pkg: &Package, main: &str, header_refs: &[(RelId, String)]) -> HashSet<String> {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.rels*1,lookup.canonical_entry*1,type.HashSet*2";
+        scope: "main-part w:headerReference bindings resolved through the main relationships part; first XML declaration binds duplicate relationship IDs";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "treat only headers with an observed active w:headerReference binding to a header relationship as consumed for STRUCT-SDT-NESTED";
+        package_loss: "independent";
+    }
+
+    let mut active = HashSet::new();
+    let want = rels_part_name(main);
+    let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) else {
+        return active;
+    };
+    let by_id = package::relationship_bindings(rp);
+    for (id, _) in header_refs {
+        if let Resolution::One(rel) = by_id.resolve(id.as_str())
+            && rel.role.kind() == Some("header")
+            && !rel.external
+            && let Some(target) = &rel.target_abs
+            && let Resolution::One(name) = package::canonical_entry(pkg, target)
+        {
+            active.insert(name.to_ascii_lowercase());
+        }
+    }
+    active
+}
+
+/// Commit buffered `STRUCT-SDT-NESTED` outputs from a header part scanned before the main
+/// document part once an active `w:headerReference` binding confirms consumption.
+fn commit_deferred_sdt_part(
+    part: &str,
+    deferred: scan::DeferredSdtPart,
+    sdt_nesting_warnings: &mut Vec<DeferredSdtWarning>,
+    sdt_nesting_warning_overflow_part: &mut Option<String>,
+    acc: &mut Acc,
+) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.sdt_errors*1,field.sdt_warnings*1,type.Vec*1";
+        scope: "deferred STRUCT-SDT-NESTED outputs for a header part scanned before the main part";
+        loss: "per-rule finding cap";
+        fallback: "commit buffered errors, warnings, and withholding notes once an active w:headerReference binds the header";
+        package_loss: "independent";
+    }
+
+    if deferred.ran {
+        acc.ran_sdt_nesting();
+    }
+    for msg in deferred.sdt_errors {
+        acc.add_sdt_nesting_error(part.to_string(), msg);
+    }
+    append_sdt_nesting_warnings(
+        sdt_nesting_warnings,
+        sdt_nesting_warning_overflow_part,
+        part,
+        deferred.sdt_warnings,
+        deferred.warning_overflow,
+        acc.limits.findings_per_rule,
+    );
+    if deferred.ns_withheld {
+        acc.note(format!(
+            "{part}: STRUCT-SDT-NESTED could not be decided because an element of unresolved namespace may be one the check depends on"
+        ));
+        acc.set_incomplete();
+    }
+    if deferred.alt_unresolved {
+        acc.note(format!("{part}: STRUCT-SDT-NESTED could not be decided because mc:AlternateContent branch selection is unresolved"));
+        acc.set_incomplete();
+    }
+    if deferred.error_overflow && acc.sdt_nesting_errors() <= acc.limits.findings_per_rule {
+        acc.note(format!("{part}: STRUCT-SDT-NESTED deferred error candidate queue reached the per-rule cap; further candidates were withheld"));
+        acc.set_incomplete();
+    }
 }
 
 /// Emit deferred `STRUCT-SDT-NESTED` block-level Warnings after all XML parts have been scanned,
@@ -7362,7 +7534,9 @@ mod budget_tests {
 
     #[test]
     fn nested_sdt_budget_keeps_run_errors_ahead_of_block_warnings_across_orderings_and_parts() {
-        let wrap_doc = |body: &str| format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body>{body}</w:body></w:document>"#).into_bytes();
+        let wrap_doc = |body: &str| {
+            format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body>{body}</w:body></w:document>"#).into_bytes()
+        };
         let wrap_hdr = |body: &str| format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}">{body}</w:hdr>"#).into_bytes();
         let zip_doc = |body: &str| {
             tiny_zip(&[
@@ -7397,9 +7571,11 @@ mod budget_tests {
             );
         }
 
-        // Cross-part: block Warnings in word/document.xml exhaust the cap before a run-level Error
-        // in a referenced header part; the Error must still be reported and Fail.
-        let cross_part = tiny_zip(&[
+        // Cross-part (relationship-only header, no w:headerReference): Word opens a header part
+        // that is related by a package relationship but never bound by an active w:headerReference,
+        // so STRUCT-SDT-NESTED treats it as unconsumed — only the 4 block Warnings in document.xml
+        // apply (Incomplete at cap=3, no Error from header1.xml).
+        let rel_only_header = tiny_zip(&[
             (
                 "[Content_Types].xml",
                 content_types_with_override("word/header1.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"),
@@ -7414,19 +7590,64 @@ mod budget_tests {
             ),
             ("word/header1.xml", wrap_hdr(inline_err)),
         ]);
-        let cross_report = validate_bytes_limited(&cross_part, limits);
-        assert_eq!(cross_report.verdict, Verdict::Fail, "{cross_report:?}");
-        let cross_sdt: Vec<_> = cross_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
-        assert_eq!(cross_sdt.len(), 3, "{cross_sdt:?}");
-        assert_eq!(
-            cross_sdt
+        let rel_only_report = validate_bytes_limited(&rel_only_header, limits);
+        assert_eq!(rel_only_report.verdict, Verdict::Incomplete, "{rel_only_report:?}");
+        let rel_only_sdt: Vec<_> = rel_only_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(rel_only_sdt.len(), 3, "{rel_only_sdt:?}");
+        assert!(
+            rel_only_sdt
                 .iter()
-                .filter(|f| f.part.as_deref() == Some("word/header1.xml") && f.severity == Severity::Error && f.evidence == Evidence::Observed)
-                .count(),
-            1,
-            "{cross_sdt:?}"
+                .all(|f| f.part.as_deref() == Some("word/document.xml") && f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented),
+            "{rel_only_sdt:?}"
         );
-        assert_eq!(cross_report.coverage_notes.iter().filter(|n| n.starts_with("more than 3 STRUCT-SDT-NESTED")).count(), 1);
+        assert_eq!(rel_only_report.coverage_notes.iter().filter(|n| n.starts_with("more than 3 STRUCT-SDT-NESTED")).count(), 1);
+
+        // Cross-part (actively referenced header via w:headerReference, both ZIP entry orderings):
+        // block Warnings in word/document.xml exhaust the cap before a run-level Error in the
+        // referenced header part; the Error must still be reported and Fail.
+        let doc_with_hdr_ref = wrap_doc(&format!(
+            r#"{block_warn}{block_warn}{block_warn}{block_warn}<w:sectPr><w:headerReference w:type="default" r:id="rHdr1"/></w:sectPr>"#
+        ));
+        let hdr_rels = rels(
+            r#"<Relationship Id="rHdr1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+        );
+        let hdr_ct = content_types_with_override("word/header1.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml");
+        for (label, cross_part) in [
+            (
+                "document before header",
+                tiny_zip(&[
+                    ("[Content_Types].xml", hdr_ct.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", doc_with_hdr_ref.clone()),
+                    ("word/_rels/document.xml.rels", hdr_rels.clone()),
+                    ("word/header1.xml", wrap_hdr(inline_err)),
+                ]),
+            ),
+            (
+                "header before document",
+                tiny_zip(&[
+                    ("[Content_Types].xml", hdr_ct),
+                    ("_rels/.rels", package_rels()),
+                    ("word/header1.xml", wrap_hdr(inline_err)),
+                    ("word/document.xml", doc_with_hdr_ref),
+                    ("word/_rels/document.xml.rels", hdr_rels),
+                ]),
+            ),
+        ] {
+            let cross_report = validate_bytes_limited(&cross_part, limits);
+            assert_eq!(cross_report.verdict, Verdict::Fail, "{label}: {cross_report:?}");
+            let cross_sdt: Vec<_> = cross_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+            assert_eq!(cross_sdt.len(), 3, "{label}: {cross_sdt:?}");
+            assert_eq!(
+                cross_sdt
+                    .iter()
+                    .filter(|f| f.part.as_deref() == Some("word/header1.xml") && f.severity == Severity::Error && f.evidence == Evidence::Observed)
+                    .count(),
+                1,
+                "{label}: {cross_sdt:?}"
+            );
+            assert_eq!(cross_report.coverage_notes.iter().filter(|n| n.starts_with("more than 3 STRUCT-SDT-NESTED")).count(), 1, "{label}");
+        }
 
         // Block-only documents retain their Warning diagnostics (Pass within cap, Incomplete at overflow).
         let block_within_cap = validate_bytes_limited(&zip_doc(&format!("{block_warn}{block_warn}")), limits);
@@ -7696,7 +7917,7 @@ mod budget_tests {
         // header1.xml. Total retained findings (1 Error + 1 Warning) exceed cap=1 and trigger
         // normal truncation, so no extra deferred-warning overflow note may be emitted.
         let doc_xml = format!(
-            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:w15="{NS_W15}"><w:body><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtContent>{block_warn}<w:sdt/>{resolved_block_pair}</w:sdtContent><w:sdtPr><w15:repeatingSection/></w:sdtPr></mc:Fallback></mc:AlternateContent></w:sdt></w:body></w:document>"#
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}" xmlns:w15="{NS_W15}"><w:body><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtContent>{block_warn}<w:sdt/>{resolved_block_pair}</w:sdtContent><w:sdtPr><w15:repeatingSection/></w:sdtPr></mc:Fallback></mc:AlternateContent></w:sdt><w:sectPr><w:headerReference w:type="default" r:id="rHdr1"/></w:sectPr></w:body></w:document>"#
         )
         .into_bytes();
         let hdr_xml = format!(
@@ -8886,7 +9107,7 @@ mod budget_tests {
         xml.push_str("</w:document>");
         let mut acc = Acc::with_limits(Limits { depth: 512, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, true, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, scan::SdtScope::Active, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
         assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{:?}", report.findings);
@@ -8898,7 +9119,7 @@ mod budget_tests {
         let xml = format!(r#"<w:document xmlns:w="{}">{}</w:document>"#, NS_W, "<w:p/>".repeat(10_000));
         let mut acc = Acc::with_limits(Limits { events: 1000, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, true, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, scan::SdtScope::Active, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     }

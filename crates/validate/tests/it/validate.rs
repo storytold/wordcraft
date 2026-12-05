@@ -8052,9 +8052,25 @@ fn nested_sdt_ignores_orphan_header_and_checks_referenced_header() {
     assert!(!has(&report, "STRUCT-SDT-NESTED"), "{report:?}");
     assert!(report.findings.is_empty(), "{report:?}");
 
-    // Positive contrast (probe P4): a referenced header part targeted by word/_rels/document.xml.rels
+    // Relationship-only header (measured open on Word for Windows across two fresh sessions):
+    // targeted by word/_rels/document.xml.rels but bound by NO active w:headerReference in
+    // word/document.xml. Word never materializes the header, so STRUCT-SDT-NESTED treats the
+    // part as unconsumed (no finding, Pass).
+    let mut d_rel_only = Doc::minimal();
+    d_rel_only.set_doc_rels(
+        r#"<Relationship Id="rH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+    );
+    d_rel_only.add_with_override("word/header1.xml", CT_HEADER, hdr_xml.clone());
+    let rel_only_report = validate(&d_rel_only);
+    assert_eq!(rel_only_report.verdict, Verdict::Pass, "{rel_only_report:?}");
+    assert!(!has(&rel_only_report, "STRUCT-SDT-NESTED"), "{rel_only_report:?}");
+    assert!(rel_only_report.findings.is_empty(), "{rel_only_report:?}");
+
+    // Positive contrast (probe P4): an actively referenced header part targeted by
+    // word/_rels/document.xml.rels AND bound by w:headerReference in word/document.xml
     // carrying the same direct run-level nested SDT pair reports Error / Observed.
     let mut d_ref = Doc::minimal();
+    d_ref.set_document(r#"<w:p/><w:sectPr><w:headerReference w:type="default" r:id="rH1"/></w:sectPr>"#);
     d_ref.set_doc_rels(
         r#"<Relationship Id="rH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
     );
