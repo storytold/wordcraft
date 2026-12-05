@@ -744,11 +744,19 @@ impl PreferencesModel for OptionsModel<'_> {
     }
 
     fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
-        if page == "agents" {
+        if page != "agents" {
+            return false;
+        }
+        // The launcher's switch, the link's state, the port, the agent folders and the closed-app
+        // choice: the framework's Agents page, as in every Craft app.
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::agents::page(self.app, ui);
+        #[cfg(target_arch = "wasm32")]
+        {
             Text::new(tl!("Every command is available to scripts and AI agents: run `wordcraft-cli mcp` for an MCP server, or start the app with `--control <port>` for the JSON control channel."))
                 .show(ui);
+            false
         }
-        false
     }
 
     fn reset_page(&mut self, page: &str) {

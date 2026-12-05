@@ -31,7 +31,7 @@ use crate::widgets::font_box::font_picker;
 
 /// A symbol inserted from the Symbol dialog, kept for its Recently used row and the ribbon's
 /// Symbol gallery (`font` empty = the text's own font).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RecentSymbol {
     pub ch: String,
@@ -650,11 +650,9 @@ fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
         Text::new(word("Recently used symbols:")).show(ui);
         return false;
     }
-    let positions: Vec<usize> = (0..form.recent.len()).collect();
-    let source = keyed(&positions, |at: &usize| *at);
     let mut events = Vec::new();
     Field::new(word("Recently used symbols:")).show(ui, |ui, _| {
-        let recent = &form.recent;
+        let source = keyed(&form.recent, |r: &RecentSymbol| r.clone());
         events = TileGrid::new(word("Recently used symbols:"))
             .thumb_size(ThumbSize::Medium)
             .select(SelectMode::Single)
@@ -662,11 +660,10 @@ fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
             .card_columns(RECENT_SYMBOLS)
             .natural_height(true)
             .selection(Bind::given(Selection::default()))
-            .show_items(ui, &source, &mut |at, _| {
-                let r = recent.get(*at).cloned().unwrap_or_default();
+            .show_items(ui, &source, &mut |r, _| {
                 let ch = r.ch.chars().next().unwrap_or(' ');
-                let font = r.font;
-                Tile::new(r.ch).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark))
+                let font = r.font.clone();
+                Tile::new(r.ch.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark))
             })
             .response
             .events;
@@ -674,7 +671,7 @@ fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
     let (mut picked, mut activated) = (None, false);
     for event in events {
         match event {
-            CollectionEvent::Selection { change: SelectionChange::Set(rows), .. } => picked = rows.last().copied().or(picked),
+            CollectionEvent::Selection { change: SelectionChange::Set(rows), .. } => picked = rows.last().cloned().or(picked),
             CollectionEvent::Activate(row) => {
                 picked = Some(row);
                 activated = true;
@@ -682,7 +679,7 @@ fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
             _ => {}
         }
     }
-    if let Some(r) = picked.and_then(|i| form.recent.get(i)).cloned()
+    if let Some(r) = picked
         && let Some(c) = r.ch.chars().next()
     {
         form.font = r.font;
