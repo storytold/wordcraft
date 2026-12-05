@@ -312,6 +312,9 @@ fn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_thei
     assert!(wordcraft_proof::user_dictionary().contains(&"zxqengconfined".to_string()), "kept in memory");
     wordcraft_proof::remove_word("zxqengconfined");
     assert!(!outside.exists(), "nothing written outside the write root");
+    std::fs::write(&outside, "outsideword\n").unwrap();
+    assert!(confined(&mut s, "file.options", json!({"customDictionary": outside})).is_err());
+    assert_eq!(s.prefs.custom_dictionary, None);
     for key in ["dictionariesFolder", "userTemplatesFolder"] {
         assert!(confined(&mut s, "file.options", json!({key: base.join("outside").to_string_lossy()})).is_err(), "{key}");
     }
@@ -406,33 +409,6 @@ fn custom_dictionary_freestanding_file_option() {
     assert!(format!("{dir_err:?}").contains("is a folder, not a file"));
     let rel_err = s.run("file.options", &json!({"customDictionary": "relative/custom.dic"})).unwrap_err();
     assert!(format!("{rel_err:?}").contains("isn't a full path"));
-
-    // Accept ~/ path expansion when HOME points to a directory.
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        let home_dir = std::path::PathBuf::from(home);
-        let test_name = format!(".wordcraft-test-tilde-{}.dic", std::process::id());
-        let tilde_file = home_dir.join(&test_name);
-        struct CleanFile(std::path::PathBuf);
-        impl Drop for CleanFile {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        if let Ok(mut f) = opts.open(&tilde_file) {
-            use std::io::Write;
-            let _ = f.write_all(b"tildeword\n");
-            let _cleaner = CleanFile(tilde_file.clone());
-            let tilde_res = s.run("file.options", &json!({"customDictionary": format!("~/{test_name}")}));
-            assert!(tilde_res.is_ok(), "tilde expansion succeeds: {:?}", tilde_res.err());
-            assert_eq!(s.prefs.custom_dictionary.as_deref(), Some(tilde_file.to_string_lossy().as_ref()));
-            assert!(wordcraft_proof::is_correct("tildeword"));
-            s.run("file.options", &json!({"customDictionary": "auto"})).unwrap();
-            wordcraft_proof::remove_word("tildeword");
-            wordcraft_proof::remove_word("defaultword");
-        }
-    }
 
     let huge_dic = dir.path().join("huge.dic");
     std::fs::write(&huge_dic, vec![b'a'; (crate::custom_dict::MAX_CUSTOM_FILE_BYTES + 1024) as usize]).unwrap();
@@ -8457,6 +8433,27 @@ fn styles_apply_multi_paragraph_selection() {
 
 /// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
 /// still reads the serialized forms, and rejects a bad colour without touching the style.
+/// #9203: `styles.modify` rejects unknown keys in `para` and `chr` (such as snake_case names)
+/// instead of silently dropping them, while applying camelCase `ParaProps` fields.
+#[test]
+fn styles_modify_rejects_unknown_para_and_chr_fields() {
+    let mut s = s();
+    let err = s
+        .run("styles.modify", &json!({"style": "Heading1", "para": {"space_before": 123, "page_break_before": true}, "chr": {"size": 33}}))
+        .unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error, got {err:?}");
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_ne!(h1.chr.size, Some(33.0), "rejected para block must not partially apply chr");
+
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "chr": {"unknownKey": true}})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error, got {err:?}");
+
+    s.run("styles.modify", &json!({"style": "Heading1", "para": {"spaceBefore": 123.0, "pageBreakBefore": true}})).unwrap();
+    let h1 = s.doc.styles.get("Heading1").unwrap();
+    assert_eq!(h1.para.space_before, Some(123.0));
+    assert_eq!(h1.para.page_break_before, Some(true));
+}
+
 #[test]
 fn modify_style_takes_hex_colours_like_format_color() {
     use wordcraft_doc::{CharProps, Rgb, TextColor};
@@ -12458,6 +12455,7 @@ fn review_language_validates_tags_and_marks_text_unchecked() {
     // A language without proofing tools: no marks. `zxx` (no linguistic content) never has
     // them; a real language such as fr-FR does wherever its system Hunspell dictionary is installed.
     run(&mut s, "review.language", json!({"lang": "zxx"}));
+    assert_eq!(run(&mut s, "format.state", json!({}))["lang"], "zxx");
     assert_eq!(run(&mut s, "review.issues", json!({})), json!([]));
 }
 

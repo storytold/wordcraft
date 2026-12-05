@@ -275,14 +275,30 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     }
                     // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233). A commit
                     // by clicking another control leaves focus on that control. Up, Down and the wheel step the size with a
-                    // `Set` too; the box keeps focus then, so repeated steps go on.
+                    // `Set` too; the box keeps focus then, so repeated steps go on. Only a `Set` from a wheel over the box
+                    // or Up/Down on the focused box counts as a step, so a stray wheel event in the same frame as Enter
+                    // still returns focus to the document (#9248).
                     let held = ui.ctx().memory(|m| m.focused());
-                    let stepped = ui.ctx().input(|i| {
-                        i.events.iter().any(|e| {
-                            matches!(e, egui::Event::MouseWheel { .. })
-                                || matches!(e, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, pressed: true, .. })
+                    let is_set = out
+                        .edit
+                        .events
+                        .iter()
+                        .rev()
+                        .find_map(|e| match e {
+                            EditEvent::Set { .. } => Some(true),
+                            EditEvent::Commit { .. } => Some(false),
+                            _ => None,
                         })
-                    });
+                        .unwrap_or(false);
+                    let stepped = is_set
+                        && ((out.edit.response.hovered()
+                            && ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. }))))
+                            || (craft::ui::runtime::focus::has(ui.ctx(), out.edit.response.id)
+                                && ui.ctx().input(|i| {
+                                    i.events
+                                        .iter()
+                                        .any(|e| matches!(e, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, pressed: true, .. }))
+                                })));
                     if out.edit.events.committed().is_some()
                         && !stepped
                         && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), out.edit.response.id))

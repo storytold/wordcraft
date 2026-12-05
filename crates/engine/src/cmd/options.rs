@@ -301,7 +301,7 @@ fn home_from(home: Option<std::ffi::OsString>, userprofile: Option<std::ffi::OsS
     set(first).or_else(|| set(second))
 }
 
-/// Expand a folder path under the home folder with the saved settings' platform-specific prefix.
+/// Expand a file or folder path under the home folder with the saved settings' platform-specific prefix.
 fn expand_home(key: &str, f: &str, home: Option<&std::path::Path>) -> Result<std::path::PathBuf, CmdError> {
     let prefix = if cfg!(windows) && f.starts_with("~\\") { "~\\" } else { "~/" };
     let Some(rest) = f.strip_prefix(prefix) else { return Ok(std::path::PathBuf::from(f)) };
@@ -345,7 +345,7 @@ fn folder_setting(key: &str, f: &str, local_only: bool) -> Result<Option<String>
 }
 
 /// A file setting (`customDictionary`): `auto` (or nothing) forgets it; otherwise an existing
-/// file, given as an absolute path or one starting with `~/`.
+/// file, given as an absolute path or one starting with `~/` (`~\` also works on Windows).
 fn file_setting(key: &str, f: &str) -> Result<Option<String>, CmdError> {
     let f = f.trim();
     if f.is_empty() || f.eq_ignore_ascii_case("auto") {
@@ -354,15 +354,7 @@ fn file_setting(key: &str, f: &str) -> Result<Option<String>, CmdError> {
     if f.chars().count() > MAX_FOLDER_CHARS || f.chars().any(char::is_control) {
         return Err(CmdError::Params(format!("`{key}` isn't a file path")));
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty()).map(std::path::PathBuf::from);
-    let path = if let Some(rest) = f.strip_prefix("~/") {
-        match home {
-            Some(h) => h.join(rest),
-            None => return Err(CmdError::Params(format!("`{key}`: cannot expand `~/` because HOME or USERPROFILE is not set"))),
-        }
-    } else {
-        std::path::PathBuf::from(f)
-    };
+    let path = expand_home(key, f, home_dir().as_deref())?;
     if !path.is_absolute() {
         return Err(CmdError::Params(format!("`{key}`: {f:?} isn't a full path")));
     }
@@ -421,5 +413,16 @@ mod tests {
     fn a_tilde_path_without_a_home_folder_is_refused() {
         let err = expand_home("dictionariesFolder", "~/dic", None).unwrap_err();
         assert!(format!("{err:?}").contains("cannot expand"), "{err:?}");
+    }
+
+    #[test]
+    fn custom_dictionary_expands_tilde_with_the_same_platform_prefix() {
+        let home = if cfg!(windows) { Path::new("C:\\Users\\u") } else { Path::new("/home/u") };
+        assert_eq!(expand_home("customDictionary", "~/custom.dic", Some(home)).unwrap(), home.join("custom.dic"));
+        if cfg!(windows) {
+            assert_eq!(expand_home("customDictionary", "~\\custom.dic", Some(home)).unwrap(), home.join("custom.dic"));
+        } else {
+            assert_eq!(expand_home("customDictionary", "~\\custom.dic", Some(home)).unwrap(), PathBuf::from("~\\custom.dic"));
+        }
     }
 }
