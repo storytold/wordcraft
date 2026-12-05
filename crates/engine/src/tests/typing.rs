@@ -1757,6 +1757,18 @@ fn a_column_selection_in_one_paragraph_is_not_one_line() {
 }
 
 #[test]
+fn a_link_on_a_column_selection_links_each_piece() {
+    // #8602: the block was dropped to its top-left corner first, so the text to display was
+    // inserted there as the link and the block's own text stayed unlinked.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("kiln\nkilt"));
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 2)}));
+    run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "Oven"}));
+    assert_eq!(texts(&s), ["kiln", "kilt"]);
+    assert_eq!(links(&s), [("ki".into(), false), ("ki".into(), false)]);
+    assert_eq!(s.column_segments().map(<[_]>::len), Some(2), "the block stays selected");
+}
+
+#[test]
 fn typing_then_selecting_then_typing_are_two_undo_steps() {
     // #419: a selection that moves the insertion point ends the typing group, like a caret move.
     let mut s = typed("alpha");
