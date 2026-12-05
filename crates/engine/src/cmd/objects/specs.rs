@@ -5,8 +5,8 @@ use super::picture::{
 };
 use super::select::{
     all_objects, alt_text, can_group, edit_obj, has_any_movable, has_any_shape, has_floating, has_group, has_movable, has_object, has_picture,
-    has_placeable, has_shape, has_shape_or_canvas, has_sizable, is_shape_or_canvas, obj_size, objects_list, selected_or_text_box, target_objects,
-    with_float, with_floats_matching, with_movable_floats, with_obj,
+    has_placeable, has_primary_picture, has_shape, has_shape_or_canvas, has_sizable, is_shape_or_canvas, obj_size, objects_list,
+    selected_or_text_box, target_objects, with_float, with_floats_matching, with_movable_floats, with_obj,
 };
 use super::shape::{NO_TEXT_BOX, can_link, has_text_box, link_text_box, set_text_body, shape_effects, text_box_target};
 use super::{CmdError, CommandSpec, InlineObject, Pos, Rgb, Selection, Spin, TextVert, VAlign, Wrap, WrapText, json, p, sel_result};
@@ -48,14 +48,14 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(
                 r#"{"left"?, "top"?, "right"?, "bottom"? (fractions of the source 0–0.95; the two sides of an axis keep at least 5% between them; a side left out is uncropped), "width"?: pt, "height"?: pt (the new display size, in the same undo step; a floating picture also moves by what a left/top crop trims, so the visible part stays put)}"#,
             )
-            .when(has_picture),
+            .when(has_primary_picture),
         // Kept for scripts written before every object had alt text: `object.altText` on a picture.
         CommandSpec::new("picture.altText", "Alt Text", "Picture Format › Accessibility", |s, v| {
             p::req_str(v, "text")?;
             alt_text(s, v)
         })
         .params(r#"{"text": string, "title"?: string, "decorative"?: bool}"#)
-        .when(has_picture),
+        .when(has_primary_picture),
         CommandSpec::new("object.altText", "Alt Text", "Shape Format › Accessibility", alt_text)
             .params(r#"{"text"?: string, "title"?: string, "decorative"?: bool} (the selected picture, shape, text box, group or chart)"#)
             .when(has_object),
@@ -198,7 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .params(r#"{"path"?: string, "data"?: base64}"#)
-        .when(has_picture),
+        .when(has_primary_picture),
         CommandSpec::new("picture.style", "Picture Styles", "Picture Format › Picture Styles", |s, v| {
             each_picture(s, |s| {
                 // A style replaces the picture's style and border, as Word's gallery does (#2052).

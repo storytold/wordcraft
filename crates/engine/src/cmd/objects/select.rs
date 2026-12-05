@@ -4,6 +4,15 @@ pub(super) fn has_picture(s: &Session) -> Option<&'static str> {
     if target_objects(s, |o| matches!(o, InlineObject::Image { .. })).is_empty() { Some("select a picture first") } else { None }
 }
 
+/// Guard returning `None` when the primary selected object is a picture: for the commands that
+/// change only that object (Crop, Change Picture, Alt Text), not each selected picture.
+pub(super) fn has_primary_picture(s: &Session) -> Option<&'static str> {
+    match selected(s) {
+        Some((_, InlineObject::Image { .. })) => None,
+        _ => Some("select a picture first"),
+    }
+}
+
 /// Guard returning `None` when a picture, shape, or active text box is selected.
 pub(super) fn has_object(s: &Session) -> Option<&'static str> {
     if selected_or_text_box(s).is_some() { None } else { Some("select a picture or shape first") }

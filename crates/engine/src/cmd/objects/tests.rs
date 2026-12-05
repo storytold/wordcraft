@@ -2298,3 +2298,24 @@ fn picture_format_commands_stay_enabled_when_shape_is_selected_first() {
         );
     }
 }
+
+#[test]
+fn single_object_picture_commands_need_the_picture_selected_first() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 60.0})).unwrap();
+    let data = super::super::insert::base64_encode(&png(12, 12));
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+
+    // Shape clicked first, then the picture added: Crop, Change Picture and Alt Text would act on the shape.
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    for (cmd, args) in [("picture.crop", json!({"left": 0.1})), ("picture.altText", json!({"text": "x"})), ("picture.change", json!({"data": data}))]
+    {
+        assert!(matches!(s.run(cmd, &args), Err(CmdError::Disabled(_))), "{cmd}");
+    }
+
+    // Picture first: enabled.
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("picture.crop", &json!({"left": 0.1})).unwrap();
+}
