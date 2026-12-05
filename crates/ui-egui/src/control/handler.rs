@@ -232,7 +232,13 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
                     return err(e);
                 }
             }
-            let r = app.session.with_document(doc, |s| s.run(id, &params));
+            let parked = app.parked.get_mut(&doc).filter(|_| id == "review.resolveComment");
+            let r = app.session.with_document(doc, |s| {
+                if let Some(parked) = parked {
+                    crate::panes::flush_parked_comment_drafts(s, &mut parked.comments);
+                }
+                s.run(id, &params)
+            });
             // UI requests the command made carry `document`, so the window can tell they aren't
             // about the document it shows. A command that changes nothing opens the dialog it asks for, as in
             // `after_command`.
