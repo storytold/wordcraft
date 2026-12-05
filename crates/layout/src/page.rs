@@ -64,8 +64,12 @@ pub(crate) struct PageBuilder<'a> {
     /// Per page: how many items were inserted at the front of its list (behind the text), so a
     /// [`Snap`] can take them out again.
     pub(crate) behind: Vec<usize>,
-    /// The current page's cell behind-text runs with their z, placed as it finishes.
-    pub(crate) cell_behind: Vec<(u32, Vec<Placed>)>,
+    /// Per page: how many of its `behind` items are cell runs, which [`Self::place_cell_behind`]
+    /// put at the end of them (a [`Snap`] takes them out from there).
+    pub(crate) behind_cells: Vec<usize>,
+    /// The current page's cell behind-text runs with their z and where their row starts (counted
+    /// as `block_marks` are), placed as it finishes.
+    pub(crate) cell_behind: Vec<(u32, usize, Vec<Placed>)>,
     /// The bottom of the tallest column on the current page before the current one.
     pub(crate) max_y: f32,
     /// The bottom of the lowest line or table row placed on the current page (without the space
@@ -232,28 +236,37 @@ impl PageBuilder<'_> {
             self.block_marks.push(pg.items.len().saturating_sub(behind));
         }
     }
-    /// Justified vertical alignment: share the room left below the page's text out equally
-    /// between the gaps of its blocks, so the last line sits on the bottom margin (above the
-    /// footnotes). A page with one block, or several columns, stays at the top.
-    fn justify_page(&mut self) {
+    /// Where justified vertical alignment spreads the current page's blocks apart (each block
+    /// start, counted after the items behind the text, as `block_marks` are) and the room each gap
+    /// gets; `None` when the page stays at the top.
+    fn justify_gaps(&self) -> Option<(Vec<usize>, f32)> {
         if self.web || self.cols.len() > 1 {
-            return;
+            return None;
         }
         let behind = self.behind.last().copied().unwrap_or(0);
         let first = self.page_items_start;
         // The room is measured below the last paragraph's space after: Word for Mac 16.113.4 keeps
         // it inside the justified height (72 pt after leaves the last line 72 pt above the margin).
         let space = (self.orig_bottom - self.notes_h() - self.y).max(0.0);
-        let Some(pg) = self.pages.last_mut() else { return };
-        let front = pg.items.len().saturating_sub(behind);
+        let front = self.pages.last()?.items.len().saturating_sub(behind);
         // Blocks that moved on to the next page whole leave a mark at the end: not a gap here.
         let mut cuts: Vec<usize> = self.block_marks.iter().copied().filter(|&m| m > first && m < front).collect();
         cuts.sort_unstable();
         cuts.dedup();
         if cuts.is_empty() || space <= 0.0 {
-            return;
+            return None;
         }
         let gap = space / cuts.len() as f32;
+        Some((cuts, gap))
+    }
+    /// Justified vertical alignment: share the room left below the page's text out equally
+    /// between the gaps of its blocks, so the last line sits on the bottom margin (above the
+    /// footnotes). A page with one block, or several columns, stays at the top.
+    fn justify_page(&mut self) {
+        let Some((cuts, gap)) = self.justify_gaps() else { return };
+        let behind = self.behind.last().copied().unwrap_or(0);
+        let first = self.page_items_start;
+        let Some(pg) = self.pages.last_mut() else { return };
         for (i, it) in pg.items.iter_mut().enumerate().skip(behind.saturating_add(first)) {
             let k = cuts.partition_point(|&c| c <= i.saturating_sub(behind));
             if k > 0 {
@@ -295,6 +308,7 @@ impl PageBuilder<'_> {
         }
         self.pages.pop();
         self.behind.pop();
+        self.behind_cells.pop();
         self.number = self.number.saturating_sub(1);
         self.after_break_mark = false;
         // The page before was aligned when it was left: nothing on it moves again.
@@ -314,7 +328,11 @@ impl PageBuilder<'_> {
     }
     /// Put a table row's items on the current page at (x, y), holding back its behind-text runs.
     pub(crate) fn place_row(&mut self, row: &RowLayout, x: f32, y: f32) {
+        let behind = self.behind.last().copied().unwrap_or(0);
         let Some(pg) = self.pages.last_mut() else { return };
+        // Where the row starts, counted as `block_marks` are: justified alignment moves its
+        // held-back runs with it.
+        let at = pg.items.len().saturating_sub(behind);
         let mut runs = row.behind.iter().peekable();
         for (i, it) in row.items.iter().enumerate() {
             let mut it = it.clone();
@@ -325,24 +343,43 @@ impl PageBuilder<'_> {
                 continue;
             };
             if i == r.start {
-                self.cell_behind.push((*z, Vec::new()));
+                self.cell_behind.push((*z, at, Vec::new()));
             }
-            if let Some((_, run)) = self.cell_behind.last_mut() {
+            if let Some((_, _, run)) = self.cell_behind.last_mut() {
                 run.push(it);
             }
         }
     }
-    /// Word paints a page's cell behind-text objects in one layer by z: lowest first, at the front.
+    /// Word paints a page's cell behind-text objects in one layer by z: lowest first, after the
+    /// body's behind-text items (the order they had before), still behind all text. Under
+    /// justified vertical alignment each run first moves down with its table's block.
     pub(crate) fn place_cell_behind(&mut self) {
         let mut runs = std::mem::take(&mut self.cell_behind);
-        runs.sort_by_key(|(z, _)| *z);
-        let items: Vec<Placed> = runs.into_iter().flat_map(|(_, run)| run).collect();
+        if self.page_valign == wordcraft_doc::section::PageVAlign::Justify
+            && let Some((cuts, gap)) = self.justify_gaps()
+        {
+            for (_, at, run) in &mut runs {
+                let k = cuts.partition_point(|&c| c <= *at);
+                if k > 0 {
+                    for it in run {
+                        it.translate(0.0, gap * k as f32);
+                    }
+                }
+            }
+        }
+        runs.sort_by_key(|(z, _, _)| *z);
+        let items: Vec<Placed> = runs.into_iter().flat_map(|(_, _, run)| run).collect();
         let n = items.len();
+        let behind = self.behind.last().copied().unwrap_or(0);
         if let Some(pg) = self.pages.last_mut() {
-            pg.items.splice(0..0, items);
+            let at = behind.min(pg.items.len());
+            pg.items.splice(at..at, items);
         }
         if let Some(b) = self.behind.last_mut() {
             *b += n;
+        }
+        if let Some(c) = self.behind_cells.last_mut() {
+            *c += n;
         }
     }
     pub(crate) fn new_page(&mut self, first_block: usize, body_top: f32) {
@@ -371,6 +408,7 @@ impl PageBuilder<'_> {
         self.page_valign = s.valign;
         self.pages.push(Page { w, h, section: self.sect_idx, number: self.number, body, first_block, items: decor, ..Default::default() });
         self.behind.push(0);
+        self.behind_cells.push(0);
         self.col = 0;
         self.cols = s.column_boxes();
         self.top = body_top;

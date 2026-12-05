@@ -213,6 +213,7 @@ fn new_page_builder<'p>(
         seps: NoteSeps::default(),
         para_end: None,
         behind: Vec::new(),
+        behind_cells: Vec::new(),
         cell_behind: Vec::new(),
         max_y: 0.0,
         content_bottom: 0.0,
@@ -625,6 +626,7 @@ struct Snap<'a> {
     pages: usize,
     items: usize,
     behind: usize,
+    behind_cells: usize,
     counters: Counters,
     eq_count: u32,
     page_field: u32,
@@ -635,14 +637,15 @@ struct Snap<'a> {
 impl<'a> Snap<'a> {
     fn take(pb: &mut PageBuilder<'a>, ctx: &Ctx) -> Self {
         // The pages stay out of the copy: it would cost the whole document per block.
-        let (pages, behind) = (std::mem::take(&mut pb.pages), std::mem::take(&mut pb.behind));
+        let (pages, behind, cells) = (std::mem::take(&mut pb.pages), std::mem::take(&mut pb.behind), std::mem::take(&mut pb.behind_cells));
         let copy = pb.clone();
-        (pb.pages, pb.behind) = (pages, behind);
+        (pb.pages, pb.behind, pb.behind_cells) = (pages, behind, cells);
         Snap {
             pb: copy,
             pages: pb.pages.len(),
             items: pb.pages.last().map_or(0, |p| p.items.len()),
             behind: pb.behind.last().copied().unwrap_or(0),
+            behind_cells: pb.behind_cells.last().copied().unwrap_or(0),
             counters: ctx.counters.clone(),
             eq_count: ctx.eq_count,
             page_field: ctx.fields.page,
@@ -652,21 +655,29 @@ impl<'a> Snap<'a> {
     }
 
     /// Go back to this state: drop the pages added since and what was added to the last one
-    /// (appended, or inserted at the front behind the text).
+    /// (appended, inserted at the front behind the text, or cell runs put at the end of those).
     fn restore(&self, pb: &mut PageBuilder<'a>, ctx: &mut Ctx) {
-        let (mut pages, mut behind) = (std::mem::take(&mut pb.pages), std::mem::take(&mut pb.behind));
+        let (mut pages, mut behind, mut cells) =
+            (std::mem::take(&mut pb.pages), std::mem::take(&mut pb.behind), std::mem::take(&mut pb.behind_cells));
         pages.truncate(self.pages);
         behind.truncate(self.pages);
+        cells.truncate(self.pages);
         if let Some(pg) = pages.last_mut() {
-            let k = behind.last().copied().unwrap_or(0).saturating_sub(self.behind).min(pg.items.len());
+            let total = behind.last().copied().unwrap_or(0).min(pg.items.len());
+            let c = cells.last().copied().unwrap_or(0).saturating_sub(self.behind_cells).min(total);
+            pg.items.drain(total - c..total);
+            let k = (total - c).saturating_sub(self.behind);
             pg.items.drain(..k);
             pg.items.truncate(self.items);
         }
         if let Some(b) = behind.last_mut() {
             *b = self.behind;
         }
+        if let Some(c) = cells.last_mut() {
+            *c = self.behind_cells;
+        }
         *pb = self.pb.clone();
-        (pb.pages, pb.behind) = (pages, behind);
+        (pb.pages, pb.behind, pb.behind_cells) = (pages, behind, cells);
         ctx.counters = self.counters.clone();
         ctx.eq_count = self.eq_count;
         ctx.fields.page = self.page_field;
