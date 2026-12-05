@@ -2955,22 +2955,40 @@ fn the_caret_blinks_only_while_the_window_is_active() {
 fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edit() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
     let layout = app.session.layout();
-    let first = super::source::WordPages::new(&mut app, &layout, false, None);
+    let first = super::source::WordPages::new(&mut app, &layout, false, None, None);
     let doc1 = first.doc();
     app.canvas.page_keys = first.into_keys();
 
-    let second = super::source::WordPages::new(&mut app, &layout, false, None);
+    let second = super::source::WordPages::new(&mut app, &layout, false, None, None);
     let doc2 = second.doc();
     app.canvas.page_keys = second.into_keys();
     assert!(std::sync::Arc::ptr_eq(&doc1, &doc2), "unchanged frame reuses cached Arc<Document> snapshot");
 
     app.run("text.insert", json!({"text": " world"})).unwrap();
     let layout2 = app.session.layout();
-    let third = super::source::WordPages::new(&mut app, &layout2, false, None);
+    let third = super::source::WordPages::new(&mut app, &layout2, false, None, None);
     let doc3 = third.doc();
     app.canvas.page_keys = third.into_keys();
     assert!(!std::sync::Arc::ptr_eq(&doc1, &doc3), "editing document invalidates cached snapshot");
     assert_eq!(doc3.plain_text(wordcraft_doc::StoryRef::Body), " worldhello");
+}
+
+#[test]
+fn word_pages_renders_the_caret_page_in_the_pass() {
+    use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource};
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
+    let layout = app.session.layout();
+    let whole = ThumbRequest::for_cell(32.0, 1.0);
+    let part = whole.region(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(0.5, 0.5)));
+
+    let caret = super::source::WordPages::new(&mut app, &layout, false, None, Some(0));
+    assert!(matches!(caret.render(&0, &whole), ThumbRender::Ready(_)), "the caret's page is rendered when asked");
+    assert!(matches!(caret.render(&0, &part), ThumbRender::Ready(_)), "so is the part of it in view");
+    app.canvas.page_keys = caret.into_keys();
+
+    let other = super::source::WordPages::new(&mut app, &layout, false, None, None);
+    assert!(matches!(other.render(&0, &whole), ThumbRender::Later(_)), "a page without the caret renders on a worker");
+    app.canvas.page_keys = other.into_keys();
 }
 
 /// #5602: clicking a picture that is partly off the window's edge, or taller than a small
