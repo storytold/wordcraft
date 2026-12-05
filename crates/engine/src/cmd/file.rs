@@ -716,17 +716,20 @@ fn story_fields(blocks: &wordcraft_doc::Blocks, depth: usize, out: &mut Vec<Valu
 /// listed as [`story_fields`] lists inline ones, after them; the result is the text between the
 /// markers as it is, at most [`MAX_RANGE_RESULT`] characters of it (`resultTruncated` when it is
 /// cut: a bibliography or a long TOC). False when a limit cut the list short.
-fn range_fields(doc: &Document, story: StoryRef, out: &mut Vec<Value>) -> bool {
+/// Empty or whitespace-only text between the markers gives the range's nonempty text-box
+/// content instead, with the same character limit.
+fn range_fields(doc: &Document, story: StoryRef, hints: &mut wordcraft_doc::edit::RangeTextHints<'_>, out: &mut Vec<Value>) -> bool {
     for r in doc.field_ranges(story) {
         if out.len() >= MAX_STORY_FIELDS {
             return false;
         }
         let from = wordcraft_doc::Pos { off: r.start.off.saturating_add(wordcraft_doc::para::OBJ.len_utf8()), ..r.start.clone() };
-        let text = doc.copy_range(&from, &r.end).plain_text();
-        let mut chars = text.chars().filter(|c| *c != wordcraft_doc::para::OBJ);
-        let result: String = chars.by_ref().take(MAX_RANGE_RESULT).collect();
+        hints.start_object = Some(r.start_object + 1);
+        hints.end_object = Some(r.end_object);
+        // The two markers of a range field are always in one block list.
+        let (result, cut) = doc.range_text_with_cache(&from, &r.end, MAX_RANGE_RESULT, hints).unwrap_or_default();
         let mut field = field_json(&r.instr, &result);
-        if chars.next().is_some() {
+        if cut {
             field["resultTruncated"] = json!(true);
         }
         out.push(field);
@@ -796,14 +799,21 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     let l = s.layout();
+    let mut part_texts: std::collections::BTreeMap<_, _> = s.doc.parts.keys().map(|id| (*id, s.doc.plain_text(StoryRef::Part(*id)))).collect();
+    let nonempty_boxes: std::collections::BTreeMap<_, _> =
+        s.doc.parts.iter().filter(|(_, p)| p.kind == wordcraft_doc::PartKind::TextBox).map(|(id, _)| (*id, !part_texts[id].is_empty())).collect();
+    let mut hints = wordcraft_doc::edit::RangeTextHints::default();
+    hints.text_boxes = Some(!nonempty_boxes.is_empty());
+    hints.nonempty_boxes = Some(&nonempty_boxes);
     let parts: Vec<Value> = s
         .doc
         .parts
         .iter()
         .map(|(id, p)| {
-            let mut o = json!({"id": id, "kind": p.kind, "text": s.doc.plain_text(StoryRef::Part(*id))});
+            let mut o = json!({"id": id, "kind": p.kind});
+            o["text"] = Value::String(part_texts.remove(id).unwrap_or_default());
             let mut fields = Vec::new();
-            let complete = story_fields(&p.blocks, 0, &mut fields) && range_fields(&s.doc, StoryRef::Part(*id), &mut fields);
+            let complete = story_fields(&p.blocks, 0, &mut fields) && range_fields(&s.doc, StoryRef::Part(*id), &mut hints, &mut fields);
             if !fields.is_empty() {
                 o["fields"] = json!(fields);
             }

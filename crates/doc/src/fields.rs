@@ -20,8 +20,12 @@ pub struct FieldRange {
     pub locked: bool,
     /// Where the `FieldStart` marker is.
     pub start: Pos,
+    /// The start marker's index in its paragraph's inline objects.
+    pub start_object: usize,
     /// Where the `FieldEnd` marker is (the result is everything between the two).
     pub end: Pos,
+    /// The end marker's index in its paragraph's inline objects.
+    pub end_object: usize,
     /// Number of enclosing range fields.
     pub depth: usize,
 }
@@ -37,21 +41,29 @@ fn scan(story: StoryRef, bl: &Blocks, prefix: &mut Vec<u32>, depth: usize, out: 
         return;
     }
     // Open starts: (index into out.ranges once closed is unknown, so keep the data here).
-    let mut open: Vec<(String, bool, Pos)> = Vec::new();
+    let mut open: Vec<(String, bool, Pos, usize)> = Vec::new();
     for (i, b) in bl.iter().enumerate() {
         prefix.push(u32::try_from(i).unwrap_or(u32::MAX));
         match &**b {
             Block::Para(p) => {
                 let path = Path(prefix.clone());
-                for (off, o) in p.objects_with_offsets() {
+                for (object, (off, o)) in p.objects_with_offsets().enumerate() {
                     match o {
                         InlineObject::FieldStart { instr, locked, .. } => {
-                            open.push((instr.clone(), *locked, Pos::new(story, path.clone(), off)));
+                            open.push((instr.clone(), *locked, Pos::new(story, path.clone(), off), object));
                         }
                         InlineObject::FieldEnd => match open.pop() {
-                            Some((instr, locked, start)) => {
+                            Some((instr, locked, start, start_object)) => {
                                 let depth = open.len();
-                                out.ranges.push(FieldRange { instr, locked, start, end: Pos::new(story, path.clone(), off), depth });
+                                out.ranges.push(FieldRange {
+                                    instr,
+                                    locked,
+                                    start,
+                                    start_object,
+                                    end: Pos::new(story, path.clone(), off),
+                                    end_object: object,
+                                    depth,
+                                });
                             }
                             None => out.orphans.push((path.clone(), off)),
                         },
@@ -73,7 +85,7 @@ fn scan(story: StoryRef, bl: &Blocks, prefix: &mut Vec<u32>, depth: usize, out: 
         }
         prefix.pop();
     }
-    out.orphans.extend(open.into_iter().map(|(_, _, p)| (p.path, p.off)));
+    out.orphans.extend(open.into_iter().map(|(_, _, p, _)| (p.path, p.off)));
 }
 
 fn scan_story(story: StoryRef, bl: &Blocks) -> Scan {
