@@ -68,6 +68,16 @@ impl WordApp {
         rt.updater = Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate).with_source(launcher_check());
     }
 
+    /// A build made with `WORDCRAFT_SELF_UPDATE=off` is updated where it was installed from (a
+    /// distribution's package, a fork), so this window never checks for, offers or starts an
+    /// official release, which would replace that build. Help ▸ Check for Updates says so.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn leave_updates_to_packager(&mut self) {
+        let rt = &mut self.updates_rt;
+        rt.startup_check = false;
+        rt.updater = Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate).with_source(packaged_check());
+    }
+
     /// Answers every update check with "up to date" instead of asking GitHub, so a test's result
     /// doesn't depend on the network or its rate limit (#7463).
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -104,6 +114,14 @@ fn refused_check() -> craft::update::updater::CheckSource {
 #[cfg(not(target_arch = "wasm32"))]
 fn launcher_check() -> craft::update::updater::CheckSource {
     let why = "Updates for WordCraft Nightly are managed by ArtCraft Launcher. Open ArtCraft Launcher to update it.".to_string();
+    std::sync::Arc::new(move || Err(why.clone().into()))
+}
+
+/// A check whose only answer is that this build is updated where it was installed from.
+#[cfg(not(target_arch = "wasm32"))]
+fn packaged_check() -> craft::update::updater::CheckSource {
+    let why = tl!("Updates for this copy of WordCraft come from where it was installed: a package manager, or whoever built it. Update it there.")
+        .to_string();
     std::sync::Arc::new(move || Err(why.clone().into()))
 }
 
@@ -225,6 +243,27 @@ mod tests {
         }
         let status = app.updates_rt.updater.status();
         assert!(matches!(status, Status::Failed(why) if why.contains("another program's AppImage")), "{status:?}");
+        assert!(!app.updates_rt.updater.prompt_open(), "no update offered");
+    }
+
+    /// A build its packager updates makes no check at start, and Help ▸ Check for Updates (the
+    /// command's own path) ends in where to update it instead of an official release to install.
+    #[test]
+    fn a_packaged_build_never_offers_an_official_release() {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.set_startup_update_check(true);
+        app.leave_updates_to_packager();
+        assert!(!app.updates_rt.startup_check, "no check at start");
+        let ctx = egui::Context::default();
+        super::check(&mut app);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !matches!(app.updates_rt.updater.status(), Status::Failed(_)) {
+            assert!(std::time::Instant::now() < deadline, "the check never ended: {:?}", app.updates_rt.updater.status());
+            super::tick(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let status = app.updates_rt.updater.status();
+        assert!(matches!(status, Status::Failed(why) if why.contains("where it was installed")), "{status:?}");
         assert!(!app.updates_rt.updater.prompt_open(), "no update offered");
     }
 
