@@ -172,12 +172,18 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
         out.edit
             .events
             .into_iter()
-            .filter(|event| match event {
-                EditEvent::Update { .. } => !typing,
-                EditEvent::Set { before: Mixed::Same(before), after, .. } | EditEvent::Commit { before: Mixed::Same(before), after, .. } => {
-                    !unchanged(*before, *after)
+            .filter_map(|mut event| match &mut event {
+                EditEvent::Update { .. } => (!typing).then_some(event),
+                EditEvent::Set { before: Mixed::Same(before), after, .. } => (!unchanged(*before, *after)).then_some(event),
+                // A commit that leaves the value as it was still reaches the host, with `after` as `before`, so the host
+                // reverts the gesture to its mark and closes it instead of leaving it open.
+                EditEvent::Commit { before: Mixed::Same(before), after, .. } => {
+                    if unchanged(*before, *after) {
+                        *after = *before;
+                    }
+                    Some(event)
                 }
-                _ => true,
+                _ => Some(event),
             })
             .collect()
     };
