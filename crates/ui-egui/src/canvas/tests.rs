@@ -2899,3 +2899,26 @@ fn shift_clicking_a_picture_does_not_scroll_the_view() {
     assert!(picked.contains(&first) && picked.contains(&second), "both pictures are selected: {picked:?} {:?} at {at:?}", h.state().session.sel);
     assert_eq!(h.state().canvas.view.offset, before, "the view stayed where it was");
 }
+
+/// In vertical text the composition runs down the line, upright and at the text's size, and the candidate window
+/// reports the column it fills, not a horizontal strip (#8980).
+#[test]
+fn a_composition_in_vertical_text_runs_down_the_line() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.run("document.setText", json!({"text": "Hello"})).unwrap();
+    app.run("layout.textDirection", json!({"value": "tbRl"})).unwrap();
+    app.run("caret.docEnd", json!({})).unwrap();
+    let mut h = composing_harness(app);
+    kana_test_glyphs(&h.ctx);
+    h.event(egui::Event::Ime(egui::ImeEvent::Preedit { text: "にほん".into(), active_range_chars: None }));
+    for _ in 0..4 {
+        h.app_frame();
+    }
+    let kana: Vec<_> = ["に", "ほ", "ん"].iter().filter_map(|k| drawn_composition(&h, k)).collect();
+    assert_eq!(kana.len(), 3, "each kana is drawn on its own");
+    let at = |i: usize| kana[i].pos;
+    assert!(at(0).y < at(1).y && at(1).y < at(2).y, "the kana stack down the page");
+    assert!((at(0).x - at(2).x).abs() < 1.0, "in one column");
+    let ime = h.output().platform_output.ime.clone().expect("the canvas places the candidate window").cursor_rect;
+    assert!(ime.height() > ime.width(), "the candidate window sits by the column: {ime:?}");
+}
