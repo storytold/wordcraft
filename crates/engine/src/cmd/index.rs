@@ -169,7 +169,7 @@ fn inline_page_tab(s: &Session, i: usize) -> Option<(usize, usize)> {
         .iter()
         .enumerate()
         .skip(i + 1)
-        .map_while(|(j, b)| Some((j, b.as_para().filter(|p| p.props.style.as_deref() == Some(ENTRY_STYLE))?)))
+        .map_while(|(j, b)| Some((j, b.as_para().filter(|p| super::citations::is_list_entry(p))?)))
         .find_map(|(j, p)| p.text.rfind('\t').map(|offset| (j, offset)))
 }
 
@@ -408,7 +408,7 @@ pub fn rebuild_from(s: &mut Session, i: usize, leader: Option<TabLeader>, instr:
     let leader = leader.or_else(|| inline_page_tab(s, i).and_then(|tab| entry_leader(s, tab))).unwrap_or(TabLeader::Dot);
     let old_len = s.doc.body.len();
     let mut old_sect = None;
-    while let Some(p) = s.doc.body.get(i + 1).and_then(|b| b.as_para()).filter(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)) {
+    while let Some(p) = s.doc.body.get(i + 1).and_then(|b| b.as_para()).filter(|p| super::citations::is_list_entry(p)) {
         if p.section.is_some() {
             old_sect = p.section.clone();
         }
