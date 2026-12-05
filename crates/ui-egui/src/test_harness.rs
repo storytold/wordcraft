@@ -169,3 +169,17 @@ pub(crate) fn frames(h: &mut egui_kittest::Harness<'_, crate::WordApp>, n: usize
         frame(h);
     }
 }
+
+/// A font catalog scanned synchronously from the bundled `assets/fonts/` directory, with no
+/// host system fonts or background font service.
+pub(crate) fn fixed_catalog() -> std::sync::Arc<craft::font_manager::Catalog> {
+    use craft::font_manager::Catalog;
+    use craft::font_manager::craft_font_catalog::{FontEnv, Os};
+    let env = FontEnv { os: Os::None, ..Default::default() };
+    let catalog = std::sync::Arc::new(Catalog::new(env).with_font_service(false));
+    catalog.set_app_dirs(vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")]);
+    catalog.rescan();
+    assert!(catalog.is_ready(), "fixed font catalog scanned synchronously");
+    assert!(catalog.families().iter().any(|f| f == "Inter"), "fixed catalog loaded assets/fonts");
+    catalog
+}

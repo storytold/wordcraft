@@ -1,8 +1,5 @@
-use std::path::Path;
 use std::sync::Arc;
 
-use craft::font_manager::Catalog;
-use craft::font_manager::craft_font_catalog::{FontEnv, Os};
 use craft::font_manager::missing::MissingFontsWords;
 use craft::host::{Host, PickKind, ScriptedFiles};
 use craft::ui::buttons::IconButton;
@@ -13,17 +10,8 @@ use egui_kittest::kittest::{By, NodeT, Queryable};
 use serde_json::{Value, json};
 use wordcraft_engine::Session;
 
+use crate::test_harness::fixed_catalog;
 use crate::{Services, WordApp};
-
-fn fixed_catalog() -> Arc<Catalog> {
-    let env = FontEnv { os: Os::None, ..Default::default() };
-    let catalog = Arc::new(Catalog::new(env).with_font_service(false));
-    catalog.set_app_dirs(vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")]);
-    catalog.rescan();
-    assert!(catalog.is_ready(), "fixed font catalog scanned synchronously");
-    assert!(catalog.families().iter().any(|f| f == "Inter"), "fixed catalog loaded assets/fonts");
-    catalog
-}
 
 fn open_ribbon_font_box(h: &mut egui_kittest::Harness<'static, WordApp>) {
     h.get_by_role_and_label(Role::ComboBox, "Font").click();
