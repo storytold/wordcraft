@@ -175,6 +175,10 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
 /// is dropped once written (or when there is nothing to write); a refused edit keeps it.
 pub(crate) fn commit_comment(app: &mut WordApp, id: u32) -> Result<(), String> {
     let Some(text) = draft_of(app, id) else { return Ok(()) };
+    if app.session.doc.comments.get(&id).is_some_and(|c| c.resolved) {
+        drafts(app).editing = None;
+        return Ok(());
+    }
     if let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part)
         && text != app.session.doc.plain_text(StoryRef::Part(part))
     {

@@ -1044,3 +1044,18 @@ fn context_menu_paste_inserts_system_clipboard_text() {
     steps(&mut h, 3);
     assert_eq!(h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hello pasted text");
 }
+
+/// #9190: double-clicking a resolved comment balloon must not open it for editing.
+#[test]
+fn double_clicking_a_resolved_comment_balloon_does_not_open_edit() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().run("review.resolveComment", json!({"id": id})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.state().session.doc.comments[&id].resolved);
+
+    select_balloon_card(&mut h, id);
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    double_click_at(&mut h, card.left_top() + vec2(30.0, 8.0));
+    assert!(h.state().canvas.comments.editing.is_none(), "a resolved balloon must not enter edit mode");
+    assert!(edit_field(&h).is_none(), "no inline edit field should open for a resolved balloon");
+}
