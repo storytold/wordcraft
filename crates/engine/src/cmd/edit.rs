@@ -861,14 +861,19 @@ fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
     }
     let n: usize = found.iter().map(Vec::len).sum();
     let saved_sel = s.sel.clone();
-    let orig_story_matched = found.iter().any(|r| r[0].a.story == saved_sel.focus.story);
-    // The main text comes last, so under Track Changes the caret ends where it did before;
-    // when the original story had no match, restore the selection so it stays there.
+    let orig_story = saved_sel.focus.story;
+    let mut orig_story_sel = None;
+    // The main text comes last, so under Track Changes keep the selection from the caret's own
+    // story (or restore the saved selection if that story had no match, #9063 / #9186).
     for results in found.into_iter().rev() {
+        let is_orig = results[0].a.story == orig_story;
         replace_found(s, results)?;
+        if s.doc.settings.track_changes && is_orig {
+            orig_story_sel = Some(s.sel.clone());
+        }
     }
-    if s.doc.settings.track_changes && !orig_story_matched {
-        s.sel = saved_sel;
+    if s.doc.settings.track_changes {
+        s.sel = orig_story_sel.unwrap_or(saved_sel);
     }
     s.status = format!("All done. We made {n} replacements.");
     Ok(json!({"replaced": n}))
