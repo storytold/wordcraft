@@ -40,9 +40,10 @@ pub(super) fn crop(s: &mut Session, v: &Value) -> CmdResult {
     // against it (#9231).
     if nw.is_some() || nh.is_some() {
         resize_border(s)?;
-        // The redraw gives the picture a bitmap of its own, so the object is read again.
+        // The redraw gives the picture a bitmap of its own, so the object is read again; it is
+        // returned in the same envelope the path without a size returns it in.
         if let Some((_, o)) = selected(s) {
-            return Ok(serde_json::to_value(o).unwrap_or(out));
+            return Ok(json!({ "object": serde_json::to_value(o).unwrap_or(Value::Null) }));
         }
     }
     Ok(out)
@@ -338,6 +339,10 @@ pub struct PictureLook {
     /// The drawn bitmap: a media key that names other bytes later (undo then a new picture
     /// reusing the key) is not this look's.
     pub drawn: std::sync::Arc<Vec<u8>>,
+    /// The ratio between the page's horizontal and vertical scale of the drawn bitmap, when a
+    /// border was drawn on it: a resize that changes it draws a dashed band again, so its dots
+    /// stay round on the page (#9231).
+    pub scale_ratio: Option<f32>,
 }
 
 /// A picture's border: its colour, its weight in points on the page and its dash pattern
@@ -516,6 +521,7 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook, &Met
         true,
         |_| {},
         |img| {
+            let mut ratio = None;
             let mut img = match &effect {
                 Some(e) => artistic_effect(img, e),
                 None => img,
@@ -542,7 +548,9 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook, &Met
                     display_h,
                 );
                 img = frame(img, band, [b.color.0, b.color.1, b.color.2, 255], &b.dash, scale)?;
+                ratio = (scale.y > 0.0).then(|| scale.x / scale.y);
             }
+            l.scale_ratio = ratio;
             Ok(img)
         },
     )?;
@@ -559,12 +567,25 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook, &Met
 /// its own band but is measured again (#9231).
 fn resize_border(s: &mut Session) -> CmdResult {
     let Some((_, o)) = selected(s) else { return Ok(Value::Null) };
-    let InlineObject::Image { media, .. } = o else { return Ok(Value::Null) };
+    let InlineObject::Image { media, w, h, .. } = o else { return Ok(Value::Null) };
     let Some(look) = s.picture_looks.get(&media).cloned() else { return Ok(Value::Null) };
     let Some(border) = look.border.clone() else { return Ok(Value::Null) };
     if border.px.is_some() {
         // A band in the older pixels keeps its own thickness, and the weight it is thick on
         // the page is measured from the picture's size every time it is read (#9231).
+        //
+        // Its dashes were drawn for the scale the picture had, though: when the resize changes
+        // the ratio between the two axes' scale, a dot drawn for the old one comes out an
+        // ellipse on the page. The band is then drawn again from its base, which keeps it as
+        // many pixels as it was and makes its dots round at the new scale (#9231).
+        if !border.dash.is_solid()
+            && let (Some((dw, dh)), Some(before)) = (s.doc.media.get(&media).and_then(|b| wordcraft_render::image_size(b)), look.scale_ratio)
+        {
+            let now = Scale::of(dw, dh, w, h);
+            if now.y > 0.0 && (now.x / now.y - before).abs() > 0.01 * before.abs().max(1.0) {
+                return relook(s, |_, _| {});
+            }
+        }
         return Ok(Value::Null);
     }
     // A border in points is drawn again against the picture's new size, so it is as thick on
@@ -887,19 +908,29 @@ fn paint_round_dots(out: &mut image::RgbaImage, band: Band, color: [u8; 4], patt
     }
 }
 
-/// A disc at (`cx`, `cy`) with the radii `rx` and `ry` in the bitmap's own pixels,
-/// painted with its edge softened.
+/// A disc at (`cx`, `cy`) with the radii `rx` and `ry` in the bitmap's own pixels: every pixel
+/// inside it is painted in full, and only the pixels just outside it are softened, so the page
+/// does not show through the dot (#9231).
 fn dot(out: &mut image::RgbaImage, cx: f32, cy: f32, rx: f32, ry: f32, color: [u8; 4]) {
+    if rx <= 0.0 || ry <= 0.0 {
+        return;
+    }
+    // The soft edge is about a pixel of the tighter radius, and as wide on the other axis as
+    // that radius is: the dot keeps its proportions, so it stays round on the page whatever
+    // the picture's own scaling is.
+    let soft = 1.0 / rx.min(ry);
     let (w, h) = out.dimensions();
-    let x0 = (cx - rx - 1.0).floor().max(0.0) as i64;
-    let x1 = (cx + rx + 1.0).ceil().min(w as f32) as i64;
-    let y0 = (cy - ry - 1.0).floor().max(0.0) as i64;
-    let y1 = (cy + ry + 1.0).ceil().min(h as f32) as i64;
+    let x0 = (cx - rx * (1.0 + soft)).floor().max(0.0) as i64;
+    let x1 = (cx + rx * (1.0 + soft)).ceil().min(w as f32) as i64;
+    let y0 = (cy - ry * (1.0 + soft)).floor().max(0.0) as i64;
+    let y1 = (cy + ry * (1.0 + soft)).ceil().min(h as f32) as i64;
     for py in y0..y1 {
         for px in x0..x1 {
-            let dx = (px as f32 + 0.5 - cx) / (rx + 0.5);
-            let dy = (py as f32 + 0.5 - cy) / (ry + 0.5);
-            let k = (1.0 - (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            let (ex, ey) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
+            // How far the pixel's centre is from the dot's centre, in the dot's own radii: 1
+            // on the ellipse itself.
+            let f = ((ex / rx).powi(2) + (ey / ry).powi(2)).sqrt();
+            let k = if f <= 1.0 { 1.0 } else { (1.0 - (f - 1.0) / soft).clamp(0.0, 1.0) };
             if k <= 0.0 {
                 continue;
             }

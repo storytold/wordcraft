@@ -755,6 +755,7 @@ fn picture_border_round_dot_is_round_on_a_squashed_picture() {
     let tall = rows * h / img.height() as f32;
     let mean = (wide + tall) / 2.0;
     assert!((wide - tall).abs() < 0.2 * mean, "the dot is {wide} pt wide and {tall} pt tall on the page");
+    assert_eq!(img.get_pixel(middle, band / 2).0[3], 255, "the middle of the dot is fully opaque: the page does not show through it");
 }
 
 /// #9231: a band in the older pixels keeps its own thickness, and the weight it is thick on
@@ -776,6 +777,53 @@ fn picture_border_pixel_width_follows_the_picture_size() {
     assert!((undone - before).abs() < 0.01, "the weight follows the picture back: {undone} pt");
 }
 
+/// #9231: a band in the older pixels is drawn again when a resize changes the ratio between the
+/// page's scale on the two axes: it keeps its own pixels, and its dots come out round on the
+/// page at the new size.
+#[test]
+fn picture_border_pixel_dots_are_drawn_again_when_the_picture_is_squashed() {
+    let data = super::super::insert::base64_encode(&png(400, 200));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 100.0})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "width": 4, "dash": "dot"})).unwrap();
+    // The picture is twice as wide on the page and as tall as it was: the scale on the two
+    // axes is no longer the same ratio, so the dots drawn for the old one are not round here.
+    s.run("picture.size", &json!({"width": 200.0, "height": 50.0, "lockAspect": false})).unwrap();
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, w, h, .. } = o else { panic!("a picture") };
+    let img = picture_bitmap(&s);
+    let base = s.picture_looks.get(&media).expect("a look").base.clone();
+    let (base_w, base_h) = wordcraft_render::image_size(s.doc.media.get(&base).unwrap().as_slice()).unwrap();
+    assert_eq!((img.width() - base_w, img.height() - base_h), (8, 8), "the band keeps its four pixels on both axes");
+    // The band on the top, in the picture's own pixels: the rows above the picture's own
+    // pixels, which the border's colour is not.
+    let middle = img.width() / 2;
+    let band = (0..img.height())
+        .find(|y| {
+            let p = img.get_pixel(middle, *y).0;
+            p[3] == 255 && !(p[0] == 255 && p[1] == 0 && p[2] == 0)
+        })
+        .expect("the picture's own pixels");
+    // The dot as coverage, its soft edge included: a band four pixels thick holds a dot two
+    // pixels wide, and counting whole pixels could not tell that one from one three wide.
+    let cover = |x: u32, y: u32| img.get_pixel(x, y).0[3] as f32 / 255.0;
+    let column = |x: u32| (0..band).map(|y| cover(x, y)).fold(0.0f32, f32::max);
+    let first = (0..img.width()).find(|x| column(*x) > 0.0).expect("a dot");
+    let mut last = first;
+    while last + 1 < img.width() && column(last + 1) > 0.0 {
+        last += 1;
+    }
+    let wide_px: f32 = (first..=last).map(column).sum();
+    let tall_px: f32 = (0..band).map(|y| (first..=last).map(|x| cover(x, y)).fold(0.0f32, f32::max)).sum();
+    // The dot's own size on the page: it is a circle there, to within the picture's own pixel
+    // on the wider axis, which is as wide as the dot's soft edge.
+    let wide = wide_px * w / img.width() as f32;
+    let tall = tall_px * h / img.height() as f32;
+    let pixel = w / img.width() as f32;
+    assert!((wide - tall).abs() <= pixel + 0.001, "the dot is {wide} pt wide and {tall} pt tall on the page");
+}
+
 /// #9231: a crop that changes the size draws the border again, and the command returns the
 /// picture as it is afterwards.
 #[test]
@@ -787,7 +835,8 @@ fn picture_crop_with_a_size_returns_the_picture_after_the_border_is_drawn() {
     let out = s.run("picture.crop", &json!({"width": 40.0, "height": 20.0})).unwrap();
     let (_, o) = selected(&s).unwrap();
     let InlineObject::Image { media, .. } = o else { panic!("a picture") };
-    assert_eq!(out.get("media").and_then(Value::as_str), Some(media.as_str()), "the command returns the picture as it is");
+    let returned = out.get("object").and_then(|o| o.get("media")).and_then(Value::as_str);
+    assert_eq!(returned, Some(media.as_str()), "the command returns the picture as it is, in the envelope it returns without a size");
 }
 
 /// #9231: a dash pick draws the border in dashes, with the gaps left empty, and keeps the
