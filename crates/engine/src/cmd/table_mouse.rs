@@ -630,10 +630,10 @@ fn room_right(l: &DocLayout, doc: &Document, page: usize, target: &ResizeTarget)
     let Some(b) = boxes.iter().find(|b| b.story == target.story && b.table == outer && b.row == row && b.cell == cell) else {
         return margin;
     };
-    // A right-to-left table has its cells' start (left) margin on their right.
-    let m = wordcraft_layout::cell_margins(doc, t, row, cell);
-    let inset = if t.props.bidi_visual { m[1] } else { m[3] };
-    (b.rect.right() - inset).min(margin)
+    // A cell's right margin is on its right in a right-to-left table too, as the layout draws
+    // it (#6941): Word doesn't mirror cell margins.
+    let right_margin = wordcraft_layout::cell_margins(doc, t, row, cell)[3];
+    (b.rect.right() - right_margin).min(margin)
 }
 
 #[cfg(test)]

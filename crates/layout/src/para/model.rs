@@ -150,6 +150,9 @@ pub struct Cluster {
     /// Explicit bidi embedding level, preferred by `bidi.rs` over the paragraph's `bidi_levels`
     /// at `start` (e.g. for words inside an inline field result isolate), whether or not it differs from `bidi_levels`.
     pub level: Option<u8>,
+    /// The kerning between this cluster and the next (part of `adv`, usually negative): a line
+    /// that ends between them lays the cluster out without it.
+    pub kern: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

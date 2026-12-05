@@ -439,6 +439,8 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
             s.doc.remove_block(StoryRef::Body, &at.path)?;
         }
         at.path.last()
+    } else if at.off == 0 {
+        at.path.last()
     } else {
         s.doc.split_paragraph(&at)?.path.last()
     };

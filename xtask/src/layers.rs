@@ -1,4 +1,4 @@
-//! Dependency layering rules (plan/architecture.md §3).
+//! Dependency layering rules (docs/architecture.md, Layers).
 //!
 //! The rule engine works on a small, metadata-independent model so it can be
 //! unit-tested; `from_metadata` builds that model from `cargo metadata`.
@@ -56,10 +56,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("xtask", Class::Exempt),
 ];
 
-/// Explicit orderings *within* a layer (earlier may be used by later).
-/// The L0 foundation is a small chain: `raster` builds on `color` and
-/// `geom`, which the §3 diagram draws on one line. The GPU backend (`gpu`)
-/// reuses the CPU reference (`compose`) for LUTs and parity tests.
+/// Explicit orderings *within* a layer (earlier may be used by later):
+/// in L1 `fonts` may use `doc`, and in L2 `formats` uses `docx`.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[&["doc", "fonts"], &["docx", "formats"]];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
@@ -72,7 +70,11 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
 
 /// External crates that constitute a UI toolkit / windowing dependency.
 /// Entries ending in `*` are prefixes.
-pub const UI_CRATES: &[&str] = &["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy*"];
+/// `craft-ui` depends on `egui`, `craft-ui-test-kit` wraps `egui_kittest`, and
+/// `craft-window` and `craft-update` carry `egui` features enabled in this workspace,
+/// so none of them may be depended on below L6.
+pub const UI_CRATES: &[&str] =
+    &["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy*", "craft-ui", "craft-ui-test-kit", "craft-window", "craft-update"];
 
 /// First layer allowed to use UI crates.
 pub const UI_MIN_LAYER: u8 = 6;
@@ -127,7 +129,7 @@ impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Violation::Unregistered { krate } => {
-                write!(f, "{krate}: unknown workspace crate; register it in xtask/src/layers.rs TABLE (see plan/architecture.md §3)")
+                write!(f, "{krate}: unknown workspace crate; register it in xtask/src/layers.rs TABLE (see docs/architecture.md, Layers)")
             }
             Violation::Upward { krate, dep, from, to, kind } => {
                 write!(f, "{krate} (L{from}) -> {dep} (L{to}) [{kind:?}]: may only depend on strictly lower layers")
@@ -162,6 +164,9 @@ pub fn check(crates: &[Crate]) -> Vec<Violation> {
             if d.name == c.name {
                 continue;
             }
+            if layer < UI_MIN_LAYER && is_ui_crate(&d.name) {
+                out.push(Violation::UiBelowL6 { krate: c.name.clone(), dep: d.name.clone(), layer });
+            }
             if d.workspace {
                 if class == Class::Standalone {
                     out.push(Violation::StandaloneHasWorkspaceDep { krate: c.name.clone(), dep: d.name.clone() });
@@ -186,8 +191,6 @@ pub fn check(crates: &[Crate]) -> Vec<Violation> {
                         }
                     }
                 }
-            } else if layer < UI_MIN_LAYER && is_ui_crate(&d.name) {
-                out.push(Violation::UiBelowL6 { krate: c.name.clone(), dep: d.name.clone(), layer });
             }
         }
     }
@@ -283,9 +286,13 @@ mod tests {
 
     #[test]
     fn ui_crates_below_l6_flagged() {
-        for dep in ["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy_ecs", "bevy"] {
-            let v = check(&[c("wordcraft-engine", &[(dep, Normal, false)])]);
-            assert!(matches!(v[..], [Violation::UiBelowL6 { layer: 4, .. }]), "{dep}");
+        for dep in
+            ["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy_ecs", "bevy", "craft-ui", "craft-ui-test-kit", "craft-window", "craft-update"]
+        {
+            for workspace in [false, true] {
+                let v = check(&[c("wordcraft-engine", &[(dep, Normal, workspace)])]);
+                assert!(matches!(v[..], [Violation::UiBelowL6 { layer: 4, .. }]), "{dep} (workspace={workspace})");
+            }
         }
         assert!(check(&[c("wordcraft-engine", &[("egui_extras_not", Normal, false)])]).is_empty());
         assert!(!check(&[c("wordcraft-mcp", &[("winit", Normal, false)])]).is_empty());
@@ -295,7 +302,8 @@ mod tests {
     fn unregistered_crate_is_error() {
         let v = check(&[c("wordcraft-mystery", &[])]);
         assert!(matches!(&v[..], [Violation::Unregistered { krate }] if krate == "wordcraft-mystery"));
-        assert!(v[0].to_string().contains("register"));
+        let msg = v[0].to_string();
+        assert!(msg.contains("register") && msg.contains("docs/architecture.md"), "{msg}");
     }
 
     #[test]

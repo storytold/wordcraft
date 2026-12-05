@@ -136,6 +136,30 @@ fn a_selected_column_is_edited_cell_by_cell() {
     assert_eq!(s.cell_range().map(|r| r.cols), Some((1, 1)), "undo brings the column selection back");
 }
 
+/// Toggling a format on a selected table column follows the first character in document order (#8589).
+#[test]
+fn toggle_on_a_selected_table_column_follows_first_character() {
+    let toggled = |bold_row: usize| -> Vec<bool> {
+        let mut s = table_session(3, 3);
+        fill(&mut s);
+        let p = cell_pos(&s, bold_row, 1);
+        s.sel = Selection { anchor: p.clone(), focus: Pos { off: 4, ..p } };
+        s.run("format.bold", &json!({"value": true})).unwrap();
+        // Start from the bottom row so the caret is not on row 0.
+        s.sel = Selection::caret(cell_pos(&s, 2, 1));
+        s.run("table.selectColumn", &json!({})).unwrap();
+        s.run("format.bold", &json!({})).unwrap();
+        for r in 0..3 {
+            assert!(!bold(&s, r, 0) && !bold(&s, r, 2), "row {r}'s other cells stay plain");
+        }
+        (0..3).map(|r| bold(&s, r, 1)).collect()
+    };
+    // First row bold, later rows plain: Bold turns off across the column.
+    assert_eq!(toggled(0), vec![false, false, false]);
+    // First row plain, middle row bold: Bold turns on across the column.
+    assert_eq!(toggled(1), vec![true, true, true]);
+}
+
 /// Numbering a column numbers its cells as one list, like Word.
 #[test]
 fn numbering_a_column_makes_one_list() {
@@ -506,6 +530,46 @@ fn a_nested_tables_column_fits_within_its_cell() {
     let text_right = host.right() - wordcraft_layout::cell_margins(&s.doc, &first_table(&s), 0, 0)[3];
     assert!(a1.w > a.w + 40.0 && (b1.w - b.w).abs() < 0.5, "{a:?} {b:?} → {a1:?} {b1:?}");
     assert!((b1.right() - text_right).abs() < 0.5, "the table fills its cell's text: {b1:?}, {text_right}");
+    let host1 = rect(&mut s, &outer, 0);
+    assert_eq!((host1.x, host1.w), (host.x, host.w), "the table around it keeps its columns");
+}
+
+/// #8441: a right-to-left table keeps its cells' right margins on their right (#6941), so a
+/// nested table in such a cell fits up to that cell's right margin, not its left one, when the
+/// two differ.
+#[test]
+fn a_nested_tables_column_fits_within_a_right_to_left_cell() {
+    let mut s = rtl_table_session(1, 2);
+    s.sel = Selection::caret(cell_pos(&s, 0, 0));
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    let (inner, _, _) = s.sel.focus.path.cell().unwrap();
+    let outer = table_path(&s);
+    // A left margin of 20 pt and a right one of 2 pt; the nested table itself left to right.
+    s.doc.table_mut(StoryRef::Body, &outer).unwrap().rows[0].cells[0].props.margins = Some([0.0, 20.0, 0.0, 2.0]);
+    s.doc.table_mut(StoryRef::Body, &inner).unwrap().props.bidi_visual = false;
+    s.touch();
+    let rect = |s: &mut Session, table: &Path, cell: usize| {
+        s.layout().pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, table: t, row: 0, cell: c, .. } if t == table && *c == cell => Some(*rect),
+                _ => None,
+            })
+            .unwrap()
+    };
+    for col in [1, 0] {
+        let r = rect(&mut s, &inner, col);
+        s.run("table.fitColumn", &json!({"page": 0, "x": r.right(), "y": mid_y(r)})).unwrap();
+    }
+    s.run("text.insert", &json!({"text": "word ".repeat(40)})).unwrap();
+    let host = rect(&mut s, &outer, 0);
+    let (a, b) = (rect(&mut s, &inner, 0), rect(&mut s, &inner, 1));
+    assert!(b.right() < host.right() - 40.0, "{b:?} in {host:?}");
+    s.run("table.fitColumn", &json!({"page": 0, "x": a.right(), "y": mid_y(a)})).unwrap();
+    let b1 = rect(&mut s, &inner, 1);
+    let text_right = host.right() - 2.0;
+    assert!((b1.right() - text_right).abs() < 0.5, "the table fills its cell's text up to its right margin: {b1:?}, {text_right}");
     let host1 = rect(&mut s, &outer, 0);
     assert_eq!((host1.x, host1.w), (host.x, host.w), "the table around it keeps its columns");
 }

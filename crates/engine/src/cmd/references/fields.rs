@@ -402,7 +402,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
         }
         let mut updates: Vec<(usize, String)> = Vec::new();
         for (k, o) in p.objects.iter().enumerate() {
-            let InlineObject::Field { instr, locked: false, .. } = o else { continue };
+            let InlineObject::Field { instr, result, locked: false, .. } = o else { continue };
             // A table formula reads the cells around its own cell again.
             if instr.trim_start().starts_with('=') {
                 if let Some((tp, r, c)) = path.cell()
@@ -425,12 +425,15 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                     let created = s.doc.core.created.trim();
                     // CREATEDATE shows when the document was created (ECMA-376 §17.16.5.11). A new
                     // document, never saved, has no creation date yet and saving stamps now. A
-                    // file opened without one, or with one that can't be read, keeps the result
-                    // it has.
-                    let text = if name != "CREATEDATE" || (created.is_empty() && s.path.is_none()) {
-                        crate::cmd::insert::format_date_in(&pic, lang.as_deref())
-                    } else if let Some((unix, offset)) = created_at(created) {
+                    // file opened without one, or with one that can't be read, keeps any result
+                    // it already has; when inserted with none, it shows today's date (the date
+                    // a save would stamp).
+                    let text = if name == "CREATEDATE"
+                        && let Some((unix, offset)) = created_at(created)
+                    {
                         crate::cmd::insert::format_date_at_in(&pic, lang.as_deref(), unix, offset)
+                    } else if name != "CREATEDATE" || result.is_empty() || (created.is_empty() && s.path.is_none()) {
+                        crate::cmd::insert::format_date_in(&pic, lang.as_deref())
                     } else {
                         continue;
                     };
@@ -604,7 +607,7 @@ fn created_at(stamp: &str) -> Option<(u64, i64)> {
 
 /// Word's default date or time picture when a field instruction carries no `\@` picture switch.
 fn default_picture(name: &str, lang: Option<&str>) -> String {
-    if name == "TIME" { "h:mm am/pm".into() } else { crate::cmd::insert::default_date_picture(lang).into() }
+    if name == "TIME" { crate::cmd::insert::default_time_picture(lang).into() } else { crate::cmd::insert::default_date_picture(lang).into() }
 }
 /// Most names SET fields give values.
 const MAX_SET: usize = 10_000;
