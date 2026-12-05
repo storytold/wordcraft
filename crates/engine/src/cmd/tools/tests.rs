@@ -71,6 +71,41 @@ fn resolving_a_middle_paragraph_keeps_the_caret_with_its_text() {
 }
 
 #[test]
+fn resolving_all_keeps_selection_with_surviving_multibyte_text_in_the_same_paragraph() {
+    for (cmd, initial) in [("review.acceptAll", "雪漢字Q"), ("review.rejectAll", "漢字Q")] {
+        let mut original = Session::new(Document::from_text(initial));
+        let removed = "雪".len();
+        let first_kept = "漢".len();
+        original.run("review.trackChanges", &json!({"value": true})).unwrap();
+        if cmd == "review.acceptAll" {
+            original.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, removed) };
+            original.run("text.delete", &json!({})).unwrap();
+        } else {
+            original.sel = Selection::caret(Pos::body(0, 0));
+            original.run("text.insert", &json!({"text": "雪"})).unwrap();
+        }
+        assert_eq!(original.doc.plain_text(StoryRef::Body), "雪漢字Q");
+
+        for (before, after, typed) in [
+            (Selection::caret(Pos::body(0, removed)), Selection::caret(Pos::body(0, 0)), "!漢字Q"),
+            (
+                Selection { anchor: Pos::body(0, removed + first_kept), focus: Pos::body(0, removed) },
+                Selection { anchor: Pos::body(0, first_kept), focus: Pos::body(0, 0) },
+                "!字Q",
+            ),
+        ] {
+            let mut s = Session::new(original.doc.clone());
+            s.sel = before;
+            s.run(cmd, &json!({"stopTracking": true})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), "漢字Q", "{cmd}");
+            assert_eq!(s.sel, after, "{cmd}");
+            s.run("text.insert", &json!({"text": "!"})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), typed, "{cmd}");
+        }
+    }
+}
+
+#[test]
 fn accepting_a_middle_paragraph_join_keeps_the_backward_selection() {
     let mut s = Session::new(Document::from_text("A\néDROP\nX🙂B\nC"));
     s.run("review.trackChanges", &json!({"value": true})).unwrap();
