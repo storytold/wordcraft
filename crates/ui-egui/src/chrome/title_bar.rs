@@ -297,6 +297,18 @@ fn trailing(app: &mut WordApp, ui: &mut Ui, step: usize) -> Option<egui::Rect> {
             let _ = app.run("ui.discord", json!({}));
         }
     }
+    // Who is signed in to cloud storage, and who else is in the document, at the end of the bar
+    // beside the local author's own avatar. Nothing is drawn with no backend connected (see
+    // `cloud_app`).
+    craft::ui::cloud::who(app, ui);
+    // The real share split button, drawn by craft-ui so every Craft app offers the same one,
+    // once a connected service reports sharing. The ribbon's own Share button (`ribbon.rs`)
+    // is the fallback export menu every build without one still offers.
+    if craft::ui::cloud::shares(app)
+        && let Some(format) = craft::ui::cloud::share_button(app, ui, &crate::cloud_app::copies())
+    {
+        app.export_dialog(&format);
+    }
     let initials: String = app.session.user_initials().chars().take(2).collect();
     let out = Avatar::new(app.session.author.clone())
         .initials(initials)

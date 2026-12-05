@@ -24,6 +24,9 @@ log = { workspace = true }
 serde_json = { workspace = true }
 wordcraft-doc = { workspace = true }
 wordcraft-fonts = { workspace = true }
+# Cloud storage and sharing reach the real `craft::ui::cloud` and `craft::ui::share` contracts
+# through the shared `craft` pin in wordcraft-ui-egui, with no backend connected: see
+# `wordcraft_ui_egui::cloud_app`.
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `wgpu` pulls egui-wgpu's defaults: WebGPU plus the WebGL2 fallback.

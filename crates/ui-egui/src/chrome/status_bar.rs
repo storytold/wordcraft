@@ -109,6 +109,11 @@ fn readouts(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
     if app.session.prefs.overtype && item(ui, tl!("Overtype").to_string(), Some(tl!("Click to switch back to inserting").to_string())).clicked() {
         let _ = app.run("text.overtype", json!({"value": false}));
     }
+    // A cloud read or write in flight. The File view is usually closed by now, and this is how
+    // the window says a save or an open hasn't finished.
+    if let Some(text) = app.cloud.busy.as_ref().map(craft::ui::cloud::Busy::text) {
+        item(ui, text, None);
+    }
     if let Some(message) = app.status_message() {
         // The whole message is in the tooltip; the bar has room for the beginning of it (#2402).
         let text = message.text.clone();

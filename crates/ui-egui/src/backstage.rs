@@ -339,11 +339,20 @@ pub(crate) fn go_to_page(app: &mut WordApp, id: &str) {
     if !app.has_document() && !works_without_document(id) {
         return;
     }
+    // A target set by the conflict modal's "Save as a copy" belongs to the document that
+    // conflicted, not to whatever Save As comes next: leaving the Save As page without saving,
+    // or landing on it fresh for an unrelated save, clears it (`craft::ui::cloud::cancel_save_as`).
+    let on_save_as = app.ui.backstage_page == "saveAs";
+    if (on_save_as && id != "saveAs") || (!on_save_as && matches!(id, "save" | "saveAs")) {
+        craft::ui::cloud::cancel_save_as(app);
+    }
     match id {
         // A document without a file goes to the Save As page (as in Word) instead
         // of `file.save`, which would also open the native Save As dialog.
-        // In the browser a save is a download, so it saves right away.
-        "save" if app.session.path.is_none() && !app.browser_saves() => {
+        // In the browser a save is a download, so it saves right away. A document
+        // that came from the cloud has a destination too, and `WordApp::run` sends
+        // its Save back there (see `craft::ui::cloud::save`).
+        "save" if app.session.path.is_none() && !app.browser_saves() && !craft::ui::cloud::has_target(app) => {
             app.ui.backstage_page = "saveAs".into();
         }
         "save" => {

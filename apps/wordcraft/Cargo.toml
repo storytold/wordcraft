@@ -21,6 +21,11 @@ wordcraft-ui-egui = { workspace = true }
 wordcraft-geom = { workspace = true, features = ["image"] }
 # The control key file's location (shared with the MCP bridge).
 wordcraft-control-key = { workspace = true }
+# Open, Save and Share against cloud storage reach the real `craft::ui::cloud` and
+# `craft::ui::share` contracts, through the shared `craft` pin in wordcraft-ui-egui (see
+# `wordcraft_ui_egui::cloud_app`), with no backend connected: every cloud page and menu item
+# stays hidden. Shared editing carries no transport here at all; that work belongs to the
+# RFC-0020 track.
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "wayland", "x11", "links"] }
 egui = { workspace = true }
 serde_json = { workspace = true }
