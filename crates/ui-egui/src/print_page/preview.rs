@@ -137,7 +137,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     // The pane takes the room the settings column leaves, the bar under it (production: the sheet at the page's
     // height, the bar at its foot).
     Stack::new().fill().show(ui, |ui, _| {
-        let well_id = ui.id().with("sheet-well");
+        let well_id = ui.scope_id().with("sheet-well");
         let well = ctx.data(|data| data.get_temp::<Vec2>(well_id));
         let mut pane_view = view.clone();
         let shown = match state.shown() {
