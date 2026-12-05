@@ -1719,3 +1719,46 @@ fn down_in_the_font_box_steps_the_font_again_and_keeps_focus() {
     let page = h.state().canvas.shown.canvas.expect("the page is shown");
     assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
 }
+
+/// #9247: the wheel over the focused Font box steps the font once the wheel stops and leaves the box focused.
+#[test]
+fn the_wheel_in_the_font_box_steps_the_font_and_keeps_focus() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.font_catalog = Some(crate::test_harness::fixed_catalog());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    let node = h
+        .get_all(By::new().role(Role::ComboBox).label("Font"))
+        .min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .expect("the ribbon font box");
+    node.focus();
+    let at = node.rect().center();
+    crate::test_harness::frames(&mut h, 2);
+    let font = |h: &egui_kittest::Harness<'_, WordApp>| {
+        wordcraft_engine::cmd::format::cached_state(&h.state().session).get("font").and_then(Value::as_str).map(str::to_owned)
+    };
+    let notch = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+        h.event(egui::Event::PointerMoved(at));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        // Long enough for the wheel gesture to end, which commits the step.
+        crate::test_harness::frames(h, 8);
+    };
+    let initial = font(&h);
+    notch(&mut h);
+    let first = font(&h);
+    assert_ne!(first, initial, "one notch steps the font");
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
+    notch(&mut h);
+    assert_ne!(font(&h), first, "a second notch steps again");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard after the second notch");
+}
