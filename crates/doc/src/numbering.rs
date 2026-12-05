@@ -493,16 +493,19 @@ impl Counters {
     }
 }
 
+fn placeholder_level(digit: char) -> Option<usize> {
+    digit.to_digit(10).filter(|d| (1..=9).contains(d)).map(|d| (d - 1) as usize)
+}
+
 /// The zero-based levels a label template shows (`"%1.%2"` → `[0, 1]`, `"(%3)"` → `[2]`).
 pub fn template_levels(text: &str) -> Vec<usize> {
     let mut out = Vec::new();
     let mut chars = text.chars().take(MAX_LEVEL_TEXT).peekable();
     while let Some(c) = chars.next() {
         if c == '%'
-            && let Some(d) = chars.peek().and_then(|d| d.to_digit(10))
+            && let Some(k) = chars.peek().copied().and_then(placeholder_level)
         {
             chars.next();
-            let k = (d as usize).saturating_sub(1).min(8);
             if !out.contains(&k) {
                 out.push(k);
             }
@@ -518,11 +521,9 @@ fn render_label<'a>(level_def: impl Fn(usize) -> Option<&'a Level>, def: &Level,
     let mut chars = def.text.chars().take(MAX_LEVEL_TEXT).peekable();
     while let Some(c) = chars.next() {
         if c == '%'
-            && let Some(d) = chars.peek().and_then(|d| d.to_digit(10))
-            && (1..=9).contains(&d)
+            && let Some(k) = chars.peek().copied().and_then(placeholder_level)
         {
             chars.next();
-            let k = (d as usize).saturating_sub(1).min(8);
             let val = vals.get(k).copied().unwrap_or(0);
             let counted = started.get(k).is_some_and(|f| f.started);
             let level = level_def(k);
@@ -878,6 +879,7 @@ mod tests {
         }
         let mut c = Counters::default();
         assert_eq!(c.next_label(&n, id, 0).unwrap().0, "%0 1.");
+        assert_eq!(template_levels("%0 %2. %9 %2"), [1, 8]);
     }
 
     #[test]
