@@ -351,8 +351,8 @@ impl Exporter<'_> {
             self.at.1 = page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1);
             let draws = shown.draws(it, &dopts);
             match it {
-                Placed::Lines { story, path, para, l0, .. } => {
-                    let idx = self.entry(*story, path, para, *l0 == 0);
+                Placed::Lines { story, path, para, l0, l1, .. } => {
+                    let idx = self.entry(*story, path, para, *l0..*l1);
                     for d in &draws {
                         self.line_item(s, d, idx, *story, path);
                     }
@@ -412,21 +412,33 @@ impl Exporter<'_> {
         p.text_without(&dropped)
     }
 
-    /// The structure entry for a paragraph on this page. Its first fragment can be a heading.
-    fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout, starts_here: bool) -> usize {
-        if let Some(i) = self.tag_index.get(&(story, path.clone())) {
-            return *i;
+    /// The structure entry for a paragraph on this page. A heading starts at its first visible line.
+    fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout, lines: std::ops::Range<usize>) -> usize {
+        let key = (story, path.clone());
+        let existing = self.tag_index.get(&key).copied();
+        if let Some(i) = existing
+            && !self.tags[i].children.is_empty()
+        {
+            return i;
         }
-        let kind: TagKind = match self.doc.para(story, path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
-            Some(Some(l)) if starts_here && l < 6 => {
+        let heading: Option<TagKind> = match self.doc.para(story, path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
+            Some(Some(l)) if l < 6 && lines.contains(&nav::first_heading_line(pl)) => {
                 let title = self.doc.para(story, path).map(|p| self.title_text(p, pl).trim().chars().take(200).collect::<String>());
-                Tag::Hn(NonZeroU16::new(u16::from(l) + 1).unwrap_or(NonZeroU16::MIN), title).into()
+                Some(Tag::Hn(NonZeroU16::new(u16::from(l) + 1).unwrap_or(NonZeroU16::MIN), title).into())
             }
-            _ => Tag::P.into(),
+            _ => None,
         };
-        self.tags.push(TagEntry { kind, children: Vec::new(), source: Some((story, path.clone())), at: self.at });
+        if let Some(i) = existing {
+            // A break-only piece in an earlier column can already have opened an empty entry.
+            if let Some(kind) = heading {
+                self.tags[i].kind = kind;
+                self.tags[i].at = self.at;
+            }
+            return i;
+        }
+        self.tags.push(TagEntry { kind: heading.unwrap_or_else(|| Tag::P.into()), children: Vec::new(), source: Some(key.clone()), at: self.at });
         let i = self.tags.len() - 1;
-        self.tag_index.insert((story, path.clone()), i);
+        self.tag_index.insert(key, i);
         i
     }
 

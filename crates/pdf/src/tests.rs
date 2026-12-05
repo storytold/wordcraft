@@ -2070,8 +2070,9 @@ fn outline_after_leading_breaks() {
         assert!(target > 0, "the heading follows a page break");
         for pages in [None, Some(vec![target]), Some(vec![target, 0]), Some(vec![0])] {
             let expected = pages.as_ref().map_or(Some(target), |p| p.iter().position(|i| *i == target));
-            let bytes = export(&d, &PdfOptions { pages, ..Default::default() }).unwrap();
+            let bytes = export(&d, &PdfOptions { pages, tagged: true, ..Default::default() }).unwrap();
             let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+            assert_eq!(heading_one_tags(&pdf), usize::from(expected.is_some()), "heading tags follow the visible heading past leading breaks");
             let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
             let outlines = catalog.get::<Dict<'_>>(b"Outlines");
             let Some(expected) = expected else {
@@ -2084,6 +2085,24 @@ fn outline_after_leading_breaks() {
             assert!(first.get::<Dict<'_>>(b"Next").is_none(), "one outline entry per heading");
         }
     }
+}
+
+fn heading_one_tags(pdf: &hayro_syntax::Pdf) -> usize {
+    use hayro_syntax::object::{Dict, Name, Object};
+
+    fn count(node: Object<'_>) -> usize {
+        match node {
+            Object::Array(array) => array.iter::<Object>().map(count).sum(),
+            Object::Dict(dict) => {
+                let heading = dict.get::<Name>(b"S").is_some_and(|role| role.as_ref() == b"H1");
+                usize::from(heading) + dict.get::<Object>(b"K").map_or(0, count)
+            }
+            _ => 0,
+        }
+    }
+
+    let catalog = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    catalog.get::<Dict>(b"StructTreeRoot").and_then(|tree| tree.get::<Object>(b"K")).map_or(0, count)
 }
 
 #[test]
@@ -4135,17 +4154,14 @@ fn spanning_heading_has_one_heading_tag_and_keeps_link_order() {
             expected.push(format!("{:?}", annots[i].obj_id().unwrap()));
         }
     }
-    fn collect(o: Object<'_>, links: &mut Vec<String>, headings: &mut usize) {
+    fn collect(o: Object<'_>, links: &mut Vec<String>) {
         match o {
-            Object::Array(a) => a.iter::<Object>().for_each(|o| collect(o, links, headings)),
+            Object::Array(a) => a.iter::<Object>().for_each(|o| collect(o, links)),
             Object::Dict(d) => {
-                if d.get::<Name>(b"S").is_some_and(|role| role.as_ref() == b"H1") {
-                    *headings += 1;
-                }
                 if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") {
                     links.push(format!("{:?}", d.get::<Dict>(b"Obj").unwrap().obj_id().unwrap()));
                 } else if let Some(k) = d.get::<Object>(b"K") {
-                    collect(k, links, headings);
+                    collect(k, links);
                 }
             }
             _ => {}
@@ -4154,8 +4170,7 @@ fn spanning_heading_has_one_heading_tag_and_keeps_link_order() {
     let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
     let tree = root.get::<Dict>(b"StructTreeRoot").unwrap();
     let mut actual = Vec::new();
-    let mut headings = 0;
-    collect(tree.get::<Object>(b"K").unwrap(), &mut actual, &mut headings);
-    assert_eq!(headings, 1, "the second page continues the heading text without a duplicate heading tag");
+    collect(tree.get::<Object>(b"K").unwrap(), &mut actual);
+    assert_eq!(heading_one_tags(&pdf), 1, "the second page continues the heading text without a duplicate heading tag");
     assert_eq!(actual, expected, "links must follow page reading order across a split paragraph");
 }
