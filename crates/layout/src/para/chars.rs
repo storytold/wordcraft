@@ -9,11 +9,17 @@ pub(super) struct SegKey {
     pub(super) complex: bool,
     /// Odd bidi level: shaped right to left.
     pub(super) rtl: bool,
+    /// Fallback face keeps a Times New Roman twin's line height because Times New Roman covers the character.
+    pub(super) twin_height: bool,
 }
 
 impl SegKey {
     pub(super) fn same(&self, o: &SegKey) -> bool {
-        self.face.map(|f| f.id()) == o.face.map(|f| f.id()) && self.small == o.small && self.complex == o.complex && self.rtl == o.rtl
+        self.face.map(|f| f.id()) == o.face.map(|f| f.id())
+            && self.small == o.small
+            && self.complex == o.complex
+            && self.rtl == o.rtl
+            && self.twin_height == o.twin_height
     }
 }
 
