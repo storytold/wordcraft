@@ -86,6 +86,24 @@ pub fn specs() -> Vec<CommandSpec> {
 mod positioned_tests {
     use super::*;
     #[test]
+    fn bad_offsets_never_replace_text_at_zero() -> Result<(), CmdError> {
+        use serde_json::json;
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.insert", &json!({"text":"alpha"}))?;
+        for bad in [json!(-1), json!(0.25), json!("0"), Value::Null] {
+            for key in ["at", "end"] {
+                let mut args = json!({"at":{"block":0,"off":1},"text":"X"});
+                args[key] = json!({"block":0,"off":bad});
+                assert!(s.run("text.insertAtPosition", &args).is_err());
+            }
+        }
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "alpha");
+        s.run("text.insertAtPosition", &json!({"at":{"block":0},"end":Pos::body(0,0),"text":"X"}))?;
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Xalpha");
+        Ok(())
+    }
+
+    #[test]
     fn positioned_raw_paragraph_breaks_do_not_execute_or_rewrite_text() -> Result<(), CmdError> {
         let mut s = Session::new(wordcraft_doc::Document::new());
         s.run("text.insert", &serde_json::json!({"text":"left\rreplace\rteh","raw":true}))?;

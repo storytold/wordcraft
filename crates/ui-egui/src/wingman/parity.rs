@@ -41,6 +41,19 @@ fn ribbon_opens_a_writable_composer_and_sends_without_editing_the_document() {
 }
 
 #[test]
+fn word_occurrences_bound_the_literal_phrase_not_just_its_letters() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let text = "C++Builder a#tag other THE then C++ #tag c++";
+    app.execute("text.insert", json!({"text":text,"raw":true})).unwrap();
+    for (pointer, expected) in [("C++:1", "C++ #tag"), ("c++:2", "c++"), ("#tag:1", "#tag c++"), ("the:1", "THE")] {
+        let (start, end) = app.occurrence(&json!({"pointer":pointer})).unwrap();
+        assert_eq!(start.off, text.find(expected).unwrap(), "{pointer}");
+        assert_eq!(end.off - start.off, pointer.split(':').next().unwrap().len());
+    }
+    assert!(app.occurrence(&json!({"pointer":"C++:2","matchCase":true})).is_err());
+}
+
+#[test]
 fn inspecting_styles_preserves_the_typing_group_and_applying_a_style_is_undoable() {
     let mut host = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     let blank = host.session.doc.plain_text(wordcraft_doc::StoryRef::Body);

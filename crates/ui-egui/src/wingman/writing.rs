@@ -102,7 +102,9 @@ impl WordApp {
         if word.trim().is_empty() || word.len() > 512 {
             return Err("Supply a nonempty word or phrase (up to 512 bytes).".into());
         }
-        let pattern = format!(r"\b{}\b", regex::escape(word));
+        // Check the characters outside the phrase, regardless of whether the phrase itself
+        // begins or ends with a word character (for example, "#tag" or "C++").
+        let pattern = format!(r"\b{{start-half}}{}\b{{end-half}}", regex::escape(word));
         let re =
             regex::RegexBuilder::new(&pattern).case_insensitive(!args["matchCase"].as_bool().unwrap_or(false)).build().map_err(|e| e.to_string())?;
         let story = StoryRef::Body;
