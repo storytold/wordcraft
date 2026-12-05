@@ -226,9 +226,14 @@ pub(crate) enum TextCarrier {
     MainDrawingTable,
     /// Non-main part whose root element is `w:hdr`.
     HeaderPart,
+    /// Non-main part whose root element has an entity-obscured namespace with local name `hdr`.
+    UnresolvedHeaderPart,
     /// Non-main part whose full ancestry from part root to `a:t` matches the probed chart-title
     /// carrier (`c:chartSpace > c:chart > c:title > c:tx > c:rich > a:p > a:r > a:t`).
     ChartTitle,
+    /// Non-main part whose ancestry from part root to `a:t` fits the probed chart-title carrier
+    /// except for one or more entity-obscured ancestor namespaces.
+    UnresolvedChartTitle,
     /// Any other consumed placement (footer, footnotes, endnotes, comments, glossary, non-title
     /// chart text, non-table drawing `a:t`, etc.).
     Other,
@@ -245,11 +250,15 @@ pub(crate) fn is_potentially_measured_text_hit(container: TextContainer, child_c
             TextChildClass::NoNamespace | TextChildClass::ForeignNonWmlNonDml | TextChildClass::DrawingMlBr | TextChildClass::DrawingMlOther,
             TextCarrier::MainDocument,
         ) => true,
-        (TextContainer::Wt, TextChildClass::NoNamespace, TextCarrier::HeaderPart) => true,
+        (TextContainer::Wt, TextChildClass::NoNamespace, TextCarrier::HeaderPart | TextCarrier::UnresolvedHeaderPart) => true,
         (TextContainer::WInstrText, TextChildClass::NoNamespace, TextCarrier::MainDocument) => true,
         (TextContainer::WDelText, TextChildClass::NoNamespace, TextCarrier::MainDocument) => true,
         (TextContainer::AT, TextChildClass::NoNamespace | TextChildClass::DrawingMlBr, TextCarrier::MainDrawingTable) => true,
-        (TextContainer::AT, TextChildClass::NoNamespace | TextChildClass::DrawingMlBr, TextCarrier::ChartTitle) => true,
+        (
+            TextContainer::AT,
+            TextChildClass::NoNamespace | TextChildClass::DrawingMlBr,
+            TextCarrier::ChartTitle | TextCarrier::UnresolvedChartTitle,
+        ) => true,
         _ => false,
     }
 }
@@ -281,6 +290,18 @@ pub(crate) struct CarrierRef {
     pub activation: CarrierRefActivation,
 }
 
+/// Three-state match result for a `STRUCT-TEXT-CHILD` carrier ancestry or element check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathMatch {
+    /// Every element and checked attribute resolved and matched the exact probed path.
+    Exact,
+    /// At least one element namespace or checked attribute was entity-obscured, and its local
+    /// name plus every resolved step still fit the probed path.
+    Unresolved,
+    /// Known foreign namespace, wrong local name, wrong depth, or known non-matching attribute.
+    Mismatch,
+}
+
 /// Structural role of an open element frame for `STRUCT-TEXT-CHILD` literal carrier-placement checks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CarrierStep {
@@ -309,6 +330,65 @@ enum CarrierStep {
     CTitle,
     CTx,
     CRich,
+    UnresolvedDocument,
+    UnresolvedBody,
+    UnresolvedP,
+    UnresolvedPPr,
+    UnresolvedR,
+    UnresolvedSectPr,
+    UnresolvedDrawing,
+    UnresolvedInline,
+    UnresolvedGraphic,
+    UnresolvedGraphicDataTable,
+    UnresolvedGraphicDataChart,
+    UnresolvedGraphicDataAny,
+    UnresolvedTbl,
+    UnresolvedTr,
+    UnresolvedTc,
+    UnresolvedTxBody,
+    UnresolvedT,
+    UnresolvedHdr,
+    UnresolvedChartSpace,
+    UnresolvedChart,
+    UnresolvedTitle,
+    UnresolvedTx,
+    UnresolvedRich,
+}
+
+impl CarrierStep {
+    /// Match this frame's structural step against an expected resolved `CarrierStep`.
+    fn match_expected(self, want: CarrierStep) -> PathMatch {
+        if self == want && want != CarrierStep::Other {
+            return PathMatch::Exact;
+        }
+        let fits = matches!(
+            (self, want),
+            (CarrierStep::UnresolvedDocument, CarrierStep::WDocument)
+                | (CarrierStep::UnresolvedBody, CarrierStep::WBody)
+                | (CarrierStep::UnresolvedP, CarrierStep::WP | CarrierStep::AP)
+                | (CarrierStep::UnresolvedPPr, CarrierStep::WPPr)
+                | (CarrierStep::UnresolvedR, CarrierStep::WR | CarrierStep::AR)
+                | (CarrierStep::UnresolvedSectPr, CarrierStep::WSectPr)
+                | (CarrierStep::UnresolvedDrawing, CarrierStep::WDrawing)
+                | (CarrierStep::UnresolvedInline, CarrierStep::WpInline)
+                | (CarrierStep::UnresolvedGraphic, CarrierStep::AGraphic)
+                | (CarrierStep::UnresolvedGraphicDataTable, CarrierStep::AGraphicDataTable)
+                | (CarrierStep::UnresolvedGraphicDataChart, CarrierStep::AGraphicDataChart)
+                | (CarrierStep::UnresolvedGraphicDataAny, CarrierStep::AGraphicDataTable | CarrierStep::AGraphicDataChart)
+                | (CarrierStep::UnresolvedTbl, CarrierStep::ATbl)
+                | (CarrierStep::UnresolvedTr, CarrierStep::ATr)
+                | (CarrierStep::UnresolvedTc, CarrierStep::ATc)
+                | (CarrierStep::UnresolvedTxBody, CarrierStep::ATxBody)
+                | (CarrierStep::UnresolvedT, CarrierStep::AT)
+                | (CarrierStep::UnresolvedHdr, CarrierStep::WHdr)
+                | (CarrierStep::UnresolvedChartSpace, CarrierStep::CChartSpace)
+                | (CarrierStep::UnresolvedChart, CarrierStep::CChart)
+                | (CarrierStep::UnresolvedTitle, CarrierStep::CTitle)
+                | (CarrierStep::UnresolvedTx, CarrierStep::CTx)
+                | (CarrierStep::UnresolvedRich, CarrierStep::CRich)
+        );
+        if fits { PathMatch::Unresolved } else { PathMatch::Mismatch }
+    }
 }
 
 /// Maximum number of deduplicated namespace URIs (for `mc:Ignorable`) or `(uri, local)` entries
@@ -1939,9 +2019,61 @@ fn text_container_kind(id: &ElemId) -> Option<TextContainer> {
     }
 }
 
+/// Resolution status of a plain (unprefixed) attribute value.
+enum PlainAttrStatus {
+    NotPresent,
+    Value(String),
+    Unresolved,
+}
+
+/// Inspect a plain (unprefixed) attribute, distinguishing missing, resolved, and entity-obscured values.
+fn attr_plain_status(attrs: &[Attribute], name: &[u8]) -> PlainAttrStatus {
+    let Some(attr) = attrs.iter().find(|a| {
+        let k = a.key.as_ref();
+        k == name && k.iter().all(|&b| b != b':')
+    }) else {
+        return PlainAttrStatus::NotPresent;
+    };
+    match attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+        Ok(v) => PlainAttrStatus::Value(v.into_owned()),
+        Err(_) => PlainAttrStatus::Unresolved,
+    }
+}
+
 /// Classify an element's structural carrier step for `STRUCT-TEXT-CHILD` literal placement checks.
 fn carrier_step_for(id: &ElemId, attrs: &[Attribute]) -> CarrierStep {
     let local = id.local.as_str();
+    if id.unresolved {
+        return match local {
+            "document" => CarrierStep::UnresolvedDocument,
+            "body" => CarrierStep::UnresolvedBody,
+            "p" => CarrierStep::UnresolvedP,
+            "pPr" => CarrierStep::UnresolvedPPr,
+            "r" => CarrierStep::UnresolvedR,
+            "sectPr" => CarrierStep::UnresolvedSectPr,
+            "drawing" => CarrierStep::UnresolvedDrawing,
+            "inline" => CarrierStep::UnresolvedInline,
+            "graphic" => CarrierStep::UnresolvedGraphic,
+            "graphicData" => match attr_plain_status(attrs, b"uri") {
+                PlainAttrStatus::Value(v) if v == GRAPHIC_DATA_URI_TABLE => CarrierStep::UnresolvedGraphicDataTable,
+                PlainAttrStatus::Value(v) if v == GRAPHIC_DATA_URI_CHART => CarrierStep::UnresolvedGraphicDataChart,
+                PlainAttrStatus::Unresolved => CarrierStep::UnresolvedGraphicDataAny,
+                _ => CarrierStep::Other,
+            },
+            "tbl" => CarrierStep::UnresolvedTbl,
+            "tr" => CarrierStep::UnresolvedTr,
+            "tc" => CarrierStep::UnresolvedTc,
+            "txBody" => CarrierStep::UnresolvedTxBody,
+            "t" => CarrierStep::UnresolvedT,
+            "hdr" => CarrierStep::UnresolvedHdr,
+            "chartSpace" => CarrierStep::UnresolvedChartSpace,
+            "chart" => CarrierStep::UnresolvedChart,
+            "title" => CarrierStep::UnresolvedTitle,
+            "tx" => CarrierStep::UnresolvedTx,
+            "rich" => CarrierStep::UnresolvedRich,
+            _ => CarrierStep::Other,
+        };
+    }
     if id.w() {
         match local {
             "document" => CarrierStep::WDocument,
@@ -1959,9 +2091,10 @@ fn carrier_step_for(id: &ElemId, attrs: &[Attribute]) -> CarrierStep {
     } else if id.local_w(NS_A) {
         match local {
             "graphic" => CarrierStep::AGraphic,
-            "graphicData" => match attr_plain(attrs, b"uri").as_deref() {
-                Some(GRAPHIC_DATA_URI_TABLE) => CarrierStep::AGraphicDataTable,
-                Some(GRAPHIC_DATA_URI_CHART) => CarrierStep::AGraphicDataChart,
+            "graphicData" => match attr_plain_status(attrs, b"uri") {
+                PlainAttrStatus::Value(v) if v == GRAPHIC_DATA_URI_TABLE => CarrierStep::AGraphicDataTable,
+                PlainAttrStatus::Value(v) if v == GRAPHIC_DATA_URI_CHART => CarrierStep::AGraphicDataChart,
+                PlainAttrStatus::Unresolved => CarrierStep::UnresolvedGraphicDataAny,
                 _ => CarrierStep::Other,
             },
             "tbl" => CarrierStep::ATbl,
@@ -3541,7 +3674,7 @@ fn text_mc_enter_start(
             || (any_ignorable_unread && id.ns.is_some_and(|ns| !is_ignorable_understood(ns)));
         let eff_uncertain = state.ignorable_uncertain_depth > 0 || uncertain;
         if text_scope == TextPartScope::MainDocument {
-            collect_active_text_carriers(state, id, attrs, res, eff_uncertain, acc.limits.facts);
+            collect_active_text_carriers(state, id, attrs, res, scope_ctx.0, eff_uncertain, acc.limits.facts);
         }
         check_text_container_child(state, id, text_scope, (is_alt, is_alt_branch, eff_uncertain), acc.limits.findings_per_rule);
         (false, uncertain)
@@ -3606,7 +3739,7 @@ fn text_mc_visit_empty(
         || (any_ignorable_unread && id.ns.is_some_and(|ns| !is_ignorable_understood(ns)));
     let eff_uncertain = state.ignorable_uncertain_depth > 0 || self_uncertain;
     if text_scope == TextPartScope::MainDocument {
-        collect_active_text_carriers(state, id, attrs, res, eff_uncertain, acc.limits.facts);
+        collect_active_text_carriers(state, id, attrs, res, scope_ctx.0, eff_uncertain, acc.limits.facts);
     }
     check_text_container_child(state, id, text_scope, (is_alt, is_alt_branch, eff_uncertain), acc.limits.findings_per_rule);
 }
@@ -3704,25 +3837,96 @@ fn is_transparent_mce_frame(f: &Frame) -> bool {
     f.alt || f.alt_branch_prev.is_some() || f.text_mc.is_process_content
 }
 
-/// Whether the non-transparent open frames match `path` exactly from the part root to the current frame.
-fn transparent_frames_match_exact(frames: &[Frame], path: &[CarrierStep]) -> bool {
-    frames.iter().filter(|f| !is_transparent_mce_frame(f)).map(|f| f.carrier_step).eq(path.iter().copied())
+/// Conjunction of two three-state carrier path checks.
+fn combine_path_and(a: PathMatch, b: PathMatch) -> PathMatch {
+    match (a, b) {
+        (PathMatch::Mismatch, _) | (_, PathMatch::Mismatch) => PathMatch::Mismatch,
+        (PathMatch::Unresolved, _) | (_, PathMatch::Unresolved) => PathMatch::Unresolved,
+        (PathMatch::Exact, PathMatch::Exact) => PathMatch::Exact,
+    }
 }
 
-/// Whether the open frames represent an active `w:sectPr` position (`w:body/w:sectPr` or
-/// `w:body/w:p/w:pPr/w:sectPr`).
-fn is_active_header_ref_placement(frames: &[Frame]) -> bool {
-    transparent_frames_match_exact(frames, MAIN_BODY_SECTPR_CHAIN) || transparent_frames_match_exact(frames, MAIN_PARA_SECTPR_CHAIN)
+/// Disjunction of two alternative carrier path checks (preferring `Exact`, then `Unresolved`).
+fn combine_path_or(a: PathMatch, b: PathMatch) -> PathMatch {
+    match (a, b) {
+        (PathMatch::Exact, _) | (_, PathMatch::Exact) => PathMatch::Exact,
+        (PathMatch::Unresolved, _) | (_, PathMatch::Unresolved) => PathMatch::Unresolved,
+        (PathMatch::Mismatch, PathMatch::Mismatch) => PathMatch::Mismatch,
+    }
 }
 
-/// Whether `w:headerReference/@w:type` is one of the valid header-slot values (`default`, `first`, `even`).
-fn is_valid_header_ref_type(attrs: &[Attribute], res: &NamespaceResolver) -> bool {
-    attr_ns(attrs, res, NS_W, b"type").as_deref().is_some_and(|t| matches!(t, "default" | "first" | "even"))
+/// Match the non-transparent open frames against `path` from the part root to the current frame,
+/// preserving entity-obscured steps whose local name and rest of ancestry fit as `Unresolved`.
+fn transparent_frames_match(frames: &[Frame], path: &[CarrierStep]) -> PathMatch {
+    let mut iter = frames.iter().filter(|f| !is_transparent_mce_frame(f));
+    let mut saw_unresolved = false;
+    for &want in path {
+        let Some(frame) = iter.next() else {
+            return PathMatch::Mismatch;
+        };
+        match frame.carrier_step.match_expected(want) {
+            PathMatch::Exact => {}
+            PathMatch::Unresolved => saw_unresolved = true,
+            PathMatch::Mismatch => return PathMatch::Mismatch,
+        }
+    }
+    if iter.next().is_some() {
+        return PathMatch::Mismatch;
+    }
+    if saw_unresolved { PathMatch::Unresolved } else { PathMatch::Exact }
 }
 
-/// Whether the document root frame (first non-transparent open frame) matches `want`.
-fn root_carrier_is(frames: &[Frame], want: CarrierStep) -> bool {
-    frames.iter().find(|f| !is_transparent_mce_frame(f)).is_some_and(|f| f.carrier_step == want)
+/// Match open frames against active `w:sectPr` positions (`w:body/w:sectPr` or
+/// `w:body/w:p/w:pPr/w:sectPr`), returning `Unresolved` when an entity-obscured ancestor fits.
+fn header_ref_placement_match(frames: &[Frame]) -> PathMatch {
+    combine_path_or(transparent_frames_match(frames, MAIN_BODY_SECTPR_CHAIN), transparent_frames_match(frames, MAIN_PARA_SECTPR_CHAIN))
+}
+
+/// Classify `w:headerReference/@w:type`: `Exact` for resolved `default`/`first`/`even`,
+/// `Unresolved` when an entity-obscured namespace or value fits, and `Mismatch` otherwise.
+fn header_ref_type_match(attrs: &[Attribute], res: &NamespaceResolver, declared: &[Vec<String>], own_decls: &[String]) -> PathMatch {
+    observation_contract! {
+        rules: "-";
+        collections: "access.prefix*1,type.Vec*1";
+        scope: "qualifying headerReference w:type classification including entity-obscured attribute namespace or value";
+        loss: "none";
+        fallback: "return Exact only for resolved w:type in default/first/even, Unresolved for entity-obscured matching type, Mismatch otherwise";
+        package_loss: "independent";
+    }
+
+    let mut saw_unresolved = false;
+    for a in attrs {
+        if a.key.local_name().as_ref() != b"type" {
+            continue;
+        }
+        match res.resolve_attribute(a.key).0 {
+            ResolveResult::Bound(Namespace(ns)) if ns == NS_W.as_bytes() => {
+                return match a.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                    Ok(v) if matches!(v.as_ref(), "default" | "first" | "even") => PathMatch::Exact,
+                    Ok(_) => PathMatch::Mismatch,
+                    Err(_) => PathMatch::Unresolved,
+                };
+            }
+            ResolveResult::Unbound => {
+                if let Some(prefix) = a.key.prefix().map(|p| lossy(p.as_ref()))
+                    && nearest_binding(declared, own_decls, &prefix) == Binding::Unresolved
+                {
+                    match a.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                        Ok(v) if matches!(v.as_ref(), "default" | "first" | "even") => saw_unresolved = true,
+                        Err(_) => saw_unresolved = true,
+                        Ok(_) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if saw_unresolved { PathMatch::Unresolved } else { PathMatch::Mismatch }
+}
+
+/// Match the document root frame (first non-transparent open frame) against `want`.
+fn root_carrier_match(frames: &[Frame], want: CarrierStep) -> PathMatch {
+    frames.iter().find(|f| !is_transparent_mce_frame(f)).map_or(PathMatch::Mismatch, |f| f.carrier_step.match_expected(want))
 }
 
 /// Classify the activation certainty of a qualifying carrier reference at the current MCE position.
@@ -3735,41 +3939,81 @@ fn carrier_ref_activation(alt_stack: &[AltCtx], uncertain: bool) -> Option<Carri
     }
 }
 
-/// Collect qualifying `w:headerReference` and `c:chart` relationship ids (active or MCE-withheld)
-/// from the main document part for `STRUCT-TEXT-CHILD` literal Error carrier gating.
-fn collect_active_text_carriers(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, uncertain: bool, cap: usize) {
+/// Collect qualifying `w:headerReference` and `c:chart` relationship ids (active or withheld due
+/// to MCE or entity-obscured carrier ancestry) from the main document part for `STRUCT-TEXT-CHILD`
+/// literal Error carrier gating.
+fn collect_active_text_carriers(
+    state: &mut State,
+    id: &ElemId,
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    own_decls: &[String],
+    uncertain: bool,
+    cap: usize,
+) {
     observation_contract! {
         rules: "-";
-        collections: "field.active_chart_refs*1,field.active_header_refs*1,field.alt_stack*1,field.frames*2,field.withheld_chart_refs*1,field.withheld_header_refs*1";
+        collections: "field.active_chart_refs*1,field.active_header_refs*1,field.alt_stack*1,field.declared*1,field.frames*2,field.withheld_chart_refs*1,field.withheld_header_refs*1";
         scope: "qualifying headerReference and chart carrier references in the main document part";
         loss: "source unavailable or malformed; XML event/depth budget; fact budget";
-        fallback: "count only Active references against the per-kind cap and retain MCE-withheld references (leading mc:Fallback or unresolved branch) in a separately bounded bucket of the same cap so withheld references can never displace Active activation; record cap exhaustion as Incomplete";
+        fallback: "count only Active references against the per-kind cap and retain withheld references (leading mc:Fallback, unresolved MCE branch, or entity-obscured fitting carrier path) in a separately bounded bucket of the same cap so withheld references can never displace Active activation; record cap exhaustion as Incomplete";
         package_loss: "independent";
     }
 
     if state.a_ext_depth > 0 || state.unresolved_ext_depth > 0 {
         return;
     }
-    let Some(activation) = carrier_ref_activation(&state.alt_stack, uncertain) else {
+    let Some(base_activation) = carrier_ref_activation(&state.alt_stack, uncertain) else {
         return;
     };
-    let (bucket, rid) = if id.w()
-        && id.local == "headerReference"
-        && is_active_header_ref_placement(&state.frames)
-        && is_valid_header_ref_type(attrs, res)
-        && let Some(rid) = attr_ns(attrs, res, NS_R, b"id")
-    {
-        let bucket = if activation == CarrierRefActivation::Active { &mut state.active_header_refs } else { &mut state.withheld_header_refs };
-        (bucket, rid)
-    } else if id.local_w(NS_C)
-        && id.local == "chart"
-        && transparent_frames_match_exact(&state.frames, MAIN_CHART_REF_CHAIN)
-        && let Some(rid) = attr_ns(attrs, res, NS_R, b"id")
-    {
-        let bucket = if activation == CarrierRefActivation::Active { &mut state.active_chart_refs } else { &mut state.withheld_chart_refs };
-        (bucket, rid)
+    let header_match = if id.local == "headerReference" {
+        let elem = if id.w() {
+            PathMatch::Exact
+        } else if id.unresolved {
+            PathMatch::Unresolved
+        } else {
+            PathMatch::Mismatch
+        };
+        combine_path_and(
+            combine_path_and(elem, header_ref_placement_match(&state.frames)),
+            header_ref_type_match(attrs, res, &state.declared, own_decls),
+        )
+    } else {
+        PathMatch::Mismatch
+    };
+    let chart_match = if id.local == "chart" {
+        let elem = if id.local_w(NS_C) {
+            PathMatch::Exact
+        } else if id.unresolved {
+            PathMatch::Unresolved
+        } else {
+            PathMatch::Mismatch
+        };
+        combine_path_and(elem, transparent_frames_match(&state.frames, MAIN_CHART_REF_CHAIN))
+    } else {
+        PathMatch::Mismatch
+    };
+    let (is_header, path_match) = if header_match != PathMatch::Mismatch {
+        (true, header_match)
+    } else if chart_match != PathMatch::Mismatch {
+        (false, chart_match)
     } else {
         return;
+    };
+    let Some(rid) = attr_ns(attrs, res, NS_R, b"id") else {
+        return;
+    };
+    let activation = match path_match {
+        PathMatch::Exact => base_activation,
+        PathMatch::Unresolved => CarrierRefActivation::Unresolved,
+        PathMatch::Mismatch => return,
+    };
+    let bucket = if is_header {
+        if activation == CarrierRefActivation::Active { &mut state.active_header_refs } else { &mut state.withheld_header_refs }
+    } else if activation == CarrierRefActivation::Active {
+        &mut state.active_chart_refs
+    } else {
+        &mut state.withheld_chart_refs
     };
     if bucket.len() >= cap {
         state.active_carriers_capped = true;
@@ -3791,26 +4035,46 @@ fn classify_text_child(id: &ElemId) -> TextChildClass {
     }
 }
 
+/// Result of classifying a `STRUCT-TEXT-CHILD` candidate's structural carrier within its part.
+enum CarrierResolution {
+    Resolved(TextCarrier),
+    /// Main-part `a:t` whose ancestry fits `MAIN_DRAWING_TABLE_CHAIN` except for an
+    /// entity-obscured namespace or `@uri`.
+    UnresolvedMainDrawingTable,
+}
+
 /// Determine the structural carrier placement for a `STRUCT-TEXT-CHILD` candidate.
-fn text_carrier(text_scope: TextPartScope, container: TextContainer, frames: &[Frame]) -> TextCarrier {
+fn text_carrier(text_scope: TextPartScope, container: TextContainer, frames: &[Frame]) -> CarrierResolution {
     match text_scope {
         TextPartScope::MainDocument => {
             if container == TextContainer::AT {
-                if transparent_frames_match_exact(frames, MAIN_DRAWING_TABLE_CHAIN) { TextCarrier::MainDrawingTable } else { TextCarrier::Other }
+                match transparent_frames_match(frames, MAIN_DRAWING_TABLE_CHAIN) {
+                    PathMatch::Exact => CarrierResolution::Resolved(TextCarrier::MainDrawingTable),
+                    PathMatch::Unresolved => CarrierResolution::UnresolvedMainDrawingTable,
+                    PathMatch::Mismatch => CarrierResolution::Resolved(TextCarrier::Other),
+                }
             } else {
-                TextCarrier::MainDocument
+                CarrierResolution::Resolved(TextCarrier::MainDocument)
             }
         }
         TextPartScope::ReachableNonMain => {
-            if container == TextContainer::Wt && root_carrier_is(frames, CarrierStep::WHdr) {
-                TextCarrier::HeaderPart
-            } else if container == TextContainer::AT && transparent_frames_match_exact(frames, CHART_TITLE_CHAIN) {
-                TextCarrier::ChartTitle
+            if container == TextContainer::Wt {
+                match root_carrier_match(frames, CarrierStep::WHdr) {
+                    PathMatch::Exact => CarrierResolution::Resolved(TextCarrier::HeaderPart),
+                    PathMatch::Unresolved => CarrierResolution::Resolved(TextCarrier::UnresolvedHeaderPart),
+                    PathMatch::Mismatch => CarrierResolution::Resolved(TextCarrier::Other),
+                }
+            } else if container == TextContainer::AT {
+                match transparent_frames_match(frames, CHART_TITLE_CHAIN) {
+                    PathMatch::Exact => CarrierResolution::Resolved(TextCarrier::ChartTitle),
+                    PathMatch::Unresolved => CarrierResolution::Resolved(TextCarrier::UnresolvedChartTitle),
+                    PathMatch::Mismatch => CarrierResolution::Resolved(TextCarrier::Other),
+                }
             } else {
-                TextCarrier::Other
+                CarrierResolution::Resolved(TextCarrier::Other)
             }
         }
-        TextPartScope::None => TextCarrier::Other,
+        TextPartScope::None => CarrierResolution::Resolved(TextCarrier::Other),
     }
 }
 
@@ -3839,7 +4103,7 @@ fn check_text_container_child(
 ) {
     observation_contract! {
         rules: "STRUCT-TEXT-CHILD";
-        collections: "field.alt_stack*3,field.frames*3,field.text_child_interim_hits*1,field.text_child_measured_hits*1,field.withheld*5";
+        collections: "field.alt_stack*3,field.frames*3,field.text_child_interim_hits*1,field.text_child_measured_hits*1,field.withheld*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
         fallback: "withhold on entity-obscured namespaces, a:ext payloads, leading mc:Fallback, or MCE uncertainty; never guess Error";
@@ -3915,7 +4179,16 @@ fn check_text_container_child(
         state.withheld.insert("STRUCT-TEXT-CHILD");
         return;
     }
-    let carrier = text_carrier(text_scope, container, &state.frames);
+    let carrier = match text_carrier(text_scope, container, &state.frames) {
+        CarrierResolution::Resolved(carrier) => carrier,
+        CarrierResolution::UnresolvedMainDrawingTable => {
+            if is_potentially_measured_text_hit(container, child_class, TextCarrier::MainDrawingTable) {
+                state.withheld.insert("STRUCT-TEXT-CHILD");
+                return;
+            }
+            TextCarrier::Other
+        }
+    };
     let child = format_text_child(id);
     let bucket = if is_potentially_measured_text_hit(container, child_class, carrier) {
         &mut state.text_child_measured_hits

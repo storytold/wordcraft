@@ -3085,6 +3085,140 @@ fn struct_text_child_unresolved_namespace_is_withheld() {
     assert!(unresolved_ign.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", unresolved_ign.coverage_notes);
 }
 
+/// CR1 finding 6: entity-obscured namespaces in header, chart, or DrawingML table carrier paths
+/// whose local name and rest of ancestry still fit must withhold potentially measured candidates to
+/// `Incomplete`, while known-foreign namespaces at the same positions stay inactive (interim
+/// `Warning`) and interim-only candidates still emit their `Warning`.
+#[test]
+fn struct_text_child_obscured_carrier_paths_withhold_while_foreign_stays_interim() {
+    let make_header_doc = |doc_body: &str, hdr_xml: String| {
+        let mut h = Doc::minimal();
+        h.set("[Content_Types].xml", content_types_xml(&[], &[("/word/header1.xml", CT_HEADER)]));
+        h.set_doc_rels(
+            r#"<Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+        );
+        h.set("word/header1.xml", hdr_xml);
+        h.set_document(doc_body);
+        h
+    };
+    let defective_hdr = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:t>Hdr<br/>2</w:t></w:r></w:p></w:hdr>"#);
+
+    // Header carrier path: obscured sectPr / pPr / headerReference -> withheld; known foreign -> interim Warning.
+    for (label, obscured_body, foreign_body) in [
+        (
+            "body-level sectPr",
+            r#"<w:p/><u:sectPr xmlns:u="&ns;"><w:headerReference w:type="default" r:id="rIdH"/></u:sectPr>"#,
+            r#"<w:p/><x:sectPr xmlns:x="http://example.invalid/x"><w:headerReference w:type="default" r:id="rIdH"/></x:sectPr>"#,
+        ),
+        (
+            "paragraph-level pPr",
+            r#"<w:p><u:pPr xmlns:u="&ns;"><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr></u:pPr></w:p>"#,
+            r#"<w:p><x:pPr xmlns:x="http://example.invalid/x"><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr></x:pPr></w:p>"#,
+        ),
+        (
+            "headerReference element",
+            r#"<w:p/><w:sectPr><u:headerReference xmlns:u="&ns;" w:type="default" r:id="rIdH"/></w:sectPr>"#,
+            r#"<w:p/><w:sectPr><x:headerReference xmlns:x="http://example.invalid/x" w:type="default" r:id="rIdH"/></w:sectPr>"#,
+        ),
+    ] {
+        let obscured = validate(&make_header_doc(obscured_body, defective_hdr.clone()));
+        assert_struct_text_child_withheld(&obscured, &format!("obscured {label}"), None);
+
+        let foreign = validate(&make_header_doc(foreign_body, defective_hdr.clone()));
+        assert_struct_text_child_interim_warning(&foreign, "word/header1.xml", &format!("known-foreign {label}"));
+    }
+
+    // Interim-only candidate (w:t with resolved foreign child) in a header whose sectPr is
+    // entity-obscured still emits interim Warning (withholding applies only to would-Error cells).
+    let interim_only_hdr = format!(
+        r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:t>Hdr<f:tag xmlns:f="http://example.invalid/f"/>2</w:t></w:r></w:p></w:hdr>"#
+    );
+    let interim_obscured = validate(&make_header_doc(
+        r#"<w:p/><u:sectPr xmlns:u="&ns;"><w:headerReference w:type="default" r:id="rIdH"/></u:sectPr>"#,
+        interim_only_hdr,
+    ));
+    assert_struct_text_child_interim_warning(&interim_obscured, "word/header1.xml", "interim-only candidate under obscured sectPr");
+
+    // Obscured header root `<u:hdr>` under active headerReference -> withheld; known-foreign `<x:hdr>` -> interim Warning.
+    let active_hdr_body = r#"<w:p/><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>"#;
+    let obscured_hdr_root = validate(&make_header_doc(
+        active_hdr_body,
+        format!(r#"<?xml version="1.0"?><u:hdr xmlns:u="&ns;" xmlns:w="{W_NS}"><w:p><w:r><w:t>Hdr<br/>2</w:t></w:r></w:p></u:hdr>"#),
+    ));
+    assert_struct_text_child_withheld(&obscured_hdr_root, "obscured header root", None);
+
+    let foreign_hdr_root = validate(&make_header_doc(
+        active_hdr_body,
+        format!(
+            r#"<?xml version="1.0"?><x:hdr xmlns:x="http://example.invalid/x" xmlns:w="{W_NS}"><w:p><w:r><w:t>Hdr<br/>2</w:t></w:r></w:p></x:hdr>"#
+        ),
+    ));
+    assert_struct_text_child_interim_warning(&foreign_hdr_root, "word/header1.xml", "known-foreign header root");
+
+    // Chart carrier paths in document.xml: obscured graphicData / @uri / chart -> withheld; known foreign -> interim Warning.
+    let make_chart_doc = |doc_body: String, chart_xml: String| {
+        let mut c = Doc::minimal();
+        c.set("[Content_Types].xml", content_types_xml(&[], &[("/word/charts/chart1.xml", CT_CHART)]));
+        c.set_doc_rels(
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/>"#,
+        );
+        c.set_document(&doc_body);
+        c.set("word/charts/chart1.xml", chart_xml);
+        c
+    };
+    let defective_chart = chart_space_with_ap("<a:p><a:r><a:t>Title<br/>2</a:t></a:r></a:p>");
+    let active_chart_body = chart_drawing_para_with_uri("http://schemas.openxmlformats.org/drawingml/2006/chart");
+
+    for (label, obscured_body, foreign_body) in [
+        (
+            "chart graphicData element",
+            active_chart_body
+                .replace(r#"<a:graphicData uri="#, r#"<u:graphicData xmlns:u="&ns;" uri="#)
+                .replace("</a:graphicData>", "</u:graphicData>"),
+            active_chart_body
+                .replace(r#"<a:graphicData uri="#, r#"<x:graphicData xmlns:x="http://example.invalid/x" uri="#)
+                .replace("</a:graphicData>", "</x:graphicData>"),
+        ),
+        ("chart graphicData @uri", chart_drawing_para_with_uri("&ns;"), chart_drawing_para_with_uri("http://example.invalid/other")),
+        (
+            "c:chart element",
+            active_chart_body.replace(r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#, r#"<u:chart xmlns:u="&ns;""#),
+            active_chart_body.replace(
+                r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+                r#"<x:chart xmlns:x="http://example.invalid/x""#,
+            ),
+        ),
+    ] {
+        let obscured = validate(&make_chart_doc(obscured_body, defective_chart.clone()));
+        assert_struct_text_child_withheld(&obscured, &format!("obscured {label}"), None);
+
+        let foreign = validate(&make_chart_doc(foreign_body, defective_chart.clone()));
+        assert_struct_text_child_interim_warning(&foreign, "word/charts/chart1.xml", &format!("known-foreign {label}"));
+    }
+
+    // In-chart obscured title ancestor `<u:title>` under active chart -> withheld; known foreign `<x:title>` -> interim Warning.
+    let obscured_chart_title = validate(&make_chart_doc(
+        active_chart_body.clone(),
+        defective_chart.replace("<c:title>", r#"<u:title xmlns:u="&ns;">"#).replace("</c:title>", "</u:title>"),
+    ));
+    assert_struct_text_child_withheld(&obscured_chart_title, "obscured chart title", None);
+
+    let foreign_chart_title = validate(&make_chart_doc(
+        active_chart_body,
+        defective_chart.replace("<c:title>", r#"<x:title xmlns:x="http://example.invalid/x">"#).replace("</c:title>", "</x:title>"),
+    ));
+    assert_struct_text_child_interim_warning(&foreign_chart_title, "word/charts/chart1.xml", "known-foreign chart title");
+
+    // Main-part DrawingML table path: obscured `<u:tbl>` -> withheld; known foreign `<x:tbl>` -> interim Warning.
+    let base_table = drawing_table_with_ap("<a:p><a:r><a:t>hi<br/>there</a:t></a:r></a:p>");
+    let mut tbl_doc = Doc::minimal();
+    tbl_doc.set_document(&base_table.replace("<a:tbl>", r#"<u:tbl xmlns:u="&ns;">"#).replace("</a:tbl>", "</u:tbl>"));
+    assert_struct_text_child_withheld(&validate(&tbl_doc), "obscured drawing table", None);
+
+    tbl_doc.set_document(&base_table.replace("<a:tbl>", r#"<x:tbl xmlns:x="http://example.invalid/x">"#).replace("</a:tbl>", "</x:tbl>"));
+    assert_struct_text_child_interim_warning(&validate(&tbl_doc), "word/document.xml", "known-foreign drawing table");
+}
+
 fn check_struct_text_child_alt_supported_choices(d: &mut Doc) {
     const A15_NS: &str = "http://schemas.microsoft.com/office/drawing/2012/main";
 

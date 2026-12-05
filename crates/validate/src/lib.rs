@@ -1969,6 +1969,18 @@ fn carrier_withholding_reason(
     chart_act: Option<scan::CarrierRefActivation>,
 ) -> Option<scan::CarrierRefActivation> {
     use scan::CarrierRefActivation::{LeadingFallback, Unresolved};
+    if carrier == scan::TextCarrier::UnresolvedHeaderPart
+        && header_act.is_some()
+        && is_measured_text_error_cell(container, child_class, scan::TextCarrier::HeaderPart, true, false)
+    {
+        return Some(Unresolved);
+    }
+    if carrier == scan::TextCarrier::UnresolvedChartTitle
+        && chart_act.is_some()
+        && is_measured_text_error_cell(container, child_class, scan::TextCarrier::ChartTitle, false, true)
+    {
+        return Some(Unresolved);
+    }
     if matches!(header_act, Some(LeadingFallback | Unresolved)) && is_measured_text_error_cell(container, child_class, carrier, true, false) {
         return header_act;
     }
@@ -2064,7 +2076,7 @@ fn emit_part_measured_text_hits(entry: &mut PendingTextPart, carriers: &Resolved
     }
     if unresolved_withheld {
         acc.note(format!(
-            "{part}: STRUCT-TEXT-CHILD was withheld because its qualifying carrier reference sits inside an unresolved MCE branch or scope"
+            "{part}: STRUCT-TEXT-CHILD was withheld because its qualifying carrier reference sits inside an unresolved MCE branch, scope, or carrier path"
         ));
         acc.set_incomplete();
     }
