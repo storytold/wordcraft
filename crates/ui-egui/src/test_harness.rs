@@ -169,3 +169,60 @@ pub(crate) fn frames(h: &mut egui_kittest::Harness<'_, crate::WordApp>, n: usize
         frame(h);
     }
 }
+
+/// A font catalog scanned synchronously from the bundled `assets/fonts/` directory, with no
+/// host system fonts or background font service.
+pub(crate) fn fixed_catalog() -> std::sync::Arc<craft::font_manager::Catalog> {
+    use craft::font_manager::Catalog;
+    use craft::font_manager::craft_font_catalog::{FontEnv, Os};
+    let env = FontEnv { os: Os::None, ..Default::default() };
+    let catalog = std::sync::Arc::new(Catalog::new(env).with_font_service(false));
+    catalog.set_app_dirs(vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")]);
+    catalog.rescan();
+    assert!(catalog.is_ready(), "fixed font catalog scanned synchronously");
+    assert!(catalog.families().iter().any(|f| f == "Inter"), "fixed catalog loaded assets/fonts");
+    catalog
+}
+
+/// Evaluate whether a test missing an embedded `script` face should skip under
+/// `CRAFT_FONTS_REQUIRED` (`None` / `""` skips, `"1"` fails, any other value fails naming the
+/// variable and accepted values).
+fn should_skip_missing_script(test: &str, script: &str, required: Option<&str>) -> bool {
+    match required {
+        None | Some("") => {
+            eprintln!("SKIPPED ({test}): no embedded {script} face in CRAFT_FONTS (set CRAFT_FONTS_DIR)");
+            true
+        }
+        Some("1") => panic!("{test}: missing embedded {script} face in CRAFT_FONTS (CRAFT_FONTS_REQUIRED=1)"),
+        Some(other) => panic!("{test}: invalid CRAFT_FONTS_REQUIRED={other:?}; accepted values are empty/unset (skip) or \"1\" (require)"),
+    }
+}
+
+/// Skip `test` when no embedded `craft-fonts` face covers `script`, unless `CRAFT_FONTS_REQUIRED`
+/// requires or rejects the value.
+pub(crate) fn skip_without_embedded_script(test: &str, script: &str) -> bool {
+    if crate::app::fonts::CRAFT_FONTS.iter().any(|f| f.has_script(script)) {
+        return false;
+    }
+    let required = std::env::var("CRAFT_FONTS_REQUIRED").ok();
+    should_skip_missing_script(test, script, required.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_missing_script;
+
+    #[test]
+    fn craft_fonts_required_controls_skip_and_rejects_unknown_values() {
+        assert!(should_skip_missing_script("t", "Arab", None));
+        assert!(should_skip_missing_script("t", "Arab", Some("")));
+
+        let required_err = std::panic::catch_unwind(|| should_skip_missing_script("t", "Arab", Some("1"))).unwrap_err();
+        let required_msg = required_err.downcast_ref::<String>().map(String::as_str).unwrap_or("");
+        assert!(required_msg.contains("CRAFT_FONTS_REQUIRED=1"), "{required_msg}");
+
+        let invalid_err = std::panic::catch_unwind(|| should_skip_missing_script("t", "Arab", Some("yes"))).unwrap_err();
+        let invalid_msg = invalid_err.downcast_ref::<String>().map(String::as_str).unwrap_or("");
+        assert!(invalid_msg.contains("CRAFT_FONTS_REQUIRED") && invalid_msg.contains("\"1\""), "{invalid_msg}");
+    }
+}

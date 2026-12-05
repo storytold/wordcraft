@@ -1,4 +1,4 @@
-use super::select::{edit_float, min_size, movable_story, obj_size, select_object, selected, with_obj};
+use super::select::{edit_float, min_size, movable_story, obj_size, select_object, selected_or_text_box, with_obj};
 use super::{CmdError, CmdResult, Float, InlineObject, Pos, Selection, Session, StoryRef, Value, Wrap, json, p};
 
 /// Largest object offset or move, points.
@@ -9,7 +9,7 @@ pub(super) fn bounds(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(r) = crate::cmd::canvas::member_bounds(s, v) {
         return r;
     }
-    let (pos, obj) = selected(s).ok_or_else(|| CmdError::Disabled("no picture or shape selected".into()))?;
+    let (pos, obj) = selected_or_text_box(s).ok_or_else(|| CmdError::Disabled("no picture or shape selected".into()))?;
     let to = match (p::f32(v, "x"), p::f32(v, "y")) {
         (Some(x), Some(y)) => Some((x, y)),
         (None, None) => None,
@@ -88,7 +88,7 @@ fn move_in_text(s: &mut Session, pos: Pos, to: &Pos) -> Result<Pos, CmdError> {
 /// (x, y), or for an In Line with Text object put it at the text position `to`, leaving the
 /// original in place and the clipboard alone. The copy is selected.
 pub(super) fn copy_to(s: &mut Session, v: &Value) -> CmdResult {
-    let (pos, obj) = selected(s).ok_or_else(|| CmdError::Disabled("no picture or shape selected".into()))?;
+    let (pos, obj) = selected_or_text_box(s).ok_or_else(|| CmdError::Disabled("no picture or shape selected".into()))?;
     let len = wordcraft_doc::para::OBJ.len_utf8();
     let end = Pos { off: pos.off + len, ..pos.clone() };
     if let Some(to) = text_target(v, &obj)? {
@@ -212,14 +212,34 @@ fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w,
         f.x = (x - origin.x).clamp(-MAX_OFFSET, MAX_OFFSET);
         f.y = (y - origin.y).clamp(-MAX_OFFSET, MAX_OFFSET);
     })?;
+    if let Some(offset) = shifted_float_offset(s, &at, page, y, origin.y) {
+        edit_float(s, &at, |f| f.y = offset.clamp(-MAX_OFFSET, MAX_OFFSET))?;
+    }
     Ok(at)
+}
+
+/// A page-to-paragraph conversion can make a float move from the unpushed paragraph top to
+/// the pushed first line. Once layout has resolved that choice, offset from the origin it used.
+/// Leave other layout effects, such as wrapping settlement or a change of page, to the caller.
+pub(crate) fn shifted_float_offset(s: &mut Session, at: &Pos, page: usize, y: f32, old_origin: f32) -> Option<f32> {
+    let offset = y - old_origin;
+    if offset >= 0.0
+        || at.story != StoryRef::Body
+        || at.path.depth() != 0
+        || (!s.view.read_mode && !matches!(s.view.mode, wordcraft_layout::ViewMode::Print | wordcraft_layout::ViewMode::Read))
+    {
+        return None;
+    }
+    s.touch();
+    let hit = s.layout().object(at, page)?;
+    (hit.page == page && hit.origin.y > old_origin + 0.01 && (hit.rect.y - hit.origin.y - offset).abs() < 0.01).then_some(y - hit.origin.y)
 }
 
 /// Turn the selected floating object's alignment (left, centred, …) into an offset from its
 /// column / paragraph that keeps it where it is, so it can be moved by an offset.
 pub(super) fn unalign(s: &mut Session) -> Result<(), CmdError> {
     use wordcraft_doc::para::Anchor;
-    let (pos, obj) = selected(s).ok_or_else(|| CmdError::Disabled("no picture or shape selected".into()))?;
+    let (pos, obj) = selected_or_text_box(s).ok_or_else(|| CmdError::Disabled("no picture or shape selected".into()))?;
     let Some((_, _, float)) = obj.frame() else { return Ok(()) };
     if float.h_align.is_none() && float.v_align.is_none() {
         return Ok(());
@@ -245,6 +265,12 @@ pub(super) fn unalign(s: &mut Session) -> Result<(), CmdError> {
             f.y = oy.clamp(-MAX_OFFSET, MAX_OFFSET);
         }
     })?;
+    if float.v_align.is_some()
+        && float.v_rel != Anchor::Page
+        && let Some(offset) = shifted_float_offset(s, &pos, hit.page, hit.rect.y, hit.origin.y)
+    {
+        edit_float(s, &pos, |f| f.y = offset.clamp(-MAX_OFFSET, MAX_OFFSET))?;
+    }
     Ok(())
 }
 
@@ -260,7 +286,7 @@ pub fn moves_with_text(f: &Float) -> bool {
 /// object's vertical position to its paragraph or to the page, keeping it where it is now.
 pub(super) fn move_with_text(s: &mut Session, with_text: bool) -> CmdResult {
     use wordcraft_doc::para::Anchor;
-    let (pos, obj) = selected(s).ok_or_else(|| CmdError::Disabled("no picture or shape selected".into()))?;
+    let (pos, obj) = selected_or_text_box(s).ok_or_else(|| CmdError::Disabled("no picture or shape selected".into()))?;
     let Some((_, _, float)) = obj.frame() else { return Err(CmdError::Disabled("select a floating picture or shape first".into())) };
     if moves_with_text(float) == with_text {
         return Ok(json!({"object": serde_json::to_value(&obj).unwrap_or(Value::Null)}));
@@ -268,11 +294,14 @@ pub(super) fn move_with_text(s: &mut Session, with_text: bool) -> CmdResult {
     let hit = s.layout().object(&pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
     // Paragraph offsets start at the paragraph's top (the hit's origin), page offsets at the page's.
     let y = if with_text { hit.rect.y - hit.origin.y } else { hit.rect.y };
-    let o = edit_float(s, &pos, |f| {
+    let mut o = edit_float(s, &pos, |f| {
         f.v_rel = if with_text { Anchor::Paragraph } else { Anchor::Page };
         f.v_align = None;
         f.y = y.clamp(-MAX_OFFSET, MAX_OFFSET);
     })?;
+    if with_text && let Some(offset) = shifted_float_offset(s, &pos, hit.page, hit.rect.y, hit.origin.y) {
+        o = edit_float(s, &pos, |f| f.y = offset.clamp(-MAX_OFFSET, MAX_OFFSET))?;
+    }
     Ok(json!({"object": serde_json::to_value(o).unwrap_or(Value::Null)}))
 }
 

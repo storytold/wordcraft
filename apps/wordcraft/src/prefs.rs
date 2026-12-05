@@ -10,14 +10,16 @@ use std::path::{Path, PathBuf};
 
 use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SettingsStore, SharedSettings, Source};
 use craft::window::restore::Store;
-use wordcraft_ui_egui::prefs::{Prefs, import_legacy_window, legacy_ui_json};
+use wordcraft_ui_egui::prefs::{Prefs, import_legacy_window, legacy_ui_json_slots};
 
 /// The most of an old `ui.json` read for its window entry; the file is a few kilobytes.
 const LEGACY_LIMIT: u64 = 8 << 20;
 
-/// Whether this run reads and writes preferences. `WORDCRAFT_NO_PREFS` turns them off.
+/// Whether this run reads and writes preferences. `WORDCRAFT_NO_PREFS` turns them off; a Nightly
+/// profile always keeps its own, so an inherited developer switch cannot leave the app with no
+/// preferences folder at all.
 pub fn enabled() -> bool {
-    std::env::var_os("WORDCRAFT_NO_PREFS").is_none()
+    crate::launch_profile::current().is_nightly() || std::env::var_os("WORDCRAFT_NO_PREFS").is_none()
 }
 
 /// `custom-dictionary.txt` in the settings folder: the words Add to Dictionary kept (#40).
@@ -39,7 +41,7 @@ fn open_in(dir: Option<PathBuf>, placement: &mut Store) -> (SharedSettings<Prefs
         None => OpenOptions::new(Location::Memory),
     };
     if let Some(dir) = &dir {
-        options = options.legacy(vec![LegacyFile { path: dir.join("ui.json"), parse: legacy_ui_json }]);
+        options = options.legacy(vec![LegacyFile { paths: vec![dir.join("ui.json")], parse: legacy_ui_json_slots }]);
     }
     let (store, report) = SettingsStore::<Prefs>::open_with(options);
     if let Source::Legacy(path) = &report.source {

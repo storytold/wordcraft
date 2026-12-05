@@ -133,6 +133,108 @@ fn different_first_page_header_is_reachable_from_page_one() {
     assert_eq!((s.doc.last_section.footers.first, s.doc.last_section.footers.default), (Some(foot), None));
 }
 
+#[test]
+fn removing_a_first_page_header_or_footer_keeps_the_default() {
+    let mut s = two_pages();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    for (cmd, page, text) in [
+        ("insert.editHeader", 0, "Cover header"),
+        ("insert.editHeader", 1, "Default header"),
+        ("insert.editFooter", 0, "Cover footer"),
+        ("insert.editFooter", 1, "Default footer"),
+    ] {
+        s.run(cmd, &json!({"page": page})).unwrap();
+        s.run("text.insert", &json!({"text": text})).unwrap();
+        s.run("insert.closeHeader", &json!({})).unwrap();
+    }
+    let page_stories = |s: &mut Session| {
+        let pages = &s.layout().pages;
+        assert_eq!(pages.len(), 2);
+        [(pages[0].header_story, pages[0].footer_story), (pages[1].header_story, pages[1].footer_story)]
+    };
+    let [first, default] = page_stories(&mut s);
+    assert!(first.0.is_some() && first.1.is_some());
+    assert!(default.0.is_some() && default.1.is_some());
+    assert_ne!(first, default);
+
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    s.run("insert.removeHeader", &json!({})).unwrap();
+    assert_eq!(page_stories(&mut s), [(None, first.1), default]);
+    assert_eq!(s.sel.focus.story, StoryRef::Body);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(page_stories(&mut s), [first, default]);
+    s.run("insert.closeHeader", &json!({})).unwrap();
+
+    s.run("insert.editFooter", &json!({"page": 0})).unwrap();
+    s.run("insert.removeFooter", &json!({})).unwrap();
+    assert_eq!(page_stories(&mut s), [(first.0, None), default]);
+    assert_eq!(s.sel.focus.story, StoryRef::Body);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(page_stories(&mut s), [first, default]);
+}
+
+#[test]
+fn refused_first_page_removal_keeps_the_selection_for_close_header_and_footer() {
+    let mut s = two_pages();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    for (edit, text) in [("insert.editHeader", "Cover header"), ("insert.editFooter", "Cover footer")] {
+        s.run(edit, &json!({"page": 0})).unwrap();
+        s.run("text.insert", &json!({"text": text})).unwrap();
+        s.run("insert.closeHeader", &json!({})).unwrap();
+    }
+    s.run("select.text", &json!({"text": "Two"})).unwrap();
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    let body_selection = s.sel.clone();
+    assert_eq!(s.selected_text(), "Two");
+    let before = s.doc.clone();
+
+    for (edit, remove) in [("insert.editHeader", "insert.removeHeader"), ("insert.editFooter", "insert.removeFooter")] {
+        s.run(edit, &json!({"page": 0})).unwrap();
+        let editing = s.sel.clone();
+        assert!(s.in_header_footer());
+        let error = s.run(remove, &json!({})).unwrap_err().to_string();
+        assert!(error.contains("only the editable regions"), "{error}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.sel, editing, "the refusal leaves the editor in the first-page story");
+
+        s.run("insert.closeHeader", &json!({})).unwrap();
+        assert_eq!(s.sel, body_selection, "explicit Close returns to the saved selection after {remove}");
+    }
+}
+
+#[test]
+fn removing_an_inherited_first_page_header_keeps_the_previous_section() {
+    let mut s = two_pages();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    let first = s.run("insert.editHeader", &json!({"page": 0})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("text.insert", &json!({"text": "Cover header"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "Section two"})).unwrap();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    // Start with a linked first-page slot in the later section.
+    s.doc.last_section.headers.first = None;
+    s.touch();
+    let page = s.layout().pages.iter().position(|page| page.section == 1).unwrap();
+    assert_eq!(s.layout().pages[page].header_story, Some(first));
+    s.run("insert.editHeader", &json!({"page": page})).unwrap();
+    s.run("insert.removeHeader", &json!({})).unwrap();
+    let blank = s.doc.last_section.headers.first.unwrap();
+    assert_ne!(blank, first);
+    assert_eq!(s.layout().pages[0].header_story, Some(first));
+    assert_eq!(s.layout().pages[page].header_story, Some(blank));
+    assert!(s.doc.para(StoryRef::Part(blank), &Path(vec![0])).unwrap().text.is_empty());
+
+    let saved = wordcraft_docx::write(&s.doc).unwrap();
+    let mut reopened = Session::new(wordcraft_docx::read(&saved).unwrap());
+    let reopened_layout = reopened.layout();
+    let cover = reopened_layout.pages[0].header_story.unwrap();
+    let blank = reopened_layout.pages.iter().find(|page| page.section == 1).unwrap().header_story.unwrap();
+    assert_eq!(reopened.doc.para(StoryRef::Part(cover), &Path(vec![0])).unwrap().text.as_str(), "Cover header");
+    assert!(reopened.doc.para(StoryRef::Part(blank), &Path(vec![0])).unwrap().text.is_empty());
+}
+
 fn two_pages() -> Session {
     let mut s = Session::new(wordcraft_doc::Document::new());
     s.run("text.insert", &json!({"text": "One"})).unwrap();
@@ -358,6 +460,8 @@ fn date_pictures_keep_quoted_text() {
     // Two quotes outside quoted text are one too (an apostrophe), not an empty quoted text.
     assert_eq!(format_date_parts("yyyy '' MM", 2026, 10, 21, (0, 0, 0), 0), "2026 ' 10");
     assert_eq!(format_date_parts("d''MM", 2026, 10, 21, (0, 0, 0), 0), "21'10");
+    // Bare `a` is literal, not AM/PM (#3488).
+    assert_eq!(format_date_parts("yyyy a", 2026, 10, 21, (14, 30, 0), 0), "2026 a");
 }
 
 #[test]
