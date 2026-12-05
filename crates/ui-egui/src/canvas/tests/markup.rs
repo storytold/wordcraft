@@ -14,7 +14,14 @@ fn window(a: WordApp) -> H {
 /// [`window`] with a chosen step time (the time one frame adds), for gestures whose outcome
 /// depends on how long frames last.
 fn window_dt(a: WordApp, dt: Option<f32>) -> H {
-    let mut b = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0));
+    sized_window(a, egui::vec2(1440.0, 900.0), dt, 6)
+}
+
+/// A harness around `a` in a window of `size`, with step time `dt` (the default when `None`),
+/// after `settle` frames: a smaller window and fewer frames keep a test that needs little of
+/// the window fast.
+fn sized_window(a: WordApp, size: egui::Vec2, dt: Option<f32>, settle: usize) -> H {
+    let mut b = crate::test_harness::builder().with_size(size);
     if let Some(dt) = dt {
         b = b.with_step_dt(dt);
     }
@@ -26,9 +33,7 @@ fn window_dt(a: WordApp, dt: Option<f32>) -> H {
         },
         a,
     );
-    for _ in 0..6 {
-        h.app_frame();
-    }
+    steps(&mut h, settle);
     h
 }
 
@@ -248,12 +253,17 @@ fn ruler_tab_stops_are_set_moved_and_cleared_with_the_pointer() {
 
 /// #1348: an app with one comment ("Original") on some text, its balloon on screen.
 fn comment_harness() -> (H, u32) {
+    comment_harness_in(egui::vec2(1440.0, 900.0), 6)
+}
+
+/// [`comment_harness`] in a window of `size`, after `settle` frames.
+fn comment_harness_in(size: egui::Vec2, settle: usize) -> (H, u32) {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("text.insert", json!({"text": "Some text here"})).unwrap();
     a.run("select.text", json!({"text": "text"})).unwrap();
     let id = a.run("review.newComment", json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap() as u32;
     a.run("view.commentsPane", json!({"value": false})).unwrap();
-    (window(a), id)
+    (sized_window(a, size, None, settle), id)
 }
 
 /// Click comment `id`'s balloon (from no selected balloon): the card is selected and its own
@@ -380,50 +390,18 @@ fn a_refused_comment_edit_keeps_the_draft() {
 /// #1348: Escape in a balloon throws the draft away and shows the comment's text again, and leaving the field writes nothing.
 #[test]
 fn escape_reverts_a_comment_draft() {
-    use egui::accesskit::Role;
-
-    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
-    a.run("text.insert", json!({"text": "Some text here"})).unwrap();
-    a.run("select.text", json!({"text": "text"})).unwrap();
-    let id = a.run("review.newComment", json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap() as u32;
-    a.run("view.commentsPane", json!({"value": false})).unwrap();
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 450.0)).with_step_dt(0.25).build_ui_state(
-        |ui, app: &mut WordApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        a,
-    );
-    steps(&mut h, 2);
-    let click_fast = |h: &mut H, at: Pos2| {
-        h.event(egui::Event::PointerMoved(at));
-        h.event(button(at, egui::PointerButton::Primary, true));
-        h.app_frame();
-        h.event(button(at, egui::PointerButton::Primary, false));
-        h.app_frame();
-    };
-    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
-    click_fast(&mut h, card.left_top() + vec2(30.0, 8.0));
-    assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the click selected the balloon");
-    h.app_frame();
-    let field = h
-        .query_by_role_and_label(Role::MultilineTextInput, "Edit")
-        .or_else(|| h.query_by_role_and_label(Role::TextInput, "Edit"))
-        .expect("balloon Edit field")
-        .rect()
-        .center();
-    click_fast(&mut h, field);
+    // A smaller window, still tall enough for the page click to land on the page, and no settle
+    // frames of its own (`click_balloon` settles before it clicks) keep the test fast.
+    let (mut h, id) = comment_harness_in(egui::vec2(1024.0, 768.0), 0);
+    click_balloon(&mut h, id);
     type_in(&mut h, "Discarded ");
     assert!(draft_text(h.state()).is_some_and(|d| d.contains("Discarded")), "the draft was recorded before Escape");
     h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
     h.app_frame();
     assert_eq!(draft_text(h.state()), None, "the draft is gone");
     assert_eq!(comment_text(h.state(), id), "Original", "nothing was written");
-    let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
-    click_fast(&mut h, page);
-    h.app_frame();
-    assert_eq!(draft_text(h.state()), None, "the draft remains empty after clicking away");
+    leave_field(&mut h);
+    assert_eq!(h.state().canvas.selected_balloon(), None, "the click on the page left the balloon");
     assert_eq!(comment_text(h.state(), id), "Original", "and nothing is written later");
 }
 
