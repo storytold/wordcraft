@@ -284,14 +284,17 @@ fn import_chunk(c: &wordcraft_docx::AltChunk) -> Option<Document> {
         || matches!(ext.as_str(), "mht" | "mhtml")
         || mht::is_mht(b)
     {
-        mht::import(b)
+        mht::import(b).map_err(|e| log::warn!("altChunk {}: the MHT cannot be read: {e}", c.part)).ok()?
     } else if ct.contains("rtf") || ext == "rtf" || b.starts_with(b"{\\rtf") {
-        rtf::import(b).ok()?
+        rtf::import(b).map_err(|e| log::warn!("altChunk {}: the RTF cannot be read: {e}", c.part)).ok()?
     } else if ct.contains("html") || matches!(ext.as_str(), "html" | "htm" | "xhtml") {
         html::import_page(&html::decode_as(b, charset), &|_| None)
+            .map_err(|e| log::warn!("altChunk {}: the HTML cannot be read: {e}", c.part))
+            .ok()?
     } else if ct == "text/plain" || ext == "txt" {
         txt::import(b)
     } else {
+        log::warn!("altChunk {}: its type ({ct}) is not one WordCraft reads", c.part);
         return None;
     };
     // shortcut: pictures fit the chunk's default page, not the section it lands in; fit them there if wide pictures in chunks overflow narrow sections.
@@ -496,7 +499,7 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
         // Pictures referenced by a relative path load from beside the HTML file.
         let images = LocalImages::new(path.parent().unwrap_or(std::path::Path::new("")));
         let html = wordcraft_formats::html::decode(&bytes);
-        let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region));
+        let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region))?;
         fit_pictures(&mut doc);
         opened(&mut doc);
         return Ok((doc, false));
@@ -506,7 +509,7 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
 
 /// Largest document file opened by path.
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_DOCUMENT: u64 = 2 << 30;
+const MAX_DOCUMENT: u64 = 2u64 << 30;
 
 /// The bytes of the document at `path`, read as `file.open` reads a path: inside the automation
 /// read root, and only a regular file of at most 2 GB. A named pipe would block the open and a

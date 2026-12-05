@@ -7,8 +7,9 @@
 //! answer is inferred from side effects.
 
 use craft::color_ui::ui::{ColorPickerDialog, ColorPickerTab};
-use craft::ui::contract::Bind;
+use craft::ui::contract::{Bind, FieldLayout, ShowContainer as _};
 use craft::ui::dialog::{ChildDialog, DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
+use craft::ui::form::Field;
 use craft::ui::patterns::form_dialogs::{AboutTab, FormButtons, FormCx, FormDialog, HostedAbout};
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::FooterButton;
@@ -108,12 +109,19 @@ pub(crate) fn settle(app: &mut WordApp, ctx: &Context) {
 /// More Colors targets, so none outlives its dialog.
 pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) {
     let ids: Vec<DialogId> = app.dialog_host.open_dialogs().into_iter().rev().map(|dialog| dialog.id).collect();
+    let had_dialogs = !ids.is_empty();
     for id in ids {
         app.dialog_host.cancel_by_id(ctx, id);
     }
     settle(app, ctx);
     // PLAN: assumed `WordApp::more_colors` with `clear()` (ribbon-w11, rb.A4's target map)
     app.more_colors.clear();
+    if had_dialogs && !app.file_dialog_open() && !app.ui.backstage {
+        app.canvas.focus_page(ctx);
+        app.canvas.focus_pending = true;
+        app.canvas.focus_page_after_pass();
+        ctx.request_repaint();
+    }
 }
 
 /// Opens the About dialog on `tab`. A second About while one is open opens nothing: the first keeps the input.
@@ -297,6 +305,8 @@ pub(crate) struct FormHost<F: WordForm> {
     pending: Vec<Pending>,
     asks: Vec<Asks>,
     children: Vec<Child>,
+    /// The title of the window of its own the form shows in (a macOS utility panel), when it has one.
+    window: Option<String>,
 }
 
 impl<F: WordForm> FormHost<F> {
@@ -310,6 +320,7 @@ impl<F: WordForm> FormHost<F> {
             pending: Vec::new(),
             asks: Vec::new(),
             children: Vec::new(),
+            window: None,
         }
     }
 
@@ -335,6 +346,14 @@ impl<F: WordForm> StackDialog for FormHost<F> {
         self.form.modeless()
     }
 
+    fn windowed(&self) -> bool {
+        self.window.is_some()
+    }
+
+    fn window_title(&self) -> Option<String> {
+        self.window.clone()
+    }
+
     fn key(&self) -> Option<&str> {
         Some(self.form.key())
     }
@@ -347,8 +366,9 @@ impl<F: WordForm> StackDialog for FormHost<F> {
         let buttons = self.form.extra_buttons();
         let collection = self.form.collection_body();
         let waiting = self.held.is_waiting();
+        let bare = self.window.is_some();
         let FormHost { form, held, parent, accepts, pending, asks, .. } = self;
-        let mut dialog = FormDialog::new(title, Bind::bound(&mut *form)).held(held).buttons(buttons_kind).collection_body(collection);
+        let mut dialog = FormDialog::new(title, Bind::bound(&mut *form)).held(held).buttons(buttons_kind).collection_body(collection).bare(bare);
         if let Some(label) = ok_label {
             dialog = dialog.ok_label(label);
         }
@@ -410,11 +430,52 @@ impl<F: WordForm> StackDialog for FormHost<F> {
     }
 }
 
+/// `show` (given `label` to name its control, and the field's `Ui`) with `label` drawn beside the control. A text box,
+/// number box or drop-down names itself but draws no caption, so every bare one in a dialog goes through here
+/// (#7976). `None` when the field is not shown this pass.
+pub(crate) fn labelled<R>(ui: &mut Ui, label: impl Into<Label>, show: impl FnMut(Label, &mut Ui) -> R) -> Option<R> {
+    field(ui, FieldLayout::Beside, label.into(), show)
+}
+
+/// `labelled`, with the caption above the control: for a radio group or a preview, which has no box for a side label
+/// to sit against (#7976).
+pub(crate) fn captioned<R>(ui: &mut Ui, label: impl Into<Label>, show: impl FnMut(Label, &mut Ui) -> R) -> Option<R> {
+    field(ui, FieldLayout::Above, label.into(), show)
+}
+
+fn field<R>(ui: &mut Ui, layout: FieldLayout, label: Label, mut show: impl FnMut(Label, &mut Ui) -> R) -> Option<R> {
+    Field::new(label.clone()).layout(layout).show(ui, |ui, _| show(label.clone(), ui)).inner
+}
+
 /// Opens `form` as a dialog, over `parent` when there is one.
 pub(crate) fn open_form<F: WordForm>(app: &mut WordApp, parent: Option<DialogId>, form: F) -> DialogId {
     let id = open_node(app, parent, FormHost::new(form, parent));
     register(app, id, &[form_hooks::<F>()]);
     id
+}
+
+/// [`open_form`] in a window of its own (a macOS utility panel, `Services::paragraph_window`) titled as the form,
+/// showing its content alone; elsewhere as [`open_form`].
+pub(crate) fn open_form_panel<F: WordForm>(app: &mut WordApp, parent: Option<DialogId>, form: F) -> DialogId {
+    let id = open_node(app, parent, panel_host(app, parent, form));
+    register(app, id, &[form_hooks::<F>()]);
+    id
+}
+
+/// [`open_form_panel`] with the caller's hooks, as [`open_form_with`].
+pub(crate) fn open_form_panel_with<F: WordForm>(app: &mut WordApp, parent: Option<DialogId>, form: F, hooks: DialogHooks) -> DialogId {
+    let id = open_node(app, parent, panel_host(app, parent, form));
+    register(app, id, &[hooks, form_hooks::<F>()]);
+    id
+}
+
+/// A form's host, in a window of its own titled as the form when the app shows panels.
+fn panel_host<F: WordForm>(app: &WordApp, parent: Option<DialogId>, form: F) -> FormHost<F> {
+    let mut host = FormHost::new(form, parent);
+    if app.services.paragraph_window {
+        host.window = Some(host.form.title().as_str().to_owned());
+    }
+    host
 }
 
 /// [`open_form`] with the caller's hooks: `hooks.prepare` runs before every host run, and the form's own settle runs

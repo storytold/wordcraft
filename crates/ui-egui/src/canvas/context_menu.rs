@@ -67,7 +67,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         }
         None => {}
     }
-    if !open {
+    if !open || app.modal_open() {
         app.canvas.context_menu_open = false;
         app.canvas.context_menu_at = None;
         return;
@@ -104,10 +104,32 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     }
 }
 
+/// A menu row for `edit.paste` that runs `WordApp::run("edit.paste", ...)` directly instead of
+/// `MenuItem::command`: `edit.paste` is linked to the framework's `EditCommands::Paste`, which
+/// routes through `ViewportCommand::RequestPaste` when the page canvas has focus and silently does
+/// nothing if the platform paste event never arrives or carries no text (#8849).
+pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
+    let resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste"));
+    let mut row = MenuItem::new(tl!("Paste").to_string()).enabled(resolved.enabled);
+    if let Some(chord) = &resolved.chord {
+        row = row.shortcut(chord.display(craft::ui::runtime::windows::os_of(ui.ctx())));
+    }
+    if !resolved.enabled
+        && let Some(hint) = &resolved.hint
+    {
+        row = row.tooltip(craft::ui::contract::TooltipSpec::new(hint.clone()).disabled_text(hint.clone()));
+    }
+    if row.show(ui).ran {
+        let _ = app.run("edit.paste", json!({}));
+        app.canvas.focus_page(ui.ctx());
+    }
+}
+
 /// A row labelled `label` that runs command `id` with `params`; its chord, enabled state and
 /// action come from the command, its wording from the menu (one command id serves several rows).
 fn item(ui: &mut Ui, label: &str, id: &str, params: Value) {
-    let _ = MenuItem::new(tl!(label).to_string()).command(CommandRef::with_params(id, params)).show(ui);
+    // `MenuItem::command`, not `new(..).command(..)`: only the row's own binding shows the command's chord.
+    let _ = MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui);
 }
 
 fn rule(ui: &mut Ui) {
@@ -141,7 +163,7 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     item(ui, "Copy", "edit.copy", json!({}));
     // How to paste, chosen before pasting (#2583): the ribbon's Paste menu, item for item. Paste
     // keeps the clipboard's formatting (Word's Keep Source Formatting).
-    item(ui, "Paste", "edit.paste", json!({}));
+    paste_menu_item(app, ui);
     item(ui, "Keep Text Only", "edit.pasteText", json!({}));
     item(ui, "Merge Formatting", "edit.pasteMerge", json!({}));
     item(ui, "Paste Special…", "edit.pasteSpecial", json!({}));
@@ -150,12 +172,11 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         let _ = Menu::submenu_row(ui, tl!("Synonyms").to_string(), |ui, _cx| {
             for w in syn.iter().filter_map(|x| x.as_str()) {
                 if MenuItem::new(w.to_string()).show(ui).ran {
-                    let _ = app.run("select.word", json!({}));
-                    let (a, b) = app.session.sel.ordered();
-                    let trimmed = app.session.doc.para_at(&a).and_then(|p| p.text.get(a.off..b.off)).map(|t| t.trim_end().len()).unwrap_or(0);
-                    let end = wordcraft_doc::Pos { off: a.off + trimmed, ..b };
-                    app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: end });
-                    let _ = app.run("text.insert", json!({"text": w, "raw": true}));
+                    // The word the synonyms were looked up for: quotes around it stay (#6517).
+                    if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session) {
+                        app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: b });
+                        let _ = app.run("text.insert", json!({"text": w, "raw": true}));
+                    }
                 }
             }
         });
