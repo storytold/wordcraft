@@ -149,6 +149,13 @@ impl FontDb {
         Self::with_static_fonts(font_dirs, BUNDLED.iter().copied().chain(craft))
     }
 
+    /// A database with the bundled fonts only: no craft-fonts faces, no user fonts and no system
+    /// font folders. The web build has exactly these faces, so a test can ask what it can draw
+    /// without an installed font or the optional craft-fonts input covering for it (#8597).
+    pub fn bundled_only() -> Self {
+        Self::with_static_fonts(Vec::new(), BUNDLED.iter().copied())
+    }
+
     fn with_static_fonts(font_dirs: Vec<std::path::PathBuf>, fonts: impl Iterator<Item = &'static [u8]>) -> Self {
         let mut faces = Vec::new();
         for data in fonts {

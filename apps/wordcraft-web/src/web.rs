@@ -395,6 +395,11 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
                 Err(wordcraft_fonts::UserFontError::AlreadyAvailable(_)) => {}
                 Err(e) => log::warn!("local font {name} skipped: {e}"),
             }
+            // The font picker lists the framework's catalog, which knows no fonts of its own in
+            // the browser (#8836).
+            if let Err(e) = wordcraft_ui_egui::font_catalog::add_user_font(&bytes) {
+                log::warn!("local font {name} isn't listed: {e}");
+            }
         }
         if loaded > 0 {
             let msg = wordcraft_ui_egui::i18n::fmt(wordcraft_ui_egui::i18n::t("Loaded {count} system fonts."), &[("count", &loaded.to_string())]);
