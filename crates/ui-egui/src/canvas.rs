@@ -633,12 +633,19 @@ fn mark_area(page: usize, r: &wordcraft_geom::Rect, kind: MarkKind) -> MarkArea 
 }
 
 /// The selection, Find › Reading Highlight and Read Aloud marks, in page points.
-fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usize, wordcraft_geom::Rect)]) -> Vec<MarkArea> {
+pub(crate) fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usize, wordcraft_geom::Rect)]) -> Vec<MarkArea> {
     let mut areas: Vec<MarkArea> = selected.iter().map(|(page, r)| mark_area(*page, r, MarkKind::Selection)).collect();
     // Find's places are the document's, not the preview's.
     if preview_sel(app).is_none() {
         let hint = app.session.page_hint;
-        let found: Vec<(Pos, Pos)> = app.session.find_highlights().iter().take(5000).cloned().collect();
+        // Highlight Navigation pane search results across all tabs while the pane is open (#9229).
+        let found: Vec<(Pos, Pos)> = if app.session.find.highlight {
+            app.session.find_highlights().iter().take(5000).cloned().collect()
+        } else if app.session.view.nav_pane && !app.session.find.results.is_empty() {
+            app.session.find.results.iter().take(5000).cloned().collect()
+        } else {
+            Vec::new()
+        };
         for (a, b) in &found {
             for (page, r) in layout.selection_rects(&app.session.doc, a, b, hint) {
                 areas.push(mark_area(page, &r, MarkKind::Found));

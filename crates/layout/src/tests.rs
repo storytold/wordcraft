@@ -19630,6 +19630,41 @@ fn header_margin_wrap_retry_counts_labels_once() {
     assert_eq!(retried, labels(Wrap::BehindText), "the retried header counts like the one laid out once");
 }
 
+/// #9226: an even-page header is never measured for `page.body.y`, so it keeps its rendered
+/// margin-area layout instead of retrying with the declared margins.
+#[test]
+fn even_page_header_does_not_retry_with_declared_margins() {
+    use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
+    let even_shape_y = |wrap: Wrap| {
+        let mut doc = Document::from_text(&"Body\n".repeat(120));
+        doc.settings.even_odd_headers = true;
+        let s = &mut doc.last_section;
+        s.margin_top = 20.0;
+        s.margin_bottom = 20.0;
+        s.header = 36.0;
+        s.footer = 36.0;
+        let (pw, ph) = (s.page_w, s.page_h);
+        // Short default header/footer so `page.body.y == 36.0 + 10.0 = 46.0` (smaller than the even header).
+        let def_h = doc.add_part(
+            wordcraft_doc::PartKind::Header,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Odd", Default::default()))],
+        );
+        let def_f = doc.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(boundary_header_para())]);
+        let mut hp = boundary_header_para();
+        let float = Float { wrap, h_rel: Anchor::Page, v_rel: Anchor::Margin, v_align: Some(FloatAlign::End), ..Default::default() };
+        hp.insert_object(0, rect_shape(pw, ph - 136.0, float), &Default::default()).unwrap();
+        let even_h = doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+        let s = &mut doc.last_section;
+        s.headers.default = Some(def_h);
+        s.headers.even = Some(even_h);
+        s.footers.default = Some(def_f);
+        let laid = lay(&doc);
+        assert!(laid.pages.len() >= 2);
+        shapes(&laid.pages[1].header)[0].y
+    };
+    assert!((even_shape_y(Wrap::Square) - even_shape_y(Wrap::BehindText)).abs() < 0.01);
+}
+
 #[test]
 fn header_boundary_obstacle() {
     use wordcraft_doc::para::Anchor;
@@ -19834,6 +19869,32 @@ fn a_split_cells_background_picture_is_drawn_on_both_parts() {
         // The text starts near the top of its part of the cell.
         let first = page.items.iter().find_map(|it| if let Placed::Lines { y, .. } = it { Some(*y) } else { None }).unwrap_or(f32::MAX);
         assert!(first - clip.y < 20.0, "page {n}: text at {first}, cell at {clip:?}");
+    }
+}
+
+/// #9192: a vertically merged cell with a background picture draws its picture on the
+/// continuation pages too, not only on the restart cell's first page.
+#[test]
+fn a_merged_cells_background_picture_is_drawn_on_both_pages() {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat, VMerge};
+    let mut d = Document::new();
+    let mut t = wordcraft_doc::Table::new(50, 2, 100.0);
+    let media = d.add_media(vec![0u8; 8], "png");
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media, size: [30.0, 6.0], repeat: PictureRepeat::Tile, align: [0.0, 0.0] }));
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        if r > 0 {
+            row.cells[0].props.vmerge = VMerge::Continue;
+        }
+        row.cells[1].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Row {r}"), Default::default()))];
+    }
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the merged table spans at least two pages");
+    for (n, page) in l.pages.iter().take(2).enumerate() {
+        let clips: Vec<Rect> = page.items.iter().filter_map(|it| if let Placed::Clip { rect, .. } = it { Some(*rect) } else { None }).collect();
+        assert_eq!(clips.len(), 1, "page {n}: expected continued merged-cell picture clip, got {clips:?}");
+        assert!(clips[0].h > 0.0 && clips[0].bottom() <= page.h + 0.01, "page {n}: {:?}", clips[0]);
     }
 }
 

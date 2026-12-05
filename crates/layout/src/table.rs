@@ -915,13 +915,33 @@ fn grow_vertical_merges(rows: &[Vec<CellBox>], heights: &mut [f32]) {
     }
 }
 
-/// Remember the fill (or none) each restart cell gives its merge's continuation.
-fn note_restart_fills(merge_fill: &mut std::collections::HashMap<usize, Rgb>, cells: &[CellBox]) {
-    for c in cells.iter().filter(|c| c.vmerge == VMerge::Restart) {
+/// Remember the fill and background picture (or none) each restart cell gives its merge's continuation.
+fn note_restarts<'a>(
+    merge_fill: &mut std::collections::HashMap<usize, Rgb>,
+    merge_picture: &mut std::collections::HashMap<usize, &'a wordcraft_doc::props::CellPicture>,
+    table: &'a Table,
+    ri: usize,
+    cells: &[CellBox],
+) {
+    for (ci, c) in cells.iter().enumerate().filter(|(_, c)| c.vmerge == VMerge::Restart) {
         match c.fill {
             Some(f) => merge_fill.insert(c.g, f),
             None => merge_fill.remove(&c.g),
         };
+        match table.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()) {
+            Some(pic) => merge_picture.insert(c.g, pic),
+            None => merge_picture.remove(&c.g),
+        };
+    }
+}
+
+/// Append a cell's clipped background picture to `items` if it produces any placed images.
+fn push_cell_picture(items: &mut Vec<Placed>, pic: Option<&wordcraft_doc::props::CellPicture>, rect: Rect, story: StoryRef, path: &[u32]) {
+    if let Some(pic) = pic {
+        let images = cell_picture(pic, rect, story, path);
+        if !images.is_empty() {
+            items.push(Placed::Clip { rect, spin: wordcraft_geom::Spin::default(), items: images });
+        }
     }
 }
 
@@ -965,10 +985,11 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
     // Second pass: place cells with their row height, fills and borders.
     let mut out = Vec::with_capacity(rows.len());
     let mut merge_fill: std::collections::HashMap<usize, Rgb> = std::collections::HashMap::new();
+    let mut merge_picture: std::collections::HashMap<usize, &wordcraft_doc::props::CellPicture> = std::collections::HashMap::new();
     for (ri, cells) in rows.into_iter().enumerate() {
         if only.is_some_and(|(row, _)| row != ri) {
-            // The restart fills of earlier rows still shade the continuation of a merge.
-            note_restart_fills(&mut merge_fill, &cells);
+            // The restart fills and background pictures of earlier rows still apply to the continuation of a merge.
+            note_restarts(&mut merge_fill, &mut merge_picture, t, ri, &cells);
             continue;
         }
         let rh = heights.get(ri).copied().unwrap_or(0.0);
@@ -994,13 +1015,14 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 items.push(Placed::Fill { rect, color: f });
             }
             // Its background picture, over the shading and under the text, cut off at its edges.
-            if c.vmerge != VMerge::Continue
-                && let Some(pic) = t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref())
-            {
-                let images = cell_picture(pic, rect, story, path);
-                if !images.is_empty() {
-                    items.push(Placed::Clip { rect, spin: wordcraft_geom::Spin::default(), items: images });
-                }
+            if c.vmerge != VMerge::Continue {
+                push_cell_picture(
+                    &mut items,
+                    t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()),
+                    rect,
+                    story,
+                    path,
+                );
             }
             // Behind-text frames count towards vertical alignment even without inline content.
             // They do not increase the row's flow height.
@@ -1084,6 +1106,10 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     Some(f) => merge_fill.insert(c.g, f),
                     None => merge_fill.remove(&c.g),
                 };
+                match t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()) {
+                    Some(pic) => merge_picture.insert(c.g, pic),
+                    None => merge_picture.remove(&c.g),
+                };
             }
             if !last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
                 merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
@@ -1095,9 +1121,11 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     left += heights.get(k).copied().unwrap_or(0.0);
                     k += 1;
                 }
+                let cont_rect = Rect::new(c.x, 0.0, c.w, left);
                 if let Some(color) = merge_fill.get(&c.g) {
-                    merge.top.push(Placed::Fill { rect: Rect::new(c.x, 0.0, c.w, left), color: *color });
+                    merge.top.push(Placed::Fill { rect: cont_rect, color: *color });
                 }
+                push_cell_picture(&mut merge.top, merge_picture.get(&c.g).copied(), cont_rect, story, path);
                 if let Some(e) = b.top.filter(Border::is_visible) {
                     merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
                 }
