@@ -1089,13 +1089,19 @@ fn new_document_cascade_skips_ineligible_recent_window_to_earlier_predecessor() 
     let root_client = egui::vec2(800.0, 600.0);
     let root_outer = egui::Rect::from_min_size(root_origin, root_client + egui::vec2(16.0, 38.0));
     let root_inner = egui::Rect::from_min_size(root_origin + egui::vec2(8.0, 30.0), root_client);
-    let valid = egui::Rect::from_min_size(egui::pos2(200.0, 220.0), egui::vec2(500.0, 400.0));
-    let zero = egui::Rect::from_min_size(egui::pos2(200.0, 220.0), egui::Vec2::ZERO);
-    let infinite_size = egui::Rect::from_min_size(egui::pos2(200.0, 220.0), egui::vec2(f32::INFINITY, 400.0));
+    let child_origin = egui::pos2(200.0, 220.0);
+    let child_client = egui::vec2(700.0, 520.0);
+    let child_outer = egui::Rect::from_min_size(child_origin, child_client + egui::vec2(12.0, 34.0));
+    let child_inner = egui::Rect::from_min_size(child_origin + egui::vec2(6.0, 28.0), child_client);
+    let zero = egui::Rect::from_min_size(child_origin, egui::Vec2::ZERO);
+    let infinite_size = egui::Rect::from_min_size(child_origin, egui::vec2(f32::INFINITY, 400.0));
 
-    for (label, child_inner, child_outer) in
-        [("zero outer", Some(valid), Some(zero)), ("zero inner", Some(zero), Some(valid)), ("infinite outer size", Some(valid), Some(infinite_size))]
-    {
+    for (label, inner, outer, expected_client, expected_origin) in [
+        ("valid child", Some(child_inner), Some(child_outer), child_client, child_origin),
+        ("zero outer", Some(child_inner), Some(zero), root_client, root_origin),
+        ("zero inner", Some(zero), Some(child_outer), root_client, root_origin),
+        ("infinite outer size", Some(child_inner), Some(infinite_size), root_client, root_origin),
+    ] {
         let mut rig = Rig::new();
         let mut a = app("First draft");
         rig.kit.root_info(ViewportInfo { inner_rect: Some(root_inner), outer_rect: Some(root_outer), focused: Some(true), ..Default::default() });
@@ -1108,7 +1114,7 @@ fn new_document_cascade_skips_ineligible_recent_window_to_earlier_predecessor() 
         a.run("file.new", json!({})).unwrap();
         assert_eq!(a.window_count(), 2);
         rig.kit.root_info(ViewportInfo { inner_rect: Some(root_inner), outer_rect: Some(root_outer), focused: Some(false), ..Default::default() });
-        rig.kit.child_info(ViewportInfo { inner_rect: child_inner, outer_rect: child_outer, focused: Some(true), ..Default::default() });
+        rig.kit.child_info(ViewportInfo { inner_rect: inner, outer_rect: outer, focused: Some(true), ..Default::default() });
         for _ in 0..3 {
             rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
         }
@@ -1118,8 +1124,8 @@ fn new_document_cascade_skips_ineligible_recent_window_to_earlier_predecessor() 
         let third_title = a.window_title();
         rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
         let builder = rig.builders.into_iter().find(|b| b.title.as_ref() == Some(&third_title)).expect("the third document opened a native window");
-        assert_eq!(builder.inner_size, Some(root_client), "{label}: skipped ineligible child to earlier root client size");
-        assert_eq!(builder.position, Some(root_origin + egui::Vec2::splat(step)), "{label}: skipped ineligible child to earlier root origin");
+        assert_eq!(builder.inner_size, Some(expected_client), "{label}: third window client size");
+        assert_eq!(builder.position, Some(expected_origin + egui::Vec2::splat(step)), "{label}: third window origin");
     }
 }
 
