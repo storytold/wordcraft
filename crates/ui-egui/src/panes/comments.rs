@@ -188,6 +188,16 @@ pub(crate) fn commit_comment(app: &mut WordApp, id: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Write the open comment edit, if any, before `review.resolveComment` runs: a resolved comment takes no edits, so
+/// a draft still open then would be lost (#9190). A refused edit keeps its draft.
+pub(crate) fn commit_open_comment_edit(app: &mut WordApp) -> Result<(), String> {
+    let Some((thread, index, _)) = drafts(app).editing.clone() else { return Ok(()) };
+    match u32::try_from(thread.0).ok().and_then(|root| message_id(app, root, index)) {
+        Some(id) => commit_comment(app, id),
+        None => Ok(()),
+    }
+}
+
 /// The comment a reply to `id` answers: replies to a reply join its thread.
 fn thread_root(app: &WordApp, id: u32) -> u32 {
     match app.session.doc.comments.get(&id).and_then(|c| c.parent) {

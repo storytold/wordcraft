@@ -1045,6 +1045,23 @@ fn context_menu_paste_inserts_system_clipboard_text() {
     assert_eq!(h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hello pasted text");
 }
 
+/// #9190: resolving a comment while its balloon is being edited keeps what was typed.
+#[test]
+fn resolving_a_comment_mid_edit_keeps_the_typed_text() {
+    let (mut h, id) = comment_harness();
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Typed ");
+    let resolve = h.get_by_label("Resolve").rect().center();
+    click_at(&mut h, resolve);
+    assert!(h.state().session.doc.comments[&id].resolved);
+    assert_eq!(draft_text(h.state()), None, "resolving ends the edit");
+    h.app_frame();
+    assert!(edit_field(&h).is_none(), "the resolved balloon shows no edit field");
+    leave_field(&mut h);
+    let text = comment_text(h.state(), id);
+    assert!(text.contains("Typed "), "{text:?}");
+}
+
 /// #9190: double-clicking a resolved comment balloon must not open it for editing.
 #[test]
 fn double_clicking_a_resolved_comment_balloon_does_not_open_edit() {
