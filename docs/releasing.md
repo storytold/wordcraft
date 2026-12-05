@@ -31,6 +31,10 @@ Stable releases still come only from `refs/heads/release`.
 Local packaging: `packaging/macos/package.sh --arch universal`, `packaging/windows/package.ps1`,
 `packaging/linux/package.sh` (then `packaging/linux/flatpak-bundle.sh` for the Flatpak), `packaging/web/package.sh`.
 
+A build that something else updates (a distribution's own package, a fork) is made with
+`WORDCRAFT_SELF_UPDATE=off`: it never checks for, offers or installs an official release, which
+would replace it, and Help › Check for Updates says to update it where it was installed from.
+
 A scheduled dry run runs on `main` nightly at 03:00 UTC. It builds every release target except
 macOS, without signing, entering the `release` environment, pushing Flatpak images or making a
 draft release. Manual dispatch uses the normal release path (`dry-run` is false).
