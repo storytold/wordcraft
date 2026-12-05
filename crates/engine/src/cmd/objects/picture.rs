@@ -40,6 +40,10 @@ pub(super) fn crop(s: &mut Session, v: &Value) -> CmdResult {
     // against it (#9231).
     if nw.is_some() || nh.is_some() {
         resize_border(s)?;
+        // The redraw gives the picture a bitmap of its own, so the object is read again.
+        if let Some((_, o)) = selected(s) {
+            return Ok(serde_json::to_value(o).unwrap_or(out));
+        }
     }
     Ok(out)
 }
@@ -418,13 +422,26 @@ fn band_of(b: &PictureBorder, m: &Metrics) -> (u32, u32) {
     }
 }
 
-/// The border of the picture whose bitmap is `media`: None when the look that drew it is
-/// not the one the picture shows now (an undo replaced it), or when it drew no border.
-fn border_of(s: &Session, media: &str) -> Option<PictureBorder> {
-    s.picture_looks
+/// The border of the picture whose bitmap is `media` and whose width on the page is
+/// `display_w`: None when the look that drew it is not the one the picture shows now (an undo
+/// replaced it), or when it drew no border. A band in the older pixels is measured against the
+/// picture's size on the page, so the weight it is thick there follows the picture and not the
+/// moment the band was drawn (#9231).
+fn border_of(s: &Session, media: &str, display_w: f32) -> Option<PictureBorder> {
+    let mut b = s
+        .picture_looks
         .get(media)
         .filter(|l| s.doc.media.get(media).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &l.drawn)))
-        .and_then(|l| l.border.clone())
+        .and_then(|l| l.border.clone())?;
+    if let Some(px) = b.px {
+        // The band is `px` pixels of the drawn bitmap and the picture is scaled to its size
+        // on the page, so the band's thickness there is the band's share of that size.
+        let drawn = s.doc.media.get(media).and_then(|b| wordcraft_render::image_size(b)).map(|(w, _)| w).unwrap_or(0);
+        if drawn > 0 {
+            b.weight = px as f32 * display_w / drawn as f32;
+        }
+    }
+    Some(b)
 }
 
 /// The border of the selected pictures, when they all have the same one: `None` when they
@@ -432,8 +449,8 @@ fn border_of(s: &Session, media: &str) -> Option<PictureBorder> {
 pub fn selected_border(s: &Session) -> Option<PictureBorder> {
     let mut out: Option<PictureBorder> = None;
     for (_, o) in target_objects(s, |o| matches!(o, InlineObject::Image { .. })) {
-        let InlineObject::Image { media, .. } = &o else { continue };
-        let border = border_of(s, media);
+        let InlineObject::Image { media, w, .. } = &o else { continue };
+        let border = border_of(s, media, *w);
         match (&out, &border) {
             (None, Some(b)) => out = Some(b.clone()),
             (Some(a), Some(b)) if a == b => {}
@@ -451,8 +468,8 @@ pub fn selected_border(s: &Session) -> Option<PictureBorder> {
 pub fn selected_border_color(s: &Session) -> Option<Rgb> {
     let mut out: Option<Rgb> = None;
     for (_, o) in target_objects(s, |o| matches!(o, InlineObject::Image { .. })) {
-        let InlineObject::Image { media, .. } = &o else { continue };
-        let color = border_of(s, media).map(|b| b.color);
+        let InlineObject::Image { media, w, .. } = &o else { continue };
+        let color = border_of(s, media, *w).map(|b| b.color);
         match (&out, &color) {
             (None, Some(c)) => out = Some(*c),
             (Some(a), Some(c)) if a == c => {}
@@ -516,7 +533,15 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook, &Met
                     b.weight = m.weight_of(px);
                 }
                 let band = band_of(b, &m);
-                img = frame(img, band, [b.color.0, b.color.1, b.color.2, 255], &b.dash)?;
+                // The framed bitmap is scaled onto the page, so that is the scale a round
+                // dot has to keep its shape against (#9231).
+                let scale = Scale::of(
+                    img.width().saturating_add(band.0.saturating_mul(2)),
+                    img.height().saturating_add(band.1.saturating_mul(2)),
+                    display_w,
+                    display_h,
+                );
+                img = frame(img, band, [b.color.0, b.color.1, b.color.2, 255], &b.dash, scale)?;
             }
             Ok(img)
         },
@@ -534,18 +559,12 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook, &Met
 /// its own band but is measured again (#9231).
 fn resize_border(s: &mut Session) -> CmdResult {
     let Some((_, o)) = selected(s) else { return Ok(Value::Null) };
-    let InlineObject::Image { media, w, h, .. } = o else { return Ok(Value::Null) };
+    let InlineObject::Image { media, .. } = o else { return Ok(Value::Null) };
     let Some(look) = s.picture_looks.get(&media).cloned() else { return Ok(Value::Null) };
     let Some(border) = look.border.clone() else { return Ok(Value::Null) };
-    if let Some(px) = border.px {
-        // The band keeps its own thickness; only the weight it is thick on the page follows
-        // the picture's new size.
-        let metrics = Metrics::of(s, &look.base, w, h);
-        if let Some(l) = s.picture_looks.get_mut(&media)
-            && let Some(b) = l.border.as_mut()
-        {
-            b.weight = metrics.weight_of(px);
-        }
+    if border.px.is_some() {
+        // A band in the older pixels keeps its own thickness, and the weight it is thick on
+        // the page is measured from the picture's size every time it is read (#9231).
         return Ok(Value::Null);
     }
     // A border in points is drawn again against the picture's new size, so it is as thick on
@@ -711,7 +730,7 @@ fn push_open_runs(stack: &mut Vec<(u32, u32)>, x0: u32, x1: u32, ny: u32, open: 
     }
 }
 
-fn frame(img: image::DynamicImage, band: Band, color: [u8; 4], dash: &LineDash) -> Result<image::DynamicImage, CmdError> {
+fn frame(img: image::DynamicImage, band: Band, color: [u8; 4], dash: &LineDash, scale: Scale) -> Result<image::DynamicImage, CmdError> {
     let (bx, by) = band;
     let w = img.width().checked_add(bx.checked_mul(2).ok_or_else(too_large)?).ok_or_else(too_large)?;
     let h = img.height().checked_add(by.checked_mul(2).ok_or_else(too_large)?).ok_or_else(too_large)?;
@@ -724,7 +743,7 @@ fn frame(img: image::DynamicImage, band: Band, color: [u8; 4], dash: &LineDash) 
         let pattern = dash.pattern(band.0.max(band.1) as f32);
         if matches!(dash, LineDash::Dot) {
             // A round dot is a disc, not a square: its corners are not corners on the page.
-            paint_round_dots(&mut out, band, color, &pattern);
+            paint_round_dots(&mut out, band, color, &pattern, scale);
         } else {
             paint_dashes(&mut out, band, color, &pattern);
         }
@@ -734,6 +753,23 @@ fn frame(img: image::DynamicImage, band: Band, color: [u8; 4], dash: &LineDash) 
 
 /// The band a border is drawn with: its thickness on each axis, in the bitmap's own pixels.
 type Band = (u32, u32);
+
+/// How the drawn bitmap is scaled onto the page: the page's points per bitmap pixel, on each
+/// axis. A picture squashed on the page scales its bitmap unevenly, so a round dot needs both
+/// to stay round on the page (#9231).
+#[derive(Clone, Copy, Debug)]
+struct Scale {
+    x: f32,
+    y: f32,
+}
+
+impl Scale {
+    /// The scale of a bitmap of `w` × `h` pixels shown `display_w` × `display_h` points on
+    /// the page.
+    fn of(bitmap_w: u32, bitmap_h: u32, display_w: f32, display_h: f32) -> Self {
+        Scale { x: if bitmap_w > 0 { display_w / bitmap_w as f32 } else { 1.0 }, y: if bitmap_h > 0 { display_h / bitmap_h as f32 } else { 1.0 } }
+    }
+}
 
 /// The dashes of a border, walked along its perimeter: the stretches that are painted and the
 /// gaps between them, in the order they come.
@@ -809,7 +845,7 @@ fn paint_dashes(out: &mut image::RgbaImage, band: Band, color: [u8; 4], pattern:
 
 /// Paints the round dots of a border around a bitmap: each dot is a disc as thick as the band
 /// it sits in, so its edge is round and not a corner (#9231).
-fn paint_round_dots(out: &mut image::RgbaImage, band: Band, color: [u8; 4], pattern: &[f32]) {
+fn paint_round_dots(out: &mut image::RgbaImage, band: Band, color: [u8; 4], pattern: &[f32], scale: Scale) {
     let lengths: Vec<f32> = pattern.iter().copied().filter(|v| *v > 0.0).collect();
     if lengths.is_empty() {
         return;
@@ -817,19 +853,24 @@ fn paint_round_dots(out: &mut image::RgbaImage, band: Band, color: [u8; 4], patt
     let (w, h) = out.dimensions();
     let (w, h) = (w as f32, h as f32);
     let (bx, by) = (band.0 as f32, band.1 as f32);
+    // The dot is as thick as the band on the page and as round there as the picture's own
+    // scaling allows: the bitmap's dot is an ellipse when the picture is squashed (#9231).
+    let diameter = (bx * scale.x).min(by * scale.y);
+    let rx = if scale.x > 0.0 { diameter / (2.0 * scale.x) } else { bx / 2.0 };
+    let ry = if scale.y > 0.0 { diameter / (2.0 * scale.y) } else { by / 2.0 };
     // The perimeter the dots are placed along, as the dashes walk it: the top edge from the
     // left, the right edge down, the bottom edge back and the left edge up.
     let side = h - by;
     let total = 2.0 * w + 2.0 * side;
     let place = |d: f32| {
         if d < w {
-            (d + 0.5, by / 2.0, by / 2.0)
+            (d + 0.5, by / 2.0)
         } else if d < w + side {
-            (w - bx / 2.0, by + (d - w) + 0.5, bx / 2.0)
+            (w - bx / 2.0, by + (d - w) + 0.5)
         } else if d < 2.0 * w + side {
-            (w - (d - w - side) + 0.5, h - by / 2.0, by / 2.0)
+            (w - (d - w - side) + 0.5, h - by / 2.0)
         } else {
-            (bx / 2.0, h - 1.0 - (d - 2.0 * w - side) + 0.5, bx / 2.0)
+            (bx / 2.0, h - 1.0 - (d - 2.0 * w - side) + 0.5)
         }
     };
     let mut at = 0.0f32;
@@ -838,26 +879,27 @@ fn paint_round_dots(out: &mut image::RgbaImage, band: Band, color: [u8; 4], patt
         let len = lengths[i % lengths.len()];
         if i.is_multiple_of(2) {
             // The dot sits in the middle of the stretch that is painted.
-            let (cx, cy, r) = place(at + len / 2.0);
-            dot(out, cx, cy, r, color);
+            let (cx, cy) = place(at + len / 2.0);
+            dot(out, cx, cy, rx, ry, color);
         }
         at += len;
         i += 1;
     }
 }
 
-/// A disc of radius `r` at (`cx`, `cy`), painted with its edge softened.
-fn dot(out: &mut image::RgbaImage, cx: f32, cy: f32, r: f32, color: [u8; 4]) {
+/// A disc at (`cx`, `cy`) with the radii `rx` and `ry` in the bitmap's own pixels,
+/// painted with its edge softened.
+fn dot(out: &mut image::RgbaImage, cx: f32, cy: f32, rx: f32, ry: f32, color: [u8; 4]) {
     let (w, h) = out.dimensions();
-    let x0 = (cx - r - 1.0).floor().max(0.0) as i64;
-    let x1 = (cx + r + 1.0).ceil().min(w as f32) as i64;
-    let y0 = (cy - r - 1.0).floor().max(0.0) as i64;
-    let y1 = (cy + r + 1.0).ceil().min(h as f32) as i64;
+    let x0 = (cx - rx - 1.0).floor().max(0.0) as i64;
+    let x1 = (cx + rx + 1.0).ceil().min(w as f32) as i64;
+    let y0 = (cy - ry - 1.0).floor().max(0.0) as i64;
+    let y1 = (cy + ry + 1.0).ceil().min(h as f32) as i64;
     for py in y0..y1 {
         for px in x0..x1 {
-            let dx = px as f32 + 0.5 - cx;
-            let dy = py as f32 + 0.5 - cy;
-            let k = (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            let dx = (px as f32 + 0.5 - cx) / (rx + 0.5);
+            let dy = (py as f32 + 0.5 - cy) / (ry + 0.5);
+            let k = (1.0 - (dx * dx + dy * dy)).clamp(0.0, 1.0);
             if k <= 0.0 {
                 continue;
             }
@@ -870,9 +912,13 @@ fn dot(out: &mut image::RgbaImage, cx: f32, cy: f32, r: f32, color: [u8; 4]) {
 pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<image::DynamicImage, CmdError> {
     let m = (img.width().max(img.height()) / 40).max(4);
     Ok(match style {
-        "thickFrame" => {
-            frame(frame(img, (m * 2, m * 2), [255, 255, 255, 255], &LineDash::Solid)?, (m / 2, m / 2), [40, 40, 40, 255], &LineDash::Solid)?
-        }
+        "thickFrame" => frame(
+            frame(img, (m * 2, m * 2), [255, 255, 255, 255], &LineDash::Solid, Scale { x: 1.0, y: 1.0 })?,
+            (m / 2, m / 2),
+            [40, 40, 40, 255],
+            &LineDash::Solid,
+            Scale { x: 1.0, y: 1.0 },
+        )?,
         "rounded" | "softEdge" => {
             let mut rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
@@ -909,7 +955,7 @@ pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<ima
             image::imageops::overlay(&mut out, &img.to_rgba8(), 0, 0);
             image::DynamicImage::ImageRgba8(out)
         }
-        _ => frame(img, (m, m), [255, 255, 255, 255], &LineDash::Solid)?,
+        _ => frame(img, (m, m), [255, 255, 255, 255], &LineDash::Solid, Scale { x: 1.0, y: 1.0 })?,
     })
 }
 

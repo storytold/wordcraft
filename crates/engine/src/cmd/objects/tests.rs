@@ -717,7 +717,77 @@ fn picture_border_round_dot_is_not_square() {
     let corner = img.get_pixel(0, 0).0[3];
     assert!(corner < 255, "the corner of the band is not square: {corner}");
     let top: Vec<u8> = (0..img.width()).map(|x| img.get_pixel(x, 0).0[3]).collect();
-    assert!(top.contains(&255), "the dots are painted");
+    assert!(top.iter().any(|a| *a > 0), "the dots are painted");
+}
+
+/// #9231: a round dot is round on the page, even when the picture is squashed on it: the dot's
+/// own pixels are an ellipse then, so that it comes out a circle.
+#[test]
+fn picture_border_round_dot_is_round_on_a_squashed_picture() {
+    let data = super::super::insert::base64_encode(&png(400, 200));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 100.0, "height": 50.0, "lockAspect": false})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "weight": 3.0, "dash": "dot"})).unwrap();
+    let img = picture_bitmap(&s);
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { w, h, .. } = o else { panic!("a picture") };
+    // The band on the top, in the picture's own pixels: the rows above the picture's own
+    // pixels, which the border's colour is not.
+    let middle = img.width() / 2;
+    let band = (0..img.height())
+        .find(|y| {
+            let p = img.get_pixel(middle, *y).0;
+            p[3] == 255 && !(p[0] == 255 && p[1] == 0 && p[2] == 0)
+        })
+        .expect("the picture's own pixels");
+    let painted = |x: u32, y: u32| img.get_pixel(x, y).0[3] > 0;
+    // The first dot on the top edge: the stretch of painted pixels at the left.
+    let first = (0..img.width()).find(|x| (0..band).any(|y| painted(*x, y))).expect("a dot");
+    let mut last = first;
+    while last + 1 < img.width() && (0..band).any(|y| painted(last + 1, y)) {
+        last += 1;
+    }
+    let middle = (first + last) / 2;
+    let rows = (0..band).filter(|y| painted(middle, *y)).count() as f32;
+    // The dot's own size on the page: it is a circle there.
+    let wide = (last - first + 1) as f32 * w / img.width() as f32;
+    let tall = rows * h / img.height() as f32;
+    let mean = (wide + tall) / 2.0;
+    assert!((wide - tall).abs() < 0.2 * mean, "the dot is {wide} pt wide and {tall} pt tall on the page");
+}
+
+/// #9231: a band in the older pixels keeps its own thickness, and the weight it is thick on
+/// the page follows the picture's size, an undo included.
+#[test]
+fn picture_border_pixel_width_follows_the_picture_size() {
+    let data = super::super::insert::base64_encode(&png(400, 200));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 100.0})).unwrap();
+    s.run("picture.border", &json!({"width": 4})).unwrap();
+    let before = super::selected_border(&s).expect("a border").weight;
+    s.run("picture.size", &json!({"width": 200.0})).unwrap();
+    let after = super::selected_border(&s).expect("a border").weight;
+    assert!((after - 2.0 * before).abs() < 0.01, "the band is twice as thick on the page: {before} pt and {after} pt");
+    assert_eq!(band_px(&s), (4.0, 4.0), "the band keeps its own pixels");
+    s.run("edit.undo", &json!({})).unwrap();
+    let undone = super::selected_border(&s).expect("a border").weight;
+    assert!((undone - before).abs() < 0.01, "the weight follows the picture back: {undone} pt");
+}
+
+/// #9231: a crop that changes the size draws the border again, and the command returns the
+/// picture as it is afterwards.
+#[test]
+fn picture_crop_with_a_size_returns_the_picture_after_the_border_is_drawn() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"weight": 2.0})).unwrap();
+    let out = s.run("picture.crop", &json!({"width": 40.0, "height": 20.0})).unwrap();
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    assert_eq!(out.get("media").and_then(Value::as_str), Some(media.as_str()), "the command returns the picture as it is");
 }
 
 /// #9231: a dash pick draws the border in dashes, with the gaps left empty, and keeps the
