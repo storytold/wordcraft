@@ -196,6 +196,35 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
     struct StrictMap<'a>(serde_json::map::Iter<'a>, Option<&'a Value>);
     struct StrictEnum<'a>(&'a str, &'a Value);
 
+    // Internally tagged enums buffer their fields before decoding them, bypassing StrictMap.
+    fn validate_text_fill(fill: &Value) -> Result<(), serde_json::Error> {
+        let tag = fill.get("type").or_else(|| fill.get(0));
+        // Serde's numeric variant indices follow the TextFill declaration order.
+        let fields: &[_] = match (tag.and_then(Value::as_str), tag.and_then(Value::as_u64)) {
+            (Some("none"), _) | (_, Some(0)) => &["type"],
+            (Some("solid"), _) | (_, Some(1)) => &["type", "color", "transparency"],
+            (Some("gradient"), _) | (_, Some(2)) => &["type", "stops", "angle"],
+            _ => return Ok(()), // The regular decoder reports missing or unknown tags.
+        };
+        let stops = if let Some(map) = fill.as_object() {
+            if let Some(key) = map.keys().find(|key| !fields.contains(&key.as_str())) {
+                return Err(serde::de::Error::custom(format!("`textEffects.fill`: unknown field `{key}`")));
+            }
+            map.get("stops")
+        } else if fields.contains(&"stops") {
+            fill.get(1)
+        } else {
+            None
+        };
+        if let Some(stops) = stops.and_then(Value::as_array) {
+            for stop in stops {
+                <wordcraft_doc::wordart::GradStop as serde::Deserialize>::deserialize(StrictDe(stop))
+                    .map_err(|e| serde::de::Error::custom(format!("`textEffects.fill.stops`: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+
     impl<'de> SeqAccess<'de> for StrictSeq<'_> {
         type Error = serde_json::Error;
         fn next_element_seed<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<Option<S::Value>, Self::Error> {
@@ -284,10 +313,19 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
 
         fn deserialize_struct<V: Visitor<'de>>(
             self,
-            _name: &'static str,
+            name: &'static str,
             fields: &'static [&'static str],
             visitor: V,
         ) -> Result<V::Value, Self::Error> {
+            if name == "TextEffects" {
+                let fill = match self.0 {
+                    Value::Array(values) => fields.iter().position(|&field| field == "fill").and_then(|index| values.get(index)),
+                    _ => self.0.get("fill"),
+                };
+                if let Some(fill) = fill {
+                    validate_text_fill(fill)?;
+                }
+            }
             if let Value::Object(map) = self.0 {
                 for key in map.keys() {
                     if !fields.contains(&key.as_str()) {
