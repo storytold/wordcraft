@@ -1205,6 +1205,104 @@ fn huge_metafile_repaint_time() {
     }
 }
 
+/// A 400 mm square EMF (1600 device units of 0.25 mm) with `n` shapes in a grid, ellipses and
+/// rectangles in turn, filled red and outlined with the default pen.
+fn emf_with_shapes(n: usize) -> Vec<u8> {
+    let mut h = vec![0u8; 88];
+    h[0..4].copy_from_slice(&1u32.to_le_bytes());
+    h[4..8].copy_from_slice(&88u32.to_le_bytes());
+    h[8..24].copy_from_slice(&le32(&[0, 0, 1600, 1600]));
+    h[24..40].copy_from_slice(&le32(&[0, 0, 40000, 40000]));
+    h[40..44].copy_from_slice(&0x464D_4520u32.to_le_bytes());
+    h[72..88].copy_from_slice(&le32(&[1000, 1000, 250, 250]));
+    let mut emf = [h, emf_rec(39, &le32(&[1, 0, 0x0000_00FF, 0])), emf_rec(37, &le32(&[1]))].concat();
+    let side = (n as f64).sqrt().ceil().max(1.0) as usize;
+    let cell = (1600 / side).max(2) as i32;
+    for i in 0..n {
+        let (x, y) = ((i % side) as i32 * cell, (i / side) as i32 * cell);
+        emf.extend(emf_rec(if i % 2 == 0 { 42 } else { 43 }, &le32(&[x, y, x + cell - 1, y + cell - 1])));
+    }
+    emf.extend(emf_rec(14, &[0; 12]));
+    emf
+}
+
+/// The paths of placed metafile items, to compare two placements.
+fn placed_paths(items: &[PlacedItem]) -> Vec<BezPath> {
+    items
+        .iter()
+        .filter_map(|it| match it {
+            PlacedItem::Path { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A metafile picture drawn again in the same frame with the same crop (the page redrawn after an
+/// edit elsewhere on it, the next tile of a zoomed-in page) reuses its placed items; another frame
+/// or crop places it anew, and coming back to the first frame gives the first placement again.
+#[test]
+fn a_metafile_drawn_again_in_the_same_frame_reuses_its_placement() {
+    let v = media::build_vector(&emf_with_shapes(20)).expect("a picture");
+    let (a, b) = (kurbo::Rect::new(10.0, 10.0, 80.0, 80.0), kurbo::Rect::new(10.0, 10.0, 45.0, 45.0));
+    let (whole, cropped) = ([0.0; 4], [0.25, 0.0, 0.0, 0.0]);
+    let first = v.placed(&a, &whole);
+    assert_eq!(placed_paths(&first).len(), 20);
+    assert!(Arc::ptr_eq(&first, &v.placed(&a, &whole)), "the same frame and crop reuse the placement");
+    let smaller = v.placed(&b, &whole);
+    assert!(!Arc::ptr_eq(&first, &smaller));
+    assert_ne!(placed_paths(&first), placed_paths(&smaller), "another frame is placed anew");
+    let cut = v.placed(&a, &cropped);
+    assert_ne!(placed_paths(&first), placed_paths(&cut), "another crop is placed anew");
+    assert_eq!(placed_paths(&first), placed_paths(&v.placed(&a, &whole)), "back in the first frame");
+}
+
+/// Time of drawing a page with a metafile of 1,000, 10,000 and 100,000 shapes again (as after an
+/// edit elsewhere on the page) and in 16 tiles at 400 % (a zoomed-in page):
+/// `cargo test -p wordcraft-render --release --lib -- --ignored --nocapture metafile_redraw_time`.
+#[test]
+#[ignore = "timing only"]
+fn metafile_redraw_time() {
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    for n in [1_000, 10_000, 100_000] {
+        let mut d = Document::new();
+        let media = d.add_media(emf_with_shapes(n), "emf");
+        let mut p = wordcraft_doc::Paragraph::new();
+        let obj = wordcraft_doc::para::InlineObject::Image {
+            media,
+            w: 300.0,
+            h: 300.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        p.insert_object(0, obj, &Default::default()).unwrap();
+        d.body = vec![wordcraft_doc::para_block(p)];
+        let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+        let (page, opts) = (&l.pages[0], RenderOptions::default());
+        render_page(&d, page, 1.0, &opts);
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            f();
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        let redraw = median((0..9).map(|_| time(&|| drop(render_page(&d, page, 1.0, &opts)))).collect());
+        let (tw, th) = (page.w / 4.0, page.h / 4.0);
+        let tiles = || {
+            for i in 0..16 {
+                let area = wordcraft_geom::Rect::new((i % 4) as f32 * tw, (i / 4) as f32 * th, tw, th);
+                drop(render_area(&d, page, area, 4.0, &opts));
+            }
+        };
+        let tiled = median((0..9).map(|_| time(&tiles)).collect());
+        eprintln!("RESULT n={n} redraw_ms={redraw:.2} tiles16_ms={tiled:.2}");
+    }
+}
+
 #[test]
 fn bitmaps_are_shrunk_in_proportion_only_when_the_picture_is_past_the_cache() {
     let px = vello_cpu::color::PremulRgba8 { r: 1, g: 2, b: 3, a: 255 };

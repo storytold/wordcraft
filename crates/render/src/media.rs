@@ -202,21 +202,58 @@ pub fn metafile_size(bytes: &[u8]) -> Option<(f32, f32, &'static str)> {
 /// A metafile (WMF/EMF/EMF+) picture, parsed once. The geometry comes placed by the metafile crate;
 /// the bitmaps and pattern tiles are pixmaps, one per picture item (None for paths, text and
 /// undecodable bitmaps). Fills that share a tile share its pixmap. `averages` holds each pattern
-/// fill's tile average color (transparent for other items), computed once a tile.
+/// fill's tile average color (transparent for other items), computed once a tile. `placed` keeps the
+/// items as last placed (see [`Vector::placed`]).
 pub(crate) struct Vector {
     pic: Picture,
     pixmaps: Vec<Option<Arc<Pixmap>>>,
     averages: Vec<[u8; 4]>,
+    placed: Mutex<Option<(PlacedKey, Arc<Vec<PlacedItem>>)>>,
 }
 
+/// The frame (page points) and crop a picture was placed for, by their bits.
+type PlacedKey = ([u64; 4], [u32; 4]);
+
 impl Vector {
-    /// Approximate memory held: pixels (a tile shared by several fills once), path segments and the
-    /// per-item bookkeeping.
+    /// Approximate memory held: pixels (a tile shared by several fills once), path segments, the
+    /// per-item bookkeeping and the placed items kept for drawing.
     pub(crate) fn bytes(&self) -> usize {
         let mut seen: HashSet<*const Pixmap> = HashSet::new();
         let px: usize = self.pixmaps.iter().flatten().filter(|p| seen.insert(Arc::as_ptr(p))).map(|p| bitmap_bytes(p)).sum();
-        px.saturating_add(self.averages.capacity() * 4).saturating_add(geometry_bytes(&self.pic))
+        px.saturating_add(self.averages.capacity() * 4).saturating_add(geometry_bytes(&self.pic)).saturating_add(placed_bytes(&self.pic))
     }
+
+    /// The items placed into `r` (page points) with `crop`. A picture keeps its last placement, so a
+    /// page drawn again with the picture in the same frame (an edit elsewhere on the page, another
+    /// zoom, the next tile of a zoomed-in page) reuses it instead of rebuilding every path.
+    pub(crate) fn placed(&self, r: &kurbo::Rect, crop: &[f32; 4]) -> Arc<Vec<PlacedItem>> {
+        let key = ([r.x0.to_bits(), r.y0.to_bits(), r.x1.to_bits(), r.y1.to_bits()], crop.map(f32::to_bits));
+        let kept = lock(&self.placed).as_ref().filter(|(k, _)| *k == key).map(|(_, items)| Arc::clone(items));
+        if let Some(items) = kept {
+            return items;
+        }
+        let items = Arc::new(self.pic.place(*r, wordcraft_layout::crop_sides(*crop)));
+        *lock(&self.placed) = Some((key, Arc::clone(&items)));
+        items
+    }
+}
+
+/// Approximate memory of a picture's placed items (kept by [`Vector::placed`]): one placed item per
+/// item, each path and pattern segment as a path element, and each clip path once.
+pub(crate) fn placed_bytes(pic: &Picture) -> usize {
+    let el = std::mem::size_of::<kurbo::PathEl>();
+    let mut clip_paths: HashSet<*const ClipPath> = HashSet::new();
+    let mut total = 0usize;
+    for it in &pic.items {
+        let (segs, clips): (usize, &[Arc<ClipPath>]) = match it {
+            Item::Path { segs, clips, .. } | Item::Pattern { segs, clips, .. } => (segs.len(), clips),
+            Item::Bitmap { clips, .. } => (0, clips),
+            Item::Text(t) => (0, &t.clips),
+        };
+        let clip_els: usize = clips.iter().filter(|c| clip_paths.insert(Arc::as_ptr(c))).map(|c| c.segs.len()).sum();
+        total = total.saturating_add(std::mem::size_of::<PlacedItem>()).saturating_add(segs.saturating_add(clip_els).saturating_mul(el));
+    }
+    total
 }
 
 /// Memory held by one decoded bitmap: its pixels plus the pixmap and its `Arc` header.
@@ -321,9 +358,9 @@ pub(crate) fn build_vector(bytes: &[u8]) -> Option<Vector> {
             averages.push([0; 4]);
         }
     }
-    let bitmaps = fit_cache(bitmaps, geometry_bytes(&pic).saturating_add(tile_bytes));
+    let bitmaps = fit_cache(bitmaps, geometry_bytes(&pic).saturating_add(placed_bytes(&pic)).saturating_add(tile_bytes));
     let pixmaps = bitmaps.into_iter().zip(patterns).map(|(b, t)| b.map(Arc::new).or(t)).collect();
-    Some(Vector { pic, pixmaps, averages })
+    Some(Vector { pic, pixmaps, averages, placed: Mutex::new(None) })
 }
 
 /// The bitmaps of a metafile at a size its whole picture is kept in the cache. When geometry and
@@ -381,22 +418,22 @@ pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, 
     }
     ctx.push_clip_layer(&r.to_path(0.1));
     let pixel = device_pixel(view);
-    for it in v.pic.place(*r, wordcraft_layout::crop_sides(*crop)) {
+    for it in v.placed(r, crop).iter() {
         match it {
-            PlacedItem::Path { path, fill, stroke, line, even_odd, region, clips } => clipped(ctx, region.as_deref(), &clips, |ctx| {
+            PlacedItem::Path { path, fill, stroke, line, even_odd, region, clips } => clipped(ctx, region.as_deref(), clips, |ctx| {
                 if let Some(f) = fill {
-                    ctx.set_paint(rgba_color(f));
-                    ctx.set_fill_rule(if even_odd { peniko::Fill::EvenOdd } else { peniko::Fill::NonZero });
-                    ctx.fill_path(&path);
+                    ctx.set_paint(rgba_color(*f));
+                    ctx.set_fill_rule(if *even_odd { peniko::Fill::EvenOdd } else { peniko::Fill::NonZero });
+                    ctx.fill_path(path);
                 }
                 if let Some((s, w)) = stroke {
-                    ctx.set_paint(rgba_color(s));
-                    ctx.set_stroke(pen(w, pixel, &line, &path));
-                    ctx.stroke_path(&path);
+                    ctx.set_paint(rgba_color(*s));
+                    ctx.set_stroke(pen(*w, pixel, line, path));
+                    ctx.stroke_path(path);
                 }
             }),
-            PlacedItem::Bitmap { index, rect, transform, region, clips } => clipped(ctx, region.as_deref(), &clips, |ctx| {
-                let Some(Some(pm)) = v.pixmaps.get(index) else { return };
+            PlacedItem::Bitmap { index, rect, transform, region, clips } => clipped(ctx, region.as_deref(), clips, |ctx| {
+                let Some(Some(pm)) = v.pixmaps.get(*index) else { return };
                 let (pw, ph) = (pm.width().max(1) as f64, pm.height().max(1) as f64);
                 ctx.set_paint(vello_cpu::Image {
                     image: vello_cpu::ImageSource::Pixmap(pm.clone()),
@@ -406,24 +443,24 @@ pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, 
                 // Upright and not mirrored: the bitmap fills `rect`.
                 if c[1] == 0.0 && c[2] == 0.0 && c[0] > 0.0 && c[3] > 0.0 {
                     ctx.set_paint_transform(Affine::translate((rect.x0, rect.y0)) * Affine::scale_non_uniform(rect.width() / pw, rect.height() / ph));
-                    ctx.fill_rect(&rect);
+                    ctx.fill_rect(rect);
                 } else {
                     // A turned, skewed or mirrored bitmap: `transform` maps the unit square onto its place.
-                    ctx.set_paint_transform(transform * Affine::scale_non_uniform(1.0 / pw, 1.0 / ph));
-                    ctx.fill_path(&(transform * kurbo::Rect::new(0.0, 0.0, 1.0, 1.0).to_path(0.1)));
+                    ctx.set_paint_transform(*transform * Affine::scale_non_uniform(1.0 / pw, 1.0 / ph));
+                    ctx.fill_path(&(*transform * kurbo::Rect::new(0.0, 0.0, 1.0, 1.0).to_path(0.1)));
                 }
                 ctx.reset_paint_transform();
             }),
-            PlacedItem::Pattern { index, path, even_odd, tile, region, clips } => clipped(ctx, region.as_deref(), &clips, |ctx| {
-                let Some(Item::Pattern { tile: t, .. }) = v.pic.items.get(index) else { return };
-                ctx.set_fill_rule(if even_odd { peniko::Fill::EvenOdd } else { peniko::Fill::NonZero });
+            PlacedItem::Pattern { index, path, even_odd, tile, region, clips } => clipped(ctx, region.as_deref(), clips, |ctx| {
+                let Some(Item::Pattern { tile: t, .. }) = v.pic.items.get(*index) else { return };
+                ctx.set_fill_rule(if *even_odd { peniko::Fill::EvenOdd } else { peniko::Fill::NonZero });
                 // `tile` maps one tile pixel to page points: the tile's sides are its columns and
                 // its rows under that, in device pixels. The tile is drawn when either side is at
                 // least `MIN_TILE_PX`.
-                let c = (view * tile).as_coeffs();
+                let c = (view * *tile).as_coeffs();
                 let across = c[0].hypot(c[1]) * f64::from(t.width);
                 let down = c[2].hypot(c[3]) * f64::from(t.height);
-                match v.pixmaps.get(index) {
+                match v.pixmaps.get(*index) {
                     Some(Some(pm)) if across.max(down) >= MIN_TILE_PX => {
                         ctx.set_paint(vello_cpu::Image {
                             image: vello_cpu::ImageSource::Pixmap(pm.clone()),
@@ -434,23 +471,23 @@ pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, 
                                 alpha: 1.0,
                             },
                         });
-                        ctx.set_paint_transform(tile);
-                        ctx.fill_path(&path);
+                        ctx.set_paint_transform(*tile);
+                        ctx.fill_path(path);
                         ctx.reset_paint_transform();
                     }
                     _ => {
-                        ctx.set_paint(rgba_color(v.averages.get(index).copied().unwrap_or([0; 4])));
-                        ctx.fill_path(&path);
+                        ctx.set_paint(rgba_color(v.averages.get(*index).copied().unwrap_or([0; 4])));
+                        ctx.fill_path(path);
                     }
                 }
             }),
             PlacedItem::Text { index, transform, clip, region, clips } => {
-                clipped(ctx, region.as_deref(), &clips, |ctx| {
-                    let Some(Item::Text(t)) = v.pic.items.get(index) else { return };
+                clipped(ctx, region.as_deref(), clips, |ctx| {
+                    let Some(Item::Text(t)) = v.pic.items.get(*index) else { return };
                     if let Some(c) = clip {
                         ctx.push_clip_layer(&c.to_path(0.1));
                     }
-                    draw_vector_text(ctx, t, view * transform);
+                    draw_vector_text(ctx, t, view * *transform);
                     ctx.set_transform(view);
                     if clip.is_some() {
                         ctx.pop_layer();
