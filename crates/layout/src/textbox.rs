@@ -43,6 +43,17 @@ impl Chains {
             }
         }
     }
+
+    /// The chains whose text is split over their boxes so far.
+    pub(crate) fn flow_keys(&self) -> std::collections::HashSet<usize> {
+        self.flows.keys().copied().collect()
+    }
+
+    /// Forget the chains split since `keys` was taken (their layout was thrown away), so laying
+    /// them out again counts their list numbers and equations again.
+    pub(crate) fn forget_flows_since(&mut self, keys: &std::collections::HashSet<usize>) {
+        self.flows.retain(|ci, _| keys.contains(ci));
+    }
 }
 
 /// The story text box `id` shows: the first box's, for a box linked from another.
