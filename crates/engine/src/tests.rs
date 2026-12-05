@@ -8446,10 +8446,21 @@ fn styles_modify_rejects_unknown_para_and_chr_fields() {
     let err = s.run("styles.modify", &json!({"style": "Heading1", "chr": {"unknownKey": true}})).unwrap_err();
     assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error, got {err:?}");
 
-    s.run("styles.modify", &json!({"style": "Heading1", "para": {"spaceBefore": 123.0, "pageBreakBefore": true}})).unwrap();
+    // #9291: unknown keys inside nested structs (such as Borders / Border) are rejected too.
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"Top": {"width": 1.0}}}})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Borders key, got {err:?}");
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"top": {"bogus": 1.0}}}})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Border key, got {err:?}");
+
+    s.run(
+        "styles.modify",
+        &json!({"style": "Heading1", "para": {"spaceBefore": 123.0, "pageBreakBefore": true, "borders": {"top": {"width": 1.5, "style": "single"}}}}),
+    )
+    .unwrap();
     let h1 = s.doc.styles.get("Heading1").unwrap();
     assert_eq!(h1.para.space_before, Some(123.0));
     assert_eq!(h1.para.page_break_before, Some(true));
+    assert!(h1.para.borders.as_ref().and_then(|b| b.top).is_some_and(|t| (t.width - 1.5).abs() < 0.01));
 }
 
 /// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
