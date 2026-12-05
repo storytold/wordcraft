@@ -15982,6 +15982,28 @@ fn replace_all_replaces_in_every_story() {
     assert!(story_text(&t, StoryRef::Part(ids[0])).contains("Jane"));
 }
 
+/// #9063: With Track Changes on, Replace All must not leave the caret in another story (e.g. a
+/// header or footnote) when the caret's original story had no match.
+#[test]
+fn replace_all_with_track_changes_keeps_caret_when_original_story_has_no_match() {
+    use wordcraft_doc::StoryRef;
+    let mut t = s();
+    run(&mut t, "document.setText", json!({"text": "Main text only."}));
+    let header_id = run(&mut t, "insert.header", json!({"text": "Header: [NAME]"}))["story"].as_u64().unwrap() as u32;
+    t.sel = crate::session::Selection::caret(Pos::body(0, 0));
+    let before = t.sel.clone();
+    assert_eq!(before.focus.story, StoryRef::Body);
+
+    run(&mut t, "review.trackChanges", json!({"enabled": true}));
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 1, "{r}");
+    assert_eq!(t.sel, before);
+    assert!(!t.in_header_footer());
+    assert!(
+        t.doc.para_at(&wordcraft_doc::Pos::new(StoryRef::Part(header_id), wordcraft_doc::Path::top(0), 0)).is_some_and(|p| p.text.contains("Jane"))
+    );
+}
+
 /// #9064: Replace All skips stories nothing shows any more (a removed header, a footnote whose
 /// reference was deleted without tracking) and does not count them.
 #[test]
