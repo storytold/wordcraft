@@ -1,7 +1,7 @@
 use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, unalign};
 use super::group::{add_object, group, ungroup};
 use super::picture::{
-    adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
+    PictureBorder, adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
 };
 use super::select::{
     all_objects, alt_text, can_group, edit_obj, has_any_movable, has_any_shape, has_floating, has_group, has_movable, has_object, has_picture,
@@ -122,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             each_picture(s, |s| {
                 // One effect at a time, as in Word: a second one replaces the first (#2052).
                 let e = p::str(v, "effect").unwrap_or("blur").to_string();
-                relook(s, move |l| l.effect = (e != "none").then_some(e))
+                relook(s, move |l, _| l.effect = (e != "none").then_some(e))
             })
         })
         .params(r#"{"effect": "blur|sharpen|invert|posterize|pixelate|none"} (replaces the picture's effect)"#)
@@ -203,7 +203,7 @@ pub fn specs() -> Vec<CommandSpec> {
             each_picture(s, |s| {
                 // A style replaces the picture's style and border, as Word's gallery does (#2052).
                 let style = p::str(v, "style").unwrap_or("simpleFrame").to_string();
-                relook(s, move |l| {
+                relook(s, move |l, _| {
                     l.style = Some(style);
                     l.border = None;
                 })
@@ -212,9 +212,9 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"style": "simpleFrame|thickFrame|rounded|softEdge|shadow"} (replaces the picture's style and border)"#)
         .when(has_picture),
         CommandSpec::new("picture.border", "Picture Border", "Picture Format › Picture Styles", |s, v| {
-            // The colour and the width are each left as they are unless the params name them, so a
-            // colour pick keeps the picture's weight and a width pick keeps its colour. A null
-            // colour removes the border, as `shape.outline` does (#9231).
+            // The colour, the weight and the dash are each left as they are unless the params name
+            // them, so a colour pick keeps the picture's weight and a weight pick keeps its
+            // colour. A null colour removes the border, as `shape.outline` does (#9231).
             let color = match v.get("color") {
                 None => None,
                 Some(serde_json::Value::Null) => Some(None),
@@ -225,26 +225,50 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(Some(hex))
                 }
             };
+            // The width in the bitmap's own pixels, the older unit; the weight in points is what
+            // Word's Weight list gives.
             let width = p::u64(v, "width").map(|w| w.clamp(1, 200) as u32);
+            let weight = p::f32(v, "weight").map(|w| w.clamp(0.25, 72.0));
+            let dash = match v.get("dash") {
+                None => None,
+                Some(val) => {
+                    let d = val.as_str().ok_or_else(|| {
+                        CmdError::Params(
+                            "`dash`: \"solid|dot|dash|lgDash|dashDot|lgDashDot|lgDashDotDot|sysDash|sysDot|sysDashDot|sysDashDotDot\""
+                                .into(),
+                        )
+                    })?;
+                    let parsed = wordcraft_doc::line_dash::LineDash::from_ooxml(d);
+                    if parsed.is_solid() && d != "solid" {
+                        return Err(CmdError::Params(format!("unknown dash `{d}`")));
+                    }
+                    Some(parsed)
+                }
+            };
             each_picture(s, |s| {
+                let dash = dash.clone();
                 // Replaces the picture's border, keeping its style (#2052).
-                relook(s, move |l| match (color, width) {
+                relook(s, move |l, m| match color {
                     // No Outline: the picture keeps its style and loses its border.
-                    (Some(None), _) => l.border = None,
-                    (Some(Some(c)), w) => {
-                        let w = w.unwrap_or_else(|| l.border.map_or(4, |b| b.1));
-                        l.border = Some((c, w));
+                    Some(None) => l.border = None,
+                    color => {
+                        let b = l.border.clone().unwrap_or(PictureBorder {
+                            color: Rgb::BLACK,
+                            weight: m.weight_of(4),
+                            dash: wordcraft_doc::line_dash::LineDash::Solid,
+                        });
+                        // A width in the bitmap's pixels is the weight that thick on the page.
+                        let weight = weight.or_else(|| width.map(|px| m.weight_of(px)));
+                        l.border = Some(PictureBorder {
+                            color: color.flatten().unwrap_or(b.color),
+                            weight: weight.unwrap_or(b.weight),
+                            dash: dash.clone().unwrap_or(b.dash),
+                        });
                     }
-                    (None, Some(w)) => {
-                        let c = l.border.map_or(Rgb::BLACK, |b| b.0);
-                        l.border = Some((c, w));
-                    }
-                    // Neither: the border stays as it is.
-                    (None, None) => {}
                 })
             })
         })
-        .params(r#"{"color"?: "RRGGBB" | null, "width"?: px} (sets the picture's border colour, or removes the border with a null colour; a colour keeps the width, a width keeps the colour)"#)
+        .params(r#"{"color"?: "RRGGBB" | null, "weight"?: pt, "dash"?: "solid|dot|dash|lgDash|dashDot|lgDashDot|lgDashDotDot|sysDash|sysDot|sysDashDot|sysDashDotDot", "width"?: px} (sets the picture's border; a null colour removes it, and each part that is not named keeps the one it has)"#)
         .when(has_picture),
         CommandSpec::new("arrange.rotate", "Rotate", "Layout › Arrange", |s, v| {
             // Turns and flips are the object's angle and mirroring (DrawingML `a:xfrm`): the

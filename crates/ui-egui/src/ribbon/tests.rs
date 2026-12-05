@@ -607,6 +607,28 @@ fn picture_border_offers_the_standard_colors_and_closes_after_a_pick() {
     assert!(h.query_by_label_contains("No Outline").is_none(), "the drop-down closes after the pick");
 }
 
+/// #9231: Picture Format › Border › Weight offers Word's weights in points and › Dashes the
+/// dash patterns; a pick sets the picture's border weight or dash and leaves the other alone.
+#[test]
+fn picture_border_offers_the_weight_and_dash_lists() {
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("insert.picture", json!({"data": png_data()})).unwrap();
+    let mut h = tab_harness(a, "Picture Format");
+    let border = |h: &Harness| wordcraft_engine::cmd::objects::selected_border(&h.state().session);
+    click_button(&mut h, "Border");
+    click_row(&mut h, "Weight");
+    click_row(&mut h, "3 pt");
+    let after = border(&h).expect("a border");
+    assert_eq!(after.weight, 3.0, "the weight that was picked");
+    // The dash list keeps the weight the weight list set.
+    click_button(&mut h, "Border");
+    click_row(&mut h, "Dashes");
+    click_row(&mut h, "Dash Dot");
+    let after = border(&h).expect("a border");
+    assert_eq!(after.weight, 3.0, "the dash keeps the weight");
+    assert!(!after.dash.is_solid(), "the dash that was picked");
+}
+
 /// #4196: Shape Format › Size shows the interface unit, in every unit, and takes a size typed in
 /// any unit once typed (Enter, Tab), each side on its own, as one undo step; Esc throws it away.
 /// A field focused and left without typing changes nothing, in Picture Format too, where the

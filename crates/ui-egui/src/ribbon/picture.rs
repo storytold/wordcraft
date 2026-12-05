@@ -4,14 +4,14 @@ use craft::ui::buttons::{Arrangement, Button, ToggleButton};
 use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Divider, Text};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::menu::MenuItem;
+use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
 
 use super::arrange::{align_menu, group_menu, rotate_menu, rotation_field, wrap_menu};
-use super::common::{menu_button, size_field};
+use super::common::{menu_button, size_field, weight_menu};
 use super::shape::alt_text_group;
 use super::{WordApp, json};
 use crate::colors::Target;
@@ -96,9 +96,20 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             let pick = crate::colors::palette_with_standard(ui, app, Target::cmd("picture.border"));
             crate::colors::close_after(&pick, cx);
             Divider::horizontal().show(ui);
-            for (l, w) in [("Thin", 2), ("Medium", 4), ("Thick", 8)] {
-                MenuItem::command(CommandRef::with_params("picture.border", json!({"width": w}))).label(tl!(l)).show(ui);
-            }
+            // Word's list: the weight in points and the dash pattern (#9231).
+            let current = wordcraft_engine::cmd::objects::selected_border(&app.session);
+            Menu::submenu_row(ui, tl!("Weight"), |ui, _| {
+                weight_menu(ui, app, "picture.border", current.as_ref().map(|b| b.weight), |w| json!({"weight": w}));
+            });
+            Menu::submenu_row(ui, tl!("Dashes"), |ui, _| {
+                let dash = current.as_ref().and_then(|b| b.dash.ooxml());
+                for (label, name) in super::common::DASHES {
+                    MenuItem::command(CommandRef::with_params("picture.border", json!({"dash": name})))
+                        .label(tl!(label).to_string())
+                        .check(dash == Some(name))
+                        .show(ui);
+                }
+            });
         });
     });
     alt_text_group(row);

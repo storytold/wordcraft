@@ -454,31 +454,40 @@ fn picture_border_applies_to_every_selected_picture() {
     assert_eq!(media(&s), [false, false]);
 }
 
-/// #9231: Picture Border takes a colour, which keeps the picture's border width, and a null
+/// The border of the selected picture, as the look has it.
+fn picture_border(s: &Session) -> Option<PictureBorder> {
+    let (_, o) = selected(s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    s.picture_looks.get(&media).and_then(|l| l.border.clone())
+}
+
+/// The bitmap the selected picture shows now.
+fn picture_bitmap(s: &Session) -> image::RgbaImage {
+    let (_, o) = selected(s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8()
+}
+
+/// #9231: Picture Border takes a colour, which keeps the picture's border weight, and a null
 /// colour, which takes the border away.
 #[test]
-fn picture_border_colour_keeps_the_width_and_null_removes_the_border() {
+fn picture_border_colour_keeps_the_weight_and_null_removes_the_border() {
     let data = super::super::insert::base64_encode(&png(20, 10));
     let mut s = Session::new(wordcraft_doc::Document::new());
     s.run("insert.picture", &json!({"data": data})).unwrap();
     s.run("picture.border", &json!({"width": 6})).unwrap();
-    let border = |s: &Session| {
-        let (_, o) = selected(s).unwrap();
-        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
-        s.picture_looks.get(&media).and_then(|l| l.border)
-    };
-    assert_eq!(border(&s), Some((Rgb::BLACK, 6)), "a border of the default colour");
+    let before = picture_border(&s).expect("a border");
+    assert_eq!(before.color, Rgb::BLACK, "a border of the default colour");
     s.run("picture.border", &json!({"color": "FF0000"})).unwrap();
-    assert_eq!(border(&s), Some((Rgb(255, 0, 0), 6)), "the colour keeps the width");
+    let after = picture_border(&s).expect("a border");
+    assert_eq!(after.color, Rgb(255, 0, 0), "the colour that was picked");
+    assert_eq!(after.weight, before.weight, "the colour keeps the weight");
     // The band drawn around the picture is the colour that was picked.
-    let (_, o) = selected(&s).unwrap();
-    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
-    let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8();
-    assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255], "the band's corner is the border colour");
+    assert_eq!(picture_bitmap(&s).get_pixel(0, 0).0, [255, 0, 0, 255], "the band's corner is the border colour");
     s.run("picture.border", &json!({"color": null})).unwrap();
-    assert_eq!(border(&s), None, "No Outline takes the border away");
+    assert!(picture_border(&s).is_none(), "No Outline takes the border away");
     s.run("edit.undo", &json!({})).unwrap();
-    assert_eq!(border(&s), Some((Rgb(255, 0, 0), 6)), "one undo step brings the border back");
+    assert_eq!(picture_border(&s).map(|b| b.color), Some(Rgb(255, 0, 0)), "one undo step brings the border back");
 }
 
 /// #9231: a width pick keeps the picture's border colour.
@@ -488,10 +497,11 @@ fn picture_border_width_keeps_the_colour() {
     let mut s = Session::new(wordcraft_doc::Document::new());
     s.run("insert.picture", &json!({"data": data})).unwrap();
     s.run("picture.border", &json!({"color": "00FF00"})).unwrap();
+    let before = picture_border(&s).expect("a border");
     s.run("picture.border", &json!({"width": 3})).unwrap();
-    let (_, o) = selected(&s).unwrap();
-    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
-    assert_eq!(s.picture_looks.get(&media).and_then(|l| l.border), Some((Rgb(0, 255, 0), 3)), "the width keeps the colour");
+    let after = picture_border(&s).expect("a border");
+    assert_eq!(after.color, Rgb(0, 255, 0), "the width keeps the colour");
+    assert!(after.weight < before.weight, "the width made the border thinner: {} pt", after.weight);
 }
 
 /// #9231: a colour that is not a colour is refused, and the picture keeps its border.
@@ -501,11 +511,10 @@ fn picture_border_refuses_a_colour_it_cannot_read() {
     let mut s = Session::new(wordcraft_doc::Document::new());
     s.run("insert.picture", &json!({"data": data})).unwrap();
     s.run("picture.border", &json!({"width": 4})).unwrap();
+    let before = picture_border(&s).expect("a border");
     let e = s.run("picture.border", &json!({"color": "not a colour"})).unwrap_err().to_string();
     assert!(e.contains("RRGGBB"), "{e}");
-    let (_, o) = selected(&s).unwrap();
-    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
-    assert_eq!(s.picture_looks.get(&media).and_then(|l| l.border), Some((Rgb::BLACK, 4)), "the border is as it was");
+    assert_eq!(picture_border(&s), Some(before.clone()), "the border is as it was");
 }
 
 /// #9231: the colour drop-down reads the border colour of the selected pictures, and none when
@@ -520,6 +529,72 @@ fn the_selected_pictures_border_colour_is_read_for_the_colour_menu() {
     assert_eq!(selected_border_color(&s), Some(Rgb(0x12, 0x34, 0x56)), "the border's colour");
     s.run("picture.border", &json!({"color": null})).unwrap();
     assert_eq!(selected_border_color(&s), None, "No Outline: no colour to pick from");
+}
+
+/// #9231: a weight in points draws a band that thick on the page, whatever the picture's own
+/// resolution: the same weight on a picture twice as wide in pixels is the same on the page.
+#[test]
+fn picture_border_weight_is_the_same_on_the_page_at_any_resolution() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(20, 10))})).unwrap();
+    s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(40, 20))})).unwrap();
+    // Both pictures are the same size on the page; the second one has twice the pixels.
+    for index in 0..2 {
+        s.run("select.objects", &json!({"index": index})).unwrap();
+        s.run("picture.size", &json!({"width": 15.0, "height": 7.5, "lockAspect": false})).unwrap();
+        s.run("picture.border", &json!({"weight": 3.0})).unwrap();
+    }
+    // The band is drawn in the bitmap's pixels and shown at the picture's width on the page.
+    let thick = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, w, .. } = o else { panic!("a picture") };
+        let img = picture_bitmap(s);
+        let base = s.picture_looks.get(&media).expect("a look").base.clone();
+        let base_w = wordcraft_render::image_size(s.doc.media.get(&base).unwrap().as_slice()).unwrap().0;
+        let band = (img.width() - base_w) as f32 / 2.0;
+        band * w / img.width() as f32
+    };
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    let first = thick(&s);
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    let second = thick(&s);
+    assert!((first - 3.0).abs() < 0.5, "the band is {first} pt thick on the page");
+    assert!((first - second).abs() < 0.5, "the same weight on both pictures: {first} pt and {second} pt");
+}
+
+/// #9231: a dash pick draws the border in dashes, with the gaps left empty, and keeps the
+/// picture's border colour and weight.
+#[test]
+fn picture_border_dash_leaves_the_gaps_empty() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "weight": 2.0})).unwrap();
+    let before = picture_border(&s).expect("a border");
+    assert!(before.dash.is_solid(), "a border is solid until a dash is picked");
+    s.run("picture.border", &json!({"dash": "dash"})).unwrap();
+    let after = picture_border(&s).expect("a border");
+    assert_eq!(after.color, before.color, "the dash keeps the colour");
+    assert_eq!(after.weight, before.weight, "the dash keeps the weight");
+    assert!(!after.dash.is_solid(), "the dash is the one that was picked");
+    // The band along the top is painted in stretches, with gaps left empty.
+    let img = picture_bitmap(&s);
+    let band: Vec<u8> = (0..img.width()).map(|x| img.get_pixel(x, 0).0[3]).collect();
+    assert!(band.contains(&255), "the dashes are painted");
+    assert!(band.contains(&0), "the gaps are empty");
+}
+
+/// #9231: a dash the engine does not know is refused, and the picture keeps its border.
+#[test]
+fn picture_border_refuses_a_dash_it_cannot_read() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"weight": 2.0})).unwrap();
+    let before = picture_border(&s).expect("a border");
+    let e = s.run("picture.border", &json!({"dash": "zigzag"})).unwrap_err().to_string();
+    assert!(e.contains("unknown dash"), "{e}");
+    assert_eq!(picture_border(&s), Some(before.clone()), "the border is as it was");
 }
 
 /// #2019: Insert › Shapes adds each new shape beside the selected one, as Word draws it, so
