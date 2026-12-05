@@ -1096,6 +1096,50 @@ fn table_cell_size_fields_line_up_with_the_distribute_buttons() {
     );
 }
 
+#[test]
+fn the_width_box_for_a_merged_cell_commits_its_starting_column() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("file.options", json!({"units": "points"})).unwrap();
+    app.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    let table = |app: &WordApp| app.session.doc.body.iter().position(|block| block.as_table().is_some()).expect("inserted table");
+    let index = table(&app);
+    let grid = |app: &WordApp| app.session.doc.body[index].as_table().expect("inserted table").grid.clone();
+    let cell = |col| json!({"story": "body", "path": [index, 0, col, 0], "off": 0});
+    app.run("select.range", json!({"anchor": cell(0), "focus": cell(1)})).unwrap();
+    app.run("table.merge", json!({})).unwrap();
+
+    let mut h = tab_harness(app, "Table Layout");
+    let before = grid(h.state());
+    let undo = h.state().session.undo_depth();
+    let displayed = h.get_by_role_and_label(Role::SpinButton, "Width:").accesskit_node().numeric_value().expect("Width value");
+    assert!((displayed - f64::from(before[0])).abs() < 0.01, "the field shows the column it will edit");
+    h.get_by_role_and_label(Role::SpinButton, "Width:").click();
+    crate::test_harness::frames(&mut h, 2);
+    let focused = h.ctx.memory(|m| m.focused()).expect("Width took keyboard focus");
+    h.key_press(egui::Key::End);
+    h.key_press(egui::Key::Delete);
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!((grid(h.state()), h.state().session.undo_depth()), (before.clone(), undo), "Delete at the end changes nothing");
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    for digit in ["5", "0"] {
+        h.event(egui::Event::Text(digit.into()));
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!((grid(h.state()), h.state().session.undo_depth()), (before.clone(), undo), "typing changes only the draft");
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(focused), "Width keeps the keyboard while typing");
+    }
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let mut expected = before.clone();
+    expected[0] = 50.0;
+    assert_eq!((grid(h.state()), h.state().session.undo_depth()), (expected, undo + 1), "commit changes the starting column in one step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(grid(h.state()), before, "undo restores the width");
+}
+
 /// #4017: Home's small buttons, icon-only or labelled, are at least 24 points square: the least target size the
 /// accessibility standard asks for (WCAG 2.5.8).
 #[test]
