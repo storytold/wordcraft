@@ -8499,6 +8499,51 @@ fn styles_modify_checks_tagged_text_fill_fields_before_changing_the_style() {
     assert_eq!(fill(&s), TextFill::None);
 }
 
+#[test]
+fn styles_modify_checks_text_fills_in_positional_arguments() {
+    use wordcraft_doc::wordart::TextFill;
+
+    let chr_with = |text_effects: Value, positional: bool| {
+        if positional {
+            // CharProps puts textEffects after the first 30 optional fields.
+            let mut fields = vec![Value::Null; 30];
+            fields.push(text_effects);
+            Value::Array(fields)
+        } else {
+            json!({"textEffects": text_effects})
+        }
+    };
+    let mut s = s();
+    let stops = json!([{"pos": 0, "color": "112233"}, [100, "445566", 25]]);
+    for (positional_chr, positional_effects) in [(false, false), (false, true), (true, false), (true, true)] {
+        let effects = |fill: Value| if positional_effects { json!([fill]) } else { json!({"fill": fill}) };
+        let before = s.doc.styles.get("Heading1").unwrap().clone();
+        for fill in [
+            json!({"type": "solid", "color": "FF0000", "bogus": 1}),
+            json!({"type": "gradient", "stops": [{"pos": 0, "color": "112233", "bogus": 1}]}),
+            json!(["gradient", [{"pos": 0, "color": "112233", "bogus": 1}], 45]),
+        ] {
+            let chr = chr_with(effects(fill), positional_chr);
+            let params = json!({"style": "Heading1", "name": "Renamed", "para": {"spaceBefore": 123}, "chr": chr});
+            let err = s.run("styles.modify", &params).unwrap_err();
+            assert!(matches!(err, crate::CmdError::Params(ref detail) if detail.contains("unknown field") && detail.contains("bogus")), "{err:?}");
+            assert_eq!(s.doc.styles.get("Heading1"), Some(&before));
+        }
+        for fill in [json!({"type": "gradient", "stops": stops, "angle": 45}), json!(["gradient", stops, 45])] {
+            let chr = chr_with(effects(fill), positional_chr);
+            s.run("styles.modify", &json!({"style": "Heading1", "chr": chr})).unwrap();
+            let fill = s.doc.styles.get("Heading1").unwrap().chr.text_effects.as_ref().unwrap().fill.as_ref().unwrap();
+            assert!(matches!(fill, TextFill::Gradient { stops, angle } if *angle == 45.0 && stops.len() == 2 && stops[1].transparency == 25.0));
+        }
+    }
+
+    let before = s.doc.styles.get("Heading1").unwrap().clone();
+    let old = chr_with(json!([{"type": "solid", "color": "FF0000", "bogus": 1}]), true);
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "chr": {"fmtChange": {"rev": 0, "old": old}}})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(ref detail) if detail.contains("unknown field") && detail.contains("bogus")), "{err:?}");
+    assert_eq!(s.doc.styles.get("Heading1"), Some(&before));
+}
+
 /// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
 /// still reads the serialized forms, and rejects a bad colour without touching the style.
 #[test]
