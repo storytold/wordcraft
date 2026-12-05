@@ -19646,7 +19646,9 @@ fn header_margin_tracks_body_bottom() {
 fn header_margin_wrap_keeps_measured_header_height() {
     use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
     for wrap in [Wrap::BehindText, Wrap::Square] {
-        let mut doc = Document::from_text("Body");
+        let mut doc = Document::from_text("Body on page one\nBody on page two");
+        doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+        doc.settings.even_odd_headers = true;
         let s = &mut doc.last_section;
         s.margin_top = 20.0;
         s.margin_bottom = 20.0;
@@ -19662,18 +19664,63 @@ fn header_margin_wrap_keeps_measured_header_height() {
         hp.insert_object(0, rect_shape(pw, h, float), &Default::default()).unwrap();
         let header = doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
         doc.last_section.headers.default = Some(header);
+        doc.last_section.headers.even = Some(header);
         let footer = doc.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(boundary_header_para())]);
         doc.last_section.footers.default = Some(footer);
         let laid = lay(&doc);
-        let page = &laid.pages[0];
-        assert_eq!((page.body.y, page.body.bottom()), (86.0, ph - 86.0), "{wrap:?}: body {:?}", page.body);
-        let tops: Vec<f32> = page.header.iter().filter_map(|i| if let Placed::Lines { y, .. } = i { Some(*y) } else { None }).collect();
-        assert_eq!(tops, [36.0], "{wrap:?}: the header's lines stay where the body top was measured");
-        let expected = if wrap == Wrap::Square { ph - 20.0 - h } else { page.body.bottom() - h };
-        let rects = shapes(&page.header);
-        assert_eq!(rects.len(), 1);
-        assert!((rects[0].y - expected).abs() < 0.01, "{wrap:?}: {:?}, expected {expected}", rects[0]);
+        assert_eq!(laid.pages.len(), 2);
+        assert_eq!(laid.pages[1].hf_slot, crate::placed::HfSlot::Even);
+        for page in &laid.pages {
+            assert_eq!(page.header_story, Some(header));
+            assert_eq!((page.body.y, page.body.bottom()), (86.0, ph - 86.0), "{wrap:?}: body {:?}", page.body);
+            let tops: Vec<f32> = page.header.iter().filter_map(|i| if let Placed::Lines { y, .. } = i { Some(*y) } else { None }).collect();
+            assert_eq!(tops, [36.0], "{wrap:?}, page {}: header stays where its height was measured", page.number);
+            let expected = if wrap == Wrap::Square { ph - 20.0 - h } else { page.body.bottom() - h };
+            let rects = shapes(&page.header);
+            assert_eq!(rects.len(), 1);
+            assert!((rects[0].y - expected).abs() < 0.01, "{wrap:?}, page {}: {:?}, expected {expected}", page.number, rects[0]);
+        }
     }
+}
+
+/// #9386: an exact top margin lets the body overlap the header; the header keeps the
+/// margin-relative placement it had in the rendered frame.
+#[test]
+fn exact_top_margin_header_keeps_its_rendered_margin_frame() {
+    use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
+
+    let mut doc = Document::from_text("Body");
+    let s = &mut doc.last_section;
+    s.margin_top = -20.0;
+    s.margin_bottom = 20.0;
+    s.header = 36.0;
+    s.footer = 36.0;
+    let (pw, ph) = (s.page_w, s.page_h);
+    let h = ph - 136.0;
+    let mut hp = boundary_header_para();
+    let float = Float { wrap: Wrap::Square, h_rel: Anchor::Page, v_rel: Anchor::Margin, v_align: Some(FloatAlign::End), ..Default::default() };
+    hp.insert_object(0, rect_shape(pw, h, float), &Default::default()).unwrap();
+    let header = doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+    doc.last_section.headers.default = Some(header);
+    let footer = doc.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(boundary_header_para())]);
+    doc.last_section.footers.default = Some(footer);
+    let laid = lay(&doc);
+    let page = &laid.pages[0];
+    assert_eq!(page.header_story, Some(header));
+    assert_eq!((page.body.y, page.body.bottom()), (20.0, ph - 86.0), "the exact top margin reserves no header space");
+    let [shape] = shapes(&page.header).try_into().expect("the wrapping header shape");
+    let expected = page.body.bottom() - h;
+    assert!((shape.y - expected).abs() < 0.01, "{shape:?}, expected {expected}");
+    let header_bottom = page
+        .header
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Lines { y, para, l0, l1, .. } => crate::item_bottom(*y, para, *l0, *l1),
+            _ => None,
+        })
+        .reduce(f32::max)
+        .expect("drawn header text");
+    assert!(header_bottom > page.body.y, "the exact top margin allows overlap");
 }
 
 /// The header laid out again with the declared margins (above) counts its list labels from the
@@ -19711,8 +19758,8 @@ fn header_margin_wrap_retry_counts_labels_once() {
     assert_eq!(retried, labels(Wrap::BehindText), "the retried header counts like the one laid out once");
 }
 
-/// #9226: an even-page header is never measured for `page.body.y`, so it keeps its rendered
-/// margin-area layout instead of retrying with the declared margins.
+/// #9226: a distinct even-page header is not measured for `page.body.y`, so it keeps its
+/// rendered margin-area layout.
 #[test]
 fn even_page_header_does_not_retry_with_declared_margins() {
     use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
@@ -19741,7 +19788,13 @@ fn even_page_header_does_not_retry_with_declared_margins() {
         s.footers.default = Some(def_f);
         let laid = lay(&doc);
         assert!(laid.pages.len() >= 2);
-        shapes(&laid.pages[1].header)[0].y
+        let page = &laid.pages[1];
+        assert_eq!(page.header_story, Some(even_h));
+        assert_eq!(page.hf_slot, crate::placed::HfSlot::Even);
+        let rect = shapes(&page.header)[0];
+        let expected = page.body.bottom() - (ph - 136.0);
+        assert!((rect.y - expected).abs() < 0.01, "{wrap:?}: {rect:?}, expected {expected}");
+        rect.y
     };
     assert!((even_shape_y(Wrap::Square) - even_shape_y(Wrap::BehindText)).abs() < 0.01);
 }
