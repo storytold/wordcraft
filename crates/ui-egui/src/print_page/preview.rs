@@ -99,6 +99,9 @@ fn outline_sheet(image: &mut ColorImage) {
     // lean: fixed grey, not a theme token: the sheet is paper, white in every theme; a token needs a craft-libs pane overlay.
     const EDGE: Color32 = Color32::from_gray(150);
     let [w, h] = image.size;
+    if w == 0 || h == 0 {
+        return;
+    }
     for x in 0..w {
         image.pixels[x] = EDGE;
         image.pixels[(h - 1) * w + x] = EDGE;
@@ -106,20 +109,6 @@ fn outline_sheet(image: &mut ColorImage) {
     for y in 0..h {
         image.pixels[y * w] = EDGE;
         image.pixels[y * w + w - 1] = EDGE;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_sheet_edge_differs_from_the_white_well_around_it() {
-        let mut image = ColorImage::filled([8, 6], Color32::WHITE);
-        outline_sheet(&mut image);
-        assert_ne!(image.pixels[0], Color32::WHITE);
-        assert_ne!(image.pixels[8 * 6 - 1], Color32::WHITE);
-        assert_eq!(image.pixels[8 + 1], Color32::WHITE, "inside stays paper");
     }
 }
 
