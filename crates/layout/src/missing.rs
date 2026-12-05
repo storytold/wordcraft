@@ -400,12 +400,18 @@ struct Found {
     over: Option<Box<CodePointSet>>,
 }
 
-/// A metafile text run as drawn: its face, text, per-glyph ranges and glyph ids.
+/// A metafile text run as drawn, with one font reference per shaped span.
 struct MetaRun {
-    faces: Vec<wordcraft_fonts::FaceRef>,
+    spans: Vec<MetaSpan>,
     text: String,
     ranges: Vec<Range<usize>>,
     gids: Vec<u32>,
+}
+
+/// A font and its slice of the record-wide glyph ids and cluster ranges.
+struct MetaSpan {
+    face: wordcraft_fonts::FaceRef,
+    glyphs: Range<usize>,
 }
 
 impl Found {
@@ -418,8 +424,10 @@ impl Found {
         }
         let Some(runs) = self.metafiles.remove(key) else { return };
         for r in &runs {
-            for ((gid, range), face) in r.gids.iter().zip(&r.ranges).zip(&r.faces) {
-                self.run(face, std::iter::once(*gid), &r.text, std::slice::from_ref(range));
+            for span in &r.spans {
+                if let (Some(gids), Some(ranges)) = (r.gids.get(span.glyphs.clone()), r.ranges.get(span.glyphs.clone())) {
+                    self.run(&span.face, gids.iter().copied(), &r.text, ranges);
+                }
             }
         }
         self.metafiles.insert(key.to_string(), runs);
@@ -508,7 +516,16 @@ fn meta_runs(bytes: &[u8]) -> Vec<MetaRun> {
             gids: shaped.iter().map(|g| g.gid).collect(),
             text: t.text.clone(),
             ranges,
-            faces: run.glyphs().map(|(face, _)| face).collect(),
+            spans: run
+                .spans
+                .iter()
+                .scan(0usize, |start, span| {
+                    let end = start.saturating_add(span.glyphs.len());
+                    let cached = MetaSpan { face: span.face, glyphs: *start..end };
+                    *start = end;
+                    Some(cached)
+                })
+                .collect(),
         });
     }
     out

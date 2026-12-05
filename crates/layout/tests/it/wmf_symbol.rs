@@ -16,6 +16,34 @@ fn fixed_fonts() {
     assert!(FontDb::init_test_fonts(), "this integration process must initialize the pinned fonts first");
 }
 
+fn missing_after_placements(bytes: Vec<u8>, copies: usize) -> wordcraft_layout::MissingGlyphs {
+    let mut doc = Document::new();
+    let media = doc.add_media(bytes, "wmf");
+    doc.body.clear();
+    for _ in 0..copies {
+        let mut paragraph = wordcraft_doc::Paragraph::new();
+        paragraph
+            .insert_object(
+                0,
+                InlineObject::Image {
+                    media: media.clone(),
+                    w: 150.0,
+                    h: 50.0,
+                    alt: String::new(),
+                    float: Default::default(),
+                    crop: [0.0; 4],
+                    fx: Default::default(),
+                    ole: None,
+                },
+                &Default::default(),
+            )
+            .unwrap();
+        doc.body.push(wordcraft_doc::para_block(paragraph));
+    }
+    let laid = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
+    laid.missing_glyphs(&doc, &DisplayOptions::default(), None)
+}
+
 /// A runtime-only fixture derived from the bundled OFL Source Sans 3 font.
 /// Give the known Symbol alias its own raw-code glyph, distinct from its Unicode glyph.
 /// The format-12 cmap layout follows the public OpenType cmap specification.
@@ -220,32 +248,13 @@ fn a_named_symbol_faces_raw_glyph_survives_uncovered_and_unmapped_codes() {
             assert_eq!([right.cell[0], right.cell[2]], [-width, 0.0], "one background cell spans the whole record");
             t.h_align = craft_metafile::HAlign::Left;
         }
-        let mut doc = Document::new();
-        let media = doc.add_media(bytes, "wmf");
-        let mut paragraph = wordcraft_doc::Paragraph::new();
-        paragraph
-            .insert_object(
-                0,
-                InlineObject::Image {
-                    media,
-                    w: 150.0,
-                    h: 50.0,
-                    alt: String::new(),
-                    float: Default::default(),
-                    crop: [0.0; 4],
-                    fx: Default::default(),
-                    ole: None,
-                },
-                &Default::default(),
-            )
-            .unwrap();
-        doc.body = vec![wordcraft_doc::para_block(paragraph)];
-        let laid = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
-        assert_eq!(
-            laid.missing_glyphs(&doc, &DisplayOptions::default(), None).chars,
-            vec![('\u{F080}', 1)],
-            "the covered piece must pass strict preflight alongside the owned glyph"
-        );
+        for copies in [1, 3] {
+            assert_eq!(
+                missing_after_placements(bytes.clone(), copies).chars,
+                vec![('\u{F080}', copies as u64)],
+                "cached named and fallback spans must count the unknown code once per placement"
+            );
+        }
     }
 }
 
@@ -293,6 +302,12 @@ fn ordinary_wmf_text_keeps_its_decoded_characters_and_shaping() {
     let (face, actual) = single_face_run(&t);
     assert_eq!(actual, shape(&face, &t.text, &[], |c| c));
     assert!(actual.iter().all(|g| g.gid != 0));
+    assert!(missing_after_placements(wmf("Source Sans 3", 0, &[b'A', 0xE9], &[]), 3).chars.is_empty());
+    assert_eq!(
+        missing_after_placements(wmf("Source Sans 3", 2, &[0x80, 0x80], &[]), 3).chars,
+        vec![('\u{F080}', 6)],
+        "ordinary single-face cached records preserve repeated missing-character counts"
+    );
 }
 
 #[test]
