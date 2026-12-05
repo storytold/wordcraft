@@ -1,5 +1,7 @@
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../common/raw_zip.rs"]
+mod raw_zip;
 
 mod ambiguous_sources;
 mod entry_point_profiles;
@@ -14,5 +16,6 @@ mod round21_recording;
 mod round22;
 mod round23;
 mod selected_sources;
+mod settings_notes;
 mod validate;
 mod whole_surface;

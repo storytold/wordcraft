@@ -524,6 +524,9 @@ pub(crate) const NOTE_PR_LISTING: RuleSpec = RuleSpec { id: "NOTE-PR-LISTING", s
 /// rejecting such a listing; it is dead configuration, reported at the
 /// lowest grade.
 pub(crate) const NOTE_PR_DANGLING: RuleSpec = RuleSpec { id: "NOTE-PR-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
+/// `NOTE-PR-MISSING-PART`: settings lists a footnote or endnote and the owner reaches no notes
+/// part of that family. Word for Windows refused both shapes in control-gated batches 24–25 (#8262).
+pub(crate) const NOTE_PR_MISSING_PART: RuleSpec = RuleSpec { id: "NOTE-PR-MISSING-PART", severity: Severity::Error, evidence: Evidence::Observed };
 /// `STRUCT-DELTEXT`: a `w:t` inside `w:del`, or a `w:delText` outside one. Observed (web): lenient
 /// recovery, the text renders as a tracked deletion anyway, so Warning.
 pub(crate) const STRUCT_DELTEXT: RuleSpec = RuleSpec { id: "STRUCT-DELTEXT", severity: Severity::Warning, evidence: Evidence::Observed };
@@ -562,6 +565,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     MOVE_RANGE_COUNT,
     NOTE_PR_LISTING,
     NOTE_PR_DANGLING,
+    NOTE_PR_MISSING_PART,
     PROTECTION_PASSWORD,
     HEADERSOURCE_PRESENT,
     DML_COORDINATE,
@@ -1373,6 +1377,7 @@ struct PartFacts {
     exemptions: Observed<Vec<RelId>>,
     facts: scan::StoryFacts,
     listings: (Observed<Vec<(DecimalId, String)>>, Observed<Vec<(DecimalId, String)>>),
+    note_references: [Option<bool>; 2],
     special_notes: Observed<Vec<(String, DecimalId, bool, String)>>,
 }
 impl PartFacts {
@@ -1384,6 +1389,7 @@ impl PartFacts {
         note_role_known: bool,
         references_complete: bool,
         drawing_refs_complete: bool,
+        note_references: [Option<bool>; 2],
     ) -> Self {
         observation_contract! {
             rules: "-";
@@ -1408,6 +1414,7 @@ impl PartFacts {
             content: Observed::with_status(Vec::new(), syntax),
             exemptions: Observed::with_status(Vec::new(), syntax),
             listings: (Observed::with_status(Vec::new(), note_status), Observed::with_status(Vec::new(), note_status)),
+            note_references,
             special_notes: Observed::with_status(Vec::new(), note_status),
         }
     }
@@ -1660,7 +1667,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
         parts.insert(
             PartId::new(&e.name),
-            PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
+            PartFacts::new(
+                &e.name,
+                scanned.facts,
+                scanned.syntax_complete,
+                !role.conflicting(),
+                references_complete,
+                drawing_refs_complete,
+                scanned.note_references,
+            ),
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
@@ -2015,7 +2030,7 @@ fn retain_native_ink_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capp
 /// Word for the web loads them, but Word for Mac wedged on the same shape (batch Mac-2).
 fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
-        rules: "NOTE-PR-DANGLING,NOTE-PR-LISTING";
+        rules: "NOTE-PR-DANGLING,NOTE-PR-LISTING,NOTE-PR-MISSING-PART";
         collections: "field.endnote_defs*1,field.footnote_defs*1,field.note_listings*1,field.special_notes*1";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
@@ -2028,6 +2043,7 @@ fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 
     acc.ran("NOTE-PR-LISTING");
     acc.ran("NOTE-PR-DANGLING");
+    acc.ran("NOTE-PR-MISSING-PART");
     let owner_map = &xml.graph;
     let roles = story_roles(pkg);
     for (index, owner) in owner_scopes(pkg).iter().enumerate() {
@@ -2087,6 +2103,9 @@ fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             acc.note(format!("the footnotePr/endnotePr listings for {} could not be fully joined (ownership, declarations, or source facts were not fully examined)", owner.root().unwrap_or("the package")));
             acc.set_incomplete();
         }
+        if let Some(root) = owner.root() {
+            check_settings_note_parts(pkg, xml, root, acc);
+        }
         check_owner_note_pr(
             xml,
             owner_map,
@@ -2110,6 +2129,84 @@ fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     {
         acc.note("the footnotePr/endnotePr join skipped facts whose document ownership could not be established".to_string());
         acc.set_incomplete();
+    }
+}
+
+/// A settings reference requires an established notes part of the corresponding family.
+fn check_settings_note_parts(pkg: &Package, xml: &XmlScan, owner: &str, acc: &mut Acc) {
+    observation_contract! {
+        rules: "NOTE-PR-MISSING-PART";
+        collections: "field.incomplete*1,field.parts*1,field.rels*1";
+        scope: "one established owner's unique relationships and settings records; exact Transitional settings, footnotes and endnotes relationship types";
+        loss: "ambiguous archive identities or relationship targets; incomplete relationships, settings syntax or listing; skipped AlternateContent";
+        fallback: "require established absence of the corresponding notes part; retain references observed outside skipped content and report Incomplete for unestablished comparisons";
+        package_loss: "NOTE-PR-MISSING-PART";
+    }
+
+    let rels_name = rels_part_name(owner);
+    let source = package::unique_entry_by_name(pkg, &rels_name);
+    report_supporting_selection(&source, Some(owner), &rels_name, acc);
+    let Resolution::One(source) = source else { return };
+    let Some(rels) = pkg.rels.iter().find(|r| r.name == source.name && !r.incomplete && r.inventory_complete) else {
+        acc.note(format!("the settings notes check skipped {owner} because {rels_name} declarations were not fully established"));
+        acc.set_incomplete();
+        return;
+    };
+
+    let settings = settings_note_role(pkg, rels, "settings");
+    report_supporting_selection(&settings, Some(owner), "settings", acc);
+    let Resolution::One(settings) = settings else { return };
+    let Some(part) = xml.parts.get(&PartId::new(&settings.name)).filter(|_| xml_source_complete(xml, settings)) else {
+        acc.note(format!("the settings notes check could not establish the contents of {}", settings.name));
+        acc.set_incomplete();
+        return;
+    };
+    for (index, (note, kind)) in [("footnote", "footnotes"), ("endnote", "endnotes")].into_iter().enumerate() {
+        let selection = settings_note_role(pkg, rels, kind);
+        report_supporting_selection(&selection, Some(owner), kind, acc);
+        if !matches!(selection, Resolution::Absent) {
+            continue;
+        }
+        if !xml.listing_complete(&settings.name, index == 1) {
+            acc.note(format!("the {kind} references in {} could not be fully established", settings.name));
+            acc.set_incomplete();
+            continue;
+        }
+        match part.note_references[index] {
+            Some(true) => acc.add(
+                "NOTE-PR-MISSING-PART",
+                Some(settings.name.clone()),
+                format!("w:{note}Pr in {} contains a w:{note} reference, but {owner} has no related {kind} part", settings.name),
+            ),
+            Some(false) => (),
+            None => {
+                acc.note(format!(
+                    "the note references for {kind} in {} were not fully examined because mc:AlternateContent was skipped",
+                    settings.name
+                ));
+                acc.set_incomplete();
+            }
+        }
+    }
+}
+
+/// Select a standard role for NOTE-PR-MISSING-PART using complete owner relationships.
+fn settings_note_role<'a>(pkg: &'a Package, rels: &package::RelsPart, kind: &str) -> Resolution<&'a package::Entry> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1";
+        scope: "exact Transitional relationship type and unique archive target";
+        loss: "incomplete relationships or competing target identities";
+        fallback: "withhold when role absence is unestablished";
+        package_loss: "independent";
+    }
+
+    let target = owner_role_target(rels, |r| r.kind.rsplit_once('/') == Some((NS_R, kind)));
+    match target {
+        Resolution::One(name) => package::unique_entry_by_name(pkg, name),
+        Resolution::Absent => Resolution::discovered(None, !rels.incomplete && rels.inventory_complete),
+        Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
+        Resolution::Unknown(reason) => Resolution::Unknown(reason),
     }
 }
 
@@ -3256,7 +3353,7 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
 fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&'a package::Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,lookup.entry_by_name*1";
+        collections: "field.rels*1,lookup.entry_by_name*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -3267,9 +3364,34 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
     let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) else {
         return Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner)));
     };
+    match owner_role_target(rp, |r| r.role.kind() == Some(kind)) {
+        Resolution::One(name) => match entry_by_name(pkg, name) {
+            Resolution::One(entry) => Resolution::One(entry),
+            Resolution::Absent => Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner))),
+            Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
+            Resolution::Unknown(reason) => Resolution::Unknown(reason),
+        },
+        Resolution::Absent => Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner))),
+        Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
+        Resolution::Unknown(reason) => Resolution::Unknown(reason),
+    }
+}
+
+/// Collect matching internal targets, rejecting distinct targets for a singleton role.
+/// The caller must check the completeness of `rels` before relying on absence.
+fn owner_role_target(rels: &package::RelsPart, matches_role: impl Fn(&package::Rel) -> bool) -> Resolution<&str> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1,field.rels*1";
+        scope: "one owner's retained internal relationship targets matching the caller's role predicate";
+        loss: "relationship source may be incomplete; distinct targets compete";
+        fallback: "collect retained candidate names; absence requires independent source completeness";
+        package_loss: "independent";
+    }
+
     let mut target: Option<&str> = None;
-    for r in &rp.rels {
-        if r.external || r.role.kind() != Some(kind) {
+    for r in &rels.rels {
+        if r.external || !matches_role(r) {
             continue;
         }
         if let Some(t) = r.target_abs.as_deref() {
@@ -3279,15 +3401,7 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
             target = Some(t);
         }
     }
-    match target {
-        Some(name) => match entry_by_name(pkg, name) {
-            Resolution::One(entry) => Resolution::One(entry),
-            Resolution::Absent => Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner))),
-            Resolution::Unknown(reason) => Resolution::Unknown(reason),
-            Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
-        },
-        None => Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner))),
-    }
+    Resolution::discovered(target, !rels.incomplete)
 }
 
 /// Resolve a role without recording coverage, including the explicit no-owner fallback.
@@ -3302,6 +3416,12 @@ fn owner_rel_selection<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct
 /// official targets compete. The no-owner unique-content-type fallback remains separate: it
 /// serves lone-supporting-part fixtures and does not assert an owner relationship selection.
 fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &str, acc: &mut Acc) -> Resolution<&'a package::Entry> {
+    let selection = owner_rel_selection(pkg, owner, kind, ct);
+    report_supporting_selection(&selection, owner, kind, acc);
+    selection
+}
+
+fn report_supporting_selection<T>(selection: &Resolution<T>, owner: Option<&str>, kind: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
         collections: "field.coverage*1";
@@ -3311,7 +3431,6 @@ fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &s
         package_loss: "independent";
     }
 
-    let selection = owner_rel_selection(pkg, owner, kind, ct);
     let note = match selection {
         Resolution::One(_) | Resolution::Absent => None,
         Resolution::Ambiguous(reason) => {
@@ -3327,7 +3446,6 @@ fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &s
         }
         acc.set_incomplete();
     }
-    selection
 }
 
 /// Whether the source that would discover an owner's supporting part could not be read, so the

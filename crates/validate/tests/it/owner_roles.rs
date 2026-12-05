@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common::{CT_COMMENTS, CT_COMMENTS_EXT, CT_ENDNOTES, CT_FOOTNOTES, CT_HEADER, CT_SETTINGS, Doc, NS, rels_xml};
-use wordcraft_validate::{Report, Severity, Verdict, validate_bytes};
+use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
 
 fn rel(kind: &str, target: &str) -> String {
     format!(r#"<Relationship Id="{target}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
@@ -120,7 +120,35 @@ fn round9_notes_role_boundary_is_per_kind() {
                             "{report:?}"
                         );
                     }
-                    assert_eq!(report.verdict, if mode == "complete" { Verdict::Pass } else { Verdict::Incomplete }, "{report:?}");
+                    if !filled {
+                        // #8262: Established settings references need a matching notes part in
+                        // the document's own relationships. Orphan notes and unrelated relationship
+                        // damage do not change that evidence. The damage still appears in coverage.
+                        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+                        assert_eq!(findings(&report, "NOTE-PR-MISSING-PART"), 1, "{report:?}");
+                        let missing_part = format!("no related {note}s part");
+                        assert!(
+                            report.findings.iter().any(|f| f.rule == "NOTE-PR-MISSING-PART"
+                                && f.severity == Severity::Error
+                                && f.evidence == Evidence::Observed
+                                && f.part.as_deref() == Some("word/settings.xml")
+                                && f.message.contains(&missing_part)),
+                            "{report:?}"
+                        );
+                        let reasons: &[&str] = match mode {
+                            "encoding" => &["declarations could not be read", "unsupported encoding"],
+                            "malformed" => &["declarations were not fully examined"],
+                            _ => &[],
+                        };
+                        for &reason in reasons {
+                            assert!(
+                                report.coverage_notes.iter().any(|n| n.starts_with("word/_rels/unrelated.xml.rels ") && n.contains(reason)),
+                                "{report:?}"
+                            );
+                        }
+                    } else {
+                        assert_eq!(report.verdict, if mode == "complete" { Verdict::Pass } else { Verdict::Incomplete }, "{report:?}");
+                    }
                 }
             }
         }
