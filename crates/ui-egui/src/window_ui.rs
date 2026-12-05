@@ -156,12 +156,17 @@ impl WordApp {
             print_feedback_seen: _,
             print_gen: _,
             font_generation: _,
+            #[cfg(test)]
+                font_catalog: _,
             updates_rt: _,
             font_notice_seen: _,
             font_notices: _,
             packs_rt: _,
             // The control channel's screenshots and input go to the active window, whichever it is.
             control: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                agents: _,
+            pass_roots: _,
             capture_token: _,
             fallback_chooser: _,
             // The current command's origin, set and cleared around it.
@@ -174,6 +179,7 @@ impl WordApp {
             applied_editing: _,
             frame_ms: _,
             quit_requested: _,
+            quit_recheck: _,
             autosave: _,
             zotero: _,
             ctx: _,
@@ -186,6 +192,7 @@ impl WordApp {
             clipboard_published: _,
             // Per document: the shown document's, swapped with `parked` on a document switch.
             autosave_path: _,
+            autosave_choice: _,
             read_from: _,
             parked: _,
             // Per window.
@@ -249,6 +256,7 @@ impl WordApp {
             status_count: _,
             scroll_speed: _,
             touchpad_scroll_speed: _,
+            integrations: _,
             nav_pane: _,
             show_discord: _,
             author: _,

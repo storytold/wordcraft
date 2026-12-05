@@ -306,6 +306,7 @@ impl<'a> Shaped<'a> {
             big.font = f.clone();
             big.font_cs = f.clone();
             big.font_ea = Some(f.clone());
+            big.font_ea_theme = None;
         }
         let before = self.b.clusters.len();
         self.b.shape(first, 0, &Arc::new(big), None);
@@ -663,9 +664,9 @@ fn shown_text(cx: &Cx) -> Option<String> {
     Some(shown)
 }
 
-/// Each run's end byte and the installed East Asian font (`w:eastAsia`) it names, `None` when it
-/// names none or one that isn't installed. Empty when `wanted` is false or the text is ASCII, which
-/// has no East Asian characters to look the fonts up for.
+/// Each run's end byte and the installed East Asian font (`w:eastAsiaTheme` over `w:eastAsia`)
+/// it resolves to, `None` when none is resolved or it isn't installed. Empty when `wanted` is
+/// false or the text is ASCII, which has no East Asian characters to look the fonts up for.
 fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordcraft_fonts::FaceRef>)> {
     if !wanted || cx.p.text.is_ascii() {
         return Vec::new();
@@ -673,7 +674,7 @@ fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordc
     cx.p.run_ranges()
         .map(|(range, props)| {
             let rc = cx.res.char(props);
-            let face = rc.font_ea.as_deref().filter(|f| !f.trim().is_empty()).map(|f| wordcraft_fonts::word::resolve(f, rc.bold, rc.italic));
+            let face = super::chars::east_asian_font(cx.env.doc, &rc).map(|f| wordcraft_fonts::word::resolve(f, rc.bold, rc.italic));
             (range.end, face.filter(|r| !r.substituted).map(|r| r.face))
         })
         .collect()

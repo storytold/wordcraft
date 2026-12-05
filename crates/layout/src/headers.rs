@@ -40,8 +40,9 @@ pub(crate) fn section_side(start: SectionStart, restart: Option<u32>, last: u32,
 /// header and footer go on: the page where the section begins. A page's section is the one at its
 /// top, so a section that starts continuously part-way down `prev` has no first page of its own:
 /// Word shows the earlier section's header there and the section's default one from the next page
-/// on, also when its first paragraph begins on `prev` and runs over. `sections` as
-/// [`Document::sections`] gives them (each with its last block).
+/// on; the case where its first paragraph begins on `prev` and runs over is treated the same way
+/// (inferred, not measured separately in Word). `sections` as [`Document::sections`] gives them
+/// (each with its last block).
 pub(crate) fn begins_section(sections: &[(usize, &SectionProps)], prev: Option<&Page>, page: &Page) -> bool {
     if prev.is_some_and(|p| p.section == page.section) {
         return false;
@@ -217,7 +218,8 @@ pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
     let Some(part) = ctx.doc.parts.get(&id) else { return Vec::new() };
     let blocks = part.blocks.clone();
     let x = sect.margin_left + sect.gutter;
-    let frame = PageFrame { sect, margin_top: Some(page.body.y), origin: (x, sect.header), number: page.number, mirror: ctx.mirror };
+    let frame =
+        PageFrame { sect, margin_area: Some((page.body.y, page.body.bottom())), origin: (x, sect.header), number: page.number, mirror: ctx.mirror };
     let base = hf.defining_width(false, page.section, Some(id));
     let counters = std::mem::take(&mut ctx.counters);
     let boxes = std::mem::take(&mut ctx.boxes);
@@ -470,11 +472,37 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
             && let Some(part) = ctx.doc.parts.get(&id)
         {
             let blocks = part.blocks.clone();
-            let frame = PageFrame { sect, margin_top: Some(page.body.y), origin: (x, sect.header), number: page.number, mirror: ctx.mirror };
+            let frame = PageFrame {
+                sect,
+                margin_area: Some((page.body.y, page.body.bottom())),
+                origin: (x, sect.header),
+                number: page.number,
+                mirror: ctx.mirror,
+            };
             let base = hf.defining_width(false, page.section, hid);
-            let (mut items, behind, front) = with_pin(ctx, id, sect, page.number, frame.margin_top, |ctx| {
-                with_pct_base(ctx, base, |c| layout_box(c, BoxInput::other(StoryRef::Part(id), &blocks, w, 0, Some(frame))).items)
-            });
+            let lay_header = |ctx: &mut Ctx, frame: PageFrame| {
+                with_pin(ctx, id, sect, page.number, frame.margin_area, |ctx| {
+                    with_pct_base(ctx, base, |c| layout_box(c, BoxInput::other(StoryRef::Part(id), &blocks, w, 0, Some(frame))))
+                })
+            };
+            // List counters and equation numbers before the header, so a second layout counts
+            // from the same place and only the layout kept advances them.
+            let before = (ctx.counters.clone(), ctx.eq_count);
+            let (mut laid, mut behind, mut front) = lay_header(ctx, frame);
+            // The body top was measured with the declared margins (`body_top_for`). If the rendered
+            // area moves a wrapping Margin-anchored object into the header's text and the header
+            // grows past that body top, keep the measured layout: its text can't run into the body.
+            if sect.header + laid.height > page.body.y + 0.01 {
+                let rendered = (std::mem::replace(&mut ctx.counters, before.0), ctx.eq_count);
+                ctx.eq_count = before.1;
+                let measured = lay_header(ctx, PageFrame { margin_area: None, ..frame });
+                if measured.0.height < laid.height - 0.01 {
+                    (laid, behind, front) = measured;
+                } else {
+                    (ctx.counters, ctx.eq_count) = rendered;
+                }
+            }
+            let mut items = laid.items;
             for it in &mut items {
                 it.translate(x, sect.header);
             }
@@ -490,8 +518,8 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
             let (h, ..) = with_pin(ctx, id, sect, page.number, None, |ctx| {
                 with_pct_base(ctx, base, |c| layout_box(c, BoxInput::other(StoryRef::Part(id), &blocks, w, 0, None)).height)
             });
-            let frame = PageFrame { sect, margin_top: None, origin: (x, sect.page_h - sect.footer - h), number: page.number, mirror: ctx.mirror };
-            let (mut items, behind, front) = with_pin(ctx, id, sect, page.number, frame.margin_top, |ctx| {
+            let frame = PageFrame { sect, margin_area: None, origin: (x, sect.page_h - sect.footer - h), number: page.number, mirror: ctx.mirror };
+            let (mut items, behind, front) = with_pin(ctx, id, sect, page.number, frame.margin_area, |ctx| {
                 with_pct_base(ctx, base, |c| layout_box(c, BoxInput::other(StoryRef::Part(id), &blocks, w, 0, Some(frame))).items)
             });
             for it in &mut items {

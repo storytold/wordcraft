@@ -1,7 +1,7 @@
 use super::bidi::{Dir, bidi_levels, strong_rtl, visual_order};
 use super::chars::{
-    SegKey, caps_expands, context_digit_dirs, draws_something, is_khmer, is_mark, is_numeral_digit, ligature_features, lookup_family, remap_range,
-    reported_font_name, thai_run_face, upper_char,
+    SegKey, caps_expands, context_digit_dirs, draws_something, is_khmer, is_mark, is_numeral_digit, ligature_features, lookup_family,
+    lookup_script_family, remap_range, reported_font_name, thai_run_face, upper_char,
 };
 use super::grid::east_asian;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, ParaEnv, RubyLayout, StyleRun, SymbolRun};
@@ -155,11 +155,14 @@ impl<'a> Builder<'a> {
                 _ => wordcraft_fonts::FontDb::global().fallback_styled(dc, primary.id(), bold, italic).map(|f| FaceRef::of(&f)),
             };
             // A mark is set like the character it belongs to, as for `complex`: in small capitals at
-            // that character's size, so the two stay in one shaping run and its cluster is matched
-            // whole.
+            // that character's size, even when the run's font already draws the mark, so the two
+            // stay in one shaping run, can compose or position together, and match their cluster
+            // whole (#7865, #8571). Any other character: Small Caps draws lowercase letters, and
+            // the space and ideographic space, at the small-caps size, as Word does; a no-break
+            // space, digits and punctuation keep the full size (#7062).
             let small = match cur {
                 Some(k) if mark => k.small,
-                _ => rc.small_caps && !rc.caps && c.is_lowercase(),
+                _ => rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}'),
             };
             let key = SegKey { face, small, complex, rtl };
             match cur {
@@ -205,7 +208,9 @@ impl<'a> Builder<'a> {
                 return i;
             }
         }
-        let size = rc.draw_size() * if small { 0.8 } else { 1.0 };
+        // Small capitals are set at 80% of the size rounded to the half point, as Word does
+        // (16 pt → 13, 14 → 11, 12 → 9.5, #7062).
+        let size = if small { (rc.draw_size() * 0.8 * 2.0).round() / 2.0 } else { rc.draw_size() };
         // A symbol font that isn't installed, or is installed one em tall (Apple's Symbol), takes
         // the height Word gives it.
         let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r) {
@@ -221,7 +226,9 @@ impl<'a> Builder<'a> {
             }
             None => wordcraft_fonts::word::line_metrics(&face),
         };
-        let k = size as f64 / face.upem.max(1.0);
+        // A small-caps piece is drawn at 80% but measured for the line at the full size: a Small
+        // Caps line is as tall as without Small Caps, as in Word (#7063).
+        let k = rc.draw_size() as f64 / face.upem.max(1.0);
         // A fallback face (letters the requested font lacks) is emboldened or slanted when it has
         // no bold or italic of its own.
         let (synth_bold, synth_italic) = match face_override {
@@ -341,18 +348,20 @@ impl<'a> Builder<'a> {
         // A font isn't installed when it was substituted, or looked up as a missing roman font or
         // its font table alternate (#2702).
         let resolved_cs = rc_cs.as_ref().map(|r| {
-            let family = lookup_family(self.env.doc, &r.font);
+            let family = lookup_script_family(self.env.doc, &r.font);
             let resolved = wordcraft_fonts::word::resolve(family, r.bold, r.italic);
             (resolved.face, resolved.substituted || !family.eq_ignore_ascii_case(&r.font))
         });
         let primary_cs = resolved_cs.map(|(face, _)| face);
-        // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsia`) when
-        // it, or the font table alternate it is drawn in (#2702), is installed and has them.
-        let wanted_ea = rc.font_ea.as_deref().filter(|f| !f.eq_ignore_ascii_case(&rc.font) && text.chars().any(east_asian)).map(|f| {
-            let family = lookup_family(self.env.doc, f);
-            let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
-            (f, resolved, resolved.substituted || !family.eq_ignore_ascii_case(f))
-        });
+        // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsiaTheme`
+        // over `w:eastAsia`) when it, or the font table alternate it is drawn in (#2702), is
+        // installed and has them.
+        let wanted_ea =
+            super::chars::east_asian_font(self.env.doc, rc).filter(|f| !f.eq_ignore_ascii_case(&rc.font) && text.chars().any(east_asian)).map(|f| {
+                let family = lookup_script_family(self.env.doc, f);
+                let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
+                (f, resolved, resolved.substituted || !family.eq_ignore_ascii_case(f))
+            });
         let primary_ea = wanted_ea.filter(|(_, r, _)| !r.substituted).map(|(_, r, _)| r.face);
         // The levels by byte of `text`, from `lbase` on.
         let (levels, lbase): (&[u8], usize) = match dir {
@@ -416,7 +425,11 @@ impl<'a> Builder<'a> {
             };
             let rc = &rc;
             let small = key.small;
-            let si = self.style(rc, key.face, small);
+            // A complex-script segment the run's complex-script face covers is drawn in that face,
+            // looked up as a script font ([`lookup_script_family`]): `style` would look its font
+            // up as a run font, in Calibri or a core font, which have no Arabic or Hebrew.
+            let face = key.face.or(primary_cs.filter(|_| key.complex));
+            let si = self.style(rc, face, small);
             let Some(st) = self.styles.get(si as usize).cloned() else { continue };
             let upper = rc.caps || small;
             // All Caps and Small Caps draw a letter's full capital, which can be several
