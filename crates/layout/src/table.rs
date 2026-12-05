@@ -28,6 +28,23 @@ pub struct RowLayout {
     pub edge: f32,
     /// The row's cells: the items each one owns and where its content ends.
     pub cells: Vec<CellPart>,
+    /// What a vertical merge running over a page break adds to this row.
+    pub merge: MergeEdges,
+}
+
+/// Items of a row for vertical merges crossing a page break (#8872). Rows are laid out before
+/// they meet a page, so these are placed only when the row starts or ends one.
+#[derive(Default)]
+pub struct MergeEdges {
+    /// When the row is the first on a page: the continuing merge's fill and top border.
+    pub top: Vec<Placed>,
+    /// When the row is the last on a page: the closing bottom border of a merge running on.
+    pub end: Vec<Placed>,
+    /// `(x, w)` of each vertical merge in this row that continues onto the following row.
+    pub spans: Vec<(f32, f32)>,
+    /// `(x, w)` of each vertical merge that ends in this row: it too continues past the first part
+    /// of the row when the row is split.
+    pub ends: Vec<(f32, f32)>,
 }
 
 /// A cell of a [`RowLayout`].
@@ -336,8 +353,12 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 /// How far left of its offset (`w:tblpX`) a floating table placed by one has its edge. Before
 /// Word 2013 layout the first cell's text is at the offset, moved by the table's indent; from it
 /// the edge is, moved in by half its left border, the indent ignored (measured in Word for
-/// Windows). A right-to-left table (`w:bidiVisual`) has its left edge at the offset in every
-/// mode: Word moves it by neither a cell margin nor the indent nor a border (#8517).
+/// Windows). A right-to-left table (`w:bidiVisual`) is put with its left edge at the offset in
+/// every mode, because Word moves it by neither a cell margin nor the indent nor a border (#8517).
+/// That matches Word before Word 2013 layout. From it Word still puts the table slightly off the
+/// offset: 0.72 pt to the right with no `w:left` border at its start, and 0.36 pt to the left
+/// with a 2 pt `w:left` border on its second cell. No rule for this was found, so it isn't
+/// modelled (#8949).
 pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
     if t.props.bidi_visual {
         return 0.0;
@@ -899,6 +920,36 @@ fn grow_vertical_merges(rows: &[Vec<CellBox>], heights: &mut [f32]) {
     }
 }
 
+/// Remember the fill and background picture (or none) each restart cell gives its merge's continuation.
+fn note_restarts<'a>(
+    merge_fill: &mut std::collections::HashMap<usize, Rgb>,
+    merge_picture: &mut std::collections::HashMap<usize, &'a wordcraft_doc::props::CellPicture>,
+    table: &'a Table,
+    ri: usize,
+    cells: &[CellBox],
+) {
+    for (ci, c) in cells.iter().enumerate().filter(|(_, c)| c.vmerge == VMerge::Restart) {
+        match c.fill {
+            Some(f) => merge_fill.insert(c.g, f),
+            None => merge_fill.remove(&c.g),
+        };
+        match table.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()) {
+            Some(pic) => merge_picture.insert(c.g, pic),
+            None => merge_picture.remove(&c.g),
+        };
+    }
+}
+
+/// Append a cell's clipped background picture to `items` if it produces any placed images.
+fn push_cell_picture(items: &mut Vec<Placed>, pic: Option<&wordcraft_doc::props::CellPicture>, rect: Rect, story: StoryRef, path: &[u32]) {
+    if let Some(pic) = pic {
+        let images = cell_picture(pic, rect, story, path);
+        if !images.is_empty() {
+            items.push(Placed::Clip { rect, spin: wordcraft_geom::Spin::default(), items: images });
+        }
+    }
+}
+
 struct TableRows<'a> {
     story: StoryRef,
     table: &'a Table,
@@ -913,6 +964,17 @@ struct TableRows<'a> {
     total: f32,
     /// Only this row (and the room under its top for its merged cells), when set.
     only: Option<(usize, f32)>,
+}
+
+/// Total height of a vertical merge from row `ri` (starting at `rh`) through its continuing rows.
+fn cont_height(cont: &[Vec<usize>], heights: &[f32], ri: usize, g: usize, rh: f32) -> f32 {
+    let mut total = rh;
+    let mut k = ri + 1;
+    while cont.get(k).is_some_and(|v| v.contains(&g)) {
+        total += heights.get(k).copied().unwrap_or(0.0);
+        k += 1;
+    }
+    total
 }
 
 /// Place the laid-out cells of every row: vertical alignment, turned text, borders and the cell
@@ -938,25 +1000,23 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         .collect();
     // Second pass: place cells with their row height, fills and borders.
     let mut out = Vec::with_capacity(rows.len());
+    let mut merge_fill: std::collections::HashMap<usize, Rgb> = std::collections::HashMap::new();
+    let mut merge_picture: std::collections::HashMap<usize, &wordcraft_doc::props::CellPicture> = std::collections::HashMap::new();
     for (ri, cells) in rows.into_iter().enumerate() {
         if only.is_some_and(|(row, _)| row != ri) {
+            // The restart fills and background pictures of earlier rows still apply to the continuation of a merge.
+            note_restarts(&mut merge_fill, &mut merge_picture, t, ri, &cells);
             continue;
         }
         let rh = heights.get(ri).copied().unwrap_or(0.0);
         let exact = t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0));
         let mut items = Vec::new();
+        let mut merge = MergeEdges::default();
         let mut parts = Vec::with_capacity(cells.len());
         for (ci, c) in cells.into_iter().enumerate() {
             let first = items.len();
             // A restart cell spans several rows: its height is their sum.
-            let mut span_h = rh;
-            if c.vmerge == VMerge::Restart {
-                let mut k = ri + 1;
-                while cont.get(k).is_some_and(|v| v.contains(&c.g)) {
-                    span_h += heights.get(k).copied().unwrap_or(0.0);
-                    k += 1;
-                }
-            }
+            let span_h = if c.vmerge == VMerge::Restart { cont_height(&cont, &heights, ri, c.g, rh) } else { rh };
             let rect = Rect::new(c.x, 0.0, c.w, span_h);
             if c.vmerge != VMerge::Continue
                 && let Some(f) = c.fill
@@ -964,13 +1024,14 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 items.push(Placed::Fill { rect, color: f });
             }
             // Its background picture, over the shading and under the text, cut off at its edges.
-            if c.vmerge != VMerge::Continue
-                && let Some(pic) = t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref())
-            {
-                let images = cell_picture(pic, rect, story, path);
-                if !images.is_empty() {
-                    items.push(Placed::Clip { rect, spin: wordcraft_geom::Spin::default(), items: images });
-                }
+            if c.vmerge != VMerge::Continue {
+                push_cell_picture(
+                    &mut items,
+                    t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()),
+                    rect,
+                    story,
+                    path,
+                );
             }
             // Behind-text frames count towards vertical alignment even without inline content.
             // They do not increase the row's flow height.
@@ -1046,8 +1107,39 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 items.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
             }
             let last_of_merge = c.vmerge == VMerge::None || !cont.get(ri + 1).is_some_and(|v| v.contains(&c.g));
-            if last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
-                items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+            if c.vmerge == VMerge::Restart {
+                match c.fill {
+                    Some(f) => merge_fill.insert(c.g, f),
+                    None => merge_fill.remove(&c.g),
+                };
+                match t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()) {
+                    Some(pic) => merge_picture.insert(c.g, pic),
+                    None => merge_picture.remove(&c.g),
+                };
+            }
+            if !last_of_merge {
+                merge.spans.push((c.x, c.w));
+                if let Some(e) = b.bottom.filter(Border::is_visible) {
+                    merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+                }
+            } else {
+                if c.vmerge == VMerge::Continue {
+                    merge.ends.push((c.x, c.w));
+                }
+                if let Some(e) = b.bottom.filter(Border::is_visible) {
+                    items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+                }
+            }
+            if c.vmerge == VMerge::Continue {
+                let left = cont_height(&cont, &heights, ri, c.g, rh);
+                let cont_rect = Rect::new(c.x, 0.0, c.w, left);
+                if let Some(color) = merge_fill.get(&c.g) {
+                    merge.top.push(Placed::Fill { rect: cont_rect, color: *color });
+                }
+                push_cell_picture(&mut merge.top, merge_picture.get(&c.g).copied(), cont_rect, story, path);
+                if let Some(e) = b.top.filter(Border::is_visible) {
+                    merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
+                }
             }
             if let Some(e) = b.left.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0, y0, x1: x0, y1, border: e });
@@ -1075,6 +1167,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             bottom: bottoms.get(ri).copied().unwrap_or(0.0),
             edge: edges.get(ri).copied().unwrap_or(0.0),
             cells: parts,
+            merge,
         });
     }
     TableLayout { x, width: total, rows: out }
@@ -1374,9 +1467,68 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     }
     // The part left on the page is placed and never split again.
     Some((
-        RowLayout { height: cut, items: a, bottom: row.bottom, edge: 0.0, cells: Vec::new() },
-        RowLayout { height, items: b, bottom: row.bottom, edge: row.edge, cells: parts },
+        RowLayout {
+            height: cut,
+            items: a,
+            bottom: row.bottom,
+            edge: 0.0,
+            cells: Vec::new(),
+            // Every merge in the row runs on from this part, those ending in the row too.
+            merge: MergeEdges {
+                top: row.merge.top.clone(),
+                end: at_y(&row.merge.end, cut),
+                spans: [row.merge.spans.as_slice(), &row.merge.ends].concat(),
+                ends: Vec::new(),
+            },
+        },
+        RowLayout {
+            height,
+            items: b,
+            bottom: row.bottom,
+            edge: row.edge,
+            cells: parts,
+            merge: MergeEdges {
+                top: shorter(&row.merge.top, row.height - height),
+                end: at_y(&row.merge.end, height),
+                spans: row.merge.spans.clone(),
+                ends: row.merge.ends.clone(),
+            },
+        },
     ))
+}
+
+/// Horizontal rules of a merge's edge moved to `y`.
+fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
+    items
+        .iter()
+        .map(
+            |it| {
+                if let Placed::Rule { x0, x1, border, .. } = it {
+                    Placed::Rule { x0: *x0, y0: y, x1: *x1, y1: y, border: *border }
+                } else {
+                    it.clone()
+                }
+            },
+        )
+        .collect()
+}
+
+/// Shorten a merge's continuation backgrounds by the height removed from its first row.
+fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
+    let shorten = |rect: &Rect| Rect::new(rect.x, rect.y, rect.w, rect.h - by);
+    items
+        .iter()
+        .map(|it| match it {
+            Placed::Fill { rect, color } => Placed::Fill { rect: shorten(rect), color: *color },
+            Placed::Clip { rect, spin, items } => {
+                let rect = shorten(rect);
+                // Keep the original picture geometry, including any tile that crosses the new bottom.
+                let items = items.iter().filter(|it| !matches!(it, Placed::Image { rect: image, .. } if !rect.intersects(image))).cloned().collect();
+                Placed::Clip { rect, spin: *spin, items }
+            }
+            other => other.clone(),
+        })
+        .collect()
 }
 
 type CellItems<'a> = Vec<std::borrow::Cow<'a, [Placed]>>;
@@ -1775,7 +1927,10 @@ fn apply_cell_widths(t: &Table, grid: &mut [f32]) {
     grid.copy_from_slice(&widths);
 }
 
-// An autofit table whose width matches its complete point-width rows but not its grid takes the rows.
+/// An autofit table whose width matches its complete point-width rows but not its grid takes the
+/// rows. Because `preferred_grid` fills in equal shares of `avail` when `tblGrid` is missing or
+/// has the wrong column count, this also covers tables with no usable grid whose width differs
+/// from `avail`: they take their column widths from the cells instead of equal shares.
 fn stale_grid_widths(t: &Table, grid: &[f32]) -> Option<Vec<f32>> {
     const WIDTH_EPSILON: f32 = 0.5;
     const EDGE_EPSILON: f32 = 0.01;
@@ -1971,6 +2126,60 @@ fn autofit(grid: &mut [f32], content: &[(f32, f32)], t: &Table, avail: f32) {
 }
 
 #[cfg(test)]
+mod merged_min_height_tests {
+    use super::*;
+
+    // The vertical merge used by turned-text layout in #6529, with three rows
+    // in the right-hand column and a fourth row outside the merge.
+    fn three_row_merge() -> Table {
+        let mut table = Table::new(4, 2, 100.0);
+        for (row, (merge, height)) in
+            table.rows.iter_mut().zip([(VMerge::Restart, 24.0), (VMerge::Continue, 32.0), (VMerge::Continue, 40.0), (VMerge::None, 64.0)])
+        {
+            row.cells[1].props.vmerge = merge;
+            row.props.height_rule = HeightRule::AtLeast;
+            row.props.height = Some(height);
+        }
+        table
+    }
+
+    #[test]
+    fn merged_min_height_sums_all_three_rows() {
+        assert_eq!(merged_min_height(&three_row_merge(), 0, 1), Some(96.0));
+    }
+
+    #[test]
+    fn merged_min_height_requires_a_restart_followed_by_a_continuation() {
+        let mut table = three_row_merge();
+        assert_eq!(merged_min_height(&table, 1, 1), None, "a continuation is not a restart");
+        table.rows[1].cells[1].props.vmerge = VMerge::None;
+        assert_eq!(merged_min_height(&table, 0, 1), None, "a continuation below a gap does not count");
+    }
+
+    #[test]
+    fn merged_min_height_requires_valid_at_least_heights_throughout() {
+        let mut table = three_row_merge();
+        for i in 0..3 {
+            let original = table.rows[i].props.clone();
+            for (rule, height) in [
+                (HeightRule::Auto, Some(32.0)),
+                (HeightRule::Exact, Some(32.0)),
+                (HeightRule::AtLeast, None),
+                (HeightRule::AtLeast, Some(0.0)),
+                (HeightRule::AtLeast, Some(-1.0)),
+                (HeightRule::AtLeast, Some(f32::INFINITY)),
+                (HeightRule::AtLeast, Some(f32::NAN)),
+            ] {
+                table.rows[i].props.height_rule = rule;
+                table.rows[i].props.height = height;
+                assert_eq!(merged_min_height(&table, 0, 1), None, "row {i}: {rule:?}, {height:?}");
+            }
+            table.rows[i].props = original;
+        }
+    }
+}
+
+#[cfg(test)]
 mod width_tests {
     use super::*;
 
@@ -2033,6 +2242,61 @@ mod width_tests {
         grid.copy_from_slice(&table.grid);
         apply_cell_widths(&table, &mut grid);
         assert_eq!(grid, [100.0, 200.0, 250.0, 100.0], "a fixed table keeps its grid");
+    }
+
+    #[test]
+    fn grid_before_row_keeps_grid() {
+        let mut table = Table::new(2, 3, 300.0);
+        let cell_widths = [80.0, 100.0, 120.0];
+        for row in &mut table.rows {
+            for (cell, width) in row.cells.iter_mut().zip(cell_widths) {
+                cell.props.width = Some(width);
+            }
+        }
+        table.grid = vec![150.0, 150.0, 150.0];
+        table.props.width = Some(300.0);
+        assert_eq!(stale_grid_widths(&table, &table.grid).as_deref(), Some(cell_widths.as_slice()));
+
+        // Omit the first grid column. The cells still end at the same two edges as row one.
+        let row = &mut table.rows[1];
+        row.cells.remove(0);
+        row.props.grid_before = 1;
+        row.props.w_before = Some(cell_widths[0]);
+        assert_eq!(stale_grid_widths(&table, &table.grid), None);
+    }
+
+    #[test]
+    fn grid_after_row_keeps_grid() {
+        let mut table = Table::new(2, 3, 300.0);
+        for row in &mut table.rows {
+            for cell in &mut row.cells {
+                cell.props.width = Some(100.0);
+            }
+        }
+        table.rows[1].props.grid_after = 1;
+        table.grid = vec![150.0, 150.0, 150.0];
+        table.props.width = Some(300.0);
+        let mut grid = table.grid.clone();
+
+        apply_cell_widths(&table, &mut grid);
+        assert_eq!(grid, [150.0, 150.0, 150.0]);
+    }
+
+    #[test]
+    fn disagreeing_row_edges_keep_grid() {
+        let mut table = Table::new(2, 3, 300.0);
+        for (cell, width) in table.rows[0].cells.iter_mut().zip([100.0, 100.0, 100.0]) {
+            cell.props.width = Some(width);
+        }
+        for (cell, width) in table.rows[1].cells.iter_mut().zip([120.0, 80.0, 100.0]) {
+            cell.props.width = Some(width);
+        }
+        table.grid = vec![150.0, 150.0, 150.0];
+        table.props.width = Some(300.0);
+        let mut grid = table.grid.clone();
+
+        apply_cell_widths(&table, &mut grid);
+        assert_eq!(grid, [150.0, 150.0, 150.0]);
     }
 
     #[test]

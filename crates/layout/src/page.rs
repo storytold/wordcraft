@@ -386,7 +386,7 @@ impl PageBuilder<'_> {
         self.number = self.restart_at.take().unwrap_or_else(|| self.number.saturating_add(1));
         let (w, h) = if self.web { (s.page_w, f32::MAX / 4.0) } else { (s.page_w, s.page_h) };
         let bottom = self.body_bottom(body_top);
-        self.leading_floor = (s.page_h - s.margin_bottom).min(self.foot_top);
+        self.leading_floor = (s.page_h - s.margin_bottom.abs()).min(self.foot_top);
         let body = Rect::new(s.margin_left + s.gutter, body_top, s.text_width(), (bottom - body_top).max(36.0));
         let mut decor = Vec::new();
         if !self.web {
@@ -473,8 +473,12 @@ impl PageBuilder<'_> {
         self.bottom >= self.leading_floor - 0.01
     }
     /// The bottom of the body on a page started with its body at `body_top`: a footer taller than
-    /// the bottom margin pushes it up (Word: no gap), leaving it at least a little room.
+    /// the bottom margin pushes it up (Word: no gap), leaving it at least a little room. A
+    /// negative bottom margin is exact: the body ends at its size and the footer overlaps it.
     fn body_bottom(&self, body_top: f32) -> f32 {
+        if self.sect.margin_bottom < 0.0 {
+            return self.sect.page_h + self.sect.margin_bottom;
+        }
         // ODF keeps the footer's spacing above a footer too tall for the bottom margin.
         let gap = if self.sect.footer_gap.is_finite() { self.sect.footer_gap.clamp(0.0, 1584.0) } else { 0.0 };
         (self.sect.page_h - self.sect.margin_bottom).min((self.foot_top - gap).max(body_top + 36.0))
@@ -569,13 +573,17 @@ pub(crate) fn item_bottom(y: f32, para: &ParaLayout, l0: usize, l1: usize) -> Op
     Some(y + l.top + l.height - f.top)
 }
 
-/// Where body text starts: the top margin, or below the header if it's taller.
+/// Where body text starts: the top margin, or below the header if it's taller. A negative top
+/// margin is exact (ECMA-376 §17.6.11): the text starts at its size and the header overlaps it.
 pub(crate) fn body_top_for(ctx: &mut Ctx, sect: &SectionProps, header: Option<u32>) -> f32 {
+    if sect.margin_top < 0.0 {
+        return -sect.margin_top;
+    }
     let Some(id) = header else { return sect.margin_top };
     let Some(part) = ctx.doc.parts.get(&id) else { return sect.margin_top };
     let blocks = part.blocks.clone();
     // Placed as `headers_footers` draws it, so page-relative floats wrap the same way.
-    let frame = PageFrame { sect, margin_top: None, origin: (sect.margin_left + sect.gutter, sect.header), number: 1, mirror: ctx.mirror };
+    let frame = PageFrame { sect, margin_area: None, origin: (sect.margin_left + sect.gutter, sect.header), number: 1, mirror: ctx.mirror };
     let track = std::mem::replace(&mut ctx.track_totals, false);
     let (h, ..) = with_pin(ctx, id, sect, 1, None, |ctx| {
         layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, sect.text_width(), 0, Some(frame))).height
@@ -637,8 +645,10 @@ pub(crate) fn foot_top_for(ctx: &mut Ctx, sect: &SectionProps, footer: Option<u3
 #[derive(Clone, Copy)]
 pub(crate) struct PageFrame<'a> {
     pub(crate) sect: &'a SectionProps,
-    /// Override the Margin anchor area without changing the declared margin bands.
-    pub(crate) margin_top: Option<f32>,
+    /// Override the Margin anchor area (its top and bottom) with the rendered body's, without
+    /// changing the declared margin bands: a header or footer that reaches past its margin moves
+    /// the area Word measures from (#2485).
+    pub(crate) margin_area: Option<(f32, f32)>,
     /// Page position of the box's (0, 0); (0, 0) for body text.
     pub(crate) origin: (f32, f32),
     /// The page's number: inside and outside are left and right on odd pages, the other way
@@ -671,7 +681,19 @@ impl PageFrame<'_> {
     }
 }
 
+/// The Margin anchor area down the page, start and extent: the rendered body when `f` has one
+/// (both edges: Word centres a header picture between the body's top and the footer's top, not
+/// down to the declared bottom margin), else the declared margins; at least 18 pt, as
+/// [`SectionProps::text_height`].
+pub(crate) fn margin_y(f: &PageFrame) -> (f32, f32) {
+    let s = f.sect;
+    match f.margin_area {
+        Some((top, bottom)) => (top, (bottom - top).max(18.0)),
+        None => (s.margin_top.abs(), s.text_height()),
+    }
+}
+
 /// The page `pb` is filling, for placing floating objects on it (`mirror`: [`Ctx::mirror`]).
 pub(crate) fn page_frame<'a>(pb: &PageBuilder<'a>, mirror: bool) -> PageFrame<'a> {
-    PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror }
+    PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror }
 }

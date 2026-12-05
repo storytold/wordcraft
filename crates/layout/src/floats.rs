@@ -1,5 +1,5 @@
 use super::ctx::Ctx;
-use super::page::{PageBuilder, PageFrame};
+use super::page::{PageBuilder, PageFrame, margin_y};
 use super::placed::Placed;
 use super::table_flow::footer_table_wraps;
 use super::{
@@ -82,16 +82,11 @@ pub(crate) fn float_rect(frame: Option<PageFrame>, col: (f32, f32), y0: f32, w: 
     };
     let page_y = |f: &PageFrame| {
         let s = f.sect;
-        let top = f.margin_top.unwrap_or(s.margin_top);
         match float.v_rel {
             Anchor::Page => Some((0.0, s.page_h)),
-            Anchor::Margin => {
-                let mut reference = s.clone();
-                reference.margin_top = top;
-                Some((top, reference.text_height()))
-            }
-            Anchor::TopMargin | Anchor::InsideMargin => Some((0.0, s.margin_top)),
-            Anchor::BottomMargin | Anchor::OutsideMargin => Some((s.page_h - s.margin_bottom, s.margin_bottom)),
+            Anchor::Margin => Some(margin_y(f)),
+            Anchor::TopMargin | Anchor::InsideMargin => Some((0.0, s.margin_top.abs())),
+            Anchor::BottomMargin | Anchor::OutsideMargin => Some((s.page_h - s.margin_bottom.abs(), s.margin_bottom.abs())),
             _ => None,
         }
     };
@@ -117,8 +112,22 @@ pub(crate) fn align_in((start, extent): (f32, f32), offset: f32, size: f32, alig
 
 /// An area text keeps clear of: its bounds, whether text may only go above and below it, and
 /// (Tight and Through wrapping) the outline text follows inside it, the sides text may go on,
-/// and whether it comes from a floating table (inclusive line-bottom contact, #3977).
-pub(crate) type WrapArea = (Rect, bool, Option<Arc<contour::Contour>>, WrapText, bool);
+/// and what it comes from (a floating table: inclusive line-bottom contact, #3977; Tight and
+/// Through wrapping: a narrower gap beside it before Word 2013 layout, #6316).
+pub(crate) type WrapArea = (Rect, bool, Option<Arc<contour::Contour>>, WrapText, AreaKind);
+
+/// What a [`WrapArea`] keeps text clear of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AreaKind {
+    /// A floating picture, shape, text box or chart wrapped Square or Top and Bottom.
+    Object,
+    /// A floating object wrapped Tight or Through, with or without an outline.
+    Tight,
+    /// A floating table.
+    Table,
+    /// A paragraph continuing after a hidden paragraph mark (`Joint::fit`).
+    Joint,
+}
 
 /// Wrap areas a page starts with (#2048): by page index, the floating objects (block, object
 /// index) placed above the top of their anchor paragraph, with text before it on the page, and
@@ -210,13 +219,14 @@ pub(crate) fn wrap_area(r: Rect, float: &Float, outline: Option<&[(f32, f32)]>) 
     if matches!(float.wrap, Wrap::Tight | Wrap::Through)
         && let Some((area, c)) = outline.and_then(|o| contour::contour_area(r, float, o))
     {
-        return Some((area, false, Some(Arc::new(c)), float.wrap_text, false));
+        return Some((area, false, Some(Arc::new(c)), float.wrap_text, AreaKind::Tight));
     }
     let d = |v: f32| if v.is_finite() { v.clamp(0.0, 1584.0) } else { 0.0 };
     let (side, top, bottom) = (d(float.dist), d(float.dist_top), d(float.dist_bottom));
     // A rotated object keeps text clear of its rotated bounds.
     let r = float.spin().bounds(r);
-    Some((Rect::new(r.x - side, r.y - top, r.w + side * 2.0, r.h + top + bottom), float.wrap == Wrap::TopAndBottom, None, float.wrap_text, false))
+    let kind = if matches!(float.wrap, Wrap::Tight | Wrap::Through) { AreaKind::Tight } else { AreaKind::Object };
+    Some((Rect::new(r.x - side, r.y - top, r.w + side * 2.0, r.h + top + bottom), float.wrap == Wrap::TopAndBottom, None, float.wrap_text, kind))
 }
 
 /// Wrap areas relative to a paragraph whose column starts at `x0` and whose top is `y0`, with
@@ -224,7 +234,7 @@ pub(crate) fn wrap_area(r: Rect, float: &Float, outline: Option<&[(f32, f32)]>) 
 pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32, space_before: f32) -> Vec<para::Exclusion> {
     let before = if space_before > 0.0 { space_before } else { 0.0 };
     excl.iter()
-        .map(|(r, tb, c, side, table)| para::Exclusion {
+        .map(|(r, tb, c, side, kind)| para::Exclusion {
             top: r.y - y0,
             bottom: r.bottom() - y0,
             left: r.x - x0,
@@ -232,7 +242,9 @@ pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32, space_before: 
             top_bottom: *tb,
             contour: c.clone(),
             side: *side,
-            table: *table,
+            table: *kind == AreaKind::Table,
+            tight: *kind == AreaKind::Tight,
+            joint: *kind == AreaKind::Joint,
         })
         // Top-and-Bottom areas ending within the paragraph's applied space before can still take
         // room, with that space laid out again below them (#7143). Any ending at or above it
@@ -429,7 +441,7 @@ pub(crate) fn place_late(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, oi:
     let Some(o) = p.objects.get(oi) else { return };
     let Some((w, h, float)) = floating(o) else { return };
     let h = ctx.float_height(o, w, h);
-    let frame = PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
+    let frame = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let rect = float_rect(Some(frame), (pb.col_x(), pb.col_w()), top, w, h, float);
     let outline = ctx.wrap_outline(o);
     let area = wrap_area(rect, float, outline.as_deref().map(Vec::as_slice)).map(|a| {
@@ -505,7 +517,7 @@ fn anchor_floats_but(
         // The paragraph's top, and whether text was placed before it on the page.
         let top = y0 - before;
         let text_before = top > pb.top + 0.5 || pb.col > 0;
-        let frame = PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
+        let frame = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
         // An object left out of the layout (hidden, or deleted in the final text) is not placed, so
         // it takes no room either.
         let left_out = left_out_objects(ctx.doc, p, None, ctx.opts.show_hidden, ctx.hide_deleted);
@@ -562,7 +574,7 @@ fn anchor_floats_but(
         let page = pb.pages.len().saturating_sub(1);
         let top = y0 - before;
         let text_before = top > pb.top + 0.5 || pb.col > 0;
-        let frame = PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
+        let frame = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
         for (oi, o) in p.objects.iter().enumerate() {
             let Some((_, _, float)) = floating(o) else { continue };
             let Some(&area) = areas.get(&oi) else { continue };

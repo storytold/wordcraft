@@ -70,7 +70,19 @@ pub fn inspect(app: &mut WordApp, ctx: &egui::Context) -> Value {
         "document": app.session.document_id(),
         "documents": app.session.documents(),
         "perf": {"frameMs": app.frame_ms, "layoutMs": app.session.layout().ms},
+        "agentLink": agent_link(app),
     })
+}
+
+/// The agent link for `ui.inspect` ([`crate::agents`]); `null` without one.
+fn agent_link(app: &WordApp) -> Value {
+    #[cfg(not(target_arch = "wasm32"))]
+    return app.agent_link_json();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        Value::Null
+    }
 }
 
 /// Programmatic calls never open the Save prompt, so closing unsaved work must be explicit:
@@ -220,7 +232,13 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
                     return err(e);
                 }
             }
-            let r = app.session.with_document(doc, |s| s.run(id, &params));
+            let parked = app.parked.get_mut(&doc).filter(|_| id == "review.resolveComment");
+            let r = app.session.with_document(doc, |s| {
+                if let Some(parked) = parked {
+                    crate::panes::flush_parked_comment_drafts(s, &mut parked.comments);
+                }
+                s.run(id, &params)
+            });
             // UI requests the command made carry `document`, so the window can tell they aren't
             // about the document it shows. A command that changes nothing opens the dialog it asks for, as in
             // `after_command`.

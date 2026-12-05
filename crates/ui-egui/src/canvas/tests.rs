@@ -8,9 +8,11 @@ use crate::test_harness::AppFrames as _;
 use std::collections::HashSet;
 
 /// Rests the pointer for as long as the framework's tooltip waits before it shows a tool's tip
-/// (`tooltip::DELAY`, the framework's look), at the harness's default step of a quarter second.
+/// (`tooltip::DELAY`, the framework's look), at the harness's configured step time (`predicted_dt`).
 fn rest_for_tip(h: &mut H) {
-    let frames = (craft::ui::contract::tooltip::DELAY / 0.25).ceil() as usize + 3;
+    let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+    assert!(step_dt > 0.0, "harness step_dt must be positive, got {step_dt}");
+    let frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
     steps(h, frames);
 }
 
@@ -1247,6 +1249,54 @@ fn a_handled_press_skips_the_link_tooltip() {
     assert!(tips(&h) > 0, "hovering again shows the tooltip");
 }
 
+/// Hovering a link with Ctrl/⌘ held shows the pointing hand cursor (while plain hover keeps
+/// the text cursor, plain text with Ctrl/⌘ keeps the text cursor, and Format Painter still takes
+/// precedence).
+#[test]
+fn holding_command_over_a_link_shows_the_hand_cursor() {
+    use craft::behavior::cursor::{Cursor, CursorIcon, PaintedCursor};
+    use egui::{Event, Modifiers};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("See here")), Default::default());
+    a.run("select.text", json!({"text": "here"})).unwrap();
+    a.run("insert.link", json!({"url": "https://example.com/"})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let caret_at = |h: &mut H, off: usize| {
+        let c = h.state_mut().session.layout().caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off }).expect("caret");
+        screen(h, c.x, c.top + c.height / 2.0)
+    };
+    let over_plain = caret_at(&mut h, 1);
+    let over_link = caret_at(&mut h, 5);
+    let painted = {
+        let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+        let shell = env.view().shell();
+        shell.os == craft::host::target::Os::Windows && shell.runtime == craft::host::target::Runtime::Native
+    };
+    let text = if painted { Cursor::Painted(PaintedCursor::IBeam) } else { Cursor::System(CursorIcon::Text) };
+    let cursor_at = |h: &mut H, at: Pos2, mods: Modifiers| -> Option<Cursor> {
+        h.event(Event::ModifiersChanged(mods));
+        h.event(Event::PointerMoved(at));
+        h.app_frame();
+        craft::ui::runtime::cursor::current(&h.ctx)
+    };
+    assert_eq!(cursor_at(&mut h, over_link, Modifiers::NONE), Some(text.clone()), "plain hover over link keeps text cursor");
+    assert_eq!(cursor_at(&mut h, over_link, Modifiers::COMMAND), Some(Cursor::System(CursorIcon::PointingHand)), "Ctrl/Cmd over link shows hand");
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.app_frame();
+    assert_eq!(craft::ui::runtime::cursor::current(&h.ctx), Some(text.clone()), "releasing Ctrl/Cmd over link restores text cursor");
+    assert_eq!(cursor_at(&mut h, over_plain, Modifiers::COMMAND), Some(text), "Ctrl/Cmd over plain text keeps text cursor");
+    h.state_mut().run("edit.formatPainter", json!({})).unwrap();
+    assert_eq!(cursor_at(&mut h, over_link, Modifiers::COMMAND), Some(Cursor::System(CursorIcon::Copy)), "Format Painter still wins over link");
+}
+
 /// With Hide White Space on, a click in a page's band puts the caret on that page, and a click
 /// on the cut margins either side of the seam lands on the page whose band it is nearest to.
 #[test]
@@ -2310,6 +2360,209 @@ fn the_view_key_changes_when_a_drag_takes_an_object_off_the_page() {
 }
 
 #[test]
+fn only_pages_follow_the_systems_text_settings() {
+    use crate::screen_text::ScreenText;
+    // Previews and thumbnails are cached without the system's settings in their keys: they are
+    // drawn the platform's fixed way. Thumbnails are not baseline-snapped either.
+    let (screen, thumb) = (screen_render_options(), thumbnail_render_options());
+    for opts in [&screen, &thumb] {
+        assert_eq!((opts.text_darkening, opts.hinting, opts.lcd), (ScreenText::PLATFORM.darkening, ScreenText::PLATFORM.hinting, None));
+    }
+    assert!(screen.baseline_snap && !thumb.baseline_snap);
+    // A page takes the same until the app has asked the system (tests never do).
+    let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let page = page_render_options(&a, false);
+    assert_eq!((page.text_darkening, page.hinting, page.baseline_snap), (screen.text_darkening, screen.hinting, true));
+}
+
+#[test]
+fn subpixel_text_follows_the_choice_the_system_and_the_screen() {
+    use super::pages::lcd_for;
+    use crate::screen_text::SubpixelOrder::{Bgr, Rgb};
+    use wordcraft_engine::cmd::view::TextSmoothing::{Grayscale, Subpixel, System};
+    use wordcraft_render::LcdOrder;
+    // Use system setting: where the system asks for it, in its order, below 2x only.
+    assert_eq!(lcd_for(System, Some(Rgb), Some(Rgb), 1.0), Some(LcdOrder::Rgb));
+    assert_eq!(lcd_for(System, Some(Bgr), Some(Bgr), 1.5), Some(LcdOrder::Bgr));
+    assert_eq!(lcd_for(System, Some(Rgb), Some(Rgb), 2.0), None, "a high-density screen");
+    assert_eq!(lcd_for(System, Some(Rgb), Some(Rgb), f32::NAN), None);
+    assert_eq!(lcd_for(System, None, None, 1.0), None, "the system asks for greyscale, or says nothing");
+    assert_eq!(lcd_for(System, None, Some(Bgr), 1.0), None, "a known stripe order is not a request");
+    // The user's own choice wins on any screen; RGB when the system names no order.
+    assert_eq!(lcd_for(Subpixel, None, None, 2.0), Some(LcdOrder::Rgb));
+    assert_eq!(lcd_for(Subpixel, Some(Bgr), Some(Bgr), 3.0), Some(LcdOrder::Bgr));
+    // A BGR panel whose system has smoothing off (ClearType off on Windows, greyscale on a
+    // Linux desktop) still gets BGR edges, not RGB ones.
+    assert_eq!(lcd_for(Subpixel, None, Some(Bgr), 1.0), Some(LcdOrder::Bgr));
+    let cleartype_off = crate::screen_text::ScreenText::from_windows(Some("0"), Some(2), Some(0));
+    assert_eq!(lcd_for(Subpixel, cleartype_off.subpixel, cleartype_off.stripes, 1.0), Some(LcdOrder::Bgr));
+    assert_eq!(lcd_for(System, cleartype_off.subpixel, cleartype_off.stripes, 1.0), None);
+    for (asked, stripes) in [(None, None), (Some(Rgb), Some(Rgb)), (None, Some(Bgr))] {
+        assert_eq!(lcd_for(Grayscale, asked, stripes, 1.0), None);
+    }
+}
+
+#[test]
+fn a_page_picture_is_rasterised_at_the_screens_own_scale_where_the_view_accounts_for_it() {
+    use super::pages::raster_scale;
+    // An A4 page (841.89 pt) at 100 % on a 2x screen: 2245.04 device pixels, asked for as 2256 (the next multiple
+    // of 16). At 2256 every glyph would be shrunk by half a percent on its way to the screen.
+    let longest = 841.89_f32;
+    let native = 96.0 / 72.0 * 2.0;
+    assert_eq!(raster_scale(2256, 16, longest, Some(native)), (native, true));
+    assert_eq!(raster_scale(2256, 16, longest, None), (2256.0 / longest, false), "a view with no scale of its own");
+    // US Letter (792 pt) at the same zoom is 2112 pixels, a multiple of 16: the same either way.
+    let (scale, own) = raster_scale(2112, 16, 792.0, Some(native));
+    assert!(own && (scale - 2112.0 / 792.0).abs() < 1e-6);
+    // A side the view's scale doesn't account for: another zoom's request, a side lowered to the largest texture,
+    // a part of the page shown reduced. Rasterised as asked for, and not the screen's own.
+    for side in [2240, 2272, 1024, 16] {
+        assert_eq!(raster_scale(side, 16, longest, Some(native)), (side as f32 / longest, false), "{side}");
+    }
+    // Numbers that aren't: as asked for.
+    for (longest, native, step) in
+        [(longest, f32::NAN, 16), (longest, f32::INFINITY, 16), (longest, -1.0, 16), (longest, 0.0, 16), (longest, native, 0)]
+    {
+        assert!(!raster_scale(2256, step, longest, Some(native)).1, "{longest} {native} {step}");
+    }
+    assert!(!raster_scale(2256, 16, f32::NAN, Some(native)).1 && !raster_scale(2256, 16, 0.0, Some(native)).1);
+}
+
+/// A page a fraction of a pixel longer than the largest texture is made no larger than it: a picture one pixel over
+/// is halved on upload, and the page stays blurry at rest.
+#[test]
+fn a_page_picture_never_outgrows_the_largest_texture() {
+    use super::source::WordPages;
+    use craft::ui::primitives::textures::{MAX_TEXTURE, ThumbRequest};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let layout = a.session.layout();
+    let (w, h) = (layout.pages[0].w, layout.pages[0].h);
+    let longest = w.max(h);
+    for over in [-0.6, -0.1, 0.0, 0.1, 0.3, 0.5] {
+        for y in [0.0, 0.3, 0.49, 0.6] {
+            let scale = (MAX_TEXTURE as f32 + over) / longest;
+            a.canvas.settled_pages = vec![(0, Rect::from_min_size(egui::pos2(10.0, y), egui::vec2(w * scale, h * scale)))];
+            let pages = WordPages::new(&mut a, &layout, false, None, Some(scale));
+            let plan = pages.plan(0, &ThumbRequest::for_cell(longest * scale, 1.0)).unwrap();
+            let side = plan.pixels.map_or((longest * plan.scale).ceil() as u32, |(w, h)| w.max(h));
+            assert!(side <= MAX_TEXTURE, "{over} at {y}: {side}");
+            assert!(side + 2 >= MAX_TEXTURE, "not reduced either: {over} at {y}: {side}");
+            if over < -0.5 {
+                assert!(plan.pixels.is_some(), "a page below the limit keeps its own pixels: {over} at {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_page_picture_is_made_as_many_pixels_as_its_place_on_screen() {
+    use super::pages::picture_pixels;
+    use egui::{pos2, vec2};
+    // An A4 page at 110 % on a 2x screen, centred in a window: 1746.155 × 2469.544 pixels starting at 642.923.
+    // Its place rounds to 643..2389 across and 356..2826 down.
+    let page = Rect::from_min_size(pos2(321.4615, 178.0), vec2(873.0775, 1234.772));
+    let expected = (1746.155, 2469.544);
+    assert_eq!(picture_pixels(page, None, 2.0, expected), Some((1746, 2470)));
+    // The same page half a pixel further right ends on the next pixel and starts on the same one: 1747 across.
+    assert_eq!(picture_pixels(page.translate(vec2(0.25, 0.0)), None, 2.0, expected), Some((1747, 2470)));
+    // The upper half of it, as the page view asks for a part: the part's own place, rounded the same way.
+    let half = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 0.5));
+    assert_eq!(picture_pixels(page, Some(half), 2.0, (1746.155, 1234.772)), Some((1746, 1235)));
+    // A place left from another zoom, or a part shown reduced, is not this picture's: no size.
+    assert_eq!(picture_pixels(page, None, 2.0, (1587.4, 2245.0)), None);
+    assert_eq!(picture_pixels(page, Some(half), 2.0, (873.0, 617.0)), None);
+    // Numbers that aren't.
+    for (page, ppp, expected) in [
+        (Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(800.0, 1100.0)), 2.0, expected),
+        (Rect::from_min_size(pos2(0.0, 0.0), vec2(f32::INFINITY, 1100.0)), 2.0, expected),
+        (page, f32::NAN, expected),
+        (page, 0.0, expected),
+        (page, 2.0, (f32::NAN, 2469.5)),
+        (Rect::NOTHING, 2.0, expected),
+    ] {
+        assert_eq!(picture_pixels(page, None, ppp, expected), None, "{page:?} {ppp} {expected:?}");
+    }
+}
+
+#[test]
+fn page_pictures_fill_the_place_the_view_last_rested_at() {
+    use super::source::WordPages;
+    use craft::ui::primitives::textures::{ThumbRequest, ThumbSource};
+    use egui::{pos2, vec2};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let layout = a.session.layout();
+    let (pw, ph) = (layout.pages[0].w, layout.pages[0].h);
+    let view_scale = 96.0 / 72.0 * 1.1;
+    let request = ThumbRequest::for_cell(pw.max(ph) * view_scale, 2.0);
+    // Before the view has rested anywhere: one scale, a whole pixel up each way.
+    let fresh = WordPages::new(&mut a, &layout, false, None, Some(view_scale));
+    let plan = fresh.plan(0, &request).unwrap();
+    assert_eq!((plan.pixels, plan.scale), (None, view_scale * 2.0));
+    let fresh_revision = fresh.revision(&0, &request);
+    a.canvas.page_keys = fresh.into_keys();
+    // At rest, a third of a pixel into a pixel: the picture is its place's size, and another picture than before.
+    let place = Rect::from_min_size(pos2(321.4615, 178.0), vec2(pw * view_scale, ph * view_scale));
+    a.canvas.settled_pages = vec![(0, place)];
+    let rested = WordPages::new(&mut a, &layout, false, None, Some(view_scale));
+    let plan = rested.plan(0, &request).unwrap();
+    let (w, h) = plan.pixels.expect("a place to fill");
+    assert_eq!(w as f32, (place.max.x * 2.0).round() - (place.min.x * 2.0).round());
+    assert_eq!(h as f32, (place.max.y * 2.0).round() - (place.min.y * 2.0).round());
+    assert_ne!(rested.revision(&0, &request), fresh_revision);
+    assert!(rested.plan(1, &request).is_none_or(|plan| plan.pixels.is_none()), "a page with no place");
+    a.canvas.page_keys = rested.into_keys();
+    // A place from another zoom is not this zoom's; Read Mode's columns use none.
+    let zoomed = WordPages::new(&mut a, &layout, false, None, Some(view_scale * 1.3));
+    assert_eq!(zoomed.plan(0, &ThumbRequest::for_cell(pw.max(ph) * view_scale * 1.3, 2.0)).unwrap().pixels, None);
+    a.canvas.page_keys = zoomed.into_keys();
+    let reading = WordPages::new(&mut a, &layout, false, None, None);
+    assert_eq!(reading.plan(0, &request).unwrap().pixels, None);
+    a.canvas.page_keys = reading.into_keys();
+}
+
+#[test]
+fn page_pictures_take_subpixel_text_only_at_the_screens_own_scale() {
+    use super::source::WordPages;
+    use craft::ui::primitives::textures::{ThumbRequest, ThumbSource};
+    use wordcraft_render::LcdOrder;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let layout = a.session.layout();
+    let longest = layout.pages[0].w.max(layout.pages[0].h);
+    let view_scale = 96.0 / 72.0 * 1.1;
+    let request = |ppp: f32| ThumbRequest::for_cell(longest * view_scale, ppp);
+    let pages = |a: &mut WordApp, scale: Option<f32>| WordPages::new(a, &layout, false, None, scale);
+    // Greyscale until chosen (tests never ask the system), at the screen's own scale.
+    let grey = pages(&mut a, Some(view_scale));
+    let plan = grey.plan(0, &request(2.0)).unwrap();
+    assert_eq!((plan.scale, plan.options.lcd), (view_scale * 2.0, None));
+    assert!(plan.options.baseline_snap);
+    let grey_revision = grey.revision(&0, &request(2.0));
+    a.canvas.page_keys = grey.into_keys();
+    // The user's choice, a command: subpixel text on the picture that is the screen's own...
+    a.run("view.textSmoothing", json!({"value": "subpixel"})).unwrap();
+    let sub = pages(&mut a, Some(view_scale));
+    assert_eq!(sub.plan(0, &request(2.0)).unwrap().options.lcd, Some(LcdOrder::Rgb));
+    assert_eq!(sub.plan(0, &request(1.0)).unwrap().options.lcd, Some(LcdOrder::Rgb));
+    assert_ne!(sub.revision(&0, &request(2.0)), grey_revision, "a page drawn the other way is another picture");
+    let sub_revision = sub.revision(&0, &request(2.0));
+    // ...and not on one that will be scaled: a request the view's zoom doesn't account for, a part shown reduced.
+    let other = ThumbRequest::for_cell(longest * view_scale * 1.3, 2.0);
+    let plan = sub.plan(0, &other).unwrap();
+    assert_eq!((plan.scale, plan.options.lcd), (other.side as f32 / longest, None));
+    a.canvas.page_keys = sub.into_keys();
+    // Read Mode's columns size their pages themselves: as asked for, greyscale.
+    let reading = pages(&mut a, None);
+    let plan = reading.plan(0, &request(2.0)).unwrap();
+    assert_eq!((plan.scale, plan.options.lcd), (request(2.0).side as f32 / longest, None));
+    a.canvas.page_keys = reading.into_keys();
+    // Another zoom is another picture, even where the side asked for is the same.
+    let nudged = pages(&mut a, Some(view_scale * 1.0005));
+    assert_eq!(ThumbRequest::for_cell(longest * view_scale * 1.0005, 2.0).side, request(2.0).side);
+    assert_ne!(nudged.revision(&0, &request(2.0)), sub_revision);
+    assert!(nudged.plan(99, &request(2.0)).is_none());
+}
+
+#[test]
 fn screen_paper_color_changes_raster_and_cache_without_changing_export_paper() {
     use wordcraft_doc::props::Rgb;
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
@@ -2469,6 +2722,75 @@ fn a_picture_linked_from_its_context_menu_shows_and_follows_its_link() {
     }
 }
 
+/// #9145: Ctrl/⌘ over a linked picture or shape shows the pointing hand (even when selected),
+/// while Ctrl/⌘+Shift keeps the object drag/copy cursor since Shift suppresses link following.
+#[test]
+fn ctrl_over_linked_object_shows_pointing_hand() {
+    use craft::behavior::cursor::{Cursor, CursorIcon};
+
+    for case in ["inline-picture", "floating-picture", "shape"] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        if case == "shape" {
+            a.run("insert.shape", json!({"kind": "rectangle", "width": 160, "height": 80})).unwrap();
+        } else {
+            let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+            let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+            a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 160})).unwrap();
+            if case == "floating-picture" {
+                a.run("arrange.wrap", json!({"wrap": "inFrontOfText"})).unwrap();
+            }
+        }
+        let pos = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+        let end = Pos { off: pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..pos.clone() };
+        a.run("insert.link", json!({"url": "https://example.com/obj"})).unwrap();
+        // Also test when unselected (caret back in body text).
+        a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        steps(&mut h, 6);
+        let rect = h.state_mut().session.layout().object(&pos, 0).expect("the object is laid out").rect;
+        let at = page_to_screen(h.state_mut(), 0, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).expect("on screen");
+        let cursor_at = |h: &mut H, mods: egui::Modifiers| {
+            h.event(egui::Event::ModifiersChanged(mods));
+            h.event(egui::Event::PointerMoved(at));
+            h.app_frame();
+            craft::ui::runtime::cursor::current(&h.ctx)
+        };
+
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND),
+            Some(Cursor::System(CursorIcon::PointingHand)),
+            "{case} unselected: Ctrl/Cmd shows hand"
+        );
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+            Some(Cursor::System(CursorIcon::Move)),
+            "{case} unselected: Ctrl/Cmd+Shift keeps move cursor"
+        );
+
+        // Now select the object and verify Ctrl/Cmd still shows the hand, while Ctrl/Cmd+Shift shows Copy.
+        h.state_mut().run("select.range", json!({"anchor": pos, "focus": end})).unwrap();
+        steps(&mut h, 2);
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND),
+            Some(Cursor::System(CursorIcon::PointingHand)),
+            "{case} selected: Ctrl/Cmd shows hand"
+        );
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+            Some(Cursor::System(CursorIcon::Copy)),
+            "{case} selected: Ctrl/Cmd+Shift keeps copy cursor"
+        );
+    }
+}
+
 /// #5267: inside a linked text box, hovering shows the box's link and Ctrl/⌘+click follows it,
 /// although a click there reaches the box's text rather than the box.
 #[test]
@@ -2515,6 +2837,72 @@ fn a_linked_text_box_shows_and_follows_its_link_from_inside() {
     let s = &h.state().session;
     let (start, _) = wordcraft_engine::cmd::insert::bookmark_range(&s.doc, "Spot").unwrap();
     assert!(s.sel.is_collapsed() && s.sel.focus == start, "the caret went to the bookmark: {:?}", s.sel);
+}
+
+/// #9146: Ctrl/⌘+Shift inside a linked text box does not follow the box's link on click, so it
+/// shows the text cursor over plain text inside the box while still showing the hand over inner
+/// text links (which Ctrl/⌘+Shift+click follows) and on plain Ctrl/⌘.
+#[test]
+fn ctrl_shift_inside_linked_text_box_shows_text_cursor() {
+    use craft::behavior::cursor::{Cursor, CursorIcon, PaintedCursor};
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("insert.textBox", json!({"text": "Plain inner"})).unwrap();
+    let bx = a.session.layout().find_object(0, |o| o.text_box.is_some()).expect("the box");
+    let box_story = StoryRef::Part(bx.text_box.expect("text box id"));
+    let end = Pos { off: bx.off + wordcraft_doc::para::OBJ.len_utf8(), ..bx.pos() };
+    a.run("select.range", json!({"anchor": bx.pos(), "focus": end})).unwrap();
+    a.run("insert.link", json!({"url": "https://example.com/box"})).unwrap();
+    a.run("select.range", json!({"anchor": Pos::new(box_story, wordcraft_doc::Path::top(0), "Plain ".len()), "focus": Pos::new(box_story, wordcraft_doc::Path::top(0), "Plain inner".len())})).unwrap();
+    a.run("insert.link", json!({"url": "https://example.com/inner"})).unwrap();
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+
+    let plain_caret = h.state_mut().session.layout().caret(&Pos::new(box_story, wordcraft_doc::Path::top(0), 2)).expect("plain text caret");
+    let over_plain =
+        page_to_screen(h.state_mut(), plain_caret.page, plain_caret.x, plain_caret.top + plain_caret.height / 2.0).expect("plain on screen");
+    let inner_caret =
+        h.state_mut().session.layout().caret(&Pos::new(box_story, wordcraft_doc::Path::top(0), "Plain in".len())).expect("inner link caret");
+    let over_inner =
+        page_to_screen(h.state_mut(), inner_caret.page, inner_caret.x, inner_caret.top + inner_caret.height / 2.0).expect("inner on screen");
+
+    let painted = {
+        let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+        let shell = env.view().shell();
+        shell.os == craft::host::target::Os::Windows && shell.runtime == craft::host::target::Runtime::Native
+    };
+    let text = if painted { Cursor::Painted(PaintedCursor::IBeam) } else { Cursor::System(CursorIcon::Text) };
+    let cursor_at = |h: &mut H, pos: Pos2, mods: egui::Modifiers| {
+        h.event(egui::Event::ModifiersChanged(mods));
+        h.event(egui::Event::PointerMoved(pos));
+        h.app_frame();
+        craft::ui::runtime::cursor::current(&h.ctx)
+    };
+
+    assert_eq!(
+        cursor_at(&mut h, over_plain, egui::Modifiers::COMMAND),
+        Some(Cursor::System(CursorIcon::PointingHand)),
+        "Ctrl/Cmd over plain text inside linked text box shows hand"
+    );
+    assert_eq!(
+        cursor_at(&mut h, over_plain, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+        Some(text),
+        "Ctrl/Cmd+Shift over plain text inside linked text box shows text cursor"
+    );
+    assert_eq!(
+        cursor_at(&mut h, over_inner, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+        Some(Cursor::System(CursorIcon::PointingHand)),
+        "Ctrl/Cmd+Shift over inner hyperlink still shows hand"
+    );
 }
 
 /// Unit-level checks for #7742 (`hostile_numbers_are_ignored` logic): invalid `ScrollSpeed`
@@ -2770,18 +3158,18 @@ fn the_caret_blinks_only_while_the_window_is_active() {
 fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edit() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
     let layout = app.session.layout();
-    let first = super::source::WordPages::new(&mut app, &layout, false, None);
+    let first = super::source::WordPages::new(&mut app, &layout, false, None, None);
     let doc1 = first.doc();
     app.canvas.page_keys = first.into_keys();
 
-    let second = super::source::WordPages::new(&mut app, &layout, false, None);
+    let second = super::source::WordPages::new(&mut app, &layout, false, None, None);
     let doc2 = second.doc();
     app.canvas.page_keys = second.into_keys();
     assert!(std::sync::Arc::ptr_eq(&doc1, &doc2), "unchanged frame reuses cached Arc<Document> snapshot");
 
     app.run("text.insert", json!({"text": " world"})).unwrap();
     let layout2 = app.session.layout();
-    let third = super::source::WordPages::new(&mut app, &layout2, false, None);
+    let third = super::source::WordPages::new(&mut app, &layout2, false, None, None);
     let doc3 = third.doc();
     app.canvas.page_keys = third.into_keys();
     assert!(!std::sync::Arc::ptr_eq(&doc1, &doc3), "editing document invalidates cached snapshot");
@@ -2898,4 +3286,268 @@ fn shift_clicking_a_picture_does_not_scroll_the_view() {
     let picked = wordcraft_engine::cmd::objects::picked_objects(&h.state().session);
     assert!(picked.contains(&first) && picked.contains(&second), "both pictures are selected: {picked:?} {:?} at {at:?}", h.state().session.sel);
     assert_eq!(h.state().canvas.view.offset, before, "the view stayed where it was");
+}
+
+/// The pictures drawn in the last pass that are at least 300 texels wide (a page's, not an icon's or the font
+/// atlas's glyphs): how many device pixels each is drawn across and down, and how many texels it shows.
+fn drawn_pictures(
+    shapes: &[egui::epaint::ClippedShape],
+    sizes: &std::collections::HashMap<egui::TextureId, [usize; 2]>,
+    ppp: f32,
+) -> Vec<([f32; 2], [f32; 2])> {
+    fn walk(shape: &egui::Shape, found: &mut Vec<(egui::TextureId, Rect, Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, found)),
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                let (mut at, mut uv) = (Rect::NOTHING, Rect::NOTHING);
+                for v in &mesh.vertices {
+                    at.extend_with(v.pos);
+                    uv.extend_with(v.uv);
+                }
+                found.push((mesh.texture_id, at, uv));
+            }
+            egui::Shape::Rect(rect) => {
+                if let Some(brush) = &rect.brush
+                    && brush.fill_texture_id != egui::TextureId::default()
+                {
+                    found.push((brush.fill_texture_id, rect.rect, brush.uv));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut found));
+    found
+        .into_iter()
+        .filter_map(|(id, at, uv)| {
+            let size = sizes.get(&id).filter(|size| size[0] >= 300)?;
+            let texels = [uv.width() * size[0] as f32, uv.height() * size[1] as f32];
+            (texels[0] >= 300.0).then_some(([at.width() * ppp, at.height() * ppp], texels))
+        })
+        .collect()
+}
+
+/// The page view scales a picture into its place, so a page's picture has to be exactly as many pixels each way
+/// as that place: a pixel more (what one scale and rounding up give) squeezes it by a twentieth of a percent and
+/// the text slides off the pixel grid and back down the page, which reads as blur. Run through the real page view
+/// and its picture store, at several zooms and screen densities, on the passes a renderer would draw.
+#[test]
+fn a_page_at_rest_is_drawn_one_texel_per_device_pixel() {
+    for ppp in [1.0_f32, 2.0] {
+        let ctx = crate::test_harness::context();
+        crate::test_harness::cjk_stand_in(&ctx);
+        ctx.set_pixels_per_point(ppp);
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        app.run("document.setText", json!({"text": "The quick brown fox jumps over the lazy dog."})).unwrap();
+        app.run("layout.size", json!({"name": "A4"})).unwrap();
+        let mut sizes = std::collections::HashMap::new();
+        for (step, zoom) in [100, 110, 137].into_iter().enumerate() {
+            app.run("view.zoom", json!({"value": zoom})).unwrap();
+            // Until the view has come to rest and the worker has made the picture for where it rests.
+            let mut seen = Vec::new();
+            let exact = |pictures: &[([f32; 2], [f32; 2])]| {
+                !pictures.is_empty()
+                    && pictures.iter().all(|(drawn, texels)| (drawn[0] - texels[0]).abs() < 0.01 && (drawn[1] - texels[1]).abs() < 0.01)
+            };
+            for frame in 0..600 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 950.0))),
+                    time: Some(step as f64 * 100.0 + frame as f64 * 0.05),
+                    max_texture_side: Some(8192),
+                    ..Default::default()
+                };
+                if let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+                    viewport.native_pixels_per_point = Some(ppp);
+                }
+                craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
+                let mut out = ctx.run_ui(input, |ui| {
+                    crate::test_harness::logic(ui.ctx(), &mut app);
+                    app.ui(ui);
+                });
+                for (id, deltas) in &out.textures_delta.set {
+                    for delta in deltas.iter().filter(|delta| delta.pos.is_none()) {
+                        sizes.insert(*id, delta.image.size());
+                    }
+                }
+                seen = drawn_pictures(&out.shapes, &sizes, ppp);
+                out.textures_delta.clear();
+                if frame > 3 && exact(&seen) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(exact(&seen), "{zoom} % at {ppp}x: (pixels drawn, texels shown) {seen:?}");
+        }
+    }
+}
+
+/// Mouse-wheel notches scroll by WordCraft's document line distance (`NOTCH_PX`, 56 pt) rather than the framework's
+/// 16 pt default, and rapid flick notches accelerate when animations are enabled (#8840).
+#[test]
+fn mouse_wheel_notch_scrolls_document_line_distance_and_accelerates_on_flick() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "lorem ipsum dolor sit amet consectetur ".repeat(2000)})).unwrap();
+    a.run("caret.docStart", json!({})).unwrap();
+    a.ui.animations = crate::theme::Animations::Off;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 4);
+    let center = h.state().canvas.view_rect().expect("the canvas laid out").center();
+    let wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    };
+
+    // With animations off, one notch jumps the full document line distance in a single frame.
+    let start_y = h.state().canvas.view.offset.1;
+    h.event(egui::Event::PointerMoved(center));
+    h.event(wheel());
+    h.app_frame();
+    let one_notch = h.state().canvas.view.offset.1 - start_y;
+    assert!(
+        (one_notch - f64::from(crate::scroll::NOTCH_PX)).abs() < 2.0,
+        "one mouse-wheel notch should scroll ~{} pt, got {one_notch}",
+        crate::scroll::NOTCH_PX
+    );
+
+    // With animations on, a single notch eases to the same distance, and a rapid flick accelerates past it.
+    h.state_mut().ui.animations = crate::theme::Animations::On;
+    h.state_mut().canvas.view.offset.1 = 0.0;
+    steps(&mut h, 4);
+    let eased_start = h.state().canvas.view.offset.1;
+    h.event(wheel());
+    steps(&mut h, 30);
+    let eased_notch = h.state().canvas.view.offset.1 - eased_start;
+    assert!(
+        (eased_notch - f64::from(crate::scroll::NOTCH_PX)).abs() < 2.0,
+        "an eased notch should settle at ~{} pt, got {eased_notch}",
+        crate::scroll::NOTCH_PX
+    );
+
+    h.state_mut().canvas.view.offset.1 = 0.0;
+    steps(&mut h, 30);
+    let flick_start = h.state().canvas.view.offset.1;
+    for _ in 0..5 {
+        h.event(wheel());
+        h.app_frame();
+    }
+    steps(&mut h, 40);
+    let flicked = h.state().canvas.view.offset.1 - flick_start;
+    assert!(flicked > 5.0 * eased_notch, "a rapid 5-notch flick ({flicked}) should accelerate past 5 single notches ({})", 5.0 * eased_notch);
+}
+
+#[test]
+fn context_menu_spelling_suggestion_opens_with_shift_f10_and_keeps_focus() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    assert!(h.state().canvas.focused(&h.ctx), "canvas starts focused");
+    // Shift+F10 opens the context menu with spelling suggestions.
+    h.event(egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT });
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "Shift+F10 opens the context menu");
+    let suggestion = h
+        .state()
+        .canvas
+        .context_issue
+        .as_ref()
+        .and_then(|v| v.get("suggestions"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .expect("spelling suggestion for 'teh'")
+        .to_string();
+    let btn = h.get_by_label(&suggestion).rect().center();
+    h.event(egui::Event::PointerMoved(btn));
+    steps(&mut h, 2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: btn, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    // The very next pass is the one that has to keep the keyboard: the page was drawn before the
+    // menu, so it only takes focus back then, and a character typed before that used to be lost.
+    h.event(egui::Event::Text("x".into()));
+    h.app_frame();
+    assert!(!h.state().canvas.context_menu_open, "applying a suggestion closes the context menu");
+    assert_eq!(
+        h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body),
+        format!("{suggestion}x"),
+        "a character typed in the frame after the click lands in the document"
+    );
+    assert!(h.state().canvas.focused(&h.ctx), "canvas keeps focus after applying a spelling suggestion so the caret remains visible");
+}
+
+#[test]
+fn context_menu_spelling_suggestion_returns_focus_when_opened_unfocused() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let size_box =
+        h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").rect();
+    h.event(egui::Event::PointerMoved(size_box.center()));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: size_box.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    h.app_frame();
+    assert!(!h.state().canvas.focused(&h.ctx), "canvas starts unfocused before opening the menu");
+    h.state_mut().canvas.context_request = Some(super::context_menu::ContextAsk::AtCaret);
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "context menu opens");
+    let suggestion = h
+        .state()
+        .canvas
+        .context_issue
+        .as_ref()
+        .and_then(|v| v.get("suggestions"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .expect("spelling suggestion for 'teh'")
+        .to_string();
+    let btn = h.get_by_label(&suggestion).rect().center();
+    h.event(egui::Event::PointerMoved(btn));
+    steps(&mut h, 2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: btn, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    h.event(egui::Event::Text("x".into()));
+    h.app_frame();
+    assert!(!h.state().canvas.context_menu_open, "applying a suggestion closes the context menu");
+    assert_eq!(
+        h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body),
+        format!("{suggestion}x"),
+        "a character typed in the frame after the click lands in the document"
+    );
+    assert!(h.state().canvas.focused(&h.ctx), "canvas takes focus after applying a spelling suggestion even when opened unfocused");
 }
