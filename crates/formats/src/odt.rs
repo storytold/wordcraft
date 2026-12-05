@@ -516,6 +516,9 @@ impl Writer {
                     let lname = format!("L{}", self.list_styles.len());
                     // Open lists: per level, whether a list-item is open.
                     let mut stack: Vec<bool> = Vec::new();
+                    // A list that continues the previous one keeps its numbering: a start value on
+                    // its first item would override `continue-list`.
+                    let mut continued = false;
                     for (qi, q) in blocks.get(start..i).unwrap_or(&[]).iter().enumerate() {
                         let FBlock::Para(q) = q else { continue };
                         let lv = q.list.map(|l| l.level.min(8) as usize).unwrap_or(0);
@@ -543,6 +546,7 @@ impl Writer {
                                     }
                                     _ => String::new(),
                                 };
+                                continued = !cont.is_empty();
                                 if depth == 0 {
                                     self.last_list = Some(id.clone());
                                 }
@@ -561,6 +565,7 @@ impl Writer {
                         }
                         if let Some(li) = q.list
                             && is_first
+                            && !(continued && stack.len() == 1)
                             && li.ordered
                             && li.start != 1
                         {
@@ -2987,6 +2992,32 @@ mod tests {
         // The continuation points at the first list's xml:id.
         assert!(xml.contains("xml:id=\"lst1\"") && xml.contains("text:continue-list=\"lst1\""), "{xml}");
         assert_eq!(section_summary(&import(&bytes).unwrap()), section_summary(&doc));
+    }
+
+    #[test]
+    fn an_ordered_list_starting_at_five_cut_at_a_section_boundary_does_not_restart() {
+        let styles = r#"<style:style style:name="PC" style:family="paragraph" style:master-page-name="Cols"/>"#;
+        let body = r#"<text:list><text:list-item><text:p>One</text:p></text:list-item><text:list-item><text:p text:style-name="PC">Two</text:p></text:list-item></text:list>"#;
+        let content = format!(
+            r#"<office:document-content {NS_T}><office:automatic-styles>{styles}</office:automatic-styles><office:body><office:text>{body}</office:text></office:body></office:document-content>"#
+        );
+        let mut doc = import(&package(&content, Some(&cols_styles()))).unwrap();
+        let list_id = doc.numbering.add_list(wordcraft_doc::numbering::ListKind::Numbered);
+        if let Some(num) = doc.numbering.nums.iter_mut().find(|x| x.id == list_id) {
+            num.start_overrides = vec![(0, 5)];
+        }
+        for path in doc.para_paths(wordcraft_doc::StoryRef::Body) {
+            if let Ok(p) = doc.para_mut(wordcraft_doc::StoryRef::Body, &path) {
+                p.props.numbering = Some(wordcraft_doc::props::NumRef { num: list_id, level: 0 });
+            }
+        }
+        let bytes = export(&doc).unwrap();
+        let xml = String::from_utf8(read_entry(&mut archive(&bytes), "content.xml").unwrap()).unwrap();
+        assert_eq!(xml.matches("text:continue-list=\"").count(), 1, "{xml}");
+        // Only the first part of the list sets the start; the continuation goes on from it.
+        assert_eq!(xml.matches("text:start-value=\"5\"").count(), 1, "{xml}");
+        let cont_at = xml.find("text:continue-list=\"").unwrap();
+        assert!(!xml[cont_at..].contains("text:start-value"), "{xml}");
     }
 
     #[test]
