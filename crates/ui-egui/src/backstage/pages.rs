@@ -210,7 +210,12 @@ pub(super) fn export(ui: &mut Ui, app: &mut WordApp) {
     let _ = Text::new(label("Save a copy in another format. Printing goes through a PDF you can print from any viewer.")).show(ui);
     // The Print page's settings column: the format buttons fill it, not the page (as production's 320 pt rows).
     // The row keeps the page's width from reaching the column, so the column is as wide as its least width.
+    // Google Drive's checkbox and button sit in the same column, above and below the formats.
     let _ = Row::new().show(ui, |ui, _| {
-        let _ = Stack::new().least_width(LeastWidth::Dialog).gap(Gap::Stack).show(ui, |ui, _| crate::print_page::export_formats(app, ui));
+        let _ = Stack::new().least_width(LeastWidth::Dialog).gap(Gap::Stack).show(ui, |ui, _| {
+            crate::gdrive::export_checkbox(app, ui);
+            crate::print_page::export_formats(app, ui);
+            crate::gdrive::export_google_doc_button(app, ui);
+        });
     });
 }
