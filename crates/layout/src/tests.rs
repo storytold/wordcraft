@@ -19837,6 +19837,32 @@ fn a_split_cells_background_picture_is_drawn_on_both_parts() {
     }
 }
 
+/// #9192: a vertically merged cell with a background picture draws its picture on the
+/// continuation pages too, not only on the restart cell's first page.
+#[test]
+fn a_merged_cells_background_picture_is_drawn_on_both_pages() {
+    use wordcraft_doc::props::{CellPicture, PictureRepeat, VMerge};
+    let mut d = Document::new();
+    let mut t = wordcraft_doc::Table::new(50, 2, 100.0);
+    let media = d.add_media(vec![0u8; 8], "png");
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media, size: [30.0, 6.0], repeat: PictureRepeat::Tile, align: [0.0, 0.0] }));
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        if r > 0 {
+            row.cells[0].props.vmerge = VMerge::Continue;
+        }
+        row.cells[1].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Row {r}"), Default::default()))];
+    }
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the merged table spans at least two pages");
+    for (n, page) in l.pages.iter().take(2).enumerate() {
+        let clips: Vec<Rect> = page.items.iter().filter_map(|it| if let Placed::Clip { rect, .. } = it { Some(*rect) } else { None }).collect();
+        assert_eq!(clips.len(), 1, "page {n}: expected continued merged-cell picture clip, got {clips:?}");
+        assert!(clips[0].h > 0.0 && clips[0].bottom() <= page.h + 0.01, "page {n}: {:?}", clips[0]);
+    }
+}
+
 /// A table moved to a new page by a page break before its first paragraph shows the number of
 /// the page it lands on in that cell's PAGE field, not the page it was laid out for.
 #[test]
