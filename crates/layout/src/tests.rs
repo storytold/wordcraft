@@ -19747,6 +19747,54 @@ fn even_page_header_does_not_retry_with_declared_margins() {
 }
 
 #[test]
+fn header_table_areas_match_retried_header_margin_fallback() {
+    use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
+    use wordcraft_doc::props::{HeightRule, TableFloat};
+
+    let mut doc = Document::from_text("Body");
+    let s = &mut doc.last_section;
+    s.margin_top = 20.0;
+    s.margin_bottom = 20.0;
+    s.header = 36.0;
+    s.footer = 36.0;
+    let (pw, ph) = (s.page_w, s.page_h);
+
+    // Header has a wrapping Margin-bottom picture that triggers the retry with declared margins,
+    // plus a Margin-bottom floating table.
+    let mut hp = boundary_header_para();
+    let float = Float { wrap: Wrap::Square, h_rel: Anchor::Page, v_rel: Anchor::Margin, v_align: Some(FloatAlign::End), ..Default::default() };
+    hp.insert_object(0, rect_shape(pw, ph - 136.0, float), &Default::default()).unwrap();
+    let mut header_table = Table::new(1, 1, 80.0);
+    header_table.rows[0].props.height = Some(20.0);
+    header_table.rows[0].props.height_rule = HeightRule::Exact;
+    header_table.props.float =
+        Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Margin, v_align: Some(FloatAlign::End), x: 300.0, ..Default::default() });
+    let header = doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp), Arc::new(Block::Table(header_table))]);
+    doc.last_section.headers.default = Some(header);
+
+    let footer = doc.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(boundary_header_para())]);
+    doc.last_section.footers.default = Some(footer);
+
+    // Place a body floating table at the rendered-area bottom position (ph - 86 - 20). Because the
+    // drawn header falls back to declared margins (ph - 20 - 20), the two tables do not overlap
+    // and the body table must stay at ph - 106.0.
+    let mut body_table = Table::new(1, 1, 80.0);
+    body_table.rows[0].props.height = Some(20.0);
+    body_table.rows[0].props.height_rule = HeightRule::Exact;
+    let rendered_y = ph - 86.0 - 20.0;
+    body_table.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Page, x: 300.0, y: rendered_y, ..Default::default() });
+    doc.body.insert(0, Arc::new(Block::Table(body_table)));
+
+    let laid = lay(&doc);
+    let page = &laid.pages[0];
+    let cell_y = |items: &[Placed]| items.iter().find_map(|it| if let Placed::Cell { rect, .. } = it { Some(rect.y) } else { None }).unwrap();
+    let header_tbl_y = cell_y(&page.header);
+    let body_tbl_y = cell_y(&page.items);
+    assert!((header_tbl_y - (ph - 20.0 - 20.0)).abs() < 0.01, "header table at declared margin: {header_tbl_y}");
+    assert!((body_tbl_y - rendered_y).abs() < 0.01, "body table should not avoid ghost rendered-area header table: {body_tbl_y} vs {rendered_y}");
+}
+
+#[test]
 fn header_boundary_obstacle() {
     use wordcraft_doc::para::Anchor;
     use wordcraft_doc::props::{HeightRule, TableFloat};
