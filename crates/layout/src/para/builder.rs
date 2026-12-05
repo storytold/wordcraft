@@ -506,20 +506,20 @@ impl<'a> Builder<'a> {
                 bounds.retain(|b| map_starts.binary_search(b).is_ok());
             }
             let seg_c0 = self.clusters.len();
+            let kerned_ltr = matches!(dir, Dir::Para) && rc.kerned() && !key.rtl && kind_override.is_none_or(|k| k == ClKind::Text);
+            let mut unscaled = None;
             let mut gi = 0usize;
             for (bi, &gs) in bounds.iter().enumerate() {
                 let ge = bounds.get(bi + 1).copied().unwrap_or(shape_text.len());
                 let g0 = self.glyphs.len() as u32;
+                let gi0 = gi;
                 let mut adv = 0.0f32;
-                // What kerning added to the last glyph's advance: its pair with the next glyph.
-                let mut kern = 0.0f32;
                 while let Some(g) = shaped.get(gi) {
                     if g.cluster >= ge {
                         break;
                     }
                     self.glyphs.push(Glyph { gid: g.gid, dx: adv + g.x_offset as f32 * k * hscale, dy: g.y_offset as f32 * k });
                     adv += g.x_advance as f32 * k * hscale;
-                    kern = if rc.kerned() && !key.rtl { pair_with_next(g, st.face.advance(g.gid)) * k * hscale } else { 0.0 };
                     gi += 1;
                 }
                 let g1 = self.glyphs.len() as u32;
@@ -533,6 +533,17 @@ impl<'a> Builder<'a> {
                     ClKind::Text
                 });
                 let adv = if kind == ClKind::Marker { 0.0 } else { adv + rc.spacing };
+                // What kerning added to a single-glyph text cluster's advance: its pair with the next glyph.
+                let kern = if kerned_ltr
+                    && kind == ClKind::Text
+                    && gi == gi0 + 1
+                    && let Some(g) = shaped.get(gi0)
+                {
+                    let gm = unscaled.get_or_insert_with(|| st.face.unscaled_metrics());
+                    pair_with_next(g, gm.advance(g.gid)) * k * hscale
+                } else {
+                    0.0
+                };
                 // Clusters index the document text, never the displayed text.
                 let (cs, ce) = if substituted { remap_range(&map_starts, &orig_of, sub.len(), gs, ge) } else { (gs, ge) };
                 self.clusters.push(Cluster {
@@ -547,7 +558,7 @@ impl<'a> Builder<'a> {
                     obj_h: 0.0,
                     obj_d: 0.0,
                     dot: s == "." || s == ",",
-                    kern: if kind == ClKind::Text && g1 == g0 + 1 { kern } else { 0.0 },
+                    kern,
                 });
             }
             if matches!(dir, Dir::Para) {
