@@ -413,6 +413,11 @@ fn smart_art_design_layouts_are_one_strip_and_size_is_labelled() {
 /// control lies inside its group's access node.
 #[test]
 fn ribbon_groups_fit_above_their_labels() {
+    if crate::i18n::Lang::all().any(|l| l.code() == "ar")
+        && crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels", "Arab")
+    {
+        return;
+    }
     fn rects(node: &egui_kittest::Node<'_>, out: &mut Vec<egui::Rect>) {
         for child in node.children() {
             // The framework's parts (a split button's arrow, a field's adornments) can be nodes with no
@@ -471,6 +476,11 @@ fn ribbon_groups_fit_above_their_labels() {
 /// Language Preferences… opens Options › Language, and French text shows by name, checked.
 #[test]
 fn language_menu_reaches_every_language() {
+    if crate::i18n::Lang::all().any(|l| l.code() == "ar")
+        && crate::test_harness::skip_without_embedded_script("ribbon::tests::language_menu_reaches_every_language", "Arab")
+    {
+        return;
+    }
     let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Bonjour")), crate::Services::default());
     let mut h = tab_harness(app, "Review");
     click_button(&mut h, "Language");
