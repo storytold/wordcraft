@@ -246,6 +246,23 @@ fn merge_fields_prefer_an_exact_header_even_if_its_cell_is_blank() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "");
 }
 
+#[test]
+fn merge_fields_reject_ambiguous_underscore_fallback_in_either_column_order() {
+    for csv in ["Home Street_2,Home_Street 2\nOak Road,Elm Road", "Home_Street 2,Home Street_2\nElm Road,Oak Road"] {
+        let mut s = Session::new(Document::new());
+        s.run("mailings.recipients", &json!({"csv": csv})).unwrap();
+        s.run("insert.field", &json!({"instr": "MERGEFIELD Home_Street_2", "result": ""})).unwrap();
+
+        let check = s.run("mailings.checkErrors", &json!({})).unwrap();
+        assert_eq!(check["ok"], false);
+        assert_eq!(check["unknownFields"], json!(["Home_Street_2"]));
+        s.run("mailings.preview", &json!({"value": true})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "");
+        s.run("mailings.finish", &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "");
+    }
+}
+
 /// An IF, NEXTIF or SKIPIF compares the tested merge field after its capitalization switch.
 #[test]
 fn rule_conditions_apply_the_tested_fields_capitalization_switch() {

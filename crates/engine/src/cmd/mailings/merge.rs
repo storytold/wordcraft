@@ -64,7 +64,9 @@ pub(super) fn field_column(headers: &[String], field: &str) -> Option<usize> {
     headers.iter().position(|header| header.eq_ignore_ascii_case(field)).or_else(|| {
         // Word-authored fields can use underscores where the recipient header has spaces.
         let normalize = |byte: u8| if byte == b' ' { b'_' } else { byte.to_ascii_lowercase() };
-        headers.iter().position(|header| header.bytes().map(normalize).eq(field.bytes().map(normalize)))
+        let mut matches = headers.iter().enumerate().filter(|(_, header)| header.bytes().map(normalize).eq(field.bytes().map(normalize)));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
     })
 }
 
