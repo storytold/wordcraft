@@ -217,6 +217,9 @@ pub(super) fn table_layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     ] {
                         MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
                     }
+                    MenuItem::command(CommandRef::with_params("select.all", json!({"whole": false})))
+                        .label(tl!("Expand Selection").to_string())
+                        .show(ui);
                 },
             );
             ToggleButton::command(CommandRef::new("table.viewGridlines"))
