@@ -40,6 +40,10 @@ pub(crate) struct ChromeOpen {
     /// Per-frame counter bumped in `paint_window` while keyboard focus sits outside the document canvas,
     /// keeping `MemoView` mounted with the same `Id` while preventing stale focus/tooltip replay.
     pub(crate) focus_tick: u64,
+    /// The laid-out page count, read in `paint_window` before the slots are versioned. Every layout input
+    /// that does not bump `rev` (markup display, Read Mode sizing, hidden text) changes it, so the status
+    /// bar's "Page x of y" replays only while it is current.
+    pub(crate) page_total: usize,
 }
 
 /// The steps a bar's group of controls takes in a narrow window, from the fullest to the most compact.
@@ -417,6 +421,8 @@ impl WordApp {
         v.focus_mode.hash(&mut h);
         v.full_screen_view.hash(&mut h);
         v.marks.hash(&mut h);
+        v.field_codes.hash(&mut h);
+        self.session.prefs.marks.hidden.hash(&mut h);
         v.ruler.hash(&mut h);
         v.gridlines.hash(&mut h);
         v.table_gridlines.hash(&mut h);
@@ -532,7 +538,7 @@ impl WordApp {
     /// Version stamp for `AppShell`'s `status` slot (`None` while a transient status message is shown).
     pub(crate) fn status_bar_slot_version(&self) -> Option<u64> {
         use std::hash::{Hash as _, Hasher as _};
-        if self.status.is_some() || self.keytips_active {
+        if self.status_message().is_some() || self.keytips_active {
             return None;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -558,6 +564,12 @@ impl WordApp {
         self.session.view.dark_mode.hash(&mut h);
         self.session.view.marks.hash(&mut h);
         self.session.view.field_codes.hash(&mut h);
+        self.session.view.show_markup.hash(&mut h);
+        self.session.view.read_width.to_bits().hash(&mut h);
+        self.session.view.read_height.to_bits().hash(&mut h);
+        self.session.view.read_line_spacing.map(f32::to_bits).hash(&mut h);
+        self.session.view.read_column_width.map(f32::to_bits).hash(&mut h);
+        self.chrome.page_total.hash(&mut h);
         self.session.doc.settings.track_changes.hash(&mut h);
         self.session.read_aloud.open.hash(&mut h);
         self.chrome.status_fit.step().hash(&mut h);

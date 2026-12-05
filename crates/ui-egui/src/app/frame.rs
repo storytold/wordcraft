@@ -87,6 +87,8 @@ impl WordApp {
         if chrome_focus_live {
             self.chrome.focus_tick = self.chrome.focus_tick.wrapping_add(1);
         }
+        // The status bar replays on this count; the layout is cached, and the bar reads it anyway.
+        self.chrome.page_total = if self.has_document() { self.session.layout().pages.len() } else { 0 };
         let window = self.windows.shown();
         let stale = |app: &WordApp| app.windows.shown() != window;
         let mode = self.screen_mode();

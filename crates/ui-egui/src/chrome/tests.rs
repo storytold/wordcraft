@@ -1410,3 +1410,41 @@ fn ribbon_reruns_for_non_rev_state_and_context_menu_stays_open() {
     crate::test_harness::frames(&mut h, 2);
     assert_eq!(h.state().ribbon_slot_version(), Some(v_closed));
 }
+
+#[test]
+fn status_bar_version_tracks_layout_inputs_outside_rev_and_ignores_expired_messages() {
+    let mut app = new_app();
+    app.ui.language = "en".into();
+    let rev = app.session.rev();
+
+    // An expired message no longer holds the bar live (the field is only cleared on a document switch).
+    app.status = Some(crate::Status { text: "done".into(), until: 0.0, tone: craft::theme::variant::Tone::Neutral });
+    assert!(app.status_message().is_none());
+    let sb0 = app.status_bar_slot_version().expect("an expired status message must not keep the bar live");
+    app.status("shown now");
+    assert_eq!(app.status_bar_slot_version(), None, "a message still showing runs the bar live");
+    app.status = None;
+
+    // Layout inputs that relayout() without bumping rev: Review > Display for Review, and Read Mode sizing.
+    let mut changed = |app: &mut WordApp, f: &dyn Fn(&mut WordApp), what: &str| {
+        let before = app.status_bar_slot_version().unwrap();
+        f(app);
+        assert_eq!(app.session.rev(), rev);
+        assert_ne!(app.status_bar_slot_version(), Some(before), "{what}");
+    };
+    changed(&mut app, &|a| a.session.view.show_markup = !a.session.view.show_markup, "show_markup");
+    changed(&mut app, &|a| a.session.view.read_width += 10.0, "read_width");
+    changed(&mut app, &|a| a.session.view.read_height += 10.0, "read_height");
+    changed(&mut app, &|a| a.session.view.read_line_spacing = Some(1.5), "read_line_spacing");
+    changed(&mut app, &|a| a.session.view.read_column_width = Some(480.0), "read_column_width");
+    changed(&mut app, &|a| a.chrome.page_total += 1, "page_total");
+    assert_ne!(app.status_bar_slot_version(), Some(sb0));
+
+    // The ribbon shows these toggles too.
+    let rb = app.ribbon_slot_version().unwrap();
+    app.session.view.field_codes = !app.session.view.field_codes;
+    let rb1 = app.ribbon_slot_version().unwrap();
+    assert_ne!(rb1, rb, "field_codes");
+    app.session.prefs.marks.hidden = !app.session.prefs.marks.hidden;
+    assert_ne!(app.ribbon_slot_version(), Some(rb1), "prefs.marks.hidden");
+}
