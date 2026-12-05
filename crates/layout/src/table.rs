@@ -42,6 +42,9 @@ pub struct MergeEdges {
     pub end: Vec<Placed>,
     /// `(x, w)` of each vertical merge in this row that continues onto the following row.
     pub spans: Vec<(f32, f32)>,
+    /// `(x, w)` of each vertical merge that ends in this row: it too continues past the first part
+    /// of the row when the row is split.
+    pub ends: Vec<(f32, f32)>,
 }
 
 /// A cell of a [`RowLayout`].
@@ -1093,8 +1096,13 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 if let Some(e) = b.bottom.filter(Border::is_visible) {
                     merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
                 }
-            } else if let Some(e) = b.bottom.filter(Border::is_visible) {
-                items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+            } else {
+                if c.vmerge == VMerge::Continue {
+                    merge.ends.push((c.x, c.w));
+                }
+                if let Some(e) = b.bottom.filter(Border::is_visible) {
+                    items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+                }
             }
             if c.vmerge == VMerge::Continue {
                 let left = cont_height(&cont, &heights, ri, c.g, rh);
@@ -1437,7 +1445,13 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             bottom: row.bottom,
             edge: 0.0,
             cells: Vec::new(),
-            merge: MergeEdges { top: row.merge.top.clone(), end: at_y(&row.merge.end, cut), spans: row.merge.spans.clone() },
+            // Every merge in the row runs on from this part, those ending in the row too.
+            merge: MergeEdges {
+                top: row.merge.top.clone(),
+                end: at_y(&row.merge.end, cut),
+                spans: [row.merge.spans.as_slice(), &row.merge.ends].concat(),
+                ends: Vec::new(),
+            },
         },
         RowLayout {
             height,
@@ -1449,6 +1463,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 top: shorter(&row.merge.top, row.height - height),
                 end: at_y(&row.merge.end, height),
                 spans: row.merge.spans.clone(),
+                ends: row.merge.ends.clone(),
             },
         },
     ))

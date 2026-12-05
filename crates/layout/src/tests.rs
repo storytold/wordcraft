@@ -3463,6 +3463,39 @@ fn a_vertical_merge_across_a_page_break_stays_inside_the_page() {
     assert!(spanning, "the merge still spans the rows left on the page");
 }
 
+/// The same when the merge's last row is the one split: on each page its area ends with the
+/// part of that row there, whether the merge starts on that page or runs on from an earlier one.
+#[test]
+fn a_vertical_merge_whose_last_row_splits_ends_with_each_part() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{Rgb, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(20, 2, 468.0);
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = match i {
+            10 => VMerge::Restart,
+            11..=13 => VMerge::Continue,
+            _ => VMerge::None,
+        };
+    }
+    t.rows[10].cells[0].props.shading = Some(Rgb(200, 0, 0));
+    t.rows[13].cells[1].blocks = (0..80).map(|_| wordcraft_doc::para_block(Paragraph::with_text("line", Default::default()))).collect();
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let mut shaded_pages = 0;
+    for page in &l.pages {
+        // Where the rows on this page end, by the unmerged column.
+        let rows_end =
+            page.items.iter().filter_map(|i| if let Placed::Cell { rect, cell: 1, .. } = i { Some(rect.bottom()) } else { None }).fold(0.0, f32::max);
+        let fills: Vec<Rect> = page.items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some(*rect) } else { None }).collect();
+        shaded_pages += usize::from(!fills.is_empty());
+        for rect in fills {
+            assert!(rect.bottom() <= rows_end + 0.01, "{rect:?} runs past the rows on its page, which end at {rows_end}");
+        }
+    }
+    assert!(shaded_pages >= 3, "the last row splits over more than one page break: {shaded_pages}");
+}
+
 #[test]
 fn a_vertical_merge_aligns_its_text_with_the_first_page() {
     crate::test_fonts();
