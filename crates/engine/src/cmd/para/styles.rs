@@ -198,18 +198,20 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
 
     // Internally tagged enums buffer their fields before decoding them, bypassing StrictMap.
     fn validate_text_fill(fill: &Value) -> Result<(), serde_json::Error> {
+        let tag = fill.get("type").or_else(|| fill.get(0));
+        // Serde's numeric variant indices follow the TextFill declaration order.
+        let fields: &[_] = match (tag.and_then(Value::as_str), tag.and_then(Value::as_u64)) {
+            (Some("none"), _) | (_, Some(0)) => &["type"],
+            (Some("solid"), _) | (_, Some(1)) => &["type", "color", "transparency"],
+            (Some("gradient"), _) | (_, Some(2)) => &["type", "stops", "angle"],
+            _ => return Ok(()), // The regular decoder reports missing or unknown tags.
+        };
         let stops = if let Some(map) = fill.as_object() {
-            let fields: &[_] = match map.get("type").and_then(Value::as_str) {
-                Some("none") => &["type"],
-                Some("solid") => &["type", "color", "transparency"],
-                Some("gradient") => &["type", "stops", "angle"],
-                _ => return Ok(()), // The regular decoder reports missing or unknown tags.
-            };
             if let Some(key) = map.keys().find(|key| !fields.contains(&key.as_str())) {
                 return Err(serde::de::Error::custom(format!("`textEffects.fill`: unknown field `{key}`")));
             }
             map.get("stops")
-        } else if fill.get(0).and_then(Value::as_str) == Some("gradient") {
+        } else if fields.contains(&"stops") {
             fill.get(1)
         } else {
             None

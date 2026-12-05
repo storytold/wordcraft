@@ -8545,6 +8545,42 @@ fn styles_modify_checks_text_fills_in_positional_arguments() {
     assert_eq!(s.doc.styles.get("Heading1"), Some(&before));
 }
 
+#[test]
+fn styles_modify_checks_numeric_text_fill_tags() {
+    let mut refused = s();
+    let before = refused.doc.styles.get("Heading1").unwrap().clone();
+    for fill in [
+        json!({"type": 0, "bogus": 1}),
+        json!({"type": 1, "color": "FF0000", "bogus": 1}),
+        json!({"type": 2, "stops": [{"pos": 0, "color": "112233"}], "bogus": 1}),
+        json!({"type": 2, "stops": [{"pos": 0, "color": "112233", "bogus": 1}]}),
+        json!([2, [{"pos": 0, "color": "112233", "bogus": 1}], 45]),
+    ] {
+        let err = refused
+            .run("styles.modify", &json!({"style": "Heading1", "name": "Renamed", "para": {"spaceBefore": 123}, "chr": {"textEffects": [fill]}}))
+            .unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(ref detail) if detail.contains("unknown field") && detail.contains("bogus")), "{err:?}");
+        assert_eq!(refused.doc.styles.get("Heading1"), Some(&before));
+    }
+
+    let stops = json!([{"pos": 0, "color": "112233"}, [100, "445566", 25]]);
+    for (fill, named) in [
+        (json!({"type": 0}), json!({"type": "none"})),
+        (json!([0]), json!({"type": "none"})),
+        (json!({"type": 1, "color": "FF0000"}), json!({"type": "solid", "color": "FF0000", "transparency": 0.0})),
+        (json!([1, "FF0000", 0]), json!({"type": "solid", "color": "FF0000", "transparency": 0.0})),
+        (json!({"type": 2, "stops": stops, "angle": 45}), json!({"type": "gradient", "stops": stops, "angle": 45})),
+        (json!([2, stops, 45]), json!({"type": "gradient", "stops": stops, "angle": 45})),
+    ] {
+        let set_fill = |fill| {
+            let mut s = s();
+            s.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": fill}}})).unwrap();
+            s.doc.styles.get("Heading1").unwrap().chr.text_effects.as_ref().unwrap().fill.clone().unwrap()
+        };
+        assert_eq!(set_fill(fill), set_fill(named));
+    }
+}
+
 /// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
 /// still reads the serialized forms, and rejects a bad colour without touching the style.
 #[test]
