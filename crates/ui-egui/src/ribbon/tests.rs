@@ -1621,8 +1621,8 @@ fn the_shapes_menu_offers_its_basic_shapes_as_a_grid_of_tiles() {
     // Clicking each tile inserts its own shape kind into the document.
     for (i, &(label, kind, _)) in tiles.iter().enumerate() {
         if i > 0 {
-            h.query_all(By::new().role(Role::Button).label("Shapes")).next().expect("Shapes button").click();
-            crate::test_harness::frames(&mut h, 1);
+            // Picking a tile closes the menu.
+            click_button(&mut h, "Shapes");
         }
         let before = h.state().session.undo_depth();
         h.query_all(By::new().role(Role::ListItem).label(label)).next().unwrap_or_else(|| panic!("shape tile {label}")).click();
