@@ -30,19 +30,34 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
         return None;
     }
     let o = params.as_object_mut()?;
-    if !o.contains_key("text")
-        && let Some(text) = app.services.clipboard_text.as_ref().and_then(|f| f()).filter(|t| !t.is_empty())
-    {
-        // Picture files copied in a file manager reach us as their paths: paste the pictures,
-        // as Ctrl+V does.
-        if id == "edit.paste"
-            && app.session.math.is_none()
-            && paste_picture::names_picture_files(&text)
-            && let Some(r) = paste_picture::paste(app)
-        {
-            return Some(r);
+    if !o.contains_key("text") {
+        // Try plain text first
+        if let Some(text) = app.services.clipboard_text.as_ref().and_then(|f| f()).filter(|t| !t.is_empty()) {
+            // Picture files copied in a file manager reach us as their paths: paste the pictures,
+            // as Ctrl+V does.
+            if id == "edit.paste"
+                && app.session.math.is_none()
+                && paste_picture::names_picture_files(&text)
+                && let Some(r) = paste_picture::paste(app)
+            {
+                return Some(r);
+            }
+            o.insert("text".into(), Value::String(text));
+        } else if let Some(html) = app.services.clipboard_html.as_ref().and_then(|f| f()).filter(|t| !t.is_empty()) {
+            // Fallback: strip HTML tags to plain text for paste
+            let stripped = html
+                .replace("<br>", "\n")
+                .replace("<br/>", "\n")
+                .replace("<p>", "\n")
+                .replace("</p>", "\n");
+            let text = stripped
+                .chars()
+                .filter(|c| !c.is_ascii_control() || *c == '\n' || *c == '\t')
+                .collect::<String>();
+            if !text.trim().is_empty() {
+                o.insert("text".into(), Value::String(text));
+            }
         }
-        o.insert("text".into(), Value::String(text));
     }
     // Keep Text Only needs nothing more; a caller that passed formats of its own (an agent, Paste
     // Special's OK) has them already.
