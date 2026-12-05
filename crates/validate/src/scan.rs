@@ -3446,13 +3446,13 @@ fn branch_selection(stack: &[AltCtx]) -> BranchSelection {
 }
 
 /// Resolve an in-scope XML namespace prefix (already validated as an `NCName`) to its bound URI.
-fn resolve_prefix_uri(res: &NamespaceResolver, pfx: &str) -> Option<String> {
+fn resolve_prefix_uri<'a>(res: &'a NamespaceResolver, pfx: &str) -> Option<Cow<'a, str>> {
     if !is_xml_ncname(pfx) {
         return None;
     }
     let q = format!("{pfx}:_");
     match res.resolve_attribute(QName(q.as_bytes())).0 {
-        ResolveResult::Bound(Namespace(ns)) => Some(lossy(ns)),
+        ResolveResult::Bound(Namespace(ns)) => Some(String::from_utf8_lossy(ns)),
         _ => None,
     }
 }
@@ -3499,13 +3499,13 @@ fn collect_ignorable_uris(
                             Binding::Undeclared => {}
                             Binding::Resolved => {
                                 if let Some(uri) = resolve_prefix_uri(res, pfx) {
-                                    if active_uris.iter().any(|u| u == &uri) || uris.iter().any(|u| u == &uri) {
+                                    if active_uris.iter().any(|u| u == uri.as_ref()) || uris.iter().any(|u| u == uri.as_ref()) {
                                         continue;
                                     }
                                     if active_uris.len() + uris.len() >= MAX_MCE_SCOPE_ENTRIES {
                                         unread = true;
                                     } else {
-                                        uris.push(uri);
+                                        uris.push(uri.into_owned());
                                     }
                                 } else {
                                     unread = true;
@@ -3568,14 +3568,15 @@ fn collect_process_content(
                             Binding::Undeclared => {}
                             Binding::Resolved => {
                                 if let Some(uri) = resolve_prefix_uri(res, pfx) {
-                                    let already = active.iter().chain(entries.iter()).any(|(u, loc)| u == &uri && (loc == "*" || loc == local));
+                                    let already =
+                                        active.iter().chain(entries.iter()).any(|(u, loc)| u == uri.as_ref() && (loc == "*" || loc == local));
                                     if already {
                                         continue;
                                     }
                                     if active.len() + entries.len() >= MAX_MCE_SCOPE_ENTRIES {
                                         unread = true;
                                     } else {
-                                        entries.push((uri, local.to_string()));
+                                        entries.push((uri.into_owned(), local.to_string()));
                                     }
                                 } else {
                                     unread = true;
