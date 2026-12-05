@@ -287,6 +287,30 @@ fn prepare_custom_dictionary(s: &Session, setting: Option<&str>) -> Result<(Opti
     }
 }
 
+/// The user's home folder: `USERPROFILE` first on Windows, `HOME` first elsewhere, skipping
+/// empty values. The recent list reads it in the same order (#8865), so `~/…` means one folder.
+fn home_dir() -> Option<std::path::PathBuf> {
+    home_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+/// [`home_dir`] without the environment: the order the two values are read in depends on the
+/// platform, so it takes them as they are read.
+fn home_from(home: Option<std::ffi::OsString>, userprofile: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    let set = |v: Option<std::ffi::OsString>| v.filter(|h| !h.is_empty()).map(std::path::PathBuf::from);
+    let (first, second) = if cfg!(windows) { (userprofile, home) } else { (home, userprofile) };
+    set(first).or_else(|| set(second))
+}
+
+/// The path a folder setting names: `~/…` under the home folder, or the path as given. With no
+/// home folder to expand under, `~/` is refused rather than left as a relative path.
+fn expand_home(key: &str, f: &str, home: Option<&std::path::Path>) -> Result<std::path::PathBuf, CmdError> {
+    match (f.strip_prefix("~/"), home) {
+        (Some(rest), Some(h)) => Ok(h.join(rest)),
+        (Some(_), None) => Err(CmdError::Params(format!("`{key}`: cannot expand `~/` because HOME or USERPROFILE is not set"))),
+        (None, _) => Ok(std::path::PathBuf::from(f)),
+    }
+}
+
 /// A folder setting (`dictionariesFolder`, `userTemplatesFolder`): `auto` (or nothing) forgets
 /// it; otherwise an existing folder, given as an absolute path or one starting with `~/`. With
 /// `local_only`, a network folder is refused before anything looks at it (#2852): even checking
@@ -299,11 +323,7 @@ fn folder_setting(key: &str, f: &str, local_only: bool) -> Result<Option<String>
     if f.chars().count() > MAX_FOLDER_CHARS || f.chars().any(char::is_control) {
         return Err(CmdError::Params(format!("`{key}` isn't a folder path")));
     }
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(std::path::PathBuf::from);
-    let path = match (f.strip_prefix("~/"), home) {
-        (Some(rest), Some(h)) => h.join(rest),
-        _ => std::path::PathBuf::from(f),
-    };
+    let path = expand_home(key, f, home_dir().as_deref())?;
     if local_only && (super::templates::is_network_path(f) || super::templates::is_network_path(&path.to_string_lossy())) {
         return Err(CmdError::Params(format!("`{key}` can't be a network folder")));
     }
@@ -354,4 +374,46 @@ fn file_setting(key: &str, f: &str) -> Result<Option<String>, CmdError> {
 /// setting, applied when the app starts and when it changes).
 pub fn use_dictionaries_folder(folder: Option<&str>) {
     wordcraft_proof::set_dictionaries_folder(folder.map(std::path::PathBuf::from));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expand_home, home_from};
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    fn os(s: &str) -> Option<OsString> {
+        Some(OsString::from(s))
+    }
+
+    #[test]
+    fn the_home_folder_is_the_profile_folder_on_windows_and_home_elsewhere() {
+        let home = home_from(os("/home/u"), os("C:\\Users\\u"));
+        let expected = if cfg!(windows) { PathBuf::from("C:\\Users\\u") } else { PathBuf::from("/home/u") };
+        assert_eq!(home, Some(expected));
+    }
+
+    #[test]
+    fn an_empty_home_folder_is_skipped_for_the_other_one() {
+        assert_eq!(home_from(os(""), os("C:\\Users\\u")), Some(PathBuf::from("C:\\Users\\u")));
+        assert_eq!(home_from(os(""), None), None);
+    }
+
+    #[test]
+    fn no_home_folder_at_all_expands_to_nothing() {
+        assert_eq!(home_from(None, None), None);
+    }
+
+    #[test]
+    fn a_tilde_path_expands_under_the_home_folder() {
+        let home = Path::new("/home/u");
+        assert_eq!(expand_home("dictionariesFolder", "~/dic", Some(home)).unwrap(), PathBuf::from("/home/u/dic"));
+        assert_eq!(expand_home("dictionariesFolder", "/abs/dic", Some(home)).unwrap(), PathBuf::from("/abs/dic"));
+    }
+
+    #[test]
+    fn a_tilde_path_without_a_home_folder_is_refused() {
+        let err = expand_home("dictionariesFolder", "~/dic", None).unwrap_err();
+        assert!(format!("{err:?}").contains("cannot expand"), "{err:?}");
+    }
 }

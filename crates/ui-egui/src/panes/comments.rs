@@ -2,7 +2,7 @@ use craft::behavior::{EditEvent, IconId, Selection};
 use craft::review::ThreadId;
 use craft::review::ui::CommentsPanelState;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props, Show, ShowContainer};
+use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::primitives::IconSpec;
@@ -44,8 +44,7 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
             Text::new(tl!("Resolved").to_owned()).show(ui);
         }
     });
-    // Editable comment text (one undo step per edit, like the balloons).
-    comment_field(app, ui, document, id);
+    comment_field(app, ui, document, id, resolved);
     let open_key = egui::Id::unique(("comment_reply_open", document, id));
     let mut replying = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -128,23 +127,34 @@ pub(crate) fn state_has_drafts(state: &CommentsPanelState) -> bool {
 /// is cut off in a balloon that isn't selected (#3382).
 pub(crate) const COMMENT_ROWS: usize = 10;
 
-/// A comment's text, editable in place. Typing stays in a draft until the field's value lands (focus leaves it);
+/// The lines a comment or reply field in the pane shows at least. A field of one line is a single-line field, which
+/// doesn't wrap (#7906); from two lines it wraps its text and grows with it up to [`COMMENT_ROWS`]. The fields take
+/// the card's width, as they did before the port: a field measures its lines at the width it is offered, so one drawn
+/// at its own, narrower length would come out lines short of its text.
+const FIELD_LINES: usize = 2;
+
+/// An open comment's text is editable in place. Typing stays in a draft until the field's value lands (focus leaves it);
 /// then [`commit_comment`] writes it back with one `review.editComment`, so each editing session is one undo step.
 /// Escape gives back the text from before, so the draft goes.
-fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) {
+fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolved: bool) {
     let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part) else { return };
     let (thread, index) = (thread_of(app, id), message_index(app, id));
-    let shown = draft_of(app, id).unwrap_or_else(|| app.session.doc.plain_text(StoryRef::Part(part)));
-    // Read-only where comments can't change (a protected document), so nothing is typed in vain.
-    let editable = crate::app::command_board::command_enabled(app, "review.editComment");
+    let draft = if resolved { None } else { draft_of(app, id) };
+    let shown = draft.unwrap_or_else(|| app.session.doc.plain_text(StoryRef::Part(part)));
+    // Resolved text stays visible, but the card cannot start or commit an edit until reopened.
+    let editable = !resolved && crate::app::command_board::command_enabled(app, "review.editComment");
     let field = ui.make_persistent_id(("comment_edit", document, id));
     let out = TextField::new(tl!("Comment").to_owned(), Bind::given(shown))
         .id(field)
-        .lines(1)
+        .lines(FIELD_LINES)
         .max_lines(COMMENT_ROWS)
+        .sizing(Sizing::FillWidth)
         .placeholder(tl!("Add a comment").to_owned())
         .enabled(editable)
         .show(ui);
+    if resolved {
+        return;
+    }
     for event in out.events.iter() {
         match event {
             EditEvent::Update { value, .. } => drafts(app).editing = Some((thread, index, value.clone())),
@@ -198,8 +208,9 @@ fn reply_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) -> bool {
     let field = reply_id(document, id);
     let out = TextField::new(tl!("Reply").to_owned(), Bind::given(shown))
         .id(field)
-        .lines(1)
+        .lines(FIELD_LINES)
         .max_lines(COMMENT_ROWS)
+        .sizing(Sizing::FillWidth)
         .placeholder(tl!("Write a reply").to_owned())
         .enabled(editable)
         .show(ui);

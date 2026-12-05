@@ -7,14 +7,14 @@ use craft::ui::contract::{
     ActivateOn, Bind, BodyCx, CollectionEvent, Entry, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
 };
 use craft::ui::display::Divider;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout_components::Stack;
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::{HAlign, TextRun};
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use wordcraft_doc::props::Align;
 
-use super::common::{icon_only, menu_button};
+use super::common::{centred_two_rows, icon_only, menu_button, painted_ibeam_over, two_rows};
 use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
@@ -170,8 +170,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         };
         let face = Button::new(tl!("Paste").to_string()).icon(IconId::new("paste")).tooltip(paste_tip).arrangement(Arrangement::Stacked);
         menu_button(ui, face, tl!("Paste").to_string(), Some("edit.paste"), |ui, _| {
+            crate::canvas::context_menu::paste_menu_item(app, ui);
             for (label, id) in [
-                ("Paste", "edit.paste"),
                 ("Keep Text Only", "edit.pasteText"),
                 ("Merge Formatting", "edit.pasteMerge"),
                 ("Paste as Nested Table", "edit.pasteNestedTable"),
@@ -193,19 +193,23 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     });
     row.group(ribbon_group("font", "Font", "font", Some("format.fontDialog")), |ui| {
         // The Font and Paragraph groups' small buttons sit side by side with no gap, as the old ribbon's (1 pt apart),
-        // and show their icons alone so they never expand with text labels (#7308).
+        // and show their icons alone so they never expand with text labels (#7308). Their two rows spread over the
+        // height of the three rows beside them (`two_rows`).
         icon_only(ui, |ui| {
-            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-                Row::new().gap(Gap::None).show(ui, |ui, _| {
+            two_rows(ui, |ui, at| {
+                if at == 0 {
                     let mut family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
                     let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), &mut family);
+                    painted_ibeam_over(ui, &out.edit.response);
                     if let Some(f) = out.picked {
                         let _ = app.run("format.font", json!({"name": f}));
                     }
-                    let mut size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
-                    let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut size), font_size_entries())
+                    // Given, not bound: a bound local rebuilt from the engine each frame cancels the typed draft (#8921).
+                    let size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
+                    let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size), font_size_entries())
                         .tooltip(tl!("Font Size").to_string())
                         .show(ui);
+                    painted_ibeam_over(ui, &out.edit.response);
                     if let Some(v) = out.edit.events.committed()
                         && let Ok(x) = v.trim().parse::<f64>()
                     {
@@ -238,8 +242,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             .tooltip(tl!(tip).to_string())
                             .show(ui);
                     }
-                });
-                Row::new().gap(Gap::None).show(ui, |ui, _| {
+                } else {
                     for (icon, tip, id, on) in [("bold", "Bold", "format.bold", flag("bold")), ("italic", "Italic", "format.italic", flag("italic"))]
                     {
                         ToggleButton::command(CommandRef::new(id))
@@ -280,7 +283,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     menu_button(ui, face, tl!("Text Effects and Typography").to_string(), None, |ui, cx| text_effects_menu(ui, cx, app));
                     crate::colors::highlight_split(ui, app, tl!("Text Highlight Color"));
                     crate::colors::font_color_split(ui, app, tl!("Font Color"), Target::cmd("format.color").remember(Remember::FontColor));
-                });
+                }
             });
         });
     });
@@ -291,8 +294,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         let (align, rtl) = rp.as_ref().map_or((Align::Left, false), |r| (r.align.visual(r.bidi), r.bidi));
         let marks = app.session.view.marks;
         icon_only(ui, |ui| {
-            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-                Row::new().gap(Gap::None).show(ui, |ui, _| {
+            centred_two_rows(ui, |ui, at| {
+                if at == 0 {
                     SplitButton::<String>::command(
                         CommandRef::with_params("para.bullets", json!({})),
                         SplitMenu::Body(Box::new(|ui, cx| bullets_menu(ui, cx, app))),
@@ -310,6 +313,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                                 ("I. II. III.", "outline"),
                                 ("A. B. C.", "upperLetter"),
                                 ("a) b) c)", "lowerLetter"),
+                                ("a. b. c.", "lowerLetterDot"),
                                 ("i. ii. iii.", "lowerRoman"),
                             ] {
                                 MenuItem::command(CommandRef::with_params("para.numbering", json!({"kind": k}))).label(tl!(l).to_string()).show(ui);
@@ -351,9 +355,9 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             Divider::horizontal().show(ui);
                             MenuItem::command(CommandRef::new("list.define")).label(tl!("Define New Multilevel List…").to_string()).show(ui);
                             Divider::horizontal().show(ui);
-                            for lv in 0..5u64 {
+                            for lv in 0..9u64 {
                                 MenuItem::command(CommandRef::with_params("para.listLevel", json!({"level": lv})))
-                                    .label(format!("Change to Level {}", lv + 1))
+                                    .label(crate::i18n::fmt(tl!("Change to Level {n}"), &[("n", &(lv + 1).to_string())]))
                                     .show(ui);
                             }
                         })),
@@ -376,8 +380,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .selected(marks)
                         .tooltip(tl!("Show/Hide ¶").to_string())
                         .show(ui);
-                });
-                Row::new().gap(Gap::None).show(ui, |ui, _| {
+                } else {
                     for (icon, tip, id, on) in [
                         ("alignLeft", "Align Left", "para.alignLeft", align == Align::Left),
                         ("alignCenter", "Center", "para.alignCenter", align == Align::Center),
@@ -433,7 +436,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     .icon(IconId::new("borders"))
                     .tooltip(tl!("Borders").to_string())
                     .show(ui);
-                });
+                }
             });
         });
     });
@@ -525,6 +528,79 @@ mod tests {
     use serde_json::json;
     use wordcraft_engine::Session;
 
+    /// Unequal rows share the Paragraph body's horizontal centre, also in an RTL layout and in
+    /// the collapsed group's popover. Centring must not stretch, shrink, overlap or drop controls.
+    #[test]
+    fn paragraph_rows_share_a_centre_without_changing_their_controls() {
+        const ROWS: [&[&str]; 2] = [
+            &["Bullets", "Numbering", "Multilevel List", "Decrease Indent", "Increase Indent", "Sort", "Show/Hide ¶"],
+            &[
+                "Align Left",
+                "Center",
+                "Align Right",
+                "Justify",
+                "Left-to-Right Text Direction",
+                "Right-to-Left Text Direction",
+                "Line and Paragraph Spacing",
+                "Shading",
+                "Borders",
+            ],
+        ];
+        let mut original_sizes: Option<Vec<egui::Vec2>> = None;
+        for (width, rtl, collapsed) in [(1440.0, false, false), (700.0, false, true), (1440.0, true, false), (700.0, true, true)] {
+            let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+            app.ui.language = "en".into();
+            let mut h = crate::test_harness::builder().with_size(vec2(width, 900.0)).build_ui_state(
+                move |ui, app: &mut WordApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    // Keep names in English: this fixture tests the layout direction, not translations.
+                    ctx.global_style_mut(|style| style.right_to_left = rtl);
+                    let direction = if rtl { craft::i18n::Direction::Rtl } else { craft::i18n::Direction::Ltr };
+                    craft::ui::runtime::env::with_env(ui, |overrides| overrides.direction = Some(direction), |ui| app.ui(ui));
+                    ctx.global_style_mut(|style| style.right_to_left = false);
+                },
+                app,
+            );
+            crate::test_harness::cjk_stand_in(&h.ctx);
+            crate::test_harness::frames(&mut h, 6);
+            if collapsed {
+                assert!(h.query_all(By::new().role(Role::Button).label("Bullets")).next().is_none(), "narrow Paragraph starts collapsed");
+                h.get_by_role_and_label(Role::Button, "Paragraph").click();
+                crate::test_harness::frames(&mut h, 4);
+            }
+            let bounds = ROWS.map(|names| names.iter().map(|name| h.get_by_role_and_label(Role::Button, name).rect()).collect::<Vec<_>>());
+            let rows = bounds.each_ref().map(|rects| rects.iter().fold(egui::Rect::NOTHING, |all, rect| all.union(*rect)));
+            assert!(
+                (rows[0].center().x - rows[1].center().x).abs() <= 0.5,
+                "width={width}, rtl={rtl}, collapsed={collapsed}: Paragraph row contents should share a centre: {rows:?}"
+            );
+            let sizes = bounds.iter().flatten().map(egui::Rect::size).collect::<Vec<_>>();
+            if let Some(original) = &original_sizes {
+                for (size, before) in sizes.iter().zip(original) {
+                    assert!((*size - *before).length() <= 0.5, "a direction or group-level change resized a control: {before:?} -> {size:?}");
+                }
+            } else {
+                original_sizes = Some(sizes);
+            }
+            for (names, rects) in ROWS.iter().zip(&bounds) {
+                for (name, rect) in names.iter().zip(rects) {
+                    assert!(rect.width() >= 23.5 && rect.height() >= 23.5, "{name}: the 24-point command target shrank: {rect:?}");
+                }
+                for pair in rects.windows(2) {
+                    assert!((pair[0].center().y - pair[1].center().y).abs() <= 0.5, "controls left their row: {pair:?}");
+                    let (left, right) = if rtl { (pair[1], pair[0]) } else { (pair[0], pair[1]) };
+                    assert!((left.right() - right.left()).abs() <= 0.5, "controls should remain adjacent, without overlaps or new gaps: {pair:?}");
+                }
+            }
+            for name in ["Bullets", "Numbering", "Multilevel List", "Shading", "Borders"] {
+                let whole = h.get_by_role_and_label(Role::Button, name).rect();
+                let arrow = h.get_by_role_and_label(Role::Button, &format!("{name} options")).rect();
+                assert!(whole.expand(0.5).contains_rect(arrow), "{name}'s menu target left the split button: {arrow:?}, {whole:?}");
+            }
+        }
+    }
+
     /// #7317: focusing a real ribbon control (`Bold` -> `Tab`) via keyboard shows its hint only
     /// after `tooltip::DELAY`, and hides it while a ribbon menu is open.
     #[test]
@@ -552,7 +628,9 @@ mod tests {
         h.app_frame();
         assert!(!tooltip_visible(&h), "just focused: hint should not show before tooltip delay");
 
-        let delay_frames = (craft::ui::contract::tooltip::DELAY / 0.25).ceil() as usize + 3;
+        let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+        assert!(step_dt > 0.0, "harness step_dt must be positive, got {step_dt}");
+        let delay_frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
         for _ in 0..delay_frames {
             h.step();
         }
