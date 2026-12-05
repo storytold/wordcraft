@@ -48,7 +48,13 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
             if let Ok(mut a) = app.try_borrow_mut() {
                 // The readouts are secondary text, as v0.19.1 drew them (#8811): craft's ghost button takes the muted ink
                 // where it passes text contrast.
-                let rect = with_env(ui, |o| o.values.set(AfterInk::Muted), |ui| readouts(&mut a, ui));
+                let rect = with_env(
+                    ui,
+                    |o| {
+                        o.values.set(AfterInk::Muted);
+                    },
+                    |ui| readouts(&mut a, ui),
+                );
                 page.set(Some(rect));
             }
         });
