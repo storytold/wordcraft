@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 use wordcraft_doc::math_edit::MathPos;
-use wordcraft_doc::para::OBJ;
+use wordcraft_doc::para::{NBSP, OBJ};
 use wordcraft_doc::{InlineObject, Paragraph, Path, Pos, StoryRef};
 use wordcraft_layout::ViewMode;
 
@@ -184,23 +184,30 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     sel_result(s)
 }
 
-/// The two ends of a hidden deletion share a caret position. Cross the hidden
-/// span before taking the normal grapheme step, including adjacent deletions.
-fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool, hides: impl Fn(Option<u32>) -> bool) -> usize {
-    // At a run boundary, inspect the byte on the side the caret is moving toward.
-    let Some(byte) = off.checked_sub(usize::from(is_left)).filter(|&byte| byte < para.len()) else { return off };
-    // Runs store lengths, so find the containing run from the nearer end of the paragraph.
-    let found = if byte < para.len() / 2 {
+/// Find the run containing `byte` from the nearer end of `para`.
+fn run_at_byte(para: &Paragraph, byte: usize) -> Option<(usize, std::ops::Range<usize>)> {
+    if byte >= para.len() {
+        return None;
+    }
+    if byte < para.len() / 2 {
         para.run_ranges().enumerate().find_map(|(i, (range, _))| range.contains(&byte).then_some((i, range)))
     } else {
         let mut end = para.len();
         para.runs.iter().enumerate().rev().find_map(|(i, run)| {
-            let range = end - run.len..end;
-            end = range.start;
+            let start = end.saturating_sub(run.len);
+            let range = start..end;
+            end = start;
             range.contains(&byte).then_some((i, range))
         })
-    };
-    let Some((i, range)) = found else { return off };
+    }
+}
+
+/// The two ends of a hidden deletion share a caret position. Cross the hidden
+/// span before taking the normal grapheme step, including adjacent deletions.
+fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool, hides: impl Fn(Option<u32>) -> bool) -> usize {
+    // At a run boundary, inspect the byte on the side the caret is moving toward.
+    let Some(byte) = off.checked_sub(usize::from(is_left)) else { return off };
+    let Some((i, range)) = run_at_byte(para, byte) else { return off };
     if !hides(para.runs[i].props.del) {
         return off;
     }
@@ -256,18 +263,94 @@ fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) 
     Pos { story, path, off }
 }
 
-fn word_left(s: &mut Session, p: &Pos) -> Pos {
-    match s.doc.para_at(p) {
-        Some(para) if p.off > 0 => Pos { off: para.word_start(p.off), ..p.clone() },
-        _ => step_to_neighbor(s, p, true, false),
+fn visible_word_start(para: &Paragraph, off: usize) -> Option<usize> {
+    let off = para.clamp(off);
+    let byte = off.checked_sub(1)?;
+    let (i, range) = run_at_byte(para, byte)?;
+    let mut idx = off;
+    let mut seen_word = false;
+    let mut seen_visible = false;
+    let mut end = range.end;
+    for run in para.runs[..=i].iter().rev() {
+        let start = end.saturating_sub(run.len);
+        let range_end = end.min(off);
+        end = start;
+        if run.props.del.is_some() {
+            continue;
+        }
+        let Some(slice) = para.text.get(start..range_end) else { continue };
+        for (rel, c) in slice.char_indices().rev() {
+            seen_visible = true;
+            if wordcraft_doc::bidi::is_word_char(c) {
+                seen_word = true;
+                idx = start + rel;
+            } else if seen_word {
+                return Some(idx);
+            } else {
+                idx = start + rel;
+            }
+        }
     }
+    seen_visible.then_some(idx)
+}
+
+fn visible_word_end(para: &Paragraph, off: usize) -> Option<usize> {
+    let off = para.clamp(off);
+    let (i, range) = run_at_byte(para, off)?;
+    let mut first_word = None;
+    let mut in_space = false;
+    let mut last_end = None;
+    let mut run_start = range.start;
+    for run in &para.runs[i..] {
+        let run_end = run_start.saturating_add(run.len);
+        let start = run_start.max(off);
+        run_start = run_end;
+        if run.props.del.is_some() {
+            continue;
+        }
+        let Some(slice) = para.text.get(start..run_end) else { continue };
+        for (rel, c) in slice.char_indices() {
+            let abs = start + rel;
+            last_end = Some(abs + c.len_utf8());
+            let is_first = first_word.is_none();
+            let fw = *first_word.get_or_insert_with(|| wordcraft_doc::bidi::is_word_char(c) && c != '\'');
+            let w = wordcraft_doc::bidi::is_word_char(c);
+            if c == ' ' || c == NBSP {
+                in_space = true;
+                continue;
+            }
+            if in_space || (fw && !w) || (!fw && !is_first) {
+                return Some(abs);
+            }
+        }
+    }
+    last_end
+}
+
+fn word_left(s: &mut Session, p: &Pos) -> Pos {
+    if let Some(para) = s.doc.para_at(p) {
+        if !s.view.show_markup {
+            if let Some(off) = visible_word_start(para, p.off) {
+                return Pos { off, ..p.clone() };
+            }
+        } else if p.off > 0 {
+            return Pos { off: para.word_start(p.off), ..p.clone() };
+        }
+    }
+    step_to_neighbor(s, p, true, false)
 }
 
 fn word_right(s: &mut Session, p: &Pos) -> Pos {
-    match s.doc.para_at(p) {
-        Some(para) if p.off < para.len() => Pos { off: para.word_end(p.off), ..p.clone() },
-        _ => step_to_neighbor(s, p, false, false),
+    if let Some(para) = s.doc.para_at(p) {
+        if !s.view.show_markup {
+            if let Some(off) = visible_word_end(para, p.off) {
+                return Pos { off, ..p.clone() };
+            }
+        } else if p.off < para.len() {
+            return Pos { off: para.word_end(p.off), ..p.clone() };
+        }
     }
+    step_to_neighbor(s, p, false, false)
 }
 
 fn para_up(s: &mut Session, p: &Pos) -> Pos {
