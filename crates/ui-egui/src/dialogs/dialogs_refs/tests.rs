@@ -336,6 +336,72 @@ fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
     assert_eq!(instrs(h.state()).into_iter().filter(|i| i.starts_with("INDEX")).collect::<Vec<_>>(), [instr.to_string()]);
 }
 
+#[test]
+fn index_dialog_and_update_preserve_the_leader_for_a_hidden_tab() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use wordcraft_doc::Path;
+    use wordcraft_doc::props::{CharProps, TabAlign, TabLeader, TabStop};
+
+    let mut a = app("Kilns are hot.");
+    a.session.view.marks = false;
+    a.session.prefs.marks.hidden = false;
+    a.session.run("references.markEntry", &json!({"entry": "Kilns"})).unwrap();
+    a.session.run("caret.docEnd", &json!({})).unwrap();
+    a.session.run("references.index", &json!({"rightAlign": true, "headings": false, "tabLeader": "hyphen"})).unwrap();
+    let header = a
+        .session
+        .doc
+        .body
+        .iter()
+        .position(|b| {
+            b.as_para().is_some_and(|p| p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, .. } if instr.starts_with("INDEX"))))
+        })
+        .unwrap();
+    let path = Path::top(header + 1);
+    let add_hidden_tab = |a: &mut WordApp| {
+        let p = a.session.doc.para_mut(StoryRef::Body, &path).unwrap();
+        assert_eq!(p.plain_text(), "Kilns\t1");
+        // A full hidden-text render would move the separator past the 90-point stop.
+        p.insert_text(0, &"W".repeat(24), &CharProps { hidden: Some(true), ..Default::default() }).unwrap();
+        p.props.tabs = Some(vec![
+            TabStop { pos: 5.0, align: TabAlign::Right, leader: TabLeader::Dot },
+            TabStop { pos: 90.0, align: TabAlign::Right, leader: TabLeader::Hyphen },
+            TabStop { pos: 380.0, align: TabAlign::Right, leader: TabLeader::Underscore },
+        ]);
+        let offset = p.text.rfind('\t').unwrap();
+        a.session.touch();
+        assert_eq!(IndexForm::read(a).leader, "hyphen", "the visible tab uses the 90-point stop");
+        let p = a.session.doc.para_mut(StoryRef::Body, &path).unwrap();
+        p.format(offset, offset + 1, &|props| props.hidden = Some(true)).unwrap();
+        a.session.touch();
+        offset
+    };
+    let tab_offset = add_hidden_tab(&mut a);
+    assert_eq!(a.run("references.index", json!({})).unwrap(), json!({"pending": "index"}));
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(4);
+    assert_eq!(form::<IndexForm>(h.state()).leader, "hyphen");
+    let before = h.state().session.doc.para(StoryRef::Body, &path).unwrap();
+    assert_eq!(before.props_of_char(tab_offset).hidden, Some(true), "opening the dialog leaves the original tab hidden");
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert!(!is_open::<IndexForm>(h.state()));
+    let leader = |a: &WordApp| a.session.doc.para(StoryRef::Body, &path).unwrap().props.tabs.as_ref().unwrap()[0].leader;
+    assert_eq!(leader(h.state()), TabLeader::Hyphen, "unchanged OK preserves the hidden tab's leader");
+
+    add_hidden_tab(h.state_mut());
+    h.state_mut().session.run("references.updateIndex", &json!({})).unwrap();
+    assert_eq!(leader(h.state()), TabLeader::Hyphen, "Update Index preserves the hidden tab's leader");
+}
+
 /// #402: Custom Table of Contents and its Options make the TOC switches, and the dialog
 /// opens again with them.
 #[test]

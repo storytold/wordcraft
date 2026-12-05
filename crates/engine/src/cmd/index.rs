@@ -166,8 +166,18 @@ fn entry_leader(s: &mut Session, tabs: &[(usize, usize)]) -> Option<TabLeader> {
     if let Some(leader) = from_layout(&s.output_layout_of(&s.doc, false, false)) {
         return Some(leader);
     }
-    // Hidden tabs can be absent from both layouts. Keep the saved leader when all effective
-    // explicit stops agree, without guessing which stop a hidden tab would have reached.
+    // Measure hidden separators without revealing other hidden text, which could move the tab
+    // past a different stop. The measurement leaves the document and view unchanged.
+    let mut measurement = s.doc.clone();
+    for &(block, offset) in tabs {
+        if let Ok(p) = measurement.para_mut(StoryRef::Body, &Path::top(block)) {
+            let _ = p.format(offset, offset + 1, &|props| props.hidden = Some(false));
+        }
+    }
+    if let Some(leader) = from_layout(&s.output_layout_of(&measurement, false, false)) {
+        return Some(leader);
+    }
+    // If the tab is still absent, retain an unambiguous saved leader.
     let mut saved = tabs
         .iter()
         .filter_map(|&(block, _)| s.doc.body.get(block)?.as_para())
