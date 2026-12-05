@@ -3935,14 +3935,19 @@ fn nested_turned_cells_in_growing_at_least_rows_do_not_double_per_level() {
 /// tall (Word for Windows: 70 lines beside a short `btLr` caption take 2 pages, the caption at
 /// the bottom of the first part, none in the second). WordCraft moved the turned text on whole, like a picture,
 /// and being as long as the whole row it never fitted: the row was pushed on page after page.
+/// A merge's start that no row below continues (as a copied slice of a table can leave) splits
+/// the same way.
 #[test]
 fn a_split_row_keeps_its_turned_text_in_the_part_on_the_page() {
     crate::test_fonts();
-    for dir in [TextDirection::Up, TextDirection::Down] {
+    for (dir, lone) in [(TextDirection::Up, false), (TextDirection::Down, false), (TextDirection::Up, true)] {
         let mut d = turned_table(dir, "Side caption", None);
         if let Some(Block::Table(t)) = d.body.get_mut(1).map(Arc::make_mut) {
             t.rows[0].cells[0].blocks =
                 (1..=70).map(|i| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("entry {i}"), Default::default()))).collect();
+            if lone {
+                t.rows[0].cells[1].props.vmerge = wordcraft_doc::props::VMerge::Restart;
+            }
         }
         let l = lay(&d);
         assert_eq!(l.pages.len(), 2, "{dir:?}: split from the first page");

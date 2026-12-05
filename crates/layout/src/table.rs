@@ -1238,6 +1238,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             let end = (c.vmerge != VMerge::Continue && c.turned.is_none()).then_some(c.end + dy);
             // Turned text that doesn't fit across its cell is cut off at the cell's edges.
             let clip_turned = c.turned.is_some();
+            let last_of_merge = c.vmerge == VMerge::None || !cont.get(ri + 1).is_some_and(|v| v.contains(&c.g));
             let mut cell_items = c.items;
             let mut turned_part = None;
             if let Some(tn) = c.turned {
@@ -1264,7 +1265,9 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                         relay_turned(ctx, (story, &cell.blocks, &cpath, text, depth), (tn.turn, cw, len), c.valign, off, &tn.snap);
                 }
                 turn_onto_row(ctx, &mut cell_items, tn.turn, (c.x, c.w, m), c.valign, (across, at), (tn.top, len));
-                if c.vmerge == VMerge::None {
+                // A cell merged with the rows below keeps its turned text whole; a merge's start
+                // that nothing continues is a cell of its own row.
+                if last_of_merge {
                     turned_part = Some(TurnedPart {
                         part: ci,
                         ri,
@@ -1304,7 +1307,6 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             if top_vis && let Some(e) = b.top.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
             }
-            let last_of_merge = c.vmerge == VMerge::None || !cont.get(ri + 1).is_some_and(|v| v.contains(&c.g));
             if last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
             }
