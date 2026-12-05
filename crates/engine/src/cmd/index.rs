@@ -136,8 +136,11 @@ fn index_field(s: &Session) -> Option<(usize, String)> {
     })
 }
 
-fn entry_leader(p: &Paragraph) -> Option<TabLeader> {
-    p.props.tabs.as_ref()?.last().map(|tab| tab.leader)
+fn entry_leader(s: &Session, p: &Paragraph, text: &str) -> Option<TabLeader> {
+    if !text.contains('\t') {
+        return None;
+    }
+    s.doc.styles.resolve_para(&p.props).tabs.iter().rfind(|tab| tab.align == TabAlign::Right).map(|tab| tab.leader)
 }
 
 /// The index Insert Index will update and the leader its current result shows.
@@ -149,7 +152,7 @@ pub fn index_settings(s: &Session) -> Option<(FieldCode, Option<TabLeader>)> {
             .iter()
             .skip(i + 1)
             .map_while(|b| b.as_para().filter(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)))
-            .find_map(entry_leader);
+            .find_map(|p| entry_leader(s, p, &p.text));
         return Some((FieldCode::parse(&instr), leader));
     }
 
@@ -165,10 +168,7 @@ pub fn index_settings(s: &Session) -> Option<(FieldCode, Option<TabLeader>)> {
             let p = s.doc.body.get(j)?.as_para()?;
             let from = if j == i { start } else { 0 };
             let to = if j == last { end } else { p.len() };
-            if !p.text.get(from..to)?.contains('\t') {
-                return None;
-            }
-            s.doc.styles.resolve_para(&p.props).tabs.iter().rfind(|tab| tab.align == TabAlign::Right).map(|tab| tab.leader)
+            entry_leader(s, p, p.text.get(from..to)?)
         });
         Some((field, leader))
     })
@@ -380,7 +380,7 @@ pub fn rebuild_from(s: &mut Session, i: usize, leader: Option<TabLeader>, instr:
     let mut old_leader = None;
     let mut old_sect = None;
     while let Some(p) = s.doc.body.get(i + 1).and_then(|b| b.as_para()).filter(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)) {
-        old_leader = old_leader.or_else(|| entry_leader(p));
+        old_leader = old_leader.or_else(|| entry_leader(s, p, &p.text));
         if p.section.is_some() {
             old_sect = p.section.clone();
         }

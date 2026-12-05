@@ -240,6 +240,8 @@ fn index_and_mark_entry_dialogs_write_switches() {
 
 #[test]
 fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
+    use std::sync::Arc;
+
     use egui::accesskit::{Role, Toggled};
     use egui_kittest::kittest::{NodeT, Queryable};
     use wordcraft_doc::Path;
@@ -251,9 +253,7 @@ fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
 
     // Wrap a generated entry so the imported field has a real result with a non-dot leader.
     a.session.run("caret.docEnd", &json!({})).unwrap();
-    a.session
-        .run("references.index", &json!({"type": "runIn", "columns": 3, "rightAlign": true, "headings": false, "tabLeader": "hyphen"}))
-        .unwrap();
+    a.session.run("references.index", &json!({"type": "runIn", "columns": 3, "rightAlign": true, "headings": false, "tabLeader": "hyphen"})).unwrap();
     let instr = "INDEX \\c \"3\" \\e \"\t\" \\r";
     let is_index = |o: &InlineObject| matches!(o, InlineObject::Field { instr: code, .. } if code == instr);
     let header = a.session.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.objects.iter().any(is_index))).unwrap();
@@ -305,6 +305,23 @@ fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
     h.get_by_role_and_label(Role::Button, "OK").click();
     h.run_steps(3);
     assert_eq!(entry_tab(h.state()), expected_tab);
+
+    // The inline entry can also get its tab stop from its paragraph style.
+    let a = h.state_mut();
+    let doc = &mut a.session.doc;
+    let entry = doc.para_mut(StoryRef::Body, &Path::top(header + 1)).unwrap();
+    assert_eq!(entry.props.style.as_deref(), Some("ListEntry"));
+    let tabs = entry.props.tabs.take().expect("the generated entry's tab");
+    entry.touch();
+    Arc::make_mut(&mut doc.styles).get_mut("ListEntry").unwrap().para.tabs = Some(tabs);
+    a.session.touch();
+
+    h.state_mut().run("references.index", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(form::<IndexForm>(h.state()).leader, "hyphen", "the dialog reads the inherited leader");
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(entry_tab(h.state()), expected_tab, "OK preserves the inherited leader");
 
     h.state_mut().run("references.index", json!({})).unwrap();
     h.run_steps(3);
