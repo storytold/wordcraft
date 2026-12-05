@@ -172,6 +172,10 @@ impl FontForm {
     /// The fields as the selection stands: its formatting, the fonts as the boxes show them, and what the
     /// body needs of the app (catalog, stored names, paper), so the body never reads the app.
     pub(crate) fn read(app: &mut WordApp) -> FontForm {
+        // Use the pure formatting command to apply pending edits without leaving Markdown Source.
+        if app.session.md_source.as_ref().is_some_and(|source| source.is_pending()) {
+            let _ = app.session.run("format.state", &json!({}));
+        }
         let (st, named_east_asian) = wordcraft_engine::cmd::format::state_with_named_east_asian_font(&app.session);
         let s = |k: &str| st.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let b = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);

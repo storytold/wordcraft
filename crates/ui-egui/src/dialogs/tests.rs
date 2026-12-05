@@ -764,6 +764,31 @@ fn paragraph_dialog_changes_direction() {
 // ---------------------------------------------------------------- Font
 
 #[test]
+fn font_dialog_reads_pending_markdown_source_formatting() {
+    let doc = wordcraft_engine::io::open_bytes("font-dialog.md", b"Example\n").unwrap();
+    let mut session = Session::new(doc);
+    session.path = Some("font-dialog.md".into());
+    let mut app = WordApp::new(session, crate::Services::default());
+    app.session.run("select.text", &json!({"text": "Example"})).unwrap();
+    let undo_before = app.session.undo_depth();
+    app.session.run("view.markdownSource", &json!({"value": true})).unwrap();
+    app.session.run("view.markdownSourceText", &json!({"text": "**Example**\n"})).unwrap();
+    assert!(app.session.md_source.as_ref().unwrap().is_pending());
+    assert_eq!(wordcraft_engine::cmd::format::state_with_named_east_asian_font(&app.session).0["bold"], false);
+    assert_eq!(app.session.undo_depth(), undo_before);
+
+    app.run("ui.dialog", json!({"name": "font"})).unwrap();
+    assert!(app.dialog_host.get::<FontHost>().unwrap().form().bold);
+    assert!(!app.session.md_source.as_ref().unwrap().is_pending());
+    assert_eq!(app.session.undo_depth(), undo_before + 1);
+
+    app.session.run("view.markdownSource", &json!({"value": false})).unwrap();
+    assert_eq!(app.session.undo_depth(), undo_before + 1);
+    app.session.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(app.session.run("format.state", &json!({})).unwrap()["bold"], false);
+}
+
+#[test]
 fn font_dialog_shows_asian_picker_for_a_named_face_text_or_locale_but_not_a_latin_fallback() {
     use std::sync::Arc;
     use wordcraft_doc::props::ThemeFont;
