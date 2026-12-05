@@ -105,6 +105,29 @@ fn caption_dialog_remembers_the_last_label() {
     assert_eq!(CaptionForm::read(a).label, "Figure");
 }
 
+/// #8042: the caption's preview is a separate label, not a prefix inside the field; an empty
+/// field shows only its placeholder.
+#[test]
+fn caption_preview_is_a_separate_label() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut a = app("A chart");
+    a.run("select.text", json!({"text": "A chart"})).unwrap();
+    a.run("references.caption", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(4);
+    let field = h.get_by_role_and_label(Role::TextInput, "Caption:");
+    assert_eq!(field.value().as_deref(), Some(""), "the caption field starts empty");
+    assert!(h.query_by_role_and_label(Role::Label, "Figure 1").is_some(), "the preview is its own label");
+}
+
 /// #916: Cross-reference from the ribbon opens a dialog listing the targets of each type
 /// (equation captions too) and inserts a `REF` field to the one picked.
 #[test]
@@ -213,6 +236,50 @@ fn index_and_mark_entry_dialogs_write_switches() {
     a.run("references.index", f.params()).unwrap();
     assert!(instrs(&a).contains(&"INDEX \\h \"A\" \\c \"2\" \\e \"\t\" \\r".to_string()), "{:?}", instrs(&a));
     assert_eq!(IndexForm::read(&a), f, "the dialog shows the index's settings");
+}
+
+#[test]
+fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use wordcraft_doc::{Block, Paragraph, Path};
+
+    let mut a = app("Kilns are hot.");
+    a.run("select.text", json!({"text": "Kilns"})).unwrap();
+    a.session.run("references.markEntry", &json!({})).unwrap();
+
+    // Original synthetic range field with non-default type, columns, alignment and headings.
+    let instr = "INDEX \\c \"3\" \\e \"\t\" \\r";
+    let mut para = Paragraph::new();
+    para.insert_object(0, InlineObject::FieldEnd, &Default::default()).unwrap();
+    para.insert_object(0, InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false }, &Default::default()).unwrap();
+    let last = a.session.doc.body.len();
+    a.session.doc.insert_block(StoryRef::Body, &Path::top(last), Block::Para(para)).unwrap();
+    a.session.touch();
+
+    assert_eq!(a.run("references.index", json!({})).unwrap(), json!({"pending": "index"}));
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Dialog, "Index");
+    let opened = form::<IndexForm>(h.state());
+    assert_eq!((opened.kind.as_str(), opened.columns, opened.right_align, opened.headings), ("runIn", 3, true, false));
+    assert_eq!(h.state().session.doc.field_ranges(StoryRef::Body)[0].instr, instr, "opening leaves the range field intact");
+    let right_aligned = h.get_by_role_and_label(Role::CheckBox, "Page numbers at the right margin").accesskit_node().toggled();
+    assert_eq!(right_aligned, Some(Toggled::True));
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Letter headings").accesskit_node().toggled(), Some(Toggled::False));
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert!(!is_open::<IndexForm>(h.state()), "OK closes the dialog");
+    let indexes: Vec<_> = instrs(h.state()).into_iter().filter(|i| i.starts_with("INDEX")).collect();
+    assert_eq!(indexes, [instr.to_string()], "the rebuilt index keeps the same switches");
+    assert!(h.state().session.doc.field_ranges(StoryRef::Body).is_empty(), "the range was replaced in place");
 }
 
 /// #402: Custom Table of Contents and its Options make the TOC switches, and the dialog
