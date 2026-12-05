@@ -2471,6 +2471,75 @@ fn a_picture_linked_from_its_context_menu_shows_and_follows_its_link() {
     }
 }
 
+/// #9145: Ctrl/⌘ over a linked picture or shape shows the pointing hand (even when selected),
+/// while Ctrl/⌘+Shift keeps the object drag/copy cursor since Shift suppresses link following.
+#[test]
+fn ctrl_over_linked_object_shows_pointing_hand() {
+    use craft::behavior::cursor::{Cursor, CursorIcon};
+
+    for case in ["inline-picture", "floating-picture", "shape"] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        if case == "shape" {
+            a.run("insert.shape", json!({"kind": "rectangle", "width": 160, "height": 80})).unwrap();
+        } else {
+            let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+            let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+            a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 160})).unwrap();
+            if case == "floating-picture" {
+                a.run("arrange.wrap", json!({"wrap": "inFrontOfText"})).unwrap();
+            }
+        }
+        let pos = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+        let end = Pos { off: pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..pos.clone() };
+        a.run("insert.link", json!({"url": "https://example.com/obj"})).unwrap();
+        // Also test when unselected (caret back in body text).
+        a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        steps(&mut h, 6);
+        let rect = h.state_mut().session.layout().object(&pos, 0).expect("the object is laid out").rect;
+        let at = page_to_screen(h.state_mut(), 0, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).expect("on screen");
+        let cursor_at = |h: &mut H, mods: egui::Modifiers| {
+            h.event(egui::Event::ModifiersChanged(mods));
+            h.event(egui::Event::PointerMoved(at));
+            h.app_frame();
+            craft::ui::runtime::cursor::current(&h.ctx)
+        };
+
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND),
+            Some(Cursor::System(CursorIcon::PointingHand)),
+            "{case} unselected: Ctrl/Cmd shows hand"
+        );
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+            Some(Cursor::System(CursorIcon::Move)),
+            "{case} unselected: Ctrl/Cmd+Shift keeps move cursor"
+        );
+
+        // Now select the object and verify Ctrl/Cmd still shows the hand, while Ctrl/Cmd+Shift shows Copy.
+        h.state_mut().run("select.range", json!({"anchor": pos, "focus": end})).unwrap();
+        steps(&mut h, 2);
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND),
+            Some(Cursor::System(CursorIcon::PointingHand)),
+            "{case} selected: Ctrl/Cmd shows hand"
+        );
+        assert_eq!(
+            cursor_at(&mut h, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+            Some(Cursor::System(CursorIcon::Copy)),
+            "{case} selected: Ctrl/Cmd+Shift keeps copy cursor"
+        );
+    }
+}
+
 /// #5267: inside a linked text box, hovering shows the box's link and Ctrl/⌘+click follows it,
 /// although a click there reaches the box's text rather than the box.
 #[test]
