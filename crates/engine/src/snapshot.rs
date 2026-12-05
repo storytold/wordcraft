@@ -17,6 +17,9 @@ pub struct EditSnapshot {
     /// gets back the formatting it had, carried by Backspace or set there (#6518).
     pub(super) pending: Option<wordcraft_doc::props::CharProps>,
     pub(super) pending_at: Option<wordcraft_doc::Pos>,
+    /// `Session::lead_in` then: it goes with `pending`, so a restored caret in a list item's
+    /// lead-in ends the lead-in at its punctuation as before.
+    pub(super) lead_in: Option<crate::cmd::text::LeadIn>,
     pub(super) history_len: usize,
     /// `Session::undo_evicted` when the snapshot was taken.
     pub(super) evicted: u64,
