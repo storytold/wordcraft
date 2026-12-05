@@ -264,9 +264,11 @@ The acceptance test `crates/mcp/src/tests.rs` writes a formatted document using 
 `format.set {"props": CharProps}`, `para.set {"props": ParaProps}`,
 `styles.modify {"style": …, "chr"?: CharProps, "para"?: ParaProps}` and the `para` of
 `table.newStyle` / `table.modifyStyle` take these two objects. Every field is optional: a field
-left out keeps what the style chain gives. A field name the object doesn't know is ignored, not
-refused, so check the spelling. Lengths are points. A colour is a hex string `"RRGGBB"` or
-`"#RRGGBB"`, or `[r, g, b]` (three numbers 0–255); it reads back as `[r, g, b]` (#865).
+left out keeps what the style chain gives. `styles.modify` refuses unknown top-level keys in
+`chr` and `para` with a `Params` error (#9203); in `format.set`, `para.set` and `table.newStyle` /
+`table.modifyStyle`, a field name the object doesn't know is ignored, not refused, so check the
+spelling. Lengths are points. A colour is a hex string `"RRGGBB"` or `"#RRGGBB"`, or `[r, g, b]`
+(three numbers 0–255); it reads back as `[r, g, b]` (#865).
 
 ```json
 {"command": "styles.modify", "params": {"style": "Heading1",
