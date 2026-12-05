@@ -223,6 +223,8 @@ mod tests {
         let first_srcset_url = "https://example.test/picture-1x.png";
         let srcset_url = "https://example.test/picture-2x.png";
         let comma_srcset_url = "https://example.test/a,b.png";
+        // A srcset URL with a space that is not ASCII whitespace is read whole (#8940).
+        let nbsp_srcset_url = "https://example.test/a\u{a0}b.png";
         let offers = [
             (url, html.clone()),
             ("A & B", html.clone()),
@@ -233,6 +235,7 @@ mod tests {
             (srcset_url, format!(r#"<img src="{url}" srcset="{first_srcset_url}, {srcset_url} 2x">"#)),
             (srcset_url, format!(r#"<img src="{url}" srcset="{comma_srcset_url} 1x, {srcset_url} 2x">"#)),
             (comma_srcset_url, format!(r#"<img src="{url}" srcset="{comma_srcset_url} 1x, {srcset_url} 2x">"#)),
+            (nbsp_srcset_url, format!(r#"<img src="{url}" srcset="https://example.test/a&nbsp;b.png">"#)),
         ];
         for (text, html) in offers {
             let mut app = app_holding(&[Flavor::text(text), Flavor::new(HTML, html.as_bytes().to_vec()), rgba8(4, 4, 200)]);
