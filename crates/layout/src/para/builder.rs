@@ -6,6 +6,7 @@ use super::chars::{
 use super::grid::east_asian;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, ParaEnv, RubyLayout, StyleRun, SymbolRun};
 use super::{Arc, Document, FaceRef, NumeralMode, OBJ, ResolvedChar, RubyAlign, SOFT_HYPHEN};
+use wordcraft_doc::props::ThemeFont;
 use wordcraft_fonts::ShapeContext;
 
 pub(super) struct Builder<'a> {
@@ -69,6 +70,22 @@ fn cluster_face(cluster: &str, current: FaceRef, run_face: Option<FaceRef>, prim
     }
     let chars: Vec<char> = cluster.chars().filter(|c| draws_something(*c)).collect();
     wordcraft_fonts::FontDb::global().fallback_for_run(&chars, primary.id(), bold, italic).map(|f| FaceRef::of(&f))
+}
+
+/// The font a shaped run needs for its East Asian characters.
+fn requested_east_asian_font<'a>(doc: &'a Document, rc: &'a ResolvedChar, text: &str) -> Option<&'a str> {
+    let theme_table = matches!(rc.font_ea_theme, Some(ThemeFont::MajorEastAsia | ThemeFont::MinorEastAsia));
+    let has_east_asian = || !text.is_ascii() && text.chars().any(east_asian);
+    // Check the text first for slots that scan the theme table. Cheap slots can still
+    // rule out an East Asian font without walking the text.
+    if !theme_table || has_east_asian() {
+        if theme_table {
+            crate::work::steps(1);
+        }
+        super::chars::east_asian_font(doc, rc).filter(|f| !f.eq_ignore_ascii_case(&rc.font) && (theme_table || has_east_asian()))
+    } else {
+        None
+    }
 }
 
 impl<'a> Builder<'a> {
@@ -356,12 +373,11 @@ impl<'a> Builder<'a> {
         // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsiaTheme`
         // over `w:eastAsia`) when it, or the font table alternate it is drawn in (#2702), is
         // installed and has them.
-        let wanted_ea =
-            super::chars::east_asian_font(self.env.doc, rc).filter(|f| !f.eq_ignore_ascii_case(&rc.font) && text.chars().any(east_asian)).map(|f| {
-                let family = lookup_script_family(self.env.doc, f);
-                let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
-                (f, resolved, resolved.substituted || !family.eq_ignore_ascii_case(f))
-            });
+        let wanted_ea = requested_east_asian_font(self.env.doc, rc, text).map(|f| {
+            let family = lookup_script_family(self.env.doc, f);
+            let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
+            (f, resolved, resolved.substituted || !family.eq_ignore_ascii_case(f))
+        });
         let primary_ea = wanted_ea.filter(|(_, r, _)| !r.substituted).map(|(_, r, _)| r.face);
         // The levels by byte of `text`, from `lbase` on.
         let (levels, lbase): (&[u8], usize) = match dir {
