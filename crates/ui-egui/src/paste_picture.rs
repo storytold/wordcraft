@@ -236,6 +236,8 @@ mod tests {
             (srcset_url, format!(r#"<img src="{url}" srcset="{comma_srcset_url} 1x, {srcset_url} 2x">"#)),
             (comma_srcset_url, format!(r#"<img src="{url}" srcset="{comma_srcset_url} 1x, {srcset_url} 2x">"#)),
             (nbsp_srcset_url, format!(r#"<img src="{url}" srcset="https://example.test/a&nbsp;b.png">"#)),
+            // A srcset URL that ends with a non-breaking space, like the clipboard text beside it.
+            ("https://example.test/a\u{a0}", format!(r#"<img src="{url}" srcset="https://example.test/a&nbsp; 2x">"#)),
         ];
         for (text, html) in offers {
             let mut app = app_holding(&[Flavor::text(text), Flavor::new(HTML, html.as_bytes().to_vec()), rgba8(4, 4, 200)]);

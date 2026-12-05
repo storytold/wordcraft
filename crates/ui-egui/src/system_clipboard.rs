@@ -118,7 +118,7 @@ fn single_image_offer(html: &str, text: Option<&str>) -> bool {
         || text == alt
         || text == title
         || text == src
-        || srcset_urls(srcset).any(|url| url == text)
+        || srcset_urls(srcset).any(|url| url.trim() == text)
         || text.split_once('\n').is_some_and(|(address, description)| address.trim() == src && description.trim() == alt)
 }
 
