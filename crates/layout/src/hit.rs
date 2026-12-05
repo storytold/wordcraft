@@ -279,6 +279,19 @@ fn story_items(page: &Page, story: StoryRef) -> Box<dyn Iterator<Item = &Placed>
     }
 }
 
+/// The topmost uncovered table cell in `story` under `(x, y)` on `page`.
+fn story_cell_at(page: &Page, story: StoryRef, x: f32, y: f32) -> Option<(&Path, usize, usize)> {
+    let pt = Point::new(x, y);
+    story_items(page, story)
+        .filter_map(|it| match it {
+            Placed::Cell { rect, table, row, cell, story: s, covered: false, .. } if *s == story && rect.contains(pt) => Some((table, *row, *cell)),
+            _ => None,
+        })
+        // Nested tables emit their cells before the enclosing cell, so prefer the deepest match
+        // and keep the last (topmost) cell on ties at the same nesting level.
+        .max_by_key(|(table, _, _)| table.0.len())
+}
+
 /// Whether header/footer part `id` has text near (x, y) on the page (its header or footer
 /// lines). Used so an object behind the header text is only grabbed where there's no text,
 /// mirroring `text_at` for the body.
@@ -317,6 +330,14 @@ pub fn page_lines(page: &Page, story: StoryRef) -> Vec<LineHit<'_>> {
                 let top = y + (l.top - first.top);
                 v.push(LineHit { story: *s, path, para, li, x: *x, top, bottom: top + l.height, left: x + l.left, right: x + l.right });
             }
+        }
+    }
+    // A paragraph going on from the last line of one whose mark is hidden shares that line
+    // (#3986): the first one's part of it ends where the second one's text starts.
+    let joins: Vec<(f32, f32, f32)> = v.iter().filter(|l| l.para.shares_line() && l.li == 0).map(|l| (l.top, l.bottom, l.left)).collect();
+    for (top, bottom, left) in joins {
+        for l in v.iter_mut().filter(|l| l.top < bottom && top < l.bottom && l.left < left && left < l.right) {
+            l.right = left;
         }
     }
     v
@@ -443,17 +464,31 @@ impl DocLayout {
         // other text on the page: below one, it goes to the text beside or after it (#2038).
         let floats = if story == StoryRef::Body { float_table_areas(p) } else { Vec::new() };
         let away = |path: &Path| floats.iter().any(|(t, r)| path.0.len() > t.0.len() && path.0.starts_with(&t.0) && !r.contains(Point::new(x, y)));
-        // Turned cell text takes a click up to 2pt outside it, so outside a floating table too.
-        if let Some(pos) = turned_hit(p, story, x, y, &away) {
+        let cell = story_cell_at(p, story, x, y);
+        let in_cell = |path: &Path, table: &Path, row: usize, col: usize| {
+            path.0.starts_with(&table.0) && path.0.get(table.0.len()) == Some(&(row as u32)) && path.0.get(table.0.len() + 1) == Some(&(col as u32))
+        };
+        // Turned cell text takes a click up to 2pt outside it, so outside a floating table too,
+        // but a click inside one table cell must never be stolen by a neighbouring cell's text.
+        let skip_turned = |path: &Path| away(path) || cell.is_some_and(|(table, row, col)| !in_cell(path, table, row, col));
+        if let Some(pos) = turned_hit(p, story, x, y, &skip_turned) {
             return Some(pos);
         }
         let lines = page_lines(p, story);
+        let nearest = |a: &&LineHit, b: &&LineHit| score(a, x, y).total_cmp(&score(b, x, y));
+        let at = |l: &LineHit| Pos { story: l.story, path: l.path.clone(), off: l.para.off_at_x(l.li, x - l.x) };
+        if let Some((table, row, col)) = cell {
+            if let Some(best) = lines.iter().filter(|l| in_cell(l.path, table, row, col)).min_by(nearest) {
+                return Some(at(best));
+            }
+            if let Some(pos) = nearest_turned(p, story, x, y, &|path| !in_cell(path, table, row, col)) {
+                return Some(pos);
+            }
+        }
         if lines.is_empty() {
             // A page of turned text (a vertical section): the nearest turned line.
             return nearest_turned(p, story, x, y, &away).or_else(|| nearest_turned(p, story, x, y, &|_: &Path| false));
         }
-        let nearest = |a: &&LineHit, b: &&LineHit| score(a, x, y).total_cmp(&score(b, x, y));
-        let at = |l: &LineHit| Pos { story: l.story, path: l.path.clone(), off: l.para.off_at_x(l.li, x - l.x) };
         if let Some(best) = lines.iter().filter(|l| !away(l.path)).min_by(nearest) {
             return Some(at(best));
         }
@@ -751,6 +786,42 @@ impl DocLayout {
         None
     }
 
+    /// The text direction of the lines holding `pos`; `None` for upright (horizontal) text.
+    pub fn turn_at(&self, pos: &Pos, page_hint: usize) -> Option<TextDirection> {
+        self.pieces(pos.story, &pos.path, page_hint).into_iter().find_map(|(_, it)| match it {
+            Placed::Lines { para, l0, l1, turn, .. } if turn.is_turned() && (*l0..*l1).contains(&para.line_of(pos.off)) => Some(*turn),
+            _ => None,
+        })
+    }
+
+    /// In turned text, the position on the next (`next`) or previous line in reading order, at
+    /// `goal` along the line (its own frame; `None` keeps the caret's). Returns it with that
+    /// along-line coordinate. Only lines of the same flow count (the paragraphs of one story
+    /// level or of one table cell, not another cell's), so `None` at the first/last line of the
+    /// caret's flow on the page.
+    pub fn turned_line(&self, pos: &Pos, goal: Option<f32>, next: bool, page_hint: usize) -> Option<(Pos, f32)> {
+        let c = self.caret_on(pos, page_hint)?;
+        let lines: Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)> = items_of(self.pages.get(c.page)?, pos.story)
+            .filter_map(|it| match it {
+                Placed::Lines { story, path, para, l0, l1, turn, .. }
+                    if *story == pos.story && turn.is_turned() && path.parent() == pos.path.parent() =>
+                {
+                    Some((path, para, *l0, *l1))
+                }
+                _ => None,
+            })
+            .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
+            .collect();
+        let here = lines.iter().position(|(path, para, li)| *path == &pos.path && *li == para.line_of(pos.off))?;
+        let (path, para, li) = lines.get(if next { here + 1 } else { here.checked_sub(1)? })?;
+        let gx = match goal {
+            Some(g) => g,
+            None => lines[here].1.x_of(lines[here].2, pos.off)?,
+        };
+        let off = para.off_at_x(*li, gx);
+        Some((Pos { story: pos.story, path: (*path).clone(), off }, gx))
+    }
+
     /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x).
     pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32)> {
         let c = self.caret_on(pos, page_hint)?;
@@ -953,15 +1024,19 @@ impl DocLayout {
                         }
                         continue;
                     }
-                    let x0 = para.x_of(li, from).unwrap_or(l.left);
-                    let mut x1 = para.x_of(li, to).unwrap_or(x0);
+                    // Spaces hanging past the right margin are highlighted only up to where the
+                    // caret stops (#6434).
+                    let limit = para.caret_limit(li);
+                    let clamp = |x: f32| limit.map_or(x, |m| x.min(m));
+                    let x0 = clamp(para.x_of(li, from).unwrap_or(l.left));
+                    let mut x1 = clamp(para.x_of(li, to).unwrap_or(x0));
                     // Selection continuing past the paragraph end shows the paragraph mark.
                     let last_line = li + 1 == para.lines.len();
                     if last_line && path != b.path {
                         x1 += PARA_MARK_WIDTH;
                     }
                     if path == b.path && to >= l.stop && li + 1 < para.lines.len() && b.off > l.stop {
-                        x1 = para.x_of(li, l.stop).unwrap_or(x1);
+                        x1 = clamp(para.x_of(li, l.stop).unwrap_or(x1));
                     }
                     if x1 <= x0 && !(last_line && path != b.path) {
                         continue;
@@ -986,6 +1061,12 @@ impl DocLayout {
             let here = para.x_of(li, pos.off)?;
             let mut best: Option<(usize, f32)> = None;
             for (off, x) in para.line_carets(li) {
+                // Omitted runs retain byte offsets as zero-width markers. Keep their
+                // visible edges as candidates without placing the caret inside a run.
+                let span = para.left_out.partition_point(|range| range.end <= off);
+                if para.left_out.get(span).is_some_and(|range| range.start < off) {
+                    continue;
+                }
                 let Some(x) = x else { continue };
                 let ahead = if left { x < here - 0.01 } else { x > here + 0.01 };
                 let d = (x - here).abs();

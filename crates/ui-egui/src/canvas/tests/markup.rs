@@ -14,7 +14,14 @@ fn window(a: WordApp) -> H {
 /// [`window`] with a chosen step time (the time one frame adds), for gestures whose outcome
 /// depends on how long frames last.
 fn window_dt(a: WordApp, dt: Option<f32>) -> H {
-    let mut b = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0));
+    sized_window(a, egui::vec2(1440.0, 900.0), dt, 6)
+}
+
+/// A harness around `a` in a window of `size`, with step time `dt` (the default when `None`),
+/// after `settle` frames: a smaller window and fewer frames keep a test that needs little of
+/// the window fast.
+fn sized_window(a: WordApp, size: egui::Vec2, dt: Option<f32>, settle: usize) -> H {
+    let mut b = crate::test_harness::builder().with_size(size);
     if let Some(dt) = dt {
         b = b.with_step_dt(dt);
     }
@@ -26,9 +33,7 @@ fn window_dt(a: WordApp, dt: Option<f32>) -> H {
         },
         a,
     );
-    for _ in 0..6 {
-        h.app_frame();
-    }
+    steps(&mut h, settle);
     h
 }
 
@@ -43,6 +48,20 @@ fn click_at(h: &mut H, at: Pos2) {
     h.event(button(at, egui::PointerButton::Primary, true));
     h.app_frame();
     h.event(button(at, egui::PointerButton::Primary, false));
+    steps(h, 3);
+}
+
+/// A primary double click at `at`: two clicks a few frames apart, inside egui's double click delay.
+fn double_click_at(h: &mut H, at: Pos2) {
+    // Let the click before it age out, or the pair would count as a triple click.
+    steps(h, 40);
+    h.event(egui::Event::PointerMoved(at));
+    for _ in 0..2 {
+        h.event(button(at, egui::PointerButton::Primary, true));
+        h.app_frame();
+        h.event(button(at, egui::PointerButton::Primary, false));
+        h.app_frame();
+    }
     steps(h, 3);
 }
 
@@ -195,7 +214,7 @@ fn ruler_tab_stops_are_set_moved_and_cleared_with_the_pointer() {
     let step = 4.5_f32;
     let near = |stops: &[(f32, TabAlign)], want: f32| stops.len() == 1 && stops[0].1 == TabAlign::Center && (stops[0].0 - want).abs() <= step;
     // Lets the double-click time pass before the next press.
-    let settle = |h: &mut H| steps(h, 30);
+    let settle = |h: &mut H| steps(h, 40);
     let stops = |h: &H| {
         let s = &h.state().session;
         let para = s.doc.para_at(&s.sel.focus).expect("a paragraph");
@@ -248,24 +267,37 @@ fn ruler_tab_stops_are_set_moved_and_cleared_with_the_pointer() {
 
 /// #1348: an app with one comment ("Original") on some text, its balloon on screen.
 fn comment_harness() -> (H, u32) {
+    comment_harness_in(egui::vec2(1440.0, 900.0), 6)
+}
+
+/// [`comment_harness`] in a window of `size`, after `settle` frames.
+fn comment_harness_in(size: egui::Vec2, settle: usize) -> (H, u32) {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("text.insert", json!({"text": "Some text here"})).unwrap();
     a.run("select.text", json!({"text": "text"})).unwrap();
     let id = a.run("review.newComment", json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap() as u32;
     a.run("view.commentsPane", json!({"value": false})).unwrap();
-    (window(a), id)
+    (sized_window(a, size, Some(1.0 / 60.0), settle), id)
 }
 
-/// Click comment `id`'s balloon (from no selected balloon): the card is selected and its own
-/// edit has the keyboard in its field.
+/// Click comment `id`'s balloon (from no selected balloon): the card is selected with no edit open (as in Word), then
+/// a double click opens its message for editing, and takes the keyboard in its field.
 fn click_balloon(h: &mut H, id: u32) {
-    h.state_mut().canvas.comments.selected = None;
-    steps(h, 2);
-    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
-    click_at(h, card.left_top() + vec2(30.0, 8.0));
-    assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the click selected the balloon");
-    // The selected card opens its own edit, a framework text field, which takes the keyboard by a click in it
-    // (none opens where comments can't change).
+    select_balloon_card(h, id);
+    open_edit(h, id);
+}
+
+/// Double-clicks comment `id`'s card to open message 0 for editing, unless a draft is already open (a refused one
+/// is kept), and clicks into its field. Nothing opens where comments can't change.
+fn open_edit(h: &mut H, id: u32) {
+    if crate::app::command_board::command_enabled(h.state(), "review.editComment") {
+        if h.state().canvas.comments.editing.is_none() {
+            let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+            double_click_at(h, card.left_top() + vec2(30.0, 8.0));
+            assert!(h.state().canvas.comments.editing.is_some(), "a double click on the card opens its edit");
+        }
+        steps(h, 2);
+    }
     use egui::accesskit::Role;
     let field = h
         .query_by_role_and_label(Role::MultilineTextInput, "Edit")
@@ -275,6 +307,15 @@ fn click_balloon(h: &mut H, id: u32) {
         click_at(h, at);
         assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the card stays selected");
     }
+}
+
+/// Clicks comment `id`'s card (from no selected balloon): it is selected with no edit open, so Reply shows.
+fn select_balloon_card(h: &mut H, id: u32) {
+    h.state_mut().canvas.comments.selected = craft::behavior::Selection::default();
+    steps(h, 2);
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    click_at(h, card.left_top() + vec2(30.0, 8.0));
+    assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the click selected the balloon");
 }
 
 /// Types `text` into the field that has the keyboard.
@@ -327,7 +368,7 @@ fn an_empty_comment_balloon_deletes() {
         }
         let id = a.run("review.newComment", json!({})).unwrap()["id"].as_u64().unwrap() as u32;
         a.run("view.commentsPane", json!({"value": false})).unwrap();
-        let mut h = window(a);
+        let mut h = window_dt(a, Some(1.0 / 60.0));
         click_balloon(&mut h, id);
         let resolve = h.get_by_label("Resolve").rect().center();
         click_at(&mut h, resolve);
@@ -377,12 +418,30 @@ fn a_refused_comment_edit_keeps_the_draft() {
     assert!(text.contains("Edited"), "the typed text survived the refusal: {text:?}");
 }
 
+/// #1348: Escape in a balloon throws the draft away and shows the comment's text again, and leaving the field writes nothing.
+#[test]
+fn escape_reverts_a_comment_draft() {
+    // No settle frames of its own (`click_balloon` settles before it clicks) keep the test fast. The window stays
+    // wide enough for the click on the page's centre to land on the page, not on a balloon.
+    let (mut h, id) = comment_harness_in(egui::vec2(1440.0, 900.0), 0);
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Discarded ");
+    assert!(draft_text(h.state()).is_some_and(|d| d.contains("Discarded")), "the draft was recorded before Escape");
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+    h.app_frame();
+    assert_eq!(draft_text(h.state()), None, "the draft is gone");
+    assert_eq!(comment_text(h.state(), id), "Original", "nothing was written");
+    leave_field(&mut h);
+    assert_eq!(h.state().canvas.selected_balloon(), None, "the click on the page left the balloon");
+    assert_eq!(comment_text(h.state(), id), "Original", "and nothing is written later");
+}
+
 /// #3268: clicking a balloon's Reply button, typing a reply and clicking away posts it as a
 /// reply comment under the original, not a draft that silently disappears.
 #[test]
 fn replying_to_a_comment_from_its_balloon_posts_the_reply() {
     let (mut h, id) = comment_harness();
-    click_balloon(&mut h, id);
+    select_balloon_card(&mut h, id);
     h.get_by_label("Reply").click();
     steps(&mut h, 3);
     type_in(&mut h, "A reply");
@@ -857,4 +916,118 @@ fn a_right_click_keeps_selected_cells_only_on_them() {
     assert_eq!(h.state().session.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 2)));
     assert_menu(&h, &["Split Cells"], true);
     assert_menu(&h, &["Merge Cells"], false);
+}
+
+// ---------------------------------------------------------------------------------------
+// Tracked change tips
+// ---------------------------------------------------------------------------------------
+
+/// #7887: resting the pointer on a tracked insertion shows a tip with the change's kind, its
+/// author and its time; beside the change, or with markup hidden, there is none.
+#[test]
+fn hovering_a_tracked_change_shows_its_author_and_time() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Plain words here")), Default::default());
+    a.session.author = "Ada Reviewer".into();
+    a.run("caret.docStart", json!({})).unwrap();
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("text.insert", json!({"text": "Inserted "})).unwrap();
+    assert_eq!(a.session.doc.revisions.len(), 1, "one tracked insertion");
+    // A fixed time with no UTC time beside it, as a file's change has, so it shows as written
+    // whatever the machine's zone (`local_time` covers the changes made here).
+    a.session.doc.revisions[0].date = "2026-11-20T14:05:00Z".into();
+    a.session.doc.revisions[0].date_utc = None;
+    let mut h = window(a);
+    let point_at = |h: &mut H, off: usize| {
+        let c = h.state_mut().session.layout().caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off }).unwrap();
+        let at = screen(h, c.x, c.top + c.height / 2.0);
+        h.event(egui::Event::PointerMoved(at));
+        super::rest_for_tip(h);
+    };
+    let tips = |h: &H| h.query_all_by_label_contains("Inserted Ada Reviewer 2026-11-20 14:05").count();
+    // Between "Inserted" and its "e", then on "words", which was there before tracking began.
+    point_at(&mut h, 2);
+    assert!(tips(&h) > 0, "the inserted text's tip says it was inserted, by whom and when");
+    point_at(&mut h, "Inserted Plain w".len());
+    assert_eq!(tips(&h), 0, "text that wasn't changed has no tip");
+    h.state_mut().session.view.show_markup = false;
+    point_at(&mut h, 2);
+    assert_eq!(tips(&h), 0, "with markup hidden the change isn't marked, so it has no tip");
+}
+
+/// #7887: a paragraph whose own formatting changed while tracking (here its alignment) shows a
+/// Formatted tip on its text, while the markup shows formatting.
+#[test]
+fn hovering_a_paragraph_with_tracked_formatting_shows_formatted() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A centred line")), Default::default());
+    a.session.author = "Ada Reviewer".into();
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("para.alignCenter", json!({})).unwrap();
+    assert!(a.session.doc.body[0].as_para().is_some_and(|p| p.props.fmt_change.is_some()), "the alignment is a tracked change");
+    let mut h = window(a);
+    let point_at = |h: &mut H| {
+        let c = h.state_mut().session.layout().caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 4 }).unwrap();
+        let at = screen(h, c.x, c.top + c.height / 2.0);
+        h.event(egui::Event::PointerMoved(at));
+        super::rest_for_tip(h);
+    };
+    let tips = |h: &H| h.query_all_by_label_contains("Formatted Ada Reviewer").count();
+    point_at(&mut h);
+    assert!(tips(&h) > 0, "the paragraph's text shows its formatting change");
+    h.state_mut().session.prefs.markup.formatting = false;
+    // The canvas asks for a tip again only when the pointer moves: away to the toggle and back.
+    h.event(egui::Event::PointerGone);
+    point_at(&mut h);
+    assert_eq!(tips(&h), 0, "with formatting markup off the change isn't marked, so it has no tip");
+}
+
+/// #7887 review: a link in a footnote shows its tip while the caret is in the body. The hover
+/// looks in the story under the pointer, so the link's tip still comes before the tracked
+/// change tip there.
+#[test]
+fn a_footnote_link_shows_its_tip_with_the_caret_in_the_body() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body text")), Default::default());
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("references.footnote", json!({"text": "Note link"})).unwrap();
+    let note = a.session.sel.focus.story;
+    let pos = |off: usize| json!({"story": note, "path": [0], "off": off});
+    a.run("select.range", json!({"anchor": pos(5), "focus": pos(9)})).unwrap();
+    a.run("insert.link", json!({"url": "https://example.com/note"})).unwrap();
+    a.run("caret.set", json!({"pos": {"block": 0, "off": 2}})).unwrap();
+    assert_eq!(a.session.sel.focus.story, StoryRef::Body);
+    // The whole page in the window, footnote area and all.
+    a.run("view.zoom", json!({"value": 40})).unwrap();
+    let mut h = window(a);
+    let c = h.state_mut().session.layout().caret(&Pos { story: note, path: wordcraft_doc::Path::top(0), off: 7 }).unwrap();
+    let at = screen(&mut h, c.x, c.top + c.height / 2.0);
+    h.event(egui::Event::PointerMoved(at));
+    super::rest_for_tip(&mut h);
+    assert!(h.query_all_by_label_contains("https://example.com/note").count() > 0, "the footnote's link shows its tip (pointer at {at:?})");
+    assert_eq!(h.query_all_by_label_contains("Inserted ").count(), 0, "not the tracked insertion's tip");
+}
+
+/// #8849: choosing Paste in the right-click context menu pastes from the system clipboard
+/// directly without relying on a platform `RequestPaste` round-trip.
+#[test]
+fn context_menu_paste_inserts_system_clipboard_text() {
+    use craft::platform::clipboard::{Clipboard, Flavor, MemoryClipboard};
+    let mut clipboard = Clipboard::new(MemoryClipboard::default());
+    let _ = clipboard.write(&[Flavor::text("pasted text")]).unwrap();
+    let mut h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().clipboard(clipboard))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello ")), Default::default()),
+        );
+    steps(&mut h, 6);
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    assert!(h.state().canvas.context_menu_open, "menu open");
+    pick(&mut h, &["Paste"]);
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hello pasted text");
 }

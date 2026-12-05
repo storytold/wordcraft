@@ -9,15 +9,16 @@ use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use craft::behavior::intent::EditCommand;
 use craft::behavior::kurbo::{Point, Size};
 use craft::pages::layout::{Fit, LayoutOptions, PageDisplay, SCREEN_POINTS_PER_POINT};
 use craft::pages::ui::reading::{ReadingMetrics, reading_size};
-use craft::pages::ui::{MarkArea, MarkKind, PageBody, PageView, PageViewState, PlacedPage, ReadingNav, ReadingState, ReadingView, TextMarks};
+use craft::pages::ui::{GoTo, MarkArea, MarkKind, PageBody, PageView, PageViewState, PlacedPage, ReadingNav, ReadingState, ReadingView, TextMarks};
 use craft::ui::canvas::{Autoscroll, ContextSource, MiddleButton, NavigationOptions, ToolHost, ToolHostResponse, ToolPass, WheelScheme};
 use craft::ui::contract::Show as _;
 
 use craft::ui::runtime::env::Env;
-use craft::ui::runtime::focus::{self, FocusTarget};
+use craft::ui::runtime::focus::{self, EditSet, FocusTarget};
 use craft::ui::style::DataColor;
 use egui::{Color32, Pos2, Rect, Ui, pos2, vec2};
 use serde_json::json;
@@ -27,6 +28,8 @@ use wordcraft_layout::{DocLayout, Page, Placed};
 
 use crate::WordApp;
 
+mod empty;
+pub(crate) use empty::empty_state;
 mod balloons;
 mod caret;
 mod column_ruler;
@@ -43,6 +46,7 @@ mod navigation;
 mod pages;
 mod reading;
 mod reading_metrics;
+mod revision_tip;
 pub(crate) mod rulers;
 mod source;
 mod story;
@@ -140,6 +144,8 @@ pub struct CanvasState {
     pub(crate) turning: Option<crate::objects::Turning>,
     /// Page content fingerprints of the current layout, for the page revision.
     pub(crate) page_keys: PageKeys,
+    /// Cached `(body.y, body.bottom)` pairs for `PageView::bodies`, keyed by the `DocLayout` instance.
+    pub(crate) page_bodies: Option<(std::sync::Weak<DocLayout>, std::rc::Rc<Vec<(f64, f64)>>)>,
     /// The caret colour last worked out and the key of the place it was worked out for, so a blink doesn't rebuild the
     /// page's draw list every frame (`cursor::caret_color_at`).
     pub(crate) caret_bg: Option<(u64, Color32)>,
@@ -147,8 +153,8 @@ pub struct CanvasState {
     /// revision: finding out walks every paragraph, too slow for every frame (#811).
     markup_facts: Cell<Option<((u64, u64), [bool; 3])>>,
     pub scroll_to_caret: bool,
-    /// Set while a command runs for a mouse drag on a table: the pointer is already
-    /// on the target, so the view stays put instead of following the caret (#1738).
+    /// Set while a pointer-triggered command runs through `WordApp::run_keep_view`
+    /// to suppress automatic scrolling to the caret.
     pub keep_view: bool,
     /// A heading navigation click aligns its page against the navigation pane, not just visible.
     pub(crate) nav_to_caret: bool,
@@ -156,6 +162,10 @@ pub struct CanvasState {
     pub(crate) read_force_reflow: bool,
     /// Web Layout's width follows the window once a drag has settled, not on every frame of it.
     web_viewport: reading::Settle,
+    /// Side gutter the last `PageView` pass laid pages out with (`PageSpacing::side`), in screen points.
+    pub(crate) page_side: Option<f32>,
+    /// `PageView`'s side gutter changed since the last Web Layout pass, so Web Layout must reflow at once.
+    web_force_reflow: bool,
     /// First text position on the column currently leading the reading view, captured from the last
     /// pass's layout. Survives changing page sizes, even when the caret stays elsewhere.
     pub(crate) read_first_visible: Option<Pos>,
@@ -250,11 +260,38 @@ pub struct CanvasState {
     /// selection, and the document's own layout, which a view change replaces), so a still pointer
     /// doesn't lay the document out every frame. Set only while the page shows the preview.
     table_preview_layout: Option<(TablePreviewKey, wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>)>,
+    /// Snapshot of `session.doc` for `(document_id, rev)`, shared via `Arc::clone` across
+    /// unchanged frames instead of cloning the full `Document` every pass.
+    doc_snapshot: Option<((u64, u64), Arc<wordcraft_doc::Document>)>,
+    /// On the web, Mod+Shift+V pasted formatting from its key press: the browser's paste event
+    /// that follows is the same keystroke and pastes nothing (#5616). Any other key press, pointer
+    /// press, focus change, or wait past `PASTE_WAIT` clears it.
+    pub(crate) ignore_next_paste: bool,
+    /// Input time (seconds) when `ignore_next_paste` was armed.
+    pub(crate) paste_wait_since: Option<f64>,
+    /// Whether the platform sends a paste event after Mod+Shift+V's key (true on the web).
+    pub(crate) paste_event_follows_chord: bool,
+    /// The paired browser paste arrived and was dropped in the same frame as Mod+Shift+V, before
+    /// `run_fired` runs in the next frame.
+    pub(crate) paste_event_consumed_same_frame: bool,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
 
 impl CanvasState {
+    /// Returns cached `(body.y, body.bottom)` pairs for `layout`, rebuilding only when the layout changes.
+    pub(crate) fn cached_page_bodies(&mut self, layout: &Arc<DocLayout>) -> std::rc::Rc<Vec<(f64, f64)>> {
+        if let Some((weak, bodies)) = &self.page_bodies
+            && weak.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, layout))
+        {
+            return std::rc::Rc::clone(bodies);
+        }
+        let bodies: std::rc::Rc<Vec<(f64, f64)>> =
+            std::rc::Rc::new(layout.pages.iter().map(|p| (f64::from(p.body.y), f64::from(p.body.bottom()))).collect());
+        self.page_bodies = Some((Arc::downgrade(layout), std::rc::Rc::clone(&bodies)));
+        bodies
+    }
+
     /// Another document is shown in the window: everything about the page that was shown (drags,
     /// menus, the input method's composition, a scroll in progress…) starts afresh. What belongs
     /// to the window or the user stays: the colours last applied, the ruler's tab kind and the
@@ -371,7 +408,7 @@ impl CanvasState {
 
     /// The comment whose balloon is selected, as the document's comment id.
     pub fn selected_balloon(&self) -> Option<u32> {
-        self.comments.selected.and_then(|id| u32::try_from(id.0).ok())
+        self.comments.selected.lead.and_then(|id| u32::try_from(id.0).ok())
     }
 }
 
@@ -398,6 +435,7 @@ impl Default for CanvasState {
             frame_held: false,
             turning: None,
             page_keys: PageKeys::default(),
+            page_bodies: None,
             caret_bg: None,
             markup_facts: Cell::new(None),
             scroll_to_caret: true,
@@ -405,6 +443,8 @@ impl Default for CanvasState {
             nav_to_caret: false,
             read_force_reflow: false,
             web_viewport: Default::default(),
+            page_side: None,
+            web_force_reflow: false,
             read_first_visible: None,
             dragging: false,
             column_drag: None,
@@ -445,6 +485,11 @@ impl Default for CanvasState {
             list_preview: None,
             preview_scroll: None,
             table_preview_layout: None,
+            doc_snapshot: None,
+            ignore_next_paste: false,
+            paste_wait_since: None,
+            paste_event_follows_chord: cfg!(target_arch = "wasm32"),
+            paste_event_consumed_same_frame: false,
         }
     }
 }
@@ -465,16 +510,19 @@ fn update_viewport(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side
             // Without an anchor (Read Mode was just entered) the view starts at the caret.
             app.canvas.scroll_to_caret |= reflow_anchor.is_none();
         }
+        app.canvas.web_force_reflow = false;
     } else {
         if app.session.view.mode == wordcraft_layout::ViewMode::Web {
             // Web Layout wraps to the work area (#1876).
             let scale = app.session.view.zoom.clamp(0.1, 5.0) * PX_PER_PT;
-            // The page view keeps its side gutter (the rail width) clear on both sides of a page, so the page
+            // The page view keeps its side gutter (`PageSpacing::side`) clear on both sides of a page, so the page
             // fits the window only when its width leaves that room.
             let w = web_layout_width((full.width() - 2.0 * side).max(0.0), scale);
             let changed = (app.session.view.web_width - w).abs() > 0.5;
-            // At once on entry or a zoom (the viewport holds still), after a window drag has settled.
-            if app.canvas.web_viewport.apply(full.size(), ctx.input(|i| i.time), changed, false) {
+            let forced = std::mem::take(&mut app.canvas.web_force_reflow);
+            // At once on entry, a zoom, or a page-spacing change (the viewport holds still), after a window drag
+            // has settled.
+            if app.canvas.web_viewport.apply(full.size(), ctx.input(|i| i.time), changed, forced) {
                 app.session.view.web_width = w;
                 // The pixel offset no longer points at the same text: keep the caret's line in view.
                 app.canvas.scroll_to_caret = true;
@@ -483,6 +531,7 @@ fn update_viewport(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side
             }
         } else {
             app.canvas.web_viewport.leave();
+            app.canvas.web_force_reflow = false;
         }
         app.canvas.read_force_reflow = false;
         app.canvas.read_first_visible = None;
@@ -604,13 +653,17 @@ fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usize, wordcra
     areas
 }
 
-/// The navigation options of WordCraft's canvas: the document wheel scheme, and middle-click autoscroll where the
-/// platform has the gesture (not macOS, iOS or the web, whose middle button has its own meaning).
-fn navigation_options() -> NavigationOptions {
+/// The navigation options of WordCraft's canvas: the document wheel scheme, the document wheel notch
+/// ([`crate::scroll::NOTCH_PX`]), eased wheel scrolling when animations are enabled, and middle-click autoscroll
+/// where the platform has the gesture (not macOS, iOS or the web, whose middle button has its own meaning).
+fn navigation_options(animations: bool) -> NavigationOptions {
     let mut options = NavigationOptions::default();
     options.middle_button =
-        if cfg!(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")) { MiddleButton::Pan } else { MiddleButton::Autoscroll };
+        if cfg!(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")) { MiddleButton::Pan } else { MiddleButton::AutoScroll };
     options.wheel = WheelScheme::Document;
+    // Browsers report three lines per notch where native platforms report one.
+    options.wheel_line = if cfg!(target_arch = "wasm32") { crate::scroll::NOTCH_PX / 3.0 } else { crate::scroll::NOTCH_PX };
+    options.eased_wheel = animations;
     options
 }
 
@@ -634,7 +687,7 @@ fn sync_view_state(app: &WordApp, state: &mut PageViewState) {
     // A wheel or pinch zoom is the view's own, anchored at the pointer, and reaches the session rounded to a whole
     // percent (`show_pages`): the view keeps its exact zoom while it rounds to the session's, or the rounding would
     // move the place under the pointer on the next pass.
-    let session_zoom = f64::from(v.zoom.clamp(0.1, 5.0));
+    let session_zoom = f64::from(if v.zoom.is_finite() { v.zoom.clamp(0.1, 5.0) } else { 1.0 });
     if (state.zoom * 100.0).round() != (session_zoom * 100.0).round() {
         state.zoom = session_zoom;
     }
@@ -705,8 +758,17 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
     let mut state = std::mem::take(&mut app.canvas.reading);
     let source = source::WordPages::new(app, layout, false, None);
     let out = ReadingView::new(tl!("Document"), &source, &mut state, paper).zoom(zoom).show_at(ui, columns);
+    // The page-turn row sits at the bottom right, as in v0.19.1 (the far end, so the bottom left in a right-to-left UI),
+    // the page view's side margin in from the edge.
+    let margin = Env::of(ui).tokens.space.inset.page_side;
+    let footer = footer.shrink2(egui::vec2(margin, 0.0));
+    let far = if crate::i18n::current().rtl() {
+        egui::Layout::left_to_right(egui::Align::Center)
+    } else {
+        egui::Layout::right_to_left(egui::Align::Center)
+    };
     let nav = ui
-        .scope_builder(egui::UiBuilder::new().max_rect(footer), |ui| {
+        .scope_builder(egui::UiBuilder::new().max_rect(footer).layout(far), |ui| {
             ReadingNav::new(&mut state, layout.pages.len()).position(true).action(tl!("Edit Document")).show(ui)
         })
         .inner;
@@ -732,7 +794,8 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
     let full = ui.available_rect_before_wrap();
     let Some(metrics) = reading_metrics::read(ui) else { return };
-    let layout = prepare_layout(app, full, &metrics, Env::of(ui).tokens.size.rail.width, ui.ctx());
+    let side = app.canvas.page_side.unwrap_or(0.0);
+    let layout = prepare_layout(app, full, &metrics, side, ui.ctx());
     if app.session.view.read_mode {
         show_reading(app, ui, &layout, full, &metrics);
     } else {
@@ -754,7 +817,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         if let Some(c) = c
             && let Some(page) = layout.pages.get(c.page)
         {
-            state.go_to = Some((c.page, f64::from(c.top / page.h.max(1.0))));
+            state.go_to = Some(GoTo::Top { page: c.page, fraction: f64::from(c.top / page.h.max(1.0)) });
             state.current = c.page;
         }
     }
@@ -775,7 +838,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let hidden = crate::objects::dragged_off_page(app.canvas.object_gesture.as_ref());
     let selected = selection_page_rects(app, layout);
     let areas = mark_areas(app, layout, &selected);
-    let bodies: Vec<(f64, f64)> = layout.pages.iter().map(|p| (f64::from(p.body.y), f64::from(p.body.bottom()))).collect();
+    let bodies = app.canvas.cached_page_bodies(layout);
     let show_rulers = app.session.view.ruler
         && app.session.view.mode == wordcraft_layout::ViewMode::Print
         && crate::chrome::Screen::of(&app.session.view) == crate::chrome::Screen::Normal;
@@ -797,12 +860,20 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let mut fix = ScrollFix::default();
     // The caret the follow wants whose page the pass did not place: its page, the page's height and the caret.
     let mut unplaced = None;
+    // The page answers for the linked Cut and Copy while it has focus: with nothing selected they are inactive, so the
+    // ribbon, the context menu and the command search grey them as production did.
+    let inactive_edits = [(EditCommand::Cut, "edit.cut"), (EditCommand::Copy, "edit.copy")]
+        .into_iter()
+        .filter(|(_, id)| !crate::app::command_board::command_enabled(app, id))
+        .fold(EditSet::NONE, |set, (command, _)| set.with(command));
+    let animations = app.animations_on();
     let out = PageView::new(tl!("Document"), &source, &mut state, paper)
         .options(options)
         // Hide White Space cuts each page to its text area: without the bodies the pages show whole.
         .bodies(&bodies)
-        .navigation(navigation_options())
+        .navigation(navigation_options(animations))
         .editor(craft::ui::primitives::EditorPurpose::Text)
+        .inactive_edits(inactive_edits)
         .rulers(show_rulers)
         .snap(crate::objects::snap(app, layout))
         .tool_regions(regions)
@@ -864,13 +935,27 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 } else {
                     screen_rects(&selected, body.pages)
                 };
-                app.canvas.mini_anchor = crate::mini_toolbar::visible_anchor(anchor_rects, body.view.rect);
+                app.canvas.mini_anchor = crate::mini_toolbar::visible_anchor(anchor_rects, body.view.rect, crate::mini_toolbar::starts_rtl(app));
                 // The bar is its own floating layer: shown after the host, it keeps its buttons' presses (S-L410).
                 crate::mini_toolbar::show(app, ui, body);
             }
         });
     let caret = caret_after.or(caret);
     app.canvas.page_keys = source.into_keys();
+    let side = out.spacing.side as f32;
+    if side.is_finite() {
+        let side = side.max(0.0);
+        if app.canvas.page_side.is_none_or(|prev| (prev - side).abs() > 0.01) {
+            app.canvas.page_side = Some(side);
+            if app.session.view.mode == wordcraft_layout::ViewMode::Web {
+                app.canvas.web_force_reflow = true;
+                ui.ctx().request_discard("page view side gutter changed");
+                if !ui.ctx().will_discard() {
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    }
     // This pass's own input changed the document under the pages it drew: run the pass again, so the frame that
     // delivers a key paints its text (production laid out and painted in the one pass) rather than the next frame.
     if ran && !Arc::ptr_eq(&laid_before, &app.session.layout()) {
@@ -908,7 +993,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         ui.ctx().request_repaint();
     }
     if let Some(go) = fix.go_to {
-        state.go_to = Some(go);
+        state.go_to = Some(GoTo::Top { page: go.0, fraction: go.1 });
         ui.ctx().request_repaint();
     }
     // Dragging a selection past the view's edge scrolls on.
@@ -920,7 +1005,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         let per_unit = v.zoom.max(f64::EPSILON);
         let size = Size::new(out.layout.size.width / per_unit, out.layout.size.height / per_unit);
         if Autoscroll::scroll(&mut v, step, size).is_some() {
-            out.adopt(&mut state, &v);
+            // The view moved in document units; the state keeps screen points.
+            state.offset.0 += (v.center.x - view.center.x) * view.zoom;
+            state.offset.1 += (v.center.y - view.center.y) * view.zoom;
             ui.ctx().request_repaint();
         }
     }
@@ -972,7 +1059,12 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         app.canvas.mini_dismissed = None;
     }
     balloons::balloons(app, ui, &out, layout);
-    rulers::page_rulers(app, ui, &out, layout);
+    if show_rulers {
+        rulers::page_rulers(app, ui, &out, layout);
+    } else if app.canvas.table_resize.as_ref().is_some_and(crate::table_resize::ResizeDrag::on_ruler) {
+        // Hidden rulers can't finish a border drag they started: drop it with its preview.
+        app.canvas.table_resize = None;
+    }
     // The one context-menu ask of the pass: Shift+F10 or `ui.contextMenu` (below the caret), a click on the equation
     // frame's options strip, then the tool host's own request by how it was asked for.
     let ask = app.canvas.context_request.take().or_else(|| strip_click.map(ContextAsk::AtPointer));

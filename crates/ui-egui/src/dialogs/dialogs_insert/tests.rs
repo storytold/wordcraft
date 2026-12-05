@@ -1,3 +1,4 @@
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 use super::*;
@@ -118,12 +119,135 @@ fn symbol_dialog_inserts_with_its_font() {
     assert_eq!(f.params().unwrap(), json!({"char": "\u{2665}"}));
 }
 
+/// #7326: Recently used symbols and Symbols map use compact tile sizing so the dialog
+/// fits comfortably within default window bounds without vertical overflow.
+#[test]
+fn symbol_dialog_uses_compact_tile_grids() {
+    let mut a = app();
+    remember_symbol(&mut a, "©", "DejaVu Sans");
+    let mut h = testing::harness(a);
+    let id = crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+    assert!(h.state().dialog_host.get_dyn(id).is_some(), "the symbol dialog is open");
+    let dialog = h.get_by_role_and_label(egui::accesskit::Role::Dialog, "Symbol").rect();
+    assert!(dialog.height() <= 900.0, "complete dialog should fit within default desktop viewport: {}", dialog.height());
+    assert!(dialog.max.y <= 900.0, "complete dialog should not overflow viewport bottom: {}", dialog.max.y);
+    let symbols = h.get_by_role_and_label(egui::accesskit::Role::ListBox, "Symbols").rect();
+    assert!(symbols.height() < 500.0, "symbols grid should be compact: {}", symbols.height());
+    let recent = h.get_by_role_and_label(egui::accesskit::Role::ListBox, "Recently used symbols:").rect();
+    assert!(recent.height() < 80.0, "recently used symbols row should be compact: {}", recent.height());
+}
+
+fn h_recent(a: &mut WordApp) {
+    remember_symbol(a, "©", "DejaVu Sans");
+}
+
+/// #7972: the Symbols map shows rows of characters (not one strip), with the Recently used heading
+/// and the note that the code is Unicode hex.
+#[test]
+fn symbol_dialog_shows_the_map_in_rows() {
+    use egui::accesskit::Role;
+    let mut a = app();
+    h_recent(&mut a);
+    let mut h = testing::harness(a);
+    crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label("Recently used symbols:").count(), 1, "the heading is the row's one name");
+    h.get_by_role_and_label(Role::ListBox, "Recently used symbols:");
+    let map = h.get_by_role_and_label(Role::ListBox, "Symbols").rect();
+    let tile = h.query_all_by_label("A").map(|n| n.rect()).find(|r| map.contains_rect(*r)).expect("a tile in the map");
+    assert!(map.height() > 3.0 * tile.height(), "the map is several rows tall: {} vs a tile {}", map.height(), tile.height());
+    h.get_by_label("from Unicode (hex)");
+}
+
+/// #7973: Insert Diagram offers every layout in its grid, not the first row of three.
+#[test]
+fn insert_diagram_dialog_shows_every_layout() {
+    use egui::accesskit::Role;
+    let mut h = testing::harness(app());
+    crate::dialogs::open(h.state_mut(), "insertSmartArt", &json!({})).expect("the dialog opens");
+    // The tiles' heights settle over a few passes.
+    h.run_steps(10);
+    let grid = h.get_by_role_and_label(Role::ListBox, "Layouts").rect();
+    for layout in wordcraft_doc::smart_art::SmartArtLayout::ALL {
+        let shown = h.query_all_by_label(layout.label()).any(|n| grid.contains(n.rect().center()));
+        assert!(shown, "{} is shown in the grid", layout.label());
+    }
+}
+
+fn symbol_double_click_harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
+    // Its own harness rather than `testing::harness`: a double click needs `with_step_dt` to keep the
+    // two clicks inside egui's double-click window, and `testing::harness` steps the default 0.1 s.
+    crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| a)
+}
+
+fn recent_tile_center(h: &mut egui_kittest::Harness<'static, WordApp>, ch: &str) -> egui::Pos2 {
+    use egui::accesskit::Role;
+
+    let recent_rect = h.get_by_role_and_label(Role::ListBox, "Recently used symbols:").rect();
+    h.query_all_by_label(ch).map(|n| n.rect()).find(|r| recent_rect.contains_rect(*r)).expect("recent symbol tile").center()
+}
+
+fn double_click_recent_symbol(h: &mut egui_kittest::Harness<'static, WordApp>, ch: &str) {
+    use egui::{Event, Modifiers, PointerButton};
+
+    let at = recent_tile_center(h, ch);
+    h.event(Event::PointerMoved(at));
+    for _ in 0..2 {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+}
+
+/// Double-clicking a recently used symbol in the Symbol dialog inserts it and keeps the dialog open.
+#[test]
+fn double_clicking_a_recent_symbol_inserts_it() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    // Put © second in the recent list so the dialog opens on Ω instead, proving activation picks and inserts ©.
+    remember_symbol(&mut a, "©", "DejaVu Sans");
+    remember_symbol(&mut a, "Ω", "DejaVu Sans");
+    let mut h = symbol_double_click_harness(a);
+    let id = crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+
+    double_click_recent_symbol(&mut h, "©");
+
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.starts_with('©'), "double-clicking a recent symbol inserts it: {text:?}");
+    assert!(h.state().dialog_host.get_dyn(id).is_some(), "insert mode keeps the Symbol dialog open");
+}
+
+/// Double-clicking a recent symbol whose saved font differs from the dialog's current font and
+/// lacks that glyph still inserts the clicked symbol (not the reloaded font's first character).
+#[test]
+fn cross_font_recent_symbol_inserts_clicked_character() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    // Use a PUA code point absent from the resolved fallback font so `form.load()` swaps `selected`
+    // to the font's first glyph unless `recent_row` restores it after loading.
+    remember_symbol(&mut a, "\u{E999}", "Missing Recent Font");
+    remember_symbol(&mut a, "Ω", "Source Sans 3");
+    let mut h = symbol_double_click_harness(a);
+    let id = crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+
+    double_click_recent_symbol(&mut h, "\u{E999}");
+
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.starts_with('\u{E999}'), "cross-font recent symbol must insert U+E999 rather than a fallback glyph: {text:?}");
+    let para = h.state().session.doc.body.first().and_then(|b| b.as_para()).unwrap();
+    assert_eq!(para.props_of_char(0).font.as_deref(), Some("Missing Recent Font"));
+    assert!(h.state().dialog_host.get_dyn(id).is_some(), "insert mode keeps the Symbol dialog open");
+}
+
 /// The Field dialog builds the field code from its options.
 #[test]
 fn field_dialog_builds_the_instruction() {
     let a = app();
     let mut f = FieldForm::new(&a);
-    assert_eq!(f.instruction(), r#"DATE \@ "M/d/yyyy" \* MERGEFORMAT"#);
+    assert_eq!(f.instruction(), r"DATE \* MERGEFORMAT");
     f.date_format = "yyyy-MM-dd".into();
     f.preserve = false;
     assert_eq!(f.instruction(), r#"DATE \@ "yyyy-MM-dd""#);
@@ -149,6 +273,73 @@ fn field_dialog_builds_the_instruction() {
     assert_eq!(f.final_code(), "NUMPAGES \\* Arabic");
     f.code = "  ".into();
     assert!(f.params().is_none());
+}
+
+#[test]
+fn field_dialog_date_and_time_defaults_follow_the_field_language_on_update() {
+    use crate::dialogs::host::WordForm;
+    use wordcraft_doc::InlineObject;
+    use wordcraft_engine::cmd::{insert::format_date_at_in, local_offset_secs, now_unix};
+
+    let locales = [("de-DE", "HH:mm", "dd.MM.yyyy", "04.12.2026"), ("en-US", "h:mm am/pm", "M/d/yyyy", "12/4/2026")];
+    for (lang, time, date, created) in locales {
+        let mut a = app();
+        a.session.doc.core.created = "2026-12-04".into();
+        a.session.run("review.language", &json!({"lang": lang, "default": true})).unwrap();
+        let mut form = FieldForm::new(&a);
+        let mut expected = Vec::new();
+        let start = now_unix();
+        for name in ["TIME", "DATE", "CREATEDATE", "SAVEDATE", "PRINTDATE"] {
+            let picture = if name == "TIME" { time } else { date };
+            a.run("insert.field", json!({"instr": name})).unwrap();
+            expected.push((name.to_string(), picture));
+
+            form.select(name);
+            assert!(form.date_format.is_empty(), "{name} starts from the field-language default");
+            let instruction = format!(r"{name} \* MERGEFORMAT");
+            assert_eq!(form.final_code(), instruction);
+            let (command, params) = form.commands().pop().expect("the dialog inserts a field");
+            a.run(&command, params).unwrap();
+            expected.push((instruction, picture));
+        }
+
+        for (name, picture) in [("TIME", "HH:mm:ss"), ("DATE", "yyyy-MM-dd")] {
+            form.select(name);
+            form.date_format = picture.into();
+            let (command, params) = form.commands().pop().unwrap();
+            a.run(&command, params).unwrap();
+            expected.push((format!(r#"{name} \@ "{picture}" \* MERGEFORMAT"#), picture));
+        }
+
+        let check = |a: &WordApp, from, to| {
+            let p = a.session.doc.body.first().and_then(|b| b.as_para()).unwrap();
+            assert_eq!(p.objects.len(), expected.len());
+            for (object, (instruction, picture)) in p.objects.iter().zip(&expected) {
+                let InlineObject::Field { instr, result, .. } = object else { panic!("expected {instruction}") };
+                assert_eq!(instr, instruction);
+                if instr.starts_with("CREATEDATE") {
+                    assert_eq!(result, created);
+                } else {
+                    // The clock can roll over while the command is running.
+                    assert!(
+                        (from..=to).any(|t| *result == format_date_at_in(picture, Some(lang), t, local_offset_secs(t))),
+                        "{lang}: {instr} showed {result:?}, expected {picture}"
+                    );
+                }
+            }
+        };
+        check(&a, start, now_unix());
+
+        let p = a.session.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        for o in &mut p.objects {
+            if let InlineObject::Field { result, .. } = o {
+                *result = "stale".into();
+            }
+        }
+        let start = now_unix();
+        a.run("references.updateFields", json!({"all": true})).unwrap();
+        check(&a, start, now_unix());
+    }
 }
 
 /// Text fields take a capitalization Format: each choice writes its `\*` switch before
@@ -354,4 +545,22 @@ fn date_time_dialog_keeps_open_and_displays_invalid_picture_error() {
     }
     assert!(a.dialog_host.get_dyn(id).is_some(), "the dialog stays open");
     assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "");
+}
+
+/// #4832: Document Information fields are offered and format instructions match the chosen
+/// format.
+#[test]
+fn field_dialog_lists_the_document_information_fields() {
+    let listed: Vec<&str> = FIELDS.iter().filter(|(_, cat, _)| *cat == "Document Information").map(|(n, _, _)| *n).collect();
+    for name in ["COMMENTS", "KEYWORDS", "LASTSAVEDBY", "NUMCHARS", "REVNUM", "SUBJECT"] {
+        assert!(listed.contains(&name), "{name} in {listed:?}");
+    }
+    let a = app();
+    let mut f = FieldForm::new(&a);
+    f.select("REVNUM");
+    f.number_format = "ROMAN".into();
+    f.preserve = false;
+    assert_eq!(f.instruction(), r"REVNUM \* ROMAN");
+    f.select("SUBJECT");
+    assert_eq!(f.instruction(), "SUBJECT");
 }
