@@ -519,6 +519,7 @@ fn render_label<'a>(level_def: impl Fn(usize) -> Option<&'a Level>, def: &Level,
     while let Some(c) = chars.next() {
         if c == '%'
             && let Some(d) = chars.peek().and_then(|d| d.to_digit(10))
+            && (1..=9).contains(&d)
         {
             chars.next();
             let k = (d as usize).saturating_sub(1).min(8);
@@ -840,6 +841,43 @@ mod tests {
         assert_eq!(n.level(r, 0), Some(&own));
         let mut c = Counters::default();
         assert_eq!(c.next_label(&n, r, 0).unwrap().0, "Part V");
+    }
+
+    #[test]
+    fn start_zero_counters_increment_properly() {
+        let mut n = Numbering::default();
+        let id = n.add_list(ListKind::Numbered);
+        if let Some(a) = n.abstracts.first_mut() {
+            a.levels[0].start = 0;
+            a.levels[0].text = "Item %1.".into();
+        }
+        let mut c = Counters::default();
+        assert_eq!(c.next_label(&n, id, 0).unwrap().0, "Item 0.");
+        assert_eq!(c.next_label(&n, id, 0).unwrap().0, "Item 1.");
+        assert_eq!(c.next_label(&n, id, 0).unwrap().0, "Item 2.");
+    }
+
+    #[test]
+    fn start_override_of_zero_starts_at_zero() {
+        let mut n = Numbering::default();
+        let id = n.add_list(ListKind::Numbered);
+        if let Some(num) = n.nums.iter_mut().find(|x| x.id == id) {
+            num.start_overrides = vec![(0, 0)];
+        }
+        let mut c = Counters::default();
+        let labels: Vec<String> = (0..3).map(|_| c.next_label(&n, id, 0).unwrap().0).collect();
+        assert_eq!(labels, ["0.", "1.", "2."]);
+    }
+
+    #[test]
+    fn placeholder_percent_zero_is_preserved_as_literal() {
+        let mut n = Numbering::default();
+        let id = n.add_list(ListKind::Numbered);
+        if let Some(a) = n.abstracts.first_mut() {
+            a.levels[0].text = "%0 %1.".into();
+        }
+        let mut c = Counters::default();
+        assert_eq!(c.next_label(&n, id, 0).unwrap().0, "%0 1.");
     }
 
     #[test]
