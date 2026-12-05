@@ -35,7 +35,7 @@ fn custom_dictionary_saves_home_relative_paths_and_can_clear_the_override() {
         let reads: Vec<Value> =
             out.lines().filter_map(|line| line.strip_prefix("file.options: ")).map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(reads.len(), expected.len() * 2, "{out}");
-        for (pair, expected) in reads.chunks_exact(2).zip(expected) {
+        for (pair, expected) in reads.as_chunks::<2>().0.iter().zip(expected) {
             for read in pair {
                 assert_eq!(read["customDictionary"].as_str().map(Path::new), *expected, "{out}");
             }
