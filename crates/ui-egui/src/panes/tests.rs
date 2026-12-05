@@ -505,6 +505,34 @@ mod comment_wrapping {
         assert_eq!(read(&h, ids[0]), "First comment. Typed.");
         assert_eq!(read(&h, ids[1]), "Second comment. Edited.");
     }
+
+    /// #9196: Resolve takes the whole thread, so text typed into a reply is written too, also when a script resolves
+    /// the comment at the caret without naming an id.
+    #[test]
+    fn resolving_a_thread_without_an_id_commits_a_reply_draft() {
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        let mut h = pane(&["First comment.".to_owned()]);
+        let root = *h.state().session.doc.comments.keys().next().expect("a comment");
+        h.state_mut().run("review.reply", json!({"id": root, "text": "A reply."})).unwrap();
+        h.state_mut().run("select.text", json!({"text": "Alpha"})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        let field = field_lines(&h, "Comment", "A reply.").0.center();
+        click_at(&mut h, field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Typed.");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        h.state_mut().execute("review.resolveComment", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        let doc = &h.state().session.doc;
+        assert!(doc.comments[&root].resolved);
+        let reply = doc.comments.values().find(|c| c.parent == Some(root)).expect("the reply");
+        assert_eq!(doc.plain_text(StoryRef::Part(reply.part)), "A reply. Typed.");
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+    }
 }
 
 /// Numbered headings are listed with the number they show, and numbered body paragraphs in

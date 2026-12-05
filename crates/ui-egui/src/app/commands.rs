@@ -57,15 +57,7 @@ impl WordApp {
         // close, New or Open counts it as a change (#1348). A draft the document refuses is not
         // part of it: saving and exporting go on without it (the refusal stays on the status
         // line), and replacing the document asks Save / Don't Save / Cancel about it.
-        let refused = if flushes_comment_drafts(id, &params) {
-            panes::flush_comment_drafts(self).err()
-        } else if id == "review.resolveComment"
-            && let Some(cid) = params.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
-        {
-            panes::commit_comment(self, cid).err()
-        } else {
-            None
-        };
+        let refused = if flushes_comment_drafts(id, &params) { panes::flush_comment_drafts(self).err() } else { None };
         if id == "file.recover" && params.as_object().is_none_or(|p| p.is_empty()) {
             self.ui.backstage = true;
             self.ui.backstage_page = "recover".into();
@@ -172,6 +164,11 @@ impl WordApp {
         }
         if let Some(r) = self.ui_command(id, &params) {
             return r;
+        }
+        // Resolve takes a whole thread, found from a reply's id or the caret, and its fields turn read-only: every
+        // draft is written first, for scripts and agents too (#9196). A refused draft stays.
+        if id == "review.resolveComment" {
+            let _ = panes::flush_comment_drafts(self);
         }
         if id == "file.close" {
             return self.close_document(&params);

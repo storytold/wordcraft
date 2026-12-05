@@ -153,9 +153,6 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
         .enabled(editable)
         .show(ui);
     if resolved {
-        if draft_of(app, id).is_some() {
-            drafts(app).editing = None;
-        }
         return;
     }
     for event in out.events.iter() {
