@@ -214,3 +214,88 @@ fn turned_line_stays_in_its_table_cell() {
         assert!(l.turned_line(&at(cell, 0, 1), None, false, 0).is_none());
     }
 }
+
+/// #9151: in a multi-page vertical section, stepping past the last column of page 0 enters the
+/// first column of page 1, and stepping back from page 1's first column returns to page 0.
+#[test]
+fn turned_line_crosses_page_boundary() {
+    crate::test_fonts();
+    let text = (0..60).map(|i| format!("col{i:02}")).collect::<Vec<_>>().join("\n");
+    let mut d = Document::from_text(&text);
+    d.last_section.text_direction = TextDirection::Down;
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "expected multiple pages, got {}", l.pages.len());
+
+    let page0_last_para = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            crate::Placed::Lines { path, .. } => Some(path.last()),
+            _ => None,
+        })
+        .next_back()
+        .expect("page 0 has turned lines");
+    let page1_first_para = l.pages[1]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            crate::Placed::Lines { path, .. } => Some(path.last()),
+            _ => None,
+        })
+        .next()
+        .expect("page 1 has turned lines");
+    assert_eq!(page1_first_para, page0_last_para + 1);
+
+    let last_on_p0 = Pos::body(page0_last_para, 2);
+    let (next, g) = l.turned_line(&last_on_p0, None, true, 0).expect("steps onto page 1");
+    assert_eq!((&next.path, next.off), (&Path::top(page1_first_para), 2));
+
+    let (back, _) = l.turned_line(&next, Some(g), false, 1).expect("steps back onto page 0");
+    assert_eq!((back.path, back.off), (Path::top(page0_last_para), 2));
+}
+
+/// #9151: a header is laid out again on every page, so a vertical text box in it holds the same
+/// columns on each; stepping past its last or first column stays in the box instead of entering
+/// the copy on the adjacent page.
+#[test]
+fn turned_line_does_not_cross_pages_in_a_header_text_box() {
+    use wordcraft_doc::props::TextVert;
+    use wordcraft_doc::{PartKind, TextBody, para_block};
+    crate::test_fonts();
+    let text = (0..200).map(|i| format!("line{i:03}")).collect::<Vec<_>>().join("\n");
+    let mut d = Document::from_text(&text);
+    let boxed = d.add_part(
+        PartKind::TextBox,
+        vec![para_block(Paragraph::with_text("ab", Default::default())), para_block(Paragraph::with_text("cd", Default::default()))],
+    );
+    if let Some(p) = d.parts.get_mut(&boxed) {
+        p.body = TextBody { vert: TextVert::Vert, ..Default::default() };
+    }
+    let shape = InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 100.0,
+        h: 100.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: Some(boxed),
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    let mut p = Paragraph::with_text("Header", Default::default());
+    p.insert_object(6, shape, &Default::default()).unwrap();
+    let header = d.add_part(PartKind::Header, vec![para_block(p)]);
+    d.last_section.headers.default = Some(header);
+    let l = lay(&d);
+    assert!(l.pages.len() >= 4, "expected several pages, got {}", l.pages.len());
+    let at = |para: usize, off: usize| Pos { story: StoryRef::Part(boxed), path: Path::top(para), off };
+    // Within the box, the columns still step.
+    assert_eq!(l.turned_line(&at(0, 1), None, true, 1).map(|(p, _)| p.path), Some(Path::top(1)));
+    // Past its edges, there is no further column, on any page.
+    for page in 1..3 {
+        assert!(l.turned_line(&at(1, 1), None, true, page).is_none(), "next from the last column on page {page}");
+        assert!(l.turned_line(&at(0, 1), None, false, page).is_none(), "previous from the first column on page {page}");
+    }
+}
