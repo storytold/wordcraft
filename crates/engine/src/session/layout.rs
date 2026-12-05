@@ -1,3 +1,5 @@
+use wordcraft_layout::HideDeleted;
+
 use super::doc_state::{Selection, TypedWord, typed_range};
 use super::locale::SYSTEM_LOCALE;
 use super::snapshot_types::LayoutEntry;
@@ -9,6 +11,20 @@ impl Session {
     pub fn layout(&mut self) -> Arc<DocLayout> {
         let typing = self.typing_word();
         self.layout_with(typing)
+    }
+
+    fn revision_layout_options(&self) -> LayoutOptions {
+        LayoutOptions {
+            hide_deleted: !self.view.show_markup,
+            hide_marked: self.prefs.markup.hidden_deletions(),
+            deletions_in_balloons: self.revisions_in_balloons(),
+            ..LayoutOptions::default()
+        }
+    }
+
+    /// Which tracked deletions the editor leaves out of this story.
+    pub(crate) fn layout_hides_deleted(&self, story: StoryRef) -> HideDeleted {
+        self.revision_layout_options().hides_deleted(story)
     }
 
     /// [`Session::layout`] with `typing` as the word being typed.
@@ -23,8 +39,8 @@ impl Session {
         let spacing = if self.view.read_mode { self.view.read_line_spacing.map(f32::to_bits) } else { None };
         // Deletions in balloons depend on the view (the Comments pane, Read Mode, side by side), so
         // a view change that moves them in or out of the text lays it out again.
-        let hide_deleted = !self.view.show_markup;
-        let deleted = (hide_deleted, self.prefs.markup.hidden_deletions(), self.revisions_in_balloons());
+        let revisions = self.revision_layout_options();
+        let deleted = (revisions.hide_deleted, revisions.hide_marked, revisions.deletions_in_balloons);
         let outline = (mode == ViewMode::Outline).then(|| self.view.outline.view());
         let shown = (self.view.marks || self.prefs.marks.hidden, self.view.field_codes);
         // A dictionary or Language pack installed, removed or edited (in this document's window or
@@ -62,9 +78,6 @@ impl Session {
             read_height: height,
             read_line_spacing: spacing.map(f32::from_bits),
             show_hidden: shown.0,
-            hide_deleted,
-            hide_marked: deleted.1,
-            deletions_in_balloons: deleted.2,
             proofing: self.view.proofing,
             numeral: self.view.numeral.resolve(SYSTEM_LOCALE.get().map(String::as_str)),
             comment_balloons: false,
@@ -77,6 +90,7 @@ impl Session {
             // The editor shows a body page reference as stored until fields are updated.
             output_page_refs: false,
             bookmark_error: None,
+            ..revisions
         };
         let l = Arc::new(wordcraft_layout::layout(&self.doc, &mut self.cache, &opts));
         let [newest, _] = std::mem::take(&mut self.layout);
@@ -286,6 +300,7 @@ mod tests {
 
     #[test]
     fn layout_drops_stale_revision_slot_but_keeps_same_revision_mode() {
+        let _dict_guard = crate::custom_dict::dict_test_lock();
         let mut session = Session::new(Document::new());
         let first = session.layout();
         let first_weak = Arc::downgrade(&first);

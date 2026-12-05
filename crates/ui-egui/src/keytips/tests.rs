@@ -599,9 +599,8 @@ fn closing_the_backstage_ends_its_keytips() {
     assert!(h.state().keytips_active, "keytips active in Backstage");
 
     // What the back chevron does.
-    h.state_mut().ui.backstage = false;
-    let ctx = h.ctx.clone();
-    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("ui.backstage", serde_json::json!({"value": false})).unwrap();
+    h.state_mut().canvas.focus_page_after_pass();
     crate::test_harness::frames(&mut h, 2);
     assert!(!h.state().keytips_active, "the badges end with the Backstage");
     h.input_mut().events.extend([key(egui::Key::C), egui::Event::Text("c".into())]);
