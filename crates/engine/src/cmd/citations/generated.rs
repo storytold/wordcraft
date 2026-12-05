@@ -65,6 +65,7 @@ fn generated_list_with(s: &mut Session, instr: &str, title: &str, leader: Option
         seed.props.tabs = Some(vec![TabStop { pos: 0.0, align: TabAlign::Right, leader }]);
         s.doc.insert_block(StoryRef::Body, &Path::top(i.saturating_add(1)), Block::Para(seed))?;
     }
+    s.touch();
     update_generated(s)
 }
 
@@ -207,7 +208,11 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         // break, are the document's and stay.
         // (The field it is made: what comes before it in its paragraph may hold other fields.)
         let mut converted = None;
+        let mut index_leader = None;
         if let Some((instr, start, last, end)) = wrapped_list(s, i) {
+            if instr.starts_with("INDEX") {
+                index_leader = crate::cmd::index::wrapped_entry_leader(s, i, start, last, end);
+            }
             // The entries between its first and last paragraphs go.
             for _ in i.saturating_add(1)..last {
                 s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
@@ -249,7 +254,9 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
                 let list = p.split_off(start)?;
                 s.doc.insert_block(StoryRef::Body, &Path::top(i + 1), Block::Para(list))?;
                 converted = None;
+                index_leader = None;
             }
+            s.touch();
         }
         let kind = converted.or_else(|| s.doc.body.get(i).and_then(|b| b.as_para()).and_then(list_kind));
         let Some(kind) = kind else {
@@ -258,7 +265,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         };
         add_entry_style(s);
         if kind.starts_with("INDEX") {
-            crate::cmd::index::rebuild_from(s, i, None, kind)?;
+            crate::cmd::index::rebuild_from(s, i, index_leader, kind)?;
             i += 1;
             continue;
         }
@@ -310,6 +317,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             }
             s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
         }
+        s.touch();
         i += 1;
     }
     s.touch();

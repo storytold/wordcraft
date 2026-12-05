@@ -55,8 +55,8 @@ pub(super) fn body_field(app: &WordApp, name: &str) -> Option<FieldCode> {
 
 impl IndexForm {
     /// The index in the document, or Word's defaults for a new one (two columns).
-    pub fn read(app: &WordApp) -> IndexForm {
-        match wordcraft_engine::cmd::index::index_settings(&app.session) {
+    pub fn read(app: &mut WordApp) -> IndexForm {
+        match wordcraft_engine::cmd::index::index_settings(&mut app.session) {
             Some((f, leader)) => IndexForm {
                 kind: if f.has('r') { "runIn" } else { "indented" }.into(),
                 columns: f.arg('c').and_then(|c| c.trim().parse().ok()).unwrap_or(1).clamp(1, 4),

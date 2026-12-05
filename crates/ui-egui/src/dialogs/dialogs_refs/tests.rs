@@ -235,7 +235,7 @@ fn index_and_mark_entry_dialogs_write_switches() {
     f.right_align = true;
     a.run("references.index", f.params()).unwrap();
     assert!(instrs(&a).contains(&"INDEX \\h \"A\" \\c \"2\" \\e \"\t\" \\r".to_string()), "{:?}", instrs(&a));
-    assert_eq!(IndexForm::read(&a), f, "the dialog shows the index's settings");
+    assert_eq!(IndexForm::read(&mut a), f, "the dialog shows the index's settings");
 }
 
 #[test]
