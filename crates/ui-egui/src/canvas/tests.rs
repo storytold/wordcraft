@@ -1249,6 +1249,54 @@ fn a_handled_press_skips_the_link_tooltip() {
     assert!(tips(&h) > 0, "hovering again shows the tooltip");
 }
 
+/// Hovering a link with Ctrl/⌘ held shows the pointing hand cursor (while plain hover keeps
+/// the text cursor, plain text with Ctrl/⌘ keeps the text cursor, and Format Painter still takes
+/// precedence).
+#[test]
+fn holding_command_over_a_link_shows_the_hand_cursor() {
+    use craft::behavior::cursor::{Cursor, CursorIcon, PaintedCursor};
+    use egui::{Event, Modifiers};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("See here")), Default::default());
+    a.run("select.text", json!({"text": "here"})).unwrap();
+    a.run("insert.link", json!({"url": "https://example.com/"})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let caret_at = |h: &mut H, off: usize| {
+        let c = h.state_mut().session.layout().caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off }).expect("caret");
+        screen(h, c.x, c.top + c.height / 2.0)
+    };
+    let over_plain = caret_at(&mut h, 1);
+    let over_link = caret_at(&mut h, 5);
+    let painted = {
+        let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+        let shell = env.view().shell();
+        shell.os == craft::host::target::Os::Windows && shell.runtime == craft::host::target::Runtime::Native
+    };
+    let text = if painted { Cursor::Painted(PaintedCursor::IBeam) } else { Cursor::System(CursorIcon::Text) };
+    let cursor_at = |h: &mut H, at: Pos2, mods: Modifiers| -> Option<Cursor> {
+        h.event(Event::ModifiersChanged(mods));
+        h.event(Event::PointerMoved(at));
+        h.app_frame();
+        craft::ui::runtime::cursor::current(&h.ctx)
+    };
+    assert_eq!(cursor_at(&mut h, over_link, Modifiers::NONE), Some(text.clone()), "plain hover over link keeps text cursor");
+    assert_eq!(cursor_at(&mut h, over_link, Modifiers::COMMAND), Some(Cursor::System(CursorIcon::PointingHand)), "Ctrl/Cmd over link shows hand");
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.app_frame();
+    assert_eq!(craft::ui::runtime::cursor::current(&h.ctx), Some(text.clone()), "releasing Ctrl/Cmd over link restores text cursor");
+    assert_eq!(cursor_at(&mut h, over_plain, Modifiers::COMMAND), Some(text), "Ctrl/Cmd over plain text keeps text cursor");
+    h.state_mut().run("edit.formatPainter", json!({})).unwrap();
+    assert_eq!(cursor_at(&mut h, over_link, Modifiers::COMMAND), Some(Cursor::System(CursorIcon::Copy)), "Format Painter still wins over link");
+}
+
 /// With Hide White Space on, a click in a page's band puts the caret on that page, and a click
 /// on the cut margins either side of the seam lands on the page whose band it is nearest to.
 #[test]
