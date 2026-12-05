@@ -114,8 +114,9 @@ pub struct ListInfo {
     pub level: u8,
     /// Number of the first item of an ordered list (1 unless the source says otherwise).
     pub start: u32,
-    /// This item begins a new list run of its own: two adjacent lists of the same kind (two
-    /// `<ol>`s in HTML) stay separate lists instead of numbering on (#3493).
+    /// This item begins numbering again at `start`: two adjacent lists of the same kind (two
+    /// `<ol>`s in HTML) stay separate lists instead of numbering on (#3493), and an item with its
+    /// own number (`<li value>`) restarts its level even when that number equals the run's start.
     pub restart: bool,
 }
 
@@ -621,6 +622,24 @@ impl<'a> Builder<'a> {
         nid
     }
 
+    /// An instance of `num`'s list that numbers `level` again from `start` while the levels
+    /// above it count on (they share the list's counters); `num` itself when it has no such level.
+    fn restart_level(&mut self, num: u32, level: u8, start: u32) -> u32 {
+        let numbering = &mut self.doc.numbering;
+        let (Some(n), Some(def)) = (numbering.num(num), numbering.level(num, level)) else { return num };
+        let abstract_id = n.abstract_id;
+        // The level's own definition carries the start too: a start override of 1 alone would
+        // fall back to the list's start for the level.
+        let mut def = def.clone();
+        def.start = start;
+        let mut level_overrides = n.level_overrides.clone();
+        level_overrides.retain(|(l, _)| *l != level);
+        level_overrides.push((level, def));
+        let nid = numbering.nums.iter().map(|n| n.id + 1).max().unwrap_or(1).max(1);
+        numbering.nums.push(Num { id: nid, abstract_id, start_overrides: vec![(level, start)], level_overrides });
+        nid
+    }
+
     fn blocks(&mut self, blocks: &[FBlock], depth: usize) -> Blocks {
         let mut out = Blocks::new();
         let mut i = 0;
@@ -632,7 +651,10 @@ impl<'a> Builder<'a> {
                     let mut j = i;
                     let mut group: Vec<ListInfo> = Vec::new();
                     let mut top: Option<bool> = None;
-                    let mut top_start: Option<u32> = None;
+                    // The start of the last numbered item at each level, and the nested items
+                    // that number their level again from their own start.
+                    let mut starts: [Option<u32>; 9] = [None; 9];
+                    let mut resets: Vec<Option<(u8, u32)>> = Vec::new();
                     while let Some(FBlock::Para(q)) = blocks.get(j) {
                         let Some(li) = q.list else { break };
                         // A source-marked run break: two adjacent lists of the same kind stay
@@ -640,22 +662,36 @@ impl<'a> Builder<'a> {
                         if li.level == 0 && li.restart && !group.is_empty() {
                             break;
                         }
-                        if li.level == 0 {
+                        let lv = li.level.min(8);
+                        // A changed start (a per-item value, a new <ol start>) or an explicit
+                        // reset numbers the level again, at every level.
+                        let changed = li.ordered && starts.get(lv as usize).copied().flatten().is_some_and(|s| li.restart || s != li.start);
+                        if lv == 0 {
                             if top.is_some_and(|o| o != li.ordered) {
                                 break;
                             }
-                            // A changed start (a per-item value, a new <ol start>) is a new list run.
-                            if li.ordered && top_start.is_some_and(|s| s != li.start) {
+                            // At the top level that is a new list run.
+                            if changed {
                                 break;
                             }
                             top = Some(li.ordered);
-                            top_start = Some(li.start);
+                        }
+                        resets.push((lv > 0 && changed).then_some((lv, li.start)));
+                        if li.ordered
+                            && let Some(s) = starts.get_mut(lv as usize)
+                        {
+                            *s = Some(li.start);
                         }
                         group.push(li);
                         j += 1;
                     }
-                    let num = self.new_list(&group);
-                    for q in blocks.get(i..j).unwrap_or(&[]) {
+                    let mut num = self.new_list(&group);
+                    for (q, reset) in blocks.get(i..j).unwrap_or(&[]).iter().zip(&resets) {
+                        // A nested level numbers again in an instance of the same list, so the
+                        // levels above it count on.
+                        if let Some((lv, start)) = *reset {
+                            num = self.restart_level(num, lv, start);
+                        }
                         if let FBlock::Para(q) = q {
                             let para = self.para(q, Some(num));
                             out.push(para_block(para));

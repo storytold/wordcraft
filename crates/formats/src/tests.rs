@@ -186,6 +186,34 @@ fn html_import_keeps_ordered_list_start() {
     assert_eq!((start("a"), start("b"), start("c")), (3, 7, 8));
 }
 
+/// The labels the document shows for its list paragraphs, in order.
+fn list_labels(d: &Document) -> Vec<String> {
+    let mut counters = wordcraft_doc::numbering::Counters::default();
+    d.body
+        .iter()
+        .filter_map(|b| match &**b {
+            Block::Para(p) => p.props.numbering.as_ref().and_then(|n| counters.next_label(&d.numbering, n.num, n.level)).map(|(l, _)| l),
+            Block::Table(_) => None,
+        })
+        .collect()
+}
+
+/// An item's own `value` restarts the numbering even when it equals the number the list began
+/// with: the flattened starts are 3 and 3 either way, only the document's labels tell.
+#[test]
+fn html_import_item_value_equal_to_list_start_restarts() {
+    let d = import("html", b"<ol start=\"3\"><li>a</li><li value=\"3\">b</li></ol>").unwrap().unwrap();
+    assert_eq!(list_labels(&d), ["3.", "3."]);
+}
+
+/// A `value` in a nested list restarts that level while the outer list counts on.
+#[test]
+fn html_import_nested_item_value_restarts_its_level() {
+    let html = "<ol><li>x<ol><li>a</li><li value=\"7\">b</li></ol></li><li>y</li></ol>";
+    let d = import("html", html.as_bytes()).unwrap().unwrap();
+    assert_eq!(list_labels(&d), ["1.", "a.", "g.", "2."]);
+}
+
 /// Two lists in a row — `<ol>a</ol><ol>b</ol>`, `<ul>a</ul><ul>b</ul>`, and any mix — used to
 /// flatten into a single run in the document: the importer only broke a run at a non-list
 /// paragraph, so `<ol start>` had nowhere to go and every list numbered on from the last (#3493).

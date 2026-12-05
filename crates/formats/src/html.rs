@@ -511,6 +511,9 @@ struct El {
     item_start: Option<u32>,
     /// Li: the first item of a top-level list, so it starts a run of its own (#3493).
     item_restart: bool,
+    /// Li: the item has its own `value`, so numbering starts again at it at its level, even when
+    /// the value equals the run's current start.
+    item_reset: bool,
 }
 
 struct TableB {
@@ -804,7 +807,9 @@ impl<'r> Builder<'r> {
                     ElKind::Li if li_at.is_none() => {
                         li_at = Some(i);
                         item_start = e.item_start;
-                        item_restart = e.item_restart;
+                        // Only the item's first paragraph starts the numbering again; a paragraph
+                        // after a nested list inside the same item does not.
+                        item_restart = (e.item_restart || e.item_reset) && !e.used;
                     }
                     ElKind::List(o) => {
                         if list_level.is_none() {
@@ -1189,6 +1194,7 @@ impl<'r> Builder<'r> {
         };
         let mut item_start = None;
         let mut item_restart = false;
+        let mut item_reset = false;
         if name == "li" {
             let value = attr(attrs, "value").and_then(|v| v.trim().parse::<u32>().ok()).map(|n| n.clamp(1, 32767));
             let at = self.stack.iter().rposition(|e| matches!(e.kind, ElKind::List(_)));
@@ -1202,6 +1208,9 @@ impl<'r> Builder<'r> {
                 list.next_item = n.saturating_add(1);
                 if value.is_some() {
                     list.explicit_start = true;
+                    // An explicit value restarts the numbering even when it equals the number the
+                    // run began with (`<ol start="3"><li>a<li value="3">b`: 3, 3).
+                    item_reset = true;
                 }
                 if value.is_some() || list.explicit_start {
                     item_start = Some(n);
@@ -1332,6 +1341,7 @@ impl<'r> Builder<'r> {
             explicit_start: false,
             item_start,
             item_restart,
+            item_reset,
         });
     }
 
