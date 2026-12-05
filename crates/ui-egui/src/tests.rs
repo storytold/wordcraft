@@ -814,8 +814,8 @@ fn ctrl_wheel_zoom_keeps_the_place_under_the_pointer() {
         modifiers,
         source: egui::MouseWheelSource::Unknown,
     };
-    // Away from the caret, several pages down (a wheel line scrolls less under the framework's page view).
-    for _ in 0..240 {
+    // Away from the caret, several pages down.
+    for _ in 0..40 {
         frame(&mut a, vec![wheel(-1.0, egui::Modifiers::NONE)]);
     }
     for _ in 0..60 {

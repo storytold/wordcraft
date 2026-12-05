@@ -335,43 +335,66 @@ mod tests {
     #[cfg_attr(coverage, ignore = "coverage instrumentation skews the measured time")]
     fn rerouting_many_pages_does_not_rescan_all_objects_per_connector() {
         use wordcraft_doc::{Document, Paragraph, para_block};
-        let mut doc = Document::new();
-        doc.body = (0..8000u32)
-            .map(|i| {
-                let mut p = Paragraph::default();
-                p.props.page_break_before = Some(i > 0);
-                let id = i * 2 + 1;
-                for (kind, x, extra) in [
-                    (ShapeKind::Rectangle, 100.0, ShapeExtra { id, ..Default::default() }),
-                    (ShapeKind::Ellipse, 300.0, ShapeExtra { id: id + 1, ..Default::default() }),
-                    (
-                        ShapeKind::ElbowConnector,
-                        0.0,
-                        ShapeExtra { start: Some(ConnEnd { id, site: 3 }), end: Some(ConnEnd { id: id + 1, site: 2 }), ..Default::default() },
-                    ),
-                ] {
-                    let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y: 200.0, ..Default::default() };
-                    p.insert_object(p.len(), shape(kind, extra, float), &Default::default()).unwrap();
-                }
-                para_block(p)
-            })
-            .collect();
-        let mut s = Session::new(doc);
-        s.view.proofing = false;
-        s.page_hint = 0;
-        assert_eq!(s.layout().pages.len(), 8000);
-        let started = std::time::Instant::now();
-        assert!(reroute(&mut s));
-        let elapsed = started.elapsed();
-        eprintln!("8000-page reroute: {elapsed:?}");
-        assert!(elapsed < std::time::Duration::from_secs(5), "reroute took {elapsed:?}");
-        for path in s.doc.para_paths(StoryRef::Body) {
-            let para = s.doc.para(StoryRef::Body, &path).unwrap();
+        fn glued_pages(n: u32) -> Session {
+            let mut doc = Document::new();
+            doc.body = (0..n)
+                .map(|i| {
+                    let mut p = Paragraph::default();
+                    p.props.page_break_before = Some(i > 0);
+                    let id = i * 2 + 1;
+                    for (kind, x, extra) in [
+                        (ShapeKind::Rectangle, 100.0, ShapeExtra { id, ..Default::default() }),
+                        (ShapeKind::Ellipse, 300.0, ShapeExtra { id: id + 1, ..Default::default() }),
+                        (
+                            ShapeKind::ElbowConnector,
+                            0.0,
+                            ShapeExtra { start: Some(ConnEnd { id, site: 3 }), end: Some(ConnEnd { id: id + 1, site: 2 }), ..Default::default() },
+                        ),
+                    ] {
+                        let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y: 200.0, ..Default::default() };
+                        p.insert_object(p.len(), shape(kind, extra, float), &Default::default()).unwrap();
+                    }
+                    para_block(p)
+                })
+                .collect();
+            let mut s = Session::new(doc);
+            s.view.proofing = false;
+            s.page_hint = 0;
+            assert_eq!(s.layout().pages.len(), n as usize);
+            s
+        }
+        // Use the running thread's CPU time on Linux; scheduler pauses are not reroute work.
+        fn cpu_cost(mut f: impl FnMut()) -> f64 {
+            let ran = || std::fs::read_to_string("/proc/thread-self/schedstat").ok()?.split_whitespace().next()?.parse::<u64>().ok();
+            let (wall, before) = (std::time::Instant::now(), ran());
+            f();
+            match (before, ran()) {
+                (Some(a), Some(b)) if b > a => (b - a) as f64 * 1e-9,
+                _ => wall.elapsed().as_secs_f64(),
+            }
+        }
+        const SMALL: u32 = 500;
+        const SCALE: u32 = 8;
+        let (mut small_min, mut big_min) = (f64::INFINITY, f64::INFINITY);
+        let mut last_big = None;
+        for _ in 0..3 {
+            let mut small = glued_pages(SMALL);
+            small_min = small_min.min(cpu_cost(|| assert!(reroute(&mut small))));
+            let mut big = glued_pages(SMALL * SCALE);
+            big_min = big_min.min(cpu_cost(|| assert!(reroute(&mut big))));
+            last_big = Some(big);
+        }
+        let ratio = big_min / small_min.max(1e-9);
+        eprintln!("{SMALL} vs {} pages reroute: {small_min:.4}s vs {big_min:.4}s (ratio {ratio:.2}x)", SMALL * SCALE);
+        assert!(ratio < SCALE as f64 * 3.0, "reroute scaled superlinearly: {small_min:.4}s -> {big_min:.4}s ({ratio:.2}x for {SCALE}x pages)");
+        let mut big = last_big.unwrap();
+        for path in big.doc.para_paths(StoryRef::Body) {
+            let para = big.doc.para(StoryRef::Body, &path).unwrap();
             let InlineObject::Shape { w, h, float, .. } = para.object_at(6).unwrap() else { panic!("connector") };
             assert_eq!((*w, *h, float.x, float.y), (160.0, 0.0, 140.0, 210.0));
         }
-        s.touch();
-        assert!(!reroute(&mut s), "rerouting must settle after refreshing the layout");
+        big.touch();
+        assert!(!reroute(&mut big), "rerouting must settle after refreshing the layout");
     }
 
     /// The per-case shape/geometry of one scaled-group reroute case.

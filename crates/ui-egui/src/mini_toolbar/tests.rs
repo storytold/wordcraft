@@ -50,6 +50,39 @@ fn anchor_skips_rects_scrolled_offscreen_and_clips_partial_ones() {
     assert_eq!(visible_anchor([nan], clip, false), None);
 }
 
+/// #7317: a viewport narrower than the bar still places the mini toolbar inside the canvas and viewport on all four sides.
+#[test]
+fn a_viewport_narrower_than_the_bar_still_yields_a_rect() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "The quick brown fox"})).unwrap();
+    a.run("select.text", json!({"text": "quick"})).unwrap();
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(220.0, 480.0));
+    let mut h = crate::test_harness::builder().with_size(viewport.size()).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h);
+    let bold = member(&h, "Bold").expect("mini toolbar Bold inside canvas");
+    // The framework's selection task bar is the group named "Formatting" that holds the bar's Bold.
+    let bar = h
+        .query_all_by_role(Role::Group)
+        .filter(|n| n.accesskit_node().label().as_deref() == Some("Formatting"))
+        .map(|n| n.rect())
+        .find(|r| r.contains_rect(bold))
+        .expect("the selection bar is shown around its Bold");
+    assert!(bar.is_finite() && bar.is_positive(), "bar placed at {bar:?}");
+    for (area, name) in [(canvas(&h), "canvas"), (viewport, "narrow viewport")] {
+        assert!(bar.left() >= area.left(), "bar's left edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.top() >= area.top(), "bar's top edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.right() <= area.right(), "bar's right edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.bottom() <= area.bottom(), "bar's bottom edge stays inside the {name}: {bar:?} vs {area:?}");
+    }
+}
+
 /// The whole window over a document with `pick` selected, run until the bar is up.
 fn bar_over(pick: &str) -> H {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
@@ -59,7 +92,8 @@ fn bar_over(pick: &str) -> H {
 }
 
 /// `bar_over` for an app whose document and selection are already set up.
-fn bar_over_app(a: WordApp) -> H {
+fn bar_over_app(mut a: WordApp) -> H {
+    a.font_catalog.get_or_insert_with(crate::test_harness::fixed_catalog);
     let mut h = crate::test_harness::builder().with_size(Vec2::new(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
@@ -352,16 +386,6 @@ fn hovering_a_bar_member_previews_its_command() {
                 h.get_by_label("20").rect().center()
             }
             Member::Font => {
-                // `FontPicker` scans `Catalog::global()` on a background thread; wait until ready so the
-                // chevron click isn't ignored while the picker is still disabled in a fresh test process.
-                let catalog = craft::font_manager::Catalog::global();
-                catalog.scan_in_background();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !catalog.is_ready() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                assert!(catalog.is_ready(), "font catalog finished scanning");
-                steps(&mut h);
                 let b = font_box(&h);
                 let c = canvas(&h);
                 // A click on a Plain picker's name only selects it (craft-libs #3103); the chevron opens the list.
