@@ -48,6 +48,11 @@ pub(super) fn is_khmer(c: char) -> bool {
     matches!(u32::from(c), 0x1780..=0x17FF | 0x19E0..=0x19FF)
 }
 
+/// A Thai letter, vowel, tone mark or digit (U+0E00–U+0E7F).
+pub(super) fn is_thai(c: char) -> bool {
+    matches!(u32::from(c), 0x0E00..=0x0E7F)
+}
+
 /// Whether `c`'s capital is more than one character (ß → SS), so All Caps draws more
 /// characters than the document holds.
 pub(super) fn caps_expands(c: char) -> bool {

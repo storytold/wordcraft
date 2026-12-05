@@ -1,7 +1,7 @@
 use super::bidi::{Dir, bidi_levels, strong_rtl, visual_order};
 use super::chars::{
-    SegKey, caps_expands, context_digit_dirs, draws_something, is_khmer, is_mark, is_numeral_digit, ligature_features, lookup_family, remap_range,
-    reported_font_name, thai_run_face, upper_char,
+    SegKey, caps_expands, context_digit_dirs, draws_something, is_khmer, is_mark, is_numeral_digit, is_thai, ligature_features, lookup_family,
+    remap_range, reported_font_name, thai_run_face, upper_char,
 };
 use super::grid::east_asian;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, ParaEnv, RubyLayout, StyleRun, SymbolRun};
@@ -471,9 +471,10 @@ impl<'a> Builder<'a> {
             // The shaper kerns by default; Word kerns only when Kerning for fonts covers the size.
             // Without `w14:ligatures` the shaper's default (standard and contextual) stays.
             let [kern_off] = no_kern;
-            // Khmer shaping builds its syllables (pre-base vowels, stacked signs) in `liga` and
-            // `clig`, so a run's ligature setting never reaches Khmer text: Word ignores it there.
-            let ligatures = rc.ligatures.filter(|_| !shape_text.chars().any(is_khmer));
+            // Khmer and Thai shaping use `liga` and `clig` for syllable, mark and consonant
+            // substitutions (e.g. Khmer OS, TH SarabunPSK / TH SarabunIT๙ / TH Sarabun New), so a
+            // run's `w14:ligatures` setting never reaches them: Word ignores it on both scripts.
+            let ligatures = rc.ligatures.filter(|_| !shape_text.chars().any(|c| is_khmer(c) || is_thai(c)));
             let all = match ligatures {
                 Some(l) => {
                     let [a, b, c, d] = ligature_features(l);

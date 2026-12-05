@@ -355,3 +355,33 @@ fn khmer_ignores_the_ligature_setting() {
     assert_eq!(gids(Some(hd)), gids(None));
     assert_eq!(gids(Ligatures::from_ooxml("none")), gids(None));
 }
+
+/// Thai fonts (e.g. TH SarabunPSK / TH SarabunIT๙ / TH Sarabun New) use `liga` and `clig` for
+/// mark and consonant substitutions; `w14:ligatures` never reaches Thai text, as in Word.
+#[test]
+fn thai_ignores_the_ligature_setting() {
+    use wordcraft_doc::props::{CharProps, Ligatures};
+    if !thai_font_installed() {
+        eprintln!("skipped: no Thai font installed");
+        return;
+    }
+    let text = "น้ำ ญี่ปุ่น ผู้ใหญ่ ปู่";
+    let shaped = |ligatures: Option<Ligatures>| {
+        let chr = CharProps {
+            font: Some("TH Sarabun New".into()),
+            font_cs: Some("TH Sarabun New".into()),
+            size: Some(16.0),
+            ligatures,
+            ..Default::default()
+        };
+        let mut d = Document::new();
+        d.body = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(text, chr))];
+        let l = lay(&d);
+        para_layout(&l, 0).glyphs.iter().map(|g| (g.gid, g.dx.to_bits(), g.dy.to_bits())).collect::<Vec<_>>()
+    };
+    let default = shaped(None);
+    assert!(!default.is_empty());
+    let hd = Ligatures { historical: true, discretional: true, ..Default::default() };
+    assert_eq!(shaped(Some(hd)), default);
+    assert_eq!(shaped(Ligatures::from_ooxml("none")), default);
+}
