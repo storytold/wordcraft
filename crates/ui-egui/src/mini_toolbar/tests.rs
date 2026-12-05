@@ -67,9 +67,20 @@ fn a_viewport_narrower_than_the_bar_still_yields_a_rect() {
     );
     steps(&mut h);
     let bold = member(&h, "Bold").expect("mini toolbar Bold inside canvas");
-    assert!(bold.is_finite() && bold.is_positive(), "bar control placed at {bold:?}");
-    assert!(canvas(&h).contains_rect(bold), "bar stays inside canvas: {bold:?} vs {:?}", canvas(&h));
-    assert!(viewport.contains_rect(bold), "bar stays inside narrow viewport: {bold:?} vs {viewport:?}");
+    // The framework's selection task bar is the group named "Formatting" that holds the bar's Bold.
+    let bar = h
+        .query_all_by_role(Role::Group)
+        .filter(|n| n.accesskit_node().label().as_deref() == Some("Formatting"))
+        .map(|n| n.rect())
+        .find(|r| r.contains_rect(bold))
+        .expect("the selection bar is shown around its Bold");
+    assert!(bar.is_finite() && bar.is_positive(), "bar placed at {bar:?}");
+    for (area, name) in [(canvas(&h), "canvas"), (viewport, "narrow viewport")] {
+        assert!(bar.left() >= area.left(), "bar's left edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.top() >= area.top(), "bar's top edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.right() <= area.right(), "bar's right edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.bottom() <= area.bottom(), "bar's bottom edge stays inside the {name}: {bar:?} vs {area:?}");
+    }
 }
 
 /// The whole window over a document with `pick` selected, run until the bar is up.
