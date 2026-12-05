@@ -712,3 +712,49 @@ fn empty_initials_box_paints_the_default_initials() {
     };
     assert!(shown().iter().any(|t| t == "ZQ"), "empty box paints the default initials");
 }
+
+#[test]
+fn interface_size_accepts_free_number_between_presets() {
+    use egui_kittest::kittest::Queryable;
+    fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out
+    }
+
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    assert!(h.state().ui.interface_size.is_auto());
+
+    let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:");
+    assert_eq!(field.value().as_deref(), Some("Auto (100%)"));
+    let auto_texts = painted_texts(&h.output().shapes);
+    assert!(auto_texts.iter().any(|t| t == "Auto (100%)"), "Auto face should show one percent sign: {auto_texts:?}");
+    assert!(!auto_texts.iter().any(|t| t == "%"), "Auto face should not paint an extra % unit: {auto_texts:?}");
+
+    field.click();
+    options_frames(&mut h, 2);
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:").type_text("110");
+    h.key_press(egui::Key::Enter);
+    options_frames(&mut h, 3);
+
+    assert_eq!(h.state().ui.interface_size.percent(), Some(110), "free interface size 110% between 100% and 125%");
+    let manual_texts = painted_texts(&h.output().shapes);
+    assert!(manual_texts.iter().any(|t| t == "110%"), "manual 110% should paint with inline %: {manual_texts:?}");
+}
