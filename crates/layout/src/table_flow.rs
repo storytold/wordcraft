@@ -207,7 +207,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let width = pb.col_w();
     // Where numbering stood before the table, for laying a floating one out again on the page
     // it moves to.
-    let snap = float.is_some().then(|| (ctx.counters.clone(), ctx.eq_count, ctx.boxes.total()));
+    let snap = float.is_some().then(|| (ctx.counters.clone(), ctx.eq_count, ctx.boxes.total(), ctx.chains.flow_keys()));
     let mut tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
     if let Some((f, snap)) = float.filter(|_| !pb.web).zip(snap) {
         // Before Word 2013 layout (compatibility mode 15) an offset places the first cell's text,
@@ -444,11 +444,12 @@ const MAX_TABLE_SPACE: f32 = 1584.0;
 /// Place floating table `tl` (`w:tblpPr`): at its own position, which takes no room in the text
 /// flow; the text after it wraps around it.
 /// A floating table laid out where its anchor stands, with where numbering (list counters,
-/// equation count) and the count of text boxes laid out stood before it.
+/// equation count), the count of text boxes laid out and the linked boxes' chains split stood
+/// before it.
 struct FloatingTable<'a> {
     t: &'a wordcraft_doc::Table,
     tl: table::TableLayout,
-    snap: (wordcraft_doc::numbering::Counters, u32, usize),
+    snap: (wordcraft_doc::numbering::Counters, u32, usize, std::collections::HashSet<usize>),
 }
 
 fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, ft: FloatingTable, f: &TableFloat, block: usize, body_top: f32) {
@@ -491,8 +492,10 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, ft: FloatingTable, 
             // Laid out again on the page it moves to, so its cells' fields (PAGE) are that page's.
             ctx.fields.page = pb.number;
             (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
-            // The first layout's text boxes are thrown away with it.
+            // The first layout's text boxes are thrown away with it, and the linked boxes' chains
+            // it split (laid out again, they count their numbers again).
             ctx.boxes.rewind(snap.2);
+            ctx.chains.forget_flows_since(&snap.3);
             tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], pb.col_w(), 1);
             continue;
         }
