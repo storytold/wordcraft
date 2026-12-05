@@ -1211,7 +1211,7 @@ const MIN_SPAN_CONTOUR_OLD: f32 = 9.0;
 
 /// The narrowest span text goes into beside `e`, with Word 2013 layout or later (`current`).
 fn min_span(e: &Exclusion, current: bool) -> f32 {
-    match (e.table, e.tight) {
+    match (e.table || e.joint, e.tight) {
         (true, _) => MIN_SPAN,
         (false, true) if !current => MIN_SPAN_CONTOUR_OLD,
         _ => MIN_SPAN_OBJECT,
@@ -1326,7 +1326,18 @@ mod tests {
 
     /// An exclusion from the row's left edge to `right`, 100pt tall.
     fn area(right: f32, table: bool, tight: bool) -> Exclusion {
-        Exclusion { top: 0.0, bottom: 100.0, left: 0.0, right, top_bottom: false, contour: None, side: WrapText::BothSides, table, tight }
+        Exclusion {
+            top: 0.0,
+            bottom: 100.0,
+            left: 0.0,
+            right,
+            top_bottom: false,
+            contour: None,
+            side: WrapText::BothSides,
+            table,
+            tight,
+            joint: false,
+        }
     }
 
     /// Whether a line at the top of a 100pt row finds a span `gap` points wide beside `e`.
@@ -1344,6 +1355,8 @@ mod tests {
             assert!(fits(area(50.0, true, false), 20.0, current) && !fits(area(50.0, true, false), 19.9, current));
         }
         assert!(fits(area(50.0, false, true), 18.0, true) && !fits(area(50.0, false, true), 17.9, true));
+        assert!(fits(Exclusion { joint: true, ..area(50.0, false, false) }, 20.0, true));
+        assert!(!fits(Exclusion { joint: true, ..area(50.0, false, false) }, 19.9, true));
         assert!(fits(area(50.0, false, true), 9.0, false) && !fits(area(50.0, false, true), 8.9, false));
         // A span between a picture and a table needs the table's 20.
         let both = |gap: f32| {

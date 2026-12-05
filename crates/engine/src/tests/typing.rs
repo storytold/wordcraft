@@ -3171,6 +3171,62 @@ fn undoing_a_replacement_adds_no_exception() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "So teh and the ");
 }
 
+#[test]
+fn backspacing_an_automatic_i_keeps_the_retyped_word_lowercase() {
+    let mut s = typed("so i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I ");
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So i");
+    typ(&mut s, " want this and i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So i want this and I ");
+
+    let mut s = typed("so i ");
+    typ(&mut s, "\u{8}\u{8}i want this and i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So i want this and I ");
+
+    let s = typed("i \u{8}\u{8}i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "i ");
+
+    let s = typed("so I \u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I");
+}
+
+#[test]
+fn restoring_a_lowercase_i_preserves_the_deleted_separators_formatting_for_typing() {
+    let mut s = typed("so ");
+    run(&mut s, "format.bold", json!({"value": true}));
+    typ(&mut s, "i");
+    run(&mut s, "format.bold", json!({"value": false}));
+    typ(&mut s, " ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I ");
+    assert!(bold_at(&s, 3) && !bold_at(&s, 4));
+
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So i");
+    assert!(bold_at(&s, 3));
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], json!(false));
+    typ(&mut s, "x");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So ix");
+    assert!(!bold_at(&s, 4), "the deleted separator was plain");
+}
+
+#[test]
+fn restoring_a_lowercase_i_keeps_its_hyperlink() {
+    let mut s = typed("so ");
+    run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "ab"}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 4}}));
+    typ(&mut s, " i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So a I b");
+    assert_eq!(links(&s), [("a I b".into(), false)]);
+
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So a ib");
+    assert_eq!(links(&s), [("a ib".into(), false)]);
+    typ(&mut s, "x");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So a ixb");
+    assert_eq!(links(&s), [("a ib".into(), false)], "the next letter uses the unlinked separator formatting");
+}
+
 /// Checked in Word for Mac: the same rule as First Letter.
 #[test]
 fn undoing_an_initial_caps_fix_adds_an_initial_caps_exception() {
@@ -4875,4 +4931,82 @@ fn enter_in_a_drop_cap_paragraph_makes_a_normal_paragraph() {
         assert_eq!(second.drop_cap_distance, None, "{position}");
         assert_eq!(second.drop_cap_font, None, "{position}");
     }
+}
+
+/// #8986: Up/Down step along vertical lines and Left/Right cross stacked lines (preserving
+/// goal distance, collapsing or extending selections, and falling back along the line when
+/// there is no adjacent line in the flow) for both `tbRl` (`"down"`) and `btLr` (`"up"`).
+#[test]
+fn arrow_keys_navigate_vertical_text() {
+    use wordcraft_doc::Path;
+
+    let set = |s: &mut Session, anchor: Pos, focus: Pos| {
+        s.sel = crate::Selection { anchor, focus };
+        s.goal_x = None;
+    };
+
+    // 1. Top-to-bottom (`tbRl`): Down advances, Up retreats; Left goes to next line, Right to previous.
+    let mut doc = typed("abcd\nx\nabcd");
+    run(&mut doc, "layout.textDirection", json!({"value": "down"}));
+    set(&mut doc, Pos::body(0, 1), Pos::body(0, 1));
+    run(&mut doc, "caret.down", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(0, 2), "tbRl Down advances along the line");
+    run(&mut doc, "caret.up", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(0, 1), "tbRl Up moves back along the line");
+
+    set(&mut doc, Pos::body(0, 3), Pos::body(0, 3));
+    run(&mut doc, "caret.left", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(1, 1), "tbRl Left steps to the shorter next line");
+    run(&mut doc, "caret.left", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(2, 3), "tbRl Left keeps goal distance across the short middle line");
+    run(&mut doc, "caret.right", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(1, 1), "tbRl Right steps to the previous line");
+    run(&mut doc, "caret.right", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(0, 3), "tbRl Right returns to offset 3 with preserved goal distance");
+
+    set(&mut doc, Pos::body(0, 1), Pos::body(2, 2));
+    run(&mut doc, "caret.left", json!({}));
+    assert!(doc.sel.is_collapsed() && doc.sel.focus == Pos::body(2, 2), "tbRl Left collapses selection to end");
+    set(&mut doc, Pos::body(0, 1), Pos::body(2, 2));
+    run(&mut doc, "caret.right", json!({}));
+    assert!(doc.sel.is_collapsed() && doc.sel.focus == Pos::body(0, 1), "tbRl Right collapses selection to start");
+
+    set(&mut doc, Pos::body(1, 1), Pos::body(1, 1));
+    run(&mut doc, "caret.left", json!({"extend": true}));
+    assert_eq!((&doc.sel.anchor, &doc.sel.focus), (&Pos::body(1, 1), &Pos::body(2, 1)), "extend=true keeps anchor across lines");
+
+    // 2. Bottom-to-top (`btLr`): Up advances, Down retreats; Right goes to next line, Left to previous.
+    run(&mut doc, "layout.textDirection", json!({"value": "up"}));
+    set(&mut doc, Pos::body(0, 1), Pos::body(0, 1));
+    run(&mut doc, "caret.up", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(0, 2), "btLr Up advances along the line");
+    run(&mut doc, "caret.down", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(0, 1), "btLr Down moves back along the line");
+
+    set(&mut doc, Pos::body(0, 3), Pos::body(0, 3));
+    run(&mut doc, "caret.right", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(1, 1), "btLr Right steps to the shorter next line");
+    run(&mut doc, "caret.right", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(2, 3), "btLr Right keeps goal distance across the short middle line");
+    run(&mut doc, "caret.left", json!({}));
+    assert_eq!(doc.sel.focus, Pos::body(1, 1), "btLr Left steps to the previous line");
+
+    set(&mut doc, Pos::body(0, 1), Pos::body(2, 2));
+    run(&mut doc, "caret.left", json!({}));
+    assert!(doc.sel.is_collapsed() && doc.sel.focus == Pos::body(0, 1), "btLr Left collapses selection to start");
+    set(&mut doc, Pos::body(0, 1), Pos::body(2, 2));
+    run(&mut doc, "caret.right", json!({}));
+    assert!(doc.sel.is_collapsed() && doc.sel.focus == Pos::body(2, 2), "btLr Right collapses selection to end");
+
+    // 3. Single-line vertical table cell fallback: Left/Right stay inside the cell and step along its text.
+    let mut tbl = s();
+    run(&mut tbl, "insert.table", json!({"rows": 1, "cols": 2}));
+    run(&mut tbl, "text.insert", json!({"text": "abc"}));
+    run(&mut tbl, "table.textDirection", json!({"value": "down"}));
+    let cell0 = |off| Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off };
+    set(&mut tbl, cell0(2), cell0(2));
+    run(&mut tbl, "caret.left", json!({}));
+    assert_eq!(tbl.sel.focus, cell0(1), "single-line vertical cell Left falls back backwards along text");
+    run(&mut tbl, "caret.right", json!({}));
+    assert_eq!(tbl.sel.focus, cell0(2), "single-line vertical cell Right falls back forwards along text");
 }

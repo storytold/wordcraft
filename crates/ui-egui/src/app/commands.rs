@@ -165,6 +165,11 @@ impl WordApp {
         if let Some(r) = self.ui_command(id, &params) {
             return r;
         }
+        // Resolve takes a whole thread, found from a reply's id or the caret, and its fields turn read-only: every
+        // draft is written first, for scripts and agents too (#9196). A refused draft stays.
+        if id == "review.resolveComment" {
+            let _ = panes::flush_comment_drafts(self);
+        }
         if id == "file.close" {
             return self.close_document(&params);
         }

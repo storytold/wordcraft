@@ -242,6 +242,50 @@ fn cross_font_recent_symbol_inserts_clicked_character() {
     assert!(h.state().dialog_host.get_dyn(id).is_some(), "insert mode keeps the Symbol dialog open");
 }
 
+/// #9004: Pressing Enter twice on a focused recent symbol tile inserts the same symbol (and its
+/// font) both times even after `remember_symbol` moves it to the front of the row.
+#[test]
+fn enter_twice_on_recent_symbol_tile_inserts_same_symbol_and_font() {
+    use egui::{Event, Key, Modifiers, PointerButton};
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    // Put © with Source Sans 3 at index 1 behind © with DejaVu Sans at index 0 so both character
+    // identity and font identity are tested when the second tile moves to the front.
+    remember_symbol(&mut a, "©", "Source Sans 3");
+    remember_symbol(&mut a, "©", "DejaVu Sans");
+    let mut h = testing::harness(a);
+    let id = crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+
+    // Click the second recent tile (index 1: © in Source Sans 3) to focus it without activating.
+    let recent_rect = h.get_by_role_and_label(egui::accesskit::Role::ListBox, "Recently used symbols:").rect();
+    let mut tiles: Vec<egui::Rect> = h.query_all_by_label("©").map(|n| n.rect()).filter(|r| recent_rect.contains_rect(*r)).collect();
+    tiles.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    assert_eq!(tiles.len(), 2, "both recent tiles render");
+    let second = tiles[1].center();
+    h.event(Event::PointerMoved(second));
+    h.event(Event::PointerButton { pos: second, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerButton { pos: second, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+
+    for press in 1..=2 {
+        h.event(Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        assert_eq!(text.chars().count(), press, "Enter #{press} inserts one symbol: {text:?}");
+    }
+
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.starts_with("©©"), "both Enters insert ©: {text:?}");
+    let para = h.state().session.doc.body.first().and_then(|b| b.as_para()).unwrap();
+    assert_eq!(para.props_of_char(0).font.as_deref(), Some("Source Sans 3"), "first insert uses Source Sans 3");
+    assert_eq!(para.props_of_char("©".len()).font.as_deref(), Some("Source Sans 3"), "second insert keeps focus on Source Sans 3 tile");
+    assert!(h.state().dialog_host.get_dyn(id).is_some(), "insert mode keeps the Symbol dialog open");
+}
+
 /// The Field dialog builds the field code from its options.
 #[test]
 fn field_dialog_builds_the_instruction() {

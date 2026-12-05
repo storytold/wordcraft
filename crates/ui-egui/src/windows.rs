@@ -678,6 +678,18 @@ impl WordApp {
             return;
         }
         let ctx = ui.ctx().clone();
+        // A press or a key in this window makes it the active one, as gaining focus does: a desktop that keeps focus
+        // on this window when another opens (GNOME on Wayland) sends it no focus change when it is used again, and the
+        // commands it fires would run in the other window (#9128).
+        let used = ui.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::Key { pressed: true, .. }))
+        });
+        if self.windows.native
+            && used
+            && let Some(id) = self.windows.id_of(key)
+        {
+            self.windows.list.focus(id);
+        }
         let queued = self.windows.get_mut(key).map(|w| std::mem::take(&mut w.requests)).unwrap_or_default();
         for req in queued {
             self.handle_request(&req);
