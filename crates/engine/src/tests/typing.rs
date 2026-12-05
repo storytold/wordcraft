@@ -195,6 +195,68 @@ fn enter_on_an_empty_nested_item_moves_it_up_a_level_first() {
     assert_eq!(paras(&s), vec![para("A", Some(0)), para("B", Some(1)), para("text", None)]);
 }
 
+#[test]
+fn enter_outdents_an_empty_list_item_and_drops_direct_indents() {
+    use wordcraft_doc::props::{NumRef, ParaProps};
+    use wordcraft_doc::styles::Style;
+
+    let fixture = typed("* One\n\tTwo\n");
+    let at = fixture.sel.focus.clone();
+    let item = fixture.doc.para_at(&at).unwrap();
+    assert!(item.is_empty());
+    let nested = item.props.numbering.unwrap();
+    assert_eq!(nested.level, 1);
+    let promoted = NumRef { level: 0, ..nested };
+
+    let mut doc = fixture.doc.clone();
+    Arc::make_mut(&mut doc.styles).upsert(Style {
+        id: "NestedFixture".into(),
+        name: "Nested Fixture".into(),
+        para: ParaProps { numbering: Some(nested), ..Default::default() },
+        ..Default::default()
+    });
+    let caret_x = |s: &mut Session| s.layout().caret(&at).expect("the empty list item's caret").x;
+    for inherited in [false, true] {
+        let mut doc = doc.clone();
+        let props = &mut doc.para_mut(at.story, &at.path).unwrap().props;
+        props.style = Some("NestedFixture".into());
+        props.numbering = (!inherited).then_some(nested);
+        props.indent_right = Some(12.0);
+        props.space_after = Some(9.0);
+        let mut expected = props.clone();
+        expected.numbering = Some(promoted);
+
+        let mut control = Session::new(doc.clone());
+        control.sel = crate::Selection::caret(at.clone());
+        typ(&mut control, "\n");
+        assert_eq!(control.doc.para_at(&at).unwrap().props, expected);
+        let promoted_x = caret_x(&mut control);
+
+        for chars in [false, true] {
+            let mut s = Session::new(doc.clone());
+            s.sel = crate::Selection::caret(at.clone());
+            let props = &mut s.doc.para_mut(at.story, &at.path).unwrap().props;
+            if chars {
+                props.indent_left_chars = Some(8.0);
+                props.indent_first_chars = Some(-2.0);
+            } else {
+                props.indent_left = Some(144.0);
+                props.indent_first = Some(-18.0);
+            }
+            let before = props.clone();
+            let depth = s.undo_depth();
+            typ(&mut s, "\n");
+
+            assert_eq!(s.doc.para_at(&at).unwrap().props, expected, "inherited={inherited}, chars={chars}");
+            assert_eq!(caret_x(&mut s), promoted_x, "indent matches the new level without an override");
+            assert_eq!(s.sel.focus, at);
+            assert_eq!(s.undo_depth(), depth + 1);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc.para_at(&at).unwrap().props, before, "Undo restores both numbering and indentation");
+        }
+    }
+}
+
 /// #2143: in a Word file whose list comes from the paragraph styles (List Number, List Number 2
 /// with `w:numPr` in styles.xml, none on the paragraphs), Enter on an empty nested item moves it
 /// up a level and then ends the list, as with direct numbering.
@@ -2834,23 +2896,12 @@ fn typing_rtl_letters_into_an_empty_paragraph_makes_it_rtl() {
 #[test]
 fn select_all_then_delete_removes_tables() {
     let tables = |s: &Session| s.doc.body.iter().filter(|b| b.as_table().is_some()).count();
-    // With the caret in a table, Select All grows the selection a step at a time (cell, row,
-    // table, document; #1478): press it until the whole document is selected.
-    let select_whole_document = |s: &mut Session| {
-        for _ in 0..6 {
-            let before = s.sel.clone();
-            run(s, "select.all", json!({}));
-            if s.sel == before {
-                break;
-            }
-        }
-    };
     for key in ["text.delete", "text.backspace"] {
         let mut s = typed("");
         run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
         typ(&mut s, "cell");
         assert_eq!(tables(&s), 1);
-        select_whole_document(&mut s);
+        run(&mut s, "select.all", json!({}));
         run(&mut s, key, json!({}));
         assert_eq!(tables(&s), 0, "{key}: a table at the start of the document goes");
         assert_eq!(s.doc.plain_text(StoryRef::Body), "", "{key}");
@@ -2859,7 +2910,7 @@ fn select_all_then_delete_removes_tables() {
         run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
         typ(&mut s, "cell");
         assert_eq!(tables(&s), 1);
-        select_whole_document(&mut s);
+        run(&mut s, "select.all", json!({}));
         run(&mut s, key, json!({}));
         assert_eq!(tables(&s), 0, "{key}: a table after text goes");
         assert_eq!(s.doc.plain_text(StoryRef::Body), "", "{key}");
@@ -3598,6 +3649,7 @@ fn change_case_follows_turkic_case_mapping() {
     }
     // Other languages keep the Unicode default.
     let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
     run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
     run(&mut s, "select.all", json!({}));
     run(&mut s, "format.changeCase", json!({"mode": "title"}));
@@ -3617,6 +3669,18 @@ fn change_case_follows_turkic_case_mapping() {
         run(&mut s, "format.changeCase", json!({"mode": mode}));
         assert_eq!(s.doc.plain_text(StoryRef::Body), want, "mixed runs {mode}");
     }
+    // Mixed runs tagged on selections within existing text: each run's own language decides.
+    let mut s = self::s();
+    run(&mut s, "text.insert", json!({"text": "IŞIK IŞIK", "raw": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 5), "extend": true}));
+    run(&mut s, "review.language", json!({"lang": "tr-TR"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 6)}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 11), "extend": true}));
+    run(&mut s, "review.language", json!({"lang": "en-US"}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "lower"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "ışık işik", "mixed runs on selection");
 }
 
 // Spelling as you type (#1552): the word being typed gets no red squiggle until the caret leaves

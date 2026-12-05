@@ -252,10 +252,14 @@ fn cell_shading(table: &wordcraft_doc::Table, cells: impl IntoIterator<Item = (u
     agree(cells.into_iter().filter_map(|(r, c)| table.rows.get(r)?.cells.get(c).map(|cell| cell.props.shading)))
 }
 
-/// The colour a target has now (the dialog's Current swatch), read from what its command changes:
-/// `para.shading` reads the selected text's shading when the selection is text within one paragraph,
-/// else the paragraphs'; `shape.effects` reads shapes only. `None` when it has none, is Automatic,
-/// differs across the selection, or cannot be read (a picture's icon colour is not stored).
+/// The colour a target has now (the dialog's Current swatch).
+///
+/// Returns the colour already stored in `params` at the JSON pointer `at` first (used for targets
+/// such as gradient stops, so a non-null colour at `at` overrides reading the document). Otherwise
+/// reads from what its command changes: `para.shading` reads the selected text's shading when the
+/// selection is text within one paragraph, else the paragraphs'; `shape.effects` reads shapes only.
+/// `None` when it has none, is Automatic, differs across the selection, or cannot be read (a
+/// picture's icon colour is not stored).
 fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
     use wordcraft_doc::InlineObject;
     let Target::Run { cmd, params, at, .. } = target else { return None };

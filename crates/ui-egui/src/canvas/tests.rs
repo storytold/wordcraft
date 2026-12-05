@@ -8,9 +8,11 @@ use crate::test_harness::AppFrames as _;
 use std::collections::HashSet;
 
 /// Rests the pointer for as long as the framework's tooltip waits before it shows a tool's tip
-/// (`tooltip::DELAY`, the framework's look), at the harness's default step of a quarter second.
+/// (`tooltip::DELAY`, the framework's look), at the harness's configured step time (`predicted_dt`).
 fn rest_for_tip(h: &mut H) {
-    let frames = (craft::ui::contract::tooltip::DELAY / 0.25).ceil() as usize + 3;
+    let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+    assert!(step_dt > 0.0, "harness step_dt must be positive, got {step_dt}");
+    let frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
     steps(h, frames);
 }
 
@@ -2898,4 +2900,68 @@ fn shift_clicking_a_picture_does_not_scroll_the_view() {
     let picked = wordcraft_engine::cmd::objects::picked_objects(&h.state().session);
     assert!(picked.contains(&first) && picked.contains(&second), "both pictures are selected: {picked:?} {:?} at {at:?}", h.state().session.sel);
     assert_eq!(h.state().canvas.view.offset, before, "the view stayed where it was");
+}
+
+/// Mouse-wheel notches scroll by WordCraft's document line distance (`NOTCH_PX`, 56 pt) rather than the framework's
+/// 16 pt default, and rapid flick notches accelerate when animations are enabled (#8840).
+#[test]
+fn mouse_wheel_notch_scrolls_document_line_distance_and_accelerates_on_flick() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "lorem ipsum dolor sit amet consectetur ".repeat(2000)})).unwrap();
+    a.run("caret.docStart", json!({})).unwrap();
+    a.ui.animations = crate::theme::Animations::Off;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 4);
+    let center = h.state().canvas.view_rect().expect("the canvas laid out").center();
+    let wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    };
+
+    // With animations off, one notch jumps the full document line distance in a single frame.
+    let start_y = h.state().canvas.view.offset.1;
+    h.event(egui::Event::PointerMoved(center));
+    h.event(wheel());
+    h.app_frame();
+    let one_notch = h.state().canvas.view.offset.1 - start_y;
+    assert!(
+        (one_notch - f64::from(crate::scroll::NOTCH_PX)).abs() < 2.0,
+        "one mouse-wheel notch should scroll ~{} pt, got {one_notch}",
+        crate::scroll::NOTCH_PX
+    );
+
+    // With animations on, a single notch eases to the same distance, and a rapid flick accelerates past it.
+    h.state_mut().ui.animations = crate::theme::Animations::On;
+    h.state_mut().canvas.view.offset.1 = 0.0;
+    steps(&mut h, 4);
+    let eased_start = h.state().canvas.view.offset.1;
+    h.event(wheel());
+    steps(&mut h, 30);
+    let eased_notch = h.state().canvas.view.offset.1 - eased_start;
+    assert!(
+        (eased_notch - f64::from(crate::scroll::NOTCH_PX)).abs() < 2.0,
+        "an eased notch should settle at ~{} pt, got {eased_notch}",
+        crate::scroll::NOTCH_PX
+    );
+
+    h.state_mut().canvas.view.offset.1 = 0.0;
+    steps(&mut h, 30);
+    let flick_start = h.state().canvas.view.offset.1;
+    for _ in 0..5 {
+        h.event(wheel());
+        h.app_frame();
+    }
+    steps(&mut h, 40);
+    let flicked = h.state().canvas.view.offset.1 - flick_start;
+    assert!(flicked > 5.0 * eased_notch, "a rapid 5-notch flick ({flicked}) should accelerate past 5 single notches ({})", 5.0 * eased_notch);
 }

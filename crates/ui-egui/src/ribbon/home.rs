@@ -204,8 +204,9 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     if let Some(f) = out.picked {
                         let _ = app.run("format.font", json!({"name": f}));
                     }
-                    let mut size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
-                    let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut size), font_size_entries())
+                    // Given, not bound: a bound local rebuilt from the engine each frame cancels the typed draft (#8921).
+                    let size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
+                    let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size), font_size_entries())
                         .tooltip(tl!("Font Size").to_string())
                         .show(ui);
                     painted_ibeam_over(ui, &out.edit.response);
@@ -554,7 +555,9 @@ mod tests {
         h.app_frame();
         assert!(!tooltip_visible(&h), "just focused: hint should not show before tooltip delay");
 
-        let delay_frames = (craft::ui::contract::tooltip::DELAY / 0.25).ceil() as usize + 3;
+        let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+        assert!(step_dt > 0.0, "harness step_dt must be positive, got {step_dt}");
+        let delay_frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
         for _ in 0..delay_frames {
             h.step();
         }

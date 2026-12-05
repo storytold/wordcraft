@@ -122,7 +122,6 @@ fn run_and_style_emphasis_marks_survive_two_saves() {
         </w:p>
     "#;
     let mut doc = wordcraft_docx::read(&docx(body, styles)).unwrap();
-    let p = doc.body.iter().find_map(|b| b.as_para()).unwrap();
     let expected_styles = [
         ("Dot", Some(EmphasisMark::Dot)),
         ("Comma", Some(EmphasisMark::Comma)),
@@ -130,21 +129,33 @@ fn run_and_style_emphasis_marks_survive_two_saves() {
         ("UnderDot", Some(EmphasisMark::UnderDot)),
         ("NoMark", Some(EmphasisMark::None)),
     ];
-    for (id, mark) in expected_styles {
-        assert_eq!(doc.styles.get(id).and_then(|style| style.chr.emphasis), mark);
-    }
-    assert_eq!(p.runs[4].props.emphasis, Some(EmphasisMark::None));
     let expected_runs = [
-        Some(EmphasisMark::Dot),
-        Some(EmphasisMark::Comma),
-        Some(EmphasisMark::Circle),
-        Some(EmphasisMark::UnderDot),
-        Some(EmphasisMark::None),
-        None,
+        (Some("Dot"), None, EmphasisMark::Dot),
+        (Some("Comma"), None, EmphasisMark::Comma),
+        (Some("Circle"), None, EmphasisMark::Circle),
+        (Some("UnderDot"), None, EmphasisMark::UnderDot),
+        (Some("Dot"), Some(EmphasisMark::None), EmphasisMark::None),
+        (Some("NoMark"), None, EmphasisMark::None),
+        (None, Some(EmphasisMark::Dot), EmphasisMark::Dot),
+        (None, Some(EmphasisMark::Comma), EmphasisMark::Comma),
+        (None, Some(EmphasisMark::Circle), EmphasisMark::Circle),
+        (None, Some(EmphasisMark::UnderDot), EmphasisMark::UnderDot),
+        (None, Some(EmphasisMark::None), EmphasisMark::None),
+        (None, None, EmphasisMark::None),
     ];
-    for (run, mark) in p.runs.iter().skip(6).zip(expected_runs) {
-        assert_eq!(run.props.emphasis, mark);
-    }
+    let assert_state = |doc: &wordcraft_doc::Document, stage: &str| {
+        for (id, mark) in expected_styles {
+            assert_eq!(doc.styles.get(id).and_then(|style| style.chr.emphasis), mark, "{stage}: style {id}");
+        }
+        let p = doc.body.iter().find_map(|b| b.as_para()).unwrap();
+        let actual: Vec<_> = p
+            .runs
+            .iter()
+            .map(|r| (r.props.style.as_deref(), r.props.emphasis, doc.styles.resolve_char(p.props.style.as_deref(), &r.props).emphasis))
+            .collect();
+        assert_eq!(actual, expected_runs, "{stage}");
+    };
+    assert_state(&doc, "initial read");
 
     for pass in 0..2 {
         let out = wordcraft_docx::write(&doc).unwrap();
@@ -156,17 +167,7 @@ fn run_and_style_emphasis_marks_survive_two_saves() {
         assert!(document_xml.contains(r#"<w:em w:val="none"/>"#), "pass {pass}: {document_xml}");
         assert!(document_xml.contains("default dot"));
         doc = wordcraft_docx::read(&out).unwrap();
-        for (id, mark) in expected_styles {
-            assert_eq!(doc.styles.get(id).and_then(|style| style.chr.emphasis), mark, "pass {pass}");
-        }
-        let p = doc.body.iter().find_map(|b| b.as_para()).unwrap();
-        for index in [0, 1, 2, 3, 5] {
-            assert_eq!(p.runs[index].props.emphasis, None, "pass {pass}: run {index}");
-        }
-        assert_eq!(p.runs[4].props.emphasis, Some(EmphasisMark::None), "pass {pass}: run 4",);
-        for (run, mark) in p.runs.iter().skip(6).zip(expected_runs) {
-            assert_eq!(run.props.emphasis, mark, "pass {pass}");
-        }
+        assert_state(&doc, &format!("pass {pass}"));
     }
 }
 

@@ -300,6 +300,10 @@ impl CanvasTool for PageTextTool<'_> {
         if self.app.session.painter.is_some() {
             return Cursor::System(CursorIcon::Copy);
         }
+        // Word: Ctrl/⌘ held over a link shows the hand, as a click there follows it.
+        if pointer.mods.cmd && self.link_tip(pointer.pos).is_some() {
+            return Cursor::System(CursorIcon::PointingHand);
+        }
         text()
     }
 

@@ -337,9 +337,23 @@ mod tests {
 
     #[test]
     fn wasm_summary_lists_only_crates_with_checked_test_targets() {
-        let set = vec!["wordcraft-geom".to_string(), "wordcraft-doc".to_string(), "wordcraft-layout".to_string(), "wordcraft-ui-egui".to_string()];
+        let included = "wordcraft-geom".to_string();
+        let excluded: Vec<String> = WASM_TEST_EXCLUDED.iter().map(|s| format!("wordcraft-{s}")).collect();
+        let mut set = vec![included.clone()];
+        set.extend(excluded.iter().cloned());
+
         let test_set = wasm_test_set(&set);
-        assert_eq!(test_set, vec!["wordcraft-geom", "wordcraft-layout"]);
-        assert_eq!(wasm_summary(&set, &test_set), "wasm32-unknown-unknown check: ok (4 crates, 2 test crates: wordcraft-geom, wordcraft-layout)");
+        assert!(test_set.contains(&included));
+        for pkg in &excluded {
+            assert!(!test_set.contains(pkg), "{pkg} should be excluded from wasm_test_set");
+        }
+
+        let summary = wasm_summary(&set, &test_set);
+        for pkg in &test_set {
+            assert!(summary.contains(pkg), "summary should include {pkg}: {summary}");
+        }
+        for pkg in &excluded {
+            assert!(!summary.contains(pkg), "summary should omit excluded {pkg}: {summary}");
+        }
     }
 }

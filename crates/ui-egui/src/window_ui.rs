@@ -176,6 +176,7 @@ impl WordApp {
             applied_editing: _,
             frame_ms: _,
             quit_requested: _,
+            quit_recheck: _,
             autosave: _,
             zotero: _,
             ctx: _,
