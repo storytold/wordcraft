@@ -174,6 +174,36 @@ fn removing_a_first_page_header_or_footer_keeps_the_default() {
 }
 
 #[test]
+fn refused_first_page_removal_keeps_the_selection_for_close_header_and_footer() {
+    let mut s = two_pages();
+    s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
+    for (edit, text) in [("insert.editHeader", "Cover header"), ("insert.editFooter", "Cover footer")] {
+        s.run(edit, &json!({"page": 0})).unwrap();
+        s.run("text.insert", &json!({"text": text})).unwrap();
+        s.run("insert.closeHeader", &json!({})).unwrap();
+    }
+    s.run("select.text", &json!({"text": "Two"})).unwrap();
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    let body_selection = s.sel.clone();
+    assert_eq!(s.selected_text(), "Two");
+    let before = s.doc.clone();
+
+    for (edit, remove) in [("insert.editHeader", "insert.removeHeader"), ("insert.editFooter", "insert.removeFooter")] {
+        s.run(edit, &json!({"page": 0})).unwrap();
+        let editing = s.sel.clone();
+        assert!(s.in_header_footer());
+        let error = s.run(remove, &json!({})).unwrap_err().to_string();
+        assert!(error.contains("only the editable regions"), "{error}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.sel, editing, "the refusal leaves the editor in the first-page story");
+
+        s.run("insert.closeHeader", &json!({})).unwrap();
+        assert_eq!(s.sel, body_selection, "explicit Close returns to the saved selection after {remove}");
+    }
+}
+
+#[test]
 fn removing_an_inherited_first_page_header_keeps_the_previous_section() {
     let mut s = two_pages();
     s.run("layout.differentFirstPage", &json!({"value": true})).unwrap();
