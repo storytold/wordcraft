@@ -5,7 +5,7 @@ use craft::automation::control::{ControlRequest, Reply};
 use craft::host::{PickId, PickKind, PickRequest, Picked, ScriptedFiles};
 use craft::platform::clock::monotonic_ms;
 use craft::platform::default_app::{DefaultApp, DefaultAppError};
-use craft::platform::open::{DropTarget, DroppedFile, FileIntake};
+use craft::platform::open::{DroppedFile, FileIntake};
 use craft::ui::shell::ScreenMode;
 use std::sync::Arc;
 
@@ -25,6 +25,27 @@ mod ribbon_tests;
 
 fn mod_key(key: egui::Key) -> egui::Event {
     egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }
+}
+
+/// #5793: a name from a paragraph's first words, as Word suggests one: up to the first sentence or
+/// clause end, without what a file name can't hold, at most 50 characters at a word's end.
+#[test]
+fn a_suggested_name_is_the_first_words_of_the_text() {
+    use crate::app::suggested_stem as stem;
+    assert_eq!(stem("Quarterly report for the board. More follows here.").as_deref(), Some("Quarterly report for the board"));
+    assert_eq!(stem("Minutes of the meeting, 6 November").as_deref(), Some("Minutes of the meeting, 6 November"));
+    assert_eq!(stem("What happened? Nobody knows").as_deref(), Some("What happened"));
+    assert_eq!(stem("Plan: phase one").as_deref(), Some("Plan"));
+    assert_eq!(stem("Q3 / Q4 \"draft\" <final> *v2* | a\\b").as_deref(), Some("Q3 Q4 draft final v2 a b"));
+    assert_eq!(stem("  Leading   and   inner   spaces  ").as_deref(), Some("Leading and inner spaces"));
+    assert_eq!(stem("日本語の文書\u{3002}続きの文").as_deref(), Some("日本語の文書"));
+    let long = "Annual report of the regional committee on transport and infrastructure planning";
+    let got = stem(long).unwrap();
+    assert!(got.chars().count() <= 50 && long.starts_with(&got) && long[got.len()..].starts_with(' '), "{got:?}");
+    assert_eq!(stem(&"x".repeat(80)).map(|s| s.chars().count()), Some(50), "one long word is cut at 50");
+    for nothing in ["", "   ", "...", "?", "/ * |", "\u{1}"] {
+        assert_eq!(stem(nothing), None, "{nothing:?}");
+    }
 }
 
 /// #5793: Save As suggests the first words for a document that was never saved and has no title
@@ -53,6 +74,24 @@ fn save_as_suggests_the_first_words_of_a_new_document() {
     app.session.doc.core.title.clear();
     app.session.path = Some(std::path::PathBuf::from("/tmp/kept.docm"));
     assert_eq!(app.default_save_name(), "kept.docm", "a saved file keeps its name and format");
+}
+
+/// #3634: every source of the title (path, file name, document title) drops NUL.
+#[test]
+fn title_stem_omits_nul_from_each_title_source() {
+    let mut app = app();
+    let fallback = app.title_stem();
+    for title in ["Résumé\u{0} notes", "\u{0}"] {
+        let expected = if title == "\u{0}" { fallback.as_str() } else { "Résumé notes" };
+        app.session.doc.core.title = title.into();
+        assert_eq!(app.title_stem(), expected);
+        app.session.file_name = Some(title.into());
+        assert_eq!(app.title_stem(), expected);
+        app.session.path = Some(std::path::PathBuf::from(format!("{title}.docx")));
+        assert_eq!(app.title_stem(), expected);
+        app.session.path = None;
+        app.session.file_name = None;
+    }
 }
 
 /// A harness on a document with text whose page has the keyboard.
@@ -84,6 +123,7 @@ type Rig = egui_kittest::Harness<'static, WordApp>;
 /// runs it before the second (`raw_input_hook`), as on the desktop.
 fn press(h: &mut Rig, key: egui::Key, modifiers: egui::Modifiers) {
     h.event(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    h.event(egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
     h.step();
     h.step();
 }
@@ -265,10 +305,12 @@ fn row_mod_shift_0_resets_the_interface_size_unless_bound() {
     h.event(egui::Event::Key { key: egui::Key::Num0, physical_key: None, pressed: true, repeat: false, modifiers: altgr });
     h.event(egui::Event::ModifiersChanged(altgr));
     h.event(egui::Event::Text("}".into()));
+    h.event(egui::Event::Key { key: egui::Key::Num0, physical_key: None, pressed: false, repeat: false, modifiers: altgr });
     h.step();
     assert_eq!(h.state().ui.interface_size.percent(), Some(300), "AltGr+0 doesn't reset");
     assert_eq!(body_text(h.state()), "}", "AltGr+0 types the character");
     h.event(egui::Event::Key { key: egui::Key::Num0, physical_key: Some(egui::Key::Num0), pressed: true, repeat: false, modifiers: chord });
+    h.event(egui::Event::Key { key: egui::Key::Num0, physical_key: Some(egui::Key::Num0), pressed: false, repeat: false, modifiers: chord });
     h.step();
     h.step();
     assert!(h.state().ui.interface_size.is_auto(), "Ctrl+Shift+0 returns to Auto");
@@ -277,6 +319,7 @@ fn row_mod_shift_0_resets_the_interface_size_unless_bound() {
     // PLAN(shell-w7): sh.A11 `Session::keymap_mut` over `Overrides::insert`.
     h.state_mut().session.keymap_mut().insert("view.focus", vec!["Mod+Shift+0".into()]);
     h.event(egui::Event::Key { key: egui::Key::Num0, physical_key: Some(egui::Key::Num0), pressed: true, repeat: false, modifiers: chord });
+    h.event(egui::Event::Key { key: egui::Key::Num0, physical_key: Some(egui::Key::Num0), pressed: false, repeat: false, modifiers: chord });
     h.step();
     h.step();
     assert_eq!(h.state().ui.interface_size.percent(), Some(300), "the size stays");
@@ -328,6 +371,50 @@ fn default_chords_fire_their_commands() {
     for (name, row) in rows {
         eprintln!("row: {name}");
         row();
+    }
+}
+
+/// Issue #772: the Find and Replace dialog left focus on the document, so typing didn't go into
+/// Find what. (Ctrl/⌘+F now searches in the Navigation pane, as in Word (#712), so this opens
+/// the dialog with Ctrl/⌘+H.)
+#[test]
+fn find_shortcut_focuses_find_what() {
+    let mut h = blank_rig();
+    press(&mut h, egui::Key::H, egui::Modifiers::COMMAND);
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("find")), "Find and Replace is open");
+    h.event(egui::Event::Text("abc".into()));
+    h.step();
+    h.step();
+    assert!(body_text(h.state()).is_empty(), "nothing was typed into the document");
+    let (key, fields) = open_dialog(h.state()).expect("Find dialog open");
+    assert_eq!(key, "find");
+    assert!(fields["find"].as_str().unwrap_or_default().ends_with("abc"), "typing went into Find what: {fields:?}");
+}
+
+/// #1610: opening a hyperlink must direct typing and paste into its address.
+#[test]
+fn hyperlink_shortcut_focuses_address_and_preserves_document() {
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Keep this text"})).unwrap();
+    a.run("select.text", json!({"text": "Keep this text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(600.0, 400.0)).build_eframe(|_| a);
+
+    for (event, expected) in [
+        (egui::Event::Paste("https://example.com".into()), "https://example.com"),
+        (egui::Event::Text("https://example.org".into()), "https://example.org"),
+    ] {
+        press(&mut h, egui::Key::K, egui::Modifiers::COMMAND);
+        assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("link")), "Link dialog open");
+        h.event(event);
+        h.step();
+        let address = h.get_by_label("Address:").value().unwrap_or_default();
+        assert_eq!(address, expected, "input replaces the initial address");
+        let display = h.get_by_label("Text to display:").value().unwrap_or_default();
+        assert_eq!(display, "Keep this text");
+        assert_eq!(body_text(h.state()), "Keep this text");
+        press(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.state().dialog_host.open_dialogs().is_empty(), "Cancel closes the dialog");
+        assert_eq!(h.state().session.selected_text(), "Keep this text", "Cancel preserves selection");
     }
 }
 
@@ -594,7 +681,7 @@ impl craft::platform::clipboard::ClipboardBackend for LatePaste {
 fn drop_files(a: &mut WordApp, files: Vec<DroppedFile>) {
     let (intake, sender) = FileIntake::new(craft::host::Wake::none());
     a.services.intake = Some(intake);
-    sender.dropped(files, DropTarget::Elsewhere);
+    sender.dropped(files);
 }
 
 /// An in-memory dropped file.
@@ -727,8 +814,8 @@ fn ctrl_wheel_zoom_keeps_the_place_under_the_pointer() {
         modifiers,
         source: egui::MouseWheelSource::Unknown,
     };
-    // Away from the caret, several pages down (a wheel line scrolls less under the framework's page view).
-    for _ in 0..240 {
+    // Away from the caret, several pages down.
+    for _ in 0..40 {
         frame(&mut a, vec![wheel(-1.0, egui::Modifiers::NONE)]);
     }
     for _ in 0..60 {
@@ -850,11 +937,13 @@ fn web_layout_fills_the_window_width() {
     frame(&mut a, 1400.0, tick);
     assert_eq!(a.session.view.web_width, wide, "no change without a resize");
     let page = first_page(&a).unwrap();
-    // The page view keeps a side gutter clear (the rail width, S-L: the framework's page spacing); the page fills the
-    // rest of the window, so it neither overflows to the right nor leaves more than the gutter on the left.
-    let gutter = 40.0; // the `size.rail.width` token the page view keeps clear
-    assert!(page.left() <= gutter + 4.0, "page starts at the left gutter: {page:?}");
-    assert!(page.right() <= 1400.0 - gutter + 4.0, "page ends before the right gutter: {page:?}");
+    // The page view keeps its `PageSpacing::side` gutter clear on both sides; the page fills the rest of the window,
+    // so it uses the full room up to the PageView gutter rather than the wider rail width, without overflowing.
+    let gutter = a.canvas.page_side.expect("page view records its side gutter");
+    let rail = craft::ui::runtime::env::Env::of_root(&ctx).tokens.size.rail.width;
+    assert!(gutter < rail, "Productivity PageView gutter ({gutter}) is narrower than the rail width ({rail})");
+    assert!((page.left() - gutter).abs() <= 4.0, "page starts at the left gutter ({gutter}): {page:?}");
+    assert!(page.right() >= 1400.0 - gutter - 4.0 && page.right() <= 1400.0 - gutter + 4.0, "page fills to the right gutter ({gutter}): {page:?}");
     // A window drag: the width holds while the size keeps changing, then follows once it settles.
     for w in [1300.0, 1100.0, 900.0, 700.0, 500.0] {
         frame(&mut a, w, tick);
@@ -887,6 +976,23 @@ fn web_layout_fills_the_window_width() {
         frame(&mut a, 1400.0, tick);
     }
     assert_eq!(lines(&mut a), print_lines, "Print Layout is unchanged");
+
+    // Entering Web Layout before any prior PageView pass still settles to PageView's side gutter.
+    let fresh_ctx = crate::test_harness::context();
+    let mut fresh = app();
+    fresh.run("view.webLayout", json!({})).unwrap();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 740.0));
+    for step in 1..=2 {
+        let input = egui::RawInput { events: vec![], time: Some(step as f64 * tick), screen_rect: Some(screen), ..Default::default() };
+        crate::test_harness::pass(&fresh_ctx, &mut fresh, input);
+    }
+    let fresh_gutter = fresh.canvas.page_side.expect("page view records its side gutter on first Web Layout pass");
+    let fresh_page = first_page(&fresh).unwrap();
+    assert!((fresh_page.left() - fresh_gutter).abs() <= 4.0, "fresh Web Layout starts at the left gutter ({fresh_gutter}): {fresh_page:?}");
+    assert!(
+        fresh_page.right() >= 1400.0 - fresh_gutter - 4.0 && fresh_page.right() <= 1400.0 - fresh_gutter + 4.0,
+        "fresh Web Layout fills to the right gutter ({fresh_gutter}): {fresh_page:?}"
+    );
 }
 
 /// #688: dragging a selection past the viewport's edge scrolls the view toward the pointer, and the
@@ -1432,7 +1538,11 @@ fn prompt_message(a: &WordApp) -> Option<String> {
 fn prompt(a: &WordApp) -> Option<&'static str> {
     // The close operation is the app's, the question is the drawn window's: a prompt asked in the window of a document
     // that another window replaced is no longer the question this window asks.
-    if a.closing.as_ref().and_then(|c| c.prompt).is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::UnsavedChangesDialog>(id).is_some()) {
+    if a.closing
+        .as_ref()
+        .and_then(|c| c.prompt)
+        .is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::HostedUnsavedChangesDialog>(id).is_some())
+    {
         return Some("saveChanges");
     }
     let (key, _) = open_dialog(a)?;
@@ -1747,6 +1857,26 @@ fn a_direct_close_keeps_unsaved_changes_unless_forced() {
     assert!(!a.has_document() && !a.quit_requested);
 }
 
+/// A direct programmatic `ui.quit` never opens the Save prompt either: it refuses unsaved
+/// work unless `force` is true (#8793).
+#[test]
+fn a_direct_quit_keeps_unsaved_changes_unless_forced() {
+    let mut a = typed();
+    for params in [json!({}), json!({"force": "yes"}), json!({"force": 1})] {
+        let e = a.execute("ui.quit", params.clone()).unwrap_err();
+        assert!(e.contains("unsaved") && e.contains("force"), "{params}: {e}");
+        assert!(a.has_document() && !a.quit_requested && prompt(&a).is_none() && a.closing.is_none(), "{params}");
+    }
+    let r = a.execute("ui.quit", json!({"force": true})).unwrap();
+    assert_eq!(r, json!({"quit": true}));
+    assert!(a.quit_requested && prompt(&a).is_none());
+
+    let mut clean = app();
+    let r = clean.execute("ui.quit", json!({})).unwrap();
+    assert_eq!(r, json!({"quit": true}));
+    assert!(clean.quit_requested);
+}
+
 /// The window's close button quit at once; now it asks (the host cancels the close on false).
 #[test]
 fn window_close_asks_first() {
@@ -1913,6 +2043,145 @@ fn save_prompt_shows_why_the_save_failed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #3172: the ribbon's combo boxes name themselves: a screen reader reads their label (Font,
+/// Font Size), and the drop-down arrows say what they drop down.
+#[test]
+fn the_ribbon_boxes_name_themselves_for_a_screen_reader() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    a.run("file.new", json!({"template": "sample"})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(6);
+    for (role, name) in [(Role::ComboBox, "Font"), (Role::ComboBox, "Font Size"), (Role::Button, "Font Color")] {
+        assert!(h.query_by_role_and_label(role, name).is_some(), "nothing on the ribbon is called {name:?} with {role:?}");
+    }
+}
+
+/// All title-bar inputs have accessible names. Clicking the title opens Rename Document, and
+/// clicking Account opens Backstage options.
+#[test]
+fn title_and_account_buttons_work() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(app());
+    h.run_steps(2);
+    for (role, label) in [
+        (Role::Switch, "AutoSave"),
+        (Role::Button, "Save"),
+        (Role::Button, "Undo"),
+        (Role::Button, "Redo"),
+        (Role::Button, "Undo History"),
+        (Role::Button, "Customize Quick Access Toolbar"),
+        (Role::Button, "Document1 \u{2014} Not saved"),
+        (Role::Button, "Discord"),
+        (Role::Button, "WordCraft User"),
+    ] {
+        assert!(h.query_by_role_and_label(role, label).is_some(), "title bar missing {role:?} {label:?}");
+    }
+    assert!(h.query_by_label("Search commands and help").is_some(), "title bar missing Search commands and help");
+
+    h.get_by_role_and_label(Role::Button, "Document1 \u{2014} Not saved").click();
+    h.step();
+    let id = craft::ui::dialog::dialog_id("renameDocument");
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.id == id), "renameDocument dialog is open");
+    h.get_by_role_and_label(Role::Button, "Rename").click();
+    h.run_steps(2);
+    assert!(h.state().dialog_host.open_dialogs().is_empty());
+    assert!(h.state().session.file_name.is_none());
+    assert!(!h.state().session.dirty);
+
+    h.get_by_role_and_label(Role::Button, "Document1 \u{2014} Not saved").click();
+    h.step();
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.id == id), "renameDocument dialog is open");
+    h.event(egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers { command: true, ..Default::default() },
+    });
+    h.event(egui::Event::Text("Project notes".into()));
+    h.step();
+    h.get_by_role_and_label(Role::Button, "Rename").click();
+    h.run_steps(2);
+    assert!(h.state().dialog_host.open_dialogs().is_empty());
+    assert_eq!(h.state().title_stem(), "Project notes");
+    assert_eq!(h.state().default_save_name(), "Project notes.docx");
+    assert!(h.state().session.doc.core.title.is_empty());
+    assert!(!h.state().session.dirty);
+
+    // A long name remains clickable, and Escape leaves it unchanged.
+    let long_name = "Notes ".repeat(25);
+    h.state_mut().run("file.rename", json!({"name": long_name})).unwrap();
+    h.step();
+    h.get_by_role_and_label(Role::Button, &format!("{} \u{2014} Not saved", long_name.trim())).click();
+    h.step();
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("renameDocument")));
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+    h.run_steps(2);
+    assert!(h.state().dialog_host.open_dialogs().is_empty());
+    assert_eq!(h.state().title_stem(), long_name.trim());
+
+    h.get_by_role_and_label(Role::Button, "WordCraft User").click();
+    h.run_steps(2);
+    assert!(h.state().ui.backstage);
+    assert_eq!(h.state().ui.backstage_page, "options");
+    assert_eq!(h.state().ui.options_pane, "general");
+    assert!(h.query_by_label("User name:").is_some());
+}
+
+/// A pointer drag on a pane's resize edge leaves no keyboard focus behind, so Ctrl and
+/// F-key shortcuts run right after it, docked or floating (#1756).
+#[test]
+fn shortcuts_run_after_a_pane_resize() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+    type H = egui_kittest::Harness<'static, WordApp>;
+    fn key(h: &mut H, key: egui::Key, modifiers: egui::Modifiers) {
+        h.key_press_modifiers(modifiers, key);
+        h.step();
+    }
+    fn drag(h: &mut H, from: egui::Pos2, by: egui::Vec2) {
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.event(egui::Event::PointerMoved(from));
+        h.event(button(from, true));
+        h.step();
+        h.event(egui::Event::PointerMoved(from + by));
+        h.step();
+        h.event(button(from + by, false));
+        h.step();
+    }
+    let find_open = |h: &H| h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("find"));
+    let styles_pane =
+        |h: &H| h.query_all(By::new().role(Role::Group).label("Styles")).map(|n| n.rect()).find(|r| r.height() > 300.0).expect("Styles pane frame");
+
+    let mut a = app();
+    a.run("view.stylesPane", json!({"value": true})).unwrap();
+    let mut h = harness(a);
+    h.step();
+
+    let pane = styles_pane(&h);
+    // On the pane's inner edge: drag left by 40 px to widen it.
+    drag(&mut h, egui::pos2(pane.left() + 1.0, pane.center().y), egui::vec2(-40.0, 0.0));
+    let width = h.state().ui.styles_pane_width.unwrap_or_default();
+    assert!((width - 290.0).abs() <= 2.0, "the drag widened the docked pane: {width}");
+    key(&mut h, egui::Key::H, egui::Modifiers::COMMAND);
+    assert!(find_open(&h), "Ctrl+H runs after the docked drag");
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.state().dialog_host.open_dialogs().is_empty(), "Escape closes Replace");
+
+    h.state_mut().run("view.stylesPaneDock", json!({"dock": "float"})).unwrap();
+    h.step();
+    let float_pane = styles_pane(&h);
+    let before = h.state().ui.styles_pane_float;
+    // Drag the bottom-right corner.
+    drag(&mut h, float_pane.max - egui::vec2(2.0, 2.0), egui::vec2(30.0, 30.0));
+    assert_ne!(h.state().ui.styles_pane_float, before, "the drag resized the floating pane");
+    key(&mut h, egui::Key::H, egui::Modifiers::COMMAND);
+    assert!(find_open(&h), "Ctrl+H runs after the floating pane's resize");
+}
+
 /// #3172: the Paste button is named "Paste": its tooltip adds the key as the platform writes it,
 /// so its name no longer carries macOS's "⌘V", which screen readers read on Windows as "Paste (⌘V)".
 #[test]
@@ -1991,11 +2260,8 @@ fn the_default_app_button_shows_only_with_the_hosts_hook() {
         let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
         h.run_steps(4);
         assert!(h.query_by_label("Show the community button in the title bar").is_some(), "hook {hook}: the Options page rendered");
-        // The row carries the label too (macOS shows it, with Finder's steps instead of a button): ask for the button.
-        let button = h.query_all_by_role_and_label(egui::accesskit::Role::Button, LABEL).next().is_some();
-        assert_eq!(button, hook, "hook {hook}: the button");
+        assert_eq!(h.query_all_by_label_contains(LABEL).count(), hook as usize, "hook {hook}: one caption on the button");
         if hook {
-            // The button itself, not the row that carries its label.
             h.get_by_role_and_label(egui::accesskit::Role::Button, LABEL).click();
             h.run_steps(2);
             assert_eq!(calls.get(), 1, "the button ran the hook");
@@ -2138,10 +2404,16 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
     type_after_click(&mut h, "empty ribbon space", " blank");
 
     // The status bar's view buttons.
-    h.get_by_role_and_label(Role::Button, "Web Layout").click();
+    // The View ribbon has buttons of the same names; the status bar's are the toggles.
+    fn status_view_button<'h, S>(h: &'h egui_kittest::Harness<'_, S>, name: &'h str) -> egui_kittest::Node<'h> {
+        h.query_all(egui_kittest::kittest::By::new().role(Role::Button).label(name))
+            .find(|n| egui_kittest::kittest::NodeT::accesskit_node(n).toggled().is_some())
+            .expect("the status bar view toggle")
+    }
+    status_view_button(&h, "Web Layout").click();
     type_after_click(&mut h, "Web Layout", " web");
     assert_eq!(h.state().session.view.mode, wordcraft_layout::ViewMode::Web);
-    h.get_by_role_and_label(Role::Button, "Print Layout").click();
+    status_view_button(&h, "Print Layout").click();
     type_after_click(&mut h, "Print Layout", " print");
     assert_eq!(h.state().session.view.mode, wordcraft_layout::ViewMode::Print);
 
@@ -2184,6 +2456,43 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
     h.step();
     assert!(!h.state().canvas.focused(&h.ctx), "the font size box keeps focus while edited");
     assert_eq!(body_text(h.state()), before, "typing went into the font size box, not the page");
+}
+
+/// #7757: Windows draws its system text I-beam in white over the app's surface, so the ribbon's font
+/// fields looked cursorless there. Like the page, the font size box must ask for craft's painted
+/// I-beam on a native Windows shell; other shells keep the system text cursor.
+#[test]
+fn the_ribbon_font_size_box_shows_a_painted_ibeam_on_windows() {
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use egui::accesskit::Role;
+
+    let hover_font_size = |os: Os| {
+        let shell = ShellInfo::current().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+        let spec = move || InstallSpec::new(shell, std::sync::Arc::new(craft::ui::testing::windows::NoWindows));
+        let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+        h.run_steps(4);
+        let size = h
+            .get_all_by_role(Role::TextInput)
+            .find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok()))
+            .expect("the font size box")
+            .rect();
+        h.hover_at(size.center());
+        h.step();
+        h.step();
+        h
+    };
+
+    let win = hover_font_size(Os::Windows);
+    assert!(win.output().platform_output.cursor_image.is_some(), "the font size box asks for the painted I-beam on Windows native");
+    assert_eq!(
+        craft::ui::runtime::cursor::current(&win.ctx),
+        Some(craft::behavior::cursor::Cursor::Painted(craft::behavior::cursor::PaintedCursor::IBeam)),
+        "the font size box asks for the painted I-beam"
+    );
+
+    let linux = hover_font_size(Os::Linux);
+    assert_eq!(linux.output().platform_output.cursor_icon, egui::CursorIcon::Text, "other shells keep the text cursor");
 }
 
 /// #1538: inserting WordArt leaves its text selected, so Delete erased only the text and the
@@ -2399,6 +2708,26 @@ fn host_save_as_a_copy_format_is_not_save_as() {
     assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("report.docx")));
 }
 
+/// A copy named like the opened file can't go to the host page, whose Save would overwrite the
+/// opened file with it (#6131 review). The bridge strips any directory from `path`, so a path
+/// whose file name matches the opened document is refused too.
+#[test]
+fn host_copy_with_the_opened_name_is_refused() {
+    let (mut a, got) = host_app(false);
+    host_open(&mut a, "report.docx");
+    for path in ["report.docx", "./report.docx", "/tmp/report.docx"] {
+        let e = a.execute("file.saveAs", json!({"path": path, "copy": true})).unwrap_err();
+        assert!(e.contains("same name"), "{path}: {e}");
+    }
+    assert!(got.borrow().is_empty(), "nothing reached the host");
+    assert!(a.session.dirty);
+    a.execute("file.saveAs", json!({"path": "other.docx", "copy": true})).unwrap();
+    a.settle_saves();
+    assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("other.docx", false)));
+    assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("report.docx")));
+    assert!(a.session.dirty);
+}
+
 /// The page not getting the file is a failed save: the document keeps its changes.
 #[test]
 fn a_host_save_that_fails_leaves_the_document_unsaved() {
@@ -2522,7 +2851,7 @@ impl WebSaves {
         let answered = self.0.answer_to(
             id,
             match ended {
-                Ended::Saved => Picked::Paths(vec![std::path::PathBuf::from("novel.docx")]),
+                Ended::Saved => Picked::Saved { path: std::path::PathBuf::from("novel.docx"), file_type: None },
                 Ended::Cancelled => Picked::Cancelled,
                 Ended::Failed(why) => Picked::Failed(why),
             },
@@ -2949,10 +3278,8 @@ fn autosave_is_blocked_with_a_reason_for_files_it_cannot_keep() {
     assert!(why.contains("notes.md") && why.contains(".docx"), "{why}");
     let err = a.run("file.autosave", json!({"value": true})).unwrap_err();
     assert_eq!(err, why, "scripts are told why");
-    assert!(a.run("file.autosave", json!({"value": false})).is_ok(), "turning it off always works");
-    a.autosave = true;
 
-    // Save As .docx (what the greyed switch offers) lifts the block.
+    // Without an explicit opt-out, saving a supported copy makes it eligible for AutoSave.
     let docx = dir.join("notes.docx");
     a.run("file.saveAs", json!({"path": docx.to_string_lossy()})).unwrap();
     assert_eq!(a.autosave_block(), None);
@@ -2962,6 +3289,18 @@ fn autosave_is_blocked_with_a_reason_for_files_it_cannot_keep() {
     assert!(!a.session.dirty, "AutoSave wrote the .docx");
     assert_eq!(a.run("file.autosave", json!({})).unwrap(), json!({"value": false}), "toggling turns it off");
     assert!(!a.autosaves());
+
+    // Turning it off while blocked is also a user choice. Save As lifts the format block,
+    // but it takes the document switch to enable AutoSave again.
+    let mut opted_out = app();
+    opted_out.run("file.open", json!({"path": md.to_string_lossy()})).unwrap();
+    assert_eq!(opted_out.run("file.autosave", json!({"value": false})).unwrap(), json!({"value": false}));
+    let copy = dir.join("opted-out.docx");
+    opted_out.run("file.saveAs", json!({"path": copy.to_string_lossy()})).unwrap();
+    assert_eq!(opted_out.autosave_block(), None);
+    assert!(!opted_out.autosaves(), "Save As must preserve the explicit opt-out");
+    opted_out.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opted_out.autosaves(), "the document switch explicitly enables AutoSave");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2976,6 +3315,107 @@ fn autosave_is_unavailable_in_the_browser() {
     assert!(!a.autosaves());
     let err = a.run("file.autosave", json!({"value": true})).unwrap_err();
     assert!(err.contains("browser"), "{err}");
+}
+
+/// #3307: an opened file isn't rewritten until the user says so, but the switch says so
+/// without Save As: turning it on lets AutoSave write the file.
+#[test]
+fn turning_autosave_on_covers_a_file_only_opened_here() {
+    let dir = scratch("autosave-opened");
+    let path = dir.join("report.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let mut b = app();
+    b.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(b.autosave_block(), Some(AutoSaveBlock::NotSavedHere));
+    assert_eq!(b.autosave_switch_block(), None, "the switch lifts it itself");
+    b.run("text.insert", json!({"text": "Opened "})).unwrap();
+    b.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(b.session.dirty, "opening alone never rewrites the file");
+    assert!(b.run("file.autosave", json!({"value": "false"})).is_err());
+    assert!(!b.autosaves(), "a value that isn't a bool grants nothing");
+    assert_eq!(b.run("file.autosave", json!({})).unwrap(), json!({"value": true}));
+    assert!(b.autosaves());
+    b.autosave_tick(monotonic_ms() + 20_000.0);
+    assert!(!b.session.dirty, "AutoSave wrote the opened file");
+    assert!(b.run("file.autosave", json!({"value": false})).is_ok());
+    assert!(!b.autosaves());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `file.open` with `data` only names the file: the switch mustn't let AutoSave write a file of
+/// that name, which may hold something else entirely.
+#[test]
+fn the_autosave_switch_refuses_a_document_opened_from_bytes() {
+    let dir = scratch("autosave-bytes");
+    let path = dir.join("other.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let on_disk = std::fs::read(&path).unwrap();
+    let files = Arc::new(ScriptedFiles::new());
+    let mut b = app_with_files(files.clone());
+    let data = wordcraft_engine::cmd::insert::base64_encode(&on_disk);
+    b.execute("file.open", json!({"path": path.to_string_lossy(), "data": data})).unwrap();
+    assert_eq!(b.autosave_block(), Some(AutoSaveBlock::NotSavedHere));
+    assert_eq!(b.autosave_switch_block(), Some(AutoSaveBlock::NotSavedHere), "the switch shows the block");
+    assert!(b.run("file.autosave", json!({"value": true})).is_err());
+    b.status = None;
+    let err = b.run("file.autosave", json!({})).unwrap_err();
+    assert_eq!(status_text(&b), Some(err.as_str()), "the status bar says why");
+    b.run("text.insert", json!({"text": "Bytes "})).unwrap();
+    b.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(b.session.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), on_disk, "the named file is untouched");
+    // Open without a path only asks for the picker: it isn't a read of the shown file.
+    script_pick(&files, None);
+    b.run("file.open", json!({"path": null})).unwrap();
+    assert!(b.run("file.autosave", json!({"value": true})).is_err(), "the picker request grants nothing");
+    // A `data` that isn't a string is ignored and the file is read from disk.
+    let mut c = app();
+    c.run("file.open", json!({"path": path.to_string_lossy(), "data": null})).unwrap();
+    assert!(c.run("file.autosave", json!({"value": true})).is_ok(), "read from disk");
+    // Saving is still the way: then AutoSave covers the file.
+    b.run("file.save", json!({})).unwrap();
+    assert!(b.autosaves());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AutoSave turned off in one document stays off there when another document turns it on: the
+/// preference is shared, but a manual Save must keep the document's switch choice.
+#[test]
+fn manual_save_preserves_a_documents_autosave_opt_out() {
+    let dir = scratch("autosave-two");
+    let (first_path, second_path) = (dir.join("first.docx"), dir.join("second.docx"));
+    let mut c = typed();
+    c.run("file.save", json!({"path": second_path.to_string_lossy()})).unwrap();
+    let mut a = typed();
+    a.run("file.save", json!({"path": first_path.to_string_lossy()})).unwrap();
+    let first = a.session.document_id();
+    assert!(a.autosaves(), "saving normally enables the default");
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    a.run("file.open", json!({"path": second_path.to_string_lossy()})).unwrap();
+    assert_ne!(a.session.document_id(), first, "the second file opens beside the first");
+    a.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(a.autosaves());
+    a.show_document(first).unwrap();
+    assert!(!a.autosaves(), "the first document's switch is still off");
+    a.run("text.insert", json!({"text": "Manual save. "})).unwrap();
+    a.run("file.save", json!({})).unwrap();
+    assert!(!a.session.dirty, "manual Save still writes");
+    assert!(!a.autosaves(), "manual Save must not turn the switch back on");
+    let saved = std::fs::read(&first_path).unwrap();
+    a.run("text.insert", json!({"text": "Later edit. "})).unwrap();
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(a.session.dirty);
+    assert_eq!(std::fs::read(&first_path).unwrap(), saved, "the later edit must not reach the file");
+    // Turned back on, it covers the file it was saved to without another manual save.
+    a.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(a.autosaves());
+    a.autosave_tick(monotonic_ms() + 20_000.0);
+    assert!(!a.session.dirty);
+    let reloaded = wordcraft_engine::io::open_path(&first_path).unwrap();
+    assert!(reloaded.plain_text(wordcraft_doc::StoryRef::Body).contains("Later edit."));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Cancelling the Open picker (Mod+O) left the document as it was but turned AutoSave off.
@@ -3122,6 +3562,32 @@ fn task_panes_share_an_edge_close_and_keep_the_styles_place() {
     assert!(junk.session.view.nav_pane, "the rest of the file still loads");
 }
 
+/// #2526: the Navigation pane stays as the person left it at the next launch, and a
+/// `ui.json` from before the setting leaves it closed.
+#[test]
+fn navigation_pane_visibility_survives_restart() {
+    let mut first = app();
+    assert!(!first.session.view.nav_pane);
+    first.session.view.nav_pane = true;
+    let saved = serde_json::to_vec(&first.prefs()).unwrap();
+
+    let mut second = app();
+    second.apply_prefs(serde_json::from_slice(&saved).unwrap());
+    assert!(second.session.view.nav_pane, "the pane is open again");
+
+    let mut closed = app();
+    closed.session.view.nav_pane = true;
+    closed.session.view.nav_pane = false;
+    let saved = serde_json::to_vec(&closed.prefs()).unwrap();
+    let mut third = app();
+    third.apply_prefs(serde_json::from_slice(&saved).unwrap());
+    assert!(!third.session.view.nav_pane, "a closed pane stays closed");
+
+    let mut old = app();
+    old.apply_prefs(serde_json::from_str(r#"{"navTab": "headings"}"#).unwrap());
+    assert!(!old.session.view.nav_pane, "no saved value: closed");
+}
+
 /// The same across windows: Check spelling as you type turned off in a second window on a document
 /// stays off when the first window's own view of it comes back, in a window on another document,
 /// back in the second window, and in the saved settings (#5740).
@@ -3147,6 +3613,28 @@ fn check_spelling_off_in_a_second_window_stays_off_in_every_window() {
     let mut b = app();
     b.apply_prefs(serde_json::from_slice(&saved).unwrap());
     assert!(!b.session.view.proofing && !b.session.prefs.check_spelling, "saved off, whichever window was drawn");
+}
+
+/// #7841: in dark mode the app draws its interface text with its own lighter curve, not egui's dark default, and
+/// light mode keeps egui's light one.
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn dark_interface_text_uses_the_app_s_lighter_curve() {
+    let ctx = crate::test_harness::context();
+    let mut a = app();
+    let curve = |a: &mut WordApp, theme: theme::Appearance| {
+        a.ui.theme = theme;
+        for _ in 0..2 {
+            crate::test_harness::pass(&ctx, a, egui::RawInput::default());
+        }
+        ctx.global_style().visuals.text_options.color_transfer_function
+    };
+    let dark = curve(&mut a, theme::Appearance::Dark);
+    let light = curve(&mut a, theme::Appearance::Light);
+    let lighter = egui::epaint::FontColorTransferFunction::Gamma(0.8);
+    assert_eq!(dark, lighter, "dark mode draws with the app's curve");
+    assert_eq!(light, egui::Visuals::light().text_options.color_transfer_function, "light mode keeps egui's");
+    assert_eq!(curve(&mut a, theme::Appearance::Dark), lighter, "back to dark gets the app's curve again");
 }
 
 /// #1861: the registered Interface Theme command drives the same setting as Options:
@@ -3329,7 +3817,6 @@ fn f11_and_escape_toggle_full_screen() {
     for _ in 0..6 {
         h.step();
     }
-    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     // Run frames and return the full-screen requests the window got.
     let sent = |h: &mut egui_kittest::Harness<WordApp>| {
         let mut out = Vec::new();
@@ -3340,28 +3827,84 @@ fn f11_and_escape_toggle_full_screen() {
         out
     };
     assert_eq!(sent(&mut h), vec![], "a normal window to start with");
-    h.event(key(egui::Key::F11));
+    h.key_press(egui::Key::F11);
     assert_eq!(sent(&mut h), vec![Fullscreen(true)], "F11");
     assert!(h.state().session.view.full_screen);
-    h.event(key(egui::Key::F11));
+    h.key_press(egui::Key::F11);
     assert_eq!(sent(&mut h), vec![Fullscreen(false)], "F11 again");
     assert!(!h.state().session.view.full_screen);
     // The command (ribbon, command search, agents), then Escape.
     assert_eq!(h.state_mut().run("view.fullScreen", json!({})).unwrap(), json!({"value": true}));
     assert_eq!(sent(&mut h), vec![Fullscreen(true)], "the command");
-    h.event(key(egui::Key::Escape));
+    h.key_press(egui::Key::Escape);
     assert_eq!(sent(&mut h), vec![Fullscreen(false)], "Escape");
     // Escape in a normal window doesn't touch the window.
-    h.event(key(egui::Key::Escape));
+    h.key_press(egui::Key::Escape);
     assert_eq!(sent(&mut h), vec![]);
     // Escape closing a dialog leaves full screen alone.
     h.state_mut().run("view.fullScreen", json!({"value": true})).unwrap();
     h.state_mut().run("ui.dialog", json!({"name": "zoom"})).unwrap();
     assert_eq!(sent(&mut h), vec![Fullscreen(true)]);
-    h.event(key(egui::Key::Escape));
+    h.key_press(egui::Key::Escape);
     assert_eq!(sent(&mut h), vec![]);
     assert!(open_dialog(h.state()).is_none(), "Escape closed the dialog");
     assert!(h.state().session.view.full_screen, "and only that");
+}
+
+/// The Full Screen button tells assistive technology what the command can do: it is enabled
+/// exactly when the command is, so the browser build (which keeps full screen to itself)
+/// does not announce a control that cannot be activated.
+#[test]
+fn the_full_screen_button_reports_the_commands_own_enabled_state() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use wordcraft_engine::{CommandSpec, Registry};
+
+    // The browser build's reason for refusing full screen, forced here so the test says
+    /// something on every platform.
+    fn unavailable(_: &wordcraft_engine::Session) -> Option<&'static str> {
+        Some("Use the browser's full screen (F11)")
+    }
+
+    let mut a = app();
+    let specs: Vec<CommandSpec> = a
+        .session
+        .registry
+        .all()
+        .iter()
+        .map(|s| {
+            if s.id == "view.fullScreen" {
+                CommandSpec {
+                    id: s.id,
+                    label: s.label,
+                    location: s.location,
+                    shortcut: s.shortcut,
+                    params: s.params,
+                    mutates: s.mutates,
+                    enabled: unavailable,
+                    run: s.run,
+                }
+            } else {
+                s.clone()
+            }
+        })
+        .collect();
+    a.session.registry = std::sync::Arc::new(Registry::new(specs));
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1920.0, 900.0)).build_eframe(|_| a);
+    for _ in 0..6 {
+        h.step();
+    }
+    h.state_mut().run("ui.tab", json!({ "tab": "View" })).unwrap();
+    for _ in 0..3 {
+        h.step();
+    }
+    let node = h
+        .query_all(egui_kittest::kittest::By::new().role(egui::accesskit::Role::Button))
+        .into_iter()
+        .find(|n| n.accesskit_node().label().as_deref().is_some_and(|l| l.replace('\n', " ").contains("Full Screen")))
+        .expect("the Full Screen button is on the View tab");
+    assert!(!crate::app::command_board::command_enabled(h.state(), "view.fullScreen"), "the command is unavailable, as the test arranged it",);
+    assert!(node.accesskit_node().is_disabled(), "a control the command refuses is announced as disabled",);
 }
 
 /// #980: in full screen, Escape with text selected collapses the selection (as in a normal
@@ -3373,7 +3916,6 @@ fn escape_collapses_a_selection_before_leaving_full_screen() {
     for _ in 0..6 {
         h.step();
     }
-    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     let sent = |h: &mut egui_kittest::Harness<WordApp>| {
         let mut out = Vec::new();
         for _ in 0..2 {
@@ -3389,11 +3931,11 @@ fn escape_collapses_a_selection_before_leaving_full_screen() {
     h.state_mut().run("view.fullScreen", json!({"value": true})).unwrap();
     assert_eq!(sent(&mut h), vec![Fullscreen(true)]);
     assert!(!h.state().session.sel.is_collapsed());
-    h.event(esc.clone());
+    h.key_press(egui::Key::Escape);
     assert_eq!(sent(&mut h), vec![], "Escape with a selection stays in full screen");
     assert!(h.state().session.sel.is_collapsed(), "and collapses the selection");
     assert!(h.state().session.view.full_screen);
-    h.event(esc);
+    h.key_press(egui::Key::Escape);
     assert_eq!(sent(&mut h), vec![Fullscreen(false)], "Escape with nothing selected leaves");
     assert!(!h.state().session.view.full_screen);
 }
@@ -3414,6 +3956,33 @@ fn full_screen_follows_the_window() {
     a.follow_screen_mode(ScreenMode::Standard);
     assert!(!a.session.view.focus_mode, "Focus ended with the window's full screen");
     assert!(!a.session.view.full_screen);
+}
+
+/// #1678: Focus and Full Screen View put the window in full screen, asked of the system once
+/// per change (switching between the two keeps it), and the usual window comes back after.
+#[test]
+fn focus_and_full_screen_view_ask_for_full_screen_once_per_change() {
+    use egui::ViewportCommand::Fullscreen;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    for _ in 0..6 {
+        h.step();
+    }
+    let sent = |h: &mut egui_kittest::Harness<WordApp>| {
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            h.step();
+            out.extend(h.output().viewport_output.values().flat_map(|v| v.commands.iter()).filter(|c| matches!(c, Fullscreen(_))).cloned());
+        }
+        out
+    };
+    assert_eq!(sent(&mut h), vec![], "a normal window to start with");
+    h.state_mut().run("view.focus", json!({})).unwrap();
+    assert_eq!(sent(&mut h), vec![Fullscreen(true)]);
+    assert_eq!(sent(&mut h), vec![]);
+    h.state_mut().run("view.fullScreenView", json!({})).unwrap();
+    assert_eq!(sent(&mut h), vec![], "Focus to Full Screen View stays full screen");
+    h.state_mut().run("view.fullScreenView", json!({})).unwrap();
+    assert_eq!(sent(&mut h), vec![Fullscreen(false)]);
 }
 
 /// #312: Dark page darkens only the pages; the interface keeps following its own setting.
@@ -3804,6 +4373,29 @@ fn shift_f10_opens_the_context_menu_at_the_caret() {
     h.step();
     assert!(h.state().canvas.context_menu_open);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire");
+}
+
+/// #7673: with nothing selected the text menu greys Cut and Copy, as production did; a selection enables them.
+#[test]
+fn the_context_menu_greys_cut_and_copy_without_a_selection() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let row = |h: &Rig, name: &str| {
+        let node = h.query_all_by_label(name).find(|node| node.accesskit_node().role() == egui::accesskit::Role::MenuItem);
+        node.expect("the menu row").accesskit_node().is_disabled()
+    };
+    let mut h = harness(app());
+    h.run_steps(4);
+    h.event(egui::Event::Text("Kilns fire".into()));
+    h.run_steps(2);
+    h.state_mut().run("ui.contextMenu", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(row(&h, "Cut") && row(&h, "Copy"), "nothing is selected");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    h.state_mut().run("ui.contextMenu", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(!row(&h, "Cut") && !row(&h, "Copy"), "the text is selected");
 }
 
 /// A file dropped in the first two font-warm-up passes is taken before the early return;
