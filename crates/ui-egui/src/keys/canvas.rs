@@ -534,7 +534,9 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
                 }
                 // Typing with a text box selected types into it.
                 crate::objects::enter_text_box(app);
-                type_text(app, pass, ctx, t, false);
+                if !super::bangla::handle_text(app, t) {
+                    type_text(app, pass, ctx, t, false);
+                }
             }
         }
         EditorInput::ImeCommit => {
@@ -559,7 +561,10 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
                 app.canvas.ime_preedit_range = None;
             }
         }
-        EditorInput::Move(mv, m) => move_input(app, *mv, *m),
+        EditorInput::Move(mv, m) => {
+            super::bangla::clear_state(app);
+            move_input(app, *mv, *m);
+        }
         // Shift+Delete alone cuts the selection and does nothing without one, as in Word for Windows
         // (#1669); Shift+Backspace erases (#707).
         EditorInput::Delete { forward: true, by: Granularity::Unit, shift: true, .. } => {
@@ -574,6 +579,9 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             if crate::objects::key(app, key, Modifiers::NONE) {
                 return;
             }
+            if !*forward && matches!(by, Granularity::Unit) && super::bangla::handle_backspace(app) {
+                return;
+            }
             let id = match (forward, by) {
                 (true, Granularity::Word) => "text.deleteWordForward",
                 (false, Granularity::Word) => "text.deleteWordBack",
@@ -583,6 +591,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             let _ = app.run(id, json!({}));
         }
         EditorInput::Newline { .. } => {
+            super::bangla::clear_state(app);
             if !crate::objects::key(app, Key::Enter, Modifiers::NONE) {
                 let _ = app.run("text.newParagraph", json!({}));
             }
@@ -597,7 +606,10 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
                 let _ = app.run("text.backTab", json!({}));
             }
         }
-        EditorInput::Cancel => cancel(app, ctx),
+        EditorInput::Cancel => {
+            super::bangla::clear_state(app);
+            cancel(app, ctx);
+        }
         EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd),
         _ => {}
     }

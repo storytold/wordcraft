@@ -209,6 +209,10 @@ impl CanvasTool for PageTextTool<'_> {
         }
         let hf_zone = self.hf_zone(page, y);
         let hf_enter = enters_header_footer(self.app, story, hf_zone);
+        self.app.ui.phonetic_buffer.clear();
+        self.app.ui.phonetic_rendered_len = 0;
+        self.app.ui.phonetic_candidates.clear();
+        self.app.ui.phonetic_expected_caret = None;
         handle_primary_press(self.app, &pp, mods, hf_zone, hf_enter);
         // A press in the header or footer band keeps the gesture: its release decides a double-click there
         // (`handle_completed_click` enters the header or footer), and a tool that is done gets no release.

@@ -230,6 +230,29 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     }
     // Reported after the marks, which lay the composition out: this pass's final caret for the input method.
     crate::keys::report_editor(app, pass, &ctx, report);
+    // Floating Bangla Phonetic candidate bar (Avro-style).
+    if app.session.bangla_mode == wordcraft_engine::cmd::bangla::BanglaMode::Phonetic
+        && !app.ui.phonetic_buffer.is_empty()
+        && !app.ui.phonetic_candidates.is_empty()
+    {
+        let t = if app.ui_is_dark() { crate::theme::Tokens::dark() } else { crate::theme::Tokens::light() };
+        let painter = ui.painter_at(pass.rect);
+        let pop_y = pl.bottom + 6.0;
+        let mut label = format!("বাং [{}] ", app.ui.phonetic_buffer);
+        for (i, cand) in app.ui.phonetic_candidates.iter().enumerate() {
+            label.push_str(&format!(" {}.{} ", i + 1, cand));
+        }
+        let galley = painter.layout(label, crate::theme::semibold(11.5), t.text, 600.0);
+        let pad_x = 8.0;
+        let pad_y = 4.0;
+        let box_w = galley.size().x + pad_x * 2.0;
+        let box_h = galley.size().y + pad_y * 2.0;
+        let cand_rect = Rect::from_min_size(pos2(pl.left - 4.0, pop_y), vec2(box_w, box_h));
+        painter.rect_filled(cand_rect.translate(vec2(0.0, 1.5)), 4.0, t.page_shadow);
+        painter.rect_filled(cand_rect, 4.0, if app.ui_is_dark() { Color32::from_rgb(0x28, 0x2A, 0x36) } else { Color32::from_rgb(0xF8, 0xFA, 0xFC) });
+        painter.rect_stroke(cand_rect, 4.0, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        painter.galley(pos2(cand_rect.min.x + pad_x, cand_rect.min.y + pad_y), galley, t.text);
+    }
 }
 
 /// An input method's composition drawn from the caret.

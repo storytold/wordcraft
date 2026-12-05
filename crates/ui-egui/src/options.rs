@@ -292,6 +292,7 @@ impl<'a> OptionsModel<'a> {
                 ("advanced.caretAnimation", Bool(ui.caret_animation)),
                 ("advanced.displayServer", Choice(ui.display_server.code().to_string())),
                 ("advanced.templatesFolder", Text(String::new())),
+                ("advanced.convertBijoyOnOpen", Bool(prefs.convert_bijoy_on_open)),
                 ("advanced.scrollSpeed", Choice(ui.scroll_speed.code().to_string())),
                 ("advanced.touchpadScrollSpeed", Choice(ui.touchpad_scroll_speed.code().to_string())),
             ],
@@ -592,6 +593,14 @@ impl PreferencesModel for OptionsModel<'_> {
                         .help(tl!("File › New lists the .dotx and .dotm templates here under Personal; Save as Word Template starts here.")),
                 ],
             ));
+            groups.push(GroupSpec::new(
+                Some(tl!("Compatibility")),
+                vec![RowSpec::new(
+                    "advanced.convertBijoyOnOpen",
+                    tl!("Automatically convert legacy Bijoy / ANSI documents to Unicode on open"),
+                    RowKind::Bool(true),
+                )],
+            ));
         }
 
         let mut scrolling = vec![RowSpec::new(
@@ -702,6 +711,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 let t = t.trim();
                 self.options(json!({"userTemplatesFolder": if t.is_empty() { "auto" } else { t }}));
             }
+            ("advanced.convertBijoyOnOpen", Bool(v)) => self.options(json!({"convertBijoyOnOpen": v})),
             ("advanced.scrollSpeed", Choice(c)) => self.run("ui.scrollSpeed", json!({"value": c})),
             ("advanced.touchpadScrollSpeed", Choice(c)) => self.run("ui.touchpadScrollSpeed", json!({"value": c})),
             _ => {}
