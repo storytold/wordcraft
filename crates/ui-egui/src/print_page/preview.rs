@@ -88,7 +88,28 @@ impl ThumbSource<usize> for SheetSource<'_> {
                 }
             }
         }
+        outline_sheet(&mut image);
         ThumbRender::Ready(image)
+    }
+}
+
+/// A one-pixel grey edge on the sheet. The pane's well is as white as the paper, so without it the sheet's
+/// own shape is invisible and a portrait page looks like a landscape sheet with the page off to one side (#9111).
+const SHEET_EDGE: Color32 = Color32::from_gray(145);
+
+fn outline_sheet(image: &mut ColorImage) {
+    // lean: fixed grey, not a theme token: the sheet is paper, white in every theme; a token needs a craft-libs pane overlay.
+    let [w, h] = image.size;
+    if w == 0 || h == 0 {
+        return;
+    }
+    for x in 0..w {
+        image.pixels[x] = SHEET_EDGE;
+        image.pixels[(h - 1) * w + x] = SHEET_EDGE;
+    }
+    for y in 0..h {
+        image.pixels[y * w] = SHEET_EDGE;
+        image.pixels[y * w + w - 1] = SHEET_EDGE;
     }
 }
 
@@ -161,5 +182,18 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     app.print.view = view;
     if let Some(next) = step {
         app.print.settings.preview = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sheet_edge_meets_3_to_1_contrast_against_white() {
+        let srgb = f64::from(SHEET_EDGE.r()) / 255.0;
+        let lum = if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) };
+        let contrast = 1.05 / (lum + 0.05);
+        assert!(contrast >= 3.0, "sheet edge contrast {contrast:.2}:1 is below 3:1");
     }
 }

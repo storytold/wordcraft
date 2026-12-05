@@ -1,5 +1,9 @@
 //! The user's scrolling-speed choice (issue #6146). The wheel and touchpad themselves are scrolled by the
-//! framework's canvas navigation; this module keeps the setting and its multipliers.
+//! framework's canvas navigation; this module keeps the setting, the document wheel notch, and its multipliers.
+
+/// Screen points one mouse-wheel notch scrolls at 100% zoom: about three lines of body text,
+/// like other desktop apps (the framework's default canvas line is 16).
+pub const NOTCH_PX: f32 = 56.0;
 
 /// The user's choice for scrolling speed, relative to the platform's normal speed (#6146).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

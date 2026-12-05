@@ -13,7 +13,7 @@ run_slots = 3
 test_threads = 4
 
 [workspace.package]
-version = "0.18.1"
+version = "0.20.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -32,7 +32,7 @@ wordcraft-render = { path = "crates/render" }
 wordcraft-pdf = { path = "crates/pdf" }
 # Until storytold/craft-libs#2658 (windowed dialogs on DialogHost, for this PR) merges into
 # craft-libs, the craft-libs crates come from mocenigo/craft-libs-mine @ windowed-dialogs (the
-# d73e274 + that PR's commits); then they move back to a storytold rev, as one rev.
+# craft-libs main + that PR's commits); then they move back to a storytold rev, as one rev.
 # Proofing is craft-libs' craft-proof (it was crates/proof); its Language data is craft-i18n's
 # language-data/, embedded from CRAFT_I18N_DIR (craft-i18n.rev). The package keeps the
 # `wordcraft-proof` name here so `wordcraft_proof::` paths are unchanged.
@@ -78,7 +78,7 @@ regex-automata = { version = "0.4", default-features = false, features = ["std",
 
 # text / rendering / formats
 skrifa = "0.47"
-harfrust = "0.13"
+harfrust = "0.15"
 # WOFF / WOFF2 web fonts added by the user (#582): pure Rust (MIT); its brotli and zlib decoders
 # (brotli-decompressor, flate2) are already in the tree.
 wuff = "0.2.9"
@@ -186,19 +186,19 @@ hayro-jbig2 = { git = "https://github.com/mocenigo/craft-libs-mine", branch = "w
 hayro-cmap = { git = "https://github.com/mocenigo/craft-libs-mine", branch = "windowed-dialogs" }
 hayro-postscript = { git = "https://github.com/mocenigo/craft-libs-mine", branch = "windowed-dialogs" }
 linesweeper = { git = "https://github.com/mocenigo/craft-libs-mine", branch = "windowed-dialogs" }
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-egui_extras = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
-winit = { git = "https://github.com/storytold/winit.git", rev = "0dfcec0eb62fda5904137a63a6dd0c3d83295f45" }
+ecolor = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+emath = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+epaint = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+epaint_default_fonts = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+egui = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+egui-winit = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+egui-wgpu = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+egui_glow = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+egui_extras = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+egui_kittest = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+egui_system_font_provider = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+eframe = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+egui_demo_lib = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+egui_inspection = { git = "https://github.com/mocenigo/egui-mine", rev = "f88d1266833627a834e677be53f53c0885537eb9" }
+winit = { git = "https://github.com/mocenigo/winit-mine", rev = "5b2f4fe6ed6b2595c5bd7acfc9e4e97b54debeb5" }
 
