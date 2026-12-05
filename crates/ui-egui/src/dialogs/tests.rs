@@ -1866,8 +1866,8 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         assert!(super::open(&mut a, name, &json!({})).is_some(), "{name}");
         assert!(is_open(&a, "find"), "{name} opens the one Find and Replace dialog");
     }
-    // Needs a selected chart: nothing opens without one.
-    for name in ["changeChartType", "chartData", "nonsense"] {
+    // Needs a selected chart or picture: nothing opens without one.
+    for name in ["changeChartType", "chartData", "viewPicture", "nonsense"] {
         let mut a = app_with("x");
         assert!(super::open(&mut a, name, &json!({})).is_none(), "{name}: no dialog");
         assert!(open_keys(&a).is_empty(), "{name}: nothing is open");

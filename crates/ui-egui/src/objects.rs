@@ -365,7 +365,7 @@ fn size_only(app: &WordApp, hit: &ObjectHit) -> bool {
 }
 
 /// The object a hit is: the object at its position, or the canvas member it names.
-fn hit_object<'a>(app: &'a WordApp, hit: &ObjectHit) -> Option<&'a InlineObject> {
+pub(crate) fn hit_object<'a>(app: &'a WordApp, hit: &ObjectHit) -> Option<&'a InlineObject> {
     let pos = hit.pos();
     let o = app.session.doc.para_at(&pos).and_then(|p| p.object_at(pos.off))?;
     match (hit.member, o) {
@@ -534,11 +534,6 @@ impl ObjectGesture {
         // A Behind Text object reached only for dragging lies under the text: text over it keeps its click.
         let hit = front.is_some();
         let object = front.or_else(|| behind_drag_at(app, layout, body, at))?;
-        // Double-click a SmartArt graphic (selected by the first click) to edit its text.
-        if p.clicks >= 2 && wordcraft_engine::cmd::smart_art::selected_smart_art(&app.session).is_some() {
-            let _ = app.run("smartArt.textPane", json!({"value": true}));
-            return Some(Self::inert());
-        }
         // Ctrl/⌘+click on a linked picture or shape follows its link, as on linked text (#5267).
         if hit
             && mods.cmd
@@ -546,6 +541,28 @@ impl ObjectGesture {
             && let Some(link) = object_link(app, &object)
         {
             crate::canvas::follow_link(app, link);
+            return Some(Self::inert());
+        }
+        // Double-click a picture (its first click selected it) to view it enlarged in a dialog, as Word's Read
+        // Mode zooms one (`ui.viewPicture`). Body pictures only: Word's Read Mode zooms what it shows, and a
+        // header or footer picture keeps its plain double-click (the second press reselects it).
+        if p.clicks >= 2
+            && hit
+            && !mods.shift
+            && !mods.cmd
+            && !mods.alt
+            && object.member.is_none()
+            && object.story == StoryRef::Body
+            && matches!(hit_object(app, &object), Some(InlineObject::Image { .. }))
+        {
+            crate::picture_view::open_hit(app, &object);
+            return Some(Self::inert());
+        }
+        // Double-click a SmartArt graphic (selected by the first click) to edit its text. Checked
+        // after the picture hit: a body picture clicked twice opens its viewer even if some
+        // SmartArt elsewhere is still selected.
+        if p.clicks >= 2 && wordcraft_engine::cmd::smart_art::selected_smart_art(&app.session).is_some() {
+            let _ = app.run("smartArt.textPane", json!({"value": true}));
             return Some(Self::inert());
         }
         // Shift/Ctrl+click adds an object to the selected ones (or takes it out), for Group.
@@ -1022,7 +1039,7 @@ const MIN_PREVIEW_SIDE: f32 = 2.0;
 
 /// `o`'s rotated bounds for its drag preview, grown about their centre to at least
 /// [`MIN_PREVIEW_SIDE`] each way.
-fn preview_bounds(o: &ObjectHit) -> wordcraft_geom::Rect {
+pub(crate) fn preview_bounds(o: &ObjectHit) -> wordcraft_geom::Rect {
     let b = o.bounds();
     let (w, h) = (b.w.max(MIN_PREVIEW_SIDE), b.h.max(MIN_PREVIEW_SIDE));
     wordcraft_geom::Rect::new(b.x - (w - b.w) / 2.0, b.y - (h - b.h) / 2.0, w, h)

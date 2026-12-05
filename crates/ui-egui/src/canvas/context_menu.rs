@@ -211,6 +211,7 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         item(ui, "Reset Picture", "picture.reset", json!({}));
         item(ui, "Size and Crop…", "ui.tab", json!({"tab": "Picture Format"}));
         item(ui, "Crop", "ui.crop", json!({}));
+        item(ui, "View Picture", "ui.viewPicture", json!({}));
     }
     if picture || object {
         // A numbered caption under (or over) the picture, shape, text box or chart (#1230).
