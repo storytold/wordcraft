@@ -87,7 +87,7 @@ fn tabs(app: &mut WordApp, ui: &mut Ui) {
         .show_items(ui, &places(&labels), &mut |key, _| Tab::new(labels.get(*key).map(|label| label.1.clone()).unwrap_or_default()));
 
     // A click or the keyboard arrives as a selection event; `out.picked` is only the overflow menu's pick.
-    let clicked = out.response.events.iter().find_map(|event| match event {
+    let clicked = out.response.events.iter().rev().find_map(|event| match event {
         CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
         _ => None,
     });
