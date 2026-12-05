@@ -387,6 +387,14 @@ impl Counters {
         Some(self.state.get(&abs.id).copied().unwrap_or([0; 9]))
     }
 
+    /// The values counted so far for `num`, including implicitly counted ancestors and zero starts.
+    /// An unstarted level has no value even when its definition has a default start.
+    pub fn counted_values_indexed(&self, numbering: &NumberingIndex<'_>, num: u32) -> [Option<u32>; 9] {
+        let Some(abs) = numbering.abstract_of(num) else { return [None; 9] };
+        let (Some(values), Some(flags)) = (self.state.get(&abs.id), self.flags.get(&abs.id)) else { return [None; 9] };
+        std::array::from_fn(|level| flags[level].started.then_some(values[level]))
+    }
+
     fn next_label_from(&mut self, n: &Num, abs: &AbstractNum, level: u8) -> Option<(String, Level)> {
         let num = n.id;
         let lv = (level as usize).min(8);
@@ -867,6 +875,23 @@ mod tests {
         let mut c = Counters::default();
         let labels: Vec<String> = (0..3).map(|_| c.next_label(&n, id, 0).unwrap().0).collect();
         assert_eq!(labels, ["0.", "1.", "2."]);
+    }
+
+    #[test]
+    fn a_counted_zero_ancestor_replaces_the_unstarted_fallback() {
+        let mut numbering = Numbering::default();
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.abstracts[0].levels[0].start = 7;
+        numbering.abstracts[0].levels[1] = Level { text: "%1.%2.".into(), ..Default::default() };
+        numbering.nums[0].start_overrides = vec![(0, 0)];
+        let index = NumberingIndex::new(&numbering);
+        let mut counters = Counters::default();
+
+        assert_eq!(counters.counted_values_indexed(&index, num)[0], None);
+        assert_eq!(counters.current_label(&numbering, num, 1).as_deref(), Some("7.1."));
+        let (label, _) = counters.next_label_indexed(&index, num, 1).unwrap();
+        assert_eq!(label, "0.1.");
+        assert_eq!(counters.counted_values_indexed(&index, num)[0], Some(0));
     }
 
     #[test]
