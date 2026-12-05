@@ -54,6 +54,8 @@ craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "ad10c35
 craft-metafile = { git = "https://github.com/storytold/craft-libs", rev = "ad10c35ae545f0fb816364381a1a8154012b2359", version = "=0.1.0" }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "ad10c35ae545f0fb816364381a1a8154012b2359" }
 
+wordcraft-audit = { path = "crates/audit" }
+
 # foundation
 kurbo = { version = "0.13", features = ["serde"] }
 thiserror = "2"
