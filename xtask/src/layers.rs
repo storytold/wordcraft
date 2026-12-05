@@ -77,8 +77,36 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
 pub const UI_CRATES: &[&str] =
     &["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy*", "craft-ui", "craft-ui-test-kit", "craft-window", "craft-update"];
 
-/// Features on the `craft` umbrella crate that pull in `egui` or UI/windowing crates.
-pub const CRAFT_UI_FEATURES: &[&str] = &["ui", "ui-testing", "window", "update", "cloud-ui", "color-ui", "keymap-egui"];
+/// Features on the `craft` umbrella crate that pull in `egui` or UI/windowing crates, including
+/// facade aliases that transitively enable one of them (e.g. `ui-app` enables `ui`).
+/// Derived from the `[features]` table of `craft` at the pinned craft-libs rev.
+pub const CRAFT_UI_FEATURES: &[&str] = &[
+    "ui",
+    "ui-testing",
+    "ui-app",
+    "ui-cloud",
+    "ui-color_fonts",
+    "ui-esign",
+    "ui-share",
+    "ui-snapshot",
+    "ui-system_fonts",
+    "screen-testing",
+    "suite",
+    "window",
+    "window-appkit",
+    "update",
+    "update-local-mirror",
+    "update-oci_migration",
+    "cloud-ui",
+    "cloud-ui-cloud",
+    "cloud-ui-esign",
+    "cloud-ui-share",
+    "color-ui",
+    "color-ui-drawingml",
+    "draw",
+    "imaging",
+    "keymap-egui",
+];
 
 /// First layer allowed to use UI crates.
 pub const UI_MIN_LAYER: u8 = 6;
@@ -331,6 +359,8 @@ mod tests {
                 "expected UiBelowL6 for craft[{feat}], got {v:?}"
             );
         }
+        let v = check(&[c_feat("wordcraft-mcp", "craft", &["ui-app"])]);
+        assert!(matches!(&v[..], [Violation::UiBelowL6 { dep, .. }] if dep == "craft[ui-app]"), "{v:?}");
         assert!(check(&[c_feat("wordcraft-mcp", "craft", &["automation", "control", "settings"])]).is_empty());
         assert!(check(&[c_feat("wordcraft-ui-egui", "craft", &["ui", "window"])]).is_empty());
     }
