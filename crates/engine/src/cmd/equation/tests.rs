@@ -703,3 +703,24 @@ fn a_math_name_is_corrected_by_any_character_that_cannot_continue_it() {
     s.run("equation.type", &json!({"text": r"\alpha+"})).unwrap();
     assert_eq!(linear(&s), r"\alpha+");
 }
+
+/// Paste Formatting keeps an open equation open (matching other formatting commands and
+/// `cmd::column`), whereas content-pasting commands leave the equation first.
+#[test]
+fn paste_formatting_keeps_an_open_equation_open() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "source "})).unwrap();
+    s.run("select.text", &json!({"text": "source"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("edit.copyFormat", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.equation", &json!({"linear": "x"})).unwrap();
+    let before = s.math.clone();
+    assert!(before.is_some());
+
+    s.run("edit.pasteFormat", &json!({})).unwrap();
+    assert_eq!(s.math, before, "edit.pasteFormat keeps the open equation open");
+
+    s.run("edit.pasteText", &json!({"text": "y"})).unwrap();
+    assert!(s.math.is_none(), "edit.pasteText closes the open equation");
+}

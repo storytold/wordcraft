@@ -46,6 +46,7 @@ mod navigation;
 mod pages;
 mod reading;
 mod reading_metrics;
+mod revision_tip;
 pub(crate) mod rulers;
 mod source;
 mod story;
@@ -143,6 +144,8 @@ pub struct CanvasState {
     pub(crate) turning: Option<crate::objects::Turning>,
     /// Page content fingerprints of the current layout, for the page revision.
     pub(crate) page_keys: PageKeys,
+    /// Cached `(body.y, body.bottom)` pairs for `PageView::bodies`, keyed by the `DocLayout` instance.
+    pub(crate) page_bodies: Option<(std::sync::Weak<DocLayout>, std::rc::Rc<Vec<(f64, f64)>>)>,
     /// The caret colour last worked out and the key of the place it was worked out for, so a blink doesn't rebuild the
     /// page's draw list every frame (`cursor::caret_color_at`).
     pub(crate) caret_bg: Option<(u64, Color32)>,
@@ -150,8 +153,8 @@ pub struct CanvasState {
     /// revision: finding out walks every paragraph, too slow for every frame (#811).
     markup_facts: Cell<Option<((u64, u64), [bool; 3])>>,
     pub scroll_to_caret: bool,
-    /// Set while a command runs for a mouse drag on a table: the pointer is already
-    /// on the target, so the view stays put instead of following the caret (#1738).
+    /// Set while a pointer-triggered command runs through `WordApp::run_keep_view`
+    /// to suppress automatic scrolling to the caret.
     pub keep_view: bool,
     /// A heading navigation click aligns its page against the navigation pane, not just visible.
     pub(crate) nav_to_caret: bool,
@@ -257,11 +260,38 @@ pub struct CanvasState {
     /// selection, and the document's own layout, which a view change replaces), so a still pointer
     /// doesn't lay the document out every frame. Set only while the page shows the preview.
     table_preview_layout: Option<(TablePreviewKey, wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>)>,
+    /// Snapshot of `session.doc` for `(document_id, rev)`, shared via `Arc::clone` across
+    /// unchanged frames instead of cloning the full `Document` every pass.
+    doc_snapshot: Option<((u64, u64), Arc<wordcraft_doc::Document>)>,
+    /// On the web, Mod+Shift+V pasted formatting from its key press: the browser's paste event
+    /// that follows is the same keystroke and pastes nothing (#5616). Any other key press, pointer
+    /// press, focus change, or wait past `PASTE_WAIT` clears it.
+    pub(crate) ignore_next_paste: bool,
+    /// Input time (seconds) when `ignore_next_paste` was armed.
+    pub(crate) paste_wait_since: Option<f64>,
+    /// Whether the platform sends a paste event after Mod+Shift+V's key (true on the web).
+    pub(crate) paste_event_follows_chord: bool,
+    /// The paired browser paste arrived and was dropped in the same frame as Mod+Shift+V, before
+    /// `run_fired` runs in the next frame.
+    pub(crate) paste_event_consumed_same_frame: bool,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
 
 impl CanvasState {
+    /// Returns cached `(body.y, body.bottom)` pairs for `layout`, rebuilding only when the layout changes.
+    pub(crate) fn cached_page_bodies(&mut self, layout: &Arc<DocLayout>) -> std::rc::Rc<Vec<(f64, f64)>> {
+        if let Some((weak, bodies)) = &self.page_bodies
+            && weak.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, layout))
+        {
+            return std::rc::Rc::clone(bodies);
+        }
+        let bodies: std::rc::Rc<Vec<(f64, f64)>> =
+            std::rc::Rc::new(layout.pages.iter().map(|p| (f64::from(p.body.y), f64::from(p.body.bottom()))).collect());
+        self.page_bodies = Some((Arc::downgrade(layout), std::rc::Rc::clone(&bodies)));
+        bodies
+    }
+
     /// Another document is shown in the window: everything about the page that was shown (drags,
     /// menus, the input method's composition, a scroll in progress…) starts afresh. What belongs
     /// to the window or the user stays: the colours last applied, the ruler's tab kind and the
@@ -405,6 +435,7 @@ impl Default for CanvasState {
             frame_held: false,
             turning: None,
             page_keys: PageKeys::default(),
+            page_bodies: None,
             caret_bg: None,
             markup_facts: Cell::new(None),
             scroll_to_caret: true,
@@ -454,6 +485,11 @@ impl Default for CanvasState {
             list_preview: None,
             preview_scroll: None,
             table_preview_layout: None,
+            doc_snapshot: None,
+            ignore_next_paste: false,
+            paste_wait_since: None,
+            paste_event_follows_chord: cfg!(target_arch = "wasm32"),
+            paste_event_consumed_same_frame: false,
         }
     }
 }
@@ -617,13 +653,20 @@ fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usize, wordcra
     areas
 }
 
-/// The navigation options of WordCraft's canvas: the document wheel scheme, and middle-click autoscroll where the
-/// platform has the gesture (not macOS, iOS or the web, whose middle button has its own meaning).
-fn navigation_options() -> NavigationOptions {
+/// The navigation options of WordCraft's canvas: the document wheel scheme, the document wheel notch
+/// ([`crate::scroll::NOTCH_PX`]), eased wheel scrolling when animations are enabled, and middle-click autoscroll
+/// where the platform has the gesture (not macOS, iOS or the web, whose middle button has its own meaning).
+fn navigation_options(animations: bool) -> NavigationOptions {
     let mut options = NavigationOptions::default();
     options.middle_button =
         if cfg!(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")) { MiddleButton::Pan } else { MiddleButton::AutoScroll };
     options.wheel = WheelScheme::Document;
+    // Browsers report three lines per notch where native platforms report one.
+    options.wheel_line = if cfg!(target_arch = "wasm32") { crate::scroll::NOTCH_PX / 3.0 } else { crate::scroll::NOTCH_PX };
+    options.eased_wheel = animations;
+    // macOS, Windows and the web send their own touchpad momentum; elsewhere (Wayland, X11) the lift ends the scroll
+    // and the app glides on (#8855).
+    options.touchpad_glide = !cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32"));
     options
 }
 
@@ -798,7 +841,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let hidden = crate::objects::dragged_off_page(app.canvas.object_gesture.as_ref());
     let selected = selection_page_rects(app, layout);
     let areas = mark_areas(app, layout, &selected);
-    let bodies: Vec<(f64, f64)> = layout.pages.iter().map(|p| (f64::from(p.body.y), f64::from(p.body.bottom()))).collect();
+    let bodies = app.canvas.cached_page_bodies(layout);
     let show_rulers = app.session.view.ruler
         && app.session.view.mode == wordcraft_layout::ViewMode::Print
         && crate::chrome::Screen::of(&app.session.view) == crate::chrome::Screen::Normal;
@@ -826,11 +869,12 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .into_iter()
         .filter(|(_, id)| !crate::app::command_board::command_enabled(app, id))
         .fold(EditSet::NONE, |set, (command, _)| set.with(command));
+    let animations = app.animations_on();
     let out = PageView::new(tl!("Document"), &source, &mut state, paper)
         .options(options)
         // Hide White Space cuts each page to its text area: without the bodies the pages show whole.
         .bodies(&bodies)
-        .navigation(navigation_options())
+        .navigation(navigation_options(animations))
         .editor(craft::ui::primitives::EditorPurpose::Text)
         .inactive_edits(inactive_edits)
         .rulers(show_rulers)
@@ -1018,7 +1062,12 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         app.canvas.mini_dismissed = None;
     }
     balloons::balloons(app, ui, &out, layout);
-    rulers::page_rulers(app, ui, &out, layout);
+    if show_rulers {
+        rulers::page_rulers(app, ui, &out, layout);
+    } else if app.canvas.table_resize.as_ref().is_some_and(crate::table_resize::ResizeDrag::on_ruler) {
+        // Hidden rulers can't finish a border drag they started: drop it with its preview.
+        app.canvas.table_resize = None;
+    }
     // The one context-menu ask of the pass: Shift+F10 or `ui.contextMenu` (below the caret), a click on the equation
     // frame's options strip, then the tool host's own request by how it was asked for.
     let ask = app.canvas.context_request.take().or_else(|| strip_click.map(ContextAsk::AtPointer));
