@@ -490,7 +490,8 @@ fn nav_pane_tabs_switch_on_click() {
 /// #9229: switching Navigation pane tabs keeps the active search highlights in the document.
 #[test]
 fn nav_pane_switching_tabs_keeps_search_highlights() {
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app());
+    // A page view that comes to rest draws once more at its exact size, so a tab switch settles in more than 4 frames.
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).with_max_steps(8).build_eframe(|_| app());
     h.state_mut().run("document.setText", json!({"text": "Kilns fire clay. Kilns cool."})).unwrap();
     h.state_mut().session.view.nav_pane = true;
     for _ in 0..2 {
