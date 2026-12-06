@@ -766,6 +766,23 @@ impl DocLayout {
         Some(Caret { page, x: r.x, top: r.y, height: r.h, width: r.w })
     }
 
+    /// The boxes the text `from..to` of the lines placed as `it` covers on the page, on the line
+    /// `from` is on: one per stretch it shows as (right-to-left text around it can split it), each
+    /// as tall as the line's text. Turned text turns them onto the page.
+    pub fn text_boxes_in(it: &Placed, from: usize, to: usize) -> Vec<Rect> {
+        let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { return Vec::new() };
+        let li = para.line_of(from);
+        if li < *l0 || li >= *l1 {
+            return Vec::new();
+        }
+        let (Some(first), Some(l)) = (para.lines.get(*l0), para.lines.get(li)) else { return Vec::new() };
+        let top = l.top - first.top;
+        let (asc, desc) = para.caret_metrics(li);
+        let base = top + (l.baseline - l.top);
+        let ctop = (base - asc).max(top);
+        let h = (base + desc - ctop).max(4.0);
+        para.x_spans(li, from, to).into_iter().map(|(a, b)| crate::turn_rect(*turn, *x, *y, Rect::new(a.min(b), ctop, (b - a).abs(), h))).collect()
+    }
     /// The style run text typed at `pos` would take (the character's before it, or at the start
     /// of a paragraph the first character's) and the baseline it sits on, on the page: `pos`'s
     /// line's, raised or lowered by the run's shift (superscript, `w:position`). An input method's

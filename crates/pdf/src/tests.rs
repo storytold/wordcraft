@@ -4623,3 +4623,76 @@ fn a_note_mark_in_a_repeated_header_row_links_on_each_page() {
     let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap()).into_owned();
     assert_eq!(raw.matches("/Subtype /Link").count() + raw.matches("/Subtype/Link").count(), pages, "one link per page the header row is on");
 }
+
+/// The note links made on the first page of `d`, laid out as `lay`: (x0, y0, x1, y1) on the page.
+fn note_link_boxes(d: &Document, lay: &wordcraft_layout::DocLayout) -> Vec<(f32, f32, f32, f32)> {
+    let outlined = HashSet::new();
+    let mut ex = Exporter {
+        doc: d,
+        lay,
+        opts: &PdfOptions::default(),
+        out_index: [(0, (0, Fit::of(&lay.pages[0], None)))].into_iter().collect(),
+        fonts: HashMap::new(),
+        font_error: None,
+        outlined: &outlined,
+        cmaps: HashMap::new(),
+        images: HashMap::new(),
+        vectors: HashMap::new(),
+        tags: Vec::new(),
+        tag_index: HashMap::new(),
+        objects: crate::exporter::ObjectLookup::new(d),
+        at: (1, usize::MAX),
+        links: Vec::new(),
+        last_link: None,
+        bookmarks: std::cell::OnceCell::new(),
+    };
+    ex.note_links(0);
+    ex.links.iter().map(|l| (l.x0, l.y0, l.x1, l.y1)).collect()
+}
+
+/// #9837 review: a note mark cut off by its cell (a row of exact height) isn't drawn, so it gets
+/// no link; one in the part of the cell that shows does.
+#[test]
+fn a_note_mark_cut_off_by_its_cell_is_not_linked() {
+    use wordcraft_doc::para::NoteKind;
+    let mut d = Document::from_text("After");
+    let mut t = Table::new(1, 1, 200.0);
+    t.rows[0].props.height = Some(20.0);
+    t.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::Exact;
+    t.rows[0].cells[0].blocks = ["Shown", "Cut", "Off"].iter().map(|s| para_block(Paragraph::with_text(s, CharProps::default()))).collect();
+    d.body.insert(0, Arc::new(Block::Table(t)));
+    for (para, off) in [(0, 5), (2, 3)] {
+        let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+        let at = wordcraft_doc::Pos { story: wordcraft_doc::StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 0, para]), off };
+        d.insert_object(&at, InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() }, &CharProps::default()).unwrap();
+    }
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let boxes = note_link_boxes(&d, &lay);
+    assert_eq!(boxes.len(), 1, "only the mark the row shows is linked: {boxes:?}");
+}
+
+/// #9837 review: a note mark right after right-to-left text in a left-to-right paragraph is linked
+/// over itself only, not over the right-to-left text beside it.
+#[test]
+fn a_note_link_after_right_to_left_text_covers_only_its_mark() {
+    use wordcraft_doc::para::NoteKind;
+    let mut d = Document::from_text("אבגדX");
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    let at = wordcraft_doc::Pos::body(0, "אבגד".len());
+    d.insert_object(&at, InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() }, &CharProps::default()).unwrap();
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let adv = lay.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { story: wordcraft_doc::StoryRef::Body, para, .. } => {
+                para.notes.first().and_then(|n| para.clusters.get(n.0)).map(|c| c.adv)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let boxes = note_link_boxes(&d, &lay);
+    assert_eq!(boxes.len(), 1, "{boxes:?}");
+    let w = boxes[0].2 - boxes[0].0;
+    assert!(w > 0.0 && w <= adv + 0.5, "the link is as wide as the mark ({adv}), not the Hebrew text beside it: {w}");
+}

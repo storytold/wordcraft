@@ -119,6 +119,8 @@ impl Exporter<'_> {
     /// Word's PDF export makes them (#7288): over each mark, to the top of its note's first line.
     pub(crate) fn note_links(&mut self, pi: usize) {
         let Some(page) = self.lay.pages.get(pi) else { return };
+        // A mark cut off by its cell (a row of exact height) isn't drawn, so isn't linked.
+        let clips = wordcraft_layout::display::LineClips::new(&page.items);
         let mut found = Vec::new();
         for (i, it) in page.items.iter().enumerate() {
             let Placed::Lines { story, para, l0, l1, .. } = it else { continue };
@@ -131,14 +133,22 @@ impl Exporter<'_> {
                     continue;
                 }
                 let Some(c) = para.clusters.get(ci) else { continue };
-                // In this piece: a repeated table header row shows the mark again on later pages.
-                let at = |off| wordcraft_layout::DocLayout::caret_in(pi, it, off);
-                let (Some(a), Some(b)) = (at(c.start), at(c.end)) else { continue };
-                // The box both carets span: across a line of upright text, down one of turned
-                // text (a caret there is as wide as the line and has no height).
-                let (x0, y0) = (a.x.min(b.x), a.top.min(b.top));
-                let (x1, y1) = ((a.x + a.width).max(b.x + b.width), (a.top + a.height).max(b.top + b.height));
-                found.push((x0, y0, x1, y1, id, read));
+                // In this piece (a repeated table header row shows the mark again on later pages):
+                // over the mark itself, wherever right-to-left text around it puts it.
+                for r in wordcraft_layout::DocLayout::text_boxes_in(it, c.start, c.end) {
+                    let r = match clips.of(it) {
+                        Some(clip) => {
+                            let (x0, y0) = (r.x.max(clip.x), r.y.max(clip.y));
+                            let (x1, y1) = (r.right().min(clip.right()), r.bottom().min(clip.bottom()));
+                            if x1 <= x0 || y1 <= y0 {
+                                continue;
+                            }
+                            (x0, y0, x1, y1)
+                        }
+                        None => (r.x, r.y, r.right(), r.bottom()),
+                    };
+                    found.push((r.0, r.1, r.2, r.3, id, read));
+                }
             }
         }
         for (x0, y0, x1, y1, id, at) in found {
