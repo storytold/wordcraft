@@ -8,8 +8,10 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use craft::font_manager::Catalog;
 use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SettingsStore, SharedSettings, Source};
 use craft::window::restore::Store;
+use wordcraft_fonts::FontDb;
 use wordcraft_ui_egui::prefs::{Prefs, import_legacy_window, legacy_ui_json_slots};
 
 /// The most of an old `ui.json` read for its window entry; the file is a few kilobytes.
@@ -117,20 +119,123 @@ pub fn load_user_dictionary(session: &mut wordcraft_engine::Session, settings: &
 
 /// Fonts the user added (#582) live in `fonts` in the settings folder: load them, and store fonts
 /// added later there. Runs without preferences neither read nor keep them.
-pub fn load_user_fonts() {
+pub fn load_user_fonts() -> bool {
     if !enabled() {
-        return;
+        return false;
     }
-    let Some(dir) = wordcraft_control_key::settings_dir().map(|d| d.join("fonts")) else { return };
-    let (loaded, skipped) = wordcraft_fonts::FontDb::global().load_user_fonts(&dir);
+    let Some(dir) = wordcraft_control_key::settings_dir().map(|d| d.join("fonts")) else { return false };
+    load_user_fonts_in(dir, FontDb::global(), Catalog::global());
+    true
+}
+
+fn load_user_fonts_in(dir: PathBuf, db: &FontDb, catalog: &Catalog) {
+    let (loaded, skipped) = db.load_user_fonts(&dir);
     if !loaded.is_empty() || !skipped.is_empty() {
         log::info!("user fonts: {} loaded, {} skipped from {}", loaded.len(), skipped.len(), dir.display());
+    }
+    // The picker reads the same private source on its first scan, including a folder that
+    // doesn't exist yet. A link in the folder must not add more directories to the scan.
+    catalog.set_confined_dirs(vec![dir.clone()]);
+    catalog.set_app_dirs(vec![dir]);
+}
+
+/// Scan off the UI thread, with at most one more refresh queued during a scan. Add Font may
+/// finish several files in one turn, and a removal during a scan needs a subsequent scan.
+pub fn user_font_refresh(catalog: std::sync::Arc<Catalog>, wake: impl Fn() + Clone + Send + 'static) -> Box<dyn Fn()> {
+    let (request, pending) = std::sync::mpsc::sync_channel(1);
+    let worker_catalog = catalog.clone();
+    let worker_wake = wake.clone();
+    match std::thread::Builder::new().name("wordcraft-user-fonts".into()).spawn(move || {
+        while pending.recv().is_ok() {
+            worker_catalog.rescan();
+            worker_wake();
+        }
+    }) {
+        Ok(_) => Box::new(move || {
+            let _ = request.try_send(());
+        }),
+        Err(error) => {
+            log::warn!("couldn't start the user font catalog worker: {error}");
+            Box::new(move || {
+                catalog.rescan();
+                wake();
+            })
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const USER_FONTS: [(&str, &str, &[u8]); 2] = [
+        ("WC9554 Local TrueType", "WC9554LocalTrueType-Regular.ttf", include_bytes!("../testdata/local-fonts/WC9554LocalTrueType-Regular.ttf")),
+        ("WC9554 Local OpenType", "WC9554LocalOpenType-Regular.otf", include_bytes!("../testdata/local-fonts/WC9554LocalOpenType-Regular.otf")),
+    ];
+
+    #[test]
+    fn desktop_picker_catalog_follows_the_private_font_store() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let profile = tempfile::tempdir().unwrap();
+        let other_profile = tempfile::tempdir().unwrap();
+        let font_dir = profile.path().join("fonts");
+        let db = FontDb::with_font_dirs(Vec::new());
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/JetBrainsMono-Regular.ttf");
+        let (_, file, bytes) = USER_FONTS[0];
+        std::fs::write(other_profile.path().join(file), bytes).unwrap();
+        let catalog = Arc::new(Catalog::of_files(vec![bundled]));
+        load_user_fonts_in(font_dir.clone(), &db, &catalog);
+        assert_eq!(catalog.family("JetBrains Mono").as_deref(), Some("JetBrains Mono"));
+
+        let (woke, refreshed) = mpsc::channel();
+        let refresh = user_font_refresh(catalog.clone(), move || {
+            let _ = woke.send(());
+        });
+        for (family, file, bytes) in USER_FONTS {
+            assert_eq!(catalog.family(family), None, "only the selected profile is scanned");
+            let installed = db.install_font(file, bytes).unwrap();
+            assert_eq!(installed.font.path.as_deref(), Some(font_dir.join(file).as_path()));
+            refresh();
+            refreshed.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(catalog.family(family).as_deref(), Some(family), "the shared picker can select the saved family");
+            assert!(!catalog.load_family(family).is_empty(), "the picker can load the saved family for preview");
+            assert_eq!(catalog.family("JetBrains Mono").as_deref(), Some("JetBrains Mono"));
+            assert!(db.install_font(file, bytes).is_err(), "duplicates are still refused");
+        }
+        assert_eq!(std::fs::read_dir(&font_dir).unwrap().count(), 2);
+        drop(refresh);
+
+        let restarted_db = FontDb::with_font_dirs(Vec::new());
+        let restarted_catalog = Arc::new(Catalog::of_files(Vec::new()));
+        load_user_fonts_in(font_dir.clone(), &restarted_db, &restarted_catalog);
+        let (woke, refreshed) = mpsc::channel();
+        let refresh = user_font_refresh(restarted_catalog.clone(), move || {
+            let _ = woke.send(());
+        });
+        for (family, file, _) in USER_FONTS {
+            assert_eq!(restarted_catalog.family(family).as_deref(), Some(family), "available on first lookup after restart");
+            assert_eq!(restarted_db.remove_user_font(family).unwrap().len(), 1);
+            assert!(!font_dir.join(file).exists());
+            refresh();
+            refreshed.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(restarted_catalog.family(family), None, "the picker drops the removed font");
+        }
+    }
+
+    #[test]
+    fn memory_only_fonts_do_not_write_the_profile_or_enter_its_catalog() {
+        let db = FontDb::with_font_dirs(Vec::new());
+        let catalog = Catalog::of_files(Vec::new());
+        for (family, file, bytes) in USER_FONTS {
+            let font = db.install_font(file, bytes).unwrap().font;
+            assert_eq!(font.families(), [family]);
+            assert!(font.path.is_none());
+            assert_eq!(catalog.family(family), None);
+        }
+        assert!(db.user_font_dir().is_none());
+    }
 
     /// A store over `dir`, as another WordCraft process opens it.
     fn process(dir: &Path) -> SharedSettings<Prefs> {
