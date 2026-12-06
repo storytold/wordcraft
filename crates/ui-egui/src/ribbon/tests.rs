@@ -559,6 +559,33 @@ fn picture_format_offers_multi_picture_commands_for_a_shape_first_selection() {
     assert!(h.query_by_label("Thin").is_some(), "the Picture Border menu can be opened");
 }
 
+#[test]
+fn picture_format_offers_border_for_a_shape_first_text_range() {
+    use egui::accesskit::Role;
+    use wordcraft_doc::Pos;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Lead ")), crate::Services::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("insert.picture", json!({"data": png_data()})).unwrap();
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("text.insert", json!({"text": " tail"})).unwrap();
+    let focus = app.session.doc.end_of(wordcraft_doc::StoryRef::Body);
+    app.run("select.range", json!({"anchor": Pos::body(0, 0), "focus": focus})).unwrap();
+
+    assert!(app.session.also_selected.is_empty());
+    let tabs = contextual_tabs(&app.session);
+    assert!(tabs.contains(&"Picture Format") && tabs.contains(&"Shape Format"));
+    let mut h = tab_harness(app, "Picture Format");
+    assert!(!h.get_by_role_and_label(Role::Button, "Border").accesskit_node().is_disabled());
+    assert!(h.query_by_role_and_label(Role::Button, "Change").is_none());
+    assert!(h.query_by_label("Crop").is_none());
+    h.get_by_role_and_label(Role::Button, "Border").click();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.query_by_label("Thin").is_some(), "the Picture Border menu can be opened");
+}
+
 /// #2573, #1901: Picture Format › Size's width shows the interface unit and takes a size typed
 /// in pixels, keeping the picture's proportions, as one undo step; Esc throws a typed size away
 /// with no undo step.

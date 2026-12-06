@@ -471,11 +471,26 @@ fn find_replace_and_go_to_keys_like_word() {
     assert_eq!(h.state().session.find.results.len(), 2);
 }
 
+/// Inline-jobs Navigation pane harness: deterministic page picture renders without background-thread races.
+fn nav_pane_inline_harness() -> egui_kittest::Harness<'static, WordApp> {
+    let jobs = Arc::new(craft::host::InlineJobs);
+    crate::test_harness::builder_with({
+        let jobs = jobs.clone();
+        move || crate::test_harness::install_spec().jobs(jobs)
+    })
+    .with_size(egui::vec2(800.0, 500.0))
+    .with_max_steps(8)
+    .build_eframe(move |_| {
+        let host = Host::builder(crate::APP).files(Arc::new(ScriptedFiles::new())).jobs(jobs.clone()).build();
+        WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(Arc::new(host))
+    })
+}
+
 /// #8945: clicking a Navigation pane tab shows that view (the tab strip's selection event, not its overflow pick).
 #[test]
 fn nav_pane_tabs_switch_on_click() {
     // A page view that comes to rest draws once more at its exact size, so a switch settles in a few more frames.
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).with_max_steps(8).build_eframe(|_| app());
+    let mut h = nav_pane_inline_harness();
     h.state_mut().session.view.nav_pane = true;
     for _ in 0..2 {
         h.step();
@@ -492,17 +507,7 @@ fn nav_pane_tabs_switch_on_click() {
 fn nav_pane_switching_tabs_keeps_search_highlights() {
     // A page view that comes to rest draws once more at its exact size, and inline jobs keep page picture
     // renders deterministic instead of racing the harness's settle loop on a background thread.
-    let jobs = Arc::new(craft::host::InlineJobs);
-    let mut h = crate::test_harness::builder_with({
-        let jobs = jobs.clone();
-        move || crate::test_harness::install_spec().jobs(jobs)
-    })
-    .with_size(egui::vec2(800.0, 500.0))
-    .with_max_steps(8)
-    .build_eframe(move |_| {
-        let host = Host::builder(crate::APP).files(Arc::new(ScriptedFiles::new())).jobs(jobs.clone()).build();
-        WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(Arc::new(host))
-    });
+    let mut h = nav_pane_inline_harness();
     h.state_mut().run("document.setText", json!({"text": "Kilns fire clay. Kilns cool."})).unwrap();
     h.state_mut().session.view.nav_pane = true;
     for _ in 0..2 {
@@ -524,7 +529,13 @@ fn nav_pane_switching_tabs_keeps_search_highlights() {
 
     for (label, key) in [("Headings", "headings"), ("Pages", "pages"), ("Results", "results")] {
         h.get_by_role_and_label(egui::accesskit::Role::Tab, label).click();
-        h.run();
+        // Wait for the tab and its marks; page textures can still be requesting repaints.
+        for _ in 0..8 {
+            h.step();
+            if h.state().ui.nav_tab == key && found_count(&mut h) == 2 {
+                break;
+            }
+        }
         assert_eq!(h.state().ui.nav_tab, key);
         assert_eq!(found_count(&mut h), 2, "tab `{label}` must keep both search highlights");
     }

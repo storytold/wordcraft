@@ -388,7 +388,7 @@ fn the_ignored_paste_event_never_reaches_an_open_equation() {
 /// subsequent plain `V` types `'v'` instead of pasting (extending
 /// `mod_v_released_mod_first_pastes_the_clipboard_picture` to HTML bold paste and follow-up `V`).
 #[test]
-fn paste_release_modifiers_fall_back_to_those_held_with_mod() {
+fn mod_v_released_mod_first_pastes_html_and_later_v_types() {
     let ctrl = mod_held();
     let mut h = alt_frame_app();
     run(&mut h, "text.insert", json!({"text": "x"}));

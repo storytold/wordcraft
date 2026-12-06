@@ -505,8 +505,7 @@ fn validate_section(x: &mut SectionProps) -> Result<(), CmdError> {
     if x.page_w != x.page_h {
         x.landscape = x.page_w > x.page_h;
     }
-    x.margin_top = x.margin_top.max(0.0);
-    x.margin_bottom = x.margin_bottom.max(0.0);
+    // Negative top/bottom margins encode Word's exact (fixed) margins and must survive round-trips.
     x.margin_left = x.margin_left.max(0.0);
     x.margin_right = x.margin_right.max(0.0);
     x.header = x.header.clamp(0.0, x.page_h);
@@ -515,7 +514,8 @@ fn validate_section(x: &mut SectionProps) -> Result<(), CmdError> {
     // A page narrower than the usual text room (the smallest is 0.1") needs only margins that
     // leave the whole of it: zero margins, gutter included.
     let room = |side: f32| MIN_TEXT_ROOM.min(side);
-    if x.margin_left + x.margin_right + x.gutter > x.page_w - room(x.page_w) || x.margin_top + x.margin_bottom > x.page_h - room(x.page_h) {
+    if x.margin_left + x.margin_right + x.gutter > x.page_w - room(x.page_w) || x.margin_top.abs() + x.margin_bottom.abs() > x.page_h - room(x.page_h)
+    {
         return Err(CmdError::Params("margins leave no room for text".into()));
     }
     x.columns.space = x.columns.space.clamp(0.0, 300.0);
