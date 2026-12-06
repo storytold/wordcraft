@@ -1180,6 +1180,23 @@ fn changing_font_to_missing_announces_note_in_live_region() {
     }
     let announced = live_text(&h);
     assert!(announced.iter().any(|t| t == &note), "expected live announcement {note:?}, got {announced:?}");
+
+    // #9670: switching to another missing font with the same substitute still announces the new note.
+    const MISSING_TWO: &str = "MissingScreenReaderFontTwo";
+    let sub_two = h.state_mut().font_dialog_warning(MISSING_TWO).expect("second missing font warning");
+    assert_eq!(sub_two, substitute);
+    let note_two = format!("{} {}", words.shown_as.fill(&[("family", MISSING_TWO), ("face", &sub_two)]), words.add_font.as_str());
+    h.get_by_role_and_label(Role::ComboBox, "Font:").click();
+    h.step();
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(egui::Event::Text(MISSING_TWO.into()));
+    h.step();
+    h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    let announced = live_text(&h);
+    assert!(announced.iter().any(|t| t == &note_two), "expected live announcement {note_two:?}, got {announced:?}");
 }
 
 // ---------------------------------------------------------------- Find and Replace
