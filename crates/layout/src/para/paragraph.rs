@@ -101,9 +101,13 @@ fn is_special(c: char) -> bool {
 }
 
 /// The paragraph's formatting: its style's, the table's and the list level's indents.
-fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
+fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> (ResolvedPara, bool) {
     let doc = env.doc;
     let mut rp = doc.styles.resolve_para_in(&p.props, env.table.map(|t| &t.para));
+    // Keep the paragraph base direction for character reordering. The turned frame
+    // already determines which physical edge starts the line.
+    let text_bidi = rp.bidi;
+    rp.bidi &= !env.vertical_text;
     // Before Word 2013 layout (compatibility mode 15) a row split across pages divides its cells'
     // text at any line: widow/orphan control doesn't apply in a table (measured in modes 12, 14).
     if env.table.is_some() && doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT {
@@ -128,7 +132,7 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     if doc.settings.odf.is_some() {
         odf_padding(&mut rp);
     }
-    rp
+    (rp, text_bidi)
 }
 
 /// ODF keeps a paragraph's padding on a side without a border (XSL's box model; Word drops it): the room
@@ -696,9 +700,9 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     #[cfg(test)]
     crate::test_fonts();
     let doc = env.doc;
-    let rp = paragraph_props(p, env);
+    let (rp, text_bidi) = paragraph_props(p, env);
     let res = Resolver { doc, style: p.props.style.as_deref(), table: env.table.map(|t| &t.chr) };
-    let levels = bidi_levels(&p.text, rp.bidi);
+    let levels = bidi_levels(&p.text, text_bidi);
     let b = Builder {
         env,
         styles: Vec::new(),
