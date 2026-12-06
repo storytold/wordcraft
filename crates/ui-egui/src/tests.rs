@@ -1564,6 +1564,32 @@ fn zoomed_out_pages_sit_side_by_side_and_clicks_land_on_them() {
     assert_eq!(caret.page, 3);
 }
 
+/// #9628: an explicit Vertical choice keeps pages stacked as the zoom changes.
+#[test]
+fn vertical_page_movement_keeps_zoomed_out_pages_in_one_column() {
+    let mut a = app();
+    a.run("insert.pageBreak", json!({})).unwrap();
+    a.run("view.zoom", json!({"value": 40})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|_| a);
+    h.run_steps(3);
+    assert_eq!(columns(h.state().canvas.laid_page_rects()), 2);
+
+    h.state_mut().run("view.vertical", json!({})).unwrap();
+    for percent in [40, 30] {
+        if percent == 30 {
+            h.state_mut().run("view.zoom", json!({"value": percent})).unwrap();
+        }
+        h.run_steps(3);
+        let rects = h.state().canvas.laid_page_rects();
+        assert_eq!(rects.len(), 2);
+        assert!(rects[1].top() > rects[0].bottom(), "Vertical at {percent}%: {rects:?}");
+    }
+
+    h.state_mut().run("view.sideToSide", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(columns(h.state().canvas.laid_page_rects()), 2);
+}
+
 const UNSAVED: &str = "My unsaved novel chapter";
 
 /// An app whose new document has unsaved typing.
