@@ -407,7 +407,8 @@ fn paint_preview(cx: &ContentPainterCx<'_>, rect: Rect, style: Option<&TableStyl
     cx.data_shapes([Shape::rect_filled(rect, 2.0, Color32::WHITE)]);
     cx.painter.rect_stroke(rect, 2.0, Stroke::new(cx.stroke_width(craft::ui::primitives::StrokeWidth::Thin), cx.ink()), egui::StrokeKind::Inside);
     let Some(st) = style else { return };
-    let mut shapes: Vec<Shape> = Vec::new();
+    let mut fills = Vec::new();
+    let mut shapes = Vec::new();
     let formats: Vec<PartFormat> = TablePart::ALL.iter().map(|p| st.part(*p)).collect();
     let pad_x = (rect.width() * 0.035).clamp(6.0, 14.0);
     let pad_y = (rect.height() * 0.06).clamp(4.0, 10.0);
@@ -457,7 +458,7 @@ fn paint_preview(cx: &ContentPainterCx<'_>, rect: Rect, style: Option<&TableStyl
                 }
             }
             if let Some(f) = fill {
-                shapes.push(Shape::rect_filled(cell, 0.0, rgb(f)));
+                fills.push(Shape::rect_filled(cell, 0.0, rgb(f)));
             }
             let mut edge = |from: egui::Pos2, to: egui::Pos2, e: Option<Border>| {
                 if let Some(e) = e.filter(Border::is_visible) {
@@ -497,7 +498,8 @@ fn paint_preview(cx: &ContentPainterCx<'_>, rect: Rect, style: Option<&TableStyl
             }
         }
     }
-    cx.data_shapes(shapes);
+    // A border can straddle two cells. Paint all fills before drawing those edges.
+    cx.data_shapes(fills.into_iter().chain(shapes));
 }
 
 /// A table style the form can be based on, with the parts it resolves to: a new style takes these
@@ -1180,6 +1182,7 @@ mod tests {
 
     #[test]
     fn changing_an_existing_table_style_border_replaces_its_line() {
+        use crate::dialogs::host::FormHost;
         use egui::accesskit::Role;
 
         let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
@@ -1193,11 +1196,11 @@ mod tests {
         )
         .unwrap();
         let style = current_table_style(&app).unwrap();
-        assert!(crate::dialogs::open(&mut app, "modifyTableStyle", &json!({})).is_some());
+        let dialog = crate::dialogs::open(&mut app, "modifyTableStyle", &json!({})).unwrap();
         app.ui.tab = "Insert".into();
         let mut h = harness(app);
         steps(&mut h);
-        for style in ["Dot dash", "Wave"] {
+        for (style, expected) in [("Dot dash", BorderStyle::DotDash), ("Wave", BorderStyle::Wave)] {
             h.get_by_role_and_label(Role::ComboBox, "Style:").click();
             steps(&mut h);
             h.get_by_label(style).click();
@@ -1206,6 +1209,9 @@ mod tests {
             steps(&mut h);
             h.get_by_label("Top Border").click();
             steps(&mut h);
+            let form = h.state().dialog_host.get_by_id::<FormHost<TableStyleForm>>(dialog).unwrap().form();
+            let top = form.regions[part_index(TablePart::WholeTable)].borders.top;
+            assert_eq!(top.map(|line| line.style), Some(expected), "{style} replaces the existing edge");
         }
         let preview = h.get_by_role_and_label(Role::Image, "Table style preview").rect();
         fn wave_in(shape: &Shape, preview: Rect) -> bool {
