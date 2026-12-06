@@ -93,6 +93,8 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let date = crate::cmd::now_iso();
     let mut budget = MAX_COMPARE_CELLS;
     let mut revised = revised;
+    accept_tracked_deletions(&mut s.doc);
+    accept_tracked_deletions(&mut revised);
     let mut raw_media = std::mem::take(&mut revised.media);
     let mut media_map = BTreeMap::new();
     let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes);
@@ -100,11 +102,14 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
+            strip_block_revisions(b);
             remap_block_media(b, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
-                remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+                let blk = Arc::make_mut(b);
+                strip_block_revisions(blk);
+                remap_block_media(blk, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
             }
         }
         // The revised document's text boxes get stories of their own in the result, so its
@@ -112,7 +117,9 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         s.doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
     } else {
         for b in &mut revised.body {
-            remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+            let blk = Arc::make_mut(b);
+            strip_block_revisions(blk);
+            remap_block_media(blk, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         std::mem::take(&mut revised.body)
     };
@@ -176,6 +183,448 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         "notHonoured": not_honoured,
         "characterFallback": char_fallbacks,
     }))
+}
+
+/// Whether the block immediately following `path` in the same container is a paragraph.
+fn has_next_para_in_doc(doc: &Document, story: StoryRef, path: &wordcraft_doc::Path) -> bool {
+    matches!(doc.block(story, &path.with_last(path.last().saturating_add(1))), Some(Block::Para(_)))
+}
+
+/// Returns paths of every paragraph in `story` in document order, walking nested tables
+/// iteratively to full depth (without `Document::para_paths`'s 16-level cap).
+fn story_para_paths(doc: &Document, story: StoryRef) -> Vec<wordcraft_doc::Path> {
+    let Some(root) = doc.story(story) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut stack: Vec<(Vec<u32>, &[Arc<Block>], usize)> = vec![(Vec::new(), root, 0)];
+    while let Some((prefix, blocks, idx)) = stack.last_mut() {
+        let Some(blk) = blocks.get(*idx) else {
+            stack.pop();
+            continue;
+        };
+        let cur = *idx as u32;
+        *idx += 1;
+        match &**blk {
+            Block::Para(_) => {
+                let mut path = prefix.clone();
+                path.push(cur);
+                out.push(wordcraft_doc::Path(path));
+            }
+            Block::Table(t) => {
+                let base = prefix.clone();
+                for (r, row) in t.rows.iter().enumerate().rev() {
+                    for (c, cell) in row.cells.iter().enumerate().rev() {
+                        let mut cell_prefix = base.clone();
+                        cell_prefix.push(cur);
+                        cell_prefix.push(r as u32);
+                        cell_prefix.push(c as u32);
+                        stack.push((cell_prefix, &cell.blocks, 0));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Calls `f` on every paragraph inside `blocks` (walking nested tables iteratively to full depth).
+fn for_each_para(blocks: &[Arc<Block>], mut f: impl FnMut(&Paragraph)) {
+    let mut stack: Vec<&Block> = blocks.iter().rev().map(|b| &**b).collect();
+    while let Some(blk) = stack.pop() {
+        match blk {
+            Block::Para(p) => f(p),
+            Block::Table(t) => {
+                for row in t.rows.iter().rev() {
+                    for cell in row.cells.iter().rev() {
+                        stack.extend(cell.blocks.iter().rev().map(|b| &**b));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Records note and text-box story IDs referenced by `root` (walking nested groups iteratively),
+/// skipping self-references to `own_part`.
+fn collect_object_story_refs(
+    root: &InlineObject,
+    own_part: Option<u32>,
+    notes: &mut std::collections::HashSet<u32>,
+    boxes: &mut std::collections::HashSet<u32>,
+) {
+    let mut todo = vec![root];
+    while let Some(obj) = todo.pop() {
+        match obj {
+            InlineObject::NoteRef { id, .. } if own_part != Some(*id) => {
+                notes.insert(*id);
+            }
+            InlineObject::Shape { story: Some(id), .. } if own_part != Some(*id) => {
+                boxes.insert(*id);
+            }
+            InlineObject::Group { children, .. } => {
+                for child in children {
+                    todo.push(&child.obj);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Compacts `para` in a single linear pass, removing every tracked-deleted run along with its text
+/// bytes and covered inline objects, recording any deleted note or text-box story IDs, and merging
+/// adjacent equal surviving runs. Returns `true` if any deleted run was removed.
+fn compact_deleted_runs(
+    para: &mut Paragraph,
+    own_part: Option<u32>,
+    deleted_notes: &mut std::collections::HashSet<u32>,
+    deleted_boxes: &mut std::collections::HashSet<u32>,
+) -> bool {
+    if !para.runs.iter().any(|r| r.props.del.is_some()) {
+        return false;
+    }
+    let text_len = para.text.len();
+    let had_text = text_len > 0;
+    let first_props = para.runs.iter().find(|r| r.len > 0).map(|r| r.props.clone());
+    let has_objects = !para.objects.is_empty();
+
+    let mut new_text = String::with_capacity(text_len);
+    let mut new_runs: Vec<wordcraft_doc::para::Run> = Vec::with_capacity(para.runs.len());
+    let mut new_objects: Vec<InlineObject> = Vec::with_capacity(para.objects.len());
+    let mut old_objects = std::mem::take(&mut para.objects).into_iter();
+    let old_runs = std::mem::take(&mut para.runs);
+
+    let mut pos = 0usize;
+    for run in old_runs {
+        let mut end = pos.saturating_add(run.len).min(text_len);
+        while end < text_len && !para.text.is_char_boundary(end) {
+            end += 1;
+        }
+        if end <= pos {
+            continue;
+        }
+        let slice = para.text.get(pos..end).unwrap_or_default();
+        let obj_count = if has_objects { slice.chars().filter(|&c| c == OBJ).count() } else { 0 };
+        if run.props.del.is_some() {
+            for _ in 0..obj_count {
+                if let Some(obj) = old_objects.next() {
+                    collect_object_story_refs(&obj, own_part, deleted_notes, deleted_boxes);
+                }
+            }
+        } else {
+            new_text.push_str(slice);
+            for _ in 0..obj_count {
+                if let Some(obj) = old_objects.next() {
+                    new_objects.push(obj);
+                }
+            }
+            let len = end - pos;
+            match new_runs.last_mut() {
+                Some(last) if last.props == run.props => last.len += len,
+                _ => new_runs.push(wordcraft_doc::para::Run { len, props: run.props }),
+            }
+        }
+        pos = end;
+    }
+    if pos < text_len {
+        let slice = para.text.get(pos..text_len).unwrap_or_default();
+        let obj_count = if has_objects { slice.chars().filter(|&c| c == OBJ).count() } else { 0 };
+        new_text.push_str(slice);
+        for _ in 0..obj_count {
+            if let Some(obj) = old_objects.next() {
+                new_objects.push(obj);
+            }
+        }
+        let tail_len = text_len - pos;
+        match new_runs.last_mut() {
+            Some(last) => last.len += tail_len,
+            None => new_runs.push(wordcraft_doc::para::Run { len: tail_len, props: para.mark.clone() }),
+        }
+    }
+    new_objects.extend(old_objects);
+
+    if had_text && new_text.is_empty() {
+        let revisions = (para.mark.ins, para.mark.del, para.mark.fmt_change.clone());
+        let mut mark = first_props.unwrap_or_else(|| para.mark.clone());
+        (mark.ins, mark.del, mark.fmt_change) = revisions;
+        para.mark = mark;
+    }
+    para.text = new_text;
+    para.runs = new_runs;
+    para.objects = new_objects;
+    para.touch();
+    true
+}
+
+/// Accepts pre-existing tracked deletions in a single paragraph: compacts deleted runs in one pass
+/// (recording any deleted `NoteRef` or `TextBox` story IDs) and collapses a deleted paragraph mark
+/// with the same semantics as `review.acceptAll`.
+fn accept_para_deletions(
+    doc: &mut Document,
+    story: StoryRef,
+    path: &wordcraft_doc::Path,
+    deleted_notes: &mut std::collections::HashSet<u32>,
+    deleted_boxes: &mut std::collections::HashSet<u32>,
+) {
+    let own_part = match story {
+        StoryRef::Part(id) => Some(id),
+        StoryRef::Body => None,
+    };
+    let (has_del_runs, mark_del) = {
+        let Some(p) = doc.para(story, path) else { return };
+        (p.runs.iter().any(|r| r.props.del.is_some()), p.mark.del.is_some())
+    };
+    if !has_del_runs && !mark_del {
+        return;
+    }
+    if has_del_runs && let Ok(para) = doc.para_mut(story, path) {
+        compact_deleted_runs(para, own_part, deleted_notes, deleted_boxes);
+    }
+    if !mark_del {
+        return;
+    }
+    let has_next = has_next_para_in_doc(doc, story, path);
+    let (is_empty, has_section) = doc.para(story, path).map(|p| (p.is_empty(), p.section.is_some())).unwrap_or((false, false));
+    if has_next {
+        if story == StoryRef::Body && path.0.len() == 1 && is_empty && has_section {
+            doc.remove_section_break(path.last());
+        }
+        let removable_empty = doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none());
+        if removable_empty {
+            if doc.remove_block(story, path).is_ok() {
+                return;
+            }
+        } else {
+            let next = path.with_last(path.last().saturating_add(1));
+            let len = doc.para(story, path).map(|p| p.len()).unwrap_or(0);
+            let next_revs = doc.para(story, &next).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
+            if doc
+                .delete_range(&wordcraft_doc::Pos { story, path: path.clone(), off: len }, &wordcraft_doc::Pos { story, path: next, off: 0 })
+                .is_ok()
+            {
+                if let Ok(p) = doc.para_mut(story, path) {
+                    (p.mark.ins, p.mark.del) = next_revs;
+                    p.touch();
+                }
+                return;
+            }
+        }
+    }
+    if let Ok(para) = doc.para_mut(story, path) {
+        para.mark.del = None;
+        para.touch();
+    }
+}
+
+/// Whether `b` (or any nested table cell within it) contains a tracked-deleted run or paragraph mark.
+fn block_has_deletions(b: &Block) -> bool {
+    let mut stack = vec![b];
+    while let Some(blk) = stack.pop() {
+        match blk {
+            Block::Para(p) => {
+                if p.mark.del.is_some() || p.runs.iter().any(|r| r.props.del.is_some()) {
+                    return true;
+                }
+            }
+            Block::Table(t) => {
+                for cell in t.rows.iter().flat_map(|r| r.cells.iter()) {
+                    stack.extend(cell.blocks.iter().map(|x| &**x));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Accepts tracked deletions in loose block lists outside stories (such as note separators).
+fn accept_loose_block_deletions(
+    blocks: &mut wordcraft_doc::Blocks,
+    deleted_notes: &mut std::collections::HashSet<u32>,
+    deleted_boxes: &mut std::collections::HashSet<u32>,
+) {
+    for b in blocks.iter_mut() {
+        if !block_has_deletions(b) {
+            continue;
+        }
+        let mut stack = vec![Arc::make_mut(b)];
+        while let Some(blk) = stack.pop() {
+            match blk {
+                Block::Para(p) => {
+                    let compacted = compact_deleted_runs(p, None, deleted_notes, deleted_boxes);
+                    if p.mark.del.take().is_some() && !compacted {
+                        p.touch();
+                    }
+                }
+                Block::Table(t) => {
+                    for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+                        stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects all outgoing note and text-box story IDs referenced by `story` (inline anchors and
+/// any text-box `body.next` chain link).
+fn collect_story_refs(
+    doc: &Document,
+    story: StoryRef,
+    found_notes: &mut std::collections::HashSet<u32>,
+    found_boxes: &mut std::collections::HashSet<u32>,
+) {
+    let own_part = match story {
+        StoryRef::Part(id) => Some(id),
+        StoryRef::Body => None,
+    };
+    let Some(blocks) = doc.story(story) else { return };
+    for_each_para(blocks, |p| {
+        for o in &p.objects {
+            collect_object_story_refs(o, own_part, found_notes, found_boxes);
+        }
+    });
+    if let Some(part_id) = own_part
+        && let Some(next_id) = doc.parts.get(&part_id).and_then(|p| p.body.next)
+        && next_id != part_id
+    {
+        found_boxes.insert(next_id);
+    }
+}
+
+/// Removes note and text-box parts whose reference paths were severed by tracked deletions when no
+/// surviving root can still reach them, while preserving shared parts and unrelated previously
+/// unreferenced parts.
+fn prune_deleted_story_parts(doc: &mut Document, deleted_notes: std::collections::HashSet<u32>, deleted_boxes: std::collections::HashSet<u32>) {
+    if deleted_notes.is_empty() && deleted_boxes.is_empty() {
+        return;
+    }
+    let is_note = |doc: &Document, id: u32| {
+        doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Footnote | wordcraft_doc::PartKind::Endnote))
+    };
+    let is_box = |doc: &Document, id: u32| doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox);
+
+    // 1. Expand candidate notes/boxes transitively through removed story anchors and text-box
+    //    chain links (e.g. a deleted text box holding a footnote reference, nested text box, or
+    //    `body.next` chain target).
+    let mut candidate_notes: std::collections::HashSet<u32> = deleted_notes.into_iter().filter(|&id| is_note(doc, id)).collect();
+    let mut candidate_boxes: std::collections::HashSet<u32> = deleted_boxes.into_iter().filter(|&id| is_box(doc, id)).collect();
+    let mut expand_queue: Vec<u32> = candidate_notes.iter().chain(candidate_boxes.iter()).copied().collect();
+    while let Some(part_id) = expand_queue.pop() {
+        let mut found_notes = std::collections::HashSet::new();
+        let mut found_boxes = std::collections::HashSet::new();
+        collect_story_refs(doc, StoryRef::Part(part_id), &mut found_notes, &mut found_boxes);
+        for nid in found_notes {
+            if is_note(doc, nid) && candidate_notes.insert(nid) {
+                expand_queue.push(nid);
+            }
+        }
+        for bid in found_boxes {
+            if is_box(doc, bid) && candidate_boxes.insert(bid) {
+                expand_queue.push(bid);
+            }
+        }
+    }
+    if candidate_notes.is_empty() && candidate_boxes.is_empty() {
+        return;
+    }
+
+    // 2. Compute all parts reachable from surviving roots (Body, Headers, Footers, Comments,
+    //    note separators, and non-candidate notes and text boxes).
+    let mut reachable: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut bfs_stories: Vec<StoryRef> = vec![StoryRef::Body];
+    for (&id, part) in &doc.parts {
+        let is_root = match part.kind {
+            wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer | wordcraft_doc::PartKind::Comment => true,
+            wordcraft_doc::PartKind::Footnote | wordcraft_doc::PartKind::Endnote => !candidate_notes.contains(&id),
+            wordcraft_doc::PartKind::TextBox => !candidate_boxes.contains(&id),
+        };
+        if is_root {
+            reachable.insert(id);
+            bfs_stories.push(StoryRef::Part(id));
+        }
+    }
+    let mut seed_notes = std::collections::HashSet::new();
+    let mut seed_boxes = std::collections::HashSet::new();
+    for sep in [&doc.footnote_separators, &doc.endnote_separators] {
+        for blocks in [&sep.separator, &sep.continuation_separator, &sep.continuation_notice].into_iter().flatten() {
+            for_each_para(blocks, |p| {
+                for o in &p.objects {
+                    collect_object_story_refs(o, None, &mut seed_notes, &mut seed_boxes);
+                }
+            });
+        }
+    }
+    for nid in seed_notes {
+        if is_note(doc, nid) && reachable.insert(nid) {
+            bfs_stories.push(StoryRef::Part(nid));
+        }
+    }
+    for bid in seed_boxes {
+        if is_box(doc, bid) && reachable.insert(bid) {
+            bfs_stories.push(StoryRef::Part(bid));
+        }
+    }
+
+    let mut head = 0usize;
+    while let Some(story) = bfs_stories.get(head).copied() {
+        head += 1;
+        let mut found_notes = std::collections::HashSet::new();
+        let mut found_boxes = std::collections::HashSet::new();
+        collect_story_refs(doc, story, &mut found_notes, &mut found_boxes);
+        for nid in found_notes {
+            if is_note(doc, nid) && reachable.insert(nid) {
+                bfs_stories.push(StoryRef::Part(nid));
+            }
+        }
+        for bid in found_boxes {
+            if is_box(doc, bid) && reachable.insert(bid) {
+                bfs_stories.push(StoryRef::Part(bid));
+            }
+        }
+    }
+
+    // 3. Drop unreachable candidate notes and text boxes, clearing dangling text-box chain links.
+    for id in candidate_notes {
+        if !reachable.contains(&id) {
+            doc.parts.remove(&id);
+        }
+    }
+    let mut removed_box = false;
+    for id in candidate_boxes {
+        if !reachable.contains(&id) && doc.parts.remove(&id).is_some() {
+            removed_box = true;
+        }
+    }
+    if removed_box {
+        let live_ids: std::collections::HashSet<u32> = doc.parts.keys().copied().collect();
+        for part in doc.parts.values_mut() {
+            if part.body.next.is_some_and(|n| !live_ids.contains(&n)) {
+                part.body.next = None;
+            }
+        }
+    }
+}
+
+/// Accepts all pre-existing tracked deletions across every story and note separator in `doc`,
+/// leaving pre-existing insertions, formatting revisions, and `doc.revisions` indices intact.
+///
+/// Word evaluates Compare against deletion-accepted input text so deleted runs never re-enter
+/// the comparison output as live text or spurious insertions/deletions.
+fn accept_tracked_deletions(doc: &mut Document) {
+    let mut deleted_notes = std::collections::HashSet::new();
+    let mut deleted_boxes = std::collections::HashSet::new();
+    let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
+    for story in stories {
+        for path in story_para_paths(doc, story).into_iter().rev() {
+            accept_para_deletions(doc, story, &path, &mut deleted_notes, &mut deleted_boxes);
+        }
+    }
+    for sep in [&mut doc.footnote_separators, &mut doc.endnote_separators] {
+        for blocks in [&mut sep.separator, &mut sep.continuation_separator, &mut sep.continuation_notice].into_iter().flatten() {
+            accept_loose_block_deletions(blocks, &mut deleted_notes, &mut deleted_boxes);
+        }
+    }
+    prune_deleted_story_parts(doc, deleted_notes, deleted_boxes);
+    doc.ensure_nonempty();
 }
 
 /// Paired, inserted, and deleted footnote/endnote IDs resolved by [`prepare_notes`].
@@ -260,14 +709,158 @@ fn diff_notes(
     }
     for &new_id in &notes.inserted {
         if let Some(part) = doc.parts.get_mut(&new_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins), &|_| {}))).collect();
+            part.blocks = part
+                .blocks
+                .iter()
+                .map(|b| {
+                    Arc::new(mark_block(b, &|c| {
+                        c.del = None;
+                        c.ins = Some(ctx.ins);
+                    }))
+                })
+                .collect();
         }
     }
     for &orig_id in &notes.deleted {
         if let Some(part) = doc.parts.get_mut(&orig_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del), &|_| {}))).collect();
+            part.blocks = part
+                .blocks
+                .iter()
+                .map(|b| {
+                    Arc::new(mark_block(b, &|c| {
+                        c.ins = None;
+                        c.del = Some(ctx.del);
+                    }))
+                })
+                .collect();
         }
     }
+}
+
+/// Clears text insertion/deletion revision indices from a paragraph's runs and paragraph mark,
+/// normalizing runs if any index was cleared. Used on equal-block paths where revised runs are
+/// cloned without going through `word_diff`, so foreign `ins`/`del` indices never collide with
+/// the destination revision table or cause `review.rejectAll` to erase unchanged text.
+fn strip_para_text_revisions(p: &mut Paragraph) {
+    let mut changed = false;
+    for r in &mut p.runs {
+        changed |= r.props.ins.take().is_some();
+        changed |= r.props.del.take().is_some();
+    }
+    changed |= p.mark.ins.take().is_some();
+    changed |= p.mark.del.take().is_some();
+    if changed {
+        p.normalize();
+        p.touch();
+    }
+}
+
+/// Whether `b` (or any nested table cell within it) carries any `ins` or `del` revision index.
+fn block_has_text_revisions(b: &Block) -> bool {
+    let mut stack = vec![b];
+    while let Some(blk) = stack.pop() {
+        match blk {
+            Block::Para(p) => {
+                if p.mark.ins.is_some() || p.mark.del.is_some() || p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some()) {
+                    return true;
+                }
+            }
+            Block::Table(t) => {
+                for cell in t.rows.iter().flat_map(|r| r.cells.iter()) {
+                    stack.extend(cell.blocks.iter().map(|x| &**x));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Clears text insertion/deletion revision indices from every paragraph in `b` (including nested
+/// tables iteratively to full depth).
+fn strip_block_text_revisions(b: &mut Block) {
+    let mut stack = vec![b];
+    while let Some(blk) = stack.pop() {
+        match blk {
+            Block::Para(p) => strip_para_text_revisions(p),
+            Block::Table(t) => {
+                for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+                    stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
+                }
+            }
+        }
+    }
+}
+
+/// Returns `b` with any `ins`/`del` revision indices cleared, avoiding a deep clone when none exist.
+fn strip_arc_block_text_revisions(b: &Arc<Block>) -> Arc<Block> {
+    if !block_has_text_revisions(b) {
+        return b.clone();
+    }
+    let mut blk = (**b).clone();
+    strip_block_text_revisions(&mut blk);
+    Arc::new(blk)
+}
+
+/// Clears all tracked revision metadata (text and formatting) from `p` while preserving its
+/// current visible formatting, normalizing runs if any revision metadata was cleared.
+fn strip_para_revisions(p: &mut Paragraph) {
+    let mut changed = false;
+    for r in &mut p.runs {
+        changed |= r.props.ins.take().is_some();
+        changed |= r.props.del.take().is_some();
+        changed |= r.props.fmt_change.take().is_some();
+    }
+    changed |= p.mark.ins.take().is_some();
+    changed |= p.mark.del.take().is_some();
+    changed |= p.mark.fmt_change.take().is_some();
+    changed |= p.props.fmt_change.take().is_some();
+    changed |= p.props.num_change.take().is_some();
+    if let Some(sect) = p.section.as_deref_mut() {
+        changed |= sect.fmt_change.take().is_some();
+    }
+    if changed {
+        p.normalize();
+        p.touch();
+    }
+}
+
+/// Whether `b` (or any nested table cell within it) carries any tracked revision metadata
+/// (text insertions/deletions or formatting/numbering/section/table/row/cell change records).
+fn block_has_revisions(b: &Block) -> bool {
+    let mut stack = vec![b];
+    while let Some(blk) = stack.pop() {
+        match blk {
+            Block::Para(p) => {
+                if p.mark.ins.is_some()
+                    || p.mark.del.is_some()
+                    || p.mark.fmt_change.is_some()
+                    || p.props.fmt_change.is_some()
+                    || p.props.num_change.is_some()
+                    || p.section.as_ref().is_some_and(|s| s.fmt_change.is_some())
+                    || p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some() || r.props.fmt_change.is_some())
+                {
+                    return true;
+                }
+            }
+            Block::Table(t) => {
+                if t.props.fmt_change.is_some() {
+                    return true;
+                }
+                for row in &t.rows {
+                    if row.props.fmt_change.is_some() || row.props.exceptions.as_ref().is_some_and(|ex| ex.fmt_change.is_some()) {
+                        return true;
+                    }
+                    for cell in &row.cells {
+                        if cell.props.fmt_change.is_some() {
+                            return true;
+                        }
+                        stack.extend(cell.blocks.iter().map(|x| &**x));
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Clears tracked revision metadata from a block tree so foreign revision indices from `revised`
@@ -276,32 +869,7 @@ fn strip_block_revisions(b: &mut Block) {
     let mut stack = vec![b];
     while let Some(block) = stack.pop() {
         match block {
-            Block::Para(p) => {
-                let mut changed = false;
-                for r in &mut p.runs {
-                    if r.props.ins.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.del.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.fmt_change.take().is_some() {
-                        changed = true;
-                    }
-                }
-                changed |= p.mark.ins.take().is_some();
-                changed |= p.mark.del.take().is_some();
-                changed |= p.mark.fmt_change.take().is_some();
-                changed |= p.props.fmt_change.take().is_some();
-                changed |= p.props.num_change.take().is_some();
-                if let Some(sect) = p.section.as_deref_mut() {
-                    changed |= sect.fmt_change.take().is_some();
-                }
-                if changed {
-                    p.normalize();
-                    p.touch();
-                }
-            }
+            Block::Para(p) => strip_para_revisions(p),
             Block::Table(t) => {
                 t.props.fmt_change = None;
                 for row in &mut t.rows {
@@ -317,6 +885,16 @@ fn strip_block_revisions(b: &mut Block) {
             }
         }
     }
+}
+
+/// Returns `b` with all tracked revision metadata cleared, avoiding a deep clone when none exist.
+fn strip_arc_block_revisions(b: &Arc<Block>) -> Arc<Block> {
+    if !block_has_revisions(b) {
+        return b.clone();
+    }
+    let mut blk = (**b).clone();
+    strip_block_revisions(&mut blk);
+    Arc::new(blk)
 }
 
 /// Pushes every text box story ID referenced inside `blocks` (walking nested tables).
@@ -413,19 +991,26 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
-                        if ctx.opts.formatting && pa.text == pb.text {
-                            let before = doc.revisions.len();
-                            crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                            if doc.revisions.len() > before || p != *pb {
+                        strip_para_revisions(&mut p);
+                        if ctx.opts.formatting && pa.text == p.text {
+                            if crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date) {
                                 ctx.changes = ctx.changes.saturating_add(1);
+                            }
+                            if let (Some(sb), Some(sa)) = (pa.section.as_deref(), p.section.as_deref_mut())
+                                && let Some(ch) = preserve_base_fmt(sb, sa, strip_section_props, |s| &s.fmt_change)
+                            {
+                                sa.fmt_change = Some(ch);
+                                p.touch();
                             }
                         }
                         out.push(para_block(p));
                     }
                 } else if let (Some(Block::Table(ta)), Some(Block::Table(tb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
-                } else if let Some(x) = b.or(a) {
-                    out.push(x.clone());
+                } else if let Some(x) = b {
+                    out.push(strip_arc_block_revisions(x));
+                } else if let Some(x) = a {
+                    out.push(strip_arc_block_text_revisions(x));
                 }
                 i += 1;
                 j += 1;
@@ -443,18 +1028,19 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
                         _ => {
                             if let Some(x) = a {
-                                out.push(Arc::new(mark_block(
-                                    x,
-                                    &|c| {
-                                        // An existing deletion is another author's: keep their revision
-                                        // stamp instead of re-attributing the paragraph to this compare.
-                                        c.del.get_or_insert(ctx.del);
-                                    },
-                                    &|_| {},
-                                )));
+                                out.push(Arc::new(mark_block(x, &|c| {
+                                    c.ins = None;
+                                    c.del = Some(ctx.del);
+                                })));
                             }
                             if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins), &|c| c.del = None)));
+                                let mut blk = (**x).clone();
+                                strip_block_revisions(&mut blk);
+                                mark_block_mut(&mut blk, &|c| {
+                                    c.del = None;
+                                    c.ins = Some(ctx.ins);
+                                });
+                                out.push(Arc::new(blk));
                             }
                         }
                     }
@@ -1315,7 +1901,8 @@ fn remap_note_refs(b: &Block, map: &std::collections::HashMap<u32, u32>, depth: 
 }
 
 /// Emit a matched (`Op::Same`) table pair into `out`. Layout-only or media-identical matches keep
-/// the revised table as on `main`; tables with media differences are diffed cell by cell when
+/// the revised table as on `main` while preserving destination-side base `fmt_change` records
+/// wherever visible properties match; tables with media differences are diffed cell by cell when
 /// compatible and within [`wordcraft_doc::table::MAX_TABLE_DEPTH`], or otherwise preserve the
 /// original table and its media and record a `"tables"` fallback in `notHonoured` without
 /// emitting duplicate table shells.
@@ -1328,16 +1915,292 @@ fn diff_matched_table(
     out: &mut Vec<Arc<Block>>,
 ) {
     if ta == tb || table_media_keys(ta) == table_media_keys(tb) {
-        if let Some(x) = b.or(a) {
-            out.push(x.clone());
+        if let Some(x) = b {
+            let mut blk = strip_arc_block_revisions(x);
+            if ctx.opts.formatting
+                && table_has_fmt_changes(ta)
+                && let Block::Table(t) = Arc::make_mut(&mut blk)
+            {
+                preserve_base_table_fmt_changes(ta, t);
+            }
+            out.push(blk);
+        } else if let Some(x) = a {
+            out.push(strip_arc_block_text_revisions(x));
         }
     } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx) {
         out.push(Arc::new(Block::Table(diff_table(doc, ta, tb, ctx, depth))));
     } else {
-        if let Some(x) = a.or(b) {
-            out.push(x.clone());
+        if let Some(x) = a {
+            out.push(strip_arc_block_text_revisions(x));
+        } else if let Some(x) = b {
+            out.push(strip_arc_block_revisions(x));
         }
         *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
+    }
+}
+
+/// Whether `p` carries any formatting revision record (`fmt_change`).
+fn para_has_fmt_changes(p: &Paragraph) -> bool {
+    p.mark.fmt_change.is_some()
+        || p.props.fmt_change.is_some()
+        || p.section.as_ref().is_some_and(|s| s.fmt_change.is_some())
+        || p.runs.iter().any(|r| r.props.fmt_change.is_some())
+}
+
+/// Whether `t` (or any nested table or paragraph inside it) carries any formatting revision record.
+fn table_has_fmt_changes(t: &wordcraft_doc::table::Table) -> bool {
+    let mut stack = vec![t];
+    while let Some(tbl) = stack.pop() {
+        if tbl.props.fmt_change.is_some() {
+            return true;
+        }
+        for row in &tbl.rows {
+            if row.props.fmt_change.is_some() || row.props.exceptions.as_ref().is_some_and(|ex| ex.fmt_change.is_some()) {
+                return true;
+            }
+            for cell in &row.cells {
+                if cell.props.fmt_change.is_some() {
+                    return true;
+                }
+                for blk in &cell.blocks {
+                    match &**blk {
+                        Block::Para(p) if para_has_fmt_changes(p) => return true,
+                        Block::Table(nested) => stack.push(nested),
+                        Block::Para(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Strip revision bookkeeping and content-only header/footer slots from section properties for
+/// formatting comparison (mirroring `fmt_revisions::strip_section`).
+fn strip_section_props(s: &wordcraft_doc::section::SectionProps) -> wordcraft_doc::section::SectionProps {
+    wordcraft_doc::section::SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
+}
+
+/// Returns `base`'s `fmt_change` (preserving its destination revision index) when `out` has no
+/// `fmt_change` and both sides have identical visible formatting after `strip`, mirroring the
+/// equal-formatting branch of `fmt_revisions::Recorder::change_values`.
+fn preserve_base_fmt<T: Clone + PartialEq>(
+    base: &T,
+    out: &T,
+    strip: fn(&T) -> T,
+    get: fn(&T) -> &Option<Box<wordcraft_doc::props::PropChange<T>>>,
+) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
+    let had = get(base).as_ref()?;
+    (get(out).is_none() && strip(base) == strip(out)).then(|| had.clone())
+}
+
+/// Appends `len` bytes with `props` to `runs`, extending the last run when its properties match.
+fn push_run_segment(runs: &mut Vec<wordcraft_doc::para::Run>, len: usize, props: &CharProps) {
+    if let Some(last) = runs.last_mut()
+        && last.props == *props
+    {
+        last.len = last.len.saturating_add(len);
+    } else {
+        runs.push(wordcraft_doc::para::Run { len, props: props.clone() });
+    }
+}
+
+/// Walks `base.runs` and `out.runs` in one pass, returning a complete run list for `out` with
+/// matching base `fmt_change` records applied (or `None` if no segment matched).
+fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Vec<wordcraft_doc::para::Run>> {
+    if base.runs.is_empty() || out.runs.is_empty() {
+        return None;
+    }
+    let mut new_runs = Vec::with_capacity(out.runs.len());
+    let mut changed = false;
+    let mut bi = 0usize;
+    let mut bx_start = 0usize;
+    let mut y_start = 0usize;
+    for out_run in &out.runs {
+        let y_end = y_start.saturating_add(out_run.len);
+        let mut cursor = y_start;
+        while let Some(base_run) = base.runs.get(bi) {
+            let bx_end = bx_start.saturating_add(base_run.len);
+            if bx_end <= cursor {
+                bx_start = bx_end;
+                bi += 1;
+                continue;
+            }
+            if bx_start >= y_end {
+                break;
+            }
+            let seg_end = bx_end.min(y_end);
+            let seg_len = seg_end - cursor;
+            if seg_len > 0 {
+                let want = (seg_end <= out.text.len() && out.text.is_char_boundary(cursor) && out.text.is_char_boundary(seg_end))
+                    .then(|| preserve_base_fmt(&base_run.props, &out_run.props, CharProps::formatting, |c| &c.fmt_change))
+                    .flatten();
+                if let Some(want) = want {
+                    let mut props = out_run.props.clone();
+                    props.fmt_change = Some(want);
+                    changed = true;
+                    new_runs.push(wordcraft_doc::para::Run { len: seg_len, props });
+                } else {
+                    push_run_segment(&mut new_runs, seg_len, &out_run.props);
+                }
+                cursor = seg_end;
+            }
+            if bx_end <= y_end {
+                bx_start = bx_end;
+                bi += 1;
+            } else {
+                break;
+            }
+        }
+        if cursor < y_end {
+            push_run_segment(&mut new_runs, y_end - cursor, &out_run.props);
+        }
+        y_start = y_end;
+    }
+    changed.then_some(new_runs)
+}
+
+/// Preserves base-side formatting revision records on `out` (same text as `base`) at run,
+/// paragraph-mark, paragraph, and section levels wherever visible properties match.
+fn preserve_base_para_fmt_changes(base: &Paragraph, out: &mut Paragraph) {
+    let runs = preserve_base_run_fmt_changes(base, out);
+    let mark = preserve_base_fmt(&base.mark, &out.mark, CharProps::formatting, |c| &c.fmt_change);
+    let props = preserve_base_fmt(&base.props, &out.props, wordcraft_doc::props::ParaProps::formatting, |p| &p.fmt_change);
+    let section = match (base.section.as_deref(), out.section.as_deref()) {
+        (Some(sb), Some(sa)) => preserve_base_fmt(sb, sa, strip_section_props, |s| &s.fmt_change),
+        _ => None,
+    };
+    if runs.is_none() && mark.is_none() && props.is_none() && section.is_none() {
+        return;
+    }
+    if let Some(runs) = runs {
+        out.runs = runs;
+    }
+    if let Some(m) = mark {
+        out.mark.fmt_change = Some(m);
+    }
+    if let Some(p) = props {
+        out.props.fmt_change = Some(p);
+    }
+    if let Some(s) = section
+        && let Some(sa) = out.section.as_deref_mut()
+    {
+        sa.fmt_change = Some(s);
+    }
+    out.normalize();
+    out.touch();
+}
+
+/// Whether two tables have the same structural shell (grid columns, content controls, row count)
+/// so table properties can be compared and rows paired positionally.
+fn table_shell_compatible(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::Table) -> bool {
+    a.grid == b.grid && a.controls == b.controls && a.rows.len() == b.rows.len()
+}
+
+/// Whether two table rows have the same structural layout (content controls, leading/trailing grid
+/// skips, cell count) so row properties can be compared and cells paired positionally.
+fn row_shell_compatible(a: &wordcraft_doc::table::Row, b: &wordcraft_doc::table::Row) -> bool {
+    a.controls == b.controls
+        && a.props.grid_before == b.props.grid_before
+        && a.props.grid_after == b.props.grid_after
+        && a.cells.len() == b.cells.len()
+}
+
+/// Precomputes, for every `(row, cell)` in `table`, the number of immediately following rows
+/// continuing a vertical merge at that cell's `[grid_col..grid_col+span)` in one bottom-up pass.
+fn vmerge_continue_counts(table: &wordcraft_doc::table::Table) -> Vec<Vec<usize>> {
+    let mut counts = vec![Vec::new(); table.rows.len()];
+    let mut next_continuing: Vec<(usize, usize, usize)> = Vec::new();
+    let mut curr_continuing: Vec<(usize, usize, usize)> = Vec::new();
+    for (row, row_counts) in table.rows.iter().zip(&mut counts).rev() {
+        row_counts.reserve(row.cells.len());
+        curr_continuing.clear();
+        let mut next_idx = 0usize;
+        let mut col = row.first_grid();
+        for cell in &row.cells {
+            let span = cell.span();
+            while next_continuing.get(next_idx).is_some_and(|&(ncol, _, _)| ncol < col) {
+                next_idx += 1;
+            }
+            let below = match next_continuing.get(next_idx) {
+                Some(&(ncol, nspan, ncount)) if ncol == col && nspan == span => ncount,
+                _ => 0,
+            };
+            row_counts.push(below);
+            if cell.props.vmerge == wordcraft_doc::props::VMerge::Continue {
+                curr_continuing.push((col, span, below.saturating_add(1)));
+            }
+            col = col.saturating_add(span);
+        }
+        std::mem::swap(&mut next_continuing, &mut curr_continuing);
+    }
+    counts
+}
+
+/// Preserves destination-side base `fmt_change` records on a media-identical matched table `out`
+/// wherever structure and visible properties match `base`, across table, row (including row
+/// exceptions), cell, paragraph, paragraph-mark, run, and nested-table levels.
+fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut wordcraft_doc::table::Table) {
+    let mut stack = vec![(base, out)];
+    while let Some((ta, tb)) = stack.pop() {
+        if !table_shell_compatible(ta, tb) {
+            continue;
+        }
+        if let Some(ch) = preserve_base_fmt(&ta.props, &tb.props, strip_table_props, |t| &t.fmt_change) {
+            tb.props.fmt_change = Some(ch);
+        }
+        let vmerge_a = vmerge_continue_counts(ta);
+        let vmerge_b = vmerge_continue_counts(tb);
+        for ((ra, rb), (va, vb)) in ta.rows.iter().zip(&mut tb.rows).zip(vmerge_a.iter().zip(&vmerge_b)) {
+            if !row_shell_compatible(ra, rb) {
+                continue;
+            }
+            if let Some(ch) = preserve_base_fmt(&ra.props, &rb.props, strip_row_props, |r| &r.fmt_change) {
+                rb.props.fmt_change = Some(ch);
+            }
+            if let (Some(ea), Some(eb)) = (ra.props.exceptions.as_deref(), rb.props.exceptions.as_deref_mut())
+                && let Some(ch) = preserve_base_fmt(ea, eb, strip_table_props, |t| &t.fmt_change)
+            {
+                eb.fmt_change = Some(ch);
+            }
+            let (mut col_a, mut col_b) = (ra.first_grid(), rb.first_grid());
+            for ((ca, cb), (&cont_a, &cont_b)) in ra.cells.iter().zip(&mut rb.cells).zip(va.iter().zip(vb)) {
+                let (span_a, span_b) = (ca.span(), cb.span());
+                let cell_compat = col_a == col_b
+                    && ca.controls == cb.controls
+                    && span_a == span_b
+                    && ca.props.vmerge == cb.props.vmerge
+                    && (ca.props.vmerge == wordcraft_doc::props::VMerge::None || cont_a == cont_b);
+                col_a = col_a.saturating_add(span_a);
+                col_b = col_b.saturating_add(span_b);
+                if !cell_compat {
+                    continue;
+                }
+                if let Some(ch) = preserve_base_fmt(&ca.props, &cb.props, strip_cell_props, |c| &c.fmt_change) {
+                    cb.props.fmt_change = Some(ch);
+                }
+                if ca.blocks.len() != cb.blocks.len() {
+                    continue;
+                }
+                for (ba, bb) in ca.blocks.iter().zip(&mut cb.blocks) {
+                    match (&**ba, &**bb) {
+                        (Block::Para(pa), Block::Para(pb)) if pa.text == pb.text && para_has_fmt_changes(pa) => {
+                            if let Block::Para(pb) = Arc::make_mut(bb) {
+                                preserve_base_para_fmt_changes(pa, pb);
+                            }
+                        }
+                        (Block::Table(nested_a), Block::Table(nested_b))
+                            if table_has_fmt_changes(nested_a) && table_shell_compatible(nested_a, nested_b) =>
+                        {
+                            if let Block::Table(nested_b) = Arc::make_mut(bb) {
+                                stack.push((nested_a, nested_b));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1436,6 +2299,12 @@ fn diff_table(
                 cb.blocks = diff_blocks(doc, &ca.blocks, &cb.blocks, ctx, depth + 1);
                 if cb.blocks.is_empty() {
                     cb.blocks.push(para_block(Paragraph::new()));
+                }
+            } else {
+                for blk in &mut cb.blocks {
+                    if block_has_revisions(blk) {
+                        strip_block_revisions(Arc::make_mut(blk));
+                    }
                 }
             }
         }
@@ -1621,6 +2490,27 @@ fn block_text(b: &Block, depth: usize) -> String {
     }
 }
 
+/// Updates all text runs and paragraph marks across all nested table cells in `b` iteratively,
+/// without recursion or depth truncation.
+fn mark_block_mut(b: &mut Block, f: &dyn Fn(&mut CharProps)) {
+    let mut todo = vec![b];
+    while let Some(blk) = todo.pop() {
+        match blk {
+            Block::Para(p) => {
+                let len = p.len();
+                let _ = p.format(0, len, f);
+                f(&mut p.mark);
+                p.touch();
+            }
+            Block::Table(t) => {
+                for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+                    todo.extend(c.blocks.iter_mut().map(Arc::make_mut));
+                }
+            }
+        }
+    }
+}
+
 /// A copy of the block with every run (in tables, every cell's) changed by `f`, and a paragraph's
 /// mark along with them, so a whole inserted or deleted paragraph carries the revision even when
 /// the paragraph is empty (`format` returns early for a length-0 range). Walks nested tables
@@ -1631,31 +2521,9 @@ fn block_text(b: &Block, depth: usize) -> String {
 /// where the paragraph carries a section break or is the container's only paragraph. A
 /// non-terminal section-carrying paragraph is removed whole too: `resolve_para` removes the
 /// section break first (#5734, issue #5667), so the following paragraph keeps its own properties.
-///
-/// `mark` additionally updates each paragraph mark. A whole inserted block keeps only the
-/// compare's insertion on its mark: a `del` the revised document's mark already carried (a pending
-/// deletion by another author) must not survive next to the compare's `ins` — on accept the
-/// deletion branch would resolve the inserted paragraph away (#6899). Run-level revisions of the
-/// source block are left alone.
-fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps), mark: &dyn Fn(&mut CharProps)) -> Block {
+fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
     let mut out = b.clone();
-    let mut todo = vec![&mut out];
-    while let Some(blk) = todo.pop() {
-        match blk {
-            Block::Para(p) => {
-                let len = p.len();
-                let _ = p.format(0, len, f);
-                f(&mut p.mark);
-                mark(&mut p.mark);
-                p.touch();
-            }
-            Block::Table(t) => {
-                for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
-                    todo.extend(c.blocks.iter_mut().map(Arc::make_mut));
-                }
-            }
-        }
-    }
+    mark_block_mut(&mut out, f);
     out
 }
 

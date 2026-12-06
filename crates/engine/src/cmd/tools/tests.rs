@@ -1,6 +1,7 @@
 use super::*;
 
 mod compare_stage0;
+mod compare_tracked_deletions;
 
 #[test]
 fn compare_marks_changes() {
@@ -149,10 +150,12 @@ fn compare_marks_an_empty_paragraphs_mark() {
 }
 
 #[test]
-fn compare_keeps_another_authors_deletion_stamp() {
-    // A paragraph the original already carries as a tracked deletion by another author: Compare
-    // must keep that author's revision on its runs and on its paragraph mark, not re-attribute
-    // the block to its own deletion revision.
+fn compare_accept_resolves_another_authors_preexisting_deletion() {
+    // Replaces #5505's `compare_keeps_another_authors_deletion_stamp` per the #8051 merge
+    // disposition: Compare accept-resolves pre-existing tracked deletions in both inputs before
+    // diffing (#5920), so a paragraph whole-marked as another author's deletion in the original
+    // is already gone when diffed against a revised document that omits it and Reject All cannot
+    // resurrect it.
     let mut doc = Document::from_text("A\nOLD\nB");
     doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
     let p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
@@ -161,13 +164,20 @@ fn compare_keeps_another_authors_deletion_stamp() {
     }
     p.mark.del = Some(0);
     let mut s = Session::new(doc);
-    s.run("review.compare", &json!({"text": "A\nB", "author": "Bob"})).unwrap();
-    assert_eq!(s.doc.body.len(), 3);
-    let mid = s.doc.body[1].as_para().unwrap();
-    assert_eq!(mid.plain_text(), "OLD");
-    assert!(mid.runs.iter().all(|r| r.props.del == Some(0)), "the runs' deletion was re-stamped: {:?}", mid.runs);
-    assert_eq!(mid.mark.del, Some(0), "the paragraph mark's deletion was re-stamped");
-    assert_eq!(s.doc.revisions.first().map(|r| (r.kind, r.author.as_str())), Some((RevisionKind::Delete, "Alice")));
+    let r = s.run("review.compare", &json!({"text": "A\nB", "author": "Bob"})).unwrap();
+    assert_eq!(r["changes"], 0);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    let pending = s.run("review.changes", &json!({})).unwrap();
+    assert_eq!(pending, json!([]), "compare result must have zero pending revisions: {pending}");
+    for (i, block) in s.doc.body.iter().enumerate() {
+        let para = block.as_para().unwrap();
+        assert!(para.runs.iter().all(|r| r.props.del.is_none()), "surviving paragraph {i} runs carry a deletion stamp: {:?}", para.runs);
+        assert_eq!(para.mark.del, None, "surviving paragraph {i} mark carries a deletion stamp");
+    }
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
 }
 
 #[test]
@@ -1867,12 +1877,14 @@ fn compare_mark_block_records_paragraph_mark_revisions_on_whole_block_changes() 
     assert_whole_block_mark_compare(rev_empty, orig_empty, "", false, false);
 }
 
-/// Issue #6899: when the revised document's paragraph mark already carries another author's
-/// pending deletion, a whole-paragraph insertion by compare must not leave the mark with both
-/// `ins` and `del` — on accept the deletion branch would remove the inserted paragraph (or join
-/// it away), losing the inserted break. The revised clone's mark keeps only the compare's `ins`.
+/// Supersedes #6974's `compare_inserted_paragraph_mark_drops_a_foreign_del` under the
+/// Word-measured accept-resolve semantics (#5920, #8051 merge disposition): when the revised
+/// document's paragraph mark already carries another author's pending deletion (with no run-level
+/// deletion), Compare accept-resolves pre-existing tracked deletions in both inputs before diffing.
+/// The deleted paragraph break joins "New line." onto "Keep end.", no foreign deletion or "Other"
+/// revision survives anywhere in the compared document, and `acceptAll` yields the joined text.
 #[test]
-fn compare_inserted_paragraph_mark_drops_a_foreign_del() {
+fn compare_accept_resolves_a_foreign_del_on_an_inserted_paragraphs_mark() {
     use wordcraft_doc::{Revision, RevisionKind};
     let mut rev = Document::from_text("Keep start.\nNew line.\nKeep end.");
     rev.revisions.push(Revision { kind: RevisionKind::Delete, author: "Other".into(), date: String::new(), date_utc: None, move_name: None });
@@ -1887,12 +1899,39 @@ fn compare_inserted_paragraph_mark_drops_a_foreign_del() {
     let mut s = Session::new(Document::from_text("Keep start.\nKeep end."));
     s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
     let _ = std::fs::remove_file(&path);
-    let ins = s.doc.body[1].as_para().expect("block 1 is the inserted paragraph");
-    assert!(ins.mark.ins.is_some(), "compare marks the whole inserted paragraph's mark");
-    assert!(ins.mark.del.is_none(), "the foreign del does not sit next to the compare's ins");
-    // Accepting keeps the inserted paragraph break: the text reads as the revised document's.
+
+    // Pre-existing mark deletion was accept-resolved before diffing: "New line." joined "Keep end.",
+    // so the compared body has 2 paragraphs rather than a 3rd whole-inserted paragraph.
+    assert_eq!(s.doc.body.len(), 2, "accept-resolving the foreign mark deletion must join block 1 onto block 2 before diffing");
+    assert!(
+        s.doc.revisions.iter().all(|r| r.author != "Other"),
+        "no foreign revision by Other may survive in the compare result: {:?}",
+        s.doc.revisions
+    );
+    for (i, block) in s.doc.body.iter().enumerate() {
+        let para = block.as_para().expect("body block is a paragraph");
+        assert!(para.mark.del.is_none(), "paragraph {i} mark must not carry a deletion stamp");
+        for run in &para.runs {
+            if let Some(idx) = run.props.del {
+                let rev_entry = usize::try_from(idx).ok().and_then(|k| s.doc.revisions.get(k)).expect("run del index must resolve");
+                assert_ne!(rev_entry.author, "Other", "paragraph {i} run carries a foreign deletion");
+            }
+        }
+    }
+    assert!(
+        s.doc.body[1].as_para().unwrap().runs.iter().any(|r| r.props.ins.is_some()),
+        "joined text difference in block 1 must still be marked inserted by compare"
+    );
+
+    let mut s_rej = Session::new(s.doc.clone());
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_rej.doc.plain_text(StoryRef::Body), "Keep start.\nKeep end.");
+    assert_eq!(s_rej.doc.body.len(), 2);
+
     s.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep start.\nNew line.\nKeep end.");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep start.\nNew line.Keep end.");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(s.run("review.changes", &json!({})).unwrap(), json!([]));
 }
 
 /// Issue #6899, inside a table: `mark_block` recurses into cells, so a paragraph mark there gets
@@ -3183,7 +3222,14 @@ fn compare_strips_source_revisions_from_adopted_notes() {
     rev.run("references.footnote", &json!({"text": "Inserted note."})).unwrap();
 
     rev.doc.revisions.push(wordcraft_doc::Revision {
-        kind: RevisionKind::Delete,
+        kind: RevisionKind::Insert,
+        author: "Other".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    rev.doc.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
         author: "Other".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
@@ -3194,15 +3240,31 @@ fn compare_strips_source_revisions_from_adopted_notes() {
             && let Some(Block::Para(p)) = part.blocks.first_mut().map(Arc::make_mut)
             && let Some(r) = p.runs.last_mut()
         {
-            r.props.del = Some(0);
+            r.props.ins = Some(0);
+            if p.text.contains("Inserted note.") {
+                r.props.bold = Some(true);
+                r.props.fmt_change = wordcraft_doc::props::PropChange::boxed(1, CharProps::default());
+            } else {
+                r.props.fmt_change = wordcraft_doc::props::PropChange::boxed(1, CharProps { bold: Some(true), ..Default::default() });
+            }
         }
     }
 
     let rev_path = std::env::temp_dir().join(format!("wc-rev-srcrevs-{}.docx", std::process::id()));
     crate::io::save_path(&rev_path, &rev.doc).unwrap();
+    let reopened_rev = crate::io::open_path(&rev_path).unwrap();
+    assert!(
+        reopened_rev
+            .parts
+            .values()
+            .filter(|p| p.kind == wordcraft_doc::PartKind::Footnote)
+            .filter_map(|p| p.blocks.first().and_then(|b| b.as_para()))
+            .any(|p| p.text.contains("Inserted note.") && p.runs.iter().any(|r| r.props.fmt_change.is_some())),
+        "DOCX round-trip must retain the foreign formatting revision on the newly added note"
+    );
 
     let mut s = orig;
-    let _ = s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+    let _ = s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "author": "Compare Author"})).unwrap();
     let _ = std::fs::remove_file(&rev_path);
 
     let paired_para = s.doc.parts.get(&orig_fn_id).unwrap().blocks[0].as_para().unwrap();
@@ -3215,6 +3277,19 @@ fn compare_strips_source_revisions_from_adopted_notes() {
     let inserted_para = inserted_part.blocks[0].as_para().unwrap();
     assert!(inserted_para.runs.iter().all(|r| r.props.del.is_none()), "adopted inserted note has no leaked del index");
     assert!(inserted_para.runs.iter().all(|r| r.props.ins.is_some()), "adopted inserted note carries Compare's ins mark");
+    assert!(inserted_para.runs.iter().all(|r| r.props.fmt_change.is_none()), "adopted inserted note has no leaked foreign formatting revision");
+    assert!(
+        inserted_para.runs.iter().any(|r| r.props.bold == Some(true)),
+        "adopted inserted note preserves its run formatting after stripping foreign revision metadata"
+    );
+    assert!(
+        inserted_para.runs.iter().all(|r| r
+            .props
+            .ins
+            .and_then(|id| s.doc.revisions.get(id as usize))
+            .is_some_and(|rv| rv.author == "Compare Author")),
+        "adopted inserted note's ins mark belongs to Compare, not the revised source author"
+    );
 }
 
 /// #5842: Adopting or comparing revised note blocks copies and remaps media referenced directly
