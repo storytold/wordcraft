@@ -6079,6 +6079,72 @@ fn update_fields_clears_dirty() {
     assert!(matches!(objs.first(), Some(wordcraft_doc::InlineObject::Field { result, .. }) if result == "Report"), "{objs:?}");
 }
 
+#[test]
+fn update_page_fields_uses_print_pages_in_web_view_and_clears_dirty_values() {
+    use wordcraft_doc::{InlineObject, Path, StoryRef};
+    use wordcraft_layout::ViewMode;
+
+    let mut s = s();
+    s.doc = wordcraft_doc::Document::from_text("First\nSecond\nThird");
+    for block in [1, 2] {
+        s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.page_break_before = Some(true);
+    }
+    let p = s.doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+    for (instr, result, locked) in [("PAGE", "old", false), ("NUMPAGES", "3", false), ("PAGE", "locked", true)] {
+        p.insert_object(
+            p.len(),
+            InlineObject::Field { instr: instr.into(), result: result.into(), locked, dirty: true, code: false, form: String::new() },
+            &Default::default(),
+        )
+        .unwrap();
+    }
+    s.view.mode = ViewMode::Web;
+    assert_eq!(s.layout().pages.len(), 1);
+    run(&mut s, "references.updateFields", json!({}));
+    let p = s.doc.para(StoryRef::Body, &Path::top(2)).unwrap();
+    let saved: Vec<_> = p
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::Field { result, dirty, .. } => Some((result.as_str(), *dirty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved, [("3", false), ("3", false), ("locked", true)]);
+    assert_eq!(s.view.mode, ViewMode::Web);
+}
+
+#[test]
+fn update_page_fields_measures_the_result_display_after_f9() {
+    use wordcraft_doc::{InlineObject, Path, Pos, StoryRef};
+
+    let mut s = s();
+    s.doc = wordcraft_doc::Document::from_text("A short line ");
+    let sec = &mut s.doc.last_section;
+    (sec.page_w, sec.page_h, sec.margin_left, sec.margin_right, sec.margin_top, sec.margin_bottom) = (160.0, 90.0, 24.0, 24.0, 36.0, 36.0);
+    let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    let off = p.len();
+    p.insert_object(
+        off,
+        InlineObject::Field {
+            instr: "NUMPAGES \\* Arabic \\* MERGEFORMAT".into(),
+            result: "old".into(),
+            locked: false,
+            dirty: false,
+            code: true,
+            form: String::new(),
+        },
+        &Default::default(),
+    )
+    .unwrap();
+    s.sel = crate::Selection::caret(Pos::body(0, off));
+    assert!(s.layout().pages.len() > 1, "the field code wraps onto another page");
+    run(&mut s, "references.updateFields", json!({}));
+    assert_eq!(s.layout().pages.len(), 1, "the field result fits the first page");
+    let p = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert!(matches!(&p.objects[0], InlineObject::Field { result, code: false, .. } if result == "1"));
+}
+
 /// #877/#878: an imported TOC field whose begin marker carries `w:dirty` (a generator wrote a
 /// placeholder result and asked Word to refresh it on open) keeps the flag through saves until
 /// WordCraft computes the entries: Update Table replaces the placeholder in place (#878) and
