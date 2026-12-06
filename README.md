@@ -209,11 +209,14 @@ Build the CLI (`cargo build --release -p wordcraft-cli`) and register it with yo
 stdio MCP server, by the absolute path of the binary (the build doesn't put it on `PATH`):
 
 ```sh
+# in the open window, after File › Options › Agents › Let AI agents use this window
+/abs/path/target/release/wordcraft-cli mcp
 # headless documents; the agent reads only inside the first folder and writes only inside the second
 /abs/path/target/release/wordcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
 ```
 
-The server needs both roots and refuses to start without them.
+In the open window, agents read and write only in WordCraft's agent folder. Headless, the server
+needs both roots and refuses to start without them.
 
 Tools include `list_commands`, `execute`, `batch`, `type_text`, `select_text`, `inspect_document`,
 `render_page` and `save_document`. Agents

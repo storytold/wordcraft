@@ -1,6 +1,6 @@
 # MCP server
 
-> **Last updated:** 2026-12-06 · Setup is the CLI alone: build `wordcraft-cli` and register `wordcraft-cli mcp --headless` with both roots as a stdio MCP server. Earlier: agents in the open window (#8415); `--connect` is deprecated. Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
+> **Last updated:** 2026-12-06 · Two setups with the CLI alone: agents in the open window (File › Options › Agents › Let AI agents use this window, then plain `wordcraft-cli mcp`), or headless (`wordcraft-cli mcp --headless` with both roots). Earlier: agents in the open window (#8415); `--connect` is deprecated. Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
 
 WordCraft speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so
 Claude and other agents can write and edit documents.
@@ -14,14 +14,60 @@ cargo build --release -p wordcraft-cli   # the binary is target/release/wordcraf
 ```
 
 Register it with your agent tool as a stdio MCP server by the binary's absolute path (the build
-doesn't put it on `PATH`), with a folder the agent may read from and one it may write to (the same
-folder may be both):
+doesn't put it on `PATH`). There are two ways to run it.
+
+### In the open window
+
+Agents work in the WordCraft window you have open: you see the document change, and `screenshot`,
+`click`, `key` and `ui_inspect` work.
+
+1. In WordCraft, turn on **File › Options › Agents › Let AI agents use this window**. It is off
+   until you turn it on (only your own click or key counts, never one an agent sends), and turning
+   it off stops agents at once, with no restart.
+2. Register plain `mcp`, with no folders:
+
+   ```sh
+   /abs/path/target/release/wordcraft-cli mcp
+   ```
+
+   ```json
+   {"mcpServers": {"wordcraft": {"command": "/abs/path/target/release/wordcraft-cli", "args": ["mcp"]}}}
+   ```
+
+While agents may use the window:
+
+- The window's agent link listens on loopback (127.0.0.1) with a token kept in an owner-only file
+  in the settings folder (`agent-control.token`), and publishes where in `agent-connection.json`
+  there ([The agent link](control-protocol.md#the-agent-link)). File › Options › Agents shows the
+  port agents connect on, or why they can't.
+- `wordcraft-cli mcp` reads that file before every tool call, so WordCraft may open, close or
+  change port while the agent tool stays connected, and the client configuration holds no port and
+  no token. It signs in with the challenge handshake: the window proves it holds the token before
+  anything derived from the token is sent.
+- What agents do in the window reads and writes only in the **agent folders**: by default
+  `Documents/ArtCraft/Agents/WordCraft` (made when first used), or `readRoot` and `writeRoot` in the
+  `[integrations]` section of the settings file. That covers their commands, the screenshots they
+  save, and the keys and clicks they send: an agent's Ctrl+S on a document saved elsewhere is
+  refused, the person's own is not. The `agent_folders` tool tells an agent where they are. Agents
+  can't change these settings.
+- While WordCraft is closed, a tool call starts it and waits up to 45 s for it (`whenAppClosed` in
+  the settings file: `launch`, the default; `headless`, a session without a window in the agent
+  folders; or `error`, the call fails and asks to open WordCraft). `--when-closed
+  launch|headless|error` overrides it for one server. A session that went headless stays headless,
+  so documents don't move under the agent. Folders given to `mcp` (both roots) replace the agent
+  folders for its headless sessions.
+
+With the suite's `AI-MCP` flag (`ArtCraft/flags.toml`), ArtCraft Launcher › Settings › AI agents ›
+*Let AI agents use Craft apps* lets agents in instead of the checkbox, and File › Options › Agents
+shows the folders and the closed-app choice. A WordCraft Nightly window takes no agents.
+
+### Headless
+
+Give a folder the agent may read from and one it may write to (the same folder may be both):
 
 ```sh
 /abs/path/target/release/wordcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
 ```
-
-In an MCP client configuration file:
 
 ```json
 {"mcpServers": {"wordcraft": {"command": "/abs/path/target/release/wordcraft-cli",
@@ -30,13 +76,16 @@ In an MCP client configuration file:
 
 The server runs a headless session (no window). Its commands read files only inside the read root
 and write only inside the write root: see [Confining file access](#confining-file-access). Without
-both roots it stops with an error naming the two flags (shared rule 18, #7124). `--author NAME`
-names the agent on tracked changes and comments ([Tracked changes by an agent](#tracked-changes-by-an-agent)).
+both roots it stops with an error naming the two flags (shared rule 18, #7124). Without
+`--headless` and with agents let into the window, `mcp` goes to the window instead.
 
-`--connect HOST:PORT` is deprecated and will be removed in the next release; it prints a note on
-standard error and is otherwise ignored. `wordcraft --control PORT` still starts a control channel
-for scripts and tests ([control protocol](control-protocol.md)); `mcp` doesn't use it, and it is
-not confined.
+`--author NAME` names the agent on tracked changes and comments in a headless session ([Tracked
+changes by an agent](#tracked-changes-by-an-agent)).
+
+`--connect HOST:PORT` is deprecated and will be removed in the next release: plain `mcp` finds the
+open window by itself. Until then it prints a note on standard error and is otherwise ignored.
+`wordcraft --control PORT` still starts a control channel for scripts and tests ([control
+protocol](control-protocol.md)); `mcp` doesn't use it, and it is not confined.
 
 ## Delivery failures
 
