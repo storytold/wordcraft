@@ -170,18 +170,31 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
     // is drawn at; they take their places and sizes there, not the share (each would be all of it).
     // One that was in line with text was drawn at its own size.
     let shared = !was_inline && (float.rel_w.is_some() || float.rel_h.is_some());
-    let (w, h) = match shared.then(|| s.layout().object(&pos, s.page_hint)).flatten() {
-        Some(hit) => (hit.rect.w, hit.rect.h),
-        None => (w, h),
-    };
+    // Where the group is drawn: its size there, and the page whose width, height or margin its
+    // share is a share of.
+    let drawn = shared
+        .then(|| {
+            let lay = s.layout();
+            let hit = lay.object(&pos, s.page_hint)?;
+            let page = lay.pages.get(hit.page)?;
+            Some((hit.rect.w, hit.rect.h, page.section, page.number))
+        })
+        .flatten();
+    let (w, h) = drawn.map_or((w, h), |(dw, dh, ..)| (dw, dh));
+    let sections = s.doc.sections();
+    let page = drawn.and_then(|(_, _, si, number)| sections.get(si).map(|(_, sect)| (*sect, number)));
+    let mirror = s.doc.settings.mirror_margins;
     let group_share = (float.rel_w, float.rel_h);
     let float = Float { rel_w: None, rel_h: None, ..float.clone() };
-    // A member drawn past the 4000 pt an object's own size stops at keeps the size it showed as
-    // its part of the group's share of the page or margin (the group's share times its part of
-    // the group); a smaller one takes its size outright.
-    let part = |share: Option<wordcraft_doc::para::RelSize>, member: f32, group: f32| {
-        share.filter(|_| shared && member > MAX_OFFSET && group > 0.0).map(|r| wordcraft_doc::para::RelSize {
-            pct: (f64::from(r.pct) * f64::from(member) / f64::from(group)).round().clamp(1.0, f64::from(u32::MAX)) as u32,
+    // A member drawn past the 4000 pt an object's own size stops at keeps the size it showed as a
+    // share of what the group's share is of (its drawn length over that length); a smaller one
+    // takes its size outright.
+    let part = |share: Option<wordcraft_doc::para::RelSize>, member: f32, across: bool| {
+        let r = share.filter(|_| member > MAX_OFFSET)?;
+        let (sect, number) = page?;
+        let base = wordcraft_layout::share_base_on(sect, number, mirror, r.from, across);
+        (base > 0.0).then(|| wordcraft_doc::para::RelSize {
+            pct: (f64::from(member) / f64::from(base) * 100_000.0).round().clamp(1.0, f64::from(u32::MAX)) as u32,
             ..r
         })
     };
@@ -200,7 +213,7 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
                 let alt = std::mem::take(&mut f.alt);
                 *f = Float { x: (float.x + x).clamp(-MAX_OFFSET, MAX_OFFSET), y: (float.y + y).clamp(-MAX_OFFSET, MAX_OFFSET), alt, ..float.clone() };
                 f.set_spin(spin);
-                (f.rel_w, f.rel_h) = (part(group_share.0, mw, w), part(group_share.1, mh, h));
+                (f.rel_w, f.rel_h) = (part(group_share.0, mw, true), part(group_share.1, mh, false));
             }
             c
         })

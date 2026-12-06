@@ -109,13 +109,22 @@ pub(crate) fn float_rect(frame: Option<PageFrame>, col: (f32, f32), y0: f32, w: 
 /// share past 100 % reaches past the page, past the 4000 pt an object's own size stops at too
 /// (Word for Windows: 600 % of an A4 page's margin height is 4185 pt), up to [`MAX_SHARE`].
 pub(crate) fn relative_size(f: &PageFrame, float: &Float, w: f32, h: f32) -> (f32, f32) {
+    let share = |len: Option<f32>| len.map(|l| wordcraft_geom::finite(l).clamp(0.0, MAX_SHARE));
+    let w = share(float.rel_w.and_then(|r| r.of(share_base(f, r.from, true)))).unwrap_or(w);
+    let h = share(float.rel_h.and_then(|r| r.of(share_base(f, r.from, false)))).unwrap_or(h);
+    (w, h)
+}
+
+/// What a share of `from` is a share of on the page `f`, across (`across`) or down: the page's
+/// width or height, the text area's, or a margin's, as [`relative_size`] describes.
+pub(crate) fn share_base(f: &PageFrame, from: wordcraft_doc::para::SizeFrom, across: bool) -> f32 {
     use wordcraft_doc::para::SizeFrom;
     let s = f.sect;
     let even = f.even();
     // The margins as they are on this page: swapped on an even page with mirror margins.
     let (left, right, _) = f.sides();
     let (top, bottom) = (s.margin_top.abs(), s.margin_bottom.abs());
-    let across = |from: SizeFrom| match from {
+    let wide = |from: SizeFrom| match from {
         SizeFrom::Page => s.page_w,
         SizeFrom::Margin => s.text_width(),
         SizeFrom::LeftMargin => left,
@@ -126,7 +135,7 @@ pub(crate) fn relative_size(f: &PageFrame, float: &Float, w: f32, h: f32) -> (f3
         SizeFrom::OutsideMargin => left,
         SizeFrom::TopMargin | SizeFrom::BottomMargin => s.page_w,
     };
-    let down = |from: SizeFrom| match from {
+    let tall = |from: SizeFrom| match from {
         SizeFrom::Page => s.page_h,
         SizeFrom::Margin => s.page_h - top - bottom,
         SizeFrom::TopMargin => top,
@@ -135,10 +144,13 @@ pub(crate) fn relative_size(f: &PageFrame, float: &Float, w: f32, h: f32) -> (f3
         SizeFrom::InsideMargin | SizeFrom::OutsideMargin => top,
         SizeFrom::LeftMargin | SizeFrom::RightMargin => s.page_h,
     };
-    let share = |len: Option<f32>| len.map(|l| wordcraft_geom::finite(l).clamp(0.0, MAX_SHARE));
-    let w = share(float.rel_w.and_then(|r| r.of(across(r.from)))).unwrap_or(w);
-    let h = share(float.rel_h.and_then(|r| r.of(down(r.from)))).unwrap_or(h);
-    (w, h)
+    if across { wide(from) } else { tall(from) }
+}
+
+/// [`share_base`] on page `number` of a section with `sect`, its even pages mirrored when
+/// `mirror` says: what ungrouping a share-sized group works its members' shares out from (#9830).
+pub fn share_base_on(sect: &wordcraft_doc::SectionProps, number: u32, mirror: bool, from: wordcraft_doc::para::SizeFrom, across: bool) -> f32 {
+    share_base(&PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number, mirror }, from, across)
 }
 
 /// Longest side a share of the page or a margin gives an object ([`wordcraft_doc::para::MAX_SHARE_LEN`]).
