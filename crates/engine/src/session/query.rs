@@ -266,6 +266,15 @@ impl Session {
         }
     }
 
+    pub(crate) fn drop_stale_pronoun(&mut self) {
+        if let Some(c) = self.autocap.as_mut() {
+            c.drop_stale_pronoun(&self.sel);
+            if c.is_empty() {
+                self.autocap = None;
+            }
+        }
+    }
+
     /// Move the caret or select text without a command, as a front end does for a right-click,
     /// a click into a header or a balloon. Formatting Backspace carried over stays only if the
     /// caret is still where the character was deleted: once it has been anywhere else, coming
@@ -273,6 +282,7 @@ impl Session {
     pub fn set_selection(&mut self, sel: Selection) {
         self.sel = sel;
         self.drop_stale_carried();
+        self.drop_stale_pronoun();
     }
 
     /// Drop formatting Backspace carried over, wherever the caret is: it is for typing, and a
