@@ -1031,6 +1031,40 @@ fn a_right_click_keeps_selected_cells_only_on_them() {
     assert_menu(&h, &["Merge Cells"], false);
 }
 
+/// With just the caret in a cell, right-click › Insert › Insert Rows Below adds a row in one undo step (#694).
+#[test]
+fn a_right_click_in_a_cell_inserts_a_row_below() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    if let Some(table) = a.session.doc.body.iter_mut().find_map(|b| match std::sync::Arc::make_mut(b) {
+        wordcraft_doc::Block::Table(t) => Some(t),
+        _ => None,
+    }) {
+        for (row, marker) in [(0, "row-0"), (1, "row-1")] {
+            if let Some(para) = table.rows[row].cells[1].blocks.first_mut().and_then(|b| match std::sync::Arc::make_mut(b) {
+                wordcraft_doc::Block::Para(p) => Some(p),
+                _ => None,
+            }) {
+                let _ = para.insert_text(0, marker, &wordcraft_doc::props::CharProps::default());
+            }
+        }
+    }
+    let mut h = sized_window(a, egui::vec2(900.0, 600.0), None, 2);
+
+    let b = cell(&mut h, 0, 1);
+    let at = screen(&mut h, b.x + b.w / 2.0, b.y + b.h / 2.0);
+    right_click(&mut h, at);
+    let depth = h.state().session.undo_depth();
+    pick(&mut h, &["Insert", "Insert Rows Below"]);
+    let table = h.state().session.doc.body.iter().find_map(|b| b.as_table()).expect("table");
+    assert_eq!(table.rows.len(), 3, "Insert Rows Below adds a row");
+    let cell_text = |r: usize| table.rows[r].cells[1].blocks.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect::<String>();
+    assert!(cell_text(0).contains("row-0"), "clicked row stays first: {:?}", cell_text(0));
+    assert!(cell_text(1).is_empty(), "inserted empty row appears below clicked row: {:?}", cell_text(1));
+    assert!(cell_text(2).contains("row-1"), "following row shifts down: {:?}", cell_text(2));
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "one undo step");
+}
+
 // ---------------------------------------------------------------------------------------
 // Tracked change tips
 // ---------------------------------------------------------------------------------------
