@@ -99,7 +99,8 @@ fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i6
     }
 }
 
-/// Paper stays white in every theme. This neutral outline has 3:1 contrast against it.
+/// Neutral outline drawn outside the page over the preview pane's background, with at least 3:1
+/// contrast against the pane well.
 const SHEET_EDGE: Color32 = Color32::from_gray(145);
 const EDGE_WIDTH: f32 = 1.0;
 /// Fit inside the plot frame with room for the stroke and its antialiasing.
@@ -516,14 +517,6 @@ mod tests {
                 .expect("sub-point room still emits the band outline inside the clip");
             assert!(clip.contains_rect(edge.calc_bounds()));
         }
-    }
-
-    #[test]
-    fn sheet_edge_meets_3_to_1_contrast_against_white() {
-        let srgb = f64::from(SHEET_EDGE.r()) / 255.0;
-        let lum = if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) };
-        let contrast = 1.05 / (lum + 0.05);
-        assert!(contrast >= 3.0, "sheet edge contrast {contrast:.2}:1 is below 3:1");
     }
 
     fn contrast_ratio(a: Color32, b: Color32) -> f64 {
