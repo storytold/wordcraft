@@ -4467,6 +4467,32 @@ fn shift_f10_opens_the_context_menu_at_the_caret() {
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire");
 }
 
+#[test]
+fn context_menu_wrap_text_submenu_returns_focus_to_page() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    for _ in 0..6 {
+        h.step();
+    }
+    h.state_mut().run("insert.shape", json!({"shape": "rect"})).unwrap();
+    h.step();
+    h.state_mut().run("ui.contextMenu", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.state().canvas.context_menu_open, "context menu opened");
+
+    h.get_by_role_and_label(Role::MenuItem, "Wrap Text").hover();
+    h.step();
+    h.step();
+    h.get_by_role_and_label(Role::MenuItemRadio, "Square").click();
+    h.step();
+    h.step();
+
+    let ctx = h.ctx.clone();
+    assert!(h.state().canvas.focused(&ctx), "page regains keyboard focus after Wrap Text submenu action");
+}
+
 /// #7673: with nothing selected the text menu greys Cut and Copy, as production did; a selection enables them.
 #[test]
 fn the_context_menu_greys_cut_and_copy_without_a_selection() {
