@@ -244,10 +244,10 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
         rows.push(row_text(s, &a, &b));
         blocks.push(Block::Para(para));
     }
-    s.clipboard_text = rows.join("\n");
+    let text = rows.join("\n");
     let media = s.doc.media_of_blocks(&blocks);
-    s.clipboard = Some(Fragment { blocks, parts, media });
-    Ok(super::edit::copy_result(s))
+    let f = Fragment { blocks, parts, media };
+    super::edit::copy_result(s, f, text)
 }
 
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at

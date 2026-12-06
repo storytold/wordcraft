@@ -76,6 +76,19 @@ impl WordApp {
     /// shell's regions; a window another command swapped in mid-draw returns none.
     pub(super) fn paint_window(&mut self, ui: &mut egui::Ui) -> ShellRegions {
         crate::announce::expose(self, ui.ctx());
+        if self.chrome.ribbon_context_menu {
+            self.chrome.ribbon_context_menu_tick = self.chrome.ribbon_context_menu_tick.wrapping_add(1);
+        }
+        // Keep chrome slots mounted in MemoView (preserving egui::Id) while forcing live runs
+        // when focus sits outside the canvas or an AccessKit action arrives so Tab traversal,
+        // programmatic focus requests, and keyboard-focus tooltips work without stale replay.
+        let chrome_focus_live = (!self.canvas.focused(ui.ctx()) && ui.ctx().memory(|m| m.focused()).is_some())
+            || ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::AccessKitActionRequest(_))));
+        if chrome_focus_live {
+            self.chrome.focus_tick = self.chrome.focus_tick.wrapping_add(1);
+        }
+        // The status bar replays on this count; the layout is cached, and the bar reads it anyway.
+        self.chrome.page_total = if self.has_document() { self.session.layout().pages.len() } else { 0 };
         let window = self.windows.shown();
         let stale = |app: &WordApp| app.windows.shown() != window;
         let mode = self.screen_mode();
@@ -88,35 +101,34 @@ impl WordApp {
             .dropped(Bind::given(dropped))
             .window_title(self.window_title())
             .page(self.ui.backstage, crate::backstage::scope(), |_| None, crate::backstage::show)
-            .title_bar(|_| None, chrome::title_bar::show)
-            .top(Slot::new("screenBar").screen_bar(), |_| None, chrome::screen_bar::show)
+            .title_bar(WordApp::title_bar_slot_version, chrome::title_bar::show)
+            .top(Slot::new("screenBar").screen_bar(), WordApp::screen_bar_slot_version, chrome::screen_bar::show)
             // The ribbon is a tab strip over a group row: its slots are as tall as it is and stack it. A slot of the
             // default size is one options bar high and lays its content in one line, which put the groups beside the
             // tabs and collapsed every one of them.
-            .top(
-                Slot::new("ribbonDrop").drops().size(SlotSize::Content),
-                |_| None,
-                |ui, _cx, app: &mut WordApp| {
-                    if !stale(app) {
-                        *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
-                    }
-                },
-            )
-            .top(
-                Slot::new("ribbon").size(SlotSize::Content),
-                |_| None,
-                |ui, _cx, app: &mut WordApp| {
-                    if !stale(app) {
-                        *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
-                    }
-                },
-            )
+            .top(Slot::new("ribbonDrop").drops().size(SlotSize::Content), WordApp::ribbon_slot_version, |ui, _cx, app: &mut WordApp| {
+                if !stale(app) {
+                    *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
+                }
+            })
+            .top(Slot::new("ribbon").size(SlotSize::Content), WordApp::ribbon_slot_version, |ui, _cx, app: &mut WordApp| {
+                if !stale(app) {
+                    *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
+                }
+            })
             // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
             // the default size (one options bar high) clips it, so a press on it reached nothing.
             .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), |_| None, language_packs::pack_bar)
-            .status(true, |_| None, chrome::status_bar::show)
+            .status(true, WordApp::status_bar_slot_version, chrome::status_bar::show)
             .body(|ui, _cx, app: &mut WordApp| {
-                if !app.has_document() || stale(app) {
+                if stale(app) {
+                    return;
+                }
+                if !app.has_document() {
+                    // The page area offers Blank document, Browse… and Home, so the empty window
+                    // is not a dead end (#3126). The page itself stays empty until one is made or
+                    // opened, as #1129 has it.
+                    crate::canvas::empty_state(app, ui);
                     return;
                 }
                 panes::show(app, ui, |ui, _cx, app| {
@@ -143,7 +155,38 @@ impl WordApp {
         self.ribbon_dropped = out.dropped;
         // Keytips run outside the ribbon slots so legacy sequences and their hint still work when
         // no ribbon shows (Focus, Full Screen View) and anchor under the slim screen bar.
-        let ribbon = ribbon_out.into_inner().unwrap_or_else(ribbon::no_ribbon);
+        let ribbon_visible =
+            !self.ui.backstage && (out.screen_mode == craft::ui::shell::ScreenMode::Standard || self.ribbon_dropped) && !out.panels_hidden;
+        let ribbon = match ribbon_out.into_inner() {
+            Some(r) => {
+                self.chrome.last_ribbon = Some(craft::menu::RibbonOutput {
+                    shown: r.shown.clone(),
+                    picked: None,
+                    tab_ids: r.tab_ids.clone(),
+                    controls: r.controls.clone(),
+                    tabs: r.tabs,
+                });
+                r
+            }
+            None if ribbon_visible => {
+                self.chrome.ribbon_context_menu = false;
+                match &self.chrome.last_ribbon {
+                    Some(r) => craft::menu::RibbonOutput {
+                        shown: r.shown.clone(),
+                        picked: None,
+                        tab_ids: r.tab_ids.clone(),
+                        controls: r.controls.clone(),
+                        tabs: r.tabs,
+                    },
+                    None => ribbon::no_ribbon(),
+                }
+            }
+            None => {
+                self.chrome.ribbon_context_menu = false;
+                self.chrome.last_ribbon = None;
+                ribbon::no_ribbon()
+            }
+        };
         let screen_bar = out.regions.slots.iter().find(|(slot, _)| *slot == "screenBar").map(|(_, rect)| *rect);
         crate::keytips::show(ui, self, &ribbon, screen_bar);
         out.regions
