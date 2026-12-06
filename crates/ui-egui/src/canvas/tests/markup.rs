@@ -1177,3 +1177,36 @@ fn ruler_indent_markers_stand_at_a_list_paragraphs_bullet_and_text() {
     assert!(margin < first && first < hanging, "the bullet is indented and the text hangs past it: {margin} {first} {hanging}");
     assert!((hanging - text).abs() < 1.5, "the hanging indent marker is over the start of the text: {hanging} vs {text}");
 }
+
+#[test]
+fn rtl_odf_indent_drag_keeps_asymmetric_padding_on_the_correct_side() {
+    use wordcraft_doc::{
+        Document, OdfLayout, Path, StoryRef,
+        props::{Border, Borders},
+    };
+    let mut doc = Document::from_text("Sample");
+    doc.settings.odf = Some(OdfLayout::default());
+    let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.bidi = Some(true);
+    p.props.indent_left = Some(36.0);
+    p.props.indent_right = Some(45.0);
+    p.props.borders = Some(Borders {
+        left: Some(Border { space: 9.0, ..Default::default() }),
+        right: Some(Border { space: 27.0, ..Default::default() }),
+        ..Default::default()
+    });
+    let mut a = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    let mut h = window_dt(a, Some(1.0 / 60.0));
+    let marker = |h: &H, label: &str| h.query_all_by_label_contains(label).next().expect("indent marker").rect().center();
+    let x0 = page_to_screen(h.state_mut(), 0, 0.0, 0.0).unwrap().x;
+    let x36 = page_to_screen(h.state_mut(), 0, 36.0, 0.0).unwrap().x;
+    for (label, screen_delta, start, end) in [("Left Indent", x0 - x36, 72.0, 45.0), ("Right Indent", x36 - x0, 72.0, 81.0)] {
+        let from = marker(&h, label);
+        let to = from + vec2(screen_delta, 0.0);
+        drag_between(&mut h, from, to);
+        let para = h.state().session.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!((para.props.indent_left, para.props.indent_right), (Some(start), Some(end)), "{label}");
+        assert!((marker(&h, label).x - to.x).abs() < 2.0, "{label} jumps after release");
+    }
+}
