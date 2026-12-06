@@ -12,6 +12,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+craft_wingman::host! {
 #[cfg(target_os = "linux")]
 mod appimage_env;
 #[cfg(test)]
@@ -648,9 +649,6 @@ fn main() -> eframe::Result {
     }
     let nightly = launch_profile::current().is_nightly();
     let settings_dir = wordcraft_control_key::settings_dir();
-    if let Some(dir) = settings_dir.as_ref().filter(|_| prefs::enabled()) {
-        wordcraft_ui_egui::set_wingman_config_dir(dir.clone());
-    }
     // The log file lives in the settings directory, next to the preferences; opened after the
     // arguments, so `--version` leaves no file behind. Records logged until now are written to it
     // first. Runs without preferences (agents' test runs) log to standard error only, so they
@@ -1427,3 +1425,4 @@ mod command_line_tests {
         assert!(!super::refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
     }
 }
+} // wingman:host

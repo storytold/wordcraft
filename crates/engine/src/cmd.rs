@@ -128,12 +128,9 @@ pub fn parse_pos(v: &Value) -> Option<Pos> {
     if let Ok(p) = serde_json::from_value::<Pos>(v.clone()) {
         return Some(p);
     }
-    let block = u32::try_from(v.get("block")?.as_u64()?).ok()?;
-    let off = match v.get("off") {
-        Some(value) => usize::try_from(value.as_u64()?).ok()?,
-        None => 0,
-    };
-    Some(Pos::body(block as usize, off))
+    let block = v.get("block")?.as_u64()? as usize;
+    let off = v.get("off").and_then(Value::as_u64).unwrap_or(0) as usize;
+    Some(Pos::body(block, off))
 }
 
 pub fn pos_json(p: &Pos) -> Value {

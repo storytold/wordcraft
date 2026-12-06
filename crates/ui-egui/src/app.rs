@@ -52,12 +52,6 @@ impl WordApp {
         }
         // What the window shows starts as a new window's.
         let window_ui::WindowUi {
-            #[cfg(not(target_arch = "wasm32"))]
-            wingman,
-            #[cfg(not(target_arch = "wasm32"))]
-            wingman_open,
-            #[cfg(not(target_arch = "wasm32"))]
-            writing,
             canvas,
             restrict,
             spelling_review,
@@ -100,12 +94,6 @@ impl WordApp {
             nav_collapsed,
         } = window_ui::WindowUi::new(session.document_id());
         WordApp {
-            #[cfg(not(target_arch = "wasm32"))]
-            wingman,
-            #[cfg(not(target_arch = "wasm32"))]
-            wingman_open,
-            #[cfg(not(target_arch = "wasm32"))]
-            writing,
             session,
             ui: super::prefs::Prefs { tab, backstage, backstage_page, nav_collapsed, ..super::prefs::Prefs::default() },
             services,

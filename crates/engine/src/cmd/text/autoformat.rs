@@ -67,24 +67,12 @@ pub(super) fn typing_options(s: &mut Session, text: &str) {
 /// trigger character records the IME outcome, and list, AutoCorrect, dash and double-space
 /// AutoFormat run as a separate undo step when they rewrite the paragraph.
 pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
-    insert_with_target(s, v, true)
-}
-
-/// The caller already set an exact range. Overtype and keyboard selection preferences
-/// must not widen or collapse it.
-pub(super) fn insert_at_target(s: &mut Session, v: &Value) -> CmdResult {
-    insert_with_target(s, v, false)
-}
-
-fn insert_with_target(s: &mut Session, v: &Value, keyboard: bool) -> CmdResult {
     let text = p::req_str(v, "text")?;
     let raw = p::bool(v, "raw").unwrap_or(false);
     if p::bool(v, "paragraphs").unwrap_or(false) {
-        return insert_paragraphs(s, text, keyboard, raw);
+        return insert_paragraphs(s, text);
     }
-    if keyboard {
-        typing_options(s, text);
-    }
+    typing_options(s, text);
     let smart_quote = if raw { None } else { autoformat(s, text) };
     let was_collapsed = s.sel.is_collapsed();
     let effect = type_text_effect(s, smart_quote.as_deref().unwrap_or(text))?;

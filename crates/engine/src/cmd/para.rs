@@ -33,18 +33,6 @@ use tools::{
     trim_leading,
 };
 
-/// The document's named styles, without dispatching an editing command.
-pub fn style_list(s: &Session) -> Value {
-    Value::Array(
-        s.doc
-            .styles
-            .styles
-            .iter()
-            .map(|st| json!({"id": st.id, "name": st.name, "kind": st.kind, "quick": st.quick, "basedOn": st.based_on}))
-            .collect(),
-    )
-}
-
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("para.alignLeft", "Align Left", "Home › Paragraph", |s, _| align(s, Align::Left)).key("Mod+L"),
@@ -267,7 +255,12 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("styles.setVisibility", "Show or Hide Style", "Home › Styles", set_visibility)
             .params(r#"{"style": string, "gallery"?: bool (Styles gallery, w:qFormat), "hidden"?: bool (hidden from style lists, w:semiHidden)}"#),
-        CommandSpec::new("styles.list", "Styles", "Home › Styles", |s, _| Ok(style_list(s))).pure(),
+        CommandSpec::new("styles.list", "Styles", "Home › Styles", |s, _| {
+            Ok(Value::Array(
+                s.doc.styles.styles.iter().map(|st| json!({"id": st.id, "name": st.name, "kind": st.kind, "quick": st.quick, "basedOn": st.based_on})).collect(),
+            ))
+        })
+        .pure(),
         CommandSpec::new("styles.pane", "Styles Pane", "Home › Styles", |s, _| {
             s.view.styles_pane = !s.view.styles_pane;
             sel_result(s)

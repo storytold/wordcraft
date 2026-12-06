@@ -21,13 +21,10 @@ use enter_tab::{back_tab, new_paragraph, tab};
 use unicode::{ins_char, insert_break, insert_code, toggle_unicode};
 pub use unicode::{oem_code_page, system_code_pages, system_oem_code_page};
 
-craft_wingman::bind!(wordcraft_position);
-
 /// The text-entry commands: typing, Enter, breaks, Tab, deleting and typed symbols.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("text.insert", "Type Text", "Editing", insert).params(r#"{"text": string, "raw"?: bool, "paragraphs"?: bool} (paragraphs: each line a paragraph, one undo step, at most 10000 lines)"#),
-        CommandSpec::new("text.insertAtPosition", "Insert at Position", "Editing", insert_at_position).when(position_disabled).params(r#"{"at": Pos, "end"?: Pos, "text": string, "raw"?: bool, "paragraphs"?: bool}"#),
         CommandSpec::new("text.newParagraph", "New Paragraph", "Editing", new_paragraph).key("Enter"),
         CommandSpec::new("text.lineBreak", "Line Break", "Editing", |s, _| insert_break(s, '\n')).key("Shift+Enter"),
         CommandSpec::new("text.pageBreak", "Page Break", "Insert › Pages", |s, _| insert_break(s, PAGE_BREAK)).key("Mod+Enter"),

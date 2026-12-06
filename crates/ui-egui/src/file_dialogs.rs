@@ -60,8 +60,6 @@ pub(crate) enum AfterPick {
     OpenDocument { document: u64 },
     /// Insert the picked picture, or replace the pending Change Picture target.
     Picture,
-    #[cfg(not(target_arch = "wasm32"))]
-    WingmanPicture(u64),
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
@@ -210,11 +208,6 @@ impl WordApp {
             return self.finish_pick(after, None);
         }
         match after {
-            #[cfg(not(target_arch = "wasm32"))]
-            AfterPick::WingmanPicture(uid) => {
-                let (name, bytes) = files.swap_remove(0);
-                self.store_word_image(uid, &name, bytes)
-            }
             AfterPick::Font => {
                 let fonts = files.into_iter().map(|(name, bytes)| (name.clone(), json!({"name": name, "data": base64_encode(&bytes)}))).collect();
                 self.add_fonts(fonts)
@@ -284,11 +277,6 @@ impl WordApp {
                 self.ui.backstage = false;
                 r
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            AfterPick::WingmanPicture(uid) => match picked {
-                Some(path) => self.store_word_image_path(uid, &path),
-                None => Ok(json!({"cancelled":true})),
-            },
             AfterPick::Picture => {
                 let Some(path) = picked else {
                     self.change_picture_target = None;
@@ -535,11 +523,6 @@ impl WordApp {
         let _ = self.ask_file(req, AfterPick::OpenDocument { document: self.session.document_id() });
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn pick_wingman_picture(&mut self) {
-        let req = with_open_filters(PickRequest::open("picture"), "picture");
-        let _ = self.ask_file(req, AfterPick::WingmanPicture(self.session.document_id()));
-    }
     pub(crate) fn pick_picture(&mut self) {
         let req = with_open_filters(PickRequest::open("picture"), "picture");
         let _ = self.ask_file(req, AfterPick::Picture);
