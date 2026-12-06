@@ -497,7 +497,14 @@ fn nav_pane_tabs_switch_on_click() {
     }
     for (label, key) in [("Pages", "pages"), ("Results", "results"), ("Headings", "headings")] {
         h.get_by_role_and_label(egui::accesskit::Role::Tab, label).click();
-        h.run();
+        // Wait for the tab switch without `h.run()`, since page texture loads can keep requesting repaints (#9658).
+        for _ in 0..8 {
+            h.step();
+            if h.state().ui.nav_tab == key {
+                break;
+            }
+        }
+        h.run_steps(4);
         assert_eq!(h.state().ui.nav_tab, key);
     }
 }
