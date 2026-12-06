@@ -33,6 +33,7 @@ pub use host::show;
 pub(crate) use inspector::describe_props;
 use inspector::inspector;
 use nav::nav;
+pub(crate) use nav::results_match;
 use side::{clipboard, styles};
 pub(crate) use state::float_rect;
 #[cfg(test)]
