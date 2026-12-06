@@ -2315,3 +2315,79 @@ fn a_navigated_cell_merge_is_the_one_resolved() {
     s.run("review.accept", &json!({})).unwrap();
     assert_eq!(kinds(&mut s), ["insert", "insert"]);
 }
+
+/// wordcraft#9768 review: a table's and its first cell's formatting changes from one revision share
+/// the cell's start; Next Change steps from one to the other and on, without sticking.
+#[test]
+fn next_change_steps_through_changes_sharing_a_cells_start() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::{CellProps, PropChange, TableProps};
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{Block, Path, Pos, Revision, RevisionKind};
+    let mut d = Document::from_text("before\nafter");
+    d.revisions.push(Revision::new(RevisionKind::Insert, "Ada", ""));
+    d.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+    d.format_range(&Pos::body(1, 0), &Pos::body(1, 5), &|c| c.ins = Some(0)).unwrap();
+    let mut t = Table::new(1, 1, 144.0);
+    t.props.fmt_change = PropChange::boxed(1, TableProps::default());
+    t.rows[0].cells[0].props.fmt_change = PropChange::boxed(1, CellProps::default());
+    d.body.insert(1, Arc::new(Block::Table(t)));
+    let mut s = Session::new(d);
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        s.run("review.nextChange", &json!({})).unwrap();
+        seen.push((s.sel.anchor.path.clone(), s.review_target.as_ref().and_then(|t| t.scope)));
+    }
+    use super::changes::Scope;
+    let cell = Path(vec![1, 0, 0, 0]);
+    assert_eq!(seen, [(cell.clone(), Some(Scope::Table)), (cell, Some(Scope::Cell)), (Path::top(2), None)]);
+}
+
+/// wordcraft#9768 review: Reject on a navigated tracked merge resolves that record alone, not the
+/// cell's formatting change from another revision nor tracked text at the cell's start. A click
+/// elsewhere and back ends the navigation: Reject then takes the text, as at any caret.
+#[test]
+fn a_navigated_merge_resolves_alone_until_a_click_elsewhere() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::{CellMergeChange, CellProps, MergeMark, PropChange};
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
+    let doc = || {
+        let mut d = Document::from_text("before\nafter");
+        d.revisions.push(Revision::new(RevisionKind::Insert, "Ada", ""));
+        d.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+        d.revisions.push(Revision::new(RevisionKind::Format, "Formatter", ""));
+        let mut t = Table::new(1, 1, 144.0);
+        let cell = &mut t.rows[0].cells[0];
+        cell.props.fmt_change = PropChange::boxed(2, CellProps::default());
+        cell.props.merge_change = Some(CellMergeChange { rev: 1, v_merge: None, v_merge_orig: Some(MergeMark::Continue) });
+        cell.blocks = vec![Arc::new(Block::Para(Paragraph::with_text("new", CharProps { ins: Some(0), ..Default::default() })))];
+        d.body.insert(1, Arc::new(Block::Table(t)));
+        Session::new(d)
+    };
+    let cell_of = |s: &Session| s.doc.body.iter().find_map(|b| b.as_table()).map(|t| t.rows[0].cells[0].clone()).unwrap();
+    let start = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 };
+
+    let mut s = doc();
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    // The cell's formatting change, then its merge.
+    s.run("review.nextChange", &json!({})).unwrap();
+    s.run("review.nextChange", &json!({})).unwrap();
+    s.run("review.reject", &json!({})).unwrap();
+    let cell = cell_of(&s);
+    assert!(cell.props.merge_change.is_none(), "the merge record went");
+    assert!(cell.props.fmt_change.is_some(), "the other revision's formatting stays");
+    assert_eq!(cell.blocks[0].as_para().map(|p| p.plain_text()), Some("new".to_string()), "the text stays");
+
+    let mut s = doc();
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    s.run("review.nextChange", &json!({})).unwrap();
+    s.run("review.nextChange", &json!({})).unwrap();
+    s.set_selection(crate::Selection::caret(Pos::body(0, 2)));
+    s.set_selection(crate::Selection::caret(start));
+    s.run("review.reject", &json!({})).unwrap();
+    let cell = cell_of(&s);
+    assert!(cell.props.merge_change.is_some(), "no longer the navigated merge");
+    assert_eq!(cell.blocks[0].as_para().map(|p| p.plain_text()), Some(String::new()), "the tracked text at the caret was rejected");
+}

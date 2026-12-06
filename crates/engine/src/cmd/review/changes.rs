@@ -149,6 +149,19 @@ pub(crate) struct ReviewTarget {
     sel: Selection,
     style: Option<String>,
     rev: u32,
+    /// For a table's, row's or cell's change, which one: several share the cell's start, and
+    /// one revision may have made more than one of them.
+    pub(crate) scope: Option<Scope>,
+}
+
+/// Which of the changes at the start of a table cell a change is: the table's formatting, its
+/// row's, the cell's, or the cell's tracked merge or split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Table,
+    Row,
+    Cell,
+    Merge,
 }
 
 /// The navigated style change, when the selection is still the one navigation made.
@@ -172,17 +185,59 @@ fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) ->
 /// Select change `c` and remember which style or table change it is, if it is one.
 fn select_change(s: &mut Session, c: &Change) {
     s.sel = Selection { anchor: c.a.clone(), focus: c.b.clone() };
-    s.review_target = c.rev.filter(|_| c.style.is_some() || c.cell).map(|rev| ReviewTarget {
+    s.review_target = c.rev.filter(|_| c.style.is_some() || c.scope.is_some()).map(|rev| ReviewTarget {
         document: s.document_id(),
         sel: s.sel.clone(),
         style: c.style.clone(),
         rev,
+        scope: c.scope,
     });
 }
 
 /// Whether `c` is the change target `t` names.
 fn is_target(c: &Change, t: &ReviewTarget) -> bool {
-    c.rev == Some(t.rev) && c.style == t.style && (t.style.is_some() || (c.cell && c.a == t.sel.anchor))
+    c.rev == Some(t.rev) && c.style == t.style && c.scope == t.scope && (t.style.is_some() || c.a == t.sel.anchor)
+}
+
+/// Accept or reject the one table, row or cell change `scope` of the table cell `path` is in.
+/// Returns whether it was still there.
+fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, scope: Scope, accept: bool) -> Result<bool, CmdError> {
+    let Some((tp, r, c)) = path.cell() else { return Ok(false) };
+    let Some(t) = s.doc.table(story, &tp) else { return Ok(false) };
+    let cell = t.rows.get(r).and_then(|x| x.cells.get(c));
+    let there = match scope {
+        Scope::Table => t.props.fmt_change.is_some(),
+        Scope::Row => t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some()),
+        Scope::Cell => cell.is_some_and(|x| x.props.fmt_change.is_some()),
+        Scope::Merge => cell.is_some_and(|x| x.props.merge_change.is_some()),
+    };
+    if !there {
+        return Ok(false);
+    }
+    let t = s.doc.table_mut(story, &tp)?;
+    match scope {
+        Scope::Table => fmt_revisions::resolve_table(t, accept),
+        Scope::Row => {
+            if let Some(row) = t.rows.get_mut(r) {
+                fmt_revisions::resolve_row(row, accept);
+            }
+        }
+        // The cell's formatting alone: a tracked merge it also has is a change of its own.
+        Scope::Cell => {
+            if let Some(cell) = t.rows.get_mut(r).and_then(|x| x.cells.get_mut(c)) {
+                let merge = cell.props.merge_change.take();
+                fmt_revisions::resolve_cell(cell, accept);
+                cell.props.merge_change = merge;
+            }
+        }
+        // Accepted or rejected alike, only the record goes: the cells stay as they are (Word).
+        Scope::Merge => {
+            if let Some(cell) = t.rows.get_mut(r).and_then(|x| x.cells.get_mut(c)) {
+                cell.props.merge_change = None;
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// A tracked change, for navigation and the Reviewing Pane: its range, kind (`insert`,
@@ -196,12 +251,12 @@ struct Change {
     rev: Option<u32>,
     props: Vec<Value>,
     style: Option<String>,
-    cell: bool,
+    pub(crate) scope: Option<Scope>,
 }
 
 impl Change {
     fn format(a: Pos, b: Pos, rev: u32, props: Vec<Value>) -> Change {
-        Change { a, b, kind: "format", rev: Some(rev), props, style: None, cell: false }
+        Change { a, b, kind: "format", rev: Some(rev), props, style: None, scope: None }
     }
 }
 
@@ -219,7 +274,7 @@ fn mark_change(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> Opti
     } else {
         a.clone()
     };
-    Some(Change { a, b, kind, rev: p.mark.ins.or(p.mark.del), props: Vec::new(), style: None, cell: false })
+    Some(Change { a, b, kind, rev: p.mark.ins.or(p.mark.del), props: Vec::new(), style: None, scope: None })
 }
 
 /// The kind of an insertion / deletion change: `insert`, `delete`, or for one end of a move
@@ -996,9 +1051,12 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     if let Some(t) = navigated {
         let done = match &t.style {
             Some(style) => resolve_style_change(s, style, t.rev, accept),
-            // A table's, row's or cell's change: the cell's changes, not tracked text that starts
-            // there too.
-            None => resolve_cell(s, t.sel.anchor.story, &t.sel.anchor.path, accept)?,
+            // A table's, row's or cell's change: that one, not the cell's others nor tracked text
+            // that starts there too.
+            None => match t.scope {
+                Some(scope) => resolve_scope(s, t.sel.anchor.story, &t.sel.anchor.path, scope, accept)?,
+                None => false,
+            },
         };
         if done {
             return if next { select_next_unresolved(s) } else { sel_result(s) };
@@ -1082,18 +1140,30 @@ fn changes(s: &Session) -> Vec<Change> {
             let row = t.rows.get(r);
             let cell = Some(cell);
             let found = [
-                (r == 0 && c == 0).then(|| t.props.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::table_diff(&t.props)))).flatten(),
-                (c == 0).then(|| row.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::row_diff(&x.props))))).flatten(),
-                cell.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::cell_diff(&x.props)))),
+                (r == 0 && c == 0)
+                    .then(|| t.props.fmt_change.as_ref().map(|ch| (Scope::Table, ch.rev, fmt_revisions::table_diff(&t.props))))
+                    .flatten(),
+                (c == 0)
+                    .then(|| row.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Row, ch.rev, fmt_revisions::row_diff(&x.props)))))
+                    .flatten(),
+                cell.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Cell, ch.rev, fmt_revisions::cell_diff(&x.props)))),
             ];
-            for (rev, props) in found.into_iter().flatten() {
-                out.push(Change { cell: true, ..Change::format(mk(&path, 0), mk(&path, 0), rev, props) });
+            for (scope, rev, props) in found.into_iter().flatten() {
+                out.push(Change { scope: Some(scope), ..Change::format(mk(&path, 0), mk(&path, 0), rev, props) });
             }
             // A tracked merge or split of the cell: merged cells when the cell is in a merge after
             // it, else split cells (Word for Windows).
             if let Some(m) = cell.and_then(|x| x.props.merge_change) {
                 let kind = if m.v_merge.is_some() { "cellMerge" } else { "cellSplit" };
-                out.push(Change { a: mk(&path, 0), b: mk(&path, 0), kind, rev: Some(m.rev), props: Vec::new(), style: None, cell: true });
+                out.push(Change {
+                    a: mk(&path, 0),
+                    b: mk(&path, 0),
+                    kind,
+                    rev: Some(m.rev),
+                    props: Vec::new(),
+                    style: None,
+                    scope: Some(Scope::Merge),
+                });
             }
         }
         if let Some(ch) = &p.props.fmt_change {
@@ -1109,7 +1179,7 @@ fn changes(s: &Session) -> Vec<Change> {
                     rev: c.ins.or(c.del),
                     props: Vec::new(),
                     style: None,
-                    cell: false,
+                    scope: None,
                 });
             }
             let Some(ch) = &c.fmt_change else { continue };
