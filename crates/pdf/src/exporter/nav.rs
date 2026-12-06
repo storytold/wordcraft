@@ -121,7 +121,7 @@ impl Exporter<'_> {
         let Some(page) = self.lay.pages.get(pi) else { return };
         let mut found = Vec::new();
         for (i, it) in page.items.iter().enumerate() {
-            let Placed::Lines { story, path, para, l0, l1, .. } = it else { continue };
+            let Placed::Lines { story, para, l0, l1, .. } = it else { continue };
             // Read where its line is, as the page's items are ([`Exporter::page`]).
             let read = (self.at.0, page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1));
             let (Some(first), Some(last)) = (para.lines.get(*l0), l1.checked_sub(1).and_then(|l| para.lines.get(l))) else { continue };
@@ -131,7 +131,8 @@ impl Exporter<'_> {
                     continue;
                 }
                 let Some(c) = para.clusters.get(ci) else { continue };
-                let at = |off| self.lay.caret_on(&wordcraft_doc::Pos { story: *story, path: path.clone(), off }, pi).filter(|c| c.page == pi);
+                // In this piece: a repeated table header row shows the mark again on later pages.
+                let at = |off| wordcraft_layout::DocLayout::caret_in(pi, it, off);
                 let (Some(a), Some(b)) = (at(c.start), at(c.end)) else { continue };
                 // The box both carets span: across a line of upright text, down one of turned
                 // text (a caret there is as wide as the line and has no height).

@@ -4602,3 +4602,24 @@ fn a_note_link_is_read_at_its_mark() {
     let read = page.reading.get(i).copied().unwrap_or(i) + 1;
     assert_eq!(ex.links.iter().map(|l| l.at).collect::<Vec<_>>(), [(1, read)]);
 }
+
+/// #9837 review: a note mark in a table's header row is linked again where the row repeats at the
+/// top of a later page.
+#[test]
+fn a_note_mark_in_a_repeated_header_row_links_on_each_page() {
+    use wordcraft_doc::para::{InlineObject, NoteKind};
+    let mut d = Document::from_text("After");
+    let mut t = wordcraft_doc::Table::new(80, 1, 200.0);
+    t.rows[0].props.header = true;
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].blocks = vec![para_block(Paragraph::with_text(&format!("Row {i}"), CharProps::default()))];
+    }
+    d.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(t)));
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    let at = wordcraft_doc::Pos { story: wordcraft_doc::StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 0, 0]), off: 5 };
+    d.insert_object(&at, InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() }, &CharProps::default()).unwrap();
+    let pages = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default()).pages.len();
+    assert!(pages >= 2, "the table runs on to a second page");
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap()).into_owned();
+    assert_eq!(raw.matches("/Subtype /Link").count() + raw.matches("/Subtype/Link").count(), pages, "one link per page the header row is on");
+}
