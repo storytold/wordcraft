@@ -111,12 +111,27 @@ pub struct FindState {
     /// Matches from the last search: (start, end).
     #[serde(skip)]
     pub results: Vec<(Pos, Pos)>,
+    /// Generation counter bumped every time `results` is replaced or cleared.
+    #[serde(skip)]
+    pub results_gen: u64,
     pub current: usize,
     /// Reading Highlight: mark every match of `query` in the body.
     pub highlight: bool,
     /// Highlighted matches, for the document revision they were found in.
     #[serde(skip)]
     pub highlights: Option<(u64, Vec<(Pos, Pos)>)>,
+}
+
+impl FindState {
+    pub fn set_results(&mut self, results: Vec<(Pos, Pos)>) {
+        self.results = results;
+        self.results_gen = self.results_gen.wrapping_add(1);
+    }
+
+    pub fn clear_results(&mut self) {
+        self.results.clear();
+        self.results_gen = self.results_gen.wrapping_add(1);
+    }
 }
 
 #[derive(Clone)]
