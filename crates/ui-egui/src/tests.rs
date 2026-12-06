@@ -94,6 +94,65 @@ fn title_stem_omits_nul_from_each_title_source() {
     }
 }
 
+/// File › Recover draws the recovered documents' names with the interface faces: painting a
+/// recovered row asks the interface font stack for a Han face so a Chinese name does not render
+/// as a row of boxes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn non_latin_names_in_the_recover_list_get_a_face() {
+    use std::sync::Arc;
+
+    use craft::ui::fonts::FontCandidates;
+
+    use crate::test_harness::RecordingCandidates;
+
+    let with_copy = |name: &str| {
+        let root = std::env::temp_dir().join(format!(
+            "wordcraft-recover-fonts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let id = "0123456789abcdef0123456789abcdef";
+        std::fs::create_dir_all(root.join(id)).unwrap();
+        let snapshot = json!({
+            "version": 1, "generation": 1, "info": {"id": id, "name": name, "savedAt": "2026-10-11T10:42:00Z"},
+            "document": wordcraft_doc::Document::from_text("Recovered work")
+        });
+        std::fs::write(root.join(id).join("snapshot-00000000000000000001.json"), serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let mut a = app();
+        a.session.enable_recovery(root.clone(), Arc::new(|| {})).unwrap();
+        let spy = RecordingCandidates::new();
+        let spy_for_fonts = Arc::clone(&spy);
+        let mut h = crate::test_harness::builder_with_fonts(move || {
+            crate::ui_fonts(crate::i18n::Lang::EN).on_demand(spy_for_fonts as Arc<dyn FontCandidates>)
+        })
+        .with_size(egui::vec2(800.0, 600.0))
+        .build_eframe(|_| a);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            h.run_steps(1);
+            if h.state().session.recovery_ready() && !h.state().session.recovery_documents().is_empty() {
+                // One more frame draws the Recover list with the names it found.
+                h.run_steps(2);
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "the recovery copy was never found");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        (h, spy)
+    };
+    let (h_latin, spy_latin) = with_copy("Synthetic draft");
+    assert!(h_latin.query_by_label("Synthetic draft").is_some(), "Latin names are listed");
+    assert!(!spy_latin.scripts().iter().any(|s| s == "Hani"), "Latin recovered name asks for no Hani font: {:?}", spy_latin.scripts());
+    // Include U+3400 (outside the translation catalog subsets) so an embedded Chinese interface
+    // face still asks the on-demand loader for a Hani face (#9507).
+    let cjk_name = "会议记录-草稿\u{3400}";
+    let (h_cjk, spy_cjk) = with_copy(cjk_name);
+    assert!(h_cjk.query_by_label(cjk_name).is_some(), "a CJK name in Recover is listed");
+    assert!(spy_cjk.scripts().iter().any(|s| s == "Hani"), "CJK recovered name asks for a Hani font: {:?}", spy_cjk.scripts());
+}
+
 /// A harness on a document with text whose page has the keyboard.
 fn canvas_harness() -> egui_kittest::Harness<'static, WordApp> {
     let mut a = app();
@@ -389,6 +448,33 @@ fn find_shortcut_focuses_find_what() {
     let (key, fields) = open_dialog(h.state()).expect("Find dialog open");
     assert_eq!(key, "find");
     assert!(fields["find"].as_str().unwrap_or_default().ends_with("abc"), "typing went into Find what: {fields:?}");
+}
+
+/// #1610: opening a hyperlink must direct typing and paste into its address.
+#[test]
+fn hyperlink_shortcut_focuses_address_and_preserves_document() {
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Keep this text"})).unwrap();
+    a.run("select.text", json!({"text": "Keep this text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(600.0, 400.0)).build_eframe(|_| a);
+
+    for (event, expected) in [
+        (egui::Event::Paste("https://example.com".into()), "https://example.com"),
+        (egui::Event::Text("https://example.org".into()), "https://example.org"),
+    ] {
+        press(&mut h, egui::Key::K, egui::Modifiers::COMMAND);
+        assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("link")), "Link dialog open");
+        h.event(event);
+        h.step();
+        let address = h.get_by_label("Address:").value().unwrap_or_default();
+        assert_eq!(address, expected, "input replaces the initial address");
+        let display = h.get_by_label("Text to display:").value().unwrap_or_default();
+        assert_eq!(display, "Keep this text");
+        assert_eq!(body_text(h.state()), "Keep this text");
+        press(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.state().dialog_host.open_dialogs().is_empty(), "Cancel closes the dialog");
+        assert_eq!(h.state().session.selected_text(), "Keep this text", "Cancel preserves selection");
+    }
 }
 
 /// The key of the dialog a command opened, read off its reply.
@@ -787,8 +873,8 @@ fn ctrl_wheel_zoom_keeps_the_place_under_the_pointer() {
         modifiers,
         source: egui::MouseWheelSource::Unknown,
     };
-    // Away from the caret, several pages down (a wheel line scrolls less under the framework's page view).
-    for _ in 0..240 {
+    // Away from the caret, several pages down.
+    for _ in 0..40 {
         frame(&mut a, vec![wheel(-1.0, egui::Modifiers::NONE)]);
     }
     for _ in 0..60 {
@@ -1511,7 +1597,11 @@ fn prompt_message(a: &WordApp) -> Option<String> {
 fn prompt(a: &WordApp) -> Option<&'static str> {
     // The close operation is the app's, the question is the drawn window's: a prompt asked in the window of a document
     // that another window replaced is no longer the question this window asks.
-    if a.closing.as_ref().and_then(|c| c.prompt).is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::UnsavedChangesDialog>(id).is_some()) {
+    if a.closing
+        .as_ref()
+        .and_then(|c| c.prompt)
+        .is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::HostedUnsavedChangesDialog>(id).is_some())
+    {
         return Some("saveChanges");
     }
     let (key, _) = open_dialog(a)?;
@@ -1824,6 +1914,26 @@ fn a_direct_close_keeps_unsaved_changes_unless_forced() {
     }
     a.execute("file.close", json!({"force": true})).unwrap();
     assert!(!a.has_document() && !a.quit_requested);
+}
+
+/// A direct programmatic `ui.quit` never opens the Save prompt either: it refuses unsaved
+/// work unless `force` is true (#8793).
+#[test]
+fn a_direct_quit_keeps_unsaved_changes_unless_forced() {
+    let mut a = typed();
+    for params in [json!({}), json!({"force": "yes"}), json!({"force": 1})] {
+        let e = a.execute("ui.quit", params.clone()).unwrap_err();
+        assert!(e.contains("unsaved") && e.contains("force"), "{params}: {e}");
+        assert!(a.has_document() && !a.quit_requested && prompt(&a).is_none() && a.closing.is_none(), "{params}");
+    }
+    let r = a.execute("ui.quit", json!({"force": true})).unwrap();
+    assert_eq!(r, json!({"quit": true}));
+    assert!(a.quit_requested && prompt(&a).is_none());
+
+    let mut clean = app();
+    let r = clean.execute("ui.quit", json!({})).unwrap();
+    assert_eq!(r, json!({"quit": true}));
+    assert!(clean.quit_requested);
 }
 
 /// The window's close button quit at once; now it asks (the host cancels the close on false).
@@ -2209,11 +2319,8 @@ fn the_default_app_button_shows_only_with_the_hosts_hook() {
         let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
         h.run_steps(4);
         assert!(h.query_by_label("Show the community button in the title bar").is_some(), "hook {hook}: the Options page rendered");
-        // The row carries the label too (macOS shows it, with Finder's steps instead of a button): ask for the button.
-        let button = h.query_all_by_role_and_label(egui::accesskit::Role::Button, LABEL).next().is_some();
-        assert_eq!(button, hook, "hook {hook}: the button");
+        assert_eq!(h.query_all_by_label_contains(LABEL).count(), hook as usize, "hook {hook}: one caption on the button");
         if hook {
-            // The button itself, not the row that carries its label.
             h.get_by_role_and_label(egui::accesskit::Role::Button, LABEL).click();
             h.run_steps(2);
             assert_eq!(calls.get(), 1, "the button ran the hook");
@@ -2356,10 +2463,16 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
     type_after_click(&mut h, "empty ribbon space", " blank");
 
     // The status bar's view buttons.
-    h.get_by_role_and_label(Role::Button, "Web Layout").click();
+    // The View ribbon has buttons of the same names; the status bar's are the toggles.
+    fn status_view_button<'h, S>(h: &'h egui_kittest::Harness<'_, S>, name: &'h str) -> egui_kittest::Node<'h> {
+        h.query_all(egui_kittest::kittest::By::new().role(Role::Button).label(name))
+            .find(|n| egui_kittest::kittest::NodeT::accesskit_node(n).toggled().is_some())
+            .expect("the status bar view toggle")
+    }
+    status_view_button(&h, "Web Layout").click();
     type_after_click(&mut h, "Web Layout", " web");
     assert_eq!(h.state().session.view.mode, wordcraft_layout::ViewMode::Web);
-    h.get_by_role_and_label(Role::Button, "Print Layout").click();
+    status_view_button(&h, "Print Layout").click();
     type_after_click(&mut h, "Print Layout", " print");
     assert_eq!(h.state().session.view.mode, wordcraft_layout::ViewMode::Print);
 
@@ -2402,6 +2515,43 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
     h.step();
     assert!(!h.state().canvas.focused(&h.ctx), "the font size box keeps focus while edited");
     assert_eq!(body_text(h.state()), before, "typing went into the font size box, not the page");
+}
+
+/// #7757: Windows draws its system text I-beam in white over the app's surface, so the ribbon's font
+/// fields looked cursorless there. Like the page, the font size box must ask for craft's painted
+/// I-beam on a native Windows shell; other shells keep the system text cursor.
+#[test]
+fn the_ribbon_font_size_box_shows_a_painted_ibeam_on_windows() {
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use egui::accesskit::Role;
+
+    let hover_font_size = |os: Os| {
+        let shell = ShellInfo::current().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+        let spec = move || InstallSpec::new(shell, std::sync::Arc::new(craft::ui::testing::windows::NoWindows));
+        let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+        h.run_steps(4);
+        let size = h
+            .get_all_by_role(Role::TextInput)
+            .find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok()))
+            .expect("the font size box")
+            .rect();
+        h.hover_at(size.center());
+        h.step();
+        h.step();
+        h
+    };
+
+    let win = hover_font_size(Os::Windows);
+    assert!(win.output().platform_output.cursor_image.is_some(), "the font size box asks for the painted I-beam on Windows native");
+    assert_eq!(
+        craft::ui::runtime::cursor::current(&win.ctx),
+        Some(craft::behavior::cursor::Cursor::Painted(craft::behavior::cursor::PaintedCursor::IBeam)),
+        "the font size box asks for the painted I-beam"
+    );
+
+    let linux = hover_font_size(Os::Linux);
+    assert_eq!(linux.output().platform_output.cursor_icon, egui::CursorIcon::Text, "other shells keep the text cursor");
 }
 
 /// #1538: inserting WordArt leaves its text selected, so Delete erased only the text and the
@@ -2615,6 +2765,26 @@ fn host_save_as_a_copy_format_is_not_save_as() {
     let calls: Vec<(String, bool)> = got.borrow().iter().map(|(n, s, _)| (n.clone(), *s)).collect();
     assert_eq!(calls, [("report.pdf".to_string(), false), ("report.md".to_string(), false)]);
     assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("report.docx")));
+}
+
+/// A copy named like the opened file can't go to the host page, whose Save would overwrite the
+/// opened file with it (#6131 review). The bridge strips any directory from `path`, so a path
+/// whose file name matches the opened document is refused too.
+#[test]
+fn host_copy_with_the_opened_name_is_refused() {
+    let (mut a, got) = host_app(false);
+    host_open(&mut a, "report.docx");
+    for path in ["report.docx", "./report.docx", "/tmp/report.docx"] {
+        let e = a.execute("file.saveAs", json!({"path": path, "copy": true})).unwrap_err();
+        assert!(e.contains("same name"), "{path}: {e}");
+    }
+    assert!(got.borrow().is_empty(), "nothing reached the host");
+    assert!(a.session.dirty);
+    a.execute("file.saveAs", json!({"path": "other.docx", "copy": true})).unwrap();
+    a.settle_saves();
+    assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("other.docx", false)));
+    assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("report.docx")));
+    assert!(a.session.dirty);
 }
 
 /// The page not getting the file is a failed save: the document keeps its changes.
@@ -3167,10 +3337,8 @@ fn autosave_is_blocked_with_a_reason_for_files_it_cannot_keep() {
     assert!(why.contains("notes.md") && why.contains(".docx"), "{why}");
     let err = a.run("file.autosave", json!({"value": true})).unwrap_err();
     assert_eq!(err, why, "scripts are told why");
-    assert!(a.run("file.autosave", json!({"value": false})).is_ok(), "turning it off always works");
-    a.autosave = true;
 
-    // Save As .docx (what the greyed switch offers) lifts the block.
+    // Without an explicit opt-out, saving a supported copy makes it eligible for AutoSave.
     let docx = dir.join("notes.docx");
     a.run("file.saveAs", json!({"path": docx.to_string_lossy()})).unwrap();
     assert_eq!(a.autosave_block(), None);
@@ -3180,6 +3348,18 @@ fn autosave_is_blocked_with_a_reason_for_files_it_cannot_keep() {
     assert!(!a.session.dirty, "AutoSave wrote the .docx");
     assert_eq!(a.run("file.autosave", json!({})).unwrap(), json!({"value": false}), "toggling turns it off");
     assert!(!a.autosaves());
+
+    // Turning it off while blocked is also a user choice. Save As lifts the format block,
+    // but it takes the document switch to enable AutoSave again.
+    let mut opted_out = app();
+    opted_out.run("file.open", json!({"path": md.to_string_lossy()})).unwrap();
+    assert_eq!(opted_out.run("file.autosave", json!({"value": false})).unwrap(), json!({"value": false}));
+    let copy = dir.join("opted-out.docx");
+    opted_out.run("file.saveAs", json!({"path": copy.to_string_lossy()})).unwrap();
+    assert_eq!(opted_out.autosave_block(), None);
+    assert!(!opted_out.autosaves(), "Save As must preserve the explicit opt-out");
+    opted_out.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opted_out.autosaves(), "the document switch explicitly enables AutoSave");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3194,6 +3374,107 @@ fn autosave_is_unavailable_in_the_browser() {
     assert!(!a.autosaves());
     let err = a.run("file.autosave", json!({"value": true})).unwrap_err();
     assert!(err.contains("browser"), "{err}");
+}
+
+/// #3307: an opened file isn't rewritten until the user says so, but the switch says so
+/// without Save As: turning it on lets AutoSave write the file.
+#[test]
+fn turning_autosave_on_covers_a_file_only_opened_here() {
+    let dir = scratch("autosave-opened");
+    let path = dir.join("report.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let mut b = app();
+    b.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(b.autosave_block(), Some(AutoSaveBlock::NotSavedHere));
+    assert_eq!(b.autosave_switch_block(), None, "the switch lifts it itself");
+    b.run("text.insert", json!({"text": "Opened "})).unwrap();
+    b.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(b.session.dirty, "opening alone never rewrites the file");
+    assert!(b.run("file.autosave", json!({"value": "false"})).is_err());
+    assert!(!b.autosaves(), "a value that isn't a bool grants nothing");
+    assert_eq!(b.run("file.autosave", json!({})).unwrap(), json!({"value": true}));
+    assert!(b.autosaves());
+    b.autosave_tick(monotonic_ms() + 20_000.0);
+    assert!(!b.session.dirty, "AutoSave wrote the opened file");
+    assert!(b.run("file.autosave", json!({"value": false})).is_ok());
+    assert!(!b.autosaves());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `file.open` with `data` only names the file: the switch mustn't let AutoSave write a file of
+/// that name, which may hold something else entirely.
+#[test]
+fn the_autosave_switch_refuses_a_document_opened_from_bytes() {
+    let dir = scratch("autosave-bytes");
+    let path = dir.join("other.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let on_disk = std::fs::read(&path).unwrap();
+    let files = Arc::new(ScriptedFiles::new());
+    let mut b = app_with_files(files.clone());
+    let data = wordcraft_engine::cmd::insert::base64_encode(&on_disk);
+    b.execute("file.open", json!({"path": path.to_string_lossy(), "data": data})).unwrap();
+    assert_eq!(b.autosave_block(), Some(AutoSaveBlock::NotSavedHere));
+    assert_eq!(b.autosave_switch_block(), Some(AutoSaveBlock::NotSavedHere), "the switch shows the block");
+    assert!(b.run("file.autosave", json!({"value": true})).is_err());
+    b.status = None;
+    let err = b.run("file.autosave", json!({})).unwrap_err();
+    assert_eq!(status_text(&b), Some(err.as_str()), "the status bar says why");
+    b.run("text.insert", json!({"text": "Bytes "})).unwrap();
+    b.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(b.session.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), on_disk, "the named file is untouched");
+    // Open without a path only asks for the picker: it isn't a read of the shown file.
+    script_pick(&files, None);
+    b.run("file.open", json!({"path": null})).unwrap();
+    assert!(b.run("file.autosave", json!({"value": true})).is_err(), "the picker request grants nothing");
+    // A `data` that isn't a string is ignored and the file is read from disk.
+    let mut c = app();
+    c.run("file.open", json!({"path": path.to_string_lossy(), "data": null})).unwrap();
+    assert!(c.run("file.autosave", json!({"value": true})).is_ok(), "read from disk");
+    // Saving is still the way: then AutoSave covers the file.
+    b.run("file.save", json!({})).unwrap();
+    assert!(b.autosaves());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AutoSave turned off in one document stays off there when another document turns it on: the
+/// preference is shared, but a manual Save must keep the document's switch choice.
+#[test]
+fn manual_save_preserves_a_documents_autosave_opt_out() {
+    let dir = scratch("autosave-two");
+    let (first_path, second_path) = (dir.join("first.docx"), dir.join("second.docx"));
+    let mut c = typed();
+    c.run("file.save", json!({"path": second_path.to_string_lossy()})).unwrap();
+    let mut a = typed();
+    a.run("file.save", json!({"path": first_path.to_string_lossy()})).unwrap();
+    let first = a.session.document_id();
+    assert!(a.autosaves(), "saving normally enables the default");
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    a.run("file.open", json!({"path": second_path.to_string_lossy()})).unwrap();
+    assert_ne!(a.session.document_id(), first, "the second file opens beside the first");
+    a.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(a.autosaves());
+    a.show_document(first).unwrap();
+    assert!(!a.autosaves(), "the first document's switch is still off");
+    a.run("text.insert", json!({"text": "Manual save. "})).unwrap();
+    a.run("file.save", json!({})).unwrap();
+    assert!(!a.session.dirty, "manual Save still writes");
+    assert!(!a.autosaves(), "manual Save must not turn the switch back on");
+    let saved = std::fs::read(&first_path).unwrap();
+    a.run("text.insert", json!({"text": "Later edit. "})).unwrap();
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(a.session.dirty);
+    assert_eq!(std::fs::read(&first_path).unwrap(), saved, "the later edit must not reach the file");
+    // Turned back on, it covers the file it was saved to without another manual save.
+    a.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(a.autosaves());
+    a.autosave_tick(monotonic_ms() + 20_000.0);
+    assert!(!a.session.dirty);
+    let reloaded = wordcraft_engine::io::open_path(&first_path).unwrap();
+    assert!(reloaded.plain_text(wordcraft_doc::StoryRef::Body).contains("Later edit."));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Cancelling the Open picker (Mod+O) left the document as it was but turned AutoSave off.
@@ -4153,6 +4434,32 @@ fn shift_f10_opens_the_context_menu_at_the_caret() {
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire");
 }
 
+#[test]
+fn context_menu_wrap_text_submenu_returns_focus_to_page() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    for _ in 0..6 {
+        h.step();
+    }
+    h.state_mut().run("insert.shape", json!({"shape": "rect"})).unwrap();
+    h.step();
+    h.state_mut().run("ui.contextMenu", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.state().canvas.context_menu_open, "context menu opened");
+
+    h.get_by_role_and_label(Role::MenuItem, "Wrap Text").hover();
+    h.step();
+    h.step();
+    h.get_by_role_and_label(Role::MenuItemRadio, "Square").click();
+    h.step();
+    h.step();
+
+    let ctx = h.ctx.clone();
+    assert!(h.state().canvas.focused(&ctx), "page regains keyboard focus after Wrap Text submenu action");
+}
+
 /// #7673: with nothing selected the text menu greys Cut and Copy, as production did; a selection enables them.
 #[test]
 fn the_context_menu_greys_cut_and_copy_without_a_selection() {
@@ -4356,4 +4663,28 @@ fn touchpad_and_mouse_scroll_speed_scaling_and_preferences() {
     restored.apply_prefs(a.prefs());
     assert_eq!(restored.ui.touchpad_scroll_speed, ScrollSpeed::Fast);
     assert_eq!(restored.ui.scroll_speed, ScrollSpeed::Fast);
+}
+
+/// #7069: AutoSave doesn't write over a file another program changed after it was saved here: it
+/// says so in the status bar and stops until the user saves.
+#[test]
+fn autosave_leaves_a_file_another_program_changed() {
+    let dir = scratch("autosave-theirs");
+    let path = dir.join("shared.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(a.autosaves());
+    let theirs = wordcraft_engine::io::save_bytes("shared.docx", &wordcraft_doc::Document::from_text("Theirs")).unwrap();
+    std::fs::write(&path, &theirs).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    a.run("text.insert", json!({"text": "More "})).unwrap();
+    a.status = None;
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "their changes stay");
+    let msg = status_text(&a).unwrap_or_default().to_string();
+    assert!(msg.contains("AutoSave") && msg.contains("shared.docx"), "{msg:?}");
+    assert!(!a.autosaves(), "AutoSave stops for the file");
+    assert!(a.session.dirty);
+    let _ = std::fs::remove_dir_all(&dir);
 }

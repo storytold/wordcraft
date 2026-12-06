@@ -284,14 +284,17 @@ fn import_chunk(c: &wordcraft_docx::AltChunk) -> Option<Document> {
         || matches!(ext.as_str(), "mht" | "mhtml")
         || mht::is_mht(b)
     {
-        mht::import(b)
+        mht::import(b).map_err(|e| log::warn!("altChunk {}: the MHT cannot be read: {e}", c.part)).ok()?
     } else if ct.contains("rtf") || ext == "rtf" || b.starts_with(b"{\\rtf") {
-        rtf::import(b).ok()?
+        rtf::import(b).map_err(|e| log::warn!("altChunk {}: the RTF cannot be read: {e}", c.part)).ok()?
     } else if ct.contains("html") || matches!(ext.as_str(), "html" | "htm" | "xhtml") {
         html::import_page(&html::decode_as(b, charset), &|_| None)
+            .map_err(|e| log::warn!("altChunk {}: the HTML cannot be read: {e}", c.part))
+            .ok()?
     } else if ct == "text/plain" || ext == "txt" {
         txt::import(b)
     } else {
+        log::warn!("altChunk {}: its type ({ct}) is not one WordCraft reads", c.part);
         return None;
     };
     // shortcut: pictures fit the chunk's default page, not the section it lands in; fit them there if wide pictures in chunks overflow narrow sections.
@@ -496,7 +499,7 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
         // Pictures referenced by a relative path load from beside the HTML file.
         let images = LocalImages::new(path.parent().unwrap_or(std::path::Path::new("")));
         let html = wordcraft_formats::html::decode(&bytes);
-        let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region));
+        let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region))?;
         fit_pictures(&mut doc);
         opened(&mut doc);
         return Ok((doc, false));
@@ -506,7 +509,7 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
 
 /// Largest document file opened by path.
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_DOCUMENT: u64 = 2 << 30;
+const MAX_DOCUMENT: u64 = 2u64 << 30;
 
 /// The bytes of the document at `path`, read as `file.open` reads a path: inside the automation
 /// read root, and only a regular file of at most 2 GB. A named pipe would block the open and a
@@ -873,6 +876,64 @@ pub fn package_title(path: &std::path::Path, max_file: u64, max_part: u64) -> Op
     wordcraft_docx::package_title(std::io::BufReader::new(file), max_part)
 }
 
+/// How a file looks on disk without reading it: its size and last-modified time. Another
+/// program's write changes one or both, so a document compares the stamp it took when it read or
+/// saved the file with the file's stamp now before AutoSave writes over it (#7069). A writer
+/// that keeps both (same size, and the modified time set back) goes unseen: the check reads no
+/// content, so AutoSave costs no read of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// The [`FileStamp`] of the file at `path`, `None` when there is none (or it can't be looked at).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|meta| FileStamp::of(&meta))
+}
+
+impl FileStamp {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn of(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp { len: meta.len(), modified: meta.modified().ok() }
+    }
+}
+
+/// Why a save that may write only over an unchanged file ([`save_path_checked`]) wrote nothing.
+#[derive(Debug)]
+struct ChangedOnDisk(String);
+
+impl std::fmt::Display for ChangedOnDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} was changed or removed by another program after it was opened or saved here", self.0)
+    }
+}
+
+impl std::error::Error for ChangedOnDisk {}
+
+/// Write `bytes` to `path` as [`save_path_with`] does, and return the written file's stamp. With
+/// `unchanged`, only while the file at `path` still has that stamp, checked once the new bytes
+/// are ready, just before they replace it (AutoSave, #7069): otherwise nothing is written.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
+    let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
+    let check = || match unchanged {
+        Some(stamp) if file_stamp(path) != Some(stamp) => Err(std::io::Error::other(ChangedOnDisk(name()))),
+        _ => Ok(()),
+    };
+    match safe_save::write_checked(path, bytes, check) {
+        Ok(meta) => Ok(FileStamp::of(&meta)),
+        Err(e) if e.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>()) => Err(e.to_string()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn file_stamp(_path: &std::path::Path) -> Option<FileStamp> {
+    None
+}
+
 /// Rename without replacing another file, respecting both automation access roots.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn rename_file(source: &std::path::Path, destination: &std::path::Path) -> Result<(), String> {
@@ -937,9 +998,22 @@ pub fn save_path(path: &std::path::Path, doc: &Document) -> Result<(), String> {
 /// [`save_path`], encrypted with `password` as [`save_bytes_with`] does.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_path_with(path: &std::path::Path, doc: &Document, password: Option<&str>, opts: &ExportOptions) -> Result<(), String> {
+    save_path_checked(path, doc, password, opts, None).map(|_| ())
+}
+
+/// [`save_path_with`], returning the written file's stamp; with `unchanged`, writing only over a
+/// file that still has that stamp (see [`write_checked`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_path_checked(
+    path: &std::path::Path,
+    doc: &Document,
+    password: Option<&str>,
+    opts: &ExportOptions,
+    unchanged: Option<FileStamp>,
+) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
     let bytes = save_bytes_with(&path.to_string_lossy(), doc, password, opts)?;
-    safe_save::write(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
+    write_checked(path, &bytes, unchanged)
 }
 
 /// Saves a document to `path` with optional password and export options on web targets.
@@ -951,13 +1025,36 @@ pub fn save_path_with(path: &std::path::Path, _doc: &Document, _password: Option
 /// Write `text` to `path` as it is (a Markdown file's own text), as safely as [`save_path_with`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_text_path(path: &std::path::Path, text: &str) -> Result<(), String> {
+    save_text_path_checked(path, text, None).map(|_| ())
+}
+
+/// [`save_text_path`], returning the written file's stamp; with `unchanged`, writing only over a
+/// file that still has that stamp (see [`write_checked`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_text_path_checked(path: &std::path::Path, text: &str, unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
-    safe_save::write(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+    write_checked(path, text.as_bytes(), unchanged)
 }
 
 /// Write `text` to `path` as it is (a Markdown file's own text), as safely as [`save_path_with`].
 #[cfg(target_arch = "wasm32")]
 pub fn save_text_path(path: &std::path::Path, _text: &str) -> Result<(), String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_text_path_checked(path: &std::path::Path, _text: &str, _unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_path_checked(
+    path: &std::path::Path,
+    _doc: &Document,
+    _password: Option<&str>,
+    _opts: &ExportOptions,
+    _unchanged: Option<FileStamp>,
+) -> Result<FileStamp, String> {
     Err(format!("{}: files are saved through the browser on the web", path.display()))
 }
 

@@ -9,8 +9,9 @@ use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Sizing, cli
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{PreviewPane, PreviewState, PreviewZoom};
+use craft::ui::primitives::ContentPainterCx;
 use craft::ui::primitives::textures::{Priority, Revision, TextureState, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
-use egui::{Color32, ColorImage, Ui};
+use egui::{Color32, ColorImage, Mesh, Rect, Shape, Stroke, StrokeKind, Ui, Vec2, pos2};
 use wordcraft_layout::DocLayout;
 
 use super::{PrintPage, layout_key, preview_options};
@@ -54,7 +55,7 @@ impl ThumbSource<usize> for SheetSource<'_> {
 
     fn render(&self, key: &usize, request: &ThumbRequest) -> ThumbRender {
         let Some(sheet) = self.sheets.get(*key) else { return ThumbRender::Blank };
-        let side = request.side.max(1) as usize;
+        let side = (request.side as usize).max(1);
         let scale = side as f32 / sheet.width.max(sheet.height).max(1.0);
         let w = ((sheet.width * scale).round() as usize).clamp(1, side);
         let h = ((sheet.height * scale).round() as usize).clamp(1, side);
@@ -70,26 +71,66 @@ impl ThumbSource<usize> for SheetSource<'_> {
             let y0 = ((slot.y + (slot.height - pg.h * k) / 2.0) * scale).round() as i64;
             let page = wordcraft_render::render_page(&self.app.session.doc, pg, page_scale, &preview_options(self.app));
             let straight = page.to_straight();
-            let row_len = (page.width as usize).max(1) * 4;
-            for (row, line) in straight.chunks_exact(row_len).enumerate() {
-                let y = y0 + row as i64;
-                if y < 0 || y >= h as i64 {
-                    continue;
-                }
-                for (col, px) in line.as_chunks::<4>().0.iter().enumerate() {
-                    let x = x0 + col as i64;
-                    if x < 0 || x >= w as i64 {
-                        continue;
-                    }
-                    let Some(dst) = image.pixels.get_mut(y as usize * w + x as usize) else { continue };
-                    let a = u32::from(px[3]);
-                    let mix = |src: u8, under: u8| ((u32::from(src) * a + u32::from(under) * (255 - a) + 127) / 255) as u8;
-                    *dst = Color32::from_rgb(mix(px[0], dst.r()), mix(px[1], dst.g()), mix(px[2], dst.b()));
-                }
-            }
+            composite_page(&mut image, &straight, (page.width as usize).max(1), x0, y0);
         }
         ThumbRender::Ready(image)
     }
+}
+
+/// Composite straight RGBA page pixels over the paper, clipped to the physical sheet.
+fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i64, y0: i64) {
+    let [sheet_w, sheet_h] = image.size;
+    let row_len = page_w * 4;
+    for (row, line) in straight.chunks_exact(row_len).enumerate() {
+        let y = y0 + row as i64;
+        if y < 0 || y >= sheet_h as i64 {
+            continue;
+        }
+        for (col, px) in line.as_chunks::<4>().0.iter().enumerate() {
+            let x = x0 + col as i64;
+            if x < 0 || x >= sheet_w as i64 {
+                continue;
+            }
+            let Some(dst) = image.pixels.get_mut(y as usize * sheet_w + x as usize) else { continue };
+            let a = u32::from(px[3]);
+            let mix = |src: u8, under: u8| ((u32::from(src) * a + u32::from(under) * (255 - a) + 127) / 255) as u8;
+            *dst = Color32::from_rgb(mix(px[0], dst.r()), mix(px[1], dst.g()), mix(px[2], dst.b()));
+        }
+    }
+}
+
+/// Paper stays white in every theme. This neutral outline has 3:1 contrast against it.
+const SHEET_EDGE: Color32 = Color32::from_gray(145);
+const EDGE_WIDTH: f32 = 1.0;
+/// Fit inside the plot frame with room for the stroke and its antialiasing.
+const FIT_INSET: f32 = 5.0;
+
+fn paint_sheet_edge(draw: &ContentPainterCx, picture: Rect) {
+    let painter = &draw.painter;
+    let gap = 1.0 / painter.ctx().pixels_per_point();
+    let outline = picture.expand(gap);
+    let clip = painter.clip_rect();
+    let room = (picture.min - clip.min).min(clip.max - picture.max).min_elem();
+    if room <= 0.0 || clip.contains_rect(outline.expand(EDGE_WIDTH)) {
+        painter.rect_stroke(outline, 0, Stroke::new(EDGE_WIDTH, SHEET_EDGE), StrokeKind::Outside);
+        return;
+    }
+
+    // The sheet fits, but the normal gap and stroke don't. Use only the space outside the
+    // picture. A mesh has no stroke feather that could reach back into the page.
+    let width = EDGE_WIDTH.min(room);
+    let inner = picture.expand(gap.min(room - width));
+    let outer = inner.expand(width).intersect(clip);
+    let mut edge = Mesh::default();
+    for band in [
+        Rect::from_min_max(outer.min, pos2(outer.max.x, inner.min.y)),
+        Rect::from_min_max(pos2(outer.min.x, inner.max.y), outer.max),
+        Rect::from_min_max(pos2(outer.min.x, inner.min.y), pos2(inner.min.x, inner.max.y)),
+        Rect::from_min_max(pos2(inner.max.x, inner.min.y), pos2(outer.max.x, inner.max.y)),
+    ] {
+        edge.add_colored_rect(band, SHEET_EDGE);
+    }
+    painter.add(Shape::mesh(edge));
 }
 
 /// The preview (#1156): the sheet fills the pane, a bar below pages through the sheets and zooms; zoomed in,
@@ -120,15 +161,44 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     // The pane takes the room the settings column leaves, the bar under it (production: the sheet at the page's
     // height, the bar at its foot).
     Stack::new().fill().show(ui, |ui, _| {
+        let well_id = ui.scope_id().with("sheet-well");
+        let well = ctx.data(|data| data.get_temp::<Vec2>(well_id));
+        let mut pane_view = view.clone();
         let shown = match state.shown() {
-            Some(texture) => PreviewState::Ready(texture.sized()),
+            Some(texture) => {
+                let texture = texture.sized();
+                if view.fit
+                    && let Some(well) = well
+                {
+                    let inside = (well - Vec2::splat(2.0 * FIT_INSET)).max(Vec2::ZERO);
+                    pane_view.transform = PreviewPane::fit_view(texture.size, inside, &view.range);
+                    pane_view.fit = false;
+                }
+                PreviewState::Ready(texture)
+            }
             None => match state {
                 TextureState::Failed { .. } => PreviewState::Failed(tl!("The preview could not be drawn").into()),
                 _ => PreviewState::Pending(None),
             },
         };
-        let pane = PreviewPane::state(label.clone(), shown, &view).sizing(Sizing::Fill).show(ui);
-        view = pane.view.unwrap_or(pane.shown);
+        let ready = matches!(shown, PreviewState::Ready(_));
+        let pane = PreviewPane::state(label.clone(), shown, &pane_view)
+            .sizing(Sizing::Fill)
+            .overlay(|draw, _, picture| paint_sheet_edge(draw, picture))
+            .show(ui);
+        // Stack gives the well its final height after accounting for the bar below it.
+        let measured = pane.response.rect.size();
+        if well != Some(measured) {
+            ctx.data_mut(|data| data.insert_temp(well_id, measured));
+            if ready && view.fit {
+                ctx.request_discard("print preview well size changed");
+            }
+        }
+        if let Some(changed) = pane.view {
+            view = changed;
+        } else {
+            view.transform = pane.shown.transform;
+        }
         Row::new().show(ui, |ui, _| {
             // Production's sheet count between a back and a forward chevron, each named for the sheet it goes to.
             let previous = IconButton::new(IconId::new("chevronLeft"))
@@ -161,5 +231,294 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     app.print.view = view;
     if let Some(next) = step {
         app.print.settings.preview = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use serde_json::json;
+    use wordcraft_doc::{Document, Paragraph, Rgb, para_block};
+    use wordcraft_engine::Session;
+
+    const PAPER: Rgb = Rgb(200, 10, 20);
+
+    fn preview_document(paper: Option<Rgb>) -> Document {
+        let mut doc = Document::new();
+        doc.settings.page_color = paper;
+        doc.last_section.page_w = 72.0;
+        doc.last_section.page_h = 96.0;
+        doc.last_section.margin_left = 8.0;
+        doc.last_section.margin_right = 8.0;
+        doc.last_section.margin_top = 8.0;
+        doc.last_section.margin_bottom = 8.0;
+        doc
+    }
+
+    fn render_first_sheet(app: &WordApp, request: &ThumbRequest) -> ColorImage {
+        let lay = app.session.print_layout(app.session.prefs.print_markup);
+        let settings = app.print.settings.params();
+        let sheets = wordcraft_engine::print::sheets(&settings, &lay, app.session.current_pages(&lay)).unwrap();
+        let ThumbRender::Ready(image) = SheetSource::new(app, &lay, &sheets).render(&0, request) else {
+            panic!("the sheet must render immediately");
+        };
+        image
+    }
+
+    #[test]
+    fn print_preview_sheet_texture_keeps_all_four_content_edges() {
+        let request = ThumbRequest::for_cell(192.0, 1.0);
+        for (paper, expected) in [(Some(PAPER), Color32::from_rgb(200, 10, 20)), (None, Color32::WHITE)] {
+            let app = WordApp::new(Session::new(preview_document(paper)), crate::Services::default());
+            let image = render_first_sheet(&app, &request);
+            assert_eq!(image.size, [144, 192], "only the physical sheet is in the texture");
+            assert!(image.pixels.iter().all(|&pixel| pixel == expected), "paper reaches all four edges");
+        }
+    }
+
+    #[test]
+    fn print_preview_sheet_texture_keeps_white_gutters_for_two_up_landscape() {
+        let mut doc = preview_document(Some(PAPER));
+        let mut second = Paragraph::new();
+        second.props.page_break_before = Some(true);
+        doc.body = vec![para_block(Paragraph::new()), para_block(second)];
+        let mut app = WordApp::new(Session::new(doc), crate::Services::default());
+        app.print.settings.pages_per_sheet = "2".into();
+        app.print.settings.orientation = "landscape".into();
+        let request = ThumbRequest::for_cell(192.0, 1.0);
+        let image = render_first_sheet(&app, &request);
+        let [w, h] = image.size;
+        assert_eq!([w, h], [192, 144]);
+        for y in [0, h - 1] {
+            assert!(image.pixels[y * w..(y + 1) * w].iter().all(|&pixel| pixel == Color32::WHITE));
+        }
+        assert!(image.pixels[h / 2 * w..(h / 2 + 1) * w].iter().all(|&pixel| pixel == Color32::from_rgb(200, 10, 20)));
+    }
+
+    fn sheet_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], found: &mut Vec<(&'a egui::Shape, Rect)>) {
+        fn collect<'a>(shape: &'a egui::Shape, clip: Rect, found: &mut Vec<(&'a egui::Shape, Rect)>) {
+            if let egui::Shape::Vec(children) = shape {
+                for child in children {
+                    collect(child, clip, found);
+                }
+            } else {
+                found.push((shape, clip));
+            }
+        }
+        for clipped in shapes {
+            collect(&clipped.shape, clipped.clip_rect, found);
+        }
+    }
+
+    #[test]
+    fn print_preview_paints_an_outside_outline_around_the_actual_picture() {
+        let app = WordApp::new(Session::new(preview_document(Some(PAPER))), crate::Services::default());
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.state_mut().run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
+        h.run_steps(6);
+        let fit_scale = h.state().print.view.transform.scale;
+        assert!(h.state().print.view.fit);
+
+        for (factor, fits) in [(1.0, true), (0.65, true), (1.25, false)] {
+            if factor != 1.0 {
+                h.state_mut().print.view = h.state().print.view.zoomed_to(fit_scale * factor);
+                h.run_steps(2);
+            }
+            let mut shapes = Vec::new();
+            sheet_shapes(&h.output().shapes, &mut shapes);
+            let (outline, clip) = shapes
+                .iter()
+                .find_map(|&(shape, clip)| match shape {
+                    egui::Shape::Rect(rect) if rect.stroke.color == SHEET_EDGE => Some((rect, clip)),
+                    _ => None,
+                })
+                .expect("the actual preview emits its outline");
+            assert_eq!(outline.stroke_kind, StrokeKind::Outside);
+            assert_eq!(outline.fill, Color32::TRANSPARENT);
+            let contrast = contrast_against_white(outline.stroke.color);
+            assert!(contrast >= 3.0, "rendered sheet edge contrast {contrast:.2}:1 is below 3:1");
+            let picture = outline.rect.shrink(1.0 / h.ctx.pixels_per_point());
+            let visible = if fits { picture } else { picture.intersect(clip) };
+            let draws_picture = shapes.iter().any(|&(shape, _)| match shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                    let bounds = mesh.calc_bounds();
+                    (bounds.center() - visible.center()).length() < 2.0 && (bounds.size() - visible.size()).abs().max_elem() < 4.0
+                }
+                _ => false,
+            });
+            assert!(draws_picture, "the outline follows the page texture at zoom factor {factor}");
+            if fits {
+                assert!(clip.contains_rect(outline.rect.expand(outline.stroke.width)), "all four outline sides fit");
+            } else {
+                assert!(!clip.contains_rect(picture), "the actual page extends past the clip when zoomed in");
+            }
+        }
+    }
+
+    #[test]
+    fn discrete_preview_zoom_keeps_the_outline_of_a_visible_sheet() {
+        use craft::ui::patterns::form_dialogs::PreviewView;
+        use egui::load::SizedTexture;
+
+        struct Fixture {
+            texture: SizedTexture,
+            view: PreviewView,
+            well: Vec2,
+            geometry: Option<(Rect, Rect)>,
+        }
+
+        for (ppp, previous) in [(1.0, 0.5), (2.0, 0.125)] {
+            // At this well width the real thumbnail request rounds to a 368px or 736px long side.
+            // Pick a viewport height just beyond the resulting sheet at the next discrete zoom.
+            let view = PrintPage::fit_view().zoomed_to(previous).zoomed_in();
+            let width = 362.5;
+            let request = ThumbRequest::for_cell(width, ppp);
+            let long = request.side as f32;
+            let texture_size = Vec2::new(long * 0.75, long);
+            let well = Vec2::new(width, long * view.transform.scale + 2.5);
+            let texture = SizedTexture::new(egui::TextureId::User(9610), texture_size);
+            let mut h = crate::test_harness::builder().with_size(Vec2::splat(480.0)).with_pixels_per_point(ppp).build_ui_state(
+                |ui, state: &mut Fixture| {
+                    let rect = Rect::from_min_size(ui.next_widget_position(), state.well);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        let view = state.view.clone();
+                        PreviewPane::state("Print preview", PreviewState::Ready(state.texture), &view)
+                            .sizing(Sizing::Fill)
+                            .overlay(|draw, _, picture| {
+                                state.geometry = Some((picture, draw.painter.clip_rect()));
+                                paint_sheet_edge(draw, picture);
+                            })
+                            .show(ui);
+                    });
+                },
+                Fixture { texture, view, well, geometry: None },
+            );
+            h.run_steps(2);
+            let (picture, clip) = h.state().geometry.unwrap();
+            let size_at_zoom = texture_size * h.state().view.transform.scale;
+            assert!(!h.state().view.fit);
+            assert_eq!(h.state().view.transform.scale, if ppp == 1.0 { 0.75 } else { 0.25 });
+            assert!((picture.size() - size_at_zoom).abs().max_elem() < 0.01);
+            assert!(clip.contains_rect(picture));
+            assert!(!clip.contains_rect(picture.expand(1.0 / ppp + EDGE_WIDTH)), "the old stroke was clipped at {ppp}x");
+
+            let mut shapes = Vec::new();
+            sheet_shapes(&h.output().shapes, &mut shapes);
+            assert!(
+                shapes.iter().any(|(shape, _)| matches!(shape, egui::Shape::Mesh(mesh)
+                if mesh.texture_id == texture.id && (mesh.calc_bounds().size() - picture.size()).abs().max_elem() < 0.01)),
+                "the full sheet is drawn"
+            );
+            let edge = shapes
+                .iter()
+                .find_map(|(shape, _)| match shape {
+                    egui::Shape::Mesh(mesh) if mesh.vertices.len() == 16 && mesh.vertices.iter().all(|v| v.color == SHEET_EDGE) => Some(mesh),
+                    _ => None,
+                })
+                .expect("the viewport contains the outline on all four sides");
+            assert!(clip.contains_rect(edge.calc_bounds()));
+            for band in edge.vertices.as_chunks::<4>().0 {
+                let bounds = Rect::from_points(&[band[0].pos, band[1].pos, band[2].pos, band[3].pos]);
+                let overlap = bounds.intersect(picture);
+                assert!(bounds.width() > 0.0 && bounds.height() > 0.0);
+                assert!(overlap.width() <= 0.0 || overlap.height() <= 0.0, "the outline stays off the sheet");
+            }
+
+            let state = h.state_mut();
+            state.view = state.view.zoomed_in();
+            state.view.transform.offset.y = 8.0;
+            h.run_steps(2);
+            let (picture, clip) = h.state().geometry.unwrap();
+            assert!(!clip.contains_rect(picture), "this zoom genuinely clips the sheet");
+            assert!((picture.center().y - clip.center().y - 8.0).abs() < 0.1, "pan retains its requested offset");
+            let mut shapes = Vec::new();
+            sheet_shapes(&h.output().shapes, &mut shapes);
+            assert!(
+                shapes.iter().any(|(shape, _)| matches!(shape, egui::Shape::Rect(rect)
+                if rect.stroke.color == SHEET_EDGE && rect.rect == picture.expand(1.0 / ppp))),
+                "the offscreen outline still follows the paper's real edge"
+            );
+        }
+    }
+
+    #[test]
+    fn sub_point_room_keeps_the_sheet_outline_inside_the_clip() {
+        use craft::ui::patterns::form_dialogs::PreviewView;
+        use egui::load::SizedTexture;
+
+        struct Fixture {
+            texture: SizedTexture,
+            view: PreviewView,
+            well: Vec2,
+            clip_height: f32,
+            geometry: Option<(Rect, Rect)>,
+        }
+
+        for (ppp, previous) in [(1.0, 0.5), (2.0, 0.125)] {
+            let view = PrintPage::fit_view().zoomed_to(previous).zoomed_in();
+            let width = 362.5;
+            let long = ThumbRequest::for_cell(width, ppp).side as f32;
+            let texture_size = Vec2::new(long * 0.75, long);
+            let sheet_h = long * view.transform.scale;
+            let well = Vec2::new(width, sheet_h + 2.5);
+            let texture = SizedTexture::new(egui::TextureId::User(9693), texture_size);
+            let mut h = crate::test_harness::builder().with_size(Vec2::splat(480.0)).with_pixels_per_point(ppp).build_ui_state(
+                |ui, state: &mut Fixture| {
+                    let rect = Rect::from_min_size(ui.next_widget_position(), state.well);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        let view = state.view.clone();
+                        let tight = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), state.clip_height));
+                        ui.set_clip_rect(tight);
+                        PreviewPane::state("Print preview", PreviewState::Ready(state.texture), &view)
+                            .sizing(Sizing::Fill)
+                            .overlay(|draw, _, picture| {
+                                state.geometry = Some((picture, draw.painter.clip_rect()));
+                                paint_sheet_edge(draw, picture);
+                            })
+                            .show(ui);
+                    });
+                },
+                Fixture { texture, view, well, clip_height: sheet_h + 1.0, geometry: None },
+            );
+            h.run_steps(2);
+            let (picture, clip) = h.state().geometry.unwrap();
+            let room = (picture.min - clip.min).min(clip.max - picture.max).min_elem();
+            assert!(room > 0.0 && room < 1.0, "expected sub-point room, got {room}");
+            let mut shapes = Vec::new();
+            sheet_shapes(&h.output().shapes, &mut shapes);
+            let edge = shapes
+                .iter()
+                .find_map(|(shape, _)| match shape {
+                    egui::Shape::Mesh(mesh) if mesh.vertices.len() == 16 && mesh.vertices.iter().all(|v| v.color == SHEET_EDGE) => Some(mesh),
+                    _ => None,
+                })
+                .expect("sub-point room still emits the band outline inside the clip");
+            assert!(clip.contains_rect(edge.calc_bounds()));
+        }
+    }
+
+    #[test]
+    fn sheet_edge_meets_3_to_1_contrast_against_white() {
+        let srgb = f64::from(SHEET_EDGE.r()) / 255.0;
+        let lum = if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) };
+        let contrast = 1.05 / (lum + 0.05);
+        assert!(contrast >= 3.0, "sheet edge contrast {contrast:.2}:1 is below 3:1");
+    }
+
+    fn contrast_against_white(c: Color32) -> f64 {
+        let lin = |u: u8| {
+            let srgb = f64::from(u) / 255.0;
+            if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+        };
+        let lum = 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
+        1.05 / (lum + 0.05)
     }
 }
