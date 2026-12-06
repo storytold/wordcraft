@@ -99,6 +99,44 @@ fn insert_object_picks_a_file_and_inserts_its_contents() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+#[test]
+fn object_picker_result_does_not_insert_into_a_replacement_document() {
+    let dir = scratch("object-replaced-document");
+    let path = dir.join("object.txt");
+    std::fs::write(&path, "Text from the picked file").unwrap();
+    let (mut a, files) = async_app();
+    let original = a.session.document_id();
+    a.run("insert.object", json!({})).unwrap();
+    a.execute("file.closeDocument", json!({"force": true})).unwrap();
+    assert_ne!(a.session.document_id(), original);
+
+    answer(&files, Some(&path.to_string_lossy()));
+    assert!(a.poll_file_dialog().unwrap().is_err());
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).is_empty());
+    assert!(!a.session.dirty);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn browse_in_wordcraft_keeps_the_pending_object_insertion() {
+    let dir = scratch("object-fallback");
+    let path = dir.join("object.txt");
+    std::fs::write(&path, "Text from the picked file").unwrap();
+    let (mut a, files) = async_app();
+    let original = a.session.document_id();
+    a.run("insert.object", json!({})).unwrap();
+    a.run("ui.fileBrowser", json!({"folder": dir})).unwrap();
+    let fallback = request(&files, 1);
+    assert!(fallback.fallback);
+    assert_eq!(fallback.purpose, "object");
+
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(a.session.document_id(), original);
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Text from the picked file"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// #2445: Save on an imported binary Word file asks for DOCX, preserving the import on Cancel.
 #[test]
 fn imported_word_save_asks_for_docx_and_preserves_the_original() {

@@ -1113,6 +1113,11 @@ impl WordApp {
     /// cancelled). `folder` is where it starts, when it lies inside the automation folder.
     #[cfg(not(target_arch = "wasm32"))]
     fn ask_file_browser(&mut self, purpose: &str, folder: Option<&str>) -> Result<Value, String> {
+        if purpose == "document"
+            && let Some(result) = self.recover_object_picker(folder)
+        {
+            return result;
+        }
         // An export that was waiting on the system dialog keeps its format.
         let pending = self.give_up_file_dialog();
         let document = self.session.document_id();
