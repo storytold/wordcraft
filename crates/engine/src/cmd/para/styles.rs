@@ -191,13 +191,42 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
 fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) -> Result<T, CmdError> {
     use serde::de::{DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess, Visitor};
 
-    struct StrictDe<'a>(&'a Value);
-    struct StrictSeq<'a>(std::slice::Iter<'a, Value>);
-    struct StrictMap<'a>(serde_json::map::Iter<'a>, Option<&'a Value>);
-    struct StrictEnum<'a>(&'a str, &'a Value);
+    struct StrictDe<'a> {
+        value: &'a Value,
+        path: String,
+    }
+    struct StrictSeq<'a> {
+        iter: std::slice::Iter<'a, Value>,
+        path: &'a str,
+        index: usize,
+    }
+    struct StrictMap<'a> {
+        iter: serde_json::map::Iter<'a>,
+        path: &'a str,
+        current_key: Option<&'a str>,
+        pending: Option<&'a Value>,
+    }
+    struct StrictEnum<'a> {
+        variant: &'a str,
+        value: &'a Value,
+        path: String,
+    }
+
+    fn format_expected(fields: &[&str]) -> String {
+        match fields {
+            [] => "there are no fields".into(),
+            [one] => format!("expected `{one}`"),
+            [a, b] => format!("expected `{a}` or `{b}`"),
+            _ => {
+                let list = fields.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+                format!("expected one of {list}")
+            }
+        }
+    }
 
     // Internally tagged enums buffer their fields before decoding them, bypassing StrictMap.
-    fn validate_text_fill(fill: &Value) -> Result<(), serde_json::Error> {
+    fn validate_text_fill(path: &str, fill: &Value) -> Result<(), serde_json::Error> {
+        let fill_path = format!("{path}.fill");
         let tag = fill.get("type").or_else(|| fill.get(0));
         // Serde's numeric variant indices follow the TextFill declaration order.
         let fields: &[_] = match (tag.and_then(Value::as_str), tag.and_then(Value::as_u64)) {
@@ -208,7 +237,7 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
         };
         let stops = if let Some(map) = fill.as_object() {
             if let Some(key) = map.keys().find(|key| !fields.contains(&key.as_str())) {
-                return Err(serde::de::Error::custom(format!("`textEffects.fill`: unknown field `{key}`")));
+                return Err(serde::de::Error::custom(format!("`{fill_path}`: unknown field `{key}`, {}", format_expected(fields))));
             }
             map.get("stops")
         } else if fields.contains(&"stops") {
@@ -217,9 +246,11 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
             None
         };
         if let Some(stops) = stops.and_then(Value::as_array) {
-            for stop in stops {
-                <wordcraft_doc::wordart::GradStop as serde::Deserialize>::deserialize(StrictDe(stop))
-                    .map_err(|e| serde::de::Error::custom(format!("`textEffects.fill.stops`: {e}")))?;
+            for (i, stop) in stops.iter().enumerate() {
+                <wordcraft_doc::wordart::GradStop as serde::Deserialize>::deserialize(StrictDe {
+                    value: stop,
+                    path: format!("{fill_path}.stops[{i}]"),
+                })?;
             }
         }
         Ok(())
@@ -228,36 +259,46 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
     impl<'de> SeqAccess<'de> for StrictSeq<'_> {
         type Error = serde_json::Error;
         fn next_element_seed<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<Option<S::Value>, Self::Error> {
-            self.0.next().map(|v| seed.deserialize(StrictDe(v))).transpose()
+            let Some(v) = self.iter.next() else { return Ok(None) };
+            let idx = self.index;
+            self.index += 1;
+            seed.deserialize(StrictDe { value: v, path: format!("{}[{idx}]", self.path) }).map(Some)
         }
     }
 
     impl<'de> MapAccess<'de> for StrictMap<'_> {
         type Error = serde_json::Error;
         fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-            let Some((k, v)) = self.0.next() else { return Ok(None) };
-            self.1 = Some(v);
+            let Some((k, v)) = self.iter.next() else { return Ok(None) };
+            self.current_key = Some(k.as_str());
+            self.pending = Some(v);
             seed.deserialize(k.as_str().into_deserializer()).map(Some)
         }
         fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
-            let v = self.1.take().ok_or_else(|| serde::de::Error::custom("missing map value"))?;
-            seed.deserialize(StrictDe(v))
+            let v = self.pending.take().ok_or_else(|| serde::de::Error::custom("missing map value"))?;
+            let key = self.current_key.take().unwrap_or("");
+            seed.deserialize(StrictDe { value: v, path: format!("{}.{key}", self.path) })
         }
     }
 
     impl<'de> VariantAccess<'de> for StrictEnum<'_> {
         type Error = serde_json::Error;
         fn unit_variant(self) -> Result<(), Self::Error> {
-            serde::Deserialize::deserialize(self.1)
+            serde::Deserialize::deserialize(self.value)
         }
         fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
-            seed.deserialize(StrictDe(self.1))
+            seed.deserialize(StrictDe { value: self.value, path: format!("{}.{}", self.path, self.variant) })
         }
         fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error> {
-            serde::Deserializer::deserialize_tuple(StrictDe(self.1), len, visitor)
+            serde::Deserializer::deserialize_tuple(StrictDe { value: self.value, path: format!("{}.{}", self.path, self.variant) }, len, visitor)
         }
         fn struct_variant<V: Visitor<'de>>(self, fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
-            serde::Deserializer::deserialize_struct(StrictDe(self.1), "", fields, visitor)
+            serde::Deserializer::deserialize_struct(
+                StrictDe { value: self.value, path: format!("{}.{}", self.path, self.variant) },
+                "",
+                fields,
+                visitor,
+            )
         }
     }
 
@@ -265,7 +306,7 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
         type Error = serde_json::Error;
         type Variant = Self;
         fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
-            let val = seed.deserialize(self.0.into_deserializer())?;
+            let val = seed.deserialize(self.variant.into_deserializer())?;
             Ok((val, self))
         }
     }
@@ -274,18 +315,18 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
         type Error = serde_json::Error;
 
         fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            match self.0 {
+            match self.value {
                 Value::Null => visitor.visit_unit(),
                 Value::Bool(b) => visitor.visit_bool(*b),
                 Value::Number(n) => n.deserialize_any(visitor),
                 Value::String(s) => visitor.visit_str(s),
-                Value::Array(arr) => visitor.visit_seq(StrictSeq(arr.iter())),
-                Value::Object(map) => visitor.visit_map(StrictMap(map.iter(), None)),
+                Value::Array(arr) => visitor.visit_seq(StrictSeq { iter: arr.iter(), path: &self.path, index: 0 }),
+                Value::Object(map) => visitor.visit_map(StrictMap { iter: map.iter(), path: &self.path, current_key: None, pending: None }),
             }
         }
 
         fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            if self.0.is_null() { visitor.visit_none() } else { visitor.visit_some(self) }
+            if self.value.is_null() { visitor.visit_none() } else { visitor.visit_some(self) }
         }
 
         fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
@@ -298,11 +339,11 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
             _variants: &'static [&'static str],
             visitor: V,
         ) -> Result<V::Value, Self::Error> {
-            match self.0 {
+            match self.value {
                 Value::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
                 Value::Object(map) if map.len() == 1 => {
                     if let Some((k, v)) = map.iter().next() {
-                        visitor.visit_enum(StrictEnum(k, v))
+                        visitor.visit_enum(StrictEnum { variant: k, value: v, path: self.path })
                     } else {
                         self.deserialize_any(visitor)
                     }
@@ -318,21 +359,21 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
             visitor: V,
         ) -> Result<V::Value, Self::Error> {
             if name == "TextEffects" {
-                let fill = match self.0 {
+                let fill = match self.value {
                     Value::Array(values) => fields.iter().position(|&field| field == "fill").and_then(|index| values.get(index)),
-                    _ => self.0.get("fill"),
+                    _ => self.value.get("fill"),
                 };
                 if let Some(fill) = fill {
-                    validate_text_fill(fill)?;
+                    validate_text_fill(&self.path, fill)?;
                 }
             }
-            if let Value::Object(map) = self.0 {
+            if let Value::Object(map) = self.value {
                 for key in map.keys() {
                     if !fields.contains(&key.as_str()) {
-                        return Err(serde::de::Error::custom(format!("unknown field `{key}`")));
+                        return Err(serde::de::Error::custom(format!("`{}`: unknown field `{key}`, {}", self.path, format_expected(fields))));
                     }
                 }
-                return visitor.visit_map(StrictMap(map.iter(), None));
+                return visitor.visit_map(StrictMap { iter: map.iter(), path: &self.path, current_key: None, pending: None });
             }
             self.deserialize_any(visitor)
         }
@@ -343,7 +384,14 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
         }
     }
 
-    T::deserialize(StrictDe(v)).map_err(|e| CmdError::Params(format!("`{section}`: {e}")))
+    T::deserialize(StrictDe { value: v, path: section.to_string() }).map_err(|e| {
+        let msg = e.to_string();
+        if msg.starts_with(&format!("`{section}`")) || msg.starts_with(&format!("`{section}.")) {
+            CmdError::Params(msg)
+        } else {
+            CmdError::Params(format!("`{section}`: {msg}"))
+        }
+    })
 }
 
 /// Modify a style's character and paragraph formatting, display name or next-paragraph style.
