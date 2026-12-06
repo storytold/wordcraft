@@ -111,7 +111,8 @@ fn object_picker_result_does_not_insert_into_a_replacement_document() {
     assert_ne!(a.session.document_id(), original);
 
     answer(&files, Some(&path.to_string_lossy()));
-    assert!(a.poll_file_dialog().unwrap().is_err());
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert_eq!(status_text(&a), error);
     assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).is_empty());
     assert!(!a.session.dirty);
     std::fs::remove_dir_all(dir).ok();
@@ -125,7 +126,10 @@ fn browse_in_wordcraft_keeps_the_pending_object_insertion() {
     let (mut a, files) = async_app();
     let original = a.session.document_id();
     a.run("insert.object", json!({})).unwrap();
+    a.run("ui.backstage", json!({"value": true, "page": "open"})).unwrap();
+    assert!(a.ui.backstage);
     a.run("ui.fileBrowser", json!({"folder": dir})).unwrap();
+    assert!(!a.ui.backstage);
     let fallback = request(&files, 1);
     assert!(fallback.fallback);
     assert_eq!(fallback.purpose, "object");

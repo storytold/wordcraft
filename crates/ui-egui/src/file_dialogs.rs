@@ -202,6 +202,7 @@ impl WordApp {
         }
         let pending = self.file_dialog.take()?;
         self.host.files().forget(pending.id);
+        self.ui.backstage = false;
         let folder = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok());
         Some(wordcraft_engine::file_access::confine(pending.roots.as_ref(), || {
             let mut request = with_open_filters(PickRequest::open("object"), "document").fallback(true);
@@ -310,9 +311,12 @@ impl WordApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             AfterPick::Object { document } => {
+                self.canvas.focus_page_after_pass();
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 if document != self.session.document_id() {
-                    return Err(tl!("The document changed while the file dialog was open.").to_string());
+                    let error = tl!("The document changed while the file dialog was open.").to_string();
+                    self.status(error.clone());
+                    return Err(error);
                 }
                 self.run("insert.object", json!({"path": path}))
             }
