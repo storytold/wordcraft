@@ -1939,6 +1939,7 @@ enum Kind {
     Fold,
 }
 
+#[cfg(test)]
 pub(super) fn collapse_noise_matches(ops: &[Op]) -> Vec<Op> {
     collapse_noise_matches_with(ops, |_| false)
 }
