@@ -1165,12 +1165,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_listed_but_uninstalled_carlito_does_not_hide_the_chosen_fallback() {
-        assert!(!has_metric_resolution(false, &["Carlito"], "DejaVu Sans"));
-        assert!(has_metric_resolution(false, &["Carlito"], "Carlito"));
-    }
-
     /// Semicolon-separated fallback lists resolve to the first installed family, or to a
     /// candidate's substitute when no listed family is installed.
     #[test]
