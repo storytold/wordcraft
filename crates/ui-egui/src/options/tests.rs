@@ -788,3 +788,20 @@ fn empty_initials_box_paints_the_default_initials() {
     };
     assert!(shown().iter().any(|t| t == "ZQ"), "empty box paints the default initials");
 }
+
+/// Turning AutoSave off in Options lasts beyond a restart, and settings saved before the
+/// preference existed keep AutoSave on (#6238).
+#[test]
+fn autosave_preference_survives_a_restart() {
+    let mut a = app();
+    with_model(&mut a, true, |m| m.set("save.autosave", PrefValue::Bool(false)));
+    assert!(!a.autosave, "the Options row turns AutoSave off");
+    let mut restarted = app();
+    assert!(restarted.autosave, "a new window starts with AutoSave on");
+    restarted.apply_prefs(a.prefs());
+    assert!(!restarted.autosave, "the saved choice comes back");
+    let (old, _) = legacy_ui_json(br#"{"tab":"Home"}"#).unwrap();
+    let mut b = app();
+    b.apply_prefs(old);
+    assert!(b.autosave, "settings from before the preference keep AutoSave on");
+}

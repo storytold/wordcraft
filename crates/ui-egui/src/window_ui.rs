@@ -275,6 +275,7 @@ impl WordApp {
             dark_page: _,
             numerals: _,
             check_spelling: _,
+            autosave: _,
             caret_animation: _,
             keyboard: _,
             print: _,
