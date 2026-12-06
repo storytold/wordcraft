@@ -50,14 +50,13 @@ fn assignable(binding: &Binding) -> bool {
     chord.mods.cmd || chord.mods.ctrl || chord.mods.alt || chord.is_function_key()
 }
 
+fn tab_with(def: &CommandDef, linked_tab: impl FnOnce(&str) -> Option<&'static str>) -> &str {
+    def.paths.first().and_then(|path| path.first()).map(String::as_str).or_else(|| linked_tab(&def.command.id)).unwrap_or_default()
+}
+
 /// The ribbon tab a command lives on, in English (the first part of its path).
 fn tab(def: &CommandDef) -> &str {
-    def.paths
-        .first()
-        .and_then(|path| path.first())
-        .map(String::as_str)
-        .or_else(|| crate::app::command_board::linked_command_tab(&def.command.id))
-        .unwrap_or_default()
+    tab_with(def, crate::app::command_board::linked_command_tab)
 }
 
 /// Tabs that come up with the selection or a view, besides the engine's contextual ones; they share one Categories entry.
@@ -328,6 +327,22 @@ mod tests {
         assert_eq!(listing(&copy), ["Insert", "All Commands"]);
         assert_eq!(listing(&CommandDef::new(CommandRef::new("format.bold"), "Bold", Scope::app())), ["Other", "All Commands"]);
         assert_eq!(areas.last().map(|a| a.id), Some("All Commands"), "All Commands comes last");
+    }
+
+    /// #9401 / #9183: a linked edit command's fallback tab comes from the registry location, so moving
+    /// `edit.copy` to another tab in the registry moves its Customize Keyboard category too.
+    #[test]
+    fn linked_command_tab_follows_the_registry_location() {
+        use craft::keymap::{CommandDef, Scope};
+        use wordcraft_engine::{CommandSpec, Registry};
+
+        let copy = CommandDef::new(CommandRef::new("edit.copy"), "Copy", Scope::app());
+        let builtin = wordcraft_engine::cmd::registry();
+        assert_eq!(super::tab_with(&copy, |id| crate::app::command_board::linked_command_tab_in(id, &builtin)), "Home");
+
+        let moved_spec = builtin.get("edit.copy").expect("edit.copy in registry");
+        let moved = Registry::new(vec![CommandSpec { location: "Review › Clipboard", ..*moved_spec }]);
+        assert_eq!(super::tab_with(&copy, |id| crate::app::command_board::linked_command_tab_in(id, &moved)), "Review");
     }
 
     /// #7971: under another language, and for the SmartArt tab that shows as "Diagram Design", commands still land
