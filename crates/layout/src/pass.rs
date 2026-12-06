@@ -402,8 +402,13 @@ fn place_block(ctx: &mut Ctx, pb: &mut PageBuilder, outline: &Option<OutlinePass
         (Block::Para(p), None) => place_para(ctx, pb, p, block, body_top),
         (Block::Table(t), _) => place_table(ctx, pb, t, block, body_top),
     }
-    // The lists that start over after a section break do (#7382).
-    if let Block::Para(p) = &**b
+    after_block(ctx, block);
+}
+
+/// After body block `block` is placed: where it ends a section, the lists that start over after
+/// a section break do (#7382). Every pass that places blocks in order calls it.
+fn after_block(ctx: &mut Ctx, block: usize) {
+    if let Some(Block::Para(p)) = ctx.doc.body.get(block).map(|b| &**b)
         && p.section.is_some()
     {
         ctx.counters.section_break(&ctx.doc.numbering);
@@ -744,6 +749,7 @@ fn balance_pass<'a>(
             Some(Block::Table(t)) => place_table(ctx, pb, t, block, body_top),
             None => break,
         }
+        after_block(ctx, block);
         // Spilled onto another page: too short (and no need to lay out the rest).
         if pb.pages.len() > page + 1 {
             break;
