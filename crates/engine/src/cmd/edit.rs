@@ -233,6 +233,9 @@ fn copy_markdown(s: &mut Session, _: &Value) -> CmdResult {
     let Some(f) = f else { return Ok(json!({"text": ""})) };
     let mut d = f.to_document();
     d.styles = s.doc.styles.clone();
+    // The list paragraphs' numbering refers to the source's list definitions; without them
+    // the export writes them as plain paragraphs, with no bullets or numbers.
+    d.numbering = s.doc.numbering.clone();
     if d.media.is_empty() {
         d.media = s.doc.media.clone();
     }

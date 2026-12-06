@@ -2674,6 +2674,20 @@ fn copy_as_markdown_puts_the_markdown_source_on_the_clipboard() {
     run(&mut s, "select.column", json!({"anchor": Pos::body(0, 2), "focus": Pos::body(2, 4)}));
     let md = run(&mut s, "edit.copyMarkdown", json!({}))["text"].as_str().unwrap_or_default().to_string();
     assert!(md.matches("cd").count() == 3 && !md.contains('a') && !md.contains('e'), "{md}");
+
+    // Bulleted and numbered lists keep their markers: the copy carries the list definitions.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "dot one\ndot two\nstep one\nstep two"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 7}}));
+    run(&mut s, "para.bullets", json!({}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 2, "off": 0}, "focus": {"block": 3, "off": 8}}));
+    run(&mut s, "para.numbering", json!({}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 3, "off": 8}}));
+    let md = run(&mut s, "edit.copyMarkdown", json!({}))["text"].as_str().unwrap_or_default().to_string();
+    let marked = |item: &str| md.lines().find(|l| l.contains(item)).is_some_and(|l| l.trim_start() != item);
+    assert!(["dot one", "dot two", "step one", "step two"].iter().all(|i| marked(i)), "every item keeps a list marker: {md}");
+    let numbered = |item: &str| md.lines().find(|l| l.contains(item)).is_some_and(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()));
+    assert!(numbered("step one") && !numbered("dot one"), "numbered items are numbered, bullets are not: {md}");
 }
 
 /// Pasting a single inline-highlighted word into the middle of an unshaded paragraph keeps run
