@@ -254,6 +254,10 @@ struct BoxBudget {
     costs: BTreeMap<u32, usize>,
     /// Boxes left without a story because the paste's budget couldn't hold theirs.
     skipped: usize,
+    /// Boxes left without a story because allocating a new part id failed.
+    alloc_failed: usize,
+    /// First part-allocation error seen while adopting text boxes, logged once at the end.
+    alloc_error: Option<String>,
     /// A box the fragment has no story for may show this document's story of that id (a
     /// fragment copied from this document without its parts). Off for another document's
     /// fragment, whose ids mean nothing here.
@@ -262,7 +266,25 @@ struct BoxBudget {
 
 impl BoxBudget {
     fn new() -> BoxBudget {
-        BoxBudget { stories: MAX_PASTED_BOXES, bytes: MAX_PASTED_BOX_BYTES, active: Vec::new(), costs: BTreeMap::new(), skipped: 0, local: true }
+        BoxBudget {
+            stories: MAX_PASTED_BOXES,
+            bytes: MAX_PASTED_BOX_BYTES,
+            active: Vec::new(),
+            costs: BTreeMap::new(),
+            skipped: 0,
+            alloc_failed: 0,
+            alloc_error: None,
+            local: true,
+        }
+    }
+
+    fn warn_alloc_failed(&self) {
+        if self.alloc_failed > 0 {
+            let reason = self.alloc_error.as_deref().unwrap_or("no free part id");
+            let noun = if self.alloc_failed == 1 { "text box is" } else { "text boxes are" };
+            // Once per paste, not once per box (follow-up to #9854).
+            log::warn!("adopt_text_box: {} {noun} left empty; cannot add a part: {reason}", self.alloc_failed);
+        }
     }
 }
 
@@ -1352,6 +1374,7 @@ impl Document {
                 p.blocks = blocks.into_iter().map(Arc::new).collect();
             }
         }
+        budget.warn_alloc_failed();
         for (id, c) in &src.comments {
             if let (Some(new), Some(part)) = (comments.get(id), notes.get(&c.part)) {
                 let parent = c.parent.and_then(|p| comments.get(&p).copied());
@@ -1372,6 +1395,7 @@ impl Document {
         let Fragment { mut blocks, parts, .. } = self.adopt_in(src, keep_styles, perms);
         let mut budget = BoxBudget::new();
         self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+        budget.warn_alloc_failed();
         blocks
     }
 
@@ -1580,6 +1604,13 @@ impl Document {
     /// fragment without them, from this document's text box of that id). A box whose story can't
     /// be found keeps no story rather than showing an unrelated one.
     fn adopt_text_boxes(&mut self, blocks: &mut [Block], parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget) {
+        self.adopt_text_boxes_with(blocks, parts, depth, budget, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks));
+    }
+
+    fn adopt_text_boxes_with<F>(&mut self, blocks: &mut [Block], parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget, add_part: &mut F)
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let mut any = false;
         for b in blocks.iter() {
             each_para(b, 0, &mut |p| any |= box_ids(p).next().is_some());
@@ -1593,7 +1624,7 @@ impl Document {
                 for o in p.objects.iter_mut() {
                     for story in o.text_box_slots() {
                         if let Some(old) = *story {
-                            *story = self.adopt_text_box(old, parts, depth, budget);
+                            *story = self.adopt_text_box(old, parts, depth, budget, add_part);
                             changed = true;
                         }
                     }
@@ -1609,7 +1640,10 @@ impl Document {
     /// text boxes are shared with the source (copy-on-write), the others copied. A box showing a
     /// story it is inside, or whose story the paste's budget can't hold, gets none (CWE-400);
     /// only that box: a later box with a smaller story is still copied while the budget lasts.
-    fn adopt_text_box(&mut self, old: u32, parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget) -> Option<u32> {
+    fn adopt_text_box<F>(&mut self, old: u32, parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget, add_part: &mut F) -> Option<u32>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         if depth >= MAX_BOX_DEPTH || budget.active.contains(&old) {
             return None;
         }
@@ -1644,17 +1678,20 @@ impl Document {
             each_para(&b, 0, &mut |p| boxes |= box_ids(p).next().is_some());
             if boxes {
                 let mut copy = (*b).clone();
-                self.adopt_text_boxes(std::slice::from_mut(&mut copy), parts, depth + 1, budget);
+                self.adopt_text_boxes_with(std::slice::from_mut(&mut copy), parts, depth + 1, budget, add_part);
                 blocks.push(Arc::new(copy));
             } else {
                 blocks.push(b);
             }
         }
         budget.active.pop();
-        let id = match self.try_add_part(PartKind::TextBox, blocks) {
+        let id = match add_part(self, blocks) {
             Ok(id) => id,
             Err(e) => {
-                log::warn!("adopt_text_boxes: cannot add a part: {e}");
+                budget.alloc_failed = budget.alloc_failed.saturating_add(1);
+                if budget.alloc_error.is_none() {
+                    budget.alloc_error = Some(e.to_string());
+                }
                 return None;
             }
         };
@@ -1705,6 +1742,7 @@ impl Document {
                 budget.skipped
             );
         }
+        budget.warn_alloc_failed();
         blocks
     }
 
@@ -1738,6 +1776,7 @@ impl Document {
                 budget.skipped
             );
         }
+        budget.warn_alloc_failed();
         // Single paragraph: inline insert keeping runs.
         if blocks.len() == 1
             && let Some(Block::Para(src)) = blocks.first()
