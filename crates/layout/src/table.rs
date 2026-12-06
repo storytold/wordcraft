@@ -681,13 +681,13 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
 }
 
 pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, in_cell: bool) -> TableLayout {
-    layout_table_rows(ctx, story, t, path, avail, depth, in_cell, RowScope::All)
+    layout_table_rows(ctx, story, t, path, avail, depth, RowScope::All { in_cell })
 }
 
 /// Lay out only the first `count` rows of `t`, keeping column widths, borders, and vertical-merge
 /// boundaries true to the whole table (for look-ahead checks like `table_start_need`).
 pub(crate) fn layout_table_prefix(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, count: usize) -> TableLayout {
-    layout_table_rows(ctx, story, t, path, avail, depth, false, RowScope::Prefix(count))
+    layout_table_rows(ctx, story, t, path, avail, depth, RowScope::Prefix(count))
 }
 
 /// Row `ri` of the body table laid out again for where it lands on a page, `room` points above the
@@ -697,14 +697,17 @@ pub(crate) fn layout_table_prefix(ctx: &mut Ctx, story: StoryRef, t: &Table, pat
 pub fn layout_table_row_in(ctx: &mut Ctx, t: &Table, path: &[u32], avail: f32, ri: usize, room: f32) -> Option<RowLayout> {
     // A look ahead: list and equation numbers in the cells don't count again.
     let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
-    let mut tl = layout_table_rows(ctx, StoryRef::Body, t, path, avail, 1, false, RowScope::Only(ri, room));
+    let mut tl = layout_table_rows(ctx, StoryRef::Body, t, path, avail, 1, RowScope::Only(ri, room));
     (ctx.counters, ctx.eq_count) = (counters, eq_count);
     tl.rows.pop()
 }
 
 #[derive(Clone, Copy)]
 enum RowScope {
-    All,
+    /// Every row; `in_cell` when the table is nested in a table cell.
+    All {
+        in_cell: bool,
+    },
     Prefix(usize),
     Only(usize, f32),
 }
@@ -741,16 +744,8 @@ pub(crate) fn merge_rows_after(t: &Table, ri: usize) -> usize {
 /// [`layout_table`], or with `RowScope::Prefix(n)` only the first `n` rows, or with
 /// `RowScope::Only(row, room)` just that row, its merged cells aligned within `room` (see
 /// [`layout_table_row_in`]).
-fn layout_table_rows(
-    ctx: &mut Ctx,
-    story: StoryRef,
-    t: &Table,
-    path: &[u32],
-    avail: f32,
-    depth: usize,
-    in_cell: bool,
-    scope: RowScope,
-) -> TableLayout {
+fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, scope: RowScope) -> TableLayout {
+    let in_cell = matches!(scope, RowScope::All { in_cell: true });
     let style = table_style(ctx, t);
     // Cell text formatting and looks per set of style parts, built once per table.
     let mut cell_text: Vec<(Region, CellText)> = Vec::new();
@@ -759,7 +754,7 @@ fn layout_table_rows(
     let nrows = t.rows.len();
     let layout_count = match scope {
         RowScope::Prefix(n) => n.min(nrows),
-        RowScope::All | RowScope::Only(..) => nrows,
+        RowScope::All { .. } | RowScope::Only(..) => nrows,
     };
     // First pass: lay out every cell's content.
 
@@ -947,7 +942,7 @@ fn layout_table_rows(
     }
     let only = match scope {
         RowScope::Only(row, room) => Some((row, room)),
-        RowScope::All | RowScope::Prefix(..) => None,
+        RowScope::All { .. } | RowScope::Prefix(..) => None,
     };
     grow_vertical_merges(t, &rows, &mut heights);
     finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only })
