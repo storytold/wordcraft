@@ -317,7 +317,8 @@ fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
     let p = a.session.doc.para_mut(StoryRef::Body, &Path::top(header)).unwrap();
     let field_offset = p.objects_with_offsets().find(|(_, o)| is_index(o)).unwrap().0;
     p.delete(0, field_offset).unwrap();
-    *p.objects.iter_mut().find(|o| is_index(o)).unwrap() = InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false };
+    *p.objects.iter_mut().find(|o| is_index(o)).unwrap() =
+        InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false, form: String::new() };
     let entry = a.session.doc.para_mut(StoryRef::Body, &Path::top(header + 1)).unwrap();
     entry.insert_object(entry.len(), InlineObject::FieldEnd, &Default::default()).unwrap();
     a.session.touch();
