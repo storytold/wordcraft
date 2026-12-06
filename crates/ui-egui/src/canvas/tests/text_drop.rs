@@ -155,6 +155,25 @@ fn a_press_off_the_selection_still_selects() {
     assert_eq!(selection(&h), (Pos::body(0, 6), Pos::body(0, 16)));
 }
 
+/// In a document protected as read only every drop is refused, so a press on the selection drags
+/// out a new selection, as a press elsewhere does.
+#[test]
+fn a_read_only_document_selects_instead_of_dragging() {
+    let mut h = window();
+    h.state_mut().run("review.restrict", json!({"mode": "readOnly"})).unwrap();
+    h.state_mut().run("select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 10)})).unwrap();
+    steps(&mut h, 3);
+    let (from, to) = (at_off(&mut h, 6), at_off(&mut h, 16));
+    h.event(egui::Event::PointerMoved(from));
+    steps(&mut h, 2);
+    assert_ne!(cursor(&h), egui::CursorIcon::Default, "the text pointer: nothing to pick up");
+    press_drag(&mut h, from, to, egui::Modifiers::NONE, |h| {
+        assert!(h.state().canvas.text_drop.is_none());
+    });
+    assert_eq!(body(&h), "The quick brown fox jumps");
+    assert_eq!(selection(&h), (Pos::body(0, 6), Pos::body(0, 16)), "a new selection");
+}
+
 /// A selection running from text into a table takes whole rows, and moving it would empty their
 /// cells, so a press on it starts a new selection instead.
 #[test]

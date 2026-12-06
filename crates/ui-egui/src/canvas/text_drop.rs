@@ -53,12 +53,12 @@ pub(super) fn picks_up(m: egui::Modifiers) -> bool {
 }
 
 /// Whether the point (page points) is on selected text that a press there would pick up to drag:
-/// inside its highlight, with File › Options › Advanced allowing it. A press on the highlight's left
+/// inside its highlight, with File › Options › Advanced allowing it and `edit.moveText` enabled (not
+/// in a read-only protected document, where every drop is refused). A press on the highlight's left
 /// or right edge (the caret place at either end) starts a new selection there, as a press does.
 pub(super) fn on_selected_text(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32) -> bool {
     let s = &app.session;
-    if !s.prefs.drag_and_drop || s.view.read_mode || s.painter.is_some() || s.math.is_some() || wordcraft_engine::cmd::drag_drop::why_not(s).is_some()
-    {
+    if !s.prefs.drag_and_drop || s.view.read_mode || s.painter.is_some() || s.math.is_some() || s.why_disabled("edit.moveText").is_some() {
         return false;
     }
     let (a, b) = s.sel.ordered();
