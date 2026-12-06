@@ -51,7 +51,7 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     let pass = ui.ctx().cumulative_pass_nr();
     let run = ui.data(|d| d.get_temp::<FontWheelRun>(key)).filter(|run| run.from == current && pass <= run.pass.saturating_add(1));
     let mut family = run.as_ref().map_or(current, |run| run.to.as_str()).to_string();
-    let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), &mut family);
+    let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), Bind::bound(&mut family));
     painted_ibeam_over(ui, &out.edit.response);
     // The wheel proposes with a gesture, which commits in a later pass, usually one with no wheel input.
     let wheeled = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })));

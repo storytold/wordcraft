@@ -88,12 +88,12 @@ pub fn font_picker<'a>(
 
 /// The ribbon's and mini toolbar's font box over `family`. Add Font… and Load System Installed
 /// Fonts… run their commands here; the output carries the pick and its hover preview.
-pub fn font_box(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>, family: &mut String) -> FontPickerOutput {
-    let warning = app.font_box_warning(family);
+pub fn font_box(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>, family: Bind<'_, String>) -> FontPickerOutput {
+    let warning = family.value().and_then(|family| app.font_box_warning(family));
     let rows = actions();
     let catalog = app.font_catalog();
     // PLAN: assumed `UiState::font_picker: FontPickerSettings`, replacing `recent_fonts` (app-hub).
-    let out = font_picker(label, Bind::bound(family), &catalog, Bind::bound(&mut app.ui.font_picker), &rows, warning.as_deref()).show(ui);
+    let out = font_picker(label, family, &catalog, Bind::bound(&mut app.ui.font_picker), &rows, warning.as_deref()).show(ui);
     if let Some(command) = out.action.and_then(action_command) {
         let _ = app.run(command, json!({}));
     }

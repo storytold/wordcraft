@@ -3,7 +3,7 @@ use std::sync::Arc;
 use craft::font_manager::missing::MissingFontsWords;
 use craft::host::{Host, PickKind, ScriptedFiles};
 use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Props as _, Show as _, tooltip};
+use craft::ui::contract::{Bind, Props as _, Show as _, tooltip};
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::kittest::{By, NodeT, Queryable};
@@ -236,7 +236,7 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
 
     let mut h = crate::test_harness::builder().with_size(vec2(400.0, 900.0)).build_ui_state(
         |ui, (app, family): &mut (WordApp, String)| {
-            let _ = super::font_box(ui, app, "Font", family);
+            let _ = super::font_box(ui, app, "Font", Bind::bound(family));
         },
         (app, MISSING.to_string()),
     );
