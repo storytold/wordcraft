@@ -123,19 +123,23 @@ fn resolve_cell(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, ac
     Ok(true)
 }
 
+fn has_style_change(sheet: &wordcraft_doc::styles::StyleSheet) -> bool {
+    sheet.styles.iter().any(|st| {
+        st.para_change.is_some()
+            || st.chr_change.is_some()
+            || st.para.fmt_change.is_some()
+            || st.chr.fmt_change.is_some()
+            || st.para.num_change.is_some()
+    })
+}
+
 /// Accept or reject every style-definition change when the whole body is selected. A text range
 /// that merely begins at the document start must not resolve unrelated style revisions.
 fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result<bool, CmdError> {
     if !whole_body {
         return Ok(false);
     }
-    if !s.doc.styles.styles.iter().any(|st| {
-        st.para_change.is_some()
-            || st.chr_change.is_some()
-            || st.para.fmt_change.is_some()
-            || st.chr.fmt_change.is_some()
-            || st.para.num_change.is_some()
-    }) {
+    if !has_style_change(&s.doc.styles) {
         return Ok(false);
     }
     fmt_revisions::resolve_styles(std::sync::Arc::make_mut(&mut s.doc.styles), accept);
@@ -354,7 +358,9 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
         fmt_revisions::resolve_containers(&mut part.blocks, accept, 0);
     }
     fmt_revisions::resolve_section(&mut s.doc.last_section, accept);
-    fmt_revisions::resolve_styles(std::sync::Arc::make_mut(&mut s.doc.styles), accept);
+    if has_style_change(&s.doc.styles) {
+        fmt_revisions::resolve_styles(std::sync::Arc::make_mut(&mut s.doc.styles), accept);
+    }
     // The note separators are block lists of their own, not stories; they must not keep ids of
     // revisions that are about to be dropped.
     for sep in [&mut s.doc.footnote_separators, &mut s.doc.endnote_separators] {

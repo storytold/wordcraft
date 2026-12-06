@@ -4657,6 +4657,68 @@ fn setting_style_numbering_clears_numbering_from_base() {
     assert!(!s.doc.styles.get("Heading1").unwrap().numbering_from_base);
 }
 
+/// #5841: Changing a base style's list via `list.define` or `styles.modify` propagates immediately
+/// to styles whose numbering is inherited (`numbering_from_base`) so session state agrees with save.
+#[test]
+fn changing_base_style_list_recomputes_inheriting_styles() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "item"}));
+    {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        if let Some(h1) = sheet.get_mut("Heading1") {
+            h1.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+            h1.numbering_from_base = false;
+        }
+        if let Some(h2) = sheet.get_mut("Heading2") {
+            h2.based_on = Some("Heading1".into());
+            h2.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 1 });
+            h2.numbering_from_base = true;
+        }
+    }
+
+    let defined = run(&mut s, "list.define", json!({"levels": [{"format": "decimal", "text": "%1.", "style": "Heading1"}]}));
+    let new_num = defined["num"].as_u64().unwrap() as u32;
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert!(h2.numbering_from_base);
+    assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: new_num, level: 1 }));
+
+    let other_num = new_num + 1;
+    run(&mut s, "styles.modify", json!({"style": "Heading1", "para": {"numbering": {"num": other_num, "level": 0}}}));
+    let h2 = s.doc.styles.get("Heading2").unwrap();
+    assert_eq!(h2.para.numbering, Some(wordcraft_doc::props::NumRef { num: other_num, level: 1 }));
+}
+
+/// #5841: Accept/Reject All skips style resolution and `Arc::make_mut` when no style has a change,
+/// and `recompute_inherited_numbering` resolves thousands of inheriting styles in linear time.
+#[test]
+fn resolve_all_guards_styles_and_recompute_scales_with_many_styles() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "plain"}));
+    let styles_before = Arc::clone(&s.doc.styles);
+    run(&mut s, "review.acceptAll", json!({}));
+    assert!(Arc::ptr_eq(&styles_before, &s.doc.styles), "acceptAll should not clone styles when no style has changes");
+
+    let mut sheet = wordcraft_doc::styles::StyleSheet::builtin();
+    if let Some(h1) = sheet.get_mut("Heading1") {
+        h1.para.numbering = Some(wordcraft_doc::props::NumRef { num: 7, level: 0 });
+        h1.numbering_from_base = false;
+    }
+    for i in 0..2_000usize {
+        sheet.styles.push(wordcraft_doc::styles::Style {
+            id: format!("Inheriting{i}"),
+            name: format!("Inheriting {i}"),
+            kind: wordcraft_doc::styles::StyleKind::Paragraph,
+            based_on: Some("Heading1".into()),
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: 1, level: 1 }), ..Default::default() },
+            numbering_from_base: true,
+            ..Default::default()
+        });
+    }
+    let updated = crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut sheet);
+    assert_eq!(updated.len(), 2_000);
+    assert_eq!(sheet.get("Inheriting1999").unwrap().para.numbering, Some(wordcraft_doc::props::NumRef { num: 7, level: 1 }));
+}
+
 /// #2697 review: every style change sits at the same collapsed anchor, so Accept or Reject of
 /// the navigated one must resolve that revision only, not another author's style change. A caret
 /// put at the document start by other means resolves none of them; Accept/Reject All still

@@ -8,6 +8,7 @@
 //! Like Word, an author's later changes to the same text keep the formatting before their first
 //! one, and formatting changed back to what it was stops being a change.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -142,10 +143,6 @@ impl Recorder<'_> {
 
     /// Record formatting changes between matching blocks in `before` and `after`.
     fn blocks(&mut self, before: &Blocks, after: &mut Blocks, depth: usize) {
-        self.blocks_with(before, after, depth, false);
-    }
-
-    fn blocks_with(&mut self, before: &Blocks, after: &mut Blocks, depth: usize, compare_table: bool) {
         if before.len() != after.len() || depth > MAX_DEPTH {
             return;
         }
@@ -154,14 +151,9 @@ impl Recorder<'_> {
                 continue;
             }
             match (&**b, &**a) {
-                (Block::Para(pb), Block::Para(pa)) if pb.text == pa.text || compare_table => {
-                    let same_text = pb.text == pa.text;
+                (Block::Para(pb), Block::Para(pa)) if pb.text == pa.text => {
                     if let Block::Para(pa) = Arc::make_mut(a) {
-                        if same_text {
-                            self.para(pb, pa);
-                        } else if let Some(Replacement(w)) = self.change(&pb.props, &pa.props, ParaProps::formatting, |p| &p.fmt_change) {
-                            pa.props.fmt_change = w;
-                        }
+                        self.para(pb, pa);
                         // The section's properties on the paragraph (`w:sectPrChange`).
                         let (Some(b), Some(x)) = (pb.section.as_deref(), pa.section.as_deref_mut()) else { continue };
                         if let Some(Replacement(w)) = self.change(b, x, strip_section, |s| &s.fmt_change) {
@@ -169,11 +161,9 @@ impl Recorder<'_> {
                         }
                     }
                 }
-                (Block::Table(tb), Block::Table(ta))
-                    if tb.rows.len() == ta.rows.len() && (tb.grid == ta.grid || (compare_table && tb.grid.len() == ta.grid.len())) =>
-                {
+                (Block::Table(tb), Block::Table(ta)) if tb.rows.len() == ta.rows.len() && tb.grid == ta.grid => {
                     let Block::Table(ta) = Arc::make_mut(a) else { continue };
-                    self.table_with(tb, ta, depth, compare_table);
+                    self.table(tb, ta, depth);
                 }
                 _ => {}
             }
@@ -181,8 +171,8 @@ impl Recorder<'_> {
     }
 
     /// Record formatting changes between matching table rows, cells, and nested blocks.
-    fn table_with(&mut self, tb: &Table, ta: &mut Table, depth: usize, compare_table: bool) {
-        if tb.rows.len() != ta.rows.len() || (tb.grid != ta.grid && !(compare_table && tb.grid.len() == ta.grid.len())) || depth > MAX_DEPTH {
+    fn table(&mut self, tb: &Table, ta: &mut Table, depth: usize) {
+        if tb.rows.len() != ta.rows.len() || tb.grid != ta.grid || depth > MAX_DEPTH {
             return;
         }
         if let Some(Replacement(w)) = self.change(&tb.props, &ta.props, strip_table, |t| &t.fmt_change) {
@@ -200,7 +190,7 @@ impl Recorder<'_> {
                 if let Some(Replacement(w)) = self.change(&cb.props, &ca.props, strip_cell, |c| &c.fmt_change) {
                     ca.props.fmt_change = w;
                 }
-                self.blocks_with(&cb.blocks, &mut ca.blocks, depth + 1, compare_table);
+                self.blocks(&cb.blocks, &mut ca.blocks, depth + 1);
             }
         }
     }
@@ -521,36 +511,73 @@ pub fn resolve_styles(sheet: &mut StyleSheet, accept: bool) {
     recompute_inherited_numbering(sheet);
 }
 
-/// Recompute paragraph list numbering for styles that inherit numbering from a based-on style.
-pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) {
+/// Recompute paragraph list numbering for styles that inherit numbering from a based-on style,
+/// returning the ids of styles whose numbering changed. Runs in `O(S * depth + n log n)` time.
+pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<String> {
     let mut inheriting: Vec<usize> =
         (0..sheet.styles.len()).filter(|&i| sheet.styles[i].numbering_from_base && sheet.styles[i].para.numbering.is_some()).collect();
-    inheriting.sort_by_key(|&i| style_depth(sheet, &sheet.styles[i].id).unwrap_or(usize::MAX));
+    if inheriting.is_empty() {
+        return Vec::new();
+    }
+
+    const MAX_CHAIN: usize = 32;
+    let parent: Vec<Option<usize>> = {
+        let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(sheet.styles.len());
+        for (i, st) in sheet.styles.iter().enumerate() {
+            by_id.entry(st.id.as_str()).or_insert(i);
+        }
+        sheet.styles.iter().map(|st| st.based_on.as_deref().and_then(|b| by_id.get(b).copied())).collect()
+    };
+
+    let depth_of = |start: usize| -> usize {
+        let mut cur = start;
+        let mut visited = [usize::MAX; MAX_CHAIN];
+        visited[0] = cur;
+        let mut seen = 1usize;
+        while let Some(p) = parent.get(cur).copied().flatten() {
+            if seen >= MAX_CHAIN || visited[..seen].contains(&p) {
+                return usize::MAX;
+            }
+            visited[seen] = p;
+            seen += 1;
+            cur = p;
+        }
+        seen
+    };
+    inheriting.sort_by_cached_key(|&i| depth_of(i));
+
+    let mut changed = Vec::new();
     for i in inheriting {
-        let (level, base) = {
-            let s = &sheet.styles[i];
-            let Some(level) = s.para.numbering.map(|n| n.level) else { continue };
-            let Some(base) = s.based_on.clone() else { continue };
-            (level, base)
-        };
-        let list = inherited_list(sheet, &base);
-        sheet.styles[i].para.numbering = list.map(|num| NumRef { num, level });
+        let Some(level) = sheet.styles.get(i).and_then(|s| s.para.numbering).map(|n| n.level) else { continue };
+        let Some(base_idx) = parent.get(i).copied().flatten() else { continue };
+        let mut cur = Some(base_idx);
+        let mut visited = [usize::MAX; MAX_CHAIN];
+        let mut seen = 0usize;
+        let mut found_num = None;
+        while let Some(idx) = cur {
+            if seen >= MAX_CHAIN || visited[..seen].contains(&idx) {
+                break;
+            }
+            visited[seen] = idx;
+            seen += 1;
+            if let Some(st) = sheet.styles.get(idx)
+                && !st.numbering_from_base
+                && let Some(n) = st.para.numbering
+            {
+                found_num = Some(n.num);
+                break;
+            }
+            cur = parent.get(idx).copied().flatten();
+        }
+        let next = found_num.map(|num| NumRef { num, level });
+        if let Some(st) = sheet.styles.get_mut(i)
+            && st.para.numbering != next
+        {
+            st.para.numbering = next;
+            changed.push(st.id.clone());
+        }
     }
-}
-
-/// How many `based_on` hops `id` is from its root; a cycle or an over-deep chain sorts last.
-fn style_depth(sheet: &wordcraft_doc::styles::StyleSheet, id: &str) -> Option<usize> {
-    let chain = sheet.chain(id);
-    let root = chain.first()?;
-    if root.based_on.as_deref().is_some_and(|b| sheet.get(b).is_some()) {
-        return None;
-    }
-    Some(chain.len())
-}
-
-/// The nearest explicit list a based-on chain names, in the sheet's current (possibly restored) state.
-fn inherited_list(sheet: &wordcraft_doc::styles::StyleSheet, base: &str) -> Option<u32> {
-    sheet.chain(base).into_iter().rev().find_map(|st| (!st.numbering_from_base).then_some(st.para.numbering).flatten().map(|n| n.num))
+    changed
 }
 
 /// Accept or reject every table, row, cell and section change in `blocks` (paragraph changes

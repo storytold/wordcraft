@@ -308,6 +308,8 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     if !linked.is_empty() {
+        let mut inherited = super::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut s.doc.styles));
+        linked.append(&mut inherited);
         touch_styles(s, &linked)?;
     }
     if p::bool(v, "apply").unwrap_or(true) {
@@ -402,6 +404,8 @@ fn preset(s: &mut Session, v: &Value) -> CmdResult {
             linked.push(id);
         }
     }
+    let mut inherited = super::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut s.doc.styles));
+    linked.append(&mut inherited);
     touch_styles(s, &linked)?;
     super::para::fmt(s, &|pp| {
         // A heading keeps its style and level; any other paragraph (Normal, Quote, Title…)
