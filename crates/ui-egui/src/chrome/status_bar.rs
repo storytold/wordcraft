@@ -7,7 +7,7 @@ use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::theme::ControlSize;
 use craft::theme::variant::Variant;
-use craft::ui::bars::{Bar, BarKind};
+use craft::ui::bars::{Bar, BarKind, StatusMessage};
 use craft::ui::buttons::{Button, ButtonOutput, IconButton, ToggleButton};
 use craft::ui::contract::{Bind, BodyCx, Gap, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
 use craft::ui::display::{Divider, Text};
@@ -109,7 +109,11 @@ fn readouts(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
     if app.session.prefs.overtype && item(ui, tl!("Overtype").to_string(), Some(tl!("Click to switch back to inserting").to_string())).clicked() {
         let _ = app.run("text.overtype", json!({"value": false}));
     }
-    if let Some(message) = app.status_message() {
+    let message = app.status_message().or_else(|| {
+        crate::panes::resolved_comment_draft(app)
+            .map(|_| StatusMessage::new(tl!("Comment edits paused. Reopen the comment with the draft.").to_owned()))
+    });
+    if let Some(message) = message {
         // The whole message is in the tooltip; the bar has room for the beginning of it (#2402).
         let text = message.text.clone();
         message.tooltip(text).show(ui);

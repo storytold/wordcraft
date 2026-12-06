@@ -408,6 +408,19 @@ fn paints_inside(h: &H, rect: Rect, text: &str) -> bool {
     })
 }
 
+/// Whether `text` is painted in full: one text shape holds all of it (a message cut short ends in an
+/// ellipsis and no longer holds it) and sits within its clip, give or take the half pixel glyph edges overhang.
+fn paints_whole(h: &H, text: &str) -> bool {
+    fn walk(shape: &egui::Shape, clip: Rect, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text() == text && clip.expand(1.0).contains_rect(shape.visual_bounding_rect()),
+            egui::Shape::Vec(children) => children.iter().any(|child| walk(child, clip, text)),
+            _ => false,
+        }
+    }
+    h.output().shapes.iter().any(|clipped| walk(&clipped.shape, clipped.clip_rect, text))
+}
+
 /// #1348: a comment edit typed, then refused (the document became read-only).
 fn refused_draft() -> (H, u32) {
     let (mut h, id) = comment_harness();
@@ -473,6 +486,9 @@ fn a_refused_comment_edit_keeps_the_draft() {
     assert!(draft_text(h.state()).is_some_and(|d| d.contains("Edited")), "the draft store still holds the typed text");
     let status = h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
     assert!(status.contains("protected"), "the refusal is shown: {status:?}");
+    h.state_mut().status.as_mut().unwrap().until = 0.0;
+    steps(&mut h, 2);
+    assert_no_kept_draft_guidance(&h);
     h.state_mut().session.doc.settings.protection = None;
     click_balloon(&mut h, id);
     leave_field(&mut h);
@@ -1144,12 +1160,77 @@ fn resolving_a_comment_mid_edit_keeps_the_typed_text() {
     assert!(text.contains("Typed "), "{text:?}");
 }
 
+const KEPT_DRAFT_STATUS: &str = "Comment edits paused. Reopen the comment with the draft.";
+const KEPT_DRAFT_CARD_NOTE: &str = "Reopen this comment to recover its draft.";
+
+fn pane_comment_field<'a>(h: &'a H, contents: &str) -> egui_kittest::Node<'a> {
+    use egui::accesskit::Role;
+    h.query_all_by_role_and_label(Role::MultilineTextInput, "Comment")
+        .chain(h.query_all_by_role_and_label(Role::TextInput, "Comment"))
+        .find(|node| node.value().as_deref() == Some(contents))
+        .unwrap_or_else(|| panic!("the Comments pane should show {contents:?}"))
+}
+
+fn assert_no_kept_draft_guidance(h: &H) {
+    assert!(h.query_all_by_label(KEPT_DRAFT_CARD_NOTE).next().is_none());
+    assert!(h.query_all_by_label(KEPT_DRAFT_STATUS).next().is_none());
+}
+
+/// With the Comments pane open, an ordinarily resolved comment is read-only and blocks no other comment.
+fn assert_ordinary_resolved_comment_is_read_only(h: &mut H) {
+    use egui_kittest::kittest::NodeT;
+
+    h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
+    steps(h, 3);
+    assert_no_kept_draft_guidance(h);
+    assert!(pane_comment_field(h, "Original").accesskit_node().is_disabled(), "an ordinary resolved comment is read-only");
+    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "an ordinary resolved comment does not block edits elsewhere");
+    h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
+}
+
+/// With the Comments pane open, only the card holding the kept draft carries the recovery note; its Reopen
+/// button restores the draft editor, and Undo returns the draft to waiting.
+fn reopen_kept_draft_from_the_pane(h: &mut H, id: u32, unrelated: u32, draft: &str) {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+
+    h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
+    steps(h, 3);
+    let owner = pane_comment_field(h, "Original");
+    let note = h.get_by_label(KEPT_DRAFT_CARD_NOTE).rect();
+    assert!(note.bottom() <= owner.rect().top() && owner.rect().top() - note.bottom() < owner.rect().height(), "only the draft's card has the note");
+    assert_eq!(h.query_all_by_label(KEPT_DRAFT_CARD_NOTE).count(), 1);
+    assert!(paints_inside(h, Rect::EVERYTHING, KEPT_DRAFT_CARD_NOTE));
+    assert!(owner.accesskit_node().is_disabled());
+    assert!(pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "the unrelated field is still blocked");
+    assert!(!h.state().session.doc.comments[&unrelated].resolved);
+    let owner = pane_comment_field(h, "Original").rect();
+    let reopen = h
+        .query_all_by_role_and_label(Role::Button, "Reopen")
+        .map(|node| node.rect().center())
+        .find(|p| p.x >= owner.left() && p.x <= owner.right() && p.y >= owner.bottom())
+        .expect("the draft card's Reopen button");
+    click_at(h, reopen);
+    steps(h, 2);
+    assert!(!h.state().session.doc.comments[&id].resolved);
+    assert_no_kept_draft_guidance(h);
+    assert!(!pane_comment_field(h, draft).accesskit_node().is_disabled(), "Reopen restores the original draft editor");
+    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled());
+    assert_eq!(comment_text(h.state(), unrelated), "Unrelated");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().session.doc.comments[&id].resolved, "Undo still returns the draft to its waiting state");
+    h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
+}
+
 /// Undoing Reopen locks the comment again without leaving its draft in an editable field
 /// or writing the draft into the resolved comment.
 #[test]
 fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
     let (mut h, id) = comment_harness();
+    h.state_mut().run("select.text", json!({"text": "here"})).unwrap();
+    let unrelated = h.state_mut().run("review.newComment", json!({"text": "Unrelated"})).unwrap()["id"].as_u64().unwrap() as u32;
     h.state_mut().run("review.resolveComment", json!({"id": id, "value": true})).unwrap();
+    assert_ordinary_resolved_comment_is_read_only(&mut h);
     h.state_mut().run("review.resolveComment", json!({"id": id, "value": false})).unwrap();
     steps(&mut h, 3);
     click_balloon(&mut h, id);
@@ -1166,6 +1247,13 @@ fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
     leave_field(&mut h);
     assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
     assert!(h.state().status.as_ref().is_some_and(|s| s.text.contains("Reopen")));
+    h.state_mut().status.as_mut().unwrap().until = 0.0;
+    steps(&mut h, 2);
+    assert!(h.state().status_message().is_none(), "the temporary status has expired");
+    assert!(h.query_all_by_label(KEPT_DRAFT_STATUS).next().is_some(), "the lasting reason is accessible with the pane closed");
+    assert!(paints_whole(&h, KEPT_DRAFT_STATUS), "the whole reason is painted in the status bar, not shortened");
+
+    reopen_kept_draft_from_the_pane(&mut h, id, unrelated, &draft);
 
     h.state_mut().run("edit.redo", json!({})).unwrap();
     assert!(!h.state().session.doc.comments[&id].resolved, "Redo reopens the same comment");
@@ -1176,7 +1264,7 @@ fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
     let path = std::env::temp_dir().join(format!("wordcraft-9446-draft-{}.docx", std::process::id()));
     h.state_mut().run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
     let saved = wordcraft_engine::io::open_path(&path).unwrap();
-    let saved_comment = saved.comments.values().next().unwrap();
+    let saved_comment = saved.comments.get(&id).unwrap();
     assert!(saved_comment.resolved);
     assert_eq!(saved.plain_text(StoryRef::Part(saved_comment.part)), "Original");
     assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
@@ -1193,7 +1281,7 @@ fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
     h.state_mut().run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
     let saved = wordcraft_engine::io::open_path(&path).unwrap();
     let _ = std::fs::remove_file(&path);
-    let saved_comment = saved.comments.values().next().unwrap();
+    let saved_comment = saved.comments.get(&id).unwrap();
     assert!(!saved_comment.resolved);
     assert_eq!(saved.plain_text(StoryRef::Part(saved_comment.part)), draft);
     assert!(draft_text(h.state()).is_none());
