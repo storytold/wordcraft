@@ -1225,11 +1225,8 @@ fn compare_treats_control_run_props_emptied_by_stripping_as_absent() {
         d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::with_text("End", CharProps::default()))];
         d
     };
-    let orig_media_doc = make_media_table_doc(
-        base_png.clone(),
-        Some(CharProps { fmt_change: PropChange::boxed(0, CharProps::default()), ..CharProps::default() }),
-        1,
-    );
+    let orig_media_doc =
+        make_media_table_doc(base_png.clone(), Some(CharProps { fmt_change: PropChange::boxed(0, CharProps::default()), ..CharProps::default() }), 1);
     let rev_media_doc = make_media_table_doc(rev_png.clone(), None, 0);
     let rev_media_path = save_temp_json("item4-table-wrap-media-diff", &rev_media_doc);
     let mut s4 = Session::new(orig_media_doc);
@@ -2202,12 +2199,7 @@ fn compare_character_level_keeps_matched_ruby_out_of_noise_folding() {
         .collect();
     assert_eq!(
         tracked,
-        vec![
-            ("A".to_string(), false, true),
-            ("X".to_string(), true, false),
-            ("D".to_string(), false, true),
-            ("Y".to_string(), true, false),
-        ]
+        vec![("A".to_string(), false, true), ("X".to_string(), true, false), ("D".to_string(), false, true), ("Y".to_string(), true, false),]
     );
     assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), "XBCY");
     assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), "ABCD");
@@ -2260,27 +2252,17 @@ fn compare_ruby_boundary_split_uses_source_offsets_for_flattened_fields() {
         p.insert_object(at, field("\t"), &plain).unwrap();
         p
     };
-    let (_, doc_eq) = compare_ruby_docs(
-        "ruby-split-equal-len-fields",
-        make_equal_len("old "),
-        make_equal_len("new "),
-        json!({"whiteSpace": false}),
-    );
+    let (_, doc_eq) = compare_ruby_docs("ruby-split-equal-len-fields", make_equal_len("old "), make_equal_len("new "), json!({"whiteSpace": false}));
     let p_eq = doc_eq.body[0].as_para().unwrap();
     let x_off = p_eq.text.find('X').expect("'X' must appear in output");
-    assert_eq!(
-        p_eq.props_of_char(x_off).bold,
-        Some(true),
-        "'X' produced by the first bold field must keep bold after Ruby boundary split"
-    );
+    assert_eq!(p_eq.props_of_char(x_off).bold, Some(true), "'X' produced by the first bold field must keep bold after Ruby boundary split");
 
     // 2. Deleted side preserves the bold field's formatting on 'X' so Reject All restores bold.
     let mut rev_y = Paragraph::new();
     rev_y.insert_object(0, ruby.clone(), &plain).unwrap();
     let at = rev_y.len();
     rev_y.insert_text(at, " Y", &plain).unwrap();
-    let (_, doc_del) =
-        compare_ruby_docs("ruby-split-deleted-bold-field", make_equal_len(""), rev_y, json!({"whiteSpace": false}));
+    let (_, doc_del) = compare_ruby_docs("ruby-split-deleted-bold-field", make_equal_len(""), rev_y, json!({"whiteSpace": false}));
     let p_del = doc_del.body[0].as_para().unwrap();
     let x_del_off = p_del.text.find('X').expect("deleted 'X' must appear in output");
     assert_eq!(p_del.props_of_char(x_del_off).bold, Some(true), "deleted 'X' must keep bold for Reject All");
@@ -2302,19 +2284,10 @@ fn compare_ruby_boundary_split_uses_source_offsets_for_flattened_fields() {
         p.insert_text(at, "X", &bold).unwrap();
         p
     };
-    let (_, doc_mix) = compare_ruby_docs(
-        "ruby-split-mixed-field-and-plain",
-        make_mixed("old "),
-        make_mixed("new "),
-        json!({"whiteSpace": false}),
-    );
+    let (_, doc_mix) = compare_ruby_docs("ruby-split-mixed-field-and-plain", make_mixed("old "), make_mixed("new "), json!({"whiteSpace": false}));
     let p_mix = doc_mix.body[0].as_para().unwrap();
     let x_mix_off = p_mix.text.find('X').expect("'X' must appear in output");
-    assert_eq!(
-        p_mix.props_of_char(x_mix_off).bold,
-        Some(true),
-        "bold plain 'X' after non-bold whitespace field must keep bold"
-    );
+    assert_eq!(p_mix.props_of_char(x_mix_off).bold, Some(true), "bold plain 'X' after non-bold whitespace field must keep bold");
 }
 
 /// #8049 CodeRabbit 4817797839: a long run of ASCII spaces after a Ruby object under
