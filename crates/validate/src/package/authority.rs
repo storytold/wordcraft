@@ -114,16 +114,16 @@ pub(crate) struct EntryScope(());
 #[derive(Clone, Copy)]
 pub(crate) struct TransitionalScope(());
 
-/// Canonicalized central-directory record metadata exposed to audited raw-record checks.
+/// Canonicalized central-directory record metadata held privately inside `package::authority`.
 #[derive(Clone)]
-pub(crate) struct RecordMeta {
+struct RecordMeta {
     raw_name: Vec<u8>,
     decoded_name: String,
 }
 
 impl RecordMeta {
     /// Raw central-directory entry name bytes as stored in the archive.
-    pub(crate) fn raw_name(&self) -> &[u8] {
+    fn raw_name(&self) -> &[u8] {
         observation_contract! {
             rules: "-";
             collections: "field.raw_name*1";
@@ -137,7 +137,7 @@ impl RecordMeta {
     }
 
     /// Reader-equivalent decoded entry name before leading-slash trimming.
-    pub(crate) fn decoded_name(&self) -> &str {
+    fn decoded_name(&self) -> &str {
         &self.decoded_name
     }
 }
@@ -150,9 +150,9 @@ struct RawDirectory {
     unique_count: usize,
 }
 
-/// Read-only view of raw central-directory records for audited unconditional prefix checks.
+/// Read-only view of raw central-directory records for authority-internal prefix checks.
 #[derive(Clone, Copy)]
-pub(crate) struct RawDirectoryView<'pkg> {
+struct RawDirectoryView<'pkg> {
     records: &'pkg [RecordMeta],
     total: u64,
     truncated: bool,
@@ -160,7 +160,7 @@ pub(crate) struct RawDirectoryView<'pkg> {
 }
 
 impl<'pkg> RawDirectoryView<'pkg> {
-    pub(crate) fn records(&self) -> &'pkg [RecordMeta] {
+    fn records(&self) -> &'pkg [RecordMeta] {
         observation_contract! {
             rules: "-";
             collections: "field.records*1";
@@ -173,23 +173,23 @@ impl<'pkg> RawDirectoryView<'pkg> {
         self.records
     }
 
-    pub(crate) fn total(&self) -> u64 {
+    fn total(&self) -> u64 {
         self.total
     }
 
-    pub(crate) fn truncated(&self) -> bool {
+    fn truncated(&self) -> bool {
         self.truncated
     }
 
-    pub(crate) fn unique_count(&self) -> usize {
+    fn unique_count(&self) -> usize {
         self.unique_count
     }
 }
 
-/// Explicit compile-time audit list of raw-record checks permitted to inspect the examined prefix
-/// even when the central directory is truncated.
+/// Explicit compile-time audit list of authority-internal raw-record checks permitted to inspect
+/// the examined prefix even when the central directory is truncated.
 #[derive(Clone, Copy)]
-pub(crate) enum UnconditionalArchiveFatalProof {
+enum UnconditionalArchiveFatalProof {
     /// `PKG-DUP-ENTRY`: duplicate decoded entry names within the examined central-directory prefix.
     DuplicateEntryNames,
     /// `PKG-CASE-COLLISION`: ASCII case collisions within the examined central-directory prefix.
@@ -383,8 +383,8 @@ impl SealedPackage {
         self.slot(part).map_or("", |e| e.name.as_str())
     }
 
-    /// Raw decompressed bytes for an opaque [`PartRef`], when available.
-    pub(crate) fn part_bytes(&self, part: PartRef<'_>) -> Option<&[u8]> {
+    /// Raw decompressed bytes for an opaque [`PartRef`], internal to `package::authority`.
+    fn part_bytes(&self, part: PartRef<'_>) -> Option<&[u8]> {
         observation_contract! {
             rules: "-";
             collections: "field.bytes*1";
@@ -397,13 +397,13 @@ impl SealedPackage {
         self.slot(part).and_then(|e| e.bytes.as_deref())
     }
 
-    /// Strictly decoded XML/text content for an opaque [`PartRef`], when available.
-    pub(crate) fn part_decoded(&self, part: PartRef<'_>) -> Option<&str> {
+    /// Strictly decoded XML/text content for an opaque [`PartRef`], internal to `package::authority`.
+    fn part_decoded(&self, part: PartRef<'_>) -> Option<&str> {
         self.slot(part).and_then(|e| e.decoded.as_deref())
     }
 
-    /// Strict decode error recorded for an opaque [`PartRef`], if any.
-    pub(crate) fn part_decode_error(&self, part: PartRef<'_>) -> Option<&crate::scan::DecodeError> {
+    /// Strict decode error recorded for an opaque [`PartRef`], internal to `package::authority`.
+    fn part_decode_error(&self, part: PartRef<'_>) -> Option<&crate::scan::DecodeError> {
         self.slot(part).and_then(|e| e.decode_error.as_ref())
     }
 
@@ -718,14 +718,14 @@ impl SealedPackage {
         }
     }
 
-    /// Canonically sorted central-directory records when the directory is complete.
-    pub(crate) fn complete_records_sorted(&self) -> Option<&[RecordMeta]> {
+    /// Canonically sorted central-directory records when the directory is complete (authority-internal).
+    fn complete_records_sorted(&self) -> Option<&[RecordMeta]> {
         observation_contract! {
             rules: "-";
             collections: "field.records_sorted*1";
             scope: "canonically sorted central-directory records gated on non-truncation";
             loss: "central-directory unavailable or truncated";
-            fallback: "returns None so callers withhold via CheckCtx::complete_archive_records";
+            fallback: "returns None so authority withholds via CheckCtx::audit_complete_archive_records";
             package_loss: "independent";
         }
 
@@ -736,11 +736,6 @@ impl SealedPackage {
             Some(_) => Some(&self.records_sorted),
             None => None,
         }
-    }
-
-    /// Audited raw-directory view for unconditional prefix checks.
-    pub(crate) fn raw_directory_view(&self, _proof: UnconditionalArchiveFatalProof) -> Option<RawDirectoryView<'_>> {
-        self.raw_directory.as_ref().map(RawDirectory::view)
     }
 
     /// Create a [`CheckCtx`] bound to this sealed package and accumulator.
@@ -877,11 +872,21 @@ impl<'pkg> ContentTypesView<'pkg> {
     }
 }
 
-/// Pure single-part text IR handed to `PurePartIr` extractors (styles, fontTable, customProps).
+/// Pure single-part text IR handed to categorized supporting-part and custom-XML extractors.
 #[derive(Clone, Copy)]
 pub(crate) struct ResolvedTextPart<'pkg> {
+    pub(crate) part: PartRef<'pkg>,
     pub(crate) name: &'pkg str,
     pub(crate) decoded: Option<&'pkg str>,
+}
+
+/// Typed media-part payload view handed only to `check_media` for `word/media/*` and
+/// `image`-relationship targets.
+#[derive(Clone, Copy)]
+pub(crate) struct MediaCandidate<'pkg> {
+    pub(crate) name: &'pkg str,
+    pub(crate) bytes: &'pkg [u8],
+    pub(crate) content_type: Option<&'pkg str>,
 }
 
 /// Per-story / per-XML-part view handed to `PerStory` extractors via `for_each_resolved_story`.
@@ -1055,14 +1060,131 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         self.pkg.owner_rel_selection_legacy(owner, kind, ct)
     }
 
-    /// Resolve `docProps/custom.xml` (by content type), atomically withholding on ambiguity/unknown.
-    pub(crate) fn custom_properties(&mut self, _scope: TransitionalScope) -> Result<Option<PartRef<'pkg>>, Withheld> {
+    /// Resolve an owner's supporting part and return its decoded text view, atomically withholding
+    /// with a coverage note on ambiguity/unknown.
+    pub(crate) fn supporting_part_text(
+        &mut self,
+        _scope: TransitionalScope,
+        owner: Option<&str>,
+        kind: &'static str,
+        ct: &str,
+    ) -> Result<Option<ResolvedTextPart<'pkg>>, Withheld> {
+        let Some(part) = self.supporting_part(owner, kind, ct)? else {
+            return Ok(None);
+        };
+        Ok(Some(ResolvedTextPart { part, name: self.pkg.part_name(part), decoded: self.pkg.part_decoded(part) }))
+    }
+
+    /// Legacy supporting-part resolver that preserves base's secondary name re-lookup (used by
+    /// numbering and style-numbering checks) without exposing general `PartRef -> &str` access.
+    pub(crate) fn supporting_part_relookup_text_legacy(
+        &mut self,
+        _scope: TransitionalScope,
+        owner: Option<&str>,
+        kind: &'static str,
+        ct: &str,
+    ) -> Result<Option<(&'pkg str, ResolvedTextPart<'pkg>)>, Withheld> {
+        let Some(part) = self.supporting_part(owner, kind, ct)? else {
+            return Ok(None);
+        };
+        let selected_name = self.pkg.part_name(part);
+        let Resolution::One(relooked) = self.pkg.part_ref_by_name_legacy(selected_name) else {
+            return Ok(None);
+        };
+        Ok(Some((selected_name, ResolvedTextPart { part: relooked, name: self.pkg.part_name(relooked), decoded: self.pkg.part_decoded(relooked) })))
+    }
+
+    /// Resolve `docProps/custom.xml` (by content type) and return its decoded text view, atomically
+    /// withholding on ambiguity/unknown.
+    pub(crate) fn custom_properties_text(&mut self, _scope: TransitionalScope) -> Result<Option<ResolvedTextPart<'pkg>>, Withheld> {
         match self.pkg.find_by_type_legacy(crate::package::CUSTOM_PROPERTIES_CONTENT_TYPE) {
-            Resolution::One(part) => Ok(Some(part)),
+            Resolution::One(part) => Ok(Some(ResolvedTextPart { part, name: self.pkg.part_name(part), decoded: self.pkg.part_decoded(part) })),
             Resolution::Absent => Ok(None),
             Resolution::Ambiguous(reason) => Err(self.withhold(CoverageReason::CustomPropertiesUnavailable("ambiguous", reason))),
             Resolution::Unknown(reason) => Err(self.withhold(CoverageReason::CustomPropertiesUnavailable("unknown", reason))),
         }
+    }
+
+    /// Extract decoded text views exclusively for custom-XML item-properties parts.
+    pub(crate) fn custom_xml_props_parts(&self, _scope: TransitionalScope) -> Vec<ResolvedTextPart<'pkg>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.content_types*1,field.entries*1,type.Vec*1";
+            scope: "typed text extraction restricted to customXml item-properties parts";
+            loss: "archive entry cap or manifest availability";
+            fallback: "yields only retained customXml item-properties parts";
+            package_loss: "independent";
+        }
+
+        self.pkg
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_dir && self.pkg.content_types.of(&e.name) == Some(crate::package::CUSTOM_XML_PROPS_CONTENT_TYPE))
+            .map(|(idx, e)| ResolvedTextPart { part: PartRef::new(idx), name: &e.name, decoded: e.decoded.as_deref() })
+            .collect()
+    }
+
+    /// Extract the XML prolog DOCTYPE form for an XML-classified part without exposing raw bytes
+    /// or arbitrary decoded text outside `package::authority`.
+    pub(crate) fn xml_prolog_doctype(&self, _scope: OpcScope, part: PartRef<'pkg>) -> Option<crate::scan::DoctypeForm> {
+        let entry = self.pkg.slot(part)?;
+        if !self.pkg.is_xml_part_name(&entry.name) {
+            return None;
+        }
+        match self.pkg.part_decoded(part) {
+            Some(text) => crate::scan::doctype_in_prolog(text),
+            None if matches!(self.pkg.part_decode_error(part), Some(crate::scan::DecodeError::Malformed(_))) => {
+                self.pkg.part_bytes(part).and_then(crate::scan::decoded_prefix).and_then(|text| crate::scan::doctype_in_prolog(&text))
+            }
+            None => None,
+        }
+    }
+
+    /// Check whether a part matches the `[trash]/XXXX.dat` tombstone name and 4-byte `0xFF`
+    /// signature without exposing raw bytes outside `package::authority`.
+    pub(crate) fn is_tombstone_part(&self, _scope: TransitionalScope, part: PartRef<'pkg>) -> bool {
+        let Some(entry) = self.pkg.slot(part) else {
+            return false;
+        };
+        is_tombstone_name(&entry.name) && self.pkg.part_bytes(part).is_some_and(|bytes| bytes.starts_with(&[0xff; 4]))
+    }
+
+    /// Typed media payload extractor restricted to `word/media/*` entries and `image` relationship
+    /// targets whose decompressed bytes were retained.
+    pub(crate) fn media_candidates(&self, _scope: TransitionalScope) -> Vec<MediaCandidate<'pkg>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.bytes*1,field.content_types*1,field.entries*1,field.rels*2,type.HashSet*2,type.Vec*1";
+            scope: "typed media byte extraction restricted to word/media/* and image relationship targets";
+            loss: "archive entry cap, relationship discovery, or decompression budget";
+            fallback: "yields only retained media candidates with available bytes";
+            package_loss: "independent";
+        }
+
+        let mut image_targets: HashSet<String> = HashSet::new();
+        for rp in &self.pkg.rels {
+            for r in &rp.rels {
+                if r.role.kind() == Some("image")
+                    && let Some(t) = &r.target_abs
+                {
+                    image_targets.insert(t.to_ascii_lowercase());
+                }
+            }
+        }
+        self.pkg
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .filter_map(|e| {
+                let l = e.name.to_ascii_lowercase();
+                if !l.starts_with("word/media/") && !image_targets.contains(&l) {
+                    return None;
+                }
+                let bytes = e.bytes.as_deref()?;
+                Some(MediaCandidate { name: &e.name, bytes, content_type: self.pkg.content_types.of(&e.name) })
+            })
+            .collect()
     }
 
     /// Content-types manifest view gated by [`TransitionalScope`].
@@ -1089,30 +1211,26 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         self.pkg.all_rels_legacy()
     }
 
-    /// Canonically sorted central-directory records; withholds if the directory was truncated or unavailable.
-    pub(crate) fn complete_archive_records(&mut self) -> Result<&'pkg [RecordMeta], Withheld> {
+    /// Run authority-internal complete central-directory record auditing; withholds if the
+    /// directory was truncated or unavailable without exposing raw names outside authority.
+    pub(crate) fn audit_complete_archive_records(&mut self, _scope: TransitionalScope) -> CheckResult {
         observation_contract! {
             rules: "-";
             collections: "field.entries*1";
-            scope: "complete central-directory records gated on non-truncation";
+            scope: "authority-internal complete central-directory audit gated on non-truncation";
             loss: "central-directory unavailable or exceeds entry cap";
             fallback: "atomically records coverage note and returns Withheld";
             package_loss: "independent";
         }
 
         match self.pkg.complete_records_sorted() {
-            Some(records) => Ok(records),
+            Some(_records) => Ok(()),
             None => {
                 let total = self.pkg.raw_directory.as_ref().map(|d| d.total);
                 let limit = self.acc.limits.entries;
                 Err(self.withhold(CoverageReason::IncompleteDirectory(total, limit)))
             }
         }
-    }
-
-    /// Audited raw central-directory records for explicitly proved unconditional prefix checks.
-    pub(crate) fn unconditional_fatal_records(&self, proof: UnconditionalArchiveFatalProof) -> Option<RawDirectoryView<'pkg>> {
-        self.pkg.raw_directory_view(proof)
     }
 
     /// Iterate every resolved XML/story part in legacy archive order, handing only a read-only
@@ -1136,25 +1254,8 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         }
     }
 
-    /// Extract a pure single-part text IR view for a resolved [`PartRef`].
-    pub(crate) fn resolved_text_part(&self, part: PartRef<'pkg>) -> ResolvedTextPart<'pkg> {
-        ResolvedTextPart { name: self.pkg.part_name(part), decoded: self.pkg.part_decoded(part) }
-    }
-
     pub(crate) fn part_name(&self, part: PartRef<'pkg>) -> &'pkg str {
         self.pkg.part_name(part)
-    }
-
-    pub(crate) fn part_bytes(&self, part: PartRef<'pkg>) -> Option<&'pkg [u8]> {
-        self.pkg.part_bytes(part)
-    }
-
-    pub(crate) fn part_decoded(&self, part: PartRef<'pkg>) -> Option<&'pkg str> {
-        self.pkg.part_decoded(part)
-    }
-
-    pub(crate) fn part_decode_error(&self, part: PartRef<'pkg>) -> Option<&'pkg crate::scan::DecodeError> {
-        self.pkg.part_decode_error(part)
     }
 
     pub(crate) fn part_content_unavailable(&self, part: PartRef<'pkg>) -> bool {
@@ -1293,6 +1394,13 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     pub(crate) fn absence_suppressed(&self, rule: &str, severity: Severity) -> bool {
         self.acc.absence_suppressed(rule, severity)
     }
+}
+
+/// Whether `name` has the `[trash]/XXXX.dat` tombstone path form.
+fn is_tombstone_name(name: &str) -> bool {
+    name.strip_prefix("[trash]/")
+        .and_then(|name| name.strip_suffix(".dat"))
+        .is_some_and(|digits| digits.len() == 4 && digits.as_bytes().iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// Collect coverage notes for every established owner root that the Transitional scanner cannot interpret.
@@ -2694,6 +2802,10 @@ mod test_support {
 
         pub(crate) fn test_content_unavailable(&self, name: &str) -> Resolution<bool> {
             content_unavailable(self, name)
+        }
+
+        pub(crate) fn test_part_decode_error(&self, part: PartRef<'_>) -> Option<&crate::scan::DecodeError> {
+            self.part_decode_error(part)
         }
     }
 }

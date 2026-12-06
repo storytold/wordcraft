@@ -63,8 +63,7 @@ use craft_image_codecs::{self as codecs, CodecError, DecodeOptions, DecodeWarnin
 use serde::Serialize;
 
 use package::authority::{
-    CheckCtx, CheckResult, ContentTypesView, FindingSink, OpcScope, PartRef, RawDirectoryView, RecordMeta, ResolvedTextPart, SealedPackage,
-    StoryPartView, TransitionalScope, UnconditionalArchiveFatalProof,
+    CheckCtx, CheckResult, ContentTypesView, FindingSink, OpcScope, PartRef, ResolvedTextPart, SealedPackage, StoryPartView, TransitionalScope,
 };
 #[cfg(test)]
 use package::relationship_kind;
@@ -888,10 +887,8 @@ enum PartIrKind {
 /// Exhaustive check registration category: every check stage declares its exact capability
 /// requirement and receives only the input its category permits.
 enum CheckEntry {
-    /// Raw central-directory checks requiring a complete (non-truncated) central directory.
-    CompleteRawRecords(fn(&[RecordMeta], &mut FindingSink<'_>)),
-    /// Raw central-directory checks explicitly audited as unconditional prefix checks.
-    UnconditionalFatalRecords(UnconditionalArchiveFatalProof, fn(Option<RawDirectoryView<'_>>, &mut FindingSink<'_>)),
+    /// Authority-internal complete central-directory audit (withholds when truncated, never exposes raw names).
+    CompleteArchiveAudit,
     /// Pure XML/story IR checks with zero visibility into package state.
     PureIr(fn(&XmlScan, &mut FindingSink<'_>)),
     /// Single-part text IR checks extracted per resolved supporting part with zero package visibility.
@@ -909,16 +906,7 @@ enum CheckEntry {
 /// Dispatch one typed [`CheckEntry`] with only the capability its variant authorizes.
 fn run_check_entry(entry: &CheckEntry, ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: Option<&XmlScan>) -> CheckResult {
     match entry {
-        CheckEntry::CompleteRawRecords(check) => {
-            let records = ctx.complete_archive_records()?;
-            check(records, &mut ctx.sink());
-            Ok(())
-        }
-        CheckEntry::UnconditionalFatalRecords(proof, check) => {
-            let dir = ctx.unconditional_fatal_records(*proof);
-            check(dir, &mut ctx.sink());
-            Ok(())
-        }
+        CheckEntry::CompleteArchiveAudit => ctx.audit_complete_archive_records(scope),
         CheckEntry::PureIr(check) => {
             if let Some(xml) = xml {
                 check(xml, &mut ctx.sink());
@@ -954,9 +942,8 @@ fn run_pure_part_ir(
         PartIrKind::OwnerStyles(index) => {
             let owners = ctx.owner_scopes();
             if let Some(owner) = owners.get(index)
-                && let Some(part) = ctx.supporting_part(owner.root(), "styles", package::STYLES_CONTENT_TYPE)?
+                && let Some(view) = ctx.supporting_part_text(scope, owner.root(), "styles", package::STYLES_CONTENT_TYPE)?
             {
-                let view = ctx.resolved_text_part(part);
                 check(view, cap, &mut ctx.sink());
             }
             Ok(())
@@ -964,16 +951,14 @@ fn run_pure_part_ir(
         PartIrKind::OwnerFontTable(index) => {
             let owners = ctx.owner_scopes();
             if let Some(owner) = owners.get(index)
-                && let Some(part) = ctx.supporting_part(owner.root(), "fontTable", package::FONT_TABLE_CONTENT_TYPE)?
+                && let Some(view) = ctx.supporting_part_text(scope, owner.root(), "fontTable", package::FONT_TABLE_CONTENT_TYPE)?
             {
-                let view = ctx.resolved_text_part(part);
                 check(view, cap, &mut ctx.sink());
             }
             Ok(())
         }
         PartIrKind::CustomProperties => {
-            if let Some(part) = ctx.custom_properties(scope)? {
-                let view = ctx.resolved_text_part(part);
+            if let Some(view) = ctx.custom_properties_text(scope)? {
                 check(view, cap, &mut ctx.sink());
             }
             Ok(())
@@ -981,24 +966,14 @@ fn run_pure_part_ir(
     }
 }
 
-/// Complete-directory record audit hook (PR 1A: no-op on complete directories; withholds via
-/// existing seal truncation note when truncated).
-fn verify_complete_archive_records(_records: &[RecordMeta], _sink: &mut FindingSink<'_>) {}
-
-/// Audited unconditional raw-record hook confirming central-directory prefix checks executed at seal.
-fn verify_unconditional_raw_records(_dir: Option<RawDirectoryView<'_>>, _sink: &mut FindingSink<'_>) {}
-
 /// Per-story runner hook (per-story XML scanning runs via `for_each_resolved_story` in `check_xml`).
 fn verify_per_story_hook(_story: StoryPartView<'_>, _sink: &mut FindingSink<'_>) {}
 
 /// Pre-Transitional OPC-level checks.
 const OPC_CHECKS: &[CheckEntry] = &[CheckEntry::DynamicOpcCtx(check_doctypes)];
 
-/// Raw-record audit checks demonstrating both complete-directory and unconditional-prefix runner paths.
-const RAW_RECORD_AUDIT_CHECKS: &[CheckEntry] = &[
-    CheckEntry::CompleteRawRecords(verify_complete_archive_records),
-    CheckEntry::UnconditionalFatalRecords(UnconditionalArchiveFatalProof::DuplicateEntryNames, verify_unconditional_raw_records),
-];
+/// Authority-internal complete-directory audit stage (unconditional prefix checks execute at seal).
+const RAW_RECORD_AUDIT_CHECKS: &[CheckEntry] = &[CheckEntry::CompleteArchiveAudit];
 
 /// Story-level checks executed in exact base order when `!ctx.roots_ambiguous()`.
 const STORY_CHECKS: &[CheckEntry] = &[
@@ -1080,13 +1055,7 @@ fn check_doctypes(ctx: &mut CheckCtx<'_, '_>, opc: OpcScope) -> CheckResult {
     let mut custom_xml_targets = None;
     for part in ctx.xml_file_parts() {
         let name = ctx.part_name(part);
-        let declared = match ctx.part_decoded(part) {
-            Some(text) => scan::doctype_in_prolog(text),
-            None if matches!(ctx.part_decode_error(part), Some(DecodeError::Malformed(_))) => {
-                ctx.part_bytes(part).and_then(scan::decoded_prefix).and_then(|text| scan::doctype_in_prolog(&text))
-            }
-            None => None,
-        };
+        let declared = ctx.xml_prolog_doctype(opc, part);
         if let Some(form) = declared {
             use scan::DoctypeForm::{ExternalOnly, InternalAttlist, InternalEntity, Other};
 
@@ -1263,8 +1232,7 @@ fn check_content_types(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> 
         }
         if !ct.is_incomplete() && ct.lookup_part(part).is_none() {
             let message = format!("part {name} has no effective content type");
-            if is_tombstone_name(name)
-                && ctx.part_bytes(part).is_some_and(|bytes| bytes.starts_with(&[0xff; 4]))
+            if ctx.is_tombstone_part(scope, part)
                 && internal_targets.get_or_insert_with(|| complete_internal_targets(ctx)).as_ref().is_some_and(|targets| targets.missing(&l))
             {
                 if !ctx.absence_suppressed("CT-UNDECLARED", Severity::Error) {
@@ -1302,12 +1270,6 @@ fn check_content_types(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> 
         );
     }
     Ok(())
-}
-
-fn is_tombstone_name(name: &str) -> bool {
-    name.strip_prefix("[trash]/")
-        .and_then(|name| name.strip_suffix(".dat"))
-        .is_some_and(|digits| digits.len() == 4 && digits.as_bytes().iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// Inventory every internal target only after complete relationship discovery.
@@ -3342,7 +3304,7 @@ fn descendant_discovery_incomplete(ctx: &CheckCtx<'_, '_>, graph: &PartGraph, ow
 }
 
 /// Verify that style references in story parts resolve to a defined style in their owner scope.
-fn check_style_refs(ctx: &mut CheckCtx<'_, '_>, _scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
+fn check_style_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
     observation_contract! {
         rules: "REF-STYLE";
         collections: "access.into_complete_set*1,access.missing*1,access.prefix*3,field.style_refs*3,parser.parse_style_ids*1,type.CompleteSet*1,type.HashSet*2,type.Observed*1,type.Vec*2";
@@ -3363,25 +3325,25 @@ fn check_style_refs(ctx: &mut CheckCtx<'_, '_>, _scope: TransitionalScope, xml: 
     let mut parsed_any = false;
     let mut selection_ambiguous = false;
     for owner in &owners {
-        let selection = ctx.supporting_part(owner.root(), "styles", package::STYLES_CONTENT_TYPE);
+        let selection = ctx.supporting_part_text(scope, owner.root(), "styles", package::STYLES_CONTENT_TYPE);
         selection_ambiguous |= selection.is_err();
-        let part = match selection {
-            Ok(Some(part)) => part,
+        let style_part = match selection {
+            Ok(Some(view)) => view,
             Ok(None) | Err(_) => {
                 per_owner.push(None);
                 continue;
             }
         };
-        let name = ctx.part_name(part);
+        let name = style_part.name;
         present = true;
-        if !xml_source_complete(ctx, xml, part) {
+        if !xml_source_complete(ctx, xml, style_part.part) {
             ctx.note(format!("{name} was not fully examined; style-reference absence was not checked"));
             ctx.set_incomplete();
             per_owner.push(None);
             continue;
         }
         let mut guard = scan::ParseGuard::new(ctx.limits().events, ctx.limits().depth).watching(&["style"]);
-        let parsed = ctx.part_decoded(part).map(|text| scan::parse_style_ids(text, cap, &mut guard));
+        let parsed = style_part.decoded.map(|text| scan::parse_style_ids(text, cap, &mut guard));
         if !guard.exhausted() && guard.unresolved() {
             ctx.note(format!("{name} has a style definition whose namespace is not resolved; style-reference absence was not checked"));
             ctx.set_incomplete();
@@ -3651,7 +3613,7 @@ fn check_name_dups(entry: ResolvedTextPart<'_>, cap: usize, sink: &mut FindingSi
 }
 
 /// Verify numbering definitions and references in story and styles parts for each owner scope.
-fn check_numbering(ctx: &mut CheckCtx<'_, '_>, _scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
+fn check_numbering(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
     observation_contract! {
         rules: "NUM-DANGLING";
         collections: "access.into_complete_set*1,type.CompleteSet*4,type.HashMap*2,type.HashSet*2,type.Observed*1,type.Vec*4";
@@ -3675,19 +3637,19 @@ fn check_numbering(ctx: &mut CheckCtx<'_, '_>, _scope: TransitionalScope, xml: &
     // that owner's references are not established as dangling and its dependent checks are skipped
     // (H8).
     let mut num_sets: Vec<Option<CompleteSet<DecimalId>>> = Vec::with_capacity(owners.len());
-    let mut style_checks: Vec<(String, CompleteSet<DecimalId>)> = Vec::new();
+    let mut style_checks: Vec<(String, ResolvedTextPart<'_>, CompleteSet<DecimalId>)> = Vec::new();
     for owner in &owners {
-        let selection = ctx.supporting_part(owner.root(), "numbering", package::NUMBERING_CONTENT_TYPE);
+        let selection = ctx.supporting_part_relookup_text_legacy(scope, owner.root(), "numbering", package::NUMBERING_CONTENT_TYPE);
         let num_part = match selection {
-            Ok(Some(part)) => Some(ctx.part_name(part).to_string()),
+            Ok(Some((selected_name, relooked))) => Some((selected_name.to_string(), relooked)),
             Ok(None) | Err(_) => None,
         };
         let num_set: Option<CompleteSet<DecimalId>> = match &num_part {
-            Some(np) => {
+            Some((np, relooked)) => {
                 if let Some(cached) = numbering_cache.get(np) {
                     cached.clone()
                 } else {
-                    let parsed = process_numbering_part(ctx, xml, np, cap);
+                    let parsed = process_numbering_part(ctx, xml, np, *relooked, cap);
                     numbering_cache.insert(np.clone(), parsed.clone());
                     parsed
                 }
@@ -3707,10 +3669,11 @@ fn check_numbering(ctx: &mut CheckCtx<'_, '_>, _scope: TransitionalScope, xml: &
         let num_set = if ctx.owner_discovery_unavailable(owner.root()) { None } else { num_set };
         // Each owner's styles are checked against that owner's own numbering set, and only when it
         // could actually be examined.
-        if let Ok(Some(part)) = ctx.supporting_part(owner.root(), "styles", package::STYLES_CONTENT_TYPE)
+        if let Ok(Some((selected_name, relooked))) =
+            ctx.supporting_part_relookup_text_legacy(scope, owner.root(), "styles", package::STYLES_CONTENT_TYPE)
             && let Some(set) = &num_set
         {
-            style_checks.push((ctx.part_name(part).to_string(), set.clone()));
+            style_checks.push((selected_name.to_string(), relooked, set.clone()));
         }
         num_sets.push(num_set);
     }
@@ -3718,8 +3681,8 @@ fn check_numbering(ctx: &mut CheckCtx<'_, '_>, _scope: TransitionalScope, xml: &
     // A shared styles source can be valid for one owner and dangling for another. Deduplicate
     // only established findings, after evaluating every available owner/definition-set pairing.
     let mut reported = HashSet::new();
-    for (name, num_set) in &style_checks {
-        report_style_num_refs(ctx, name, num_set, cap, &mut reported);
+    for (name, relooked, num_set) in &style_checks {
+        report_style_num_refs(ctx, name, *relooked, num_set, cap, &mut reported);
     }
     Ok(())
 }
@@ -3727,7 +3690,13 @@ fn check_numbering(ctx: &mut CheckCtx<'_, '_>, _scope: TransitionalScope, xml: &
 /// Parse a numbering part, reporting duplicate definitions and dangling `w:abstractNumId`
 /// references. `None` when the part could not be read, did not parse, or exceeded a budget (its
 /// references must not be checked).
-fn process_numbering_part(ctx: &mut CheckCtx<'_, '_>, xml: &XmlScan, name: &str, cap: usize) -> Option<CompleteSet<DecimalId>> {
+fn process_numbering_part(
+    ctx: &mut CheckCtx<'_, '_>,
+    xml: &XmlScan,
+    name: &str,
+    view: ResolvedTextPart<'_>,
+    cap: usize,
+) -> Option<CompleteSet<DecimalId>> {
     observation_contract! {
         rules: "NUM-DANGLING";
         collections: "access.into_complete_set*2,access.missing*1,field.abstract_ids*2,field.num_ids*2,field.num_to_abstract*1,parser.parse_numbering*1,type.CompleteSet*1,type.HashSet*2,type.Observed*2";
@@ -3737,14 +3706,13 @@ fn process_numbering_part(ctx: &mut CheckCtx<'_, '_>, xml: &XmlScan, name: &str,
         package_loss: "NUM-DANGLING";
     }
 
-    let Resolution::One(part) = ctx.lookup_part_legacy(name) else { return None };
-    let part_name = ctx.part_name(part);
-    if !xml_source_complete(ctx, xml, part) {
+    let part_name = view.name;
+    if !xml_source_complete(ctx, xml, view.part) {
         ctx.note(format!("{name} was not fully examined; list numbering absence was not checked"));
         ctx.set_incomplete();
         return None;
     }
-    let Some(text) = ctx.part_decoded(part) else {
+    let Some(text) = view.decoded else {
         ctx.note(format!("{name} could not be read; list numbering references were not checked"));
         return None;
     };
@@ -3799,6 +3767,7 @@ fn process_numbering_part(ctx: &mut CheckCtx<'_, '_>, xml: &XmlScan, name: &str,
 fn report_style_num_refs(
     ctx: &mut CheckCtx<'_, '_>,
     styles_name: &str,
+    view: ResolvedTextPart<'_>,
     num_set: &CompleteSet<DecimalId>,
     cap: usize,
     reported: &mut HashSet<(String, DecimalId)>,
@@ -3812,9 +3781,8 @@ fn report_style_num_refs(
         package_loss: "NUM-DANGLING";
     }
 
-    let Resolution::One(part) = ctx.lookup_part_legacy(styles_name) else { return };
-    let part_name = ctx.part_name(part);
-    let Some(text) = ctx.part_decoded(part) else {
+    let part_name = view.name;
+    let Some(text) = view.decoded else {
         ctx.note(format!("{styles_name} could not be read; style numbering references were not checked"));
         return;
     };
@@ -3982,11 +3950,11 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
             if comments_complete { Completeness::Complete } else { Completeness::Incomplete("comments paragraphs unavailable") },
         )
         .into_complete_set();
-        let ext_source = ctx.supporting_part(owner.root(), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE);
+        let ext_source = ctx.supporting_part_text(scope, owner.root(), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE);
         let ext = match ext_source {
-            Ok(Some(part)) => {
-                let name = ctx.part_name(part).to_string();
-                read_comments_ext(ctx, part, xml, cap).map(|e| (name, e))
+            Ok(Some(view)) => {
+                let name = view.name.to_string();
+                read_comments_ext(ctx, view, xml, cap).map(|e| (name, e))
             }
             Ok(None) | Err(_) => None,
         };
@@ -4019,8 +3987,8 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
         }
         // commentsIds ids keep their own part name, so an unmatched id is reported at the part it
         // came from, never at another owner's (H9).
-        let cid = match ctx.supporting_part(owner.root(), "commentsIds", package::COMMENTS_IDS_CONTENT_TYPE) {
-            Ok(Some(part)) => read_comments_ids(ctx, part, xml, cap),
+        let cid = match ctx.supporting_part_text(scope, owner.root(), "commentsIds", package::COMMENTS_IDS_CONTENT_TYPE) {
+            Ok(Some(view)) => read_comments_ids(ctx, view, xml, cap),
             Ok(None) | Err(_) => None,
         };
         let Some((cid_name, cid_ids, cid_complete)) = &cid else { continue };
@@ -4052,7 +4020,7 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
 
 /// Parse a commentsExtended part, recording a note (and INCOMPLETE for a budget exhaustion) when it
 /// cannot be checked. `None` when the part's link checks must be skipped.
-fn read_comments_ext(ctx: &mut CheckCtx<'_, '_>, part: PartRef<'_>, xml: &XmlScan, cap: usize) -> Option<scan::CommentEx> {
+fn read_comments_ext(ctx: &mut CheckCtx<'_, '_>, view: ResolvedTextPart<'_>, xml: &XmlScan, cap: usize) -> Option<scan::CommentEx> {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_extended*1";
@@ -4062,13 +4030,13 @@ fn read_comments_ext(ctx: &mut CheckCtx<'_, '_>, part: PartRef<'_>, xml: &XmlSca
         package_loss: "independent";
     }
 
-    let name = ctx.part_name(part);
-    if !xml_source_complete(ctx, xml, part) {
+    let name = view.name;
+    if !xml_source_complete(ctx, xml, view.part) {
         ctx.note(format!("{name} was not fully examined; commentEx definition absence was not checked"));
         ctx.set_incomplete();
         return None;
     }
-    let Some(text) = ctx.part_decoded(part) else {
+    let Some(text) = view.decoded else {
         ctx.note(format!("{name} could not be read; comment-threading links were not checked"));
         return None;
     };
@@ -4094,7 +4062,7 @@ fn read_comments_ext(ctx: &mut CheckCtx<'_, '_>, part: PartRef<'_>, xml: &XmlSca
 
 /// Parse a commentsIds part, returning its part name and `w16cid:paraId` values. `None` when the part's link
 /// checks must be skipped. The returned boolean says whether the definition set is complete.
-fn read_comments_ids(ctx: &mut CheckCtx<'_, '_>, part: PartRef<'_>, xml: &XmlScan, cap: usize) -> Option<(String, Vec<HexId>, bool)> {
+fn read_comments_ids(ctx: &mut CheckCtx<'_, '_>, view: ResolvedTextPart<'_>, xml: &XmlScan, cap: usize) -> Option<(String, Vec<HexId>, bool)> {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_ids*1,type.Vec*1";
@@ -4104,13 +4072,13 @@ fn read_comments_ids(ctx: &mut CheckCtx<'_, '_>, part: PartRef<'_>, xml: &XmlSca
         package_loss: "independent";
     }
 
-    let name = ctx.part_name(part);
-    if !xml_source_complete(ctx, xml, part) {
+    let name = view.name;
+    if !xml_source_complete(ctx, xml, view.part) {
         ctx.note(format!("{name} was not fully examined; commentsIds definition absence was not checked"));
         ctx.set_incomplete();
         return None;
     }
-    let text = ctx.part_decoded(part)?;
+    let text = view.decoded?;
     let mut guard = scan::ParseGuard::new(ctx.limits().events, ctx.limits().depth);
     let parsed = scan::parse_comments_ids(text, cap, &mut guard);
     if guard.exhausted() {
@@ -4195,9 +4163,9 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
             per_owner.push(None);
             continue;
         }
-        let selection = ctx.supporting_part(owner.root(), "settings", package::SETTINGS_CONTENT_TYPE);
-        let part = match selection {
-            Ok(Some(part)) => part,
+        let selection = ctx.supporting_part_text(scope, owner.root(), "settings", package::SETTINGS_CONTENT_TYPE);
+        let settings_view = match selection {
+            Ok(Some(view)) => view,
             Err(_) => {
                 per_owner.push(None);
                 continue;
@@ -4209,14 +4177,14 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
                 continue;
             }
         };
-        let name = ctx.part_name(part);
-        if !xml_source_complete(ctx, xml, part) {
+        let name = settings_view.name;
+        if !xml_source_complete(ctx, xml, settings_view.part) {
             ctx.note(format!("{name} was not fully examined; custom XML schema references were not checked"));
             ctx.set_incomplete();
             per_owner.push(None);
             continue;
         }
-        let Some(text) = ctx.part_decoded(part) else {
+        let Some(text) = settings_view.decoded else {
             ctx.note(format!("{name} could not be read; custom XML schema references were not checked"));
             ctx.set_incomplete();
             per_owner.push(None);
@@ -4256,16 +4224,13 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
             }
         }
     }
-    for part in ctx.file_parts() {
-        if ct_view.lookup_part(part) != Some(package::CUSTOM_XML_PROPS_CONTENT_TYPE) {
-            continue;
-        }
-        let name = ctx.part_name(part);
+    for prop_part in ctx.custom_xml_props_parts(scope) {
+        let name = prop_part.name;
         let schemas: Vec<_> = package_registry.contexts(name).iter().filter_map(|&owner| per_owner.get(owner.0).and_then(Option::as_ref)).collect();
         if schemas.is_empty() {
             continue;
         }
-        let Some(text) = ctx.part_decoded(part) else { continue };
+        let Some(text) = prop_part.decoded else { continue };
         let mut guard = scan::ParseGuard::new(ctx.limits().events, ctx.limits().depth);
         let (uris, capped) = scan::parse_custom_xml_schemas(text, cap, &mut guard);
         if guard.exhausted() {
@@ -4360,7 +4325,7 @@ fn report_missing_note(sink: &mut FindingSink<'_>, refs: &[(DecimalId, String)],
 fn check_media(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
     observation_contract! {
         rules: "MEDIA-MAGIC";
-        collections: "access.missing*1,field.content_types*1,type.Vec*6";
+        collections: "access.missing*1,field.bytes*1,type.Vec*6";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
         fallback: "retain the signature Error when neither basis for a Warning is established and explain decoder budget loss, incomplete TIFF directories, or skipped assessment of a recognized encoding";
@@ -4368,8 +4333,6 @@ fn check_media(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlSc
     }
 
     ctx.ran("MEDIA-MAGIC");
-    let ct_view = ctx.content_types(scope);
-    let image_targets = relationship_targets(ctx, "image");
     let mut drawing_targets = None;
     let mut decode_bytes = ctx.limits().total_bytes;
     let mut decode_limited_at = None;
@@ -4378,14 +4341,11 @@ fn check_media(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlSc
     let mut tiff_directory_bound = Vec::new();
     let mut deferred_tiffs: Vec<(&str, &str, DeferredTiff<'_>)> = Vec::new();
     let mut warnings = Vec::new();
-    for part in ctx.file_parts() {
-        let name = ctx.part_name(part);
+    for candidate in ctx.media_candidates(scope) {
+        let name = candidate.name;
         let l = name.to_ascii_lowercase();
-        if !l.starts_with("word/media/") && !image_targets.contains(&l) {
-            continue;
-        }
-        let Some(bytes) = ctx.part_bytes(part) else { continue };
-        let Some(kind) = media_kind(name, ct_view.lookup_part(part)) else { continue };
+        let bytes = candidate.bytes;
+        let Some(kind) = media_kind(name, candidate.content_type) else { continue };
         if magic_matches(kind, bytes) {
             continue;
         }
@@ -10379,7 +10339,7 @@ mod round6_tests {
         let mut acc = Acc::default();
         let pkg = SealedPackage::open_and_seal(&bytes, &mut acc).unwrap();
         assert!(!pkg.is_xml_part_name("word/vendor.dat"));
-        assert!(matches!(pkg.part_ref_by_name_legacy("word/vendor.dat"), Resolution::One(part) if pkg.part_decode_error(part).is_none()));
+        assert!(matches!(pkg.part_ref_by_name_legacy("word/vendor.dat"), Resolution::One(part) if pkg.test_part_decode_error(part).is_none()));
     }
 
     /// Absence suppression cannot hide an observed count; an unknown entry could supply a listing.
