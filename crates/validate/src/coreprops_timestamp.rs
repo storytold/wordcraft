@@ -14,7 +14,7 @@
 use crate::scan::CoreTimestampKind;
 
 /// Outcome of placing a raw `dcterms:W3CDTF` text value into the measured table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimestampOutcome {
     /// Within a measured Word-opens cell (emits no finding).
     Open,
@@ -25,7 +25,7 @@ pub(crate) enum TimestampOutcome {
 }
 
 /// Machine-readable reason leaf for a measured refusal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefuseReason {
     /// Empty text content (`""` or self-closing element).
     Empty,
@@ -101,19 +101,19 @@ fn classify_modified(raw: &str) -> TimestampOutcome {
 
 /// Enumerated literal tails on canonical `<valid-date>T<valid-time><tail>` for `dcterms:modified`.
 const MODIFIED_TAIL_LITERALS: &[(&str, TimestampOutcome)] = &[
-    ("", TimestampOutcome::Open),                             // [T] no timezone
-    ("Z", TimestampOutcome::Open),                            // [T] canonical UTC
-    ("+0200", TimestampOutcome::Open),                        // [T] compact +0200
-    ("z", TimestampOutcome::Refuse(RefuseReason::Timezone)),  // [T] lowercase z
-    ("UTC", TimestampOutcome::Refuse(RefuseReason::Timezone)), // [T] UTC suffix
-    ("GMT", TimestampOutcome::Refuse(RefuseReason::Timezone)), // [T] GMT suffix
-    ("ZZ", TimestampOutcome::Refuse(RefuseReason::Timezone)), // [T] double Z
-    ("+02", TimestampOutcome::Refuse(RefuseReason::Timezone)), // [T] hour-only offset
-    ("+2:00", TimestampOutcome::Refuse(RefuseReason::Timezone)), // [T] 1-digit-hour offset
-    ("+2500", TimestampOutcome::Refuse(RefuseReason::Timezone)), // [B/A] compact hour-25
+    ("", TimestampOutcome::Open),                                  // [T] no timezone
+    ("Z", TimestampOutcome::Open),                                 // [T] canonical UTC
+    ("+0200", TimestampOutcome::Open),                             // [T] compact +0200
+    ("z", TimestampOutcome::Refuse(RefuseReason::Timezone)),       // [T] lowercase z
+    ("UTC", TimestampOutcome::Refuse(RefuseReason::Timezone)),     // [T] UTC suffix
+    ("GMT", TimestampOutcome::Refuse(RefuseReason::Timezone)),     // [T] GMT suffix
+    ("ZZ", TimestampOutcome::Refuse(RefuseReason::Timezone)),      // [T] double Z
+    ("+02", TimestampOutcome::Refuse(RefuseReason::Timezone)),     // [T] hour-only offset
+    ("+2:00", TimestampOutcome::Refuse(RefuseReason::Timezone)),   // [T] 1-digit-hour offset
+    ("+2500", TimestampOutcome::Refuse(RefuseReason::Timezone)),   // [B/A] compact hour-25
     ("+02:100", TimestampOutcome::Refuse(RefuseReason::Timezone)), // [B/A] 3-digit minute width
-    ("+99:99", TimestampOutcome::Refuse(RefuseReason::Timezone)), // [B/A] extreme offset
-    (".Z", TimestampOutcome::Refuse(RefuseReason::Fraction)), // [T] trailing dot
+    ("+99:99", TimestampOutcome::Refuse(RefuseReason::Timezone)),  // [B/A] extreme offset
+    (".Z", TimestampOutcome::Refuse(RefuseReason::Fraction)),      // [T] trailing dot
 ];
 
 /// Enumerated refusal tails on valid year-month (`YYYY-MM<tail>`).
@@ -146,7 +146,7 @@ fn match_modified_empty_or_whitespace(raw: &str) -> Option<TimestampOutcome> {
     if raw.is_empty() {
         return Some(TimestampOutcome::Refuse(RefuseReason::Empty));
     }
-    if raw.bytes().all(|b| b == b' ') {
+    if raw.as_bytes().iter().all(|&b| b == b' ') {
         return Some(TimestampOutcome::Refuse(RefuseReason::Whitespace));
     }
     if is_measured_whitespace_utc(raw) {
@@ -201,7 +201,7 @@ fn match_modified_canonical_datetime(raw: &str) -> Option<TimestampOutcome> {
 }
 
 fn classify_colon_offset_tail(tail: &str) -> Option<TimestampOutcome> {
-    let (_, total) = parse_colon_offset(tail)?;
+    let (_, total) = decode_colon_offset(tail)?;
     if (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total) {
         Some(TimestampOutcome::Open)
     } else if (OFFSET_OPEN_MAX_MINUTES + 1..=OFFSET_REFUSE_POS_MAX_MINUTES).contains(&total)
@@ -220,7 +220,7 @@ fn classify_comma_fraction_tail(tail: &str) -> Option<TimestampOutcome> {
 
 fn classify_dot_fraction_tail(tail: &str) -> Option<TimestampOutcome> {
     let after_dot = tail.strip_prefix('.')?;
-    let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+    let digits = after_dot.as_bytes().iter().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 {
         return None;
     }
@@ -235,7 +235,7 @@ fn classify_dot_fraction_tail(tail: &str) -> Option<TimestampOutcome> {
     if digits == 7 && (tz == "z" || tz == "+25:00") {
         return Some(TimestampOutcome::Refuse(RefuseReason::Timezone));
     }
-    let (sign, total) = parse_colon_offset(tz)?;
+    let (sign, total) = decode_colon_offset(tz)?;
     if !(OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total) {
         return None;
     }
@@ -245,9 +245,7 @@ fn classify_dot_fraction_tail(tail: &str) -> Option<TimestampOutcome> {
 fn classify_offset_fraction_digits(sign: i32, digits: usize) -> Option<TimestampOutcome> {
     if (1..=3).contains(&digits) {
         Some(TimestampOutcome::Open)
-    } else if sign > 0 && (4..=8).contains(&digits) {
-        Some(TimestampOutcome::Refuse(RefuseReason::Fraction))
-    } else if sign < 0 && (4..=6).contains(&digits) {
+    } else if (sign > 0 && (4..=8).contains(&digits)) || (sign < 0 && (4..=6).contains(&digits)) {
         Some(TimestampOutcome::Refuse(RefuseReason::Fraction))
     } else {
         None
@@ -259,8 +257,8 @@ fn match_modified_invalid_calendar_or_clock(raw: &str) -> Option<TimestampOutcom
     if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
         return None;
     }
-    let (y, m, d) = (parse_u16(&raw[0..4])?, parse_u8(&raw[5..7])?, parse_u8(&raw[8..10])?);
-    let (hh, mm, ss) = (parse_u8(&raw[11..13])?, parse_u8(&raw[14..16])?, parse_u8(&raw[17..19])?);
+    let (y, m, d) = (read_digits_u16(&raw[0..4])?, read_two_digits(&raw[5..7])?, read_two_digits(&raw[8..10])?);
+    let (hh, mm, ss) = (read_two_digits(&raw[11..13])?, read_two_digits(&raw[14..16])?, read_two_digits(&raw[17..19])?);
     let valid_date = is_valid_ymd(y, m, d);
     let valid_time = is_valid_hms(hh, mm, ss);
     if valid_time && !valid_date && is_measured_bad_calendar_ymd(y, m, d) {
@@ -322,8 +320,8 @@ fn match_year_month(raw: &str) -> Option<TimestampOutcome> {
     if b.len() < 7 || b[4] != b'-' {
         return None;
     }
-    let y = parse_u16(&raw[0..4])?;
-    let m = parse_u8(&raw[5..7])?;
+    let y = read_digits_u16(&raw[0..4])?;
+    let m = read_two_digits(&raw[5..7])?;
     if raw.len() == 7 {
         if (1..=9999).contains(&y) && (1..=12).contains(&m) {
             return Some(TimestampOutcome::Open);
@@ -333,7 +331,7 @@ fn match_year_month(raw: &str) -> Option<TimestampOutcome> {
         }
         return None;
     }
-    if (1..=9999).contains(&y) && (1..=12).contains(&m) && YEAR_MONTH_REFUSE_TAILS.contains(&&raw[7..]) {
+    if (1..=9999).contains(&y) && (1..=12).contains(&m) && matches_literal_table(YEAR_MONTH_REFUSE_TAILS, &raw[7..]) {
         return Some(TimestampOutcome::Refuse(RefuseReason::Timezone));
     }
     None
@@ -346,10 +344,19 @@ fn match_date_only(raw: &str) -> Option<TimestampOutcome> {
     if raw.len() == 10 && is_valid_date(raw) {
         return Some(TimestampOutcome::Open);
     }
-    if raw.len() > 10 && is_valid_date(&raw[..10]) && DATE_ONLY_REFUSE_TAILS.contains(&&raw[10..]) {
+    if raw.len() > 10 && is_valid_date(&raw[..10]) && matches_literal_table(DATE_ONLY_REFUSE_TAILS, &raw[10..]) {
         return Some(TimestampOutcome::Refuse(RefuseReason::Timezone));
     }
     None
+}
+
+fn matches_literal_table(table: &[&str], value: &str) -> bool {
+    for &lit in table {
+        if lit == value {
+            return true;
+        }
+    }
+    false
 }
 
 /// Separate time-only carrier table (`15:04:05Z`, `15:04:05.123456789Z`, `25:04:05+02:00`, `15:04:05z`).
@@ -398,8 +405,8 @@ fn is_missing_seconds_utc(raw: &str) -> bool {
         && b[13] == b':'
         && b[16] == b'Z'
         && is_valid_date(&raw[..10])
-        && parse_u8(&raw[11..13]).is_some_and(|hh| hh <= 23)
-        && parse_u8(&raw[14..16]).is_some_and(|mm| mm <= 59)
+        && read_two_digits(&raw[11..13]).is_some_and(|hh| hh <= 23)
+        && read_two_digits(&raw[14..16]).is_some_and(|mm| mm <= 59)
 }
 
 fn is_space_or_lower_t_utc(raw: &str) -> bool {
@@ -423,7 +430,10 @@ fn is_slash_or_dot_date_utc(raw: &str) -> bool {
     let sep = b[4];
     matches!(sep, b'/' | b'.')
         && b[7] == sep
-        && parse_u16(&raw[0..4]).zip(parse_u8(&raw[5..7])).zip(parse_u8(&raw[8..10])).is_some_and(|((y, m), d)| is_valid_ymd(y, m, d))
+        && read_digits_u16(&raw[0..4])
+            .zip(read_two_digits(&raw[5..7]))
+            .zip(read_two_digits(&raw[8..10]))
+            .is_some_and(|((y, m), d)| is_valid_ymd(y, m, d))
 }
 
 fn is_us_week_ordinal_or_epoch(raw: &str) -> bool {
@@ -432,14 +442,15 @@ fn is_us_week_ordinal_or_epoch(raw: &str) -> bool {
         return true;
     }
     if b.len() == 10 && b[2] == b'/' && b[5] == b'/' {
-        return parse_u8(&raw[0..2]).zip(parse_u8(&raw[3..5])).zip(parse_u16(&raw[6..10])).is_some_and(|((m, d), y)| is_valid_ymd(y, m, d));
+        return read_two_digits(&raw[0..2])
+            .zip(read_two_digits(&raw[3..5]))
+            .zip(read_digits_u16(&raw[6..10]))
+            .is_some_and(|((m, d), y)| is_valid_ymd(y, m, d));
     }
     if b.len() == 10 && b[4] == b'-' && b[5] == b'W' && b[8] == b'-' {
-        return is_valid_year(&raw[0..4])
-            && parse_u8(&raw[6..8]).is_some_and(|w| (1..=53).contains(&w))
-            && matches!(b[9], b'1'..=b'7');
+        return is_valid_year(&raw[0..4]) && read_two_digits(&raw[6..8]).is_some_and(|w| (1..=53).contains(&w)) && matches!(b[9], b'1'..=b'7');
     }
-    b.len() == 8 && b[4] == b'-' && is_valid_year(&raw[0..4]) && parse_u16(&raw[5..8]).is_some_and(|d| (1..=366).contains(&d))
+    b.len() == 8 && b[4] == b'-' && is_valid_year(&raw[0..4]) && read_digits_u16(&raw[5..8]).is_some_and(|d| (1..=366).contains(&d))
 }
 
 fn is_wrong_year_width_utc(raw: &str) -> bool {
@@ -457,7 +468,7 @@ fn is_wrong_year_width_utc(raw: &str) -> bool {
         && rb[3] == b'-'
         && rb[6] == b'T'
         && rb[15] == b'Z'
-        && parse_u8(&rest[1..3]).zip(parse_u8(&rest[4..6])).is_some_and(|(m, d)| is_valid_ymd(2026, m, d))
+        && read_two_digits(&rest[1..3]).zip(read_two_digits(&rest[4..6])).is_some_and(|(m, d)| is_valid_ymd(2026, m, d))
         && is_valid_time(&rest[7..15])
 }
 
@@ -474,16 +485,16 @@ fn is_single_digit_month_or_day_utc(raw: &str) -> bool {
     if b[4] != b'-' || b[9] != b'T' || !is_valid_time(&raw[10..18]) {
         return false;
     }
-    let Some(y) = parse_u16(&raw[0..4]).filter(|y| *y >= 1) else {
+    let Some(y) = read_digits_u16(&raw[0..4]).filter(|y| *y >= 1) else {
         return false;
     };
     // YYYY-M-DDTHH:MM:SSZ
     if b[6] == b'-' && matches!(b[5], b'1'..=b'9') {
-        return parse_u8(&raw[7..9]).is_some_and(|d| is_valid_ymd(y, b[5] - b'0', d));
+        return read_two_digits(&raw[7..9]).is_some_and(|d| is_valid_ymd(y, b[5] - b'0', d));
     }
     // YYYY-MM-DTHH:MM:SSZ
     if b[7] == b'-' && matches!(b[8], b'1'..=b'9') {
-        return parse_u8(&raw[5..7]).is_some_and(|m| is_valid_ymd(y, m, b[8] - b'0'));
+        return read_two_digits(&raw[5..7]).is_some_and(|m| is_valid_ymd(y, m, b[8] - b'0'));
     }
     false
 }
@@ -501,8 +512,8 @@ fn is_single_digit_hour_or_minute_utc(raw: &str) -> bool {
     b[13] == b':'
         && b[15] == b':'
         && b[14].is_ascii_digit()
-        && parse_u8(&raw[11..13]).is_some_and(|hh| hh <= 23)
-        && parse_u8(&raw[16..18]).is_some_and(|ss| ss <= 59)
+        && read_two_digits(&raw[11..13]).is_some_and(|hh| hh <= 23)
+        && read_two_digits(&raw[16..18]).is_some_and(|ss| ss <= 59)
 }
 
 // ---------------------------------------------------------------------------
@@ -560,15 +571,21 @@ fn match_created_canonical_datetime(raw: &str) -> Option<TimestampOutcome> {
         return None;
     }
     match frac.len() {
-        3 => Some(TimestampOutcome::Open),                             // [A §6] fractional seconds (.123Z)
-        9 => Some(TimestampOutcome::Refuse(RefuseReason::Fraction)),   // [B36] 9-digit fraction
+        3 => Some(TimestampOutcome::Open),                           // [A §6] fractional seconds (.123Z)
+        9 => Some(TimestampOutcome::Refuse(RefuseReason::Fraction)), // [B36] 9-digit fraction
         _ => None,
     }
 }
 
 fn is_created_bad_hour_25(raw: &str) -> bool {
     let b = raw.as_bytes();
-    b.len() == 20 && b[10] == b'T' && raw[11..14] == *"25:" && b[16] == b':' && b[19] == b'Z' && is_valid_date(&raw[..10]) && is_valid_mm_ss(&raw[14..19])
+    b.len() == 20
+        && b[10] == b'T'
+        && raw[11..14] == *"25:"
+        && b[16] == b':'
+        && b[19] == b'Z'
+        && is_valid_date(&raw[..10])
+        && is_valid_mm_ss(&raw[14..19])
 }
 
 fn is_created_bad_month_13(raw: &str) -> bool {
@@ -578,7 +595,7 @@ fn is_created_bad_month_13(raw: &str) -> bool {
         && b[10] == b'T'
         && b[19] == b'Z'
         && is_valid_year(&raw[0..4])
-        && parse_u8(&raw[8..10]).is_some_and(|d| (1..=31).contains(&d))
+        && read_two_digits(&raw[8..10]).is_some_and(|d| (1..=31).contains(&d))
         && is_valid_time(&raw[11..19])
 }
 
@@ -601,11 +618,12 @@ fn is_valid_date(s: &str) -> bool {
     b.len() == 10
         && b[4] == b'-'
         && b[7] == b'-'
-        && parse_u16(&s[0..4]).zip(parse_u8(&s[5..7])).zip(parse_u8(&s[8..10])).is_some_and(|((y, m), d)| is_valid_ymd(y, m, d))
+        && read_digits_u16(&s[0..4]).zip(read_two_digits(&s[5..7])).zip(read_two_digits(&s[8..10])).is_some_and(|((y, m), d)| is_valid_ymd(y, m, d))
 }
 
 fn is_valid_compact_date(s: &str) -> bool {
-    s.len() == 8 && parse_u16(&s[0..4]).zip(parse_u8(&s[4..6])).zip(parse_u8(&s[6..8])).is_some_and(|((y, m), d)| is_valid_ymd(y, m, d))
+    s.len() == 8
+        && read_digits_u16(&s[0..4]).zip(read_two_digits(&s[4..6])).zip(read_two_digits(&s[6..8])).is_some_and(|((y, m), d)| is_valid_ymd(y, m, d))
 }
 
 fn is_valid_time(s: &str) -> bool {
@@ -613,20 +631,27 @@ fn is_valid_time(s: &str) -> bool {
     b.len() == 8
         && b[2] == b':'
         && b[5] == b':'
-        && parse_u8(&s[0..2]).zip(parse_u8(&s[3..5])).zip(parse_u8(&s[6..8])).is_some_and(|((hh, mm), ss)| is_valid_hms(hh, mm, ss))
+        && read_two_digits(&s[0..2])
+            .zip(read_two_digits(&s[3..5]))
+            .zip(read_two_digits(&s[6..8]))
+            .is_some_and(|((hh, mm), ss)| is_valid_hms(hh, mm, ss))
 }
 
 fn is_valid_compact_time(s: &str) -> bool {
-    s.len() == 6 && parse_u8(&s[0..2]).zip(parse_u8(&s[2..4])).zip(parse_u8(&s[4..6])).is_some_and(|((hh, mm), ss)| is_valid_hms(hh, mm, ss))
+    s.len() == 6
+        && read_two_digits(&s[0..2])
+            .zip(read_two_digits(&s[2..4]))
+            .zip(read_two_digits(&s[4..6]))
+            .is_some_and(|((hh, mm), ss)| is_valid_hms(hh, mm, ss))
 }
 
 fn is_valid_mm_ss(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() == 5 && b[2] == b':' && parse_u8(&s[0..2]).is_some_and(|mm| mm <= 59) && parse_u8(&s[3..5]).is_some_and(|ss| ss <= 59)
+    b.len() == 5 && b[2] == b':' && read_two_digits(&s[0..2]).is_some_and(|mm| mm <= 59) && read_two_digits(&s[3..5]).is_some_and(|ss| ss <= 59)
 }
 
 fn is_valid_year(s: &str) -> bool {
-    parse_u16(s).is_some_and(|y| (1..=9999).contains(&y))
+    read_digits_u16(s).is_some_and(|y| (1..=9999).contains(&y))
 }
 
 fn is_valid_ymd(y: u16, m: u8, d: u8) -> bool {
@@ -649,8 +674,8 @@ fn days_in_month(y: u16, m: u8) -> u8 {
     }
 }
 
-/// Parse an exact 6-byte colon offset `±HH:MM` (2 ASCII digits each) into `(sign, total_minutes)`.
-fn parse_colon_offset(s: &str) -> Option<(i32, i32)> {
+/// Decode an exact 6-byte colon offset `±HH:MM` (2 ASCII digits each) into `(sign, total_minutes)`.
+fn decode_colon_offset(s: &str) -> Option<(i32, i32)> {
     let b = s.as_bytes();
     if b.len() != 6 || b[3] != b':' {
         return None;
@@ -660,23 +685,23 @@ fn parse_colon_offset(s: &str) -> Option<(i32, i32)> {
         b'-' => -1,
         _ => return None,
     };
-    let hh = i32::from(parse_u8(&s[1..3])?);
-    let mm = i32::from(parse_u8(&s[4..6])?);
+    let hh = i32::from(read_two_digits(&s[1..3])?);
+    let mm = i32::from(read_two_digits(&s[4..6])?);
     Some((sign, sign * (hh * 60 + mm)))
 }
 
 fn is_ascii_digits(s: &str) -> bool {
-    s.bytes().all(|b| b.is_ascii_digit())
+    s.as_bytes().iter().all(u8::is_ascii_digit)
 }
 
-fn parse_u8(s: &str) -> Option<u8> {
+fn read_two_digits(s: &str) -> Option<u8> {
     if s.len() != 2 || !is_ascii_digits(s) {
         return None;
     }
     s.parse().ok()
 }
 
-fn parse_u16(s: &str) -> Option<u16> {
+fn read_digits_u16(s: &str) -> Option<u16> {
     if s.is_empty() || !is_ascii_digits(s) {
         return None;
     }
@@ -697,7 +722,7 @@ mod tests {
             "2026-12-02T15:04:05+13:00",
             "2026-12-02T15:04:05-12:00",
         ] {
-            assert_eq!(classify_timestamp(CoreTimestampKind::Modified, open), TimestampOutcome::Open, "{open}");
+            assert!(classify_timestamp(CoreTimestampKind::Modified, open) == TimestampOutcome::Open, "{open}");
         }
         for refuse in [
             "2026-12-02T15:04:05+13:01",
@@ -707,11 +732,7 @@ mod tests {
             "2026-12-02T15:04:05-12:01",
             "2026-12-02T15:04:05-25:00",
         ] {
-            assert_eq!(
-                classify_timestamp(CoreTimestampKind::Modified, refuse),
-                TimestampOutcome::Refuse(RefuseReason::Timezone),
-                "{refuse}"
-            );
+            assert!(classify_timestamp(CoreTimestampKind::Modified, refuse) == TimestampOutcome::Refuse(RefuseReason::Timezone), "{refuse}");
         }
         for unprobed in [
             "2026-12-02T15:04:05+27:00",
@@ -724,7 +745,7 @@ mod tests {
             "2026-12-02T15:04:05+02:",
             "2026-12-02T15:04:05\u{2212}05:00",
         ] {
-            assert_eq!(classify_timestamp(CoreTimestampKind::Modified, unprobed), TimestampOutcome::Unprobed, "{unprobed}");
+            assert!(classify_timestamp(CoreTimestampKind::Modified, unprobed) == TimestampOutcome::Unprobed, "{unprobed}");
         }
     }
 
@@ -733,28 +754,28 @@ mod tests {
         for n in 1..=8 {
             let z = format!("2026-12-02T15:04:05.{}Z", "1".repeat(n));
             let bare = format!("2026-12-02T15:04:05.{}", "1".repeat(n));
-            assert_eq!(classify_timestamp(CoreTimestampKind::Modified, &z), TimestampOutcome::Open, "{z}");
-            assert_eq!(classify_timestamp(CoreTimestampKind::Modified, &bare), TimestampOutcome::Open, "{bare}");
+            assert!(classify_timestamp(CoreTimestampKind::Modified, &z) == TimestampOutcome::Open, "{z}");
+            assert!(classify_timestamp(CoreTimestampKind::Modified, &bare) == TimestampOutcome::Open, "{bare}");
         }
         for n in 9..=10 {
             let z = format!("2026-12-02T15:04:05.{}Z", "1".repeat(n));
-            assert_eq!(classify_timestamp(CoreTimestampKind::Modified, &z), TimestampOutcome::Refuse(RefuseReason::Fraction), "{z}");
+            assert!(classify_timestamp(CoreTimestampKind::Modified, &z) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{z}");
         }
-        assert_eq!(classify_timestamp(CoreTimestampKind::Modified, "2026-12-02T15:04:05.12345678901Z"), TimestampOutcome::Unprobed);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "2026-12-02T15:04:05.12345678901Z") == TimestampOutcome::Unprobed);
 
         for n in 1..=3 {
             let pos = format!("2026-12-02T15:04:05.{}+02:00", "1".repeat(n));
             let neg = format!("2026-12-02T15:04:05.{}-05:00", "1".repeat(n));
-            assert_eq!(classify_timestamp(CoreTimestampKind::Modified, &pos), TimestampOutcome::Open, "{pos}");
-            assert_eq!(classify_timestamp(CoreTimestampKind::Modified, &neg), TimestampOutcome::Open, "{neg}");
+            assert!(classify_timestamp(CoreTimestampKind::Modified, &pos) == TimestampOutcome::Open, "{pos}");
+            assert!(classify_timestamp(CoreTimestampKind::Modified, &neg) == TimestampOutcome::Open, "{neg}");
         }
         for n in 4..=8 {
             let pos = format!("2026-12-02T15:04:05.{}+02:00", "1".repeat(n));
-            assert_eq!(classify_timestamp(CoreTimestampKind::Modified, &pos), TimestampOutcome::Refuse(RefuseReason::Fraction), "{pos}");
+            assert!(classify_timestamp(CoreTimestampKind::Modified, &pos) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{pos}");
         }
         for n in 4..=6 {
             let neg = format!("2026-12-02T15:04:05.{}-05:00", "1".repeat(n));
-            assert_eq!(classify_timestamp(CoreTimestampKind::Modified, &neg), TimestampOutcome::Refuse(RefuseReason::Fraction), "{neg}");
+            assert!(classify_timestamp(CoreTimestampKind::Modified, &neg) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{neg}");
         }
         for unprobed in [
             "2026-12-02T15:04:05.1234567890+02:00",
@@ -764,16 +785,13 @@ mod tests {
             "2026-12-02T15:04:05.",
             "2026-12-02T15:04:05.abcZ",
         ] {
-            assert_eq!(classify_timestamp(CoreTimestampKind::Modified, unprobed), TimestampOutcome::Unprobed, "{unprobed}");
+            assert!(classify_timestamp(CoreTimestampKind::Modified, unprobed) == TimestampOutcome::Unprobed, "{unprobed}");
         }
     }
 
     #[test]
     fn created_carrier_only_grades_its_own_measured_rows() {
-        assert_eq!(
-            classify_timestamp(CoreTimestampKind::Created, "2026-12-02T15:04:05.123456789Z"),
-            TimestampOutcome::Refuse(RefuseReason::Fraction)
-        );
+        assert!(classify_timestamp(CoreTimestampKind::Created, "2026-12-02T15:04:05.123456789Z") == TimestampOutcome::Refuse(RefuseReason::Fraction));
         for unprobed_on_created in [
             "2026-12-02T24:00:00Z",
             "2026-12-02T15:04:60Z",
@@ -787,9 +805,8 @@ mod tests {
             "2026-12-02T15:04:05.1234567890Z",
             "2026-12-02T15:04:05.1234+02:00",
         ] {
-            assert_eq!(
-                classify_timestamp(CoreTimestampKind::Created, unprobed_on_created),
-                TimestampOutcome::Unprobed,
+            assert!(
+                classify_timestamp(CoreTimestampKind::Created, unprobed_on_created) == TimestampOutcome::Unprobed,
                 "created must abstain on {unprobed_on_created:?}"
             );
         }

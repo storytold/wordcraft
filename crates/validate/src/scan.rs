@@ -5002,7 +5002,7 @@ const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const CORE_TIMESTAMP_VALUE_CAP: usize = 256;
 
 /// Which `dcterms:W3CDTF`-typed timestamp element in a core-properties part was observed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CoreTimestampKind {
     Created,
     Modified,
@@ -5028,7 +5028,7 @@ impl CoreTimestampKind {
 
 /// One `dcterms:created` or `dcterms:modified` element typed `dcterms:W3CDTF` extracted from a
 /// core-properties part. Raw text content is captured verbatim without trimming or normalization.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CoreTimestamp {
     pub kind: CoreTimestampKind,
     /// Captured raw UTF-8 text content (prefix up to [`CORE_TIMESTAMP_VALUE_CAP`] bytes).
@@ -5142,6 +5142,13 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
     let mut capped = false;
     let mut alt = AltSuppress::new();
     let mut walk = CorePropsWalk { depth: 0, in_root: false, active: None, active_child_depth: 0 };
+    let push_capped = |out: &mut Vec<CoreTimestamp>, capped: &mut bool, item: CoreTimestamp| {
+        if out.len() >= cap {
+            *capped = true;
+        } else {
+            out.push(item);
+        }
+    };
 
     loop {
         if !guard.tick() {
@@ -5158,17 +5165,18 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
             Ok(Event::Empty(e)) => {
                 let (keep_going, item) = walk.on_empty(&e, reader.resolver(), guard, &mut alt)?;
                 if let Some(ts) = item {
-                    push_capped_timestamp(&mut out, &mut capped, cap, ts);
+                    push_capped(&mut out, &mut capped, ts);
                 }
                 if !keep_going {
                     break;
                 }
             }
-            Ok(Event::Text(e)) | Ok(Event::CData(e)) => append_core_timestamp_bytes(&mut walk.active, walk.active_child_depth, e.as_ref())?,
+            Ok(Event::Text(e)) => append_core_timestamp_bytes(&mut walk.active, walk.active_child_depth, e.as_ref())?,
+            Ok(Event::CData(e)) => append_core_timestamp_bytes(&mut walk.active, walk.active_child_depth, e.as_ref())?,
             Ok(Event::GeneralRef(e)) => append_core_timestamp_ref(&mut walk.active, walk.active_child_depth, &e)?,
             Ok(Event::End(e)) => {
                 if let Some(ts) = walk.on_end(e.name().local_name().as_ref(), guard, &mut alt) {
-                    push_capped_timestamp(&mut out, &mut capped, cap, ts);
+                    push_capped(&mut out, &mut capped, ts);
                 }
             }
             _ => {}
@@ -5176,14 +5184,6 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         buf.clear();
     }
     Some((out, capped))
-}
-
-fn push_capped_timestamp(out: &mut Vec<CoreTimestamp>, capped: &mut bool, cap: usize, item: CoreTimestamp) {
-    if out.len() >= cap {
-        *capped = true;
-    } else {
-        out.push(item);
-    }
 }
 
 /// Append raw UTF-8 text or CDATA bytes to an active core-property timestamp element.

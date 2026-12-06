@@ -23,6 +23,7 @@ macro_rules! observation_contract {
 #[cfg(test)]
 mod contract_tests;
 mod contracts_generated;
+mod coreprops_timestamp;
 
 // Step 0 of the grammar work: the tables land before any check reads them. This allow is
 // removed when the first grammar rule uses the module.
@@ -378,6 +379,13 @@ pub(crate) const FONT_DUP_NAME: RuleSpec = RuleSpec { id: "FONT-DUP-NAME", sever
 /// "case-insensitive unique name"). Batch 5: Word for the web showed
 /// the corruption banner — Error grade.
 pub(crate) const PROP_DUP_NAME: RuleSpec = RuleSpec { id: "PROP-DUP-NAME", severity: Severity::Error, evidence: Evidence::Observed };
+/// `COREPROP-TIMESTAMP`: a `dcterms:modified` or `dcterms:created` element typed
+/// `dcterms:W3CDTF` in the package-relationship-selected core-properties part whose
+/// verbatim (untrimmed) value falls in its carrier's measured refusal table
+/// (Windows Word, probe v2: law trial, Tranche A finish sweep, boundary campaign,
+/// offset/negative-offset/fraction-offset top-ups, fraction-residual, and offset-minutes
+/// batches). Values outside each carrier's measured table abstain without a finding.
+pub(crate) const COREPROP_TIMESTAMP: RuleSpec = RuleSpec { id: "COREPROP-TIMESTAMP", severity: Severity::Error, evidence: Evidence::Observed };
 /// `NUM-DANGLING`: a list-numbering reference or abstract-number reference with no definition, or a
 /// duplicate definition. Inferred (the compare/merge residue class).
 pub(crate) const NUM_DANGLING: RuleSpec = RuleSpec { id: "NUM-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
@@ -592,6 +600,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     STYLE_ID_LENGTH,
     FONT_DUP_NAME,
     PROP_DUP_NAME,
+    COREPROP_TIMESTAMP,
     NUM_DANGLING,
     COMMENTEX_LINK,
     FLD_UNBALANCED,
@@ -3531,7 +3540,7 @@ fn check_style_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 /// silently (absence of the part itself is legitimate and silent).
 fn check_vocabulary(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
-        rules: "FONT-DUP-NAME,PROP-DUP-NAME,STYLE-COUNT,STYLE-DUP-ID,STYLE-DUP-NAME,STYLE-ID-LENGTH,STYLE-RESERVED-ID,STYLE-RESERVED-NAME";
+        rules: "COREPROP-TIMESTAMP,FONT-DUP-NAME,PROP-DUP-NAME,STYLE-COUNT,STYLE-DUP-ID,STYLE-DUP-NAME,STYLE-ID-LENGTH,STYLE-RESERVED-ID,STYLE-RESERVED-NAME";
         collections: "-";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -3566,6 +3575,20 @@ fn check_vocabulary(pkg: &Package, acc: &mut Acc) {
             false
         }
     };
+    let core_properties_checked = match find_core_properties(pkg) {
+        Resolution::One(entry) => check_coreprops_timestamps(entry, cap, acc),
+        Resolution::Absent => false,
+        Resolution::Ambiguous(reason) => {
+            acc.note(format!("core-properties selection is ambiguous ({reason}); COREPROP-TIMESTAMP was not checked"));
+            acc.set_incomplete();
+            false
+        }
+        Resolution::Unknown(reason) => {
+            acc.note(format!("core-properties selection is unknown ({reason}); COREPROP-TIMESTAMP was not checked"));
+            acc.set_incomplete();
+            false
+        }
+    };
     acc.ran("STYLE-DUP-ID");
     acc.ran("STYLE-DUP-NAME");
     acc.ran("STYLE-RESERVED-NAME");
@@ -3575,6 +3598,9 @@ fn check_vocabulary(pkg: &Package, acc: &mut Acc) {
     acc.ran("FONT-DUP-NAME");
     if custom_properties_checked {
         acc.ran("PROP-DUP-NAME");
+    }
+    if core_properties_checked {
+        acc.ran("COREPROP-TIMESTAMP");
     }
 }
 
@@ -3735,6 +3761,139 @@ fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: boo
             )
         };
         acc.add(rule, Some(part.clone()), message);
+    }
+}
+
+/// `COREPROP-TIMESTAMP`: grade `dcterms:created` and `dcterms:modified` values typed
+/// `dcterms:W3CDTF` in the package-relationship-selected core-properties part against the literal
+/// measured table (#8425). Returns `true` only when the part was completely scanned.
+fn check_coreprops_timestamps(entry: &package::Entry, cap: usize, acc: &mut Acc) -> bool {
+    observation_contract! {
+        rules: "COREPROP-TIMESTAMP";
+        collections: "parser.parse_coreprops_timestamps*1";
+        scope: "source-local bounded extraction from the relationship-selected core-properties part; raw text without trimming";
+        loss: "source unavailable or malformed; XML event/depth budget; element count cap; per-value capture cap";
+        fallback: "retain findings produced from complete prefix values; abstain on truncated captures and unmeasured values; return false so checks_run never claims an incomplete or skipped scan";
+        package_loss: "independent";
+    }
+
+    let part = entry.name.clone();
+    let Some(text) = entry.decoded.as_deref() else {
+        acc.note(format!("{part} is present but could not be decoded; COREPROP-TIMESTAMP was not checked"));
+        acc.set_incomplete();
+        return false;
+    };
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+    let Some((timestamps, capped)) = scan::parse_coreprops_timestamps(text, cap, &mut guard) else {
+        acc.note(format!("{part} is present but does not parse; COREPROP-TIMESTAMP was not checked"));
+        acc.set_incomplete();
+        return false;
+    };
+    let budget_exhausted = guard.exhausted();
+    if budget_exhausted && timestamps.is_empty() {
+        acc.note(format!("{part} exceeded the XML {} budget; COREPROP-TIMESTAMP was not checked", guard.budget()));
+        acc.set_incomplete();
+        return false;
+    }
+    let any_truncated = grade_coreprops_timestamps(&part, &timestamps, acc);
+    if budget_exhausted {
+        acc.note(format!("{part} exceeded the XML {} budget; later core-property timestamps were not checked", guard.budget()));
+        acc.set_incomplete();
+    }
+    if capped {
+        acc.note(format!("{part} exceeded the {cap}-entry budget; later core-property timestamps were not recorded"));
+        acc.set_incomplete();
+    }
+    !budget_exhausted && !capped && !any_truncated
+}
+
+fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], acc: &mut Acc) -> bool {
+    observation_contract! {
+        rules: "COREPROP-TIMESTAMP";
+        collections: "-";
+        scope: "per-element grading against each carrier's literal measured table";
+        loss: "per-value capture cap; unresolvable entity or nested child";
+        fallback: "skip unresolved values; abstain and mark Incomplete on truncated captures; emit Observed Error only for measured refusal cells";
+        package_loss: "independent";
+    }
+
+    let mut any_truncated = false;
+    for ts in timestamps {
+        if ts.unresolved {
+            continue;
+        }
+        if ts.truncated {
+            if !any_truncated {
+                acc.note(format!(
+                    "{part} contains a {} value exceeding the capture budget; that value was not checked for COREPROP-TIMESTAMP",
+                    ts.kind.elem_name(),
+                ));
+                acc.set_incomplete();
+                any_truncated = true;
+            }
+            continue;
+        }
+        if let coreprops_timestamp::TimestampOutcome::Refuse(reason) = coreprops_timestamp::classify_timestamp(ts.kind, &ts.value) {
+            let message = format!(
+                "coreprops/{}/{}: {} value {:?} in {} ({})",
+                ts.kind.path_segment(),
+                reason.as_path_segment(),
+                ts.kind.elem_name(),
+                ts.value,
+                part,
+                reason.summary(),
+            );
+            acc.add("COREPROP-TIMESTAMP", Some(part.to_string()), message);
+        }
+    }
+    any_truncated
+}
+
+/// Select the package's core-properties part strictly through the package-level
+/// `core-properties` relationship in `_rels/.rels` (never by content type).
+fn find_core_properties(pkg: &Package) -> Resolution<&package::Entry> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*2,field.rels*2,lookup.entry_by_name*1";
+        scope: "package-level core-properties relationship selection from _rels/.rels only";
+        loss: "duplicate or unreadable _rels/.rels; incomplete package relationships; competing targets; duplicated or unexamined archive entries";
+        fallback: "Ambiguous on competing targets; Unknown on duplicate, unavailable, or incomplete _rels/.rels or target entry; Absent when no internal core-properties relationship or target is absent after complete discovery";
+        package_loss: "independent";
+    }
+
+    if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels")) {
+        return Resolution::Unknown("_rels/.rels is duplicated");
+    }
+    let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) else {
+        return Resolution::discovered(None, !discovery_unavailable(pkg, Some("")));
+    };
+    let mut target: Option<&str> = None;
+    for r in &rp.rels {
+        if r.external || !package::is_core_properties_relationship(&r.kind) {
+            continue;
+        }
+        if let Some(t) = r.target_abs.as_deref() {
+            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
+                return Resolution::Ambiguous("distinct core-properties targets compete");
+            }
+            target = Some(t);
+        }
+    }
+    if discovery_unavailable(pkg, Some("")) {
+        return Resolution::Unknown("package relationships were not fully examined");
+    }
+    let Some(name) = target else {
+        return Resolution::discovered(None, !discovery_unavailable(pkg, Some("")));
+    };
+    let clean = name.trim_start_matches('/');
+    if pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(clean)) {
+        return Resolution::Unknown("core-properties part is duplicated in the archive");
+    }
+    match package::entry_by_name(pkg, name) {
+        Resolution::One(entry) => Resolution::One(entry),
+        Resolution::Absent => Resolution::discovered(None, !discovery_unavailable(pkg, Some(""))),
+        Resolution::Unknown(reason) => Resolution::Unknown(reason),
+        Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
     }
 }
 
