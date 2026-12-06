@@ -11,6 +11,7 @@ fn tracked_text_in_revision_colours_keeps_its_legacy_effects() {
         author: "Ana".into(),
         date: String::new(),
         move_name: None,
+        date_utc: None,
     });
     let wordart = TextFill::Solid { color: wordcraft_doc::props::Rgb::WHITE, transparency: 0.0 };
     d.format_range(&Pos::body(0, 0), &Pos::body(0, 8), &|c| {

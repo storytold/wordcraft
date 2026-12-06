@@ -49,6 +49,35 @@ impl std::fmt::Debug for MediaIndex {
     }
 }
 
+/// Failed text-box part allocations recorded while adopting notes/comments, waiting to be merged
+/// into the body adoption summary of the same paste (#9918).
+#[derive(Clone, Default)]
+pub(crate) struct PendingBoxAlloc {
+    pub(crate) failed: usize,
+    pub(crate) error: Option<String>,
+}
+
+impl PendingBoxAlloc {
+    pub(crate) fn merge(&mut self, other: PendingBoxAlloc) {
+        self.failed = self.failed.saturating_add(other.failed);
+        if self.error.is_none() {
+            self.error = other.error;
+        }
+    }
+}
+
+impl PartialEq for PendingBoxAlloc {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for PendingBoxAlloc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingBoxAlloc")
+    }
+}
+
 impl Default for Document {
     fn default() -> Self {
         Document::new()
@@ -76,6 +105,7 @@ impl Document {
             passthrough: BTreeMap::new(),
             glossary: Vec::new(),
             media_index: MediaIndex::default(),
+            pending_box_alloc: PendingBoxAlloc::default(),
             kept: Default::default(),
             missing_pictures: Default::default(),
             fit_state: None,
@@ -155,6 +185,7 @@ impl Document {
             passthrough,
             glossary,
             media_index: _,
+            pending_box_alloc: _,
             kept: _,
             missing_pictures: _,
             fit_state: _,
@@ -177,6 +208,7 @@ impl Document {
             passthrough: other_passthrough,
             glossary: other_glossary,
             media_index: _,
+            pending_box_alloc: _,
             kept: _,
             missing_pictures: _,
             fit_state: _,
@@ -432,6 +464,7 @@ impl Document {
         }
         let Some(Block::Para(p)) = self.body.get_mut(block).map(Arc::make_mut) else { return false };
         let Some(before) = p.section.take() else { return false };
+        p.touch();
         self.section_mut(block).absorb(&before);
         true
     }
@@ -439,7 +472,10 @@ impl Document {
     /// Allocate a new part id and insert the part. Part ids run out only past `u32::MAX` parts, more
     /// than memory holds; then nothing is added and the id is 0, which [`free_id`] never gives a part.
     pub fn add_part(&mut self, kind: PartKind, blocks: Blocks) -> u32 {
-        self.try_add_part(kind, blocks).unwrap_or(0)
+        self.try_add_part(kind, blocks).unwrap_or_else(|e| {
+            log::error!("add_part: {e}");
+            0
+        })
     }
 
     /// [`Document::add_part`], or an error, adding nothing, when every part id is taken.
@@ -703,25 +739,44 @@ impl Document {
     }
 
     /// A drawing id no shape uses yet (for gluing a connector to a shape that has none).
+    ///
+    /// Returns one past the largest in-use shape id across the body, all secondary parts, and
+    /// footnote/endnote separator stories (walking nested groups and tables); if `u32::MAX` is
+    /// already in use, falls back via [`free_id`] to the smallest unused non-zero id (or `0` only
+    /// if every non-zero `u32` id is taken).
     pub fn next_shape_id(&self) -> u32 {
-        let mut max = 0u32;
+        let mut largest: Option<u32> = None;
+        let mut used: Vec<u32> = Vec::new();
+        let mut record = |id: u32| {
+            if id != 0 {
+                largest = largest.max(Some(id));
+                used.push(id);
+            }
+        };
         let mut see = |o: &InlineObject| match o {
-            InlineObject::Shape { extra, .. } => max = max.max(extra.id),
+            InlineObject::Shape { extra, .. } => record(extra.id),
             InlineObject::Group { children, .. } => {
-                for c in children {
-                    if let InlineObject::Shape { extra, .. } = &c.obj {
-                        max = max.max(extra.id);
+                let mut todo: Vec<&InlineObject> = children.iter().map(|c| &c.obj).collect();
+                while let Some(obj) = todo.pop() {
+                    match obj {
+                        InlineObject::Shape { extra, .. } => record(extra.id),
+                        InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
+                        _ => {}
                     }
                 }
             }
             _ => {}
         };
-        for blocks in std::iter::once(&self.body).chain(self.parts.values().map(|p| &p.blocks)) {
+        let sep_stories = [&self.footnote_separators, &self.endnote_separators]
+            .into_iter()
+            .flat_map(|s| [&s.separator, &s.continuation_separator, &s.continuation_notice])
+            .flatten();
+        for blocks in std::iter::once(&self.body).chain(self.parts.values().map(|p| &p.blocks)).chain(sep_stories) {
             for b in blocks {
                 edit::each_para(b, 0, &mut |p| p.objects.iter().for_each(&mut see));
             }
         }
-        max.saturating_add(1).max(1)
+        free_id(largest, used.into_iter(), 1).unwrap_or(0)
     }
 
     /// Change every inline object in every story (paragraphs inside tables too), copying only
@@ -794,11 +849,20 @@ impl Document {
     /// Repair every paragraph's runs (see [`Paragraph::normalize`]); for models from untrusted
     /// JSON, whose run lengths may overflow, fall short or split a character.
     pub fn normalize_runs(&mut self) {
-        let mut stories: Vec<&mut Blocks> = vec![&mut self.body];
-        stories.extend(self.parts.values_mut().map(|p| &mut p.blocks));
+        let separators = [&mut self.footnote_separators, &mut self.endnote_separators]
+            .into_iter()
+            .flat_map(|s| [&mut s.separator, &mut s.continuation_separator, &mut s.continuation_notice])
+            .flatten();
+        let stories = std::iter::once(&mut self.body)
+            .chain(self.parts.values_mut().map(|part| &mut part.blocks))
+            .chain(separators)
+            .chain(self.glossary.iter_mut().map(|entry| &mut entry.blocks));
         for blocks in stories {
             for b in blocks.iter_mut() {
-                edit::each_para_mut(Arc::make_mut(b), 0, &mut Paragraph::normalize);
+                edit::each_para_mut(Arc::make_mut(b), 0, &mut |p: &mut Paragraph| {
+                    p.normalize();
+                    p.reconcile_objects();
+                });
             }
         }
     }

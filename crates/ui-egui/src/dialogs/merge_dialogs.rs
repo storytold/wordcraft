@@ -15,7 +15,7 @@ use craft::ui::text::{NumberField, TextField};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::host::{Asks, DialogHooks, FormHost, Settle, WordForm, open_form, open_form_with, open_with};
+use super::host::{Asks, DialogHooks, FormHost, Settle, WordForm, captioned, labelled, open_form, open_form_with, open_with};
 use super::mailings::ADDRESS_PARTS;
 use crate::WordApp;
 
@@ -62,12 +62,12 @@ fn pick_name(ui: &mut egui::Ui, label: &str, names: &[String], current: &str) ->
     let mut activated = false;
     for e in response.events {
         match e {
-            CollectionEvent::Selection(SelectionChange::Set(keys)) => {
+            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
                 if let Some(n) = keys.first().and_then(|k| names.get(*k)) {
                     picked = Some(n.clone());
                 }
             }
-            CollectionEvent::Selection(SelectionChange::Toggle(k)) => {
+            CollectionEvent::Selection { change: SelectionChange::Toggle(k), .. } => {
                 if let Some(n) = names.get(k) {
                     picked = Some(n.clone());
                 }
@@ -115,7 +115,7 @@ impl WordForm for InsertMergeFieldForm {
         } else if let (Some(name), _) = pick_name(ui, tl!("Fields:"), &self.fields, &self.field) {
             self.field = name;
         }
-        TextField::new(tl!("Field:"), Bind::bound(&mut self.field)).show(ui);
+        labelled(ui, tl!("Field:"), |name, ui| TextField::new(name, Bind::bound(&mut self.field)).show(ui));
         !self.field.trim().is_empty()
     }
     fn commands(&self) -> Vec<(String, Value)> {
@@ -209,7 +209,7 @@ impl WordForm for FindRecipientForm {
         Some(tl!("Find").into())
     }
     fn body(&mut self, ui: &mut egui::Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
-        TextField::new(tl!("Find:"), Bind::bound(&mut self.text)).show(ui);
+        labelled(ui, tl!("Find:"), |name, ui| TextField::new(name, Bind::bound(&mut self.text)).show(ui));
         !self.text.trim().is_empty()
     }
     fn commands(&self) -> Vec<(String, Value)> {
@@ -261,18 +261,29 @@ impl WordForm for MergeRecordsForm {
     }
     fn body(&mut self, ui: &mut egui::Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
         let mut choice = self.choice;
-        RadioGroup::new(tl!("Records"), Bind::bound(&mut choice)).show(ui, |ui, _| {
-            Radio::new(0u8).label(tl!("All")).show(ui);
-            Radio::new(1u8).label(tl!("Current record")).show(ui);
-            Radio::new(2u8).label(tl!("From:")).show(ui);
+        captioned(ui, tl!("Records"), |name, ui| {
+            RadioGroup::new(name, Bind::bound(&mut choice)).show(ui, |ui, _| {
+                Radio::new(0u8).label(tl!("All")).show(ui);
+                Radio::new(1u8).label(tl!("Current record")).show(ui);
+                Radio::new(2u8).label(tl!("From:")).show(ui);
+            })
         });
         self.choice = choice;
-        // Typing a number picks the range.
-        if let Some(v) = NumberField::new(tl!("From:"), Bind::given(self.from)).show(ui).value().copied() {
+        // Typing a number picks the range. One row, "[from] To: [to]": the From: radio captions the first box, the
+        // second needs its own (#7976).
+        let (from, to) = (self.from, self.to);
+        let (from, to) = ui
+            .horizontal(|ui| {
+                let from = NumberField::new(tl!("From:"), Bind::given(from)).show(ui).value().copied();
+                let to = labelled(ui, tl!("To:"), |name, ui| NumberField::new(name, Bind::given(to)).show(ui).value().copied()).flatten();
+                (from, to)
+            })
+            .inner;
+        if let Some(v) = from {
             self.from = v;
             self.choice = 2;
         }
-        if let Some(v) = NumberField::new(tl!("To:"), Bind::given(self.to)).show(ui).value().copied() {
+        if let Some(v) = to {
             self.to = v;
             self.choice = 2;
         }
@@ -344,17 +355,19 @@ impl WordForm for MergeRuleForm {
         }))
         .show(ui);
         if self.fields.is_empty() {
-            TextField::new(tl!("Field:"), Bind::bound(&mut self.field)).show(ui);
+            labelled(ui, tl!("Field:"), |name, ui| TextField::new(name, Bind::bound(&mut self.field)).show(ui));
         } else {
             let entries: Vec<Entry<String>> = self.fields.iter().map(|f| Entry::new(f.clone(), Label::from(f.clone()))).collect();
-            if let Some(f) = Select::new(tl!("Field:"), Bind::given(self.field.clone()), &entries).show(ui).value().cloned() {
+            if let Some(f) = labelled(ui, tl!("Field:"), |name, ui| Select::new(name, Bind::given(self.field.clone()), &entries).show(ui))
+                .and_then(|out| out.value().cloned())
+            {
                 self.field = f;
             }
         }
-        TextField::new(tl!("Equals:"), Bind::bound(&mut self.value)).show(ui);
+        labelled(ui, tl!("Equals:"), |name, ui| TextField::new(name, Bind::bound(&mut self.value)).show(ui));
         if !skip {
-            TextField::new(tl!("Then insert:"), Bind::bound(&mut self.then)).show(ui);
-            TextField::new(tl!("Otherwise insert:"), Bind::bound(&mut self.els)).show(ui);
+            labelled(ui, tl!("Then insert:"), |name, ui| TextField::new(name, Bind::bound(&mut self.then)).show(ui));
+            labelled(ui, tl!("Otherwise insert:"), |name, ui| TextField::new(name, Bind::bound(&mut self.els)).show(ui));
         }
         self.params().is_some()
     }
