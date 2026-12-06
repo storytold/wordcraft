@@ -423,7 +423,7 @@ mod tests {
                 })
                 .expect("the viewport contains the outline on all four sides");
             assert!(clip.contains_rect(edge.calc_bounds()));
-            for band in edge.vertices.chunks_exact(4) {
+            for band in edge.vertices.as_chunks::<4>().0 {
                 let bounds = Rect::from_points(&[band[0].pos, band[1].pos, band[2].pos, band[3].pos]);
                 let overlap = bounds.intersect(picture);
                 assert!(bounds.width() > 0.0 && bounds.height() > 0.0);
