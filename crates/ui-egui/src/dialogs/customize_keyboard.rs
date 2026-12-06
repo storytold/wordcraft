@@ -397,6 +397,44 @@ mod tests {
         assert_eq!(bold.paths.first().and_then(|p| p.first()).map(String::as_str), Some("Home"));
     }
 
+    /// The shortcut capture field has a name and reports the combination it records.
+    #[test]
+    fn shortcut_capture_exposes_its_name_and_current_value() {
+        use craft::ui::dialog::StackDialog;
+
+        use super::CustomizeKeyboardDialog;
+
+        let mut a = app();
+        super::open(&mut a, KEY, &json!({}), None).expect("dialog opens");
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 600.0)).build_eframe(|_| a);
+        h.run_steps(2);
+
+        let id = dialog_id(KEY);
+        assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.id == id), "customizeKeyboard is open");
+
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "command", json!("format.bold")).unwrap();
+        h.run_steps(2);
+
+        let input = h.get_by_role_and_label(Role::Button, "New shortcut: None");
+        assert_eq!(input.value().as_deref(), Some(""));
+        input.click();
+        h.run_steps(2);
+
+        let rec = h.get_by_role_and_label(Role::Button, "New shortcut: press keys");
+        assert!(rec.is_focused(), "recorder is focused before F7");
+
+        // F6 is intercepted as pane-move by craft-libs' input hook ahead of the recorder; F7 exercises
+        // the real click -> focus -> key_press -> capture path inside WordApp.
+        h.key_press(egui::Key::F7);
+        h.run_steps(2);
+
+        let fields = h.state().dialog_host.get_by_id::<CustomizeKeyboardDialog>(id).and_then(|d| d.json_fields()).unwrap();
+        assert_eq!(fields["pressed"], "F7", "recorder exposed the captured shortcut in fields");
+        let captured = h.get_by_role_and_label(Role::Button, "New shortcut: F7");
+        assert_eq!(captured.value().as_deref(), Some("F7"));
+    }
+
     #[test]
     fn linked_clipboard_commands_are_listed_once_under_home() {
         let mut a = app();
