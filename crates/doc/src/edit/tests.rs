@@ -577,6 +577,42 @@ fn a_box_over_the_budget_leaves_later_smaller_boxes_their_stories() {
 }
 
 #[test]
+fn part_allocation_failure_warns_once_per_paste_with_adopt_text_box_label() {
+    let small = para_block(Paragraph::with_text("small", CharProps::default()));
+    let mut p = Paragraph::new();
+    for _ in 0..3 {
+        p.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    }
+    let mut parts = BTreeMap::new();
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![small], body: Default::default() });
+    let mut blocks = vec![Block::Para(p)];
+    let mut d = doc(&["x"]);
+    let mut budget = BoxBudget::new();
+    let mut remaining = 1usize;
+    let (_, during) = crate::test_log::warnings(|| {
+        d.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, &mut |doc, bl| {
+            if remaining > 0 {
+                remaining -= 1;
+                doc.try_add_part(PartKind::TextBox, bl)
+            } else {
+                Err(DocError::Invalid("no free part id".into()))
+            }
+        });
+    });
+    assert!(during.is_empty(), "must not log once per failing box: {during:?}");
+    let Some(Block::Para(p)) = blocks.first() else { panic!() };
+    let got: Vec<bool> = p.objects.iter().map(|o| matches!(o, InlineObject::Shape { story: Some(_), .. })).collect();
+    assert_eq!(got, [true, false, false], "first box allocates, remaining two stay empty");
+    assert_eq!(budget.alloc_failed, 2);
+
+    let (_, summary) = crate::test_log::warnings(|| budget.warn_alloc_failed());
+    assert_eq!(summary.len(), 1, "must log one summary warning: {summary:?}");
+    assert!(summary[0].starts_with("adopt_text_box:"), "{summary:?}");
+    assert!(summary[0].contains("2 text boxes are left empty"), "{summary:?}");
+    assert!(summary[0].contains("no free part id"), "{summary:?}");
+}
+
+#[test]
 fn many_boxes_sharing_one_story_paste_with_their_text() {
     // Review of #3874: a document converted from PDF has thousands of boxes showing story
     // data they share. 64 boxes x a 1 MiB block is 64 MiB counted per box (over the 32 MiB
