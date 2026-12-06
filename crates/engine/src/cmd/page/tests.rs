@@ -44,7 +44,7 @@ fn page_setup_section_is_validated() {
             v["pageH"] = json!(100.0);
             v["marginTop"] = json!(-10.0);
             v["marginBottom"] = json!(0.0);
-            v["marginLeft"] = json!(0.0);
+            v["marginLeft"] = json!(-10.0);
             v["marginRight"] = json!(0.0);
             v["header"] = json!(-3.0);
             v["footer"] = json!(1e6);
@@ -62,7 +62,8 @@ fn page_setup_section_is_validated() {
     .unwrap();
     let x = sect(&s);
     assert_eq!((x.page_w, x.page_h), (100.0, 100.0));
-    assert_eq!(x.margin_top, 0.0);
+    assert_eq!(x.margin_top, -10.0);
+    assert_eq!(x.margin_left, 0.0);
     assert_eq!(x.header, 0.0);
     assert_eq!(x.footer, x.page_h, "a footer distance stays on the page");
     assert_eq!(x.columns.count, 12);
@@ -141,6 +142,26 @@ fn page_setup_section_allows_a_tiny_page_without_margins() {
     assert_eq!(sect(&s), before);
     s.run("layout.pageSetup", &tiny(0.0, 0.0)).unwrap();
     assert_eq!((sect(&s).page_w, sect(&s).page_h), (7.2, 20.0));
+}
+
+#[test]
+fn page_setup_section_keeps_exact_vertical_margins_and_checks_their_sizes() {
+    let mut s = doc();
+    s.doc.last_section.margin_top = -54.0;
+    s.doc.last_section.margin_bottom = -48.0;
+
+    let mut roundtrip = s.run("layout.pageSetup", &json!({})).unwrap();
+    roundtrip["marginLeft"] = json!(60.0);
+    s.run("layout.pageSetup", &json!({"section": roundtrip})).unwrap();
+    let x = sect(&s);
+    assert_eq!((x.margin_top, x.margin_bottom, x.margin_left), (-54.0, -48.0, 60.0));
+
+    let too_tall = with_section(|v| {
+        v["pageH"] = json!(100.0);
+        v["marginTop"] = json!(-40.0);
+        v["marginBottom"] = json!(-40.0);
+    });
+    assert!(s.run("layout.pageSetup", &too_tall).is_err(), "exact vertical margins whose sizes leave too little room must be refused");
 }
 
 /// Layout › Text Direction turns the section, or the table cell the caret is in; one undo step.
