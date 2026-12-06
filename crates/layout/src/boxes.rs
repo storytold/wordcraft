@@ -219,6 +219,16 @@ fn legacy_header_reach(text_bottom: f32, reach: &[(f32, f32)]) -> f32 {
 /// says where the box sits on its page, for floating objects positioned relative to the page or
 /// its margins; without it (cells, notes, text boxes) they're positioned in the box.
 pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
+    layout_box_with_upright_tables(ctx, input, UprightTables::Normal)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum UprightTables {
+    Normal,
+    Turned { width: f32, reserve_space: bool },
+}
+
+pub(crate) fn layout_box_with_upright_tables(ctx: &mut Ctx, input: BoxInput<'_>, tables: UprightTables) -> BoxLayout {
     let BoxInput { story, blocks, prefix, width, context, depth, frame } = input;
     // Deletions in balloons leave the body's text only: a header, note or text box keeps its own
     // inline (restored for the story around this box when it's done).
@@ -232,6 +242,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let allow_same_style_space =
         in_cell && ctx.doc.settings.allow_space_of_same_style_in_table && matches!(ctx.doc.settings.compat_mode, 11 | 12 | 14);
     let mut items = Vec::new();
+    let mut upright_tables = Vec::new();
     // Pictures behind the text go first; `behind` counts them.
     let mut behind = 0;
     // Wrap areas of the box's floating objects.
@@ -442,7 +453,21 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 prev_style = Some((pl.rp.style.clone(), ctxl));
             }
             Block::Table(t) => {
-                if !layout_table_block(TableBlockContext {
+                if let UprightTables::Turned { width, reserve_space } = tables
+                    && t.props.float.is_none()
+                    && depth <= 8
+                {
+                    let layout = table::layout_table(ctx, story, t, &path, width, depth + 1);
+                    if reserve_space {
+                        let width = layout.width;
+                        upright_tables.push(UprightTable::from_layout(layout, y, items.len() - behind));
+                        y += width;
+                    }
+                    prev_after = 0.0;
+                    prev_style = None;
+                    continue;
+                }
+                layout_table_block(TableBlockContext {
                     ctx,
                     story,
                     table: t,
@@ -459,9 +484,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     page_table_wraps: &mut page_table_wraps,
                     previous_after: &mut prev_after,
                     previous_style: &mut prev_style,
-                }) {
-                    continue;
-                }
+                });
             }
         }
     }
@@ -469,7 +492,10 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), table_areas, page_table_wraps }
+    for table in &mut upright_tables {
+        table.preceding_items += behind;
+    }
+    BoxLayout { items, upright_tables, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), table_areas, page_table_wraps }
 }
 
 /// The width a text frame without one takes: its widest line, with the paragraph's indents.
@@ -519,10 +545,36 @@ pub(crate) fn frame_float(fr: &wordcraft_doc::props::TextFrame) -> Float {
     }
 }
 
+/// A table laid out in page orientation at a position in the turned cell's flow.
+pub(crate) struct UprightTable {
+    pub(crate) items: Vec<Placed>,
+    pub(crate) offset: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) preceding_items: usize,
+    pub(crate) after_text: bool,
+}
+
+impl UprightTable {
+    fn from_layout(layout: table::TableLayout, offset: f32, preceding_items: usize) -> Self {
+        let mut height = 0.0;
+        let mut items = Vec::new();
+        for row in layout.rows {
+            items.extend(row.items.into_iter().map(|mut item| {
+                item.translate(layout.x, height);
+                item
+            }));
+            height += row.height;
+        }
+        Self { items, offset, width: layout.width, height, preceding_items, after_text: preceding_items > 0 }
+    }
+}
+
 /// A laid-out box: items relative to its top-left, the height of its text flow, where its
 /// floating tables end (a table cell grows to hold them) and where its last block starts (the
 /// height without it).
 pub(crate) struct BoxLayout {
+    pub(crate) upright_tables: Vec<UprightTable>,
     pub(crate) items: Vec<Placed>,
     pub(crate) table_areas: Vec<Rect>,
     pub(crate) page_table_wraps: Vec<WrapArea>,

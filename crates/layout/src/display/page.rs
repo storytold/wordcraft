@@ -7,6 +7,7 @@ use super::{
     BezPath, Border, BorderStyle, ChangeBar, Document, Draw, HashMap, InlineObject, LineEnd, Page, Placed, Rect, Rgb, Spin, StoryRef, TextDirection,
     Underline,
 };
+use wordcraft_doc::Path;
 
 /// Colour of moved text (both ends of a tracked move).
 pub const MOVE_COLOR: Rgb = Rgb(0x1A, 0x7F, 0x37);
@@ -136,7 +137,7 @@ fn stories_display(
             // A line in a clipped cell is drawn in its clip; in a turned text box, with the box's
             // other lines (clipped there), so it is drawn once.
             if let Placed::Lines { story, path, .. } = it
-                && let Some(rect) = cell_clip(clips, *story, &path.0)
+                && let Some(rect) = cell_clip(clips, *story, &path.0, Some(doc))
                 && turned_frame(&frames, it).is_none()
             {
                 let mut inner = Vec::new();
@@ -170,7 +171,7 @@ fn stories_display(
                             let mut inner = Vec::new();
                             for line in items.iter().filter(|i| turned_frame(&frames, i) == Some(k)) {
                                 if let Placed::Lines { story, path, .. } = line
-                                    && let Some(rect) = cell_clip(clips, *story, &path.0)
+                                    && let Some(rect) = cell_clip(clips, *story, &path.0, Some(doc))
                                 {
                                     let mut clipped = Vec::new();
                                     item(doc, line, opts, authors, a, &mut clipped);
@@ -261,12 +262,25 @@ fn clipped_cells(items: &[Placed]) -> Clips {
 
 /// The area to clip a line at `path` of `story` to: its cell's, when that cell is clipped. Only
 /// the cells holding the line are looked up, not every clipped cell on the page.
-fn cell_clip(clips: &Clips, story: StoryRef, path: &[u32]) -> Option<Rect> {
+fn cell_clip(clips: &Clips, story: StoryRef, path: &[u32], doc: Option<&Document>) -> Option<Rect> {
     let cells = clips.get(&story)?;
     (0..=path.len())
         .filter_map(|n| {
             crate::work::steps(1);
-            cells.get(path.get(..n)?)
+            let entry = cells.get(path.get(..n)?)?;
+            // A nested table in a turned cell can extend across its edges. The table's
+            // own cell clips still apply, as do clips from ordinary enclosing cells.
+            if path.len() >= n + 4
+                && let Some(doc) = doc
+                && let [table @ .., r, c] = &path[..n]
+                && doc
+                    .table(story, &Path(table.to_vec()))
+                    .and_then(|t| t.rows.get(*r as usize)?.cells.get(*c as usize))
+                    .is_some_and(|c| c.props.text_direction.is_turned())
+            {
+                return None;
+            }
+            Some(entry)
         })
         .min_by_key(|(i, _)| *i)
         .map(|(_, r)| *r)
@@ -537,7 +551,7 @@ mod tests_clips {
 
     /// Which cell (by its `x`) clips a line at `path` of `story`.
     fn found(clips: &Clips, story: StoryRef, path: &[u32]) -> Option<f32> {
-        cell_clip(clips, story, path).map(|r| r.x)
+        cell_clip(clips, story, path, None).map(|r| r.x)
     }
 
     /// A line in a cell cut off at its edge is drawn with that cell's clip, found by path in an
@@ -563,13 +577,28 @@ mod tests_clips {
         assert_eq!(found(&clips, StoryRef::Body, &[0, 0, 0, 2]), None, "another story");
     }
 
+    #[test]
+    fn a_nested_table_escapes_the_turned_parent_clip_but_keeps_its_own() {
+        let mut doc = Document::new();
+        let mut outer = wordcraft_doc::Table::new(1, 1, 80.0);
+        let mut nested = wordcraft_doc::Table::new(1, 1, 60.0);
+        nested.rows[0].cells[0] = wordcraft_doc::Cell::with_text("inner");
+        outer.rows[0].cells[0].props.text_direction = TextDirection::Up;
+        outer.rows[0].cells[0].blocks.push(std::sync::Arc::new(wordcraft_doc::Block::Table(nested)));
+        doc.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(outer))];
+        let clips = clipped_cells(&[cell(StoryRef::Body, vec![0], 0, 0, true, 1.0), cell(StoryRef::Body, vec![0, 0, 0, 1], 0, 0, true, 2.0)]);
+        let clip = |path: &[u32]| cell_clip(&clips, StoryRef::Body, path, Some(&doc)).map(|rect| rect.x);
+        assert_eq!(clip(&[0, 0, 0, 0]), Some(1.0));
+        assert_eq!(clip(&[0, 0, 0, 1, 0, 0, 0]), Some(2.0));
+    }
+
     /// Thousands of clipped cells and as many lines: a lookup each, not a pass over the cells each.
     #[test]
     fn looking_up_many_clipped_cells_takes_linear_time() {
         let make = |n: usize| (0..n).map(|r| cell(StoryRef::Body, vec![0], r, 0, true, r as f32)).collect::<Vec<_>>();
         crate::tests::linear::assert_linear_steps("clip lookups", 1000, make, |cells| {
             let clips = clipped_cells(cells);
-            let hits = (0..cells.len() as u32).filter(|r| cell_clip(&clips, StoryRef::Body, &[0, *r, 0, 0]).is_some()).count();
+            let hits = (0..cells.len() as u32).filter(|r| cell_clip(&clips, StoryRef::Body, &[0, *r, 0, 0], None).is_some()).count();
             assert_eq!(hits, cells.len());
         });
     }
