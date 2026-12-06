@@ -490,7 +490,19 @@ fn nav_pane_tabs_switch_on_click() {
 /// #9229: switching Navigation pane tabs keeps the active search highlights in the document.
 #[test]
 fn nav_pane_switching_tabs_keeps_search_highlights() {
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app());
+    // A page view that comes to rest draws once more at its exact size, and inline jobs keep page picture
+    // renders deterministic instead of racing the harness's settle loop on a background thread.
+    let jobs = Arc::new(craft::host::InlineJobs);
+    let mut h = crate::test_harness::builder_with({
+        let jobs = jobs.clone();
+        move || crate::test_harness::install_spec().jobs(jobs)
+    })
+    .with_size(egui::vec2(800.0, 500.0))
+    .with_max_steps(8)
+    .build_eframe(move |_| {
+        let host = Host::builder(crate::APP).files(Arc::new(ScriptedFiles::new())).jobs(jobs.clone()).build();
+        WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(Arc::new(host))
+    });
     h.state_mut().run("document.setText", json!({"text": "Kilns fire clay. Kilns cool."})).unwrap();
     h.state_mut().session.view.nav_pane = true;
     for _ in 0..2 {
