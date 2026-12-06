@@ -483,3 +483,11 @@ fn named_instances_and_collection_members_are_capped() {
     // (under 0.1 s on a loaded machine) only backs up "read once", with room for a busy CI.
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
 }
+
+#[test]
+fn hebrew_serif_document_families_prefer_serif_fallback() {
+    for fam in ["Hadassah Friedlaender", "Guttman Drogolin", "Taamey Frank CLM", "Times New Roman (Hebrew)"] {
+        assert!(super::fallback_data::is_serif_family(fam), "{fam} should be treated as serif");
+    }
+    assert!(super::fallback_data::rtl_fallback_rank("Frank Ruhl Libre", true) < super::fallback_data::rtl_fallback_rank("Noto Sans Hebrew", true));
+}

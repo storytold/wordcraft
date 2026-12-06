@@ -319,6 +319,7 @@ pub(super) fn arabic_block(c: char) -> bool {
 pub(super) fn is_serif_family(family: &str) -> bool {
     let f = family.to_ascii_lowercase();
     (f.contains("serif") && !f.contains("sans"))
+        || crate::word::is_hebrew_serif(&f)
         || matches!(
             f.as_str(),
             "times new roman"
@@ -338,16 +339,6 @@ pub(super) fn is_serif_family(family: &str) -> bool {
                 | "sitka text"
                 | "sitka"
                 | "caladea"
-                | "david"
-                | "david clm"
-                | "david libre"
-                | "frankruehl"
-                | "frank ruehl clm"
-                | "frank ruhl libre"
-                | "narkisim"
-                | "sbl hebrew"
-                | "ezra sil"
-                | "noto rashi hebrew"
         )
 }
 

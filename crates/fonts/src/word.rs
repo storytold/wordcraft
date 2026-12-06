@@ -559,7 +559,7 @@ fn is_khmer(f: &str) -> bool {
 
 /// Serif Hebrew document fonts (David, FrankRuehl, Narkisim, Culmus CLM serif families, SBL
 /// Hebrew, Ezra SIL, Noto Serif Hebrew…).
-fn is_hebrew_serif(f: &str) -> bool {
+pub(crate) fn is_hebrew_serif(f: &str) -> bool {
     const NAMES: &[&str] = &[
         "david",
         "david clm",
