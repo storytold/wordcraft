@@ -566,7 +566,9 @@ fn find_next_from_dialog_does_not_paint_nav_pane_highlights_when_pane_query_diff
     h.step();
     h.step();
     assert_eq!(found_count(&mut h), 1, "nav pane search highlights its own query");
+    assert!(h.query_by_label("1 results").is_some(), "Results tab shows the matching count");
     h.state_mut().run("edit.findNext", json!({"text": "Kilns"})).unwrap();
     h.step();
     assert_eq!(found_count(&mut h), 0, "Find Next with a different query must not paint nav pane highlights");
+    assert!(h.query_by_label("0 results").is_some(), "Results tab must not list matches from a different query");
 }
