@@ -221,11 +221,11 @@ pub(crate) fn picture_outline(
 }
 
 impl Ctx<'_> {
-    /// The outline Tight and Through wrapping follow around `o` (see [`contour::wrap_outline`]);
-    /// pictures' are worked out once per picture and crop.
-    pub(crate) fn wrap_outline(&mut self, o: &InlineObject) -> Option<Arc<Vec<(f32, f32)>>> {
+    /// The outline Tight and Through wrapping follow around `o` drawn in a frame of `size` (see
+    /// [`contour::wrap_outline`]); pictures' are worked out once per picture and crop.
+    pub(crate) fn wrap_outline(&mut self, o: &InlineObject, size: (f32, f32)) -> Option<Arc<Vec<(f32, f32)>>> {
         let (doc, cache, alphas) = (self.doc, &mut *self.cache, &mut self.alphas);
-        contour::wrap_outline(o, |media, crop| {
+        contour::wrap_outline(o, size, |media, crop| {
             let bytes = doc.media.get(media)?;
             let key = (media.to_string(), Arc::as_ptr(bytes) as usize, bytes.len(), crop.map(f32::to_bits));
             picture_outline(&mut cache.outlines, alphas, key, bytes, crop)
