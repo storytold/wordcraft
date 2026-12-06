@@ -6673,6 +6673,28 @@ fn inspect_reports_structure() {
     assert_eq!(f["styleName"], "Title");
 }
 
+/// #9928: the inspector's text leaves a paragraph's objects out, and positions count them. Each
+/// object's offset says where the text between them is.
+#[test]
+fn inspect_gives_each_object_its_offset() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "An Intro here"}));
+    run(&mut s, "select.text", json!({"text": "Intro"}));
+    run(&mut s, "insert.bookmark", json!({"name": "mark"}));
+    let r = run(&mut s, "document.inspect", json!({}));
+    let para = &r["blocks"][0];
+    assert_eq!(para["text"], "An Intro here");
+    let offs: Vec<u64> = para["objects"].as_array().unwrap().iter().map(|o| o["off"].as_u64().unwrap()).collect();
+    assert_eq!(offs.len(), 2, "{para}");
+    assert_eq!(para["objects"][0]["type"], "bookmarkStart");
+    // From the first object's end to the second object is the bookmarked text.
+    let obj = wordcraft_doc::para::OBJ.len_utf8() as u64;
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": offs[0] + obj}}));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": offs[1]}, "extend": true}));
+    assert_eq!(s.selected_text(), "Intro");
+    assert!(para["len"].as_u64().unwrap() > "An Intro here".len() as u64);
+}
+
 #[test]
 fn caret_navigation() {
     let mut s = s();
