@@ -1397,7 +1397,7 @@ mod tests {
     #[test]
     fn joined_mono_names_with_compound_bold_weights_use_mono() {
         for mono in ["jetbrainsmonosemibold", "ubuntumonodemibold", "JETBRAINSMONOEXTRABOLD", "sourcecodeprosemibold"] {
-            assert!(uses_generic_serif_or_monospace_fallback(mono), "{mono} should use MONO");
+            assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
         }
     }
 }
