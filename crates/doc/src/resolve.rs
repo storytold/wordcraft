@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::props::{
-    Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, Underline, VertAlign,
+    Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, ThemeFont, Underline, VertAlign,
 };
 use crate::styles::{StyleKind, StyleSheet};
 
@@ -75,6 +75,10 @@ pub struct ResolvedChar {
     /// (`w:hint="eastAsia"`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hint_ea: bool,
+    /// Theme font slot for the East Asian font (`w:eastAsiaTheme`), taking precedence over
+    /// `font_ea` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_ea_theme: Option<ThemeFont>,
     pub size_cs: f32,
     pub bold_cs: bool,
     pub italic_cs: bool,
@@ -122,9 +126,15 @@ impl ResolvedChar {
             font_cs: c.font_cs.clone().or_else(|| c.font.clone()).unwrap_or_else(|| crate::styles::BODY_FONT.to_string()),
             font_ea: c.font_ea.clone(),
             hint_ea: c.hint_ea.unwrap_or(false),
+            font_ea_theme: c.font_ea_theme,
             size_cs: c.size_cs.or(c.size).unwrap_or(crate::props::DEFAULT_FONT_SIZE).clamp(1.0, 1638.0),
-            bold_cs: c.bold_cs.or(c.bold).unwrap_or(false),
-            italic_cs: c.italic_cs.or(c.italic).unwrap_or(false),
+            // A run marked complex script (`w:cs`) is bold and italic only by `w:bCs` and `w:iCs`:
+            // Word draws Thai with `<w:b/><w:cs/>` and no `w:bCs` upright and plain (measured in
+            // Word for Windows). Other runs, including those no DOCX marked, still borrow the
+            // Latin values. The size keeps borrowing `w:sz` until generated styles carry a
+            // `w:szCs` (#4197).
+            bold_cs: c.bold_cs.or(c.bold.filter(|_| c.cs != Some(true))).unwrap_or(false),
+            italic_cs: c.italic_cs.or(c.italic.filter(|_| c.cs != Some(true))).unwrap_or(false),
         }
     }
     /// The formatting complex-script text in this run is drawn with: the complex-script font,
