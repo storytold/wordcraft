@@ -102,6 +102,9 @@ fn open_edit_on_double_click(app: &mut WordApp, ui: &Ui) {
         return;
     }
     let Some(c) = app.session.doc.comments.get(&id) else { return };
+    if c.resolved {
+        return;
+    }
     let text = app
         .canvas
         .comment_drafts
@@ -136,6 +139,9 @@ fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit, prior: &mut Prior
         }
         CommentEdit::Edit { thread, index, text, .. } => {
             let Some(id) = app_id(thread).and_then(|t| message_id(app, t, index)) else { return };
+            if app.session.doc.comments.get(&id).is_some_and(|c| c.resolved) {
+                return;
+            }
             // An empty comment is deleted, as Word does.
             let res = if text.trim().is_empty() {
                 app.run("review.deleteComment", json!({"id": id}))
@@ -327,11 +333,11 @@ fn flush_switched_drafts(app: &mut WordApp, next_thread: ThreadId, prior: &mut P
             app.canvas.comments.selected = craft::behavior::Selection::single(prev_t);
             app.canvas.comments.reply = std::mem::take(&mut prior.reply);
         } else {
-            let saved_selected = app.canvas.comments.selected.clone();
-            app.canvas.comments.selected = craft::behavior::Selection::single(prev_t);
-            app.canvas.comments.reply = std::mem::take(&mut prior.reply);
-            let _ = crate::panes::commit_reply(app, prev_id);
-            app.canvas.comments.selected = saved_selected;
+            let reply = std::mem::take(&mut prior.reply);
+            if crate::panes::commit_reply_text(app, prev_id, &reply).is_err() {
+                app.canvas.comments.selected = craft::behavior::Selection::single(prev_t);
+                app.canvas.comments.reply = reply;
+            }
         }
     }
 }

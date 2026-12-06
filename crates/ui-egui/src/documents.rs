@@ -25,7 +25,7 @@ pub(crate) struct Parked {
     read_from: Option<std::path::PathBuf>,
     /// The comment panel's selection and the comment and reply text typed in this document and not
     /// yet written to it.
-    comments: craft::review::ui::CommentsPanelState,
+    pub(crate) comments: craft::review::ui::CommentsPanelState,
 }
 
 impl WordApp {
@@ -51,6 +51,7 @@ impl WordApp {
     /// front instead, or a new one opens for it.
     pub(crate) fn sync_document(&mut self) {
         self.reconcile_closing();
+        self.prune_closed_comment_drafts();
         let id = self.session.document_id();
         if self.windows.native() {
             self.prune_windows();
@@ -90,7 +91,15 @@ impl WordApp {
         {
             let _ = self.session.close_document(placeholder);
             self.parked.remove(&placeholder);
+            self.prune_closed_comment_drafts();
         }
+    }
+
+    /// Drop pane comment drafts and new-comment markers for documents that are no longer open.
+    pub(crate) fn prune_closed_comment_drafts(&mut self) {
+        let session = &self.session;
+        self.canvas.comment_drafts.retain(|(d, _), _| session.is_open(*d));
+        self.canvas.new_comments.retain(|(d, _)| session.is_open(*d));
     }
 
     /// The active document is `to` and no longer `from`: `from`'s own state is put aside (or
@@ -123,6 +132,7 @@ impl WordApp {
         self.canvas.comments = back.comments;
         let session = &self.session;
         self.parked.retain(|d, _| session.is_open(*d));
+        self.prune_closed_comment_drafts();
         seen
     }
 

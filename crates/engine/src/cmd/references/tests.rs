@@ -707,7 +707,7 @@ fn a_toc_inserted_in_the_middle_of_a_document_leaves_the_caret_after_it() {
     s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(1), off: 0 });
     s.run("references.toc", &json!({"levels": 2})).unwrap();
     let (start, end) = toc_range(&s).unwrap();
-    assert!(start > 0, "the TOC is inserted after the intro paragraph");
+    assert_eq!(start, 1, "the TOC must immediately follow Intro without an extra blank paragraph");
     assert_eq!(s.doc.body[0].as_para().map(|p| p.plain_text()).as_deref(), Some("Intro"));
     assert_eq!(
         s.sel.focus,
@@ -1127,6 +1127,36 @@ fn a_missing_references_error_is_in_the_interface_language() {
         })
         .collect();
     assert_eq!(shown, [french, "Target"]);
+}
+
+#[test]
+fn full_context_ref_keeps_an_ancestor_when_the_label_contains_literal_percent_zero() {
+    use std::sync::Arc;
+    use wordcraft_doc::numbering::Level;
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::{Document, ListKind};
+
+    for (template, own, full) in [("%0-%2.", "%0-1", "1%0-1"), ("%1-%2.", "1-1", "1-1"), ("(%2).", "(1)", "1(1)")] {
+        let mut doc = Document::from_text("Parent\nTarget\nRefs ");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(ListKind::Numbered);
+        numbering.nums[0].level_overrides = vec![(1, Level { text: template.into(), ..Default::default() })];
+        for level in 0..=1u8 {
+            doc.para_mut(StoryRef::Body, &Path::top(usize::from(level))).unwrap().props.numbering = Some(NumRef { num, level });
+        }
+
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text": "Target"})).unwrap();
+        s.run("insert.bookmark", &json!({"name": "Mark"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for instr in [r"REF Mark \n", r"REF Mark \w"] {
+            s.run("insert.field", &json!({"instr": instr})).unwrap();
+            s.run("text.insert", &json!({"text": " "})).unwrap();
+        }
+        let refs = stale_last_paragraph(&mut s, "stale");
+        update_fields(&mut s).unwrap();
+        assert_eq!(results_in(&s.doc, &refs), [own, full], "{template}");
+    }
 }
 
 /// A REF showing the bookmarked paragraph's number (`\r`, `\n`, `\w`), which output doesn't

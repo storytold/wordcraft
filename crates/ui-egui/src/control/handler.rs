@@ -47,8 +47,12 @@ pub fn inspect(app: &mut WordApp, ctx: &egui::Context) -> Value {
     let rect = |r: egui::Rect| [r.left(), r.top(), r.width(), r.height()];
     // PLAN: assumed `Label::as_str` and `Tone: Debug` (sh.A3 `status_message`, expiry handled there)
     let status = app.status_message().map(|m| json!({"text": m.text.as_str(), "tone": format!("{:?}", m.tone).to_lowercase()}));
+    // `prefs` stores recent documents as `~/...`; clients pass these entries to `file.open`, which
+    // needs the full path (#8421).
+    let mut ui = app.prefs();
+    ui.recent.clone_from(&app.ui.recent);
     json!({
-        "ui": app.prefs(),
+        "ui": ui,
         "view": app.session.view,
         "windows": app.session.windows,
         "proofing": app.spelling_review,
@@ -66,7 +70,19 @@ pub fn inspect(app: &mut WordApp, ctx: &egui::Context) -> Value {
         "document": app.session.document_id(),
         "documents": app.session.documents(),
         "perf": {"frameMs": app.frame_ms, "layoutMs": app.session.layout().ms},
+        "agentLink": agent_link(app),
     })
+}
+
+/// The agent link for `ui.inspect` ([`crate::agents`]); `null` without one.
+fn agent_link(app: &WordApp) -> Value {
+    #[cfg(not(target_arch = "wasm32"))]
+    return app.agent_link_json();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        Value::Null
+    }
 }
 
 /// Programmatic calls never open the Save prompt, so closing unsaved work must be explicit:
@@ -125,7 +141,7 @@ const COMMENT_UNSAVED: &str = "a comment is still being edited: finish it first,
 /// Quitting closes every open document, so unsaved work needs the same explicit `force` as
 /// `file.close` rather than going silently (#1268, #3274). The interactive path asks about
 /// each document in turn; a programmatic call never prompts, so it refuses.
-fn quit_refused(app: &WordApp, params: &Value) -> Option<&'static str> {
+pub(crate) fn quit_refused(app: &WordApp, params: &Value) -> Option<&'static str> {
     let force = params.get("force").and_then(Value::as_bool) == Some(true);
     if force {
         return None;
@@ -198,7 +214,11 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
                     return err(e);
                 }
                 return match app.session.close_document(doc) {
-                    Ok(()) => ok(json!({"closed": true, "id": doc, "documents": app.session.documents()})),
+                    Ok(()) => {
+                        app.parked.remove(&doc);
+                        app.prune_closed_comment_drafts();
+                        ok(json!({"closed": true, "id": doc, "documents": app.session.documents()}))
+                    }
                     Err(e) => err(e),
                 };
             }
@@ -216,7 +236,19 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
                     return err(e);
                 }
             }
-            let r = app.session.with_document(doc, |s| s.run(id, &params));
+            let flush = id == "review.resolveComment";
+            let parked = app.parked.get_mut(&doc).filter(|_| flush);
+            let pane_drafts = &mut app.canvas.comment_drafts;
+            let new_comments = &mut app.canvas.new_comments;
+            let r = app.session.with_document(doc, |s| {
+                if flush {
+                    crate::panes::flush_parked_comment_drafts(s, doc, parked.map(|p| &mut p.comments), pane_drafts, new_comments);
+                }
+                s.run(id, &params)
+            });
+            if id == "file.closeDocument" && r.is_ok() {
+                app.prune_closed_comment_drafts();
+            }
             // UI requests the command made carry `document`, so the window can tell they aren't
             // about the document it shows. A command that changes nothing opens the dialog it asks for, as in
             // `after_command`.

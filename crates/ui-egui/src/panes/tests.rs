@@ -411,6 +411,137 @@ mod comment_wrapping {
         assert_eq!(text, "Parent comment. Edited.\nSecond line.", "saving wrote both lines");
         assert_eq!(h.state().session.undo_depth(), depth + 1, "as one undo step");
     }
+
+    #[test]
+    fn a_resolved_comment_card_stays_read_only_until_reopened() {
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        const FIRST: &str = "First comment.";
+        const SECOND: &str = "Second comment.";
+        let mut h = pane(&[FIRST.to_owned(), SECOND.to_owned()]);
+        let ids: Vec<u32> = h.state().session.doc.comments.keys().copied().collect();
+        let read = |h: &H, id| {
+            let doc = &h.state().session.doc;
+            doc.plain_text(StoryRef::Part(doc.comments[&id].part))
+        };
+        let attempt_edit = |h: &mut H, text, editable| {
+            let field = field_lines(h, "Comment", text).0.center();
+            click_at(h, field);
+            let focused = [Role::TextInput, Role::MultilineTextInput]
+                .into_iter()
+                .any(|role| h.query_all_by_role_and_label(role, "Comment").any(|node| node.value().as_deref() == Some(text) && node.is_focused()));
+            assert_eq!(focused, editable, "focus for {text:?}");
+            press_key(h, egui::Key::End);
+            type_text(h, " Edited.");
+            if editable {
+                let save = h.get_all_by_label("Save").map(|n| n.rect()).find(|r| r.min.y > field.y).expect("the comment's Save button").center();
+                click_at(h, save);
+            } else {
+                let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+                click_at(h, page);
+            }
+        };
+        let resolve =
+            h.query_all_by_role_and_label(Role::Button, "Resolve").map(|node| node.rect().center()).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        click_at(&mut h, resolve);
+        assert!(h.state().session.doc.comments[&ids[0]].resolved);
+
+        attempt_edit(&mut h, FIRST, false);
+        assert_eq!(read(&h, ids[0]), FIRST);
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+        attempt_edit(&mut h, SECOND, true);
+        assert_eq!(read(&h, ids[1]), "Second comment. Edited.");
+
+        let own_author = h.state().session.doc.comments[&ids[0]].author.clone();
+        h.state_mut().run("file.setAuthor", json!({"name": "Different Author"})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        assert_ne!(h.state().session.author, own_author);
+        attempt_edit(&mut h, FIRST, false);
+        assert_eq!(read(&h, ids[0]), FIRST);
+        h.state_mut().run("file.setAuthor", json!({"name": own_author})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        let reopen = h.get_by_role_and_label(Role::Button, "Reopen").rect().center();
+        click_at(&mut h, reopen);
+        assert!(!h.state().session.doc.comments[&ids[0]].resolved);
+        attempt_edit(&mut h, FIRST, true);
+        assert_eq!(read(&h, ids[0]), "First comment. Edited.");
+
+        h.state_mut().run("review.restrict", json!({"mode": "readOnly"})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        attempt_edit(&mut h, "First comment. Edited.", false);
+        assert_eq!(read(&h, ids[0]), "First comment. Edited.");
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+    }
+
+    /// #9196: resolving a comment while its pane field still holds an uncommitted draft commits
+    /// that draft first rather than hiding and dropping it.
+    #[test]
+    fn resolving_a_comment_while_editing_it_commits_the_pending_draft() {
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        const FIRST: &str = "First comment.";
+        const SECOND: &str = "Second comment.";
+        let mut h = pane(&[FIRST.to_owned(), SECOND.to_owned()]);
+        let ids: Vec<u32> = h.state().session.doc.comments.keys().copied().collect();
+        let read = |h: &H, id| {
+            let doc = &h.state().session.doc;
+            doc.plain_text(StoryRef::Part(doc.comments[&id].part))
+        };
+
+        let field = field_lines(&h, "Comment", FIRST).0.center();
+        click_at(&mut h, field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Typed.");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        h.state_mut().run("review.resolveComment", json!({"id": ids[0]})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        assert!(h.state().session.doc.comments[&ids[0]].resolved);
+        assert_eq!(read(&h, ids[0]), "First comment. Typed.");
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+
+        let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+        click_at(&mut h, page);
+        let second = field_lines(&h, "Comment", SECOND).0.center();
+        click_at(&mut h, second);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Edited.");
+        let save = h.get_all_by_label("Save").map(|n| n.rect()).find(|r| r.min.y > second.y).expect("the comment's Save button").center();
+        click_at(&mut h, save);
+        assert_eq!(read(&h, ids[0]), "First comment. Typed.");
+        assert_eq!(read(&h, ids[1]), "Second comment. Edited.");
+    }
+
+    /// #9196: Resolve takes the whole thread, so text typed into a reply is written too, also when a script resolves
+    /// the comment at the caret without naming an id.
+    #[test]
+    fn resolving_a_thread_without_an_id_commits_a_reply_draft() {
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        let mut h = pane(&["First comment.".to_owned()]);
+        let root = *h.state().session.doc.comments.keys().next().expect("a comment");
+        h.state_mut().run("review.reply", json!({"id": root, "text": "A reply."})).unwrap();
+        h.state_mut().run("select.text", json!({"text": "Alpha"})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        let field = field_lines(&h, "Comment", "A reply.").0.center();
+        click_at(&mut h, field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Typed.");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        h.state_mut().execute("review.resolveComment", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        let doc = &h.state().session.doc;
+        assert!(doc.comments[&root].resolved);
+        let reply = doc.comments.values().find(|c| c.parent == Some(root)).expect("the reply");
+        assert_eq!(doc.plain_text(StoryRef::Part(reply.part)), "A reply. Typed.");
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+    }
 }
 
 /// Numbered headings are listed with the number they show, and numbered body paragraphs in
@@ -595,4 +726,44 @@ fn cancelling_edit_on_existing_empty_comment_keeps_it() {
     h.get_by_label("Cancel").click();
     h.run_steps(3);
     assert_eq!(h.state().session.doc.comments.len(), 1, "existing comment is preserved on Cancel");
+}
+
+/// #8254: focusing a new comment does not mark a draft before typing, Ctrl/Cmd+Enter saves without
+/// appending a newline, and clicking Resolve commits a pending pane draft before resolving.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn new_comment_draft_lifecycle_shortcut_and_resolve_button() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha.")), crate::Services::default());
+    app.run("select.text", serde_json::json!({"text": "Alpha"})).unwrap();
+    let id = app.run("review.newComment", serde_json::json!({})).unwrap()["id"].as_u64().unwrap() as u32;
+    let mut h = pane_harness(app);
+    h.run_steps(3);
+    assert!(!crate::panes::has_comment_drafts(h.state()), "focusing a new comment before typing creates no draft");
+
+    h.event(egui::Event::Text("Existing".into()));
+    h.run_steps(2);
+    assert!(crate::panes::has_comment_drafts(h.state()));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(3);
+    let read = |h: &egui_kittest::Harness<'_, crate::WordApp>| {
+        let doc = &h.state().session.doc;
+        doc.plain_text(wordcraft_doc::StoryRef::Part(doc.comments[&id].part))
+    };
+    assert_eq!(read(&h), "Existing", "Cmd/Ctrl+Enter saves without adding a trailing newline");
+    assert!(!crate::panes::has_comment_drafts(h.state()));
+
+    h.get_by_label("Comment").click();
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    h.event(egui::Event::Text(" updated".into()));
+    h.run_steps(2);
+    assert!(crate::panes::has_comment_drafts(h.state()));
+
+    h.get_by_label("Resolve").click();
+    h.run_steps(3);
+    assert!(h.state().session.doc.comments[&id].resolved, "Resolve button resolved the comment");
+    assert_eq!(read(&h), "Existing updated", "pane draft was committed before resolving");
+    assert!(!crate::panes::has_comment_drafts(h.state()));
 }

@@ -757,6 +757,8 @@ struct State {
     wrapper_depth: i64,
     fld_depth: i64,
     fld_extra_end: usize,
+    /// A noncanonical spelling makes field balance unreliable for this story (#8850).
+    fld_noncanonical: bool,
     fld_state_unknown: bool,
     move_from_start: BTreeSet<DecimalId>,
     move_from_end: BTreeSet<DecimalId>,
@@ -3058,7 +3060,10 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                             state.fld_depth -= 1;
                         }
                     }
-                    _ => {}
+                    "separate" => {}
+                    // Word accepts noncanonical spellings without requiring a balanced field.
+                    // Do not guess aliases or let the remaining canonical markers cause a Fail.
+                    _ => state.fld_noncanonical = true,
                 }
             }
         }
@@ -3352,7 +3357,8 @@ fn completed_pairs<K: Eq + std::hash::Hash>(values: &BTreeSet<K>) -> Option<Comp
 /// not. The rules in this class are:
 ///
 /// - `FLD-UNBALANCED` for a `w:fldChar` `end` seen at field depth 0 — field nesting is ordered, so
-///   the prefix already proves the end is unbalanced whatever follows.
+///   the prefix proves the end is unbalanced unless a noncanonical field spelling makes the
+///   story's field balance unreliable.
 /// - `STRUCT-MOVE-UNPAIRED` for a duplicate move range-start id — once an id has appeared twice in
 ///   the prefix, the duplicate exists regardless of the rest.
 /// - `PARAID-DUP` for a repeated `w14:paraId` value in the part — same reasoning.
@@ -3378,7 +3384,7 @@ fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
             );
         }
     }
-    if state.fld_extra_end > 0 {
+    if state.fld_extra_end > 0 && !state.fld_noncanonical {
         acc.add("FLD-UNBALANCED", Some(part.to_string()), format!("{part} has {} w:fldChar end(s) with no open begin", state.fld_extra_end));
     }
 }
@@ -3422,7 +3428,7 @@ fn finish_completion(state: &State, part: &str, acc: &mut Acc) {
     if open(FAMILY_COMMENT) {
         report_comment_ranges(acc, part, &state.comment_range_start_ids, &state.comment_range_end_ids, &comment_starts, &comment_ends);
     }
-    if state.fld_depth > 0 && open(FAMILY_FIELD) {
+    if state.fld_depth > 0 && !state.fld_noncanonical && open(FAMILY_FIELD) {
         acc.add("FLD-UNBALANCED", Some(part.to_string()), format!("{part} has {} unclosed w:fldChar begin(s)", state.fld_depth));
     }
 }
@@ -3440,7 +3446,7 @@ fn completion_dependent_pending(state: &State) -> bool {
         package_loss: "independent";
     }
 
-    state.fld_depth > 0
+    (state.fld_depth > 0 && !state.fld_noncanonical)
         || state.move_from_start != state.move_from_end
         || state.move_to_start != state.move_to_end
         || state.move_from_names != state.move_to_names

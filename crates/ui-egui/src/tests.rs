@@ -94,6 +94,98 @@ fn title_stem_omits_nul_from_each_title_source() {
     }
 }
 
+/// File › Recover draws the recovered documents' names with the interface faces: painting a
+/// recovered row asks the interface font stack for a Han face so a Chinese name does not render
+/// as a row of boxes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn non_latin_names_in_the_recover_list_get_a_face() {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use craft::host::Wake;
+    use craft::i18n::Han;
+    use craft::ui::fonts::{FontCandidates, SystemCandidates};
+
+    struct RecordingCandidates {
+        scripts: Mutex<Vec<String>>,
+    }
+
+    impl RecordingCandidates {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { scripts: Mutex::new(Vec::new()) })
+        }
+
+        fn scripts(&self) -> Vec<String> {
+            self.scripts.lock().map(|guard| guard.clone()).unwrap_or_default()
+        }
+    }
+
+    impl FontCandidates for RecordingCandidates {
+        fn files(&self, script: &str, han: Option<Han>) -> Vec<PathBuf> {
+            if let Ok(mut scripts) = self.scripts.lock() {
+                scripts.push(script.to_owned());
+            }
+            SystemCandidates.files(script, han)
+        }
+
+        fn covers(&self, data: &[u8], c: char) -> Option<u32> {
+            SystemCandidates.covers(data, c)
+        }
+
+        fn pending(&self) -> bool {
+            SystemCandidates.pending()
+        }
+
+        fn wake_when_ready(&self, wake: Wake) {
+            SystemCandidates.wake_when_ready(wake);
+        }
+    }
+
+    let with_copy = |name: &str| {
+        let root = std::env::temp_dir().join(format!(
+            "wordcraft-recover-fonts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let id = "0123456789abcdef0123456789abcdef";
+        std::fs::create_dir_all(root.join(id)).unwrap();
+        let snapshot = json!({
+            "version": 1, "generation": 1, "info": {"id": id, "name": name, "savedAt": "2026-10-11T10:42:00Z"},
+            "document": wordcraft_doc::Document::from_text("Recovered work")
+        });
+        std::fs::write(root.join(id).join("snapshot-00000000000000000001.json"), serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let mut a = app();
+        a.session.enable_recovery(root.clone(), Arc::new(|| {})).unwrap();
+        let spy = RecordingCandidates::new();
+        let spy_for_fonts = Arc::clone(&spy);
+        let mut h = crate::test_harness::builder_with_fonts(move || {
+            crate::ui_fonts(crate::i18n::Lang::EN).on_demand(spy_for_fonts as Arc<dyn FontCandidates>)
+        })
+        .with_size(egui::vec2(800.0, 600.0))
+        .build_eframe(|_| a);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            h.run_steps(1);
+            if h.state().session.recovery_ready() && !h.state().session.recovery_documents().is_empty() {
+                // One more frame draws the Recover list with the names it found.
+                h.run_steps(2);
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "the recovery copy was never found");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        (h, spy)
+    };
+    let (h_latin, spy_latin) = with_copy("Synthetic draft");
+    assert!(h_latin.query_by_label("Synthetic draft").is_some(), "Latin names are listed");
+    assert!(!spy_latin.scripts().iter().any(|s| s == "Hani"), "Latin recovered name asks for no Hani font: {:?}", spy_latin.scripts());
+    let (h_cjk, spy_cjk) = with_copy("会议记录-草稿");
+    assert!(h_cjk.query_by_label("会议记录-草稿").is_some(), "a CJK name in Recover is listed");
+    assert!(spy_cjk.scripts().iter().any(|s| s == "Hani"), "CJK recovered name asks for a Hani font: {:?}", spy_cjk.scripts());
+}
+
 /// A harness on a document with text whose page has the keyboard.
 fn canvas_harness() -> egui_kittest::Harness<'static, WordApp> {
     let mut a = app();
@@ -814,8 +906,8 @@ fn ctrl_wheel_zoom_keeps_the_place_under_the_pointer() {
         modifiers,
         source: egui::MouseWheelSource::Unknown,
     };
-    // Away from the caret, several pages down (a wheel line scrolls less under the framework's page view).
-    for _ in 0..240 {
+    // Away from the caret, several pages down.
+    for _ in 0..40 {
         frame(&mut a, vec![wheel(-1.0, egui::Modifiers::NONE)]);
     }
     for _ in 0..60 {
@@ -1857,6 +1949,26 @@ fn a_direct_close_keeps_unsaved_changes_unless_forced() {
     assert!(!a.has_document() && !a.quit_requested);
 }
 
+/// A direct programmatic `ui.quit` never opens the Save prompt either: it refuses unsaved
+/// work unless `force` is true (#8793).
+#[test]
+fn a_direct_quit_keeps_unsaved_changes_unless_forced() {
+    let mut a = typed();
+    for params in [json!({}), json!({"force": "yes"}), json!({"force": 1})] {
+        let e = a.execute("ui.quit", params.clone()).unwrap_err();
+        assert!(e.contains("unsaved") && e.contains("force"), "{params}: {e}");
+        assert!(a.has_document() && !a.quit_requested && prompt(&a).is_none() && a.closing.is_none(), "{params}");
+    }
+    let r = a.execute("ui.quit", json!({"force": true})).unwrap();
+    assert_eq!(r, json!({"quit": true}));
+    assert!(a.quit_requested && prompt(&a).is_none());
+
+    let mut clean = app();
+    let r = clean.execute("ui.quit", json!({})).unwrap();
+    assert_eq!(r, json!({"quit": true}));
+    assert!(clean.quit_requested);
+}
+
 /// The window's close button quit at once; now it asks (the host cancels the close on false).
 #[test]
 fn window_close_asks_first() {
@@ -2436,6 +2548,43 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
     h.step();
     assert!(!h.state().canvas.focused(&h.ctx), "the font size box keeps focus while edited");
     assert_eq!(body_text(h.state()), before, "typing went into the font size box, not the page");
+}
+
+/// #7757: Windows draws its system text I-beam in white over the app's surface, so the ribbon's font
+/// fields looked cursorless there. Like the page, the font size box must ask for craft's painted
+/// I-beam on a native Windows shell; other shells keep the system text cursor.
+#[test]
+fn the_ribbon_font_size_box_shows_a_painted_ibeam_on_windows() {
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use egui::accesskit::Role;
+
+    let hover_font_size = |os: Os| {
+        let shell = ShellInfo::current().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+        let spec = move || InstallSpec::new(shell, std::sync::Arc::new(craft::ui::testing::windows::NoWindows));
+        let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+        h.run_steps(4);
+        let size = h
+            .get_all_by_role(Role::TextInput)
+            .find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok()))
+            .expect("the font size box")
+            .rect();
+        h.hover_at(size.center());
+        h.step();
+        h.step();
+        h
+    };
+
+    let win = hover_font_size(Os::Windows);
+    assert!(win.output().platform_output.cursor_image.is_some(), "the font size box asks for the painted I-beam on Windows native");
+    assert_eq!(
+        craft::ui::runtime::cursor::current(&win.ctx),
+        Some(craft::behavior::cursor::Cursor::Painted(craft::behavior::cursor::PaintedCursor::IBeam)),
+        "the font size box asks for the painted I-beam"
+    );
+
+    let linux = hover_font_size(Os::Linux);
+    assert_eq!(linux.output().platform_output.cursor_icon, egui::CursorIcon::Text, "other shells keep the text cursor");
 }
 
 /// #1538: inserting WordArt leaves its text selected, so Delete erased only the text and the

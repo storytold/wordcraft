@@ -156,12 +156,17 @@ impl WordApp {
             print_feedback_seen: _,
             print_gen: _,
             font_generation: _,
+            #[cfg(test)]
+                font_catalog: _,
             updates_rt: _,
             font_notice_seen: _,
             font_notices: _,
             packs_rt: _,
             // The control channel's screenshots and input go to the active window, whichever it is.
             control: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                agents: _,
+            pass_roots: _,
             capture_token: _,
             fallback_chooser: _,
             // The current command's origin, set and cleared around it.
@@ -174,6 +179,7 @@ impl WordApp {
             applied_editing: _,
             frame_ms: _,
             quit_requested: _,
+            quit_recheck: _,
             autosave: _,
             zotero: _,
             ctx: _,
@@ -250,6 +256,7 @@ impl WordApp {
             status_count: _,
             scroll_speed: _,
             touchpad_scroll_speed: _,
+            integrations: _,
             nav_pane: _,
             show_discord: _,
             author: _,
@@ -331,11 +338,13 @@ impl WordApp {
             backstage_page,
             nav_collapsed,
         );
-        // The comment panel's state (the selected card and the comment and reply drafts) is the shown document's, not the
-        // window's: it stays through the swap, and `carry_document_state` parks it with its document and brings back the
-        // arriving one's, as production did with its app-wide drafts. Swapped with the canvas, the switch would park the
-        // arriving window's state under the document that left.
+        // The comment panel's state and pane comment drafts belong to the documents, not the window:
+        // they stay through the swap so `carry_document_state` parks `comments` with its document and
+        // every window / quit guard / control request sees all open documents' `(document_id, comment_id)`
+        // drafts (#8254).
         std::mem::swap(&mut canvas.comments, &mut w.canvas.comments);
+        std::mem::swap(&mut canvas.comment_drafts, &mut w.canvas.comment_drafts);
+        std::mem::swap(&mut canvas.new_comments, &mut w.canvas.new_comments);
     }
 }
 
