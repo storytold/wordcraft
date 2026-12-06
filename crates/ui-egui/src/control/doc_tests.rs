@@ -225,30 +225,40 @@ fn closing_an_addressed_document_keeps_unsaved_work_unless_forced() {
 #[test]
 fn refused_resolve_comment_on_parked_document_leaves_drafts_alone() {
     let mut a = app();
+    assert_eq!(exec(&mut a, "document.setText", json!({"text": "Alpha\n\nBeta"}))["ok"], true);
+    assert_eq!(exec(&mut a, "select.text", json!({"text": "Alpha"}))["ok"], true);
     let created = exec(&mut a, "review.newComment", json!({"text": "Original."}));
     assert_eq!(created["ok"], true, "{created}");
     let id = *a.session.doc.comments.keys().next().expect("comment id");
+    assert_eq!(exec(&mut a, "select.text", json!({"text": "Beta"}))["ok"], true);
     let first = a.session.document_id();
     assert_eq!(exec(&mut a, "file.new", json!({}))["ok"], true);
     let _second = a.session.document_id();
 
+    let undo_before = a.session.with_document(first, |s| Ok::<_, String>(s.undo_depth())).unwrap().unwrap();
     let parked = a.parked.get_mut(&first).expect("first document parked");
-    parked.comments.editing = Some((craft::review::ThreadId(u64::from(id)), 0, "Edited draft.".into()));
+    let thread = craft::review::ThreadId(u64::from(id));
+    parked.comments.editing = Some((thread, 0, "Edited draft.".into()));
     parked.comment_draft_id = Some(id);
+    parked.comments.selected.lead = Some(thread);
+    parked.comments.reply = "Reply draft.".into();
 
-    for params in [json!({"id": "bad"}), json!({"id": 999_999})] {
+    for params in [json!({}), json!({"id": "bad"}), json!({"id": 999_999})] {
         let r = send(&mut a, "engine.execute", json!({"command": "review.resolveComment", "params": params, "doc": first}));
         assert_eq!(r["ok"], false, "{r}");
     }
 
     let parked = &a.parked[&first];
     assert_eq!(parked.comments.editing.as_ref().map(|(_, _, t)| t.as_str()), Some("Edited draft."));
+    assert_eq!(parked.comments.reply, "Reply draft.");
     let _ = a
         .session
         .with_document(first, |s| {
             let part = s.doc.comments[&id].part;
             assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Part(part)), "Original.");
+            assert_eq!(s.doc.comments.len(), 1);
             assert!(!s.doc.comments[&id].resolved);
+            assert_eq!(s.undo_depth(), undo_before);
             Ok::<_, String>(json!({}))
         })
         .unwrap()
