@@ -280,6 +280,22 @@ fn focus_esc_collapses_the_selection_first_then_leaves() {
     assert!(!h.state().session.view.focus_mode, "the second Escape leaves Focus");
 }
 
+/// #8985: Focus hides the ribbon and status bar, so the slim screen bar offers an Exit Focus button
+/// alongside Show the ribbon.
+#[test]
+fn focus_screen_bar_offers_exit_focus_button() {
+    let mut h = harness(app());
+    h.run_steps(4);
+    h.state_mut().run("view.focus", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.view.focus_mode, "view.focus turns Focus on");
+    assert!(!shows_tabs(&h), "Focus hides the ribbon");
+    h.get_by_label("Exit Focus").click();
+    h.run_steps(3);
+    assert!(!h.state().session.view.focus_mode, "clicking Exit Focus leaves Focus");
+    assert!(shows_tabs(&h), "normal chrome returns after exiting Focus");
+}
+
 /// The Options toggle hides the community pill in the title bar; the backstage menu's
 /// Discord link hides with it — one setting, everywhere the link shows.
 ///
