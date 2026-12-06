@@ -1585,10 +1585,10 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
         return;
     }
     if f.tc_has_block && f.tc_last_block == Some(TcEnd::Other) {
-        acc.add("STRUCT-END-P", Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph"));
+        acc.add(&crate::STRUCT_END_P, Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph"));
     }
     if !f.tc_has_block {
-        acc.add("STRUCT-TC-NO-P", Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
+        acc.add(&crate::STRUCT_TC_NO_P, Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
     }
     // A cell whose only block-level candidate is an element of unresolved namespace was not judged.
     if f.tc_unresolved_candidate && !f.tc_known_block {
@@ -1769,34 +1769,42 @@ fn check_math_placement(state: &mut State, id: &ElemId, role: PartRole, part: &s
     match id.local.as_str() {
         "oMath" => {
             if in_omath {
-                acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMath in {part} is nested inside another m:oMath"));
+                acc.add(&crate::MATH_PLACEMENT, Some(part.to_string()), format!("m:oMath in {part} is nested inside another m:oMath"));
             }
             if !in_p {
                 if unresolved(U_P) {
                     undecided = true;
                 } else {
-                    acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMath in {part} occurs outside any w:p"));
+                    acc.add(&crate::MATH_PLACEMENT, Some(part.to_string()), format!("m:oMath in {part} occurs outside any w:p"));
                 }
             }
             if let Some(parent) = prohibited_parent(state) {
-                acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMath in {part} is a direct child of w:{parent}"));
+                acc.add_graded(
+                    &crate::MATH_PLACEMENT_PROHIBITED_PARENT,
+                    Some(part.to_string()),
+                    format!("m:oMath in {part} is a direct child of w:{parent}"),
+                );
             } else if wrapper_block_level_undecided(state) {
                 undecided = true;
             }
         }
         "oMathPara" => {
             if in_math {
-                acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMathPara in {part} is a descendant of a math element"));
+                acc.add(&crate::MATH_PLACEMENT, Some(part.to_string()), format!("m:oMathPara in {part} is a descendant of a math element"));
             }
             if !in_p {
                 if unresolved(U_P) {
                     undecided = true;
                 } else {
-                    acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMathPara in {part} occurs outside any w:p"));
+                    acc.add(&crate::MATH_PLACEMENT, Some(part.to_string()), format!("m:oMathPara in {part} occurs outside any w:p"));
                 }
             }
             if let Some(parent) = prohibited_parent(state) {
-                acc.add("MATH-PLACEMENT", Some(part.to_string()), format!("m:oMathPara in {part} is a direct child of w:{parent}"));
+                acc.add_graded(
+                    &crate::MATH_PLACEMENT_PROHIBITED_PARENT,
+                    Some(part.to_string()),
+                    format!("m:oMathPara in {part} is a direct child of w:{parent}"),
+                );
             } else if wrapper_block_level_undecided(state) {
                 undecided = true;
             }
@@ -1811,9 +1819,7 @@ fn check_math_placement(state: &mut State, id: &ElemId, role: PartRole, part: &s
             // placement cases above, which drew the corruption banner —
             // so this one case reports at Warning, not the rule's Error.
             acc.add_graded(
-                "MATH-PLACEMENT",
-                crate::Severity::Warning,
-                crate::Evidence::MsDocumented,
+                &crate::MATH_PLACEMENT_STRAY_WARN,
                 Some(part.to_string()),
                 format!("m:{} in {part} is math content outside any m:oMath", id.local),
             );
@@ -1869,7 +1875,7 @@ fn check_protection(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, r
     }
     if let Some(dup) = names.iter().find(|n| count(n) > 1) {
         acc.add(
-            "PROTECTION-PASSWORD",
+            &crate::PROTECTION_PASSWORD,
             Some(part.to_string()),
             format!("w:{} in {part} carries the password attribute {dup} more than once", id.local),
         );
@@ -1889,7 +1895,7 @@ fn check_protection(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, r
     let missing: Vec<&str> = ["algorithmName", "hashValue", "spinCount"].into_iter().filter(|n| count(n) == 0 && !unknown(n)).collect();
     if !missing.is_empty() {
         acc.add(
-            "PROTECTION-PASSWORD",
+            &crate::PROTECTION_PASSWORD,
             Some(part.to_string()),
             format!(
                 "w:{} in {part} carries password attributes without {}; MS-OI29500 documents algorithmName, hashValue, and spinCount as required together",
@@ -1989,7 +1995,7 @@ fn check_header_source(state: &mut State, id: &ElemId, role: PartRole, part: &st
     }
     if role.is_settings() && id.w() && id.local == "headerSource" && state.frames.last().is_some_and(|f| f.is_mail_merge) {
         acc.add(
-            "HEADERSOURCE-PRESENT",
+            &crate::HEADERSOURCE_PRESENT,
             Some(part.to_string()),
             format!("w:headerSource is present under w:mailMerge in {part}; Word fails to open documents in which this element is present"),
         );
@@ -2565,7 +2571,7 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
     if let Some(raw) = &para {
         if raw.out_of_range() {
             acc.add(
-                "PARAID-VALUE",
+                &crate::PARAID_VALUE,
                 Some(part.to_string()),
                 format!(
                     "w14:paraId value {raw} on w:{} in {part} is out of range; MS-DOCX requires values greater than 0 and less than 0x80000000",
@@ -2588,7 +2594,7 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
     if let Some(raw) = &text {
         if raw.out_of_range() {
             acc.add(
-                "PARAID-VALUE",
+                &crate::PARAID_VALUE,
                 Some(part.to_string()),
                 format!(
                     "w14:textId value {raw} on w:{} in {part} is out of range; MS-DOCX requires values greater than 0 and less than 0x80000000",
@@ -2598,7 +2604,7 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
         }
         if para.is_none() {
             acc.add(
-                "PARAID-VALUE",
+                &crate::PARAID_VALUE,
                 Some(part.to_string()),
                 format!(
                     "w:{} in {part} carries w14:textId without w14:paraId; MS-DOCX requires any element with a textId to also have a paraId",
@@ -2738,7 +2744,7 @@ fn on_empty(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespace
     record_compat_flag(state, id, attrs, res, role);
     record_note_pr(state, id, attrs, res, role);
     if id.w() && id.local == "tc" && role.is_main() {
-        acc.add("STRUCT-TC-NO-P", Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
+        acc.add(&crate::STRUCT_TC_NO_P, Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
     }
     record_ids(state, id, attrs, res, role, part);
     record_structure(state, id, attrs, res, part, acc, true);
@@ -3105,21 +3111,21 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
         "customXml" => {
             if state.wrapper_depth > 0 {
                 acc.add(
-                    "CUSTOMXML-SCHEMA",
+                    &crate::CUSTOMXML_SCHEMA,
                     Some(part.to_string()),
                     format!("a w:customXml appears inside a revision or move wrapper in {part}; MS-OI29500 says Word will not open such a document"),
                 );
             }
         }
         "t" if state.del_depth > 0 => {
-            acc.add("STRUCT-DELTEXT", Some(part.to_string()), format!("a w:t element appears inside a w:del in {part}"));
+            acc.add(&crate::STRUCT_DELTEXT, Some(part.to_string()), format!("a w:t element appears inside a w:del in {part}"));
         }
         "delText" if state.del_depth == 0 => {
             if state.frames.iter().any(|f| f.unresolved & U_DEL != 0) {
                 // The enclosing element may be the `w:del` this is judged against: not decided.
                 state.withheld.insert("STRUCT-DELTEXT");
             } else {
-                acc.add("STRUCT-DELTEXT", Some(part.to_string()), format!("a w:delText element appears outside a w:del in {part}"));
+                acc.add(&crate::STRUCT_DELTEXT, Some(part.to_string()), format!("a w:delText element appears outside a w:del in {part}"));
             }
         }
         _ => {}
@@ -3244,7 +3250,7 @@ fn report_unpaired(acc: &mut Acc, part: &str, tag: &str, set: &BTreeSet<DecimalI
     }
 
     for id in set.iter().filter(|id| counterpart.missing(id)) {
-        acc.add("STRUCT-MOVE-UNPAIRED", Some(part.to_string()), format!("{tag} with w:id {id} in {part} has no matching {want}"));
+        acc.add(&crate::STRUCT_MOVE_UNPAIRED, Some(part.to_string()), format!("{tag} with w:id {id} in {part} has no matching {want}"));
     }
 }
 
@@ -3260,7 +3266,7 @@ fn report_name_pairs(acc: &mut Acc, part: &str, tag: &str, names: &BTreeSet<Stri
     }
 
     for name in names.iter().filter(|name| other.missing(name)) {
-        acc.add("STRUCT-MOVE-UNPAIRED", Some(part.to_string()), format!("{tag} name {name} in {part} has no matching {want} name"));
+        acc.add(&crate::STRUCT_MOVE_UNPAIRED, Some(part.to_string()), format!("{tag} name {name} in {part} has no matching {want} name"));
     }
 }
 
@@ -3279,7 +3285,7 @@ fn report_duplicate_move_ids(acc: &mut Acc, part: &str, ids: &[DecimalId]) {
     let mut reported = BTreeSet::new();
     for id in ids {
         if !seen.insert(id) && reported.insert(id) {
-            acc.add("STRUCT-MOVE-UNPAIRED", Some(part.to_string()), format!("move range-start id {id} appears more than once in {part}"));
+            acc.add(&crate::STRUCT_MOVE_UNPAIRED, Some(part.to_string()), format!("move range-start id {id} appears more than once in {part}"));
         }
     }
 }
@@ -3305,10 +3311,10 @@ fn report_comment_ranges(
     }
 
     for id in starts.iter().filter(|id| complete_ends.missing(id)) {
-        acc.add("COMMENT-RANGE-UNPAIRED", Some(part.to_string()), format!("w:commentRangeStart with w:id {id} in {part} has no matching w:commentRangeEnd; Word anchors the comment at its commentReference instead of the range"));
+        acc.add(&crate::COMMENT_RANGE_UNPAIRED, Some(part.to_string()), format!("w:commentRangeStart with w:id {id} in {part} has no matching w:commentRangeEnd; Word anchors the comment at its commentReference instead of the range"));
     }
     for id in ends.iter().filter(|id| complete_starts.missing(id)) {
-        acc.add("COMMENT-RANGE-UNPAIRED", Some(part.to_string()), format!("w:commentRangeEnd with w:id {id} in {part} has no matching w:commentRangeStart; Word anchors the comment at its commentReference instead of the range"));
+        acc.add(&crate::COMMENT_RANGE_UNPAIRED, Some(part.to_string()), format!("w:commentRangeEnd with w:id {id} in {part} has no matching w:commentRangeStart; Word anchors the comment at its commentReference instead of the range"));
     }
 }
 
@@ -3331,10 +3337,10 @@ fn report_bookmarks(
     }
 
     for id in starts.iter().filter(|id| complete_ends.missing(id)) {
-        acc.add("BOOKMARK-UNPAIRED", Some(part.to_string()), format!("w:bookmarkStart with w:id {id} in {part} has no matching w:bookmarkEnd"));
+        acc.add(&crate::BOOKMARK_UNPAIRED, Some(part.to_string()), format!("w:bookmarkStart with w:id {id} in {part} has no matching w:bookmarkEnd"));
     }
     for id in ends.iter().filter(|id| complete_starts.missing(id)) {
-        acc.add("BOOKMARK-UNPAIRED", Some(part.to_string()), format!("w:bookmarkEnd with w:id {id} in {part} has no matching w:bookmarkStart"));
+        acc.add(&crate::BOOKMARK_UNPAIRED, Some(part.to_string()), format!("w:bookmarkEnd with w:id {id} in {part} has no matching w:bookmarkStart"));
     }
 }
 
@@ -3376,7 +3382,7 @@ fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
     for (key, occ) in &state.para_ids {
         if occ.is_duplicate() {
             acc.add(
-                "PARAID-DUP",
+                &crate::PARAID_DUP,
                 Some(part.to_string()),
                 format!(
                     "w14:paraId value {key} appears on more than one element in {part}; MS-DOCX requires a paraId to be unique within the document part"
@@ -3385,7 +3391,7 @@ fn finish_prefix(state: &State, part: &str, acc: &mut Acc) {
         }
     }
     if state.fld_extra_end > 0 && !state.fld_noncanonical {
-        acc.add("FLD-UNBALANCED", Some(part.to_string()), format!("{part} has {} w:fldChar end(s) with no open begin", state.fld_extra_end));
+        acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {} w:fldChar end(s) with no open begin", state.fld_extra_end));
     }
 }
 
@@ -3429,7 +3435,7 @@ fn finish_completion(state: &State, part: &str, acc: &mut Acc) {
         report_comment_ranges(acc, part, &state.comment_range_start_ids, &state.comment_range_end_ids, &comment_starts, &comment_ends);
     }
     if state.fld_depth > 0 && !state.fld_noncanonical && open(FAMILY_FIELD) {
-        acc.add("FLD-UNBALANCED", Some(part.to_string()), format!("{part} has {} unclosed w:fldChar begin(s)", state.fld_depth));
+        acc.add(&crate::FLD_UNBALANCED, Some(part.to_string()), format!("{part} has {} unclosed w:fldChar begin(s)", state.fld_depth));
     }
 }
 
@@ -4400,7 +4406,7 @@ fn scan_general_ref(
     let body = String::from_utf8_lossy(content);
     if content.first() == Some(&b'#') {
         if let Some(desc) = bad_char_ref(&format!("&{body};")) {
-            acc.add("XML-INVALID-CHAR", Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
+            acc.add(&crate::XML_INVALID_CHAR, Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
         }
         return GeneralRefOutcome::Ok;
     }
@@ -4441,7 +4447,7 @@ fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
         while let Some(idx) = rest.find("&#") {
             let after = &rest[idx..];
             if let Some(desc) = bad_char_ref(after) {
-                acc.add("XML-INVALID-CHAR", Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
+                acc.add(&crate::XML_INVALID_CHAR, Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
                 break;
             }
             rest = &after[2..];
