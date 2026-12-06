@@ -99,26 +99,57 @@ fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::
     Ok(true)
 }
 
-/// Accept or reject the changes of the table cell `path` is in: the table's, its row's and the
-/// cell's own. Returns whether there were any.
-fn resolve_cell(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<bool, CmdError> {
-    let Some((tp, r, c)) = path.cell() else { return Ok(false) };
-    let has = s.doc.table(story, &tp).is_some_and(|t| {
-        let row = t.rows.get(r);
-        t.props.fmt_change.is_some()
-            || row.is_some_and(|x| x.props.fmt_change.is_some())
-            || row.and_then(|x| x.cells.get(c)).is_some_and(|x| x.props.fmt_change.is_some() || x.props.merge_change.is_some())
+/// Resolve a cell's changes, and the row's and table's changes at their first cell only.
+fn resolve_cell(s: &mut Session, story: StoryRef, cell_path: &[u32], accept: bool) -> Result<bool, CmdError> {
+    let [table_path @ .., r, c] = cell_path else { return Ok(false) };
+    let (tp, r, c) = (wordcraft_doc::Path(table_path.to_vec()), *r as usize, *c as usize);
+    let table_anchor = r == 0 && c == 0;
+    let row_anchor = c == 0;
+    let has = s.doc.table(story, &tp).is_some_and(|table| {
+        let row = table.rows.get(r);
+        (table_anchor && table.props.fmt_change.is_some())
+            || (row_anchor
+                && row.is_some_and(|row| {
+                    row.props.ins.is_some()
+                        || row.props.del.is_some()
+                        || row.props.fmt_change.is_some()
+                        || row.props.exceptions.as_deref().is_some_and(|ex| ex.fmt_change.is_some())
+                }))
+            || row.and_then(|row| row.cells.get(c)).is_some_and(|cell| {
+                cell.props.ins.is_some() || cell.props.del.is_some() || cell.props.fmt_change.is_some() || cell.props.merge_change.is_some()
+            })
     });
     if !has {
         return Ok(false);
     }
     let t = s.doc.table_mut(story, &tp)?;
-    fmt_revisions::resolve_table(t, accept);
+    if table_anchor {
+        fmt_revisions::resolve_table(t, accept);
+    }
     if let Some(row) = t.rows.get_mut(r) {
-        fmt_revisions::resolve_row(row, accept);
-        if let Some(cell) = row.cells.get_mut(c) {
-            fmt_revisions::resolve_cell(cell, accept);
+        let drop_row = row_anchor && fmt_revisions::drops_structure(row.props.ins, row.props.del, accept);
+        let drop_cell = row.cells.get(c).is_some_and(|cell| fmt_revisions::drops_structure(cell.props.ins, cell.props.del, accept));
+        if drop_row || (drop_cell && row.cells.len() == 1) {
+            t.delete_row(r);
+        } else {
+            if row_anchor {
+                row.props.ins = None;
+                row.props.del = None;
+                fmt_revisions::resolve_row_exception(row, accept);
+                fmt_revisions::resolve_row(row, accept);
+            }
+            if drop_cell {
+                t.delete_cell(r, c);
+            } else if let Some(cell) = row.cells.get_mut(c) {
+                cell.props.ins = None;
+                cell.props.del = None;
+                cell.props.merge_change = None;
+                fmt_revisions::resolve_cell(cell, accept);
+            }
         }
+    }
+    if t.rows.is_empty() {
+        s.doc.remove_block(story, &tp)?;
     }
     Ok(true)
 }
@@ -141,8 +172,8 @@ fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result
 /// The change Next / Previous Change selected when the selection alone can't say which one it is,
 /// for the Accept or Reject that follows, while the selection stays where the navigation left it:
 /// a style-definition change (`style`; every one sits at the same collapsed anchor at the start
-/// of the document, #2697), or a table's, row's or cell's change (`style` `None`: formatting, or
-/// a cell's tracked merge or split, at the start of the cell, where tracked text may start too).
+/// of the document, #2697), or a table's, row's or cell's change (`style` `None`, at the start of
+/// the cell, where tracked text may start too).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReviewTarget {
     document: u64,
@@ -154,12 +185,16 @@ pub(crate) struct ReviewTarget {
     pub(crate) scope: Option<Scope>,
 }
 
-/// Which of the changes at the start of a table cell a change is: the table's formatting, its
-/// row's, the cell's, or the cell's tracked merge or split.
+/// Which structural or formatting change is anchored at the start of a table cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
     Table,
+    RowInsert,
+    RowDelete,
+    RowException,
     Row,
+    CellInsert,
+    CellDelete,
     Cell,
     Merge,
 }
@@ -199,43 +234,45 @@ fn is_target(c: &Change, t: &ReviewTarget) -> bool {
     c.rev == Some(t.rev) && c.style == t.style && c.scope == t.scope && (t.style.is_some() || c.a == t.sel.anchor)
 }
 
-/// Accept or reject the one table, row or cell change `scope` of the table cell `path` is in.
-/// Returns whether it was still there.
-fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, scope: Scope, accept: bool) -> Result<bool, CmdError> {
-    let Some((tp, r, c)) = path.cell() else { return Ok(false) };
-    let Some(t) = s.doc.table(story, &tp) else { return Ok(false) };
-    let cell = t.rows.get(r).and_then(|x| x.cells.get(c));
-    let there = match scope {
-        Scope::Table => t.props.fmt_change.is_some(),
-        Scope::Row => t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some()),
-        Scope::Cell => cell.is_some_and(|x| x.props.fmt_change.is_some()),
-        Scope::Merge => cell.is_some_and(|x| x.props.merge_change.is_some()),
+/// Accept or reject the one table, row or cell change `scope` anchored at `at`.
+/// Returns whether the expected revision was still there.
+fn resolve_scope(s: &mut Session, at: &Pos, scope: Scope, rev: u32, accept: bool) -> Result<bool, CmdError> {
+    let Some((tp, r, c)) = at.path.cell() else { return Ok(false) };
+    let Some(t) = s.doc.table(at.story, &tp) else { return Ok(false) };
+    let Some(row) = t.rows.get(r) else { return Ok(false) };
+    let Some(cell) = row.cells.get(c) else { return Ok(false) };
+    let found = match scope {
+        Scope::Table => t.props.fmt_change.as_ref().map(|ch| ch.rev),
+        Scope::RowInsert => row.props.ins,
+        Scope::RowDelete => row.props.del,
+        Scope::RowException => row.props.exceptions.as_deref().and_then(|ex| ex.fmt_change.as_ref()).map(|ch| ch.rev),
+        Scope::Row => row.props.fmt_change.as_ref().map(|ch| ch.rev),
+        Scope::CellInsert => cell.props.ins,
+        Scope::CellDelete => cell.props.del,
+        Scope::Cell => cell.props.fmt_change.as_ref().map(|ch| ch.rev),
+        Scope::Merge => cell.props.merge_change.map(|ch| ch.rev),
     };
-    if !there {
+    if found != Some(rev) {
         return Ok(false);
     }
-    let t = s.doc.table_mut(story, &tp)?;
+    let t = s.doc.table_mut(at.story, &tp)?;
+    let row = &mut t.rows[r];
     match scope {
         Scope::Table => fmt_revisions::resolve_table(t, accept),
-        Scope::Row => {
-            if let Some(row) = t.rows.get_mut(r) {
-                fmt_revisions::resolve_row(row, accept);
-            }
-        }
-        // The cell's formatting alone: a tracked merge it also has is a change of its own.
-        Scope::Cell => {
-            if let Some(cell) = t.rows.get_mut(r).and_then(|x| x.cells.get_mut(c)) {
-                let merge = cell.props.merge_change.take();
-                fmt_revisions::resolve_cell(cell, accept);
-                cell.props.merge_change = merge;
-            }
-        }
-        // Accepted or rejected alike, only the record goes: the cells stay as they are (Word).
-        Scope::Merge => {
-            if let Some(cell) = t.rows.get_mut(r).and_then(|x| x.cells.get_mut(c)) {
-                cell.props.merge_change = None;
-            }
-        }
+        Scope::RowException => fmt_revisions::resolve_row_exception(row, accept),
+        Scope::Row => fmt_revisions::resolve_row(row, accept),
+        Scope::Cell => fmt_revisions::resolve_cell(&mut row.cells[c], accept),
+        // Accepted or rejected alike, only the merge record goes: the cells stay as they are.
+        Scope::Merge => row.cells[c].props.merge_change = None,
+        Scope::RowInsert if accept => row.props.ins = None,
+        Scope::RowDelete if !accept => row.props.del = None,
+        Scope::RowInsert | Scope::RowDelete => t.delete_row(r),
+        Scope::CellInsert if accept => row.cells[c].props.ins = None,
+        Scope::CellDelete if !accept => row.cells[c].props.del = None,
+        Scope::CellInsert | Scope::CellDelete => t.delete_cell(r, c),
+    }
+    if t.rows.is_empty() {
+        s.doc.remove_block(at.story, &tp)?;
     }
     Ok(true)
 }
@@ -562,6 +599,9 @@ fn remap_table_props(mut t: &mut wordcraft_doc::props::TableProps, remap: &[Opti
 
 fn collect_row_props(mut r: &wordcraft_doc::props::RowProps, f: &mut impl FnMut(u32) -> bool) {
     loop {
+        for id in r.ins.into_iter().chain(r.del) {
+            f(id);
+        }
         if let Some(ex) = r.exceptions.as_deref() {
             collect_table_props(ex, f);
         }
@@ -576,6 +616,8 @@ fn collect_row_props(mut r: &wordcraft_doc::props::RowProps, f: &mut impl FnMut(
 fn remap_row_props(mut r: &mut wordcraft_doc::props::RowProps, remap: &[Option<u32>]) -> bool {
     let mut changed = false;
     loop {
+        changed |= remap_opt_rev(&mut r.ins, remap);
+        changed |= remap_opt_rev(&mut r.del, remap);
         if let Some(ex) = r.exceptions.as_deref_mut() {
             changed |= remap_table_props(ex, remap);
         }
@@ -585,12 +627,12 @@ fn remap_row_props(mut r: &mut wordcraft_doc::props::RowProps, remap: &[Option<u
     changed
 }
 
-// A cell's tracked merge, in the cell's properties as they are and in any it had before a
-// formatting change (one is built without it, but one from elsewhere may hold it).
+// Keep revisions named by current cell properties and by their formatting snapshots.
+// New snapshots leave structural revisions out, but imported snapshots can contain them.
 fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMut(u32) -> bool) {
     loop {
-        if let Some(m) = c.merge_change {
-            f(m.rev);
+        for id in c.ins.into_iter().chain(c.del).chain(c.merge_change.map(|m| m.rev)) {
+            f(id);
         }
         let Some(ch) = c.fmt_change.as_deref() else { break };
         if !f(ch.rev) {
@@ -603,6 +645,8 @@ fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMu
 fn remap_cell_props(mut c: &mut wordcraft_doc::props::CellProps, remap: &[Option<u32>]) -> bool {
     let mut changed = false;
     loop {
+        changed |= remap_opt_rev(&mut c.ins, remap);
+        changed |= remap_opt_rev(&mut c.del, remap);
         if let Some(m) = c.merge_change {
             let next = lookup_rev(m.rev, remap).map(|rev| wordcraft_doc::props::CellMergeChange { rev, ..m });
             if next != c.merge_change {
@@ -1054,11 +1098,12 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             // A table's, row's or cell's change: that one, not the cell's others nor tracked text
             // that starts there too.
             None => match t.scope {
-                Some(scope) => resolve_scope(s, t.sel.anchor.story, &t.sel.anchor.path, scope, accept)?,
+                Some(scope) => resolve_scope(s, &t.sel.anchor, scope, t.rev, accept)?,
                 None => false,
             },
         };
         if done {
+            s.clamp_selection();
             return if next { select_next_unresolved(s) } else { sel_result(s) };
         }
     }
@@ -1088,7 +1133,8 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
                 (a.clone(), a)
             }
             None => {
-                if resolve_cell(s, a.story, &a.path, accept)? {
+                if resolve_cell(s, a.story, a.path.parent(), accept)? {
+                    s.clamp_selection();
                     return if next { select_next_unresolved(s) } else { sel_result(s) };
                 }
                 return nav_change(s, 1);
@@ -1099,16 +1145,29 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     };
     // Moves with an end in the range: their other ends go with them.
     let moves = crate::cmd::moves::names_in(s, &a, &b, caret_mark.as_ref());
-    for path in s.doc.paths_between(&a, &b).into_iter().rev() {
-        let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
-        let from = if path == a.path { a.off } else { 0 };
-        let to = if path == b.path { b.off } else { len };
+    let paths = s.doc.paths_between(&a, &b);
+    // A cell is selected when at least one of its own paragraphs is in the range.
+    let selected_cells: std::collections::HashSet<&[u32]> =
+        if ranged { paths.iter().map(wordcraft_doc::Path::parent).filter(|p| !p.is_empty()).collect() } else { Default::default() };
+    for (i, path) in paths.iter().enumerate().rev() {
+        let len = s.doc.para(a.story, path).map(|p| p.len()).unwrap_or(0);
+        let from = if *path == a.path { a.off } else { 0 };
+        let to = if *path == b.path { b.off } else { len };
         // A paragraph's mark is in the selection when the selection goes on past it.
-        let mark = path != b.path || caret_mark.as_ref() == Some(&path);
-        let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
+        let mark = *path != b.path || caret_mark.as_ref() == Some(path);
+        let props = (ranged && (*path != b.path || to > from)) || caret_props.as_ref() == Some(path);
+        let _ = resolve_para(s, a.story, path, (from, to), (mark, props), accept)?;
         if ranged {
-            resolve_cell(s, a.story, &path, accept)?;
+            // Finish a cell only after all its selected content. Go deepest first, before
+            // earlier paragraph/row removals can shift these table paths.
+            let prev = i.checked_sub(1).and_then(|j| paths.get(j));
+            let mut prefix = path.parent();
+            while prefix.len() >= 3 && !prev.is_some_and(|p| p.0.starts_with(prefix)) {
+                if selected_cells.contains(prefix) {
+                    resolve_cell(s, a.story, prefix, accept)?;
+                }
+                prefix = &prefix[..prefix.len() - 3];
+            }
         }
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
@@ -1130,30 +1189,44 @@ fn changes(s: &Session) -> Vec<Change> {
     }
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        // A table's, row's and cell's changes sit at the start of the cell's first paragraph.
-        // At the cell's first paragraph of its own: after a nested table that starts the cell, say.
+        // A table's, row's and cell's changes sit at the start of the cell's first paragraph
+        // of its own: after a nested table that starts the cell, say.
         if let Some((tp, r, c)) = path.cell()
             && let Some(t) = s.doc.table(StoryRef::Body, &tp)
-            && let Some(cell) = t.rows.get(r).and_then(|x| x.cells.get(c))
+            && let Some(row) = t.rows.get(r)
+            && let Some(cell) = row.cells.get(c)
             && cell.blocks.iter().position(|b| b.as_para().is_some()) == Some(path.last())
         {
-            let row = t.rows.get(r);
-            let cell = Some(cell);
+            let mut structural = |scope, kind, rev| {
+                if let Some(rev) = rev {
+                    out.push(Change { a: mk(&path, 0), b: mk(&path, 0), kind, rev: Some(rev), props: Vec::new(), style: None, scope: Some(scope) });
+                }
+            };
+            if c == 0 {
+                structural(Scope::RowInsert, "insert", row.props.ins);
+                structural(Scope::RowDelete, "delete", row.props.del);
+            }
+            structural(Scope::CellInsert, "insert", cell.props.ins);
+            structural(Scope::CellDelete, "delete", cell.props.del);
             let found = [
                 (r == 0 && c == 0)
                     .then(|| t.props.fmt_change.as_ref().map(|ch| (Scope::Table, ch.rev, fmt_revisions::table_diff(&t.props))))
                     .flatten(),
                 (c == 0)
-                    .then(|| row.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Row, ch.rev, fmt_revisions::row_diff(&x.props)))))
+                    .then(|| {
+                        let ex = row.props.exceptions.as_deref()?;
+                        ex.fmt_change.as_ref().map(|ch| (Scope::RowException, ch.rev, fmt_revisions::table_diff(ex)))
+                    })
                     .flatten(),
-                cell.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Cell, ch.rev, fmt_revisions::cell_diff(&x.props)))),
+                (c == 0).then(|| row.props.fmt_change.as_ref().map(|ch| (Scope::Row, ch.rev, fmt_revisions::row_diff(&row.props)))).flatten(),
+                cell.props.fmt_change.as_ref().map(|ch| (Scope::Cell, ch.rev, fmt_revisions::cell_diff(&cell.props))),
             ];
             for (scope, rev, props) in found.into_iter().flatten() {
                 out.push(Change { scope: Some(scope), ..Change::format(mk(&path, 0), mk(&path, 0), rev, props) });
             }
             // A tracked merge or split of the cell: merged cells when the cell is in a merge after
             // it, else split cells (Word for Windows).
-            if let Some(m) = cell.and_then(|x| x.props.merge_change) {
+            if let Some(m) = cell.props.merge_change {
                 let kind = if m.v_merge.is_some() { "cellMerge" } else { "cellSplit" };
                 out.push(Change {
                     a: mk(&path, 0),
@@ -1239,7 +1312,11 @@ pub fn has_format_changes(doc: &wordcraft_doc::Document) -> bool {
                 || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some())
                 || path.cell().and_then(|(tp, r, c)| doc.table(StoryRef::Body, &tp).map(|t| (t, r, c))).is_some_and(|(t, r, c)| {
                     t.props.fmt_change.is_some()
-                        || t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some() || x.cells.get(c).is_some_and(|x| x.props.fmt_change.is_some()))
+                        || t.rows.get(r).is_some_and(|row| {
+                            row.props.fmt_change.is_some()
+                                || row.props.exceptions.as_deref().is_some_and(|ex| ex.fmt_change.is_some())
+                                || row.cells.get(c).is_some_and(|cell| cell.props.fmt_change.is_some())
+                        })
                 })
         })
     })
@@ -1327,6 +1404,9 @@ pub fn has_deletions(doc: &wordcraft_doc::Document) -> bool {
     doc.para_paths(StoryRef::Body).iter().any(|path| {
         doc.para(StoryRef::Body, path)
             .is_some_and(|p| plain_deletion(doc, p.mark.del).is_some() || p.runs.iter().any(|r| plain_deletion(doc, r.props.del).is_some()))
+            || path.cell().and_then(|(tp, r, c)| doc.table(StoryRef::Body, &tp).map(|t| (t, r, c))).is_some_and(|(t, r, c)| {
+                t.rows.get(r).is_some_and(|row| row.props.del.is_some() || row.cells.get(c).is_some_and(|cell| cell.props.del.is_some()))
+            })
     })
 }
 

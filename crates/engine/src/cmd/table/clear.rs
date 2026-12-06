@@ -129,8 +129,8 @@ pub(super) fn text_spans(s: &Session, story: StoryRef, prefixes: &[Vec<u32>]) ->
 /// Before a table deletion removes the text `spans`: refuse when that deletes a content control
 /// locked against deletion or edits content locked against editing (#1329). With Track Changes
 /// on, text not yet deleted is marked deleted instead and the structure stays (like Word deleting
-/// a table with tracking on; the model has no tracked row or column deletion), returning the
-/// result. With no text at all (an empty table, or one whose deletion was accepted) there is
+/// a table with tracking on), returning the result. These commands don't create structural revisions.
+/// With no text at all (an empty table, or one whose deletion was accepted) there is
 /// nothing for Reject All to restore and the structure goes as without tracking; with only text
 /// already marked deleted, nothing changes (removing it would lose what Reject All restores).
 pub(super) fn guard_delete(s: &mut Session, spans: &[(Pos, Pos)]) -> Result<Option<Value>, CmdError> {

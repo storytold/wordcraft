@@ -1511,7 +1511,7 @@ fn compare_unchanged_text_table_tracks_table_row_cell_props_and_grid_widths() {
     let base_png = vec![0x89, b'P', b'N', b'G', 11, 22, 33, 44];
     let rev_png = vec![0x89, b'P', b'N', b'G', 55, 66, 77, 88];
 
-    let make_styled_table_doc = |bytes: Vec<u8>, styled: bool, width: f32| -> Document {
+    fn make_styled_table_doc(bytes: Vec<u8>, styled: bool, width: f32) -> Document {
         let mut d = Document::new();
         let k = d.add_media(bytes, "png");
         let mut p = Paragraph::with_text("Logo", CharProps::default());
@@ -1532,27 +1532,40 @@ fn compare_unchanged_text_table_tracks_table_row_cell_props_and_grid_widths() {
         )
         .unwrap();
         let mut t = wordcraft_doc::table::Table::new(1, 1, width);
+        let mut exception = wordcraft_doc::props::TableProps { width: Some(120.0), ..Default::default() };
         if styled {
+            exception.width = Some(160.0);
             t.props.align = Some(wordcraft_doc::props::Align::Center);
             t.rows[0].props.cant_split = true;
             t.rows[0].cells[0].props.shading = Some(wordcraft_doc::props::Rgb(0xEE, 0xFF, 0xDD));
         }
+        t.rows[0].props.exceptions = Some(Box::new(exception));
         t.rows[0].cells[0].blocks = vec![Arc::new(Block::Para(p))];
         d.body = vec![Arc::new(Block::Table(t)), Arc::new(Block::Para(Paragraph::new()))];
         d
-    };
+    }
+
+    fn assert_row_exception_can_be_rejected(doc: &Document) {
+        let row = &doc.body[0].as_table().unwrap().rows[0];
+        assert_eq!(row.props.exceptions.as_ref().and_then(|e| e.width), Some(160.0));
+        let mut rejected = Session::new(doc.clone());
+        rejected.run("review.rejectAll", &json!({})).unwrap();
+        let row = &rejected.doc.body[0].as_table().unwrap().rows[0];
+        assert_eq!(row.props.exceptions.as_ref().and_then(|e| e.width), Some(120.0), "Reject All restores the original row exception");
+    }
 
     let rev_styled_path = tmp.path("rev-styled.docx");
     crate::io::save_path(&rev_styled_path, &make_styled_table_doc(rev_png.clone(), true, 200.0)).unwrap();
 
     let mut s = Session::new(make_styled_table_doc(base_png.clone(), false, 200.0));
     let r = s.run("review.compare", &json!({"path": rev_styled_path.to_string_lossy(), "showIn": "new"})).unwrap();
-    assert_eq!(r["changes"], 4, "table, row, cell property changes + replaced cell image count as 4 changes");
+    assert_eq!(r["changes"], 5, "table, row, row exception, cell property changes + replaced cell image count as 5 changes");
     assert!(!r["notHonoured"].as_array().unwrap().iter().any(|v| v == "tables"));
     let t = s.doc.body[0].as_table().unwrap();
     assert!(t.props.fmt_change.is_some(), "table property change recorded");
     assert!(t.rows[0].props.fmt_change.is_some(), "row property change recorded");
     assert!(t.rows[0].cells[0].props.fmt_change.is_some(), "cell property change recorded");
+    assert_row_exception_can_be_rejected(&s.doc);
 
     let cmp_styled_path = tmp.path("cmp-styled.docx");
     crate::io::save_path(&cmp_styled_path, &s.doc).unwrap();

@@ -36,12 +36,17 @@ fn lone_table(blocks: &[Block]) -> Option<&Table> {
 }
 
 /// The width of a rectangular table that can be pasted cell by cell. Merges, offsets,
-/// objects other than inline pictures, and content control wrappers require preserving the table structure.
+/// table revisions, objects other than inline pictures, and content control wrappers require
+/// preserving the table structure.
 fn plain_source(t: &Table) -> Option<usize> {
     let cols = t.rows.first()?.cells.len();
     let simple = |c: &Cell| {
         c.span() == 1
             && c.props.vmerge == VMerge::None
+            && c.props.ins.is_none()
+            && c.props.del.is_none()
+            && c.props.fmt_change.is_none()
+            && c.props.merge_change.is_none()
             && !c.blocks.is_empty()
             && c.controls.is_empty()
             && c.blocks.iter().all(|b| {
@@ -51,11 +56,15 @@ fn plain_source(t: &Table) -> Option<usize> {
     };
     let ok = cols > 0
         && t.controls.is_empty()
+        && t.props.fmt_change.is_none()
         && t.rows.iter().all(|r| {
             r.cells.len() == cols
                 && r.first_grid() == 0
                 && r.grid_after() == 0
                 && r.props.exceptions.is_none()
+                && r.props.ins.is_none()
+                && r.props.del.is_none()
+                && r.props.fmt_change.is_none()
                 && r.controls.is_empty()
                 && r.cells.iter().all(simple)
         });
@@ -165,7 +174,7 @@ pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment) -> Result<b
 /// - the selection is not a caret in a cell, or the clipboard is not one table;
 /// - Track Changes is on (the cell edits aren't tracked here);
 /// - the copied table has merged cells, ragged rows, empty cells, objects other than inline pictures,
-///   a paragraph with a section break, or a control wrapping the table, a row or a cell;
+///   a paragraph with a section break, or a control or revision on the table, a row or a cell;
 /// - the destination table has merged cells or offset rows, or an overwrite would affect a
 ///   destination with structural wrappers or a cell containing a control in its blocks;
 /// - the caret is in a content control that shows its placeholder (the ordinary paste replaces
@@ -231,7 +240,7 @@ fn insert_source_rows(t: &mut Table, src: &Table, at: usize) -> (usize, usize) {
         .rows
         .iter()
         .map(|sr| {
-            let mut row = Row { props: template.props.clone(), ..Row::default() };
+            let mut row = Row { props: template.props.without_revisions(), ..Row::default() };
             row.props.header = false;
             row.cells = template
                 .cells
@@ -239,7 +248,7 @@ fn insert_source_rows(t: &mut Table, src: &Table, at: usize) -> (usize, usize) {
                 .zip(&sr.cells)
                 .map(|(dc, sc)| {
                     let mut c = Cell::empty();
-                    c.props = dc.props.clone();
+                    c.props = dc.props.without_revisions();
                     c.blocks = sc.blocks.clone();
                     c
                 })

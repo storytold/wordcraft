@@ -175,6 +175,21 @@ fn a_whole_table_with_the_caret_in_the_first_column_inserts_its_rows_above() {
 }
 
 #[test]
+fn pasted_rows_do_not_inherit_the_destination_rows_or_cells_revisions() {
+    use wordcraft_doc::{Revision, RevisionKind};
+
+    let mut s = dest(1, 0);
+    s.doc.revisions.push(Revision::new(RevisionKind::Insert, "Editor", ""));
+    let Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("destination table") };
+    t.rows[1].props.ins = Some(0);
+    t.rows[1].cells[0].props.ins = Some(0);
+    copy(&mut s, table("s", 1, 3));
+    paste(&mut s);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(grid(t0(&s)), rows(&["d11,d12,d13", "s11,s12,s13", "d31,d32,d33"]));
+}
+
+#[test]
 fn a_whole_table_with_the_caret_further_right_overwrites_cells_and_grows_the_table() {
     let mut s = dest(1, 2);
     copy(&mut s, table("s", 3, 3));
@@ -338,6 +353,15 @@ fn what_cannot_be_laid_over_the_cells_nests_as_before() {
     }
     copy(&mut s, table("s", 1, 1));
     nests(&mut s);
+    // A cell's structural revision belongs to the copied cell, not its text.
+    let mut src = table("s", 1, 1);
+    src.rows[0].cells[0].props.ins = Some(0);
+    let mut s = dest(1, 0);
+    s.doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Editor", ""));
+    copy(&mut s, src);
+    nests(&mut s);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(!nested(t0(&s)), "rejecting the copied cell removes its nested table");
     // Track Changes on.
     let mut s = dest(1, 0);
     s.doc.settings.track_changes = true;

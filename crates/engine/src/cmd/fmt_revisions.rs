@@ -160,7 +160,7 @@ impl Recorder<'_> {
                 }
                 (Block::Table(tb), Block::Table(ta)) if tb.rows.len() == ta.rows.len() && tb.grid == ta.grid => {
                     let Block::Table(ta) = Arc::make_mut(a) else { continue };
-                    if let Some(Replacement(w)) = self.change(&tb.props, &ta.props, strip_table, |t| &t.fmt_change) {
+                    if let Some(Replacement(w)) = self.change(&tb.props, &ta.props, TableProps::without_revisions, |t| &t.fmt_change) {
                         ta.props.fmt_change = w;
                     }
                     for (rb, ra) in tb.rows.iter().zip(ta.rows.iter_mut()) {
@@ -214,14 +214,11 @@ impl Recorder<'_> {
 
 /// The formatting-comparison strips: what isn't formatting in these properties. A cell's merge
 /// is structure, a section's headers and footers are content.
-fn strip_table(t: &TableProps) -> TableProps {
-    TableProps { fmt_change: None, ..t.clone() }
+pub(super) fn strip_row(r: &RowProps) -> RowProps {
+    RowProps { fmt_change: None, exceptions: None, ins: None, del: None, ..*r }
 }
-fn strip_row(r: &RowProps) -> RowProps {
-    RowProps { fmt_change: None, ..r.clone() }
-}
-fn strip_cell(c: &CellProps) -> CellProps {
-    CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
+pub(super) fn strip_cell(c: &CellProps) -> CellProps {
+    CellProps { span: 0, vmerge: VMerge::None, ..c.without_revisions() }
 }
 fn strip_section(s: &SectionProps) -> SectionProps {
     SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
@@ -414,13 +411,14 @@ pub fn resolve_containers(blocks: &mut Blocks, accept: bool, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
-    for b in blocks.iter_mut() {
+    let original_len = blocks.len();
+    blocks.retain_mut(|b| {
         let needs = match &**b {
             Block::Para(p) => p.section.as_ref().is_some_and(|s| s.fmt_change.is_some()),
             Block::Table(_) => true,
         };
         if !needs {
-            continue;
+            return true;
         }
         match Arc::make_mut(b) {
             Block::Para(p) => {
@@ -431,39 +429,91 @@ pub fn resolve_containers(blocks: &mut Blocks, accept: bool, depth: usize) {
             }
             Block::Table(t) => {
                 resolve_table(t, accept);
-                for r in &mut t.rows {
-                    resolve_row(r, accept);
-                    for c in &mut r.cells {
-                        resolve_cell(c, accept);
-                        resolve_containers(&mut c.blocks, accept, depth + 1);
+                let mut r = 0;
+                while let Some(row) = t.rows.get_mut(r) {
+                    if drops_structure(row.props.ins, row.props.del, accept)
+                        || row.cells.iter().all(|c| drops_structure(c.props.ins, c.props.del, accept))
+                    {
+                        // Removing a merge's head row promotes the next row's continuation.
+                        t.delete_row(r);
+                        continue;
                     }
+                    row.props.ins = None;
+                    row.props.del = None;
+                    resolve_row_exception(row, accept);
+                    resolve_row(row, accept);
+                    resolve_row_cells(t, r, accept, depth + 1);
+                    r += 1;
                 }
+                return !t.rows.is_empty();
             }
         }
+        true
+    });
+    if blocks.len() != original_len && blocks.last().is_none_or(|b| matches!(&**b, Block::Table(_))) {
+        blocks.push(wordcraft_doc::para_block(Paragraph::new()));
     }
+}
+
+fn resolve_row_cells(t: &mut Table, r: usize, accept: bool, depth: usize) {
+    let mut i = 0;
+    while i < t.rows[r].cells.len() {
+        let c = &mut t.rows[r].cells[i];
+        if drops_structure(c.props.ins, c.props.del, accept) {
+            t.delete_cell(r, i);
+            continue;
+        }
+        c.props.ins = None;
+        c.props.del = None;
+        c.props.merge_change = None;
+        resolve_cell(c, accept);
+        resolve_containers(&mut c.blocks, accept, depth);
+        i += 1;
+    }
+}
+
+/// Whether accepting/rejecting an insertion/deletion removes the row or cell itself.
+pub(super) fn drops_structure(ins: Option<u32>, del: Option<u32>, accept: bool) -> bool {
+    if accept { del.is_some() } else { ins.is_some() }
 }
 
 /// Accept or reject a table's own change (not its rows' or cells').
 pub fn resolve_table(t: &mut Table, accept: bool) {
-    if let Some(ch) = t.props.fmt_change.take().filter(|_| !accept) {
-        t.props = TableProps { fmt_change: None, ..ch.old };
+    resolve_table_props(&mut t.props, accept);
+}
+
+fn resolve_table_props(props: &mut TableProps, accept: bool) {
+    if let Some(ch) = props.fmt_change.take().filter(|_| !accept) {
+        *props = TableProps { fmt_change: None, ..ch.old };
     }
 }
 
-/// Accept or reject a row's change.
+/// Accept or reject a row's table-property exception change, independently of row formatting.
+pub(super) fn resolve_row_exception(r: &mut Row, accept: bool) {
+    if let Some(ex) = r.props.exceptions.as_deref_mut() {
+        resolve_table_props(ex, accept);
+    }
+}
+
+/// Accept or reject a row's formatting change.
 pub fn resolve_row(r: &mut Row, accept: bool) {
     if let Some(ch) = r.props.fmt_change.take().filter(|_| !accept) {
-        r.props = RowProps { fmt_change: None, ..ch.old };
+        r.props = RowProps { fmt_change: None, exceptions: r.props.exceptions.take(), ins: r.props.ins, del: r.props.del, ..ch.old };
     }
 }
 
-/// Accept or reject a cell's changes. Merges are the table's structure, not formatting: they stay.
-/// A tracked merge or split of the cell is dropped either way, its cells left as they are (Word
-/// for Windows).
+/// Accept or reject a cell's formatting change without touching its structure or other changes.
 pub fn resolve_cell(c: &mut Cell, accept: bool) {
-    c.props.merge_change = None;
     if let Some(ch) = c.props.fmt_change.take().filter(|_| !accept) {
-        c.props = CellProps { fmt_change: None, merge_change: None, span: c.props.span, vmerge: c.props.vmerge, ..ch.old };
+        c.props = CellProps {
+            fmt_change: None,
+            ins: c.props.ins,
+            del: c.props.del,
+            merge_change: c.props.merge_change,
+            span: c.props.span,
+            vmerge: c.props.vmerge,
+            ..ch.old
+        };
     }
 }
 
@@ -499,25 +549,11 @@ pub fn resolve_section(s: &mut SectionProps, accept: bool) {
 
 /// A table's, row's or cell's change: the properties it set.
 pub fn table_diff(t: &TableProps) -> Vec<Value> {
-    t.fmt_change
-        .as_ref()
-        .map(|ch| diff(&TableProps { fmt_change: None, ..ch.old.clone() }, &TableProps { fmt_change: None, ..t.clone() }))
-        .unwrap_or_default()
+    t.fmt_change.as_ref().map(|ch| diff(&ch.old.without_revisions(), &t.without_revisions())).unwrap_or_default()
 }
 pub fn row_diff(r: &RowProps) -> Vec<Value> {
-    r.fmt_change
-        .as_ref()
-        .map(|ch| diff(&RowProps { fmt_change: None, ..ch.old.clone() }, &RowProps { fmt_change: None, ..r.clone() }))
-        .unwrap_or_default()
+    r.fmt_change.as_ref().map(|ch| diff(&strip_row(&ch.old), &strip_row(r))).unwrap_or_default()
 }
 pub fn cell_diff(c: &CellProps) -> Vec<Value> {
-    c.fmt_change
-        .as_ref()
-        .map(|ch| {
-            diff(
-                &CellProps { fmt_change: None, merge_change: None, ..ch.old.clone() },
-                &CellProps { fmt_change: None, merge_change: None, ..c.clone() },
-            )
-        })
-        .unwrap_or_default()
+    c.fmt_change.as_ref().map(|ch| diff(&strip_cell(&ch.old), &strip_cell(c))).unwrap_or_default()
 }
