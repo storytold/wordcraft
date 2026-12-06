@@ -145,7 +145,7 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
         if let Some((doc, sel)) = plain {
             // Removes the marks, then AutoCorrects the word as without them.
             crate::cmd::tools::autocorrect_word(s, true)?;
-            s.autocap.take_if(|c| c.depth == u64::MAX);
+            crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
             let (done_doc, done_sel) = (std::mem::replace(&mut s.doc, doc), std::mem::replace(&mut s.sel, sel));
             let new = split_para(s, &at)?;
             let c = s.doc.para_at(&new).map(|p| p.mark.clone()).unwrap_or_default();
@@ -165,7 +165,7 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
             return Ok(());
         }
         crate::cmd::tools::autocorrect_word(s, true)?;
-        s.autocap.take_if(|c| c.depth == u64::MAX);
+        crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
         at = s.sel.focus.clone();
     }
     let new = split_para(s, &at)?;

@@ -486,6 +486,52 @@ fn picture_border_uses_picked_pictures_even_when_a_shape_is_primary() {
     }
 }
 
+#[test]
+fn picture_border_uses_pictures_in_a_text_range_in_either_order() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    for (order, picture_first) in
+        [(&["insert.shape", "insert.picture"][..], false), (&["insert.picture", "insert.shape"][..], true), (&["insert.shape"][..], false)]
+    {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Lead "));
+        for command in order {
+            s.run("caret.docEnd", &json!({})).unwrap();
+            let params = if *command == "insert.shape" { json!({"kind": "rectangle"}) } else { json!({"data": data}) };
+            s.run(command, &params).unwrap();
+        }
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": " tail"})).unwrap();
+        let focus = s.doc.end_of(StoryRef::Body);
+        s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": focus})).unwrap();
+        let selection = s.sel.clone();
+        assert!(s.also_selected.is_empty());
+        assert!(object_selection(&s).is_none(), "this selects ordinary text as well as the object anchors");
+        let shape = |s: &Session| all_objects(s).into_iter().find(|(_, o)| matches!(o, InlineObject::Shape { .. })).map(|(_, o)| o).unwrap();
+        let media =
+            |s: &Session| all_objects(s).into_iter().find_map(|(_, o)| if let InlineObject::Image { media, .. } = o { Some(media) } else { None });
+        let before = (shape(&s), media(&s), s.undo_depth());
+        if !picture_first {
+            assert!(matches!(s.run("picture.crop", &json!({"left": 0.1})), Err(CmdError::Disabled(_))));
+        }
+        let result = s.run("picture.border", &json!({"width": 3}));
+        assert_eq!(s.sel, selection);
+        assert!(s.also_selected.is_empty());
+        assert_eq!(shape(&s), before.0);
+        if let Some(original) = &before.1 {
+            result.unwrap();
+            let image = media(&s).unwrap();
+            assert!(s.picture_looks.get(&image).is_some_and(|l| l.border.is_some()));
+            assert_eq!(s.undo_depth(), before.2 + 1);
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(media(&s).as_ref(), Some(original));
+            assert_eq!(shape(&s), before.0);
+            assert_eq!(s.sel, selection);
+        } else {
+            assert!(matches!(result, Err(CmdError::Disabled(_))));
+            assert_eq!(s.undo_depth(), before.2);
+        }
+    }
+}
+
 /// #8832: a picture command on several selected pictures changes each, in one undo step.
 #[test]
 fn picture_border_applies_to_every_selected_picture() {
@@ -2841,4 +2887,56 @@ fn shape_size_and_rotation_only_affect_shapes_in_mixed_selection() {
     assert_eq!(objs2[0].1.frame().unwrap().0, 180.0);
     assert_eq!(objs2[1].1.frame().unwrap().0, 180.0);
     assert_eq!(objs2[2].1.frame().unwrap().0, 180.0);
+}
+
+#[test]
+fn picture_format_commands_stay_enabled_when_shape_is_selected_first() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 60.0})).unwrap();
+    let data = super::super::insert::base64_encode(&png(12, 12));
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+
+    // Shape clicked first, then one picture added.
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "width": 3})).unwrap();
+    assert!(matches!(
+        &all_objects(&s)[1].1,
+        InlineObject::Image { media, .. } if s.picture_looks.get(media).is_some_and(|l| l.border.is_some())
+    ));
+
+    // Shape clicked first, then two pictures added.
+    s.run("select.addObject", &json!({"index": 2})).unwrap();
+    s.run("picture.style", &json!({"style": "rounded"})).unwrap();
+    let objs = all_objects(&s);
+    for idx in [1, 2] {
+        assert!(
+            matches!(&objs[idx].1, InlineObject::Image { media, .. } if s.picture_looks.get(media).is_some_and(|l| l.style.as_deref() == Some("rounded"))),
+            "picture {idx} should get rounded style"
+        );
+    }
+}
+
+#[test]
+fn single_object_picture_commands_need_the_picture_selected_first() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 60.0})).unwrap();
+    let data = super::super::insert::base64_encode(&png(12, 12));
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+
+    // Shape clicked first, then the picture added: Crop, Change Picture and Alt Text would act on the shape.
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    for (cmd, args) in [("picture.crop", json!({"left": 0.1})), ("picture.altText", json!({"text": "x"})), ("picture.change", json!({"data": data}))]
+    {
+        assert!(matches!(s.run(cmd, &args), Err(CmdError::Disabled(_))), "{cmd}");
+    }
+
+    // Picture first: enabled.
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("picture.crop", &json!({"left": 0.1})).unwrap();
 }
