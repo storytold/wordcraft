@@ -1940,13 +1940,28 @@ enum Kind {
 }
 
 pub(super) fn collapse_noise_matches(ops: &[Op]) -> Vec<Op> {
+    collapse_noise_matches_with(ops, |_| false)
+}
+
+/// Like [`collapse_noise_matches`], except any `Op::Same` run that covers an original-side anchor
+/// token (`is_anchor(a_idx) == true`, such as a matched atomic inline object) is never folded into
+/// surrounding edits.
+fn collapse_noise_matches_with(ops: &[Op], is_anchor: impl Fn(usize) -> bool) -> Vec<Op> {
     let mut runs: Vec<(Op, usize, Kind)> = Vec::new();
+    let mut a_idx = 0usize;
     let mut k = 0;
     while k < ops.len() {
         let op = ops[k];
         let len = ops[k..].iter().take_while(|o| **o == op).count();
-        let kind = if op == Op::Same && k != 0 && k + len != ops.len() && len <= NOISE_MATCH_LEN { Kind::Fold } else { Kind::Keep };
+        let kind = if op == Op::Same && k != 0 && k + len != ops.len() && len <= NOISE_MATCH_LEN && !(a_idx..a_idx + len).any(&is_anchor) {
+            Kind::Fold
+        } else {
+            Kind::Keep
+        };
         runs.push((op, len, kind));
+        if op != Op::Ins {
+            a_idx += len;
+        }
         k += len;
     }
     if !runs.iter().any(|(_, _, kind)| *kind == Kind::Fold) {
@@ -2481,8 +2496,9 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let ops = lcs_ops(&ka, &kb, ctx.budget);
     // Only at character granularity: a matched whole word almost never happens by coincidence,
     // but a matched single character very often does (digits, punctuation), so only there does
-    // a short interior match need folding back into its surrounding edit.
-    let ops = if chars { collapse_noise_matches(&ops) } else { ops };
+    // a short interior match need folding back into its surrounding edit. Matched atomic objects
+    // (such as Ruby guides) stay anchors and are never folded into a replacement.
+    let ops = if chars { collapse_noise_matches_with(&ops, |idx| matches!(ta.get(idx), Some(Tok::Obj(..)))) } else { ops };
     let mut p = Paragraph::new();
     // The revised paragraph's properties are used with its revision bookkeeping stripped, like runs
     // (`SideProps::props_of`) and the mark, because `fmt_change`/`num_change` are indices into the revised

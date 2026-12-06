@@ -2109,3 +2109,54 @@ fn compare_ruby_guide_formatting_honors_formatting_false() {
     assert!(r_on["changes"].as_u64().unwrap_or(0) >= 1, "formatting=true must still report Ruby guide bold change");
     assert_eq!(doc_on.body[0].as_para().unwrap().objects.len(), 2);
 }
+
+/// #8049 CodeRabbit 4817797831: at character granularity, a matched Ruby object between edited
+/// characters (`A` + Ruby(`BC`) + `D` vs `X` + same Ruby + `Y`) must remain an atomic `Op::Same`
+/// anchor instead of being folded by `collapse_noise_matches` into a deletion + insertion, while
+/// ordinary single-character interior matches still fold.
+#[test]
+fn compare_character_level_keeps_matched_ruby_out_of_noise_folding() {
+    let ruby = ruby_with_text("BC", "bc", false);
+    let (_, doc) = compare_ruby_docs(
+        "ruby-char-noise-anchor",
+        para_with_surrounding_text_and_ruby("A", ruby.clone(), "D"),
+        para_with_surrounding_text_and_ruby("X", ruby.clone(), "Y"),
+        json!({"level": "character"}),
+    );
+    let p = doc.body[0].as_para().unwrap();
+    assert_eq!(p.objects, vec![ruby.clone()], "unchanged Ruby must stay one matched object, not del+ins");
+    let obj_off = p.text.find(wordcraft_doc::para::OBJ).expect("Ruby marker present");
+    let obj_props = p.props_of_char(obj_off);
+    assert!(obj_props.ins.is_none() && obj_props.del.is_none(), "matched Ruby must have neither ins nor del: {obj_props:?}");
+    let tracked: Vec<(String, bool, bool)> = p
+        .run_ranges()
+        .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+        .map(|(rng, c)| (p.text[rng].to_string(), c.ins.is_some(), c.del.is_some()))
+        .collect();
+    assert_eq!(
+        tracked,
+        vec![
+            ("A".to_string(), false, true),
+            ("X".to_string(), true, false),
+            ("D".to_string(), false, true),
+            ("Y".to_string(), true, false),
+        ]
+    );
+    assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), "XBCY");
+    assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), "ABCD");
+
+    // Control: ordinary single-character interior match still folds into one delete + one insert.
+    let (_, doc_plain) = compare_ruby_docs(
+        "plain-char-noise-fold-control",
+        Paragraph::with_text("A0D", CharProps::default()),
+        Paragraph::with_text("X0Y", CharProps::default()),
+        json!({"level": "character"}),
+    );
+    let p_plain = doc_plain.body[0].as_para().unwrap();
+    let plain_tracked: Vec<(String, bool, bool)> = p_plain
+        .run_ranges()
+        .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+        .map(|(rng, c)| (p_plain.text[rng].to_string(), c.ins.is_some(), c.del.is_some()))
+        .collect();
+    assert_eq!(plain_tracked, vec![("A0D".to_string(), false, true), ("X0Y".to_string(), true, false)]);
+}
