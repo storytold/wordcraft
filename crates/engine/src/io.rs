@@ -876,6 +876,27 @@ pub fn package_title(path: &std::path::Path, max_file: u64, max_part: u64) -> Op
     wordcraft_docx::package_title(std::io::BufReader::new(file), max_part)
 }
 
+/// How a file looks on disk without reading it: its size and last-modified time. Another
+/// program's write changes one or both, so a document compares the stamp it took when it read or
+/// saved the file with the file's stamp now before AutoSave writes over it (#7069).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// The [`FileStamp`] of the file at `path`, `None` when there is none (or it can't be looked at).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+    Some(FileStamp { len: meta.len(), modified: meta.modified().ok() })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn file_stamp(_path: &std::path::Path) -> Option<FileStamp> {
+    None
+}
+
 /// Rename without replacing another file, respecting both automation access roots.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn rename_file(source: &std::path::Path, destination: &std::path::Path) -> Result<(), String> {
