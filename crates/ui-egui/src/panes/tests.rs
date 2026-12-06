@@ -388,10 +388,10 @@ mod comment_wrapping {
         assert!(lines.iter().all(|line| in_sight(field, *line)), "every line of it is in sight: {field:?} {lines:?}");
     }
 
-    /// Enter starts a new line in a comment's field and writes nothing; leaving the field writes the edit, both lines,
-    /// as one undo step.
+    /// Enter starts a new line in a comment's field and writes nothing; clicking away keeps the
+    /// draft unsaved, and clicking Save writes both lines as one undo step (#7906, #8254).
     #[test]
-    fn enter_starts_a_new_line_in_a_comment_and_leaving_writes_it_once() {
+    fn enter_starts_a_new_line_in_a_comment_and_saving_writes_it_once() {
         let mut h = pane(&["Parent comment.".to_owned()]);
         let depth = h.state().session.undo_depth();
         let field = fields(&h, "Comment").first().map(|r| r.center()).expect("the comment's field");
@@ -403,9 +403,12 @@ mod comment_wrapping {
         assert_eq!(h.state().session.undo_depth(), depth, "nothing is written while the comment is typed, Enter included");
         let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
         click_at(&mut h, page);
+        assert_eq!(h.state().session.undo_depth(), depth, "leaving the field keeps the draft unsaved");
+        let save = h.get_all_by_label("Save").map(|n| n.rect()).find(|r| r.min.y > field.y).expect("the comment's Save button").center();
+        click_at(&mut h, save);
         let doc = &h.state().session.doc;
         let text = doc.comments.values().next().map(|c| doc.plain_text(wordcraft_doc::StoryRef::Part(c.part))).unwrap_or_default();
-        assert_eq!(text, "Parent comment. Edited.\nSecond line.", "leaving the field wrote both lines");
+        assert_eq!(text, "Parent comment. Edited.\nSecond line.", "saving wrote both lines");
         assert_eq!(h.state().session.undo_depth(), depth + 1, "as one undo step");
     }
 
@@ -433,6 +436,11 @@ mod comment_wrapping {
             type_text(h, " Edited.");
             let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
             click_at(h, page);
+            // Leaving the field keeps a draft; Save writes it (#8254).
+            if editable {
+                let save = h.query_all_by_role_and_label(Role::Button, "Save").map(|n| n.rect().center()).next().expect("the Save button");
+                click_at(h, save);
+            }
         };
         let resolve =
             h.query_all_by_role_and_label(Role::Button, "Resolve").map(|node| node.rect().center()).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
@@ -502,6 +510,8 @@ mod comment_wrapping {
         press_key(&mut h, egui::Key::End);
         type_text(&mut h, " Edited.");
         click_at(&mut h, page);
+        let save = h.query_all_by_role_and_label(Role::Button, "Save").map(|n| n.rect().center()).next().expect("the Save button");
+        click_at(&mut h, save);
         assert_eq!(read(&h, ids[0]), "First comment. Typed.");
         assert_eq!(read(&h, ids[1]), "Second comment. Edited.");
     }
@@ -668,4 +678,76 @@ fn right_clicking_a_style_in_styles_pane_opens_its_menu_without_applying_it() {
     h.get_by_label("Heading 1").click();
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
+}
+
+/// #8254: inserting a new comment focuses its text field immediately so typing lands there, hides
+/// Reply/Resolve until saved, and commits on Save.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn new_comment_focuses_its_field_and_saves_with_save_button() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut app =
+        crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha paragraph one.")), crate::Services::default());
+    app.run("select.text", serde_json::json!({"text": "Alpha"})).unwrap();
+    let id = app.run("review.newComment", serde_json::json!({})).unwrap()["id"].as_u64().unwrap() as u32;
+    let mut h = pane_harness(app);
+    h.run_steps(3);
+    assert!(h.query_by_label("Save").is_some(), "Save button shows on the new comment box");
+    assert!(h.query_by_label("Reply").is_none(), "Reply stays hidden until the comment is saved");
+    assert!(h.query_by_label("Resolve").is_none(), "Resolve stays hidden until the comment is saved");
+
+    // Typing immediately after New Comment goes into the focused comment box without clicking it.
+    h.event(egui::Event::Text("Review note".into()));
+    h.run_steps(2);
+    let part = h.state().session.doc.comments[&id].part;
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Part(part)), "", "draft is not saved until Save");
+
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Part(part)), "Review note");
+    assert!(h.query_by_label("Reply").is_some(), "Reply appears once the comment is saved");
+    assert!(h.query_by_label("Resolve").is_some(), "Resolve appears once the comment is saved");
+}
+
+/// #8254: cancelling a brand-new empty comment discards the draft and removes the empty comment.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn cancelling_a_new_empty_comment_removes_it() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut app =
+        crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha paragraph one.")), crate::Services::default());
+    app.run("select.text", serde_json::json!({"text": "Alpha"})).unwrap();
+    app.run("review.newComment", serde_json::json!({})).unwrap();
+    let mut h = pane_harness(app);
+    h.run_steps(3);
+    h.event(egui::Event::Text("Discarded note".into()));
+    h.run_steps(2);
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(h.state().session.doc.comments.is_empty(), "cancelling an unsaved new comment deletes it");
+}
+
+/// #8254: cancelling an edit on an existing (non-new) comment with empty saved text discards only
+/// the draft and keeps the comment.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn cancelling_edit_on_existing_empty_comment_keeps_it() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha.")), crate::Services::default());
+    app.run("select.text", serde_json::json!({"text": "Alpha"})).unwrap();
+    // Scripted/existing comment with empty text (not tracked in `new_comments`).
+    app.session.run("review.newComment", &serde_json::json!({"text": ""})).unwrap();
+    app.session.view.comments_pane = true;
+    let mut h = pane_harness(app);
+    h.run_steps(3);
+    h.get_by_label("Comment").click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("Temporary edit".into()));
+    h.run_steps(2);
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.doc.comments.len(), 1, "existing comment is preserved on Cancel");
 }
