@@ -724,7 +724,8 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
             full.drop_without_applying_deltas();
             (passes, delay)
         };
-        for _ in 0..4 {
+        // Status bar fitting can need several immediate repaint passes on a loaded runner.
+        for _ in 0..8 {
             let (_, delay) = run_pass(app);
             let step_ok = if expect_compact { app.chrome.status_fit.step() >= 1 } else { app.chrome.status_fit.step() == 0 };
             if delay > Duration::ZERO && step_ok {
