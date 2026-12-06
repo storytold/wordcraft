@@ -40,7 +40,7 @@ pub struct CsvLimits {
 /// The limits are kept while the list is read, not after it: a record wider than
 /// `limits.fields`, a list of more than `limits.cells` cells, or more than `limits.text` bytes
 /// of cell text is refused, rather than built and then cut.
-fn parse_csv_limited(text: &str, limits: &CsvLimits) -> Result<Vec<Vec<String>>, CmdError> {
+pub fn parse_csv(text: &str, limits: &CsvLimits) -> Result<Vec<Vec<String>>, CmdError> {
     let sep = csv_separator(text);
     let mut rows = Vec::new();
     let mut row = Vec::new();
@@ -125,15 +125,17 @@ fn text_size(bytes: usize) -> String {
 /// Most records and fields a recipient list keeps.
 const MAX_RECORDS: usize = 100_000;
 
-const MAX_FIELDS: usize = 1_000;
-const MAX_CELLS: usize = 2_000_000;
-const MAX_TEXT_BYTES: usize = 64 << 20;
-const RECIPIENT_LIMITS: CsvLimits = CsvLimits { fields: MAX_FIELDS, cells: MAX_CELLS, text: MAX_TEXT_BYTES };
+pub const MAX_FIELDS: usize = 1_000;
 
-/// Refuse excessive CSV input instead of returning a silently truncated list.
-pub fn parse_csv(text: &str) -> Result<Vec<Vec<String>>, CmdError> {
-    parse_csv_limited(text, &RECIPIENT_LIMITS)
-}
+/// Most cells a recipient list keeps: its records times its fields. A recipient list pads every
+/// record to the header's width, so this is what a list costs, not how many values it says.
+pub const MAX_CELLS: usize = 2_000_000;
+
+/// Most bytes of cell text a recipient list keeps. The table path keeps the same budget.
+pub const MAX_TEXT_BYTES: usize = 64 << 20;
+
+/// The limits a recipient list keeps.
+pub const RECIPIENT_LIMITS: CsvLimits = CsvLimits { fields: MAX_FIELDS, cells: MAX_CELLS, text: MAX_TEXT_BYTES };
 
 // A sparse list is padded and cloned: charge its normalized shape BEFORE allocating it.
 fn check_shape(records: usize, fields: usize, max_cells: usize) -> Result<(), CmdError> {
@@ -253,7 +255,7 @@ fn recipient_csv(text: &str, headers: bool) -> Result<Vec<Vec<String>>, CmdError
         .split_inclusive(['\n', '\r'])
         .take_while(|line| headers && line.trim().is_empty())
         .fold(0_usize, |bytes, line| bytes.saturating_add(line.len()));
-    parse_csv(text.get(prefix..).unwrap_or_default())
+    parse_csv(text.get(prefix..).unwrap_or_default(), &RECIPIENT_LIMITS)
 }
 
 pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
@@ -307,7 +309,7 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
                         }
                         Pick::Index(0)
                     }
-                    Some(_) => return Err(CmdError::Params("`sheet` must be a sheet name or number".into())),
+                    Some(_) => return Err(CmdError::Params("`sheet` must be a sheet name or positive integer (1 = the first sheet)".into())),
                 };
                 let (names, rows) = read_rows(&bytes, pick).map_err(CmdError::Failed)?;
                 let chosen = match pick {
@@ -403,7 +405,7 @@ mod budget_tests {
     #[test]
     fn sparse_rows_are_charged_at_their_padded_width() {
         let limits = CsvLimits { fields: 3, cells: 8, text: 100 };
-        assert!(parse_csv_limited("a,b,c\nx\nx\n", &limits).is_err());
+        assert!(parse_csv("a,b,c\nx\nx\n", &limits).is_err());
         assert!(check_shape(3, 3, 8).is_err());
         assert!(check_shape(2, 3, 6).is_ok());
         assert!(check_shape(usize::MAX, usize::MAX, usize::MAX).is_err());
@@ -411,11 +413,11 @@ mod budget_tests {
     #[test]
     fn width_text_and_record_limits_refuse_instead_of_truncating() {
         let limits = CsvLimits { fields: 2, cells: 20, text: 4 };
-        assert!(parse_csv_limited("a,b,c", &limits).is_err());
-        assert!(parse_csv_limited("abcde", &limits).is_err());
-        assert!(parse_csv_limited("a\nb\n", &limits).is_ok());
-        assert_eq!(parse_csv_limited("a\nb", &limits).unwrap(), parse_csv_limited("a\nb\n", &limits).unwrap());
-        assert!(parse_csv(&"x\n".repeat(MAX_RECORDS + 2)).is_err());
+        assert!(parse_csv("a,b,c", &limits).is_err());
+        assert!(parse_csv("abcde", &limits).is_err());
+        assert!(parse_csv("a\nb\n", &limits).is_ok());
+        assert_eq!(parse_csv("a\nb", &limits).unwrap(), parse_csv("a\nb\n", &limits).unwrap());
+        assert!(parse_csv(&"x\n".repeat(MAX_RECORDS + 2), &RECIPIENT_LIMITS).is_err());
     }
     #[test]
     fn completing_a_record_respects_the_list_capacity() {
@@ -457,6 +459,6 @@ mod budget_tests {
         assert_eq!(csv_separator("A;B\tC\n1;2\t3"), '\t');
         assert_eq!(csv_separator("\n\"A,\nB\";C\nx;y"), ';');
         let limits = CsvLimits { fields: 2, cells: 8, text: 4 };
-        assert!(parse_csv_limited(&"x".repeat(100_000), &limits).is_err());
+        assert!(parse_csv(&"x".repeat(100_000), &limits).is_err());
     }
 }

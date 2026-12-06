@@ -193,7 +193,14 @@ pub fn strict_report(
 /// The PDF export's options for `opts`: the one place they are built, shared by the export and
 /// its strict check.
 pub(crate) fn pdf_options(opts: &ExportOptions) -> wordcraft_pdf::PdfOptions {
-    wordcraft_pdf::PdfOptions { include_markup: opts.markup, comments: opts.markup && opts.comments, numeral: opts.numeral, ..Default::default() }
+    wordcraft_pdf::PdfOptions {
+        include_markup: opts.markup,
+        comments: opts.markup && opts.comments,
+        numeral: opts.numeral,
+        revisions: opts.revisions.clone(),
+        bookmark_error: crate::locale::bookmark_error(),
+        ..Default::default()
+    }
 }
 
 /// What a page image shows: the display options `file.exportPng` renders with.
@@ -204,10 +211,15 @@ pub(crate) fn png_display() -> DisplayOptions {
     opts.display
 }
 
+/// The document's PDF output layout, shared by strict checks and font notices.
+pub(crate) fn pdf_layout(doc: &Document, pdf: &wordcraft_pdf::PdfOptions) -> DocLayout {
+    wordcraft_layout::layout(doc, &mut LayoutCache::new(), &pdf.layout_options())
+}
+
 /// The strict report of a PDF export of `doc`: every page, laid out as the export lays it out.
 pub(crate) fn pdf_report(doc: &Document, opts: &ExportOptions) -> StrictReport {
     let pdf = pdf_options(opts);
-    let lay = wordcraft_layout::layout(doc, &mut LayoutCache::new(), &pdf.layout_options());
+    let lay = pdf_layout(doc, &pdf);
     strict_report(doc, &lay, &pdf.display_options(), None, StrictOutput::Pdf)
 }
 
@@ -218,7 +230,7 @@ pub(crate) fn export_pdf(doc: &Document, opts: &ExportOptions) -> Result<Vec<u8>
     if !opts.strict {
         return wordcraft_pdf::export(doc, &pdf).map_err(|e| e.to_string());
     }
-    let lay = wordcraft_layout::layout(doc, &mut LayoutCache::new(), &pdf.layout_options());
+    let lay = pdf_layout(doc, &pdf);
     let report = strict_report(doc, &lay, &pdf.display_options(), None, StrictOutput::Pdf);
     if !report.passed() {
         return Err(report.refusal());
