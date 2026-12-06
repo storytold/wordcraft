@@ -1651,7 +1651,13 @@ impl Document {
             }
         }
         budget.active.pop();
-        let id = self.try_add_part(PartKind::TextBox, blocks).ok()?;
+        let id = match self.try_add_part(PartKind::TextBox, blocks) {
+            Ok(id) => id,
+            Err(e) => {
+                log::warn!("adopt_text_boxes: cannot add a part: {e}");
+                return None;
+            }
+        };
         if let Some(p) = self.parts.get_mut(&id) {
             p.body = body;
         }
