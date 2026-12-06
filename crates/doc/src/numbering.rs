@@ -341,8 +341,8 @@ impl Numbering {
 pub struct Counters {
     /// Per abstract list: current value per level.
     state: HashMap<u32, [u32; 9]>,
-    /// Which levels of which nums have started: a num's start override for a level applies
-    /// once, when that level of that num is first used (ECMA-376 Part 1, 17.9.27 startOverride).
+    /// Which levels of which nums have started: a num's start override for a level applies on
+    /// first use and again at each restart by that list (ECMA-376 Part 1, 17.9.27 startOverride).
     seen: HashMap<(u32, u8), bool>,
     /// Per abstract list: whether each level has counted yet (a value of 0 can be a real count when a
     /// level starts at 0).
