@@ -7740,6 +7740,21 @@ fn a_tight_outline_is_worked_out_at_the_size_the_object_is_drawn() {
     assert_eq!(drawn, outline(&shape(300.0, 100.0), (300.0, 100.0)), "the outline of the shape at the size it is drawn");
     assert_ne!(drawn, outline(&shape(50.0, 100.0), (50.0, 100.0)), "not at its own size");
 }
+
+/// #6770 review: a group's members fill it however far its share of the page sizes it, past the
+/// 4000 pt an object's own size stops at.
+#[test]
+fn a_groups_members_fill_it_past_4000_pt() {
+    use wordcraft_doc::para::{GroupChild, RelSize, SizeFrom};
+    let mut d = Document::from_text("One");
+    let float = wordcraft_doc::para::Float { rel_h: Some(RelSize { from: SizeFrom::Page, pct: 600_000 }), ..page_float(0.0, 0.0) };
+    let member = GroupChild { x: 0.0, y: 0.0, obj: rect_shape(100.0, 100.0, Default::default()) };
+    let g = InlineObject::Group { w: 100.0, h: 100.0, float, ch_w: 100.0, ch_h: 100.0, children: vec![member], canvas: None };
+    d.insert_object(&Pos::body(0, 3), g, &Default::default()).unwrap();
+    let want = d.last_section.page_h * 6.0;
+    let r = shapes(&lay(&d).pages[0].items)[0];
+    assert!((r.h - want).abs() < 0.5, "{r:?}, not {want} high");
+}
 #[test]
 fn text_boxes_show_in_headers_footers_cells_and_notes() {
     crate::test_fonts();

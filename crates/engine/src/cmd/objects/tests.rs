@@ -2484,3 +2484,32 @@ fn a_share_of_the_page_stays_with_its_object() {
     let (x0, x1) = rects.iter().fold((f32::MAX, f32::MIN), |(a, b), r| (a.min(r[0]), b.max(r[0] + r[2])));
     assert!((x0 - shown[0]).abs() < 0.5 && (x1 - (shown[0] + shown[2])).abs() < 0.5, "{rects:?} in {shown:?}");
 }
+
+/// #6770 review: a group in line with text is drawn at its own size whatever share it holds, so
+/// ungrouping it leaves its members the sizes it showed them at, not the share's.
+#[test]
+fn an_inline_group_with_a_share_ungroups_at_its_own_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom, Wrap};
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.wrap = Wrap::Inline;
+            f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let sizes: Vec<(f32, f32)> = all_objects(&s).iter().filter_map(|(_, o)| o.frame().map(|(w, h, _)| (w, h))).collect();
+    let has = |w: f32, h: f32| sizes.iter().any(|&(x, y)| (x - w).abs() < 0.5 && (y - h).abs() < 0.5);
+    assert!(sizes.len() == 2 && has(100.0, 50.0) && has(60.0, 40.0), "{sizes:?}");
+}

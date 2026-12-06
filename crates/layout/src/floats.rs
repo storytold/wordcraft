@@ -61,10 +61,8 @@ pub(crate) fn floating(o: &InlineObject) -> Option<(f32, f32, &Float)> {
 /// frame (table cells, text boxes, notes) positions relative to the page or margins fall back
 /// to the box itself.
 pub(crate) fn float_rect(frame: Option<PageFrame>, col: (f32, f32), y0: f32, w: f32, h: f32, float: &Float) -> Rect {
-    // Thinner than a point stays thin (a 0.25 pt rule, a flat line): Word keeps the size.
-    let (w, h) = (wordcraft_geom::finite(w).clamp(0.0, 4000.0), wordcraft_geom::finite(h).clamp(0.0, 4000.0));
-    // On a page, a share of the page or a margin sizes it instead (#6770), past 4000 pt too.
-    let (w, h) = frame.as_ref().map_or((w, h), |f| relative_size(f, float, w, h));
+    // The size it is drawn at ([`drawn_size`]), a share of the page or a margin already applied.
+    let (w, h) = (wordcraft_geom::finite(w).clamp(0.0, MAX_SHARE), wordcraft_geom::finite(h).clamp(0.0, MAX_SHARE));
     // Each axis: the reference area's start and extent, in page coordinates. Across, as laid out
     // before an even page is mirrored (less the shift it then gets).
     let page_x = |f: &PageFrame| {
@@ -143,16 +141,20 @@ pub(crate) fn relative_size(f: &PageFrame, float: &Float, w: f32, h: f32) -> (f3
     (w, h)
 }
 
-/// Longest side a share of the page or a margin gives an object, points: ten times the largest
-/// page Word makes (22 inches), the most a share reaches (1000 %, as Word reads it).
-pub(crate) const MAX_SHARE: f32 = 15_840.0;
+/// Longest side a share of the page or a margin gives an object ([`wordcraft_doc::para::MAX_SHARE_LEN`]).
+pub(crate) const MAX_SHARE: f32 = wordcraft_doc::para::MAX_SHARE_LEN;
 
 /// The size floating object `o`, `w` by `h` and placed as `float`, is drawn at on the page
-/// `frame`: its share of the page or a margin ([`relative_size`]), then for a text box that
-/// resizes to fit its text, as tall as its text is at that width.
+/// `frame` ([`float_rect`] places it at that size): its own, up to 4000 pt, or its share of the
+/// page or a margin ([`relative_size`]); then for a text box that resizes to fit its text, as tall
+/// as its text is at that width, its share of a height notwithstanding (Word for Windows: five
+/// lines 120.95 pt high where half the margin is 346.9 pt).
 pub(crate) fn drawn_size(ctx: &mut Ctx, frame: Option<&PageFrame>, o: &InlineObject, w: f32, h: f32, float: &Float) -> (f32, f32) {
-    let (w, h) = frame.map_or((w, h), |f| relative_size(f, float, w, h));
-    (w, ctx.float_height(o, w, h))
+    // Thinner than a point stays thin (a 0.25 pt rule, a flat line): Word keeps the size.
+    let own = |v: f32| wordcraft_geom::finite(v).clamp(0.0, 4000.0);
+    let (w, h) = frame.map_or((own(w), own(h)), |f| relative_size(f, float, own(w), own(h)));
+    let fitted = ctx.float_height(o, w, h);
+    (w, if fitted == h { h } else { own(fitted) })
 }
 
 /// Where an object of `size` starts on one axis of `area` (start, extent): at `offset` from the

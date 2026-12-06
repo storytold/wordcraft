@@ -152,7 +152,9 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
         return Err(CmdError::Disabled(INK_GROUP.into()));
     }
     // Its offsets, explicit: the members are placed from the same anchor.
-    let pos = if float.wrap == Wrap::Inline {
+    // In line with text it is drawn at its own size, whatever share it holds.
+    let was_inline = float.wrap == Wrap::Inline;
+    let pos = if was_inline {
         if pos.path.depth() > 0 || !movable_story(s, pos.story) {
             return Err(CmdError::Disabled("only groups in the body text, headers and footers can be ungrouped in line with text".into()));
         }
@@ -164,9 +166,11 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
     };
     let obj = s.doc.para_at(&pos).and_then(|p| p.object_at(pos.off)).cloned().ok_or_else(|| CmdError::Failed("object vanished".into()))?;
     let Some((w, h, float)) = obj.frame() else { return Err(CmdError::Failed("object vanished".into())) };
-    // A group sized as a share of the page or a margin shows its members at the size it is drawn
-    // at; they take their places and sizes there, not the share (each would be all of it).
-    let (w, h) = match (float.rel_w.is_some() || float.rel_h.is_some()).then(|| s.layout().object(&pos, s.page_hint)).flatten() {
+    // A floating group sized as a share of the page or a margin shows its members at the size it
+    // is drawn at; they take their places and sizes there, not the share (each would be all of it).
+    // One that was in line with text was drawn at its own size.
+    let shared = !was_inline && (float.rel_w.is_some() || float.rel_h.is_some());
+    let (w, h) = match shared.then(|| s.layout().object(&pos, s.page_hint)).flatten() {
         Some(hit) => (hit.rect.w, hit.rect.h),
         None => (w, h),
     };
