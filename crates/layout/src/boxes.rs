@@ -359,7 +359,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         // These objects do not reflow the legacy header's own text in Word.
                         legacy_reach.extend(legacy_reach_of(float, r));
                     } else {
-                        let outline = ctx.wrap_outline(o);
+                        let outline = ctx.wrap_outline(o, (r.w, r.h));
                         excl.extend(wrap_area(r, float, outline.as_deref().map(Vec::as_slice)));
                     }
                     floats.insert(oi, AnchoredFloat::new(r));

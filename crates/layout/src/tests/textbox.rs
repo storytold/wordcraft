@@ -125,6 +125,29 @@ fn linked_boxes_continue_the_text() {
     assert_eq!(Some(total), all);
 }
 
+/// #6770: a linked box sized as a share of the page or a margin takes its share of the chain's
+/// text at the size it is drawn, as a box drawn that size by its own width does.
+#[test]
+fn a_linked_box_sized_by_a_share_splits_the_text_at_its_drawn_size() {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past the first little box. ".repeat(12);
+    let chain = |rel: bool| {
+        let mut d = Document::from_text("one\ntwo");
+        let w = if rel { 72.0 } else { d.last_section.text_width() };
+        let rel_w = rel.then_some(RelSize { from: SizeFrom::Margin, pct: 100_000 });
+        let a = text_box_with(&mut d, 0, &text, w, 60.0, TextBody::default(), Float { rel_w, ..super::page_float(72.0, 72.0) });
+        let b = text_box_with(&mut d, 1, "", 144.0, 400.0, TextBody::default(), super::page_float(72.0, 300.0));
+        d.parts.get_mut(&a).unwrap().body.next = Some(b);
+        let l = lay(&d);
+        // The lines both boxes show: fewer when the first box takes more of the text.
+        (frame_of(&l, a).w, lines(&l, a).iter().map(|(.., l0, l1)| l1 - l0).sum::<usize>())
+    };
+    let (drawn_w, drawn) = chain(true);
+    let (own_w, own) = chain(false);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at");
+}
 #[test]
 fn hostile_link_chains_stay_bounded() {
     crate::test_fonts();
