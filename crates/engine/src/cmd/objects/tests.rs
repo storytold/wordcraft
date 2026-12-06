@@ -2513,3 +2513,38 @@ fn an_inline_group_with_a_share_ungroups_at_its_own_size() {
     let has = |w: f32, h: f32| sizes.iter().any(|&(x, y)| (x - w).abs() < 0.5 && (y - h).abs() < 0.5);
     assert!(sizes.len() == 2 && has(100.0, 50.0) && has(60.0, 40.0), "{sizes:?}");
 }
+
+/// #9830 review: ungrouping a group its share of the page draws past 4000 pt leaves a member that
+/// tall its size, as its part of that share; the 4000 pt an object's own size stops at would
+/// shrink it.
+#[test]
+fn an_ungrouped_member_past_4000_pt_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    let page_h = s.doc.last_section.page_h;
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_h = Some(RelSize { from: SizeFrom::Page, pct: 1_000_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (gpos, _) = selected(&s).unwrap();
+    let group_h = rect_of(&mut s, &gpos)[3];
+    assert!((group_h - page_h * 10.0).abs() < 0.5, "{group_h}");
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let mut heights: Vec<f32> = all_objects(&s).iter().map(|(p, _)| rect_of(&mut s, p)[3]).collect();
+    heights.sort_by(f32::total_cmp);
+    // The group was 90 pt tall: the rectangle 50 of them (past 4000 pt now), the ellipse 40.
+    let want = [group_h * 40.0 / 90.0, group_h * 50.0 / 90.0];
+    assert!(heights.len() == 2 && heights.iter().zip(want).all(|(h, w)| (h - w).abs() < 1.0), "{heights:?}, not {want:?}");
+}

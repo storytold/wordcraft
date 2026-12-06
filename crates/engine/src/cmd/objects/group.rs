@@ -174,7 +174,17 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
         Some(hit) => (hit.rect.w, hit.rect.h),
         None => (w, h),
     };
+    let group_share = (float.rel_w, float.rel_h);
     let float = Float { rel_w: None, rel_h: None, ..float.clone() };
+    // A member drawn past the 4000 pt an object's own size stops at keeps the size it showed as
+    // its part of the group's share of the page or margin (the group's share times its part of
+    // the group); a smaller one takes its size outright.
+    let part = |share: Option<wordcraft_doc::para::RelSize>, member: f32, group: f32| {
+        share.filter(|_| shared && member > MAX_OFFSET && group > 0.0).map(|r| wordcraft_doc::para::RelSize {
+            pct: (f64::from(r.pct) * f64::from(member) / f64::from(group)).round().clamp(1.0, f64::from(u32::MAX)) as u32,
+            ..r
+        })
+    };
     // Each member where the group shows it: the group's turn moves its centre about the group's
     // centre and adds to its own turn.
     let members: Vec<InlineObject> = shown_members(&obj, [0.0, 0.0, w, h])
@@ -190,6 +200,7 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
                 let alt = std::mem::take(&mut f.alt);
                 *f = Float { x: (float.x + x).clamp(-MAX_OFFSET, MAX_OFFSET), y: (float.y + y).clamp(-MAX_OFFSET, MAX_OFFSET), alt, ..float.clone() };
                 f.set_spin(spin);
+                (f.rel_w, f.rel_h) = (part(group_share.0, mw, w), part(group_share.1, mh, h));
             }
             c
         })
