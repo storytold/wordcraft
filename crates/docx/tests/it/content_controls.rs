@@ -1075,3 +1075,35 @@ fn mc_run_child_branch_with_wrapped_text_recovers_inner_run() {
     let off_x = para.text.find('X').expect("X");
     assert_eq!(para.props_of_char(off_x).bold, Some(true), "X must inherit outer bold");
 }
+
+/// Inherited run properties descend through `<w:hyperlink>` (respecting hyperlink namespace scope)
+/// so unformatted hyperlink runs inherit outer formatting while runs with explicit `<w:rPr>` keep
+/// their own formatting.
+#[test]
+fn inherited_run_props_descend_through_hyperlinks_without_overriding_explicit_rpr() {
+    let w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    let body = format!(
+        r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t><w:p><w:r><w:t>A</w:t></w:r><q:hyperlink xmlns:w="urn:shadow" xmlns:q="{w_ns}"><q:r><q:t>B</q:t></q:r><q:r><q:rPr><q:i/></q:rPr><q:t>C</q:t></q:r></q:hyperlink></w:p></w:t></w:r></w:p>"#
+    );
+    let d = read(&package(&body)).expect("lifted paragraph with hyperlink must read");
+    assert_eq!(d.plain_text(StoryRef::Body), "ABC");
+    let para = d.body[0].as_para().expect("para");
+    let off_a = para.text.find('A').expect("A");
+    let off_b = para.text.find('B').expect("B");
+    let off_c = para.text.find('C').expect("C");
+    assert_eq!(para.props_of_char(off_a).bold, Some(true), "direct run A inherits bold");
+    assert_eq!(para.props_of_char(off_b).bold, Some(true), "unformatted hyperlink run B inherits bold even when hyperlink shadows w:");
+    assert_eq!(para.props_of_char(off_c).italic, Some(true), "explicitly italic hyperlink run C keeps italic");
+    assert_ne!(para.props_of_char(off_c).bold, Some(true), "explicitly formatted hyperlink run C must not be overridden by outer bold");
+
+    // Inline `<w:hyperlink>` directly inside `<w:t>` also propagates outer bold to unformatted runs only.
+    let inline_body = r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t><w:hyperlink><w:r><w:t>D</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>E</w:t></w:r></w:hyperlink></w:t></w:r></w:p>"#;
+    let d_inline = read(&package(inline_body)).expect("inline hyperlink must read");
+    assert_eq!(d_inline.plain_text(StoryRef::Body), "DE");
+    let p_inline = d_inline.body[0].as_para().expect("inline para");
+    let off_d = p_inline.text.find('D').expect("D");
+    let off_e = p_inline.text.find('E').expect("E");
+    assert_eq!(p_inline.props_of_char(off_d).bold, Some(true));
+    assert_eq!(p_inline.props_of_char(off_e).italic, Some(true));
+    assert_ne!(p_inline.props_of_char(off_e).bold, Some(true));
+}

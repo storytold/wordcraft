@@ -2593,6 +2593,19 @@ fn inherit_run_props_at_depth(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx
         ctx.ns.pop();
         return;
     }
+    if ctx.ns.w_local_el(el) == Some("hyperlink") {
+        ctx.ns.push(el);
+        for child in &mut el.children {
+            if ctx.budget.exhausted {
+                break;
+            }
+            if let Node::El(c) = child {
+                inherit_run_props_at_depth(c, rtpl, ctx, shadow_start, depth + 1);
+            }
+        }
+        ctx.ns.pop();
+        return;
+    }
     if ctx.ns.w_local_el(el) != Some("r") {
         return;
     }
