@@ -186,15 +186,33 @@ fn passwd_full_name() -> Option<String> {
     }
 }
 
-/// The full name in the entry of a `passwd` file (`name:password:UID:GID:GECOS:home:shell` lines)
-/// whose uid field reads exactly `uid`, as the system's own lookup reads it. The name is the
-/// GECOS field up to its first comma (the rest is office and phone numbers), with `&` standing for
-/// the entry's name capitalised, a BSD convention. `None` without an entry, with a full name that
-/// has nothing any cleaning could keep (empty, blanks, control characters), or with a *name* that
-/// isn't UTF-8: the office and phone fields behind the first comma are never read, so a Latin-1 in
-/// one of them keeps nothing.
+/// The index of the GECOS field in a `/etc/passwd` line we read here: field 4, on every platform.
+/// `/etc/passwd` is the seven-field `name:password:uid:gid:GECOS:home:shell` file everywhere. On
+/// the BSDs the ten-field `name:password:uid:gid:class:change:expire:GECOS:home:shell` layout
+/// belongs to `/etc/master.passwd`, read only by root; `pwd_mkdb(8)` generates the publicly readable
+/// `/etc/passwd` from it with the class, change and expire fields *removed* (freebsd passwd(5),
+/// openbsd passwd(5)). So field 4 is the name in the file we read on every platform: this file has
+/// only seven fields, so an index-7 read would reach no field at all and the name would be missed.
+/// Kept as a named constant so the layout this function reads is stated once and pinned by a test.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_arch = "wasm32"))))]
+const GECOS_FIELD: usize = 4;
+
+/// The full name in the entry of a `/etc/passwd` file whose uid field reads exactly `uid`, as the
+/// system's own lookup reads it, taking the GECOS field at [`GECOS_FIELD`]. The name is the GECOS
+/// field up to its first comma (the rest is office and phone numbers), with `&` standing for the
+/// entry's name capitalised. `None` without an entry, with a full name that has nothing any
+/// cleaning could keep (empty, blanks, control characters), or with a *name* that isn't UTF-8: the
+/// office and phone fields behind the first comma are never read, so a Latin-1 in one of them keeps
+/// nothing.
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_arch = "wasm32"))))]
 fn full_name(passwd: &[u8], uid: &str) -> Option<String> {
+    full_name_at(passwd, uid, GECOS_FIELD)
+}
+
+/// [`full_name`] with the GECOS index named explicitly, so a test can pin the layout this file is
+/// read with ([`GECOS_FIELD`]) against a line laid out another way.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_arch = "wasm32"))))]
+fn full_name_at(passwd: &[u8], uid: &str, gecos: usize) -> Option<String> {
     // As `getpwuid` reads the file: a line whose first character that is neither a space nor a tab is
     // `#` is a comment in the file, not an account, so it is skipped rather than matched. A
     // commented-out `#ada:x:1000:...` would otherwise answer for uid 1000 and outrank the live
@@ -211,7 +229,7 @@ fn full_name(passwd: &[u8], uid: &str) -> Option<String> {
     let account = std::str::from_utf8(entry.first()?).ok()?;
     // Only the part of GECOS before the first comma has to be UTF-8. The office and phone fields
     // behind it are never read, and a Latin-1 in one of them must not cost the person their name.
-    let gecos = entry.get(4)?;
+    let gecos = entry.get(gecos)?;
     let name = match gecos.iter().position(|&b| b == b',') {
         Some(comma) => &gecos[..comma],
         None => gecos,
@@ -291,7 +309,20 @@ fn lookup_id_dash_f() -> Option<String> {
         log::debug!("user name: id -F: {}", text.trim());
         return None;
     }
-    Some(text.trim().to_owned()).filter(|n| !n.is_empty())
+    id_full_name(&text)
+}
+
+/// The name `id -F` printed, or `None` when it named no real person. `id -F` prints the login name
+/// when the account has no real name and, when `getpwuid` finds no entry at all for the uid (a
+/// directory-service account the service does not answer for), the bare numeric uid. That number is
+/// not a name - saving it would sign the person's comments with it and, once saved, stop the next
+/// start from asking again - so output that is only ASCII digits is refused and the logon name
+/// takes its turn, as when the lookup fails. Blank output is refused for the same reason.
+#[cfg(any(target_os = "macos", test))]
+fn id_full_name(text: &str) -> Option<String> {
+    let name = text.trim();
+    let numeric_uid = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
+    (!name.is_empty() && !numeric_uid).then(|| name.to_owned())
 }
 
 /// `word` with its first letter upper case (`ada` → `Ada`).
@@ -381,6 +412,37 @@ mod tests {
         }
         assert_eq!(full_name(b"", "1000"), None, "an empty file");
         assert_eq!(full_name(b"ada:x:1000:1000:Ada Lovelace", "1000").as_deref(), Some("Ada Lovelace"), "no shell or home");
+    }
+
+    /// The `/etc/passwd` line we read is seven-field on every platform, the BSDs included:
+    /// `pwd_mkdb(8)` generates it from the ten-field `/etc/master.passwd` with the class, change and
+    /// expire fields removed, so GECOS is field 4. This is what that generated line looks like.
+    const PASSWD_BSD_GENERATED: &[u8] = b"ada:*:1000:1000:Ada Lovelace,Room 1:/home/ada:/bin/sh\n\
+        bob:*:1001:1001::/home/bob:/bin/sh\n";
+
+    #[test]
+    fn the_passwd_file_we_read_has_gecos_at_field_four_on_every_platform() {
+        // `/etc/passwd` is seven-field everywhere; the name is field 4. Not field 7 - that index
+        // only appears in `/etc/master.passwd`, which this module never reads (see `GECOS_FIELD`).
+        assert_eq!(full_name(PASSWD_BSD_GENERATED, "1000").as_deref(), Some("Ada Lovelace"));
+        assert_eq!(full_name(PASSWD_BSD_GENERATED, "1001"), None, "an empty GECOS field is no name");
+        assert_eq!(GECOS_FIELD, 4, "the file read here is the seven-field /etc/passwd, never master.passwd");
+        // A ten-field master.passwd line, if one were ever (wrongly) fed in, has the class at field
+        // 4; reading field 4 of the real /etc/passwd is still right because that file has no class.
+        let master = b"ada:*:1000:1000:default:0:0:Ada Lovelace:/home/ada:/bin/sh\n";
+        assert_eq!(full_name_at(master, "1000", 4).as_deref(), Some("default"), "the class, not the name: this is not the file we read");
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    #[test]
+    fn a_numeric_uid_from_id_is_no_name() {
+        // `id -F` prints the bare uid when `getpwuid` finds no entry; that is not a name.
+        assert_eq!(id_full_name("501"), None, "a numeric uid is not a person's name");
+        assert_eq!(id_full_name(" 501\n"), None);
+        assert_eq!(id_full_name(""), None, "nothing printed");
+        assert_eq!(id_full_name("   "), None);
+        assert_eq!(id_full_name("Jane Roe\n").as_deref(), Some("Jane Roe"), "the real name, trimmed");
+        assert_eq!(id_full_name("jroe").as_deref(), Some("jroe"), "the login name `id -F` prints without a real name");
     }
 
     #[test]
