@@ -1551,9 +1551,26 @@ fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
         .map(|it| match it {
             Placed::Fill { rect, color } => Placed::Fill { rect: shorten(rect), color: *color },
             Placed::Clip { rect, spin, items } => {
+                let orig = *rect;
                 let rect = shorten(rect);
-                // Keep the original picture geometry, including any tile that crosses the new bottom.
-                let items = items.iter().filter(|it| !matches!(it, Placed::Image { rect: image, .. } if !rect.intersects(image))).cloned().collect();
+                // A single image covering the original clip is a stretched picture (or the
+                // too-many-tiles fallback), so refit it to the shortened clip; tiles keep their
+                // original geometry and only drop any that no longer intersect.
+                let items = match items.as_slice() {
+                    [Placed::Image { rect: image, media, crop, story, path, off, spin: img_spin, fx }] if *image == orig => {
+                        vec![Placed::Image {
+                            rect,
+                            media: media.clone(),
+                            crop: *crop,
+                            story: *story,
+                            path: path.clone(),
+                            off: *off,
+                            spin: *img_spin,
+                            fx: *fx,
+                        }]
+                    }
+                    _ => items.iter().filter(|it| !matches!(it, Placed::Image { rect: image, .. } if !rect.intersects(image))).cloned().collect(),
+                };
                 Placed::Clip { rect, spin: *spin, items }
             }
             other => other.clone(),
