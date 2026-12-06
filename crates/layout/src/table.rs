@@ -741,7 +741,16 @@ pub(crate) fn merge_rows_after(t: &Table, ri: usize) -> usize {
 /// [`layout_table`], or with `RowScope::Prefix(n)` only the first `n` rows, or with
 /// `RowScope::Only(row, room)` just that row, its merged cells aligned within `room` (see
 /// [`layout_table_row_in`]).
-fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, in_cell: bool, scope: RowScope) -> TableLayout {
+fn layout_table_rows(
+    ctx: &mut Ctx,
+    story: StoryRef,
+    t: &Table,
+    path: &[u32],
+    avail: f32,
+    depth: usize,
+    in_cell: bool,
+    scope: RowScope,
+) -> TableLayout {
     let style = table_style(ctx, t);
     // Cell text formatting and looks per set of style parts, built once per table.
     let mut cell_text: Vec<(Region, CellText)> = Vec::new();
