@@ -478,6 +478,8 @@ impl Relink<'_> {
                         self.shift_change(&mut row.props.fmt_change);
                         for cell in row.cells.iter_mut() {
                             self.shift_change(&mut cell.props.fmt_change);
+                            let merge = cell.props.merge_change.take();
+                            cell.props.merge_change = merge.and_then(|m| Some(crate::props::CellMergeChange { rev: self.rev_id(m.rev)?, ..m }));
                             todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                         }
                     }
@@ -1649,7 +1651,13 @@ impl Document {
             }
         }
         budget.active.pop();
-        let id = self.try_add_part(PartKind::TextBox, blocks).ok()?;
+        let id = match self.try_add_part(PartKind::TextBox, blocks) {
+            Ok(id) => id,
+            Err(e) => {
+                log::warn!("adopt_text_boxes: cannot add a part: {e}");
+                return None;
+            }
+        };
         if let Some(p) = self.parts.get_mut(&id) {
             p.body = body;
         }

@@ -39,15 +39,21 @@ fn write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let written = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(error) = written {
-        let _ = std::fs::remove_file(&temporary);
+        if let Err(e) = std::fs::remove_file(&temporary) {
+            log::warn!("couldn't remove {}: {e}", temporary.display());
+        }
         return Err(error);
     }
     if let Err(error) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
+        if let Err(e) = std::fs::remove_file(&temporary) {
+            log::warn!("couldn't remove {}: {e}", temporary.display());
+        }
         return Err(error);
     }
-    if let Ok(directory) = File::open(directory) {
-        let _ = directory.sync_all();
+    if let Ok(directory) = File::open(directory)
+        && let Err(e) = directory.sync_all()
+    {
+        log::warn!("couldn't sync {}: {e}", path.display());
     }
     Ok(())
 }
