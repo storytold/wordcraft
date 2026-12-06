@@ -9349,7 +9349,6 @@ version = "0.20.1"
 dependencies = [
  "craft-metafile",
  "craft-proof",
- "craft-xml",
  "image",
  "js-sys",
  "kurbo",
