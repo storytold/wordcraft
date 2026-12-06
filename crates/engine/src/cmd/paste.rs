@@ -187,8 +187,16 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(r);
         }
         "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
-        "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
-        _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
+        "html" => {
+            let doc = import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?;
+            super::check_inserted_paragraphs(document_paragraphs(&doc))?;
+            adopt(s, doc)
+        }
+        _ => {
+            let doc = wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?;
+            super::check_inserted_paragraphs(document_paragraphs(&doc))?;
+            adopt(s, doc)
+        }
     };
     insert(s, frag)?;
     let mut r = sel_result(s)?;
@@ -345,7 +353,12 @@ fn clipboard_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
 pub fn paste_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
     Ok(match paste_content(s, v)? {
         Pasted::Fragment(f) => f,
-        Pasted::Text(t) => Fragment::from_text(&t),
+        Pasted::Text(t) => {
+            // The text becomes a paragraph per line: refused before the fragment is built, so the
+            // document keeps what it had.
+            super::check_inserted_paragraphs(t.split('\n').count())?;
+            Fragment::from_text(&t)
+        }
     })
 }
 
@@ -401,6 +414,23 @@ pub fn merge_formatting(s: &Session, frag: &mut Fragment) {
     }
 }
 
+/// The paragraphs a fragment holds: the paragraphs of its blocks and of the text boxes it
+/// carries, with a table counted as one. The limit is on the text one insertion may add: what a
+/// table's cells add is bounded by the table's own row and column limits, and pasting a table is
+/// not the case the limit is for.
+pub(super) fn fragment_paragraphs(frag: &Fragment) -> usize {
+    let body = frag.blocks.iter().filter(|b| matches!(b, Block::Para(_) | Block::Table(_))).count();
+    let boxes: usize = frag.parts.values().map(|p| p.blocks.iter().filter(|b| matches!(b.as_ref(), Block::Para(_) | Block::Table(_))).count()).sum();
+    body + boxes
+}
+
+/// The paragraphs a document holds for the paragraph limit: its paragraphs, with a table counted
+/// as one (as in [`fragment_paragraphs`]).
+fn document_paragraphs(doc: &Document) -> usize {
+    doc.body.iter().filter(|b| matches!(b.as_ref(), Block::Para(_) | Block::Table(_))).count()
+}
+
+/// Replace the selection with `frag`, marking it as an insertion under Track Changes.
 /// The formatting a pasted run's emphasis is judged by: its own, over its character style
 /// chain's. Word keeps the bold, italic, underline and strikethrough a character style gives the
 /// source, as direct formatting, but not a paragraph style's (measured in Word for Windows), so
@@ -433,6 +463,9 @@ fn shown(latin: Option<bool>, complex: Option<bool>, run: &wordcraft_doc::CharPr
 /// Word's Paste does it (rows inserted or cells overwritten, #6739; see [`super::paste_cells`]);
 /// anything else is [`insert_as_is`].
 pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    // A fragment carries its paragraphs, so it is held to the same limit as the text routes:
+    // refused before the selection is deleted and before anything is put into the document.
+    super::check_inserted_paragraphs(fragment_paragraphs(&frag))?;
     if super::paste_cells::paste_cells(s, &frag)? {
         return Ok(());
     }
@@ -442,6 +475,9 @@ pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
 pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
+    // A fragment carries its paragraphs, so it is held to the same limit as the text routes:
+    // refused before the selection is deleted and before anything is put into the document.
+    super::check_inserted_paragraphs(fragment_paragraphs(&frag))?;
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
