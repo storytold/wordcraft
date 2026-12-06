@@ -595,10 +595,9 @@ fn decode_flat_binary_data(raw: &[u8], max_decoded: u64) -> Option<Vec<u8>> {
             let ent = std::str::from_utf8(raw.get(i + 1..semi)?).ok()?;
             let code = if let Some(hex) = ent.strip_prefix("#x") {
                 u32::from_str_radix(hex, 16).ok()?
-            } else if let Some(dec) = ent.strip_prefix('#') {
-                dec.parse::<u32>().ok()?
             } else {
-                return None;
+                let dec = ent.strip_prefix('#')?;
+                dec.parse::<u32>().ok()?
             };
             let ch = char::from_u32(code)?;
             let mut buf = [0u8; 4];
