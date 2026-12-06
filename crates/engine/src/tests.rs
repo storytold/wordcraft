@@ -16004,6 +16004,27 @@ fn text_from_file_brings_the_files_pictures() {
     assert!(s.doc.numbering.level(listed[0], 0).is_some_and(|l| l.format == wordcraft_doc::section::NumFormat::Bullet));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn insert_object_is_one_undo_step() {
+    // Phase 1: `insert.object` used to delegate with a nested `s.run`, which is a
+    // second undo step of its own; it now calls the same handler directly.
+    let dir = scratch_dir("insert-object-undo");
+    let path = dir.join("hello.docx");
+    std::fs::write(&path, wordcraft_docx::write(&wordcraft_doc::Document::from_text("Hello")).unwrap()).unwrap();
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "before"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    let before = text(&s);
+    let depth = s.undo_depth();
+    run(&mut s, "insert.object", json!({"path": path.to_string_lossy()}));
+    assert!(text(&s).contains("Hello"), "{}", text(&s));
+    assert_eq!(s.undo_depth(), depth + 1, "one undo step for insert.object too");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn page_down_and_up_move_by_a_page_in_the_continuous_views() {
     // Web Layout, Draft and Outline are one long page: Page Down/Up move as far as they do
