@@ -1301,17 +1301,21 @@ fn status_bar_reruns_for_marks_field_codes_and_dictionary_generation_at_same_rev
 
     let hidden = wordcraft_doc::CharProps { hidden: Some(true), ..Default::default() };
     let mut doc = wordcraft_doc::Document::from_text("Visible");
-    for i in 0..80 {
+    // A short page keeps layout cheap while letting a few hidden lines or expanded fields spill onto page 2.
+    doc.last_section.page_h = 120.0;
+    doc.last_section.margin_top = 18.0;
+    doc.last_section.margin_bottom = 18.0;
+    for i in 0..8 {
         doc.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Hidden line {i}"), hidden.clone())));
     }
     let mut app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
     app.ui.language = "en".into();
-    for _ in 0..120 {
+    for _ in 0..10 {
         app.run("insert.field", json!({"instr": "AUTHOR \\* UPPER \\* MERGEFORMAT", "result": "x"})).unwrap();
     }
 
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(app_frame, app);
-    crate::test_harness::frames(&mut h, 6);
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1000.0, 400.0)).build_ui_state(app_frame, app);
+    crate::test_harness::frames(&mut h, 2);
 
     let page_button = |h: &egui_kittest::Harness<'static, WordApp>| -> String {
         h.query_all(By::new().role(Role::Button).label_contains("Page "))
@@ -1368,7 +1372,7 @@ fn status_bar_reruns_for_marks_field_codes_and_dictionary_generation_at_same_rev
 }
 
 #[test]
-fn ribbon_reruns_for_non_rev_state_and_context_menu_stays_open() {
+fn ribbon_reruns_for_non_rev_state() {
     use egui::accesskit::{Role, Toggled};
     use egui_kittest::kittest::By;
 
@@ -1377,8 +1381,8 @@ fn ribbon_reruns_for_non_rev_state_and_context_menu_stays_open() {
     app.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
     app.run("ui.tab", json!({"tab": "Table Layout"})).unwrap();
 
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(2560.0, 900.0)).build_ui_state(app_frame, app);
-    crate::test_harness::frames(&mut h, 6);
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(2000.0, 360.0)).build_ui_state(app_frame, app);
+    crate::test_harness::frames(&mut h, 2);
 
     // 1. table_tool toggles Draw Table selected state and clears on Escape at the same rev.
     let draw_toggled = |h: &egui_kittest::Harness<'static, WordApp>| -> Option<Toggled> {
@@ -1404,7 +1408,7 @@ fn ribbon_reruns_for_non_rev_state_and_context_menu_stays_open() {
 
     // 2. bib_style and doc.sources on References tab at the same rev.
     h.state_mut().run("ui.tab", json!({"tab": "References"})).unwrap();
-    crate::test_harness::frames(&mut h, 3);
+    crate::test_harness::frames(&mut h, 2);
     assert!(h.query_by_label("Style: APA").is_some(), "expected initial APA style button");
     let rb_bib = h.state().ribbon_slot_version().unwrap();
     h.state_mut().session.bib_style = "MLA".into();
@@ -1421,13 +1425,55 @@ fn ribbon_reruns_for_non_rev_state_and_context_menu_stays_open() {
     });
     assert_ne!(h.state().ribbon_slot_version(), Some(rb_src));
 
-    // 3. session.windows on View tab at the same rev (using window_ui so arrange::poll doesn't overwrite test state).
+    // 3. session.merge on Mailings tab at the same rev.
+    h.state_mut().run("ui.tab", json!({"tab": "Mailings"})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    let rb_merge = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().session.merge.rows = vec![vec!["Alice".into()], vec!["Bob".into()]];
+    h.state_mut().session.merge.record = 1;
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_merge));
+    crate::test_harness::frames(&mut h, 2);
+    let record_val = h.get_by_role_and_label(Role::SpinButton, "Record").accesskit_node().numeric_value();
+    assert_eq!(record_val, Some(2.0), "Mailings tab must rerun to show updated record number");
+
+    // 4. session.units(), canvas.link_from, ui.nav_tab, and remembered split-button colours at the same rev.
+    let rb_units = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().session.prefs.units = Some(wordcraft_geom::Unit::Centimeters);
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_units));
+
+    let rb_link = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().canvas.link_from = Some(wordcraft_doc::Pos::body(0, 0));
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_link));
+
+    let rb_nav = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().ui.nav_tab = "results".into();
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_nav));
+
+    let rb_fc = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().canvas.last_font_color = "0070C0".into();
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_fc));
+
+    let rb_sh = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().canvas.last_shading = "E97132".into();
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_sh));
+
+    let rb_hl = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().canvas.last_highlight = "cyan".into();
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_hl));
+    assert_eq!(h.state().session.rev(), rev);
+}
+
+#[test]
+fn ribbon_view_tab_and_context_menu_rerun_without_closing() {
+    use egui::accesskit::{Role, Toggled};
+
+    // 1. session.windows on View tab at the same rev (using window_ui so arrange::poll doesn't overwrite test state).
     let mut win_app = new_app();
     win_app.ui.language = "en".into();
     win_app.run("ui.tab", json!({"tab": "View"})).unwrap();
     let mut wh =
-        crate::test_harness::builder().with_size(egui::vec2(2560.0, 900.0)).build_ui_state(|ui, app: &mut WordApp| app.window_ui(ui), win_app);
-    crate::test_harness::frames(&mut wh, 4);
+        crate::test_harness::builder().with_size(egui::vec2(2000.0, 360.0)).build_ui_state(|ui, app: &mut WordApp| app.window_ui(ui), win_app);
+    crate::test_harness::frames(&mut wh, 2);
     let sync_toggled = |h: &egui_kittest::Harness<'static, WordApp>| -> Option<Toggled> {
         h.get_by_role_and_label(Role::Button, "Synchronous Scrolling").accesskit_node().toggled()
     };
@@ -1440,50 +1486,25 @@ fn ribbon_reruns_for_non_rev_state_and_context_menu_stays_open() {
     crate::test_harness::frames(&mut wh, 2);
     assert_eq!(sync_toggled(&wh), Some(Toggled::True), "View tab must rerun when session.windows changes");
 
-    // 4. session.merge on Mailings tab at the same rev.
-    h.state_mut().run("ui.tab", json!({"tab": "Mailings"})).unwrap();
-    crate::test_harness::frames(&mut h, 3);
-    let rb_merge = h.state().ribbon_slot_version().unwrap();
-    h.state_mut().session.merge.rows = vec![vec!["Alice".into()], vec!["Bob".into()]];
-    h.state_mut().session.merge.record = 1;
-    assert_ne!(h.state().ribbon_slot_version(), Some(rb_merge));
-    crate::test_harness::frames(&mut h, 2);
-    let record_val = h.get_by_role_and_label(Role::SpinButton, "Record").accesskit_node().numeric_value();
-    assert_eq!(record_val, Some(2.0), "Mailings tab must rerun to show updated record number");
+    // 2. Ribbon context menu advances ribbon_slot_version each frame (keeping MemoView's Id) and stays open across idle frames.
+    wh.state_mut().run("ui.tab", json!({"tab": "Home"})).unwrap();
+    crate::test_harness::frames(&mut wh, 2);
+    let bold_pos = wh.get_by_role_and_label(Role::Button, "Bold").rect().center();
+    click_at(&mut wh, bold_pos, egui::PointerButton::Secondary);
+    assert!(wh.query_by_label("Customize the Ribbon…").is_some(), "ribbon context menu must open");
+    assert!(wh.state().chrome.ribbon_context_menu);
+    let v_open = wh.state().ribbon_slot_version().expect("keeps MemoView mounted so Ribbon Id stays stable");
+    crate::test_harness::frames(&mut wh, 3);
+    assert!(wh.query_by_label("Customize the Ribbon…").is_some(), "ribbon context menu must stay open across idle frames");
+    assert_ne!(wh.state().ribbon_slot_version(), Some(v_open), "version advances per frame while context menu is open");
 
-    // 5. session.units(), canvas.link_from, and ui.nav_tab at the same rev.
-    let rb_units = h.state().ribbon_slot_version().unwrap();
-    h.state_mut().session.prefs.units = Some(wordcraft_geom::Unit::Centimeters);
-    assert_ne!(h.state().ribbon_slot_version(), Some(rb_units));
-
-    let rb_link = h.state().ribbon_slot_version().unwrap();
-    h.state_mut().canvas.link_from = Some(wordcraft_doc::Pos::body(0, 0));
-    assert_ne!(h.state().ribbon_slot_version(), Some(rb_link));
-
-    let rb_nav = h.state().ribbon_slot_version().unwrap();
-    h.state_mut().ui.nav_tab = "results".into();
-    assert_ne!(h.state().ribbon_slot_version(), Some(rb_nav));
-    assert_eq!(h.state().session.rev(), rev);
-
-    // 6. Ribbon context menu advances ribbon_slot_version each frame (keeping MemoView's Id) and stays open across idle frames.
-    h.state_mut().run("ui.tab", json!({"tab": "Home"})).unwrap();
-    crate::test_harness::frames(&mut h, 16);
-    let bold_pos = h.get_by_role_and_label(Role::Button, "Bold").rect().center();
-    click_at(&mut h, bold_pos, egui::PointerButton::Secondary);
-    assert!(h.query_by_label("Customize the Ribbon…").is_some(), "ribbon context menu must open");
-    assert!(h.state().chrome.ribbon_context_menu);
-    let v_open = h.state().ribbon_slot_version().expect("keeps MemoView mounted so Ribbon Id stays stable");
-    crate::test_harness::frames(&mut h, 6);
-    assert!(h.query_by_label("Customize the Ribbon…").is_some(), "ribbon context menu must stay open across idle frames");
-    assert_ne!(h.state().ribbon_slot_version(), Some(v_open), "version advances per frame while context menu is open");
-
-    h.key_press(egui::Key::Escape);
-    crate::test_harness::frames(&mut h, 3);
-    assert!(h.query_by_label("Customize the Ribbon…").is_none(), "Escape closes the ribbon context menu");
-    assert!(!h.state().chrome.ribbon_context_menu);
-    let v_closed = h.state().ribbon_slot_version().expect("ribbon memoizes again once context menu closes");
-    crate::test_harness::frames(&mut h, 2);
-    assert_eq!(h.state().ribbon_slot_version(), Some(v_closed));
+    wh.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut wh, 2);
+    assert!(wh.query_by_label("Customize the Ribbon…").is_none(), "Escape closes the ribbon context menu");
+    assert!(!wh.state().chrome.ribbon_context_menu);
+    let v_closed = wh.state().ribbon_slot_version().expect("ribbon memoizes again once context menu closes");
+    crate::test_harness::frames(&mut wh, 2);
+    assert_eq!(wh.state().ribbon_slot_version(), Some(v_closed));
 }
 
 #[test]

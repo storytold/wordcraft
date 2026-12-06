@@ -378,7 +378,7 @@ impl WordApp {
             for c in &self.session.doc.settings.theme_colors {
                 (c.0, c.1, c.2).hash(&mut h);
             }
-            let st = wordcraft_engine::cmd::format::state(&self.session);
+            let st = wordcraft_engine::cmd::format::cached_state(&self.session);
             hash_json_value(&st, &mut h);
             if let Some(p) = self.session.doc.para_at(&self.session.sel.focus) {
                 p.props.align.hash(&mut h);
@@ -414,6 +414,9 @@ impl WordApp {
         self.session.also_selected.len().hash(&mut h);
         self.session.column_mode.hash(&mut h);
         self.session.column.is_some().hash(&mut h);
+        self.canvas.last_font_color.hash(&mut h);
+        self.canvas.last_shading.hash(&mut h);
+        self.canvas.last_highlight.hash(&mut h);
         self.session.doc.settings.track_changes.hash(&mut h);
         let v = &self.session.view;
         std::mem::discriminant(&v.mode).hash(&mut h);
