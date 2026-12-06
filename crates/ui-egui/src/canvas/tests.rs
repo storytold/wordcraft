@@ -1439,10 +1439,10 @@ fn the_caret_follows_the_input_method_cursor_in_the_composition() {
     assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("にほん"));
 }
 
-/// #1169: Space and Enter count as `Response::clicked` on the focused canvas, and
-/// `request_focus` always interrupts IME. On X11 that recreates the XIM context and
-/// fcitx drops every later key. Those keys still type, and they must not set
-/// `should_interrupt_composition`.
+/// #1169: Space and Enter type on the focused canvas without requesting an explicit IME
+/// composition interrupt (`should_interrupt_composition`, e.g. via `ime_interrupt_now`). On X11
+/// an IME interrupt recreates the XIM context and fcitx drops later keys; re-requesting focus on
+/// the already-focused canvas does not change the IME owner and is not what this test guards.
 #[test]
 fn space_and_enter_on_the_canvas_do_not_interrupt_ime() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
