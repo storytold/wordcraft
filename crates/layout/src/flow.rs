@@ -322,6 +322,9 @@ struct Rooms {
     lone: Edges,
     /// The edges it starts with where it is now (`group` or `lone`).
     head: Edges,
+    /// The room below its last line should its group end there, with the page or column
+    /// ([`group_end`]): its own bottom border's, as a paragraph on its own takes.
+    end: f32,
 }
 
 impl Rooms {
@@ -330,14 +333,15 @@ impl Rooms {
         let below = joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None);
         let (group, lone) = (Edges::grouped(pl, above, below).sharing(pl), Edges::grouped(pl, false, below).sharing(pl));
         let head = if above && pb.para_end.is_some_and(|(page, col, _)| (page, col) == (pb.pages.len(), pb.col)) { group } else { lone };
-        Rooms { above, below, group, lone, head }
+        Rooms { above, below, group, lone, head, end: Edges::grouped(pl, false, false).sharing(pl).bottom }
     }
 
     /// Its edges for `pl` laid out again (moved on from a line it shared, `unjoin`), starting in
     /// its group or on its own as before.
     fn relaid(self, pl: &ParaLayout) -> Self {
         let (group, lone) = (Edges::grouped(pl, self.above, self.below).sharing(pl), Edges::grouped(pl, false, self.below).sharing(pl));
-        Rooms { group, lone, head: if self.head.joined[0] { group } else { lone }, ..self }
+        let end = Edges::grouped(pl, false, false).sharing(pl).bottom;
+        Rooms { group, lone, head: if self.head.joined[0] { group } else { lone }, end, ..self }
     }
 
     /// The room below its last line.
@@ -1217,7 +1221,9 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         let Some(first) = f.pl.lines.get(f.l0) else { break };
         let lead = if f.l0 == 0 { first.top.max(0.0) + rooms.head.top } else { 0.0 };
         let notes = para_notes(ctx.doc, p, &f.pl);
-        let mut fit = f.fit_lines(ctx, pb, &notes, (lead, rooms.bottom()));
+        // A member's last line takes the room of its group's bottom border along, as if the group
+        // ended with the page there: where that room doesn't fit, no next member's line would.
+        let mut fit = f.fit_lines(ctx, pb, &notes, (lead, rooms.end));
         let (end, widowed) = f.settled_end(ctx, pb, &fit);
         let settled = end;
         fit.l1 = end;

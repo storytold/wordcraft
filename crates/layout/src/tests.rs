@@ -8049,6 +8049,24 @@ fn picture_lines_sit_where_word_puts_them_under_at_least_and_exact_spacing() {
     }
 }
 
+/// The empty last line after a line break has leading to hang under multiple spacing only:
+/// at-least and exact spacing put its baseline a descent above its bottom, as on a text line.
+#[test]
+fn an_empty_last_line_hangs_only_under_multiple_spacing() {
+    use wordcraft_doc::props::LineSpacing;
+    for (spacing, hangs) in [(LineSpacing::Multiple(2.0), true), (LineSpacing::AtLeast(40.0), false), (LineSpacing::Exactly(40.0), false)] {
+        let mut d = Document::from_text("x");
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.line_spacing = Some(spacing);
+        p.insert_text(1, &wordcraft_doc::para::LINE_BREAK.to_string(), &Default::default()).unwrap();
+        let l = lay(&d);
+        let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+        let line = para.lines.last().unwrap();
+        assert_eq!(para.lines.len(), 2, "{spacing:?}");
+        assert_eq!(line.leading > 0.0, hangs, "{spacing:?}: {line:?}");
+    }
+}
+
 #[test]
 fn a_picture_is_as_high_as_its_whole_twips_and_fits_by_them_at_the_page_bottom() {
     // Word drops the EMUs past a whole twip: a picture 1 EMU short of a twip taller than the room
@@ -19844,6 +19862,33 @@ fn a_page_break_ends_a_border_group() {
     let one = line_tops(&l)[1];
     let rules = horizontal_rules(&l);
     assert!(rules.iter().any(|&(pg, y)| pg == 0 && (y - (one + h + 1.25)).abs() < 0.01), "{one}: {rules:?}");
+}
+
+/// A border group ending with its page takes its bottom border's room there, as a lone paragraph
+/// does: a member whose line fits but whose closing rule wouldn't goes on to the next page, its
+/// rule never in the bottom margin.
+#[test]
+fn a_border_group_ending_with_its_page_keeps_its_bottom_rule_above_the_margin() {
+    use wordcraft_doc::para_block;
+    let rule = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 12.0 });
+    let ruled = Some(Borders { top: rule, bottom: rule, ..Default::default() });
+    let doc = |before: f32| {
+        let mut filler = ruled_para("Text", None);
+        filler.props.space_before = Some(before);
+        let mut d = Document::from_text("");
+        d.body = vec![para_block(filler), para_block(ruled_para("one", ruled)), para_block(ruled_para("two", ruled))];
+        d
+    };
+    let tops = line_tops(&lay(&doc(0.0)));
+    let h = tops[2] - tops[1];
+    // "one" ends 5pt above the margin: its line fits, its 12.5pt rule wouldn't, nor would "two".
+    let l = lay(&doc(720.0 - 5.0 - tops[1] - h));
+    let rules = horizontal_rules(&l);
+    assert!(!rules.is_empty());
+    for &(page, y) in &rules {
+        let bottom = l.pages[page].body.y + l.pages[page].body.h;
+        assert!(y <= bottom + 0.01, "a rule at {y} on page {page}, below the margin at {bottom}: {rules:?}");
+    }
 }
 
 /// A group member all on the line it shares with the paragraph before, whose mark is hidden

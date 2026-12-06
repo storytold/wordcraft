@@ -806,9 +806,7 @@ fn shading_x(pl: &ParaLayout, x: f32, width: f32) -> (f32, f32) {
 
 /// The end of a border group below member `pl` (its text ending at `end`), should the next
 /// member start another page or column: the bottom rule, the sides (and the shading) reaching
-/// down to it. shortcut: the rule's room (its distance plus width, up to [`MAX_BORDER_ROOM`]) isn't
-/// reserved against the body bottom, so it may reach into the bottom margin; reserve it once a
-/// Word comparison shows Word does.
+/// down to it. The member's last line took the rule's room along on the page (`fit_lines`).
 pub(crate) fn group_end(pl: &ParaLayout, x: f32, width: f32, end: f32) -> Vec<Placed> {
     let Some(b) = pl.rp.borders else { return Vec::new() };
     let Some(t) = b.bottom.filter(Border::is_visible) else { return Vec::new() };
