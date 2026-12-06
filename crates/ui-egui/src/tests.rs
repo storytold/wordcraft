@@ -145,8 +145,11 @@ fn non_latin_names_in_the_recover_list_get_a_face() {
     let (h_latin, spy_latin) = with_copy("Synthetic draft");
     assert!(h_latin.query_by_label("Synthetic draft").is_some(), "Latin names are listed");
     assert!(!spy_latin.scripts().iter().any(|s| s == "Hani"), "Latin recovered name asks for no Hani font: {:?}", spy_latin.scripts());
-    let (h_cjk, spy_cjk) = with_copy("会议记录-草稿");
-    assert!(h_cjk.query_by_label("会议记录-草稿").is_some(), "a CJK name in Recover is listed");
+    // Include U+3400 (outside the translation catalog subsets) so an embedded Chinese interface
+    // face still asks the on-demand loader for a Hani face (#9507).
+    let cjk_name = "会议记录-草稿\u{3400}";
+    let (h_cjk, spy_cjk) = with_copy(cjk_name);
+    assert!(h_cjk.query_by_label(cjk_name).is_some(), "a CJK name in Recover is listed");
     assert!(spy_cjk.scripts().iter().any(|s| s == "Hani"), "CJK recovered name asks for a Hani font: {:?}", spy_cjk.scripts());
 }
 
