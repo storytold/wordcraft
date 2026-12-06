@@ -2834,6 +2834,54 @@ fn a_joined_line_with_a_hanging_indent_still_starts_after_the_text_before() {
     assert!(start.x >= end.x - 0.01, "after Alpha: starts at {}, Alpha ends at {}", start.x, end.x);
 }
 
+/// #3975: an empty paragraph that ends a section draws no shading and no borders, before a
+/// continuous section or a new page; one with text draws both, and so does an empty paragraph that
+/// ends no section (measured in Word for Windows).
+#[test]
+fn an_empty_paragraph_ending_a_section_draws_no_shading_or_borders() {
+    crate::test_fonts();
+    use wordcraft_doc::section::SectionStart;
+    let orange = wordcraft_doc::props::Rgb(0xFF, 0xC0, 0);
+    let border = Border { color: Some(orange), ..Border::single(3.0) };
+    for (text, ends_section, start, drawn) in [
+        ("", true, SectionStart::Continuous, false),
+        ("", true, SectionStart::NextPage, false),
+        ("CCC", true, SectionStart::Continuous, true),
+        ("", false, SectionStart::Continuous, true),
+    ] {
+        let mut d = Document::from_text(&format!("Intro\nAAA\n{text}\nBBB"));
+        let p = d.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+        p.props.shading = Some(orange);
+        p.props.borders = Some(Borders { top: Some(border), bottom: Some(border), ..Default::default() });
+        if ends_section {
+            p.section = Some(Box::default());
+        }
+        d.last_section.start = start;
+        let l = lay(&d);
+        let fills = l.pages[0].items.iter().filter(|i| matches!(i, Placed::Fill { color, .. } if *color == orange)).count();
+        let rules = l.pages[0].items.iter().filter(|i| matches!(i, Placed::Rule { border, .. } if border.color == Some(orange))).count();
+        assert_eq!((fills > 0, rules > 0), (drawn, drawn), "{text:?}, ends a section: {ends_section}, {start:?}");
+    }
+}
+
+/// #3975: a bordered paragraph before an empty one that ends a section closes the box itself, as the
+/// empty paragraph draws no borders: its bottom rule is drawn.
+#[test]
+fn a_bordered_paragraph_before_an_empty_section_ending_one_keeps_its_bottom_border() {
+    crate::test_fonts();
+    let orange = wordcraft_doc::props::Rgb(0xFF, 0xC0, 0);
+    let border = Border { color: Some(orange), ..Border::single(3.0) };
+    let mut d = Document::from_text("Intro\nAAA\n\nBBB");
+    for i in [1, 2] {
+        d.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.borders =
+            Some(Borders { top: Some(border), bottom: Some(border), ..Default::default() });
+    }
+    d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().section = Some(Box::default());
+    let l = lay(&d);
+    let rules = l.pages[0].items.iter().filter(|i| matches!(i, Placed::Rule { border, .. } if border.color == Some(orange))).count();
+    assert_eq!(rules, 2, "AAA draws its top and bottom rules");
+}
+
 #[test]
 fn a_joined_paragraphs_shading_and_borders_start_below_the_shared_line() {
     // Word (synthetic DOCX, 16.0.20625): the line a paragraph shares with the one before, whose
