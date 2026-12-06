@@ -1017,6 +1017,7 @@ fn word_cluster(kind: para::ClKind, adv: f32, break_after: bool) -> para::Cluste
         dot: false,
         kern: 0.0,
         metric_notice: 0,
+        substituted_mask: 0,
     }
 }
 
@@ -19606,6 +19607,28 @@ fn core_font_notices_read_the_lines_of_each_shared_paragraph_piece() {
     assert!(DocLayout::metric_font_notices_on(&lay.pages[..1]).is_empty());
     assert_eq!(DocLayout::metric_font_notices_on(&lay.pages[1..])[0].0, "Cambria");
     assert_eq!(DocLayout::metric_font_notices_on(&lay.pages)[0].0, "Cambria");
+}
+
+#[test]
+fn substituted_fonts_read_the_lines_of_each_shared_paragraph_piece() {
+    let lead = "Bundled line\n".repeat(16);
+    let mut p = Paragraph::with_text(&lead, CharProps { font: Some("Source Sans 3".into()), ..Default::default() });
+    p.insert_text(p.len(), "Missing font only on page two", &CharProps { font: Some("No Such Substituted Font".into()), ..Default::default() })
+        .unwrap();
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(17.0));
+    let mut d = Document::new();
+    d.last_section.page_h = 240.0;
+    d.last_section.margin_top = 24.0;
+    d.last_section.margin_bottom = 24.0;
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let lay = lay(&d);
+    assert_eq!(lay.pages.len(), 2);
+    assert!(DocLayout::substituted_fonts_on(&lay.pages[..1]).is_empty());
+    assert_eq!(
+        DocLayout::substituted_fonts_on(&lay.pages[1..]).iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(),
+        vec!["No Such Substituted Font"]
+    );
+    assert_eq!(DocLayout::substituted_fonts_on(&lay.pages).iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), vec!["No Such Substituted Font"]);
 }
 
 fn boundary_header_para() -> Paragraph {
