@@ -188,6 +188,19 @@ fn reflow_sect(first: &SectionProps, opts: &LayoutOptions) -> SectionProps {
     s
 }
 
+/// What a share of the page or a margin is of ([`crate::floats::share_base`]) on page `number` of
+/// section `si` of `doc` laid out with `opts`: in the continuous views, the page they lay out on.
+/// Ungrouping a share-sized group works its members' shares out from it (#9830).
+pub fn share_base_on(doc: &Document, (si, number): (usize, u32), opts: &LayoutOptions, from: wordcraft_doc::para::SizeFrom, across: bool) -> f32 {
+    let sections = doc.sections();
+    let default = SectionProps::default();
+    let first = sections.first().map_or(&default, |(_, s)| *s);
+    let mode = Mode::of(opts.view);
+    let reflowed = mode.reflow.then(|| reflow_sect(first, opts));
+    let sect = reflowed.as_ref().unwrap_or_else(|| sections.get(si).map_or(first, |(_, s)| *s));
+    let mirror = doc.settings.mirror_margins && !mode.reflow;
+    crate::floats::share_base(&crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number, mirror }, from, across)
+}
 fn new_page_builder<'p>(
     sect: &'p SectionProps,
     page_format: wordcraft_doc::section::NumFormat,

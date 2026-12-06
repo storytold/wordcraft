@@ -2485,6 +2485,73 @@ fn a_share_of_the_page_stays_with_its_object() {
     assert!((x0 - shown[0]).abs() < 0.5 && (x1 - (shown[0] + shown[2])).abs() < 0.5, "{rects:?} in {shown:?}");
 }
 
+/// #6770 review: a group in line with text is drawn at its own size whatever share it holds, so
+/// ungrouping it leaves its members the sizes it showed them at, not the share's.
+#[test]
+fn an_inline_group_with_a_share_ungroups_at_its_own_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom, Wrap};
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.wrap = Wrap::Inline;
+            f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let sizes: Vec<(f32, f32)> = all_objects(&s).iter().filter_map(|(_, o)| o.frame().map(|(w, h, _)| (w, h))).collect();
+    let has = |w: f32, h: f32| sizes.iter().any(|&(x, y)| (x - w).abs() < 0.5 && (y - h).abs() < 0.5);
+    assert!(sizes.len() == 2 && has(100.0, 50.0) && has(60.0, 40.0), "{sizes:?}");
+}
+
+/// #9830 review: ungrouping a group its share of the page draws past 4000 pt leaves a member that
+/// tall its size, as its share of what the group's share is of; the 4000 pt an object's own size
+/// stops at would shrink it. A share past the longest a share draws (4000 % here, as JSON import
+/// accepts) leaves the group drawn at that longest, and its members at their part of it.
+#[test]
+fn an_ungrouped_member_past_4000_pt_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    for pct in [1_000_000, 4_000_000] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+        let page_h = s.doc.last_section.page_h;
+        s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+        s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+        s.run("select.collapse", &json!({"end": true})).unwrap();
+        s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+        s.run("select.addObject", &json!({"index": 0})).unwrap();
+        s.run("arrange.group", &json!({})).unwrap();
+        super::select::with_obj(&mut s, |o| {
+            if let Some(f) = o.float_mut() {
+                f.rel_h = Some(RelSize { from: SizeFrom::Page, pct });
+            }
+        })
+        .unwrap();
+        s.touch();
+        let (gpos, _) = selected(&s).unwrap();
+        let group_h = rect_of(&mut s, &gpos)[3];
+        let drawn = (page_h * pct as f32 / 100_000.0).min(wordcraft_doc::para::MAX_SHARE_LEN);
+        assert!((group_h - drawn).abs() < 0.5, "{pct}: {group_h}");
+        s.run("arrange.ungroup", &json!({})).unwrap();
+        let mut heights: Vec<f32> = all_objects(&s).iter().map(|(p, _)| rect_of(&mut s, p)[3]).collect();
+        heights.sort_by(f32::total_cmp);
+        // The group was 90 pt tall: the rectangle 50 of them, the ellipse 40.
+        let want = [group_h * 40.0 / 90.0, group_h * 50.0 / 90.0];
+        assert!(heights.len() == 2 && heights.iter().zip(want).all(|(h, w)| (h - w).abs() < 1.0), "{pct}: {heights:?}, not {want:?}");
+    }
+}
 /// #9802: `picture.size` / `shape.size` work from the drawn size when a share applies, and clear
 /// the share of any side they set even when the new value equals the object's hidden own size.
 #[test]
@@ -2535,4 +2602,39 @@ fn size_command_uses_drawn_size_and_clears_share_even_at_own_size() {
     let resized = rect_of(&mut s, &pos);
     assert!((resized[2] - 100.0).abs() < 0.5, "{resized:?}");
     assert!((resized[3] - page_h / 2.0).abs() < 0.5, "{resized:?}");
+}
+
+/// #9830 review: in Web view a share is of the page as wide as the window, so ungrouping a
+/// share-sized group there works its members' shares out from that page: they keep their sizes.
+#[test]
+fn an_ungrouped_member_in_web_view_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    s.view.mode = wordcraft_layout::ViewMode::Web;
+    s.view.web_width = 1000.0;
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 2_000_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (gpos, _) = selected(&s).unwrap();
+    let group_w = rect_of(&mut s, &gpos)[2];
+    assert!((group_w - wordcraft_doc::para::MAX_SHARE_LEN).abs() < 0.5, "{group_w}");
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let mut widths: Vec<f32> = all_objects(&s).iter().map(|(p, _)| rect_of(&mut s, p)[2]).collect();
+    widths.sort_by(f32::total_cmp);
+    // The group was 260 pt wide: the rectangle 100 of them, the ellipse 60.
+    let want = [group_w * 60.0 / 260.0, group_w * 100.0 / 260.0];
+    assert!(widths.len() == 2 && widths.iter().zip(want).all(|(w, x)| (w - x).abs() < 1.0), "{widths:?}, not {want:?}");
 }
