@@ -1003,7 +1003,22 @@ fn a_megabyte_long_word_lays_out_quickly() {
 
 /// A cluster with the given advance and kind, for the tests that measure a word by hand.
 fn word_cluster(kind: para::ClKind, adv: f32, break_after: bool) -> para::Cluster {
-    para::Cluster { start: 0, end: 1, adv, kind, style: 0, g0: 0, g1: 1, break_after, obj_h: 0.0, obj_d: 0.0, dot: false, kern: 0.0 }
+    para::Cluster {
+        start: 0,
+        end: 1,
+        adv,
+        kind,
+        style: 0,
+        g0: 0,
+        g1: 1,
+        break_after,
+        obj_h: 0.0,
+        obj_d: 0.0,
+        dot: false,
+        kern: 0.0,
+        metric_notice: 0,
+        substituted_mask: 0,
+    }
 }
 
 /// A word that a negative advance makes narrower still fits beside a float: the width of a word
@@ -1508,32 +1523,31 @@ fn a_missing_font_is_drawn_in_its_font_table_alternate() {
     // or modern font, Calibri for a swiss one.
     #[derive(Clone, Copy)]
     enum Family {
-        Swiss,
+        Unclassified,
         Roman,
         Modern,
     }
-    let face_of = |alt: Option<&str>, family: Family| {
+    let face_of = |font: &str, alt: Option<&str>, family: Family| {
         let mut d = Document::from_text("Lanterns");
         if let Some(alt) = alt {
-            d.settings.font_alt_names = vec![("No Such Brand Font".into(), alt.into())];
+            d.settings.font_alt_names = vec![(font.into(), alt.into())];
         }
         match family {
-            Family::Roman => d.settings.roman_fonts = vec!["No Such Brand Font".into()],
-            Family::Modern => d.settings.modern_fonts = vec!["No Such Brand Font".into()],
-            Family::Swiss => {}
+            Family::Roman => d.settings.roman_fonts = vec![font.into()],
+            Family::Modern => d.settings.modern_fonts = vec![font.into()],
+            Family::Unclassified => {}
         }
         let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
-        p.runs[0].props.font = Some("No Such Brand Font".into());
+        p.runs[0].props.font = Some(font.into());
         let l = lay(&d);
         let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!("no text") };
         let first = para.clusters.first().expect("a cluster");
         para.styles[first.style as usize].face
     };
-    let face = |alt: Option<&str>, roman: bool| face_of(alt, if roman { Family::Roman } else { Family::Swiss });
+    let face = |alt: Option<&str>, roman: bool| face_of("No Such Brand Font", alt, if roman { Family::Roman } else { Family::Unclassified });
     let resolve = |f: &str| wordcraft_fonts::word::resolve(f, false, false).face;
     let (courier, times, calibri, cambria) = (resolve("Courier New"), resolve("Times New Roman"), resolve("Calibri"), resolve("Cambria"));
-    // A missing font that isn't roman is drawn in Calibri (Word for Windows 16.0.20625): here the
-    // bundled face Calibri resolves to, on Windows Calibri itself.
+    // A missing font with no recognized family is drawn in Calibri, here its bundled substitute.
     let generic = face(None, false);
     assert_eq!(generic, calibri);
     // Serif and sans faces are bundled, so these differ on any machine.
@@ -1557,9 +1571,16 @@ fn a_missing_font_is_drawn_in_its_font_table_alternate() {
     assert_eq!(face(Some("No Such Alternate, Times New Roman"), true), cambria);
     // A modern font: its installed alternate draws it, a missing alternate leaves it in Cambria,
     // and with no alternate at all it is drawn in Calibri.
-    assert_eq!(face_of(Some("Courier New"), Family::Modern), courier);
-    assert_eq!(face_of(Some("No Such Alternate"), Family::Modern), cambria);
-    assert_eq!(face_of(None, Family::Modern), generic);
+    assert_eq!(face_of("No Such Brand Font", Some("Courier New"), Family::Modern), courier);
+    assert_eq!(face_of("No Such Brand Font", Some("No Such Alternate"), Family::Modern), cambria);
+    assert_eq!(face_of("No Such Brand Font", None, Family::Modern), generic);
+    for font in ["Liberation Serif", "Georgia", "Liberation Mono", "Source Code Pro"] {
+        let fallback = resolve(font);
+        assert_ne!(fallback, generic, "{font} has a different substitute from Calibri");
+        assert_eq!(face_of(font, None, Family::Unclassified), fallback, "{font} keeps its substitute without a recorded class");
+    }
+    assert_eq!(face_of("Liberation Mono", None, Family::Modern), generic, "a recorded class still applies");
+    assert_eq!(face_of("Georgia", Some("Courier New"), Family::Unclassified), courier, "a drawable alternate still wins");
     // An alternate that names another missing font with an alternate of its own: the chain isn't
     // followed.
     let mut d = Document::from_text("Lanterns");
@@ -8626,12 +8647,12 @@ fn justified_line_with_non_left_tab_preserves_anchor_and_does_not_shrink() {
     // must keep its final edge at the stop rather than shrinking left of it.
     let right_text = "lead\tnnnn nnnn nnnn";
     let right_stop = 280.0;
-    let right_edge = 240.0;
+    let text_left = 240.0;
     let right_tabs = vec![TabStop { pos: right_stop, align: TabAlign::Right, leader: Default::default() }];
     let right_unconstrained = para(right_text, 0.0, right_tabs.clone());
     let full = right_unconstrained.last_section.text_width();
     let pl_right_unconstrained = first_pl(&right_unconstrained);
-    let pl_right = first_pl(&para(right_text, full - right_edge, right_tabs));
+    let pl_right = first_pl(&para(right_text, full - text_left, right_tabs));
     assert_eq!(pl_right.lines.len(), 1, "absorbed multiword run after right tab stays on line 0");
     assert!(
         (pl_right.x_of(0, right_text.len()).unwrap() - right_stop).abs() < 0.01,
@@ -19527,6 +19548,89 @@ fn a_list_item_that_shows_nothing_reports_no_missing_font() {
     assert!(!gone.iter().any(|(f, _)| f == "Wordcraft Gone Number Face"), "{gone:?}");
 }
 
+#[test]
+fn core_font_notices_ignore_both_general_report_caps() {
+    let make = |s: String| CharProps { font: Some(s), ..Default::default() };
+    let core = make("Cambria;WordcraftMissingCoreAlternative".into());
+    let misses = |i| make(format!("WordcraftMissingNonCore{i:04}"));
+    let cap = crate::MAX_SUBSTITUTED;
+    let mut p = Paragraph::new();
+    for n in 0..65 {
+        p.insert_text(p.len(), "x ", &misses(n)).unwrap();
+    }
+    p.insert_text(p.len(), "Core after the paragraph cap", &core).unwrap();
+
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p.clone())];
+    let pl = lay(&d);
+    assert_eq!(pl.substituted_fonts().len(), 64);
+    assert_eq!(DocLayout::metric_font_notices_on(&pl.pages)[0].0, "Cambria");
+
+    d.body = (0..=cap)
+        .map(|i| wordcraft_doc::para_block(Paragraph::with_text("x", misses(i))))
+        .chain(std::iter::once(wordcraft_doc::para_block(p)))
+        .collect();
+    let pl = lay(&d);
+    assert_eq!(pl.substituted_fonts().len(), cap);
+    assert!(pl.substituted_fonts().iter().all(|(name, _)| !name.starts_with("Cambria")));
+    let notices = DocLayout::metric_font_notices_on(&pl.pages);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].0, "Cambria");
+}
+
+#[test]
+fn core_font_notices_read_the_lines_of_each_shared_paragraph_piece() {
+    let lead = "Bundled line\n".repeat(16);
+    let mut p = Paragraph::with_text(&lead, CharProps { font: Some("Source Sans 3".into()), ..Default::default() });
+    p.insert_text(p.len(), "Cambria only on page two", &CharProps { font: Some("Cambria".into()), ..Default::default() }).unwrap();
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(17.0));
+    let mut d = Document::new();
+    d.last_section.page_h = 240.0;
+    d.last_section.margin_top = 24.0;
+    d.last_section.margin_bottom = 24.0;
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let lay = lay(&d);
+    assert_eq!(lay.pages.len(), 2);
+    let pieces: Vec<_> = lay
+        .pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .filter_map(|item| match item {
+            Placed::Lines { para, l0, l1, story: StoryRef::Body, .. } => Some((para, *l0, *l1)),
+            _ => None,
+        })
+        .collect();
+    let [(first, first_start, first_end), (later, later_start, later_end)] = pieces.as_slice() else { panic!("expected two paragraph pieces") };
+    assert!(Arc::ptr_eq(first, later));
+    assert_eq!((*first_start, *first_end), (0, *later_start));
+    assert!(first.lines[*first_end - 1].stop <= lead.len() && later.lines[*later_end - 1].stop > lead.len());
+    assert!(DocLayout::metric_font_notices_on(&lay.pages[..1]).is_empty());
+    assert_eq!(DocLayout::metric_font_notices_on(&lay.pages[1..])[0].0, "Cambria");
+    assert_eq!(DocLayout::metric_font_notices_on(&lay.pages)[0].0, "Cambria");
+}
+
+#[test]
+fn substituted_fonts_read_the_lines_of_each_shared_paragraph_piece() {
+    let lead = "Bundled line\n".repeat(16);
+    let mut p = Paragraph::with_text(&lead, CharProps { font: Some("Source Sans 3".into()), ..Default::default() });
+    p.insert_text(p.len(), "Missing font only on page two", &CharProps { font: Some("No Such Substituted Font".into()), ..Default::default() })
+        .unwrap();
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(17.0));
+    let mut d = Document::new();
+    d.last_section.page_h = 240.0;
+    d.last_section.margin_top = 24.0;
+    d.last_section.margin_bottom = 24.0;
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let lay = lay(&d);
+    assert_eq!(lay.pages.len(), 2);
+    assert!(DocLayout::substituted_fonts_on(&lay.pages[..1]).is_empty());
+    assert_eq!(
+        DocLayout::substituted_fonts_on(&lay.pages[1..]).iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(),
+        vec!["No Such Substituted Font"]
+    );
+    assert_eq!(DocLayout::substituted_fonts_on(&lay.pages).iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), vec!["No Such Substituted Font"]);
+}
+
 fn boundary_header_para() -> Paragraph {
     let mut p = Paragraph::with_text("One\nTwo\nThree\nFour\nFive", Default::default());
     p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(10.0));
@@ -19646,7 +19750,9 @@ fn header_margin_tracks_body_bottom() {
 fn header_margin_wrap_keeps_measured_header_height() {
     use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
     for wrap in [Wrap::BehindText, Wrap::Square] {
-        let mut doc = Document::from_text("Body");
+        let mut doc = Document::from_text("Body on page one\nBody on page two");
+        doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+        doc.settings.even_odd_headers = true;
         let s = &mut doc.last_section;
         s.margin_top = 20.0;
         s.margin_bottom = 20.0;
@@ -19662,18 +19768,63 @@ fn header_margin_wrap_keeps_measured_header_height() {
         hp.insert_object(0, rect_shape(pw, h, float), &Default::default()).unwrap();
         let header = doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
         doc.last_section.headers.default = Some(header);
+        doc.last_section.headers.even = Some(header);
         let footer = doc.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(boundary_header_para())]);
         doc.last_section.footers.default = Some(footer);
         let laid = lay(&doc);
-        let page = &laid.pages[0];
-        assert_eq!((page.body.y, page.body.bottom()), (86.0, ph - 86.0), "{wrap:?}: body {:?}", page.body);
-        let tops: Vec<f32> = page.header.iter().filter_map(|i| if let Placed::Lines { y, .. } = i { Some(*y) } else { None }).collect();
-        assert_eq!(tops, [36.0], "{wrap:?}: the header's lines stay where the body top was measured");
-        let expected = if wrap == Wrap::Square { ph - 20.0 - h } else { page.body.bottom() - h };
-        let rects = shapes(&page.header);
-        assert_eq!(rects.len(), 1);
-        assert!((rects[0].y - expected).abs() < 0.01, "{wrap:?}: {:?}, expected {expected}", rects[0]);
+        assert_eq!(laid.pages.len(), 2);
+        assert_eq!(laid.pages[1].hf_slot, crate::placed::HfSlot::Even);
+        for page in &laid.pages {
+            assert_eq!(page.header_story, Some(header));
+            assert_eq!((page.body.y, page.body.bottom()), (86.0, ph - 86.0), "{wrap:?}: body {:?}", page.body);
+            let tops: Vec<f32> = page.header.iter().filter_map(|i| if let Placed::Lines { y, .. } = i { Some(*y) } else { None }).collect();
+            assert_eq!(tops, [36.0], "{wrap:?}, page {}: header stays where its height was measured", page.number);
+            let expected = if wrap == Wrap::Square { ph - 20.0 - h } else { page.body.bottom() - h };
+            let rects = shapes(&page.header);
+            assert_eq!(rects.len(), 1);
+            assert!((rects[0].y - expected).abs() < 0.01, "{wrap:?}, page {}: {:?}, expected {expected}", page.number, rects[0]);
+        }
     }
+}
+
+/// #9386: an exact top margin lets the body overlap the header; the header keeps the
+/// margin-relative placement it had in the rendered frame.
+#[test]
+fn exact_top_margin_header_keeps_its_rendered_margin_frame() {
+    use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
+
+    let mut doc = Document::from_text("Body");
+    let s = &mut doc.last_section;
+    s.margin_top = -20.0;
+    s.margin_bottom = 20.0;
+    s.header = 36.0;
+    s.footer = 36.0;
+    let (pw, ph) = (s.page_w, s.page_h);
+    let h = ph - 136.0;
+    let mut hp = boundary_header_para();
+    let float = Float { wrap: Wrap::Square, h_rel: Anchor::Page, v_rel: Anchor::Margin, v_align: Some(FloatAlign::End), ..Default::default() };
+    hp.insert_object(0, rect_shape(pw, h, float), &Default::default()).unwrap();
+    let header = doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+    doc.last_section.headers.default = Some(header);
+    let footer = doc.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(boundary_header_para())]);
+    doc.last_section.footers.default = Some(footer);
+    let laid = lay(&doc);
+    let page = &laid.pages[0];
+    assert_eq!(page.header_story, Some(header));
+    assert_eq!((page.body.y, page.body.bottom()), (20.0, ph - 86.0), "the exact top margin reserves no header space");
+    let [shape] = shapes(&page.header).try_into().expect("the wrapping header shape");
+    let expected = page.body.bottom() - h;
+    assert!((shape.y - expected).abs() < 0.01, "{shape:?}, expected {expected}");
+    let header_bottom = page
+        .header
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Lines { y, para, l0, l1, .. } => crate::item_bottom(*y, para, *l0, *l1),
+            _ => None,
+        })
+        .reduce(f32::max)
+        .expect("drawn header text");
+    assert!(header_bottom > page.body.y, "the exact top margin allows overlap");
 }
 
 /// The header laid out again with the declared margins (above) counts its list labels from the
@@ -19711,8 +19862,8 @@ fn header_margin_wrap_retry_counts_labels_once() {
     assert_eq!(retried, labels(Wrap::BehindText), "the retried header counts like the one laid out once");
 }
 
-/// #9226: an even-page header is never measured for `page.body.y`, so it keeps its rendered
-/// margin-area layout instead of retrying with the declared margins.
+/// #9226: a distinct even-page header is not measured for `page.body.y`, so it keeps its
+/// rendered margin-area layout.
 #[test]
 fn even_page_header_does_not_retry_with_declared_margins() {
     use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
@@ -19741,7 +19892,13 @@ fn even_page_header_does_not_retry_with_declared_margins() {
         s.footers.default = Some(def_f);
         let laid = lay(&doc);
         assert!(laid.pages.len() >= 2);
-        shapes(&laid.pages[1].header)[0].y
+        let page = &laid.pages[1];
+        assert_eq!(page.header_story, Some(even_h));
+        assert_eq!(page.hf_slot, crate::placed::HfSlot::Even);
+        let rect = shapes(&page.header)[0];
+        let expected = page.body.bottom() - (ph - 136.0);
+        assert!((rect.y - expected).abs() < 0.01, "{wrap:?}: {rect:?}, expected {expected}");
+        rect.y
     };
     assert!((even_shape_y(Wrap::Square) - even_shape_y(Wrap::BehindText)).abs() < 0.01);
 }
@@ -20052,6 +20209,53 @@ fn a_split_merge_continuation_picture_ends_at_the_following_row() {
             );
         }
     }
+}
+
+#[test]
+fn a_split_merge_stretched_continuation_picture_refits_to_the_shortened_clip() {
+    use display::Draw;
+    use wordcraft_doc::props::{CellPicture, LineSpacing, PictureRepeat, VMerge};
+
+    let paragraph = |text: &str| {
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(0.0);
+        wordcraft_doc::para_block(p)
+    };
+    let mut d = pagination_fixture_document("");
+    d.last_section.page_h = 320.0;
+    d.last_section.margin_top = 40.0;
+    d.last_section.margin_bottom = 40.0;
+    let media = d.add_media(vec![0u8; 8], "png");
+    let mut table = Table::new(3, 2, 200.0);
+    let start = &mut table.rows[0].cells[0];
+    start.props.vmerge = VMerge::Restart;
+    start.props.picture = Some(Box::new(CellPicture { media: media.clone(), size: [30.0, 7.0], repeat: PictureRepeat::Stretch, align: [0.0, 0.0] }));
+    start.blocks = vec![paragraph("Merged")];
+    table.rows[0].cells[1].blocks = vec![paragraph("Start")];
+    table.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    table.rows[1].cells[1].blocks = (0..26).map(|_| paragraph("Continued")).collect();
+    table.rows[2].cells[0].blocks = vec![paragraph("Following")];
+    d.body = vec![Arc::new(Block::Table(table)), paragraph("Aftertable")];
+
+    let layout = lay(&d);
+    let parts: Vec<_> = (0..layout.pages.len()).filter_map(|i| cell_rect(&layout, i, 1, 0).map(|rect| (i, rect))).collect();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    let &(last, continuation) = parts.last().unwrap();
+    let draws = display::page_display(&d, &layout.pages[last], &display::DisplayOptions::default());
+    let (clip, image) = draws
+        .iter()
+        .find_map(|draw| match draw {
+            Draw::Clip { rect, items } => items.iter().find_map(|item| match item {
+                Draw::Image { rect: img, media: key, .. } if *key == media => Some((*rect, *img)),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("continued stretched picture");
+    assert!((clip.y - continuation.y).abs() < 0.01 && (clip.h - continuation.h).abs() < 0.01, "{clip:?} vs {continuation:?}");
+    assert!((image.y - clip.y).abs() < 0.01 && (image.h - clip.h).abs() < 0.01, "stretched image {image:?} must match shortened clip {clip:?}");
 }
 
 mod shape_alpha;
@@ -20699,12 +20903,12 @@ fn a_floating_table_placed_by_an_offset_takes_its_indent_before_word_2013_only()
     assert!((text_x(15, Some(-5.4)) - (margin + 0.25 + 5.4)).abs() < 0.01, "mode 15, indent: {}", text_x(15, Some(-5.4)));
 }
 
-/// #8517: a floating right-to-left table placed by an offset has its left edge at the offset in
-/// every mode, whatever its first cell's margins, its indent or its left border (measured in
-/// Word for Windows: with `w:tblpX` 1 inch from the margin and cells of left 10 / right 2 pt,
-/// the leftmost cell's text is 10 pt in from 144 in modes 14 and 15, with or without a 36 pt
-/// indent or an 8 pt left border). A left-to-right one still moves out by its first cell's left
-/// margin before Word 2013.
+/// #8517: a floating right-to-left table placed by an offset has its left edge at the offset,
+/// whatever its first cell's margins, its indent or its left border (measured in Word for
+/// Windows: with `w:tblpX` 1 inch from the margin and cells of left 10 / right 2 pt, the leftmost
+/// cell's text is 10 pt in from 144 in modes 14 and 15, with or without a 36 pt indent or an 8 pt
+/// left border). From Word 2013 it is 0.72 pt further right without that border (#8949). A
+/// left-to-right one still moves out by its first cell's left margin before Word 2013.
 #[test]
 fn a_floating_right_to_left_table_has_its_edge_at_its_offset() {
     crate::test_fonts();
@@ -20713,6 +20917,7 @@ fn a_floating_right_to_left_table_has_its_edge_at_its_offset() {
     let left_edge = |mode: u32, rtl: bool, indent: Option<f32>, border: bool| {
         let mut t = Table::new(1, 2, 300.0);
         t.props.fixed = true;
+        t.props.style = None;
         t.props.bidi_visual = rtl;
         t.props.indent = indent;
         t.props.cell_margins = Some([0.0, 10.0, 0.0, 2.0]);
@@ -20740,11 +20945,136 @@ fn a_floating_right_to_left_table_has_its_edge_at_its_offset() {
         for indent in [None, Some(36.0)] {
             for border in [false, true] {
                 let x = left_edge(mode, true, indent, border);
-                assert!((x - offset).abs() < 0.01, "mode {mode}, indent {indent:?}, border {border}: {x}");
+                let want = if mode >= 15 && !border { offset + 0.72 } else { offset };
+                assert!((x - want).abs() < 0.01, "mode {mode}, indent {indent:?}, border {border}: {x}");
             }
         }
     }
     assert!((left_edge(14, false, None, false) - (offset - 10.0)).abs() < 0.01, "left to right, mode 14");
+}
+
+/// #8949: from Word 2013, Word moves a floating right-to-left table by the `w:left` borders of
+/// its first row's first and last cells (as XML names them). It moves it out by half the last
+/// cell's and in by 0.72 pt when the first cell has none. Measured in Word for Windows with
+/// `w:tblpX` 1 inch from the margin and 5.4 pt cell margins, the leftmost cell's text starts at:
+/// - 150.14 with no borders, 0.72 pt in;
+/// - 149.42 with a table `w:left` border of any width, at the offset;
+/// - 149.06 with a 2 pt `w:insideV` (or the second cell's `w:left`), 0.72 in and 1.08 out;
+/// - 148.34 with both, 1.08 out;
+/// - 148.34 for a single cell with a 2 pt `w:left`.
+///
+/// A table `w:right` border, the first cell's `w:right` and a second row's borders don't move it.
+/// Before Word 2013 none of these move it.
+#[test]
+fn a_floating_right_to_left_table_moves_by_its_first_rows_left_borders_from_word_2013() {
+    crate::test_fonts();
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::TableFloat;
+    let left_edge = |mode: u32, cols: usize, borders: Borders, first_cell_right: bool, second_row: bool| {
+        let mut t = Table::new(if second_row { 2 } else { 1 }, cols, 300.0);
+        t.props.fixed = true;
+        t.props.style = None;
+        t.props.bidi_visual = true;
+        t.props.cell_margins = Some([0.0, 5.4, 0.0, 5.4]);
+        t.props.borders = Some(borders);
+        t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, x: 72.0, ..Default::default() });
+        if first_cell_right {
+            t.rows[0].cells[0].props.borders = Some(Borders { right: Some(Border::single(2.0)), ..Default::default() });
+        }
+        if second_row {
+            t.rows[1].cells[cols - 1].props.borders = Some(Borders { left: Some(Border::single(6.0)), ..Default::default() });
+        }
+        for row in &mut t.rows {
+            for c in &mut row.cells {
+                c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
+            }
+        }
+        let mut d = Document::from_text("Below");
+        d.settings.compat_mode = mode;
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        lay(&d).pages[0]
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Placed::Cell { rect, .. } => Some(rect.x),
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
+    let offset = 72.0 + 72.0;
+    let left = Some(Border::single(2.0));
+    let none = Borders::default();
+    let outer = Borders { left, ..Default::default() };
+    let inner = Borders { inside_v: left, ..Default::default() };
+    let both = Borders { left, inside_v: left, ..Default::default() };
+    let right = Borders { right: left, ..Default::default() };
+    let cases = [
+        ("none", 2, none, false, false, 0.72),
+        ("outer", 2, outer, false, false, 0.0),
+        ("inner", 2, inner, false, false, 0.72 - 1.0),
+        ("both", 2, both, false, false, -1.0),
+        ("one cell", 1, outer, false, false, -1.0),
+        ("three, inner", 3, inner, false, false, 0.72 - 1.0),
+        ("table right", 2, right, false, false, 0.72),
+        ("first cell right", 2, none, true, false, 0.72),
+        ("second row", 2, none, false, true, 0.72),
+    ];
+    for (name, cols, borders, first_cell_right, second_row, shift) in cases {
+        let x = left_edge(15, cols, borders, first_cell_right, second_row);
+        assert!((x - (offset + shift)).abs() < 0.01, "mode 15, {name}: {x}");
+        let x = left_edge(14, cols, borders, first_cell_right, second_row);
+        assert!((x - offset).abs() < 0.01, "mode 14, {name}: {x}");
+    }
+}
+
+/// #8949: from Word 2013, an inline right-to-left table moves in from the right margin by half
+/// its first row's first cell's `w:left` border and half its last cell's (measured in Word for
+/// Windows on A4 with 5.4 pt cell margins and a 300 pt table: the leftmost cell's text starts
+/// at 228.77 without borders, 227.69 with a 2 pt table `w:left` or `w:insideV`, 226.73 with
+/// both, 225.77 with a 6 pt `w:insideV`). A left-to-right table doesn't move by its inside
+/// borders, and neither does a table before Word 2013.
+#[test]
+fn an_inline_right_to_left_table_moves_in_by_half_its_last_cells_left_border_from_word_2013() {
+    crate::test_fonts();
+    let text_left = |mode: u32, rtl: bool, borders: Borders| {
+        let mut t = Table::new(1, 2, 300.0);
+        t.props.fixed = true;
+        t.props.style = None;
+        t.props.bidi_visual = rtl;
+        t.props.cell_margins = Some([0.0, 5.4, 0.0, 5.4]);
+        t.props.borders = Some(borders);
+        for c in &mut t.rows[0].cells {
+            c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
+        }
+        let mut d = Document::from_text("Below");
+        d.settings.compat_mode = mode;
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        lay(&d).pages[0]
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Placed::Cell { rect, .. } => Some(rect.x),
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
+    let b = |w: f32| Some(Border::single(w));
+    let none = Borders::default();
+    let base = text_left(15, true, none);
+    let cases = [
+        ("left", Borders { left: b(2.0), ..Default::default() }, 1.0),
+        ("inside", Borders { inside_v: b(2.0), ..Default::default() }, 1.0),
+        ("both", Borders { left: b(2.0), inside_v: b(2.0), ..Default::default() }, 2.0),
+        ("inside 6", Borders { inside_v: b(6.0), ..Default::default() }, 3.0),
+        ("right", Borders { right: b(2.0), ..Default::default() }, 0.0),
+    ];
+    for (name, borders, shift) in cases {
+        let x = text_left(15, true, borders);
+        assert!((x - (base - shift)).abs() < 0.01, "mode 15, {name}: {x} vs {base}");
+        assert!((text_left(14, true, borders) - text_left(14, true, none)).abs() < 0.01, "mode 14, {name}");
+    }
+    let inside = Borders { inside_v: b(6.0), ..Default::default() };
+    assert!((text_left(15, false, inside) - text_left(15, false, none)).abs() < 0.01, "left to right");
 }
 
 /// From Word 2013 a table moves in by half its first cell's left border, and a first row's

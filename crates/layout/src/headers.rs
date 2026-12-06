@@ -189,10 +189,40 @@ pub(crate) fn placed_cost_by(it: &Placed, limit: usize, cost: impl Fn(&Placed) -
     }
 }
 
-/// Whether a header laid out with the rendered body area grows past `body_top` and retrying
-/// with the declared margins (`margin_area: None`) produces a shorter layout. Both
-/// [`header_table_areas`] and [`headers_footers`] use this so body table avoidance matches the
-/// header actually drawn.
+fn header_footer_slot(sect: &SectionProps, first: bool, even_odd: bool, page_number: u32) -> HfSlot {
+    if sect.title_page && first {
+        HfSlot::First
+    } else if even_odd && page_number.is_multiple_of(2) {
+        HfSlot::Even
+    } else {
+        HfSlot::Default
+    }
+}
+
+fn part_for_slot(set: HeaderSet, slot: HfSlot) -> Option<u32> {
+    match slot {
+        HfSlot::First => set.first,
+        HfSlot::Even => set.even.or(set.default),
+        HfSlot::Default => set.default,
+    }
+}
+
+/// `section_tops` measures the first or default part with the declared margins.
+/// An even slot can use that same default part, including an explicit reference to it.
+/// A turned section or an exact (negative) top margin uses a fixed body top.
+fn measured_for_body(sect: &SectionProps, set: HeaderSet, slot: HfSlot, id: u32) -> bool {
+    if sect.margin_top < 0.0 || sect.text_direction.is_turned() {
+        return false;
+    }
+    let measured = if slot == HfSlot::First { set.first } else { set.default };
+    measured == Some(id)
+}
+
+/// Lays a header out with `frame` and returns the layout to keep: if `measured` is true and the
+/// header grows more than `0.01` past `body_top`, retries with the declared margins
+/// (`margin_area: None`) and keeps that layout when it is more than `0.01` shorter, restoring list
+/// counters and equation count for whichever layout is dropped. Both [`header_table_areas`] and
+/// [`headers_footers`] use this so body table avoidance matches the header actually drawn.
 fn lay_header_box<T>(
     ctx: &mut Ctx,
     frame: PageFrame<'_>,
@@ -235,19 +265,11 @@ pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
         return Vec::new();
     }
     let set = hf.heads.set(page.section);
-    let even_page = !(sect.title_page && first) && ctx.doc.settings.even_odd_headers && page.number.is_multiple_of(2);
-    let id = if sect.title_page && first {
-        set.first
-    } else if even_page {
-        set.even.or(set.default)
-    } else {
-        set.default
-    };
-    let Some(id) = id else { return Vec::new() };
+    let slot = header_footer_slot(sect, first, ctx.doc.settings.even_odd_headers, page.number);
+    let Some(id) = part_for_slot(set, slot) else { return Vec::new() };
     let Some(part) = ctx.doc.parts.get(&id) else { return Vec::new() };
     let blocks = part.blocks.clone();
-    // As in `headers_footers`: an even-page header with its own part was never measured for the body top.
-    let header_measured = !even_page || set.even.is_none();
+    let header_measured = measured_for_body(sect, set, slot, id);
     let x = sect.margin_left + sect.gutter;
     let frame =
         PageFrame { sect, margin_area: Some((page.body.y, page.body.bottom())), origin: (x, sect.header), number: page.number, mirror: ctx.mirror };
@@ -468,25 +490,10 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
     for (i, page) in pages.iter_mut().enumerate() {
         let Some((_, sect)) = sections.get(page.section) else { continue };
         // Inherit header/footer references from earlier sections (Word's "link to previous").
-        let pick = |linked: &Linked| -> Option<u32> {
-            let set = linked.set(page.section);
-            if sect.title_page && first_of_section.contains(&i) {
-                return set.first;
-            }
-            if even_odd && page.number % 2 == 0 {
-                return set.even.or(set.default);
-            }
-            set.default
-        };
-        let hid = pick(&hf.heads);
-        let fid = pick(&hf.feet);
-        page.hf_slot = if sect.title_page && first_of_section.contains(&i) {
-            HfSlot::First
-        } else if even_odd && page.number % 2 == 0 {
-            HfSlot::Even
-        } else {
-            HfSlot::Default
-        };
+        page.hf_slot = header_footer_slot(sect, first_of_section.contains(&i), even_odd, page.number);
+        let heads = hf.heads.set(page.section);
+        let hid = part_for_slot(heads, page.hf_slot);
+        let fid = part_for_slot(hf.feet.set(page.section), page.hf_slot);
         ctx.fields.page = page.number;
         ctx.fields.page_format = sect.page_num_format;
         ctx.fields.pages = total;
@@ -519,11 +526,7 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
                     with_pct_base(ctx, base, |c| layout_box(c, BoxInput::other(StoryRef::Part(id), &blocks, w, 0, Some(frame))))
                 })
             };
-            // The body top was measured with the declared margins (`body_top_for`), only for the
-            // default and first-page headers of non-turned sections (`section_tops`). Even-page
-            // headers and fixed-margin sections were never measured for `page.body.y`, so skip
-            // the retry (#9226).
-            let header_measured = !sect.text_direction.is_turned() && (page.hf_slot != HfSlot::Even || hf.heads.set(page.section).even.is_none());
+            let header_measured = measured_for_body(sect, heads, page.hf_slot, id);
             let (laid, behind, front) = lay_header_box(ctx, frame, sect.header, page.body.y, header_measured, |ctx, frame| {
                 let res = lay_header(ctx, frame);
                 (res.0.height, res)

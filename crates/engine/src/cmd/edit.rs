@@ -212,8 +212,10 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
         None => s.doc.copy_range(&a, &b),
     };
     let text = f.clipboard_text();
-    let r = copy_result(s, &f, &text)?;
-    s.clip_history.push(&f, &text);
+    let r = copy_result(s, f, text)?;
+    if let Some(f) = &s.clipboard {
+        s.clip_history.push(f, &s.clipboard_text);
+    }
     Ok(r)
 }
 
@@ -223,7 +225,7 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 ///
 /// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
 /// is refused, and the clipboard keeps what it held.
-pub(crate) fn copy_result(s: &mut Session, f: &Fragment, text: &str) -> CmdResult {
+pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResult {
     let mut d = f.to_document();
     d.styles = s.doc.styles.clone();
     if d.media.is_empty() {
@@ -246,8 +248,8 @@ pub(crate) fn copy_result(s: &mut Session, f: &Fragment, text: &str) -> CmdResul
     }
     // The copy is on the clipboard now: its text, its fragment and its HTML and RTF flavours,
     // all at once.
-    s.clipboard_text = text.to_string();
-    s.clipboard = Some(f.clone());
+    s.clipboard_text = text;
+    s.clipboard = Some(f);
     s.clipboard_html = html;
     s.clipboard_rtf = rtf;
     Ok(r)

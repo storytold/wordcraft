@@ -123,6 +123,8 @@ pub struct CanvasState {
     pub(crate) glide: crate::caret_glide::CaretGlide,
     /// The comment selection and drafts, shared by the Comments pane and the balloons.
     pub(crate) comments: craft::review::ui::CommentsPanelState,
+    /// Document comment ID of the inline draft; the shared editor stores only its current ordinal.
+    pub(crate) comment_draft_id: Option<u32>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
@@ -315,6 +317,8 @@ impl CanvasState {
             // The pages it placed were the old document's.
             shown: ShownPages { pages: Vec::new(), laid: Vec::new(), ..old.shown },
             scroll_to_caret: !seen,
+            comments: old.comments,
+            comment_draft_id: old.comment_draft_id,
             ime_reset,
             ..CanvasState::default()
         };
@@ -431,6 +435,7 @@ impl Default for CanvasState {
             resident_pictures: 0,
             glide: crate::caret_glide::CaretGlide::default(),
             comments: Default::default(),
+            comment_draft_id: None,
             context_request: None,
             ruler_gesture: None,
             control_popup: None,
@@ -644,10 +649,14 @@ pub(crate) fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usi
     // Find's places are the document's, not the preview's.
     if preview_sel(app).is_none() {
         let hint = app.session.page_hint;
-        // Highlight Navigation pane search results across all tabs while the pane is open (#9229).
+        // Highlight Navigation pane search results across all tabs while the pane is open (#9229, #9408).
         let found: Vec<(Pos, Pos)> = if app.session.find.highlight {
             app.session.find_highlights().iter().take(5000).cloned().collect()
-        } else if app.session.view.nav_pane && !app.session.find.results.is_empty() {
+        } else if app.session.view.nav_pane
+            && !app.nav_query.is_empty()
+            && app.nav_query == app.session.find.query
+            && !app.session.find.results.is_empty()
+        {
             app.session.find.results.iter().take(5000).cloned().collect()
         } else {
             Vec::new()
