@@ -2418,3 +2418,69 @@ fn single_object_picture_commands_need_the_picture_selected_first() {
     s.run("select.objects", &json!({"index": 1})).unwrap();
     s.run("picture.crop", &json!({"left": 0.1})).unwrap();
 }
+
+/// #6770: an object's size as a share of the page or a margin stays its own: a size set by
+/// dragging replaces it (even the object's own size, which the share hid), a group made with it
+/// first doesn't take it, and ungrouping a group sized so leaves each member the size it showed.
+#[test]
+fn a_share_of_the_page_stays_with_its_object() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let quarter = Some(RelSize { from: SizeFrom::Page, pct: 25_000 });
+    let share_of = |s: &Session| selected(s).and_then(|(_, o)| o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h)));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    let page_w = s.doc.last_section.page_w;
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = quarter;
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (pos, _) = selected(&s).unwrap();
+    assert!((rect_of(&mut s, &pos)[2] - page_w / 4.0).abs() < 0.5);
+    // Dragged to 100 pt wide, its own width: that is the width it shows now.
+    s.run("arrange.bounds", &json!({"width": 100, "height": 50})).unwrap();
+    assert_eq!(share_of(&s), Some((None, None)));
+    let (pos, _) = selected(&s).unwrap();
+    assert!((rect_of(&mut s, &pos)[2] - 100.0).abs() < 0.5);
+    // Grouped first with another: the group's box is the one around them, not a share.
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = quarter;
+        }
+    })
+    .unwrap();
+    s.touch();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    let g = s.run("arrange.group", &json!({})).unwrap();
+    let gpos: Pos = serde_json::from_value(g["pos"].clone()).unwrap();
+    assert_eq!(share_of(&s), Some((None, None)));
+    assert!(near(rect_of(&mut s, &gpos), [100.0, 150.0, 260.0, 90.0]), "{:?}", rect_of(&mut s, &gpos));
+    // A group sized as half the page: ungrouped, its members keep the places and sizes it showed
+    // them at, none of them half the page.
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    let shown = rect_of(&mut s, &gpos);
+    assert!((shown[2] - page_w / 2.0).abs() < 0.5, "{shown:?}");
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let list = all_objects(&s);
+    assert_eq!(list.len(), 2);
+    for (_, o) in &list {
+        assert_eq!(o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h)), Some((None, None)));
+    }
+    let rects: Vec<[f32; 4]> = list.iter().map(|(p, _)| rect_of(&mut s, p)).collect();
+    let (x0, x1) = rects.iter().fold((f32::MAX, f32::MIN), |(a, b), r| (a.min(r[0]), b.max(r[0] + r[2])));
+    assert!((x0 - shown[0]).abs() < 0.5 && (x1 - (shown[0] + shown[2])).abs() < 0.5, "{rects:?} in {shown:?}");
+}
