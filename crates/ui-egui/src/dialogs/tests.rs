@@ -764,6 +764,86 @@ fn paragraph_dialog_changes_direction() {
 // ---------------------------------------------------------------- Font
 
 #[test]
+fn font_dialog_reads_pending_markdown_source_formatting() {
+    let doc = wordcraft_engine::io::open_bytes("font-dialog.md", b"Example\n").unwrap();
+    let mut session = Session::new(doc);
+    session.path = Some("font-dialog.md".into());
+    let mut app = WordApp::new(session, crate::Services::default());
+    app.session.run("select.text", &json!({"text": "Example"})).unwrap();
+    let undo_before = app.session.undo_depth();
+    app.session.run("view.markdownSource", &json!({"value": true})).unwrap();
+    app.session.run("view.markdownSourceText", &json!({"text": "**Example**\n"})).unwrap();
+    assert!(app.session.md_source.as_ref().unwrap().is_pending());
+    assert_eq!(wordcraft_engine::cmd::format::state_with_named_east_asian_font(&app.session).0["bold"], false);
+    assert_eq!(app.session.undo_depth(), undo_before);
+
+    app.run("ui.dialog", json!({"name": "font"})).unwrap();
+    assert!(app.dialog_host.get::<FontHost>().unwrap().form().bold);
+    assert!(!app.session.md_source.as_ref().unwrap().is_pending());
+    assert_eq!(app.session.undo_depth(), undo_before + 1);
+
+    app.session.run("view.markdownSource", &json!({"value": false})).unwrap();
+    assert_eq!(app.session.undo_depth(), undo_before + 1);
+    app.session.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(app.session.run("format.state", &json!({})).unwrap()["bold"], false);
+}
+
+#[test]
+fn font_dialog_shows_asian_picker_for_a_named_face_text_or_locale_but_not_a_latin_fallback() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::ThemeFont;
+    use wordcraft_doc::{Path, StoryRef};
+
+    let en = crate::i18n::Lang::EN;
+    let ja = crate::i18n::fixture_lang("ja", "\tFont\tFont\n");
+    assert_eq!(ja.code(), "ja");
+    let latin = "Source Sans 3";
+    for (text, lang, theme, expect_asian) in
+        [("Example", en, true, false), ("Example", en, false, true), ("Example 日本", en, true, true), ("Example", ja, true, true)]
+    {
+        let mut app = app_with(text);
+        let doc = &mut app.session.doc;
+        let defaults = &mut Arc::make_mut(&mut doc.styles).default_chr;
+        defaults.font = Some(latin.into());
+        defaults.font_ea = Some("SimSun".into());
+        let para = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        para.format(0, para.len(), &|props| {
+            if theme {
+                props.font_ea_theme = Some(ThemeFont::MinorEastAsia);
+            } else {
+                props.font_ea = Some(latin.into());
+            }
+        })
+        .unwrap();
+        app.session.touch();
+        app.run("select.all", json!({})).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        let before = h.state_mut().session.run("format.state", &json!({})).unwrap();
+        assert_eq!(before["fontEastAsia"], latin, "both cases report the same displayed family");
+
+        let previous = crate::i18n::current();
+        crate::i18n::apply_language(lang);
+        let opened = super::open(h.state_mut(), "font", &json!({}));
+        crate::i18n::apply_language(previous);
+        let id = opened.expect("Font dialog opened");
+        h.run_steps(2);
+        assert_eq!(fields_of(h.state(), "font")["asian"], expect_asian, "{text} in {}", lang.code());
+        let visible = |label| h.query_all_by_label(label).any(|node| !node.accesskit_node().is_hidden());
+        assert_eq!(visible("Asian text font:"), expect_asian);
+        assert_eq!(visible("Latin text font:"), expect_asian);
+        assert_eq!(visible("Font:"), !expect_asian);
+        let props = char_props_at_start(h.state());
+        let undo = h.state().session.undo_depth();
+        confirm(&mut h, id);
+        assert_eq!(h.state().session.undo_depth(), undo);
+        let after = char_props_at_start(h.state());
+        assert_eq!((after.font_ea_theme, after.font_ea), (props.font_ea_theme, props.font_ea));
+        assert_eq!(h.state_mut().session.run("format.state", &json!({})).unwrap(), before);
+    }
+}
+
+#[test]
 fn font_dialog_shows_the_east_asian_theme_face_and_only_replaces_it_when_edited() {
     use std::sync::Arc;
     use wordcraft_doc::props::ThemeFont;
@@ -1324,6 +1404,71 @@ fn page_setup_refuses_margins_that_dont_fit_and_applies_smaller_ones_first() {
     assert!(!is_open(h.state(), "pageSetup"));
     let s = wordcraft_engine::cmd::page::sect(&h.state().session);
     assert_eq!((s.page_w.round(), s.page_h.round(), s.margin_left.round(), s.margin_top.round()), (100.0, 500.0, 18.0, 18.0));
+}
+
+/// #9412: the final fit uses the submitted gutter. When the paper also shrinks,
+/// the size-first check still uses the gutter already in the document.
+#[test]
+fn page_setup_accepts_a_reduced_gutter_and_refuses_an_invalid_increase() {
+    let section = |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::page::sect(&h.state().session);
+    for width in [595.0, 700.0] {
+        let mut app = app_with("Page");
+        let s = &mut app.session.doc.last_section;
+        (s.page_w, s.page_h, s.landscape) = (width, 420.0, true);
+        (s.margin_top, s.margin_bottom, s.margin_left, s.margin_right, s.gutter) = (50.0, 50.0, 230.0, 230.0, 120.0);
+        let mut h = app_harness(app);
+        let before = section(&h);
+        let undo = h.state().session.undo_depth();
+
+        page_setup(&mut h, |setup| {
+            set_paper(setup, (595.0, 420.0));
+            setup.gutter = 20.0;
+        });
+        assert!(!is_open(h.state(), "pageSetup"), "width {width}: the submitted margins fit");
+        let after = section(&h);
+        assert_eq!((after.page_w, after.page_h, after.landscape), (595.0, 420.0, true));
+        assert_eq!((after.margin_left, after.margin_right, after.gutter), (230.0, 230.0, 20.0));
+        assert_eq!(h.state().session.undo_depth(), undo + 1, "the accepted change is one step");
+
+        let id = open_named(&mut h, "pageSetup", json!({}));
+        h.state_mut().dialog_host.get_mut_by_id::<PageSetupHost>(id).unwrap().setup.gutter = 120.0;
+        h.run_steps(2);
+        confirm(&mut h, id);
+        assert!(is_open(h.state(), "pageSetup"));
+        assert!(matches!(h.state().dialog_host.held_state(id), Some(HeldOk::Refused(_))));
+        assert_eq!((section(&h), h.state().session.undo_depth()), (after, undo + 1), "the refused change leaves no step");
+
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.cancel_by_id(&ctx, id);
+        h.run_steps(2);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(section(&h), before, "one undo restores the whole section");
+    }
+}
+
+#[test]
+fn page_setup_leaves_the_gutter_unchanged_until_the_final_margins() {
+    let mut app = app_with("Page");
+    let s = &mut app.session.doc.last_section;
+    (s.page_w, s.page_h) = (500.0, 900.0);
+    (s.margin_top, s.margin_bottom, s.margin_left, s.margin_right, s.gutter) = (400.0, 400.0, 50.0, 50.0, 20.0);
+    let mut h = app_harness(app);
+    let before = wordcraft_engine::cmd::page::sect(&h.state().session);
+    let undo = h.state().session.undo_depth();
+    page_setup(&mut h, |setup| {
+        set_paper(setup, (700.0, 800.0));
+        set_margins(setup, (200.0, 200.0, 220.0, 220.0));
+        setup.gutter = 100.0;
+    });
+    // Old margins do not fit the new height, and the new margins plus gutter
+    // do not fit the old width. Only the intermediate zero margins fit both.
+    assert!(!is_open(h.state(), "pageSetup"));
+    let after = wordcraft_engine::cmd::page::sect(&h.state().session);
+    assert_eq!((after.page_w, after.page_h, after.gutter), (700.0, 800.0, 100.0));
+    assert_eq!((after.margin_top, after.margin_bottom, after.margin_left, after.margin_right), (200.0, 200.0, 220.0, 220.0));
+    assert_eq!(h.state().session.undo_depth(), undo + 1);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(wordcraft_engine::cmd::page::sect(&h.state().session), before);
 }
 
 /// #7108: an exact (negative) top or bottom margin Page Setup's OK didn't change stays exact

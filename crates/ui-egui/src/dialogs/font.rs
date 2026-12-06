@@ -180,7 +180,11 @@ impl FontForm {
     /// The fields as the selection stands: its formatting, the fonts as the boxes show them, and what the
     /// body needs of the app (catalog, stored names, paper), so the body never reads the app.
     pub(crate) fn read(app: &mut WordApp) -> FontForm {
-        let st = app.session.run("format.state", &json!({})).unwrap_or_default();
+        // Use the pure formatting command to apply pending edits without leaving Markdown Source.
+        if app.session.md_source.as_ref().is_some_and(|source| source.is_pending()) {
+            let _ = app.session.run("format.state", &json!({}));
+        }
+        let (st, named_east_asian) = wordcraft_engine::cmd::format::state_with_named_east_asian_font(&app.session);
         let s = |k: &str| st.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let b = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
         let font = app.previews.font_shown(&s("font"));
@@ -192,7 +196,7 @@ impl FontForm {
         } else {
             text
         };
-        let asian = ["zh", "ja", "ko"].iter().any(|l| lang.starts_with(l)) || !font_ea.is_empty() || text.chars().any(east_asian_char);
+        let asian = ["zh", "ja", "ko"].iter().any(|l| lang.starts_with(l)) || named_east_asian || text.chars().any(east_asian_char);
         let kern = st.get("kern").and_then(Value::as_f64);
         let (_, names) = Self::read_names(app);
         let mut form = FontForm {
@@ -221,8 +225,8 @@ impl FontForm {
             dark: app.session.view.dark_mode,
             ..FontForm::default()
         };
-        form.sync_notes(app);
         form.opened();
+        form.sync_notes(app);
         form
     }
 
@@ -266,8 +270,8 @@ impl FontForm {
         let was_open = self.notes_for.is_some();
         let prev_font = self.shown_as.clone();
         let prev_ea = self.shown_as_ea.clone();
-        let stored_font = app.previews.font_stored(self.font.trim());
-        let stored_ea = app.previews.font_stored(self.font_ea.trim());
+        let stored_font = self.box_stored(0, self.font.trim());
+        let stored_ea = self.box_stored(1, self.font_ea.trim());
         let next_font = app.font_dialog_warning(&stored_font);
         let next_ea = app.east_asian_font_box_warning(&stored_ea, &stored_font);
         if was_open {
@@ -617,5 +621,27 @@ mod tests {
         form.sync_notes(&mut app);
         assert_eq!(form.stored(&installed), installed, "stale mapping for an installed identity family must be removed");
         assert_eq!(form.stored("宋体"), "SimSun", "uninstalled localized mapping must still be retained");
+    }
+
+    #[test]
+    fn sync_notes_and_props_use_box_stored_for_unedited_localized_font() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        let installed = app
+            .previews
+            .families()
+            .into_iter()
+            .find(|f| app.previews.font_stored(f) == *f && app.font_dialog_warning(f).is_none())
+            .expect("at least one installed identity-mapped family");
+        let missing_stored = "MissingLocalizedTargetFont";
+        assert!(app.font_dialog_warning(missing_stored).is_some(), "missing font must produce a warning");
+
+        let mut form = FontForm::read(&mut app);
+        form.open_on_localized(&installed, missing_stored);
+        form.notes_for = Some((form.font.clone(), form.font_ea.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
+
+        form.sync_notes(&mut app);
+
+        assert_eq!(form.box_stored(0, form.font.trim()), missing_stored);
+        assert_eq!(form.shown_as(), app.font_dialog_warning(missing_stored).as_deref());
     }
 }
