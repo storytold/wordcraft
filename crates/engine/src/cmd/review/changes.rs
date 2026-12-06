@@ -1185,8 +1185,9 @@ fn changes(s: &Session) -> Vec<Change> {
             let Some(ch) = &c.fmt_change else { continue };
             let props = fmt_revisions::char_diff(c);
             // Neighbouring runs changed the same way by the same revision are one change.
-            if let Some(last) =
-                out.last_mut().filter(|l| l.kind == "format" && l.rev == Some(ch.rev) && l.b == mk(&path, r.start) && l.props == props)
+            if let Some(last) = out
+                .last_mut()
+                .filter(|l| l.kind == "format" && l.scope.is_none() && l.rev == Some(ch.rev) && l.b == mk(&path, r.start) && l.props == props)
             {
                 last.b = mk(&path, r.end);
             } else {

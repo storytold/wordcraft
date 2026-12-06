@@ -2391,3 +2391,54 @@ fn a_navigated_merge_resolves_alone_until_a_click_elsewhere() {
     assert!(cell.props.merge_change.is_some(), "no longer the navigated merge");
     assert_eq!(cell.blocks[0].as_para().map(|p| p.plain_text()), Some(String::new()), "the tracked text at the caret was rejected");
 }
+
+/// #9768 review: a command that moves the selection away from a navigated cell change (Next
+/// Comment here) ends it, as a click or caret command does; coming back to it is not navigating.
+#[test]
+fn a_selection_moving_command_ends_the_navigated_change() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::{CellMergeChange, MergeMark};
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{Block, Pos, Revision, RevisionKind};
+    let mut d = Document::from_text("before\nafter");
+    d.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+    let mut t = Table::new(1, 1, 144.0);
+    t.rows[0].cells[0].props.merge_change = Some(CellMergeChange { rev: 0, v_merge: None, v_merge_orig: Some(MergeMark::Continue) });
+    d.body.insert(1, Arc::new(Block::Table(t)));
+    let mut s = Session::new(d);
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 6) };
+    s.run("review.newComment", &json!({"text": "A note."})).unwrap();
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    s.run("review.nextChange", &json!({})).unwrap();
+    assert!(s.review_target.is_some(), "the merge is the navigated change");
+    s.run("review.nextComment", &json!({})).unwrap();
+    assert!(s.review_target.is_none(), "Next Comment moved the selection: {:?}", s.sel);
+}
+
+/// #9768 review: a cell's formatting change and its first run's, from one revision setting the
+/// same property, stay two changes: the run's is not folded into the cell's.
+#[test]
+fn a_cells_and_its_first_runs_formatting_changes_stay_apart() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::{CellProps, PropChange};
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Revision, RevisionKind, Rgb};
+    let mut d = Document::from_text("before\nafter");
+    d.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+    let shade = Some(Rgb(0xFF, 0xC0, 0));
+    let mut t = Table::new(1, 1, 144.0);
+    let cell = &mut t.rows[0].cells[0];
+    // The cell as it was differs only in its shading, as the run does.
+    let old = CellProps { ..cell.props.clone() };
+    cell.props.shading = shade;
+    cell.props.fmt_change = PropChange::boxed(0, old);
+    let run = CharProps { shading: shade, fmt_change: PropChange::boxed(0, CharProps::default()), ..Default::default() };
+    let mut p = Paragraph::with_text("Shaded", run);
+    p.mark = CharProps::default();
+    cell.blocks = vec![Arc::new(Block::Para(p))];
+    d.body.insert(1, Arc::new(Block::Table(t)));
+    let mut s = Session::new(d);
+    let list = s.run("review.changes", &json!({})).unwrap();
+    let formats = list.as_array().unwrap().iter().filter(|c| c["kind"] == "format").count();
+    assert_eq!(formats, 2, "{list}");
+}

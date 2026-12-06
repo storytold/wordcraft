@@ -90,7 +90,19 @@ impl Session {
         // locked content control) leaves it as it was.
         let document_before = self.document_id;
         let waiting_before = (self.pending.clone(), self.pending_at.clone());
+        let sel_before = self.sel.clone();
         let result = self.run_command(id, params);
+        // A command that moves the selection (a caret or select command, Next Comment, Find…)
+        // ends the change Next / Previous Change selected, unless it is that navigation or the
+        // Accept or Reject that follows it, which set or end it themselves.
+        if self.sel != sel_before
+            && !matches!(
+                id,
+                "review.nextChange" | "review.previousChange" | "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"
+            )
+        {
+            self.review_target = None;
+        }
         if result.is_ok() {
             self.settle_carried(carried_before);
         } else if self.document_id == document_before {
