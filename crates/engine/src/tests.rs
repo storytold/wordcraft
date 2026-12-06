@@ -8589,6 +8589,31 @@ fn styles_modify_checks_numeric_text_fill_tags() {
     }
 }
 
+#[test]
+fn styles_modify_accepts_every_serialized_text_fill_variant_with_all_fields() {
+    use wordcraft_doc::Rgb;
+    use wordcraft_doc::wordart::{GradStop, TextEffects, TextFill};
+
+    for variant in [
+        TextFill::None,
+        TextFill::Solid { color: Rgb(10, 20, 30), transparency: 15.0 },
+        TextFill::Gradient {
+            stops: vec![
+                GradStop { pos: 0.0, color: Rgb(1, 2, 3), transparency: 5.0 },
+                GradStop { pos: 100.0, color: Rgb(4, 5, 6), transparency: 25.0 },
+            ],
+            angle: 135.0,
+        },
+    ] {
+        let mut s = s();
+        let effects = TextEffects { fill: Some(variant.clone()), ..Default::default() };
+        let payload = serde_json::to_value(&effects).unwrap();
+        s.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": payload}})).unwrap();
+        let got = s.doc.styles.get("Heading1").unwrap().chr.text_effects.as_ref().unwrap().fill.clone().unwrap();
+        assert_eq!(got, variant);
+    }
+}
+
 /// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
 /// still reads the serialized forms, and rejects a bad colour without touching the style.
 #[test]
