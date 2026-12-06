@@ -343,6 +343,8 @@ mod tests {
                 .expect("the actual preview emits its outline");
             assert_eq!(outline.stroke_kind, StrokeKind::Outside);
             assert_eq!(outline.fill, Color32::TRANSPARENT);
+            let contrast = contrast_against_white(outline.stroke.color);
+            assert!(contrast >= 3.0, "rendered sheet edge contrast {contrast:.2}:1 is below 3:1");
             let picture = outline.rect.shrink(1.0 / h.ctx.pixels_per_point());
             let visible = if fits { picture } else { picture.intersect(clip) };
             let draws_picture = shapes.iter().any(|&(shape, _)| match shape {
@@ -447,11 +449,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sheet_edge_meets_3_to_1_contrast_against_white() {
-        let srgb = f64::from(SHEET_EDGE.r()) / 255.0;
-        let lum = if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) };
-        let contrast = 1.05 / (lum + 0.05);
-        assert!(contrast >= 3.0, "sheet edge contrast {contrast:.2}:1 is below 3:1");
+    fn contrast_against_white(c: Color32) -> f64 {
+        let lin = |u: u8| {
+            let srgb = f64::from(u) / 255.0;
+            if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+        };
+        let lum = 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
+        1.05 / (lum + 0.05)
     }
 }
