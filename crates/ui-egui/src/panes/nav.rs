@@ -69,6 +69,7 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     if picked.is_some() || q != stored {
         app.ui.nav_tab = "results".into();
+        app.nav_query = q.clone();
         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
         if !q.is_empty() {
             let _ = app.session.run("edit.find", &json!({"text": q}));
@@ -86,7 +87,12 @@ fn tabs(app: &mut WordApp, ui: &mut Ui) {
         .shown(shown)
         .show_items(ui, &places(&labels), &mut |key, _| Tab::new(labels.get(*key).map(|label| label.1.clone()).unwrap_or_default()));
 
-    if let Some((key, _)) = out.picked.and_then(|k| TABS.get(k)) {
+    // A click or the keyboard arrives as a selection event; `out.picked` is only the overflow menu's pick.
+    let clicked = out.response.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
+        _ => None,
+    });
+    if let Some((key, _)) = out.picked.or(clicked).and_then(|k| TABS.get(k)) {
         app.ui.nav_tab = (*key).into();
     }
 }

@@ -337,6 +337,29 @@ pub(crate) const PROTECTION_PASSWORD: RuleSpec =
 /// §17.14.16 note (a)).
 pub(crate) const HEADERSOURCE_PRESENT: RuleSpec =
     RuleSpec { id: "HEADERSOURCE-PRESENT", severity: Severity::Error, evidence: Evidence::ByConstruction };
+/// `DML-COORDINATE`: an invalid numeric literal in an integer-typed DrawingML
+/// custom geometry coordinate or angle attribute (`ST_PositiveCoordinate`,
+/// `ST_AdjCoordinate`, `ST_AdjAngle`).
+/// Observed (#8231; anchored 2026-12-06 on Word for Windows 16.0.20625.20142 and
+/// Word for Mac 16.114.4 build 26110224): both consumers refuse decimal-fraction
+/// `wR`/`hR` values on `a:arcTo` in a Supported-selected Transitional branch while
+/// opening the integer twin (`27-dml-integer-control.docx`) cleanly, and open
+/// fractional radii inside `mc:Fallback` behind a Supported `mc:Choice`
+/// (`29-dml-fallback-fractional.docx`).
+/// Error requires ALL of: Transitional part profile (root namespace resolved to
+/// a non-Strict URI) + Supported-selected branch at every enclosing level (bare
+/// drawing, Supported `mc:Choice`, or choice-less `mc:Fallback`, with `Requires`
+/// evaluated against a closed exact-URI allowlist of Word MCE capabilities
+/// including `w` and `wps`) + measured fractional geometry (raw XML attribute
+/// values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable whole
+/// part in `a:arcTo` `wR`/`hR` in Transitional or Strict DrawingML namespace).
+/// Every other invalid geometry finding is graded Warning via [`Acc::add_graded`]
+/// using [`DML_COORDINATE_OBSERVED_CONTEXT`] (`Warning` / `Observed`) for Strict
+/// parts and definitively unselected enclosing `mc:AlternateContent` branches, or
+/// [`DML_COORDINATE_UNMEASURED`] (`Warning` / `MsDocumented`) for unresolved part
+/// profiles, unresolved `AlternateContent` selections, unmeasured sibling
+/// attributes, and unmeasured invalid lexical classes.
+pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: `w:contentPart` whose target content type is not `text/xml` (MS-OI29500
 /// Part 1 §17.3.3.2 note (a)).
 pub(crate) const CONTENTPART_TYPE: RuleSpec = RuleSpec { id: "CONTENTPART-TYPE", severity: Severity::Error, evidence: Evidence::ByConstruction };
@@ -365,7 +388,7 @@ pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA",
 /// `Inferred` until drawing target selection is one predicate over resolved relationship state.
 pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
-/// Every default-graded rule (all 58 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
+/// Every default-graded rule (all 59 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
 pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NOT_ZIP,
@@ -391,6 +414,7 @@ pub(crate) const RULES: &[&RuleSpec] = &[
     &NOTE_PR_DANGLING,
     &PROTECTION_PASSWORD,
     &HEADERSOURCE_PRESENT,
+    &DML_COORDINATE,
     &CONTENTPART_TYPE,
     &REL_DUP_ID,
     &REL_DANGLING,
@@ -456,6 +480,15 @@ pub(crate) static MATH_PLACEMENT_PROHIBITED_PARENT: SiteGrade =
 /// `MATH-PLACEMENT` Warning branch for stray math content outside any `m:oMath`.
 pub(crate) static MATH_PLACEMENT_STRAY_WARN: SiteGrade =
     SiteGrade { rule: "MATH-PLACEMENT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `DML-COORDINATE` Warning branch for measured fractional `a:arcTo` radii in a Word-measured
+/// tolerated context (Strict part or definitively unselected `mc:AlternateContent` branch;
+/// anchored on `29-dml-fallback-fractional.docx`).
+pub(crate) static DML_COORDINATE_OBSERVED_CONTEXT: SiteGrade =
+    SiteGrade { rule: "DML-COORDINATE", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `DML-COORDINATE` Warning branch for unmeasured sibling attributes, unmeasured lexical classes,
+/// unresolved part profiles, or unresolved `mc:AlternateContent` selections.
+pub(crate) static DML_COORDINATE_UNMEASURED: SiteGrade =
+    SiteGrade { rule: "DML-COORDINATE", severity: Severity::Warning, evidence: Evidence::MsDocumented };
 
 /// Every site-specific grade in the crate, paired with its provenance variant name;
 /// [`Acc::add_graded`] accepts only `&'static SiteGrade`.
@@ -468,6 +501,8 @@ pub(crate) const SITE_GRADES: &[(&str, &SiteGrade)] = &[
     ("warn", &MEDIA_MAGIC_WARN),
     ("prohibited-parent", &MATH_PLACEMENT_PROHIBITED_PARENT),
     ("stray-warn", &MATH_PLACEMENT_STRAY_WARN),
+    ("observed-context", &DML_COORDINATE_OBSERVED_CONTEXT),
+    ("unmeasured", &DML_COORDINATE_UNMEASURED),
 ];
 
 // Keeps the complete inventory live without #[cfg(test)] surface widening.
@@ -772,6 +807,9 @@ pub(crate) struct Acc {
     findings: Vec<Finding>,
     coverage: Vec<String>,
     checks: Vec<&'static str>,
+    dml_coordinate_checked: bool,
+    /// Document-wide count of measured `DML-COORDINATE` Error findings seen across all XML parts.
+    dml_coordinate_errors: usize,
     incomplete: bool,
     pub(crate) limits: Limits,
     rule_counts: HashMap<&'static str, usize>,
@@ -798,6 +836,45 @@ impl Acc {
         }
 
         self.checks.push(rule);
+    }
+
+    /// Record that a custom geometry scope was reached, once per package.
+    pub(crate) fn ran_dml_coordinate(&mut self) {
+        observation_contract! {
+            rules: "DML-COORDINATE";
+            collections: "-";
+            scope: "report applicability for custom geometry";
+            loss: "custom geometry may be absent from the scanned XML prefix";
+            fallback: "record the rule once when the scanner reaches custom geometry";
+            package_loss: "independent";
+        }
+        if !self.dml_coordinate_checked {
+            self.ran(DML_COORDINATE.id());
+            self.dml_coordinate_checked = true;
+        }
+    }
+
+    /// Count a measured `DML-COORDINATE` Error across the whole document and emit it via
+    /// [`Acc::add`] at most `findings_per_rule + 1` times so repeated overflow Errors cannot
+    /// append duplicate truncation coverage notes.
+    pub(crate) fn add_dml_coordinate_error(&mut self, part: String, message: String) {
+        observation_contract! {
+            rules: "DML-COORDINATE";
+            collections: "-";
+            scope: "document-wide measured DML-COORDINATE error count and capped emission";
+            loss: "per-rule finding cap";
+            fallback: "count every measured error across all XML parts and emit at most cap + 1 times so truncation is noted once";
+            package_loss: "independent";
+        }
+        self.dml_coordinate_errors = self.dml_coordinate_errors.saturating_add(1);
+        if self.dml_coordinate_errors <= self.limits.findings_per_rule.saturating_add(1) {
+            self.add(&DML_COORDINATE, Some(part), message);
+        }
+    }
+
+    /// Document-wide count of measured `DML-COORDINATE` Error findings seen across all XML parts.
+    pub(crate) fn dml_coordinate_errors(&self) -> usize {
+        self.dml_coordinate_errors
     }
 
     /// Record that the archive holds an entry whose identity could not be recovered. Absence

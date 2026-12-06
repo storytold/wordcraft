@@ -1,3 +1,5 @@
+use wordcraft_layout::HideDeleted;
+
 use super::doc_state::{Selection, TypedWord, typed_range};
 use super::locale::SYSTEM_LOCALE;
 use super::snapshot_types::LayoutEntry;
@@ -9,6 +11,25 @@ impl Session {
     pub fn layout(&mut self) -> Arc<DocLayout> {
         let typing = self.typing_word();
         self.layout_with(typing)
+    }
+
+    /// Most recently computed layout for the current document revision, if any.
+    pub(crate) fn cached_layout(&self) -> Option<&DocLayout> {
+        self.layout.iter().flatten().find(|e| e.0.0 == self.rev).map(|e| &*e.5)
+    }
+
+    fn revision_layout_options(&self) -> LayoutOptions {
+        LayoutOptions {
+            hide_deleted: !self.view.show_markup,
+            hide_marked: self.prefs.markup.hidden_deletions(),
+            deletions_in_balloons: self.revisions_in_balloons(),
+            ..LayoutOptions::default()
+        }
+    }
+
+    /// Which tracked deletions the editor leaves out of this story.
+    pub(crate) fn layout_hides_deleted(&self, story: StoryRef) -> HideDeleted {
+        self.revision_layout_options().hides_deleted(story)
     }
 
     /// [`Session::layout`] with `typing` as the word being typed.
@@ -23,8 +44,8 @@ impl Session {
         let spacing = if self.view.read_mode { self.view.read_line_spacing.map(f32::to_bits) } else { None };
         // Deletions in balloons depend on the view (the Comments pane, Read Mode, side by side), so
         // a view change that moves them in or out of the text lays it out again.
-        let hide_deleted = !self.view.show_markup;
-        let deleted = (hide_deleted, self.prefs.markup.hidden_deletions(), self.revisions_in_balloons());
+        let revisions = self.revision_layout_options();
+        let deleted = (revisions.hide_deleted, revisions.hide_marked, revisions.deletions_in_balloons);
         let outline = (mode == ViewMode::Outline).then(|| self.view.outline.view());
         let shown = (self.view.marks || self.prefs.marks.hidden, self.view.field_codes);
         // A dictionary or Language pack installed, removed or edited (in this document's window or
@@ -62,9 +83,6 @@ impl Session {
             read_height: height,
             read_line_spacing: spacing.map(f32::from_bits),
             show_hidden: shown.0,
-            hide_deleted,
-            hide_marked: deleted.1,
-            deletions_in_balloons: deleted.2,
             proofing: self.view.proofing,
             numeral: self.view.numeral.resolve(SYSTEM_LOCALE.get().map(String::as_str)),
             comment_balloons: false,
@@ -77,11 +95,16 @@ impl Session {
             // The editor shows a body page reference as stored until fields are updated.
             output_page_refs: false,
             bookmark_error: None,
+            ..revisions
         };
         let l = Arc::new(wordcraft_layout::layout(&self.doc, &mut self.cache, &opts));
         let [newest, _] = std::mem::take(&mut self.layout);
+        // Only preserve the alternate layout slot for the current document revision (e.g. Print vs
+        // Web/Draft toggling); a superseded revision can never hit `fits()` again and would keep an
+        // obsolete DocLayout live in memory.
+        let prev = newest.filter(|e| e.0 == rev);
         self.layout =
-            [Some((rev, width, height, mode, spacing, l.clone(), self.view.proofing, outline, deleted, self.view.numeral, typing, shown)), newest];
+            [Some((rev, width, height, mode, spacing, l.clone(), self.view.proofing, outline, deleted, self.view.numeral, typing, shown)), prev];
         l
     }
 
@@ -138,6 +161,8 @@ impl Session {
         copy.column = self.column.clone();
         copy.widened = self.widened.clone();
         copy.view = self.view.clone();
+        copy.page_hint = self.page_hint;
+        copy.hf_section = self.hf_section;
         copy.prefs = self.prefs.clone();
         copy.path = self.path.clone();
         copy.file_name = self.file_name.clone();
@@ -273,5 +298,34 @@ impl Session {
             }
             self.relayout();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_drops_stale_revision_slot_but_keeps_same_revision_mode() {
+        let _dict_guard = crate::custom_dict::dict_test_lock();
+        let mut session = Session::new(Document::new());
+        let first = session.layout();
+        let first_weak = Arc::downgrade(&first);
+        drop(first);
+
+        // Switching view mode at the same revision keeps the prior layout in `layout[1]`.
+        session.view.mode = ViewMode::Draft;
+        let same_rev_other_mode = session.layout();
+        assert!(first_weak.upgrade().is_some(), "same-revision alternate view mode stays cached");
+
+        let draft_weak = Arc::downgrade(&same_rev_other_mode);
+        drop(same_rev_other_mode);
+
+        // Advancing `rev` makes earlier layouts unreachable: building the new layout must drop them.
+        session.run("text.insert", &serde_json::json!({"text": "hello"})).expect("insert");
+        let after_edit = session.layout();
+        assert!(draft_weak.upgrade().is_none(), "superseded revision layout must be dropped");
+        assert!(first_weak.upgrade().is_none(), "older revision layout must not remain live");
+        drop(after_edit);
     }
 }

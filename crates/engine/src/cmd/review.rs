@@ -12,16 +12,16 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 mod changes;
 mod comments;
 mod proofing;
+pub use proofing::thesaurus_word;
 
 pub(crate) use changes::StyleTarget;
 pub use changes::{
     DELETION_TEXT_CHARS, DeletionBalloon, deletion_balloons, format_changes, has_deletions, has_format_changes, move_changes, tracking_json,
 };
 use changes::{list_changes, nav_change, resolve_all_then, resolve_sel_then, tracking_options};
-use comments::{
-    comment_at_caret, comments_change, delete_comment, edit_comment, list_comments, nav_comment, new_comment, reply, validate_comment_id,
-};
+pub use comments::resolve_comment_target;
 pub use comments::{comment_list, comment_range_at_caret};
+use comments::{comments_change, delete_comment, edit_comment, list_comments, nav_comment, new_comment, reply, resolve_comment};
 use proofing::{all_issues, issue_at, next_issue, suggestions, thesaurus, word_count};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -36,14 +36,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("review.deleteComment", "Delete", "Review › Comments", delete_comment).params(
             r#"{"id"?: non-negative 32-bit JSON integer (omit to use the caret), "all"?: bool (every comment), "resolved"?: bool (every resolved comment, with its replies; wins over all)}"#,
         ),
-        CommandSpec::new("review.resolveComment", "Resolve", "Review › Comments", |s, v| {
-            validate_comment_id(v)?;
-            let id = p::u64(v, "id").map(|x| x as u32).or_else(|| comment_at_caret(s)).ok_or_else(|| CmdError::Params("`id` required".into()))?;
-            let c = s.doc.comments.get_mut(&id).ok_or_else(|| CmdError::Params("no such comment".into()))?;
-            c.resolved = p::bool(v, "value").unwrap_or(!c.resolved);
-            sel_result(s)
-        })
-        .params(r#"{"id"?: non-negative 32-bit JSON integer (omit to use the caret), "value"?: bool (omit to toggle)}"#),
+        CommandSpec::new("review.resolveComment", "Resolve", "Review › Comments", resolve_comment)
+            .params(r#"{"id"?: non-negative 32-bit JSON integer (a comment or reply; omit to use the caret), "value"?: bool (omit to toggle the whole thread)}"#),
         CommandSpec::new("review.nextComment", "Next", "Review › Comments", |s, _| nav_comment(s, 1)).pure(),
         CommandSpec::new("review.previousComment", "Previous", "Review › Comments", |s, _| nav_comment(s, -1)).pure(),
         CommandSpec::new("review.comments", "Show Comments", "Review › Comments", list_comments).pure(),
@@ -61,6 +55,12 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"next"?: bool (then select the next change)}"#),
         CommandSpec::new("review.reject", "Reject", "Review › Changes", |s, v| resolve_sel_then(s, v, false))
             .params(r#"{"next"?: bool (then select the next change)}"#),
+        CommandSpec::new("review.acceptAndNext", "Accept and Move to Next", "Review › Changes", |s, _| {
+            resolve_sel_then(s, &json!({"next": true}), true)
+        }),
+        CommandSpec::new("review.rejectAndNext", "Reject and Move to Next", "Review › Changes", |s, _| {
+            resolve_sel_then(s, &json!({"next": true}), false)
+        }),
         CommandSpec::new("review.nextChange", "Next Change", "Review › Changes", |s, _| nav_change(s, 1)).pure(),
         CommandSpec::new("review.previousChange", "Previous Change", "Review › Changes", |s, _| nav_change(s, -1)).pure(),
         CommandSpec::new("review.markup", "Display for Review", "Review › Tracking", |s, v| {

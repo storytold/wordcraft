@@ -67,8 +67,8 @@ struct App {
     settings: SharedSettings<Prefs>,
     /// The print spool, a handle on the one in the app's services: jobs being sent finish first.
     spool: Spool,
-    /// The control server, when `--control` started one; it removes the token file it made.
-    control: Option<control_server::Control>,
+    /// The token file `--control` wrote, removed at exit; its server runs in the agent link.
+    control: Option<control_server::TokenFile>,
     /// The app binary's last step as the app leaves, run once at the end of `finish` (a Nightly
     /// quit ends the process inside AppKit's terminate, after eframe's `on_exit`).
     exit: Option<Box<dyn FnOnce()>>,
@@ -118,8 +118,8 @@ impl App {
         if let Err(e) = self.settings.lock().flush() {
             log::warn!("preferences: {e}");
         }
-        if let Some(control) = self.control.take() {
-            control.shut_down();
+        if let Some(file) = self.control.take() {
+            file.remove();
         }
         if !launch_profile::current().is_nightly() {
             self.app.start_pending_update();
@@ -149,6 +149,21 @@ impl eframe::App for App {
     }
     fn on_exit(&mut self) {
         self.finish();
+    }
+}
+
+/// Files dropped on a document window. eframe hands `raw_input_hook` only the root's and deferred
+/// viewports' input, and document windows are immediate viewports (every one under the windowless
+/// root), so their drops come through this hook. It runs first and takes the batch, so nothing reads
+/// it twice.
+struct ChildDrops(IntakeSender);
+
+impl eframe::ViewportHooks for ChildDrops {
+    fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if raw.viewport_id != egui::ViewportId::ROOT && !raw.dropped_files.is_empty() {
+            self.0.dropped(dropped_files(raw));
+            raw.dropped_files.clear();
+        }
     }
 }
 
@@ -463,6 +478,46 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     Some(launch_profile::passthrough_args(early.passthrough_args, had_separator))
 }
 
+/// Runs the app with the windowless root when `windowless` is set, and with the visible root when it is not. eframe
+/// refuses a windowless root on a session that cannot run it before it calls the creator, which then stays in its
+/// cell for a retry with the visible root: the app always starts.
+fn run_with_visible_root_fallback(
+    creator: eframe::AppCreator<'static>,
+    windowless: Arc<std::sync::atomic::AtomicBool>,
+    mut options: eframe::NativeOptions,
+) -> eframe::Result {
+    use std::sync::atomic::Ordering::Relaxed;
+    let creator = std::rc::Rc::new(std::cell::RefCell::new(Some(creator)));
+    let name = wordcraft_ui_egui::os_window::name_for(wordcraft_ui_egui::os_window::identity());
+    let run = |options: eframe::NativeOptions| {
+        let creator = creator.clone();
+        eframe::run_native(
+            name,
+            options,
+            Box::new(move |cc| match creator.borrow_mut().take() {
+                Some(create) => create(cc),
+                None => Err("the app was already created".into()),
+            }),
+        )
+    };
+    let on = windowless.load(Relaxed);
+    // The clone keeps no event-loop hook, which only the X11 start sets and that start is windowed.
+    let mut visible_root = on.then(|| options.clone());
+    if on {
+        options.root_viewport_mode = eframe::RootViewportMode::Windowless;
+    }
+    let result = run(options);
+    if let Err(eframe::Error::UnsupportedConfiguration(reason)) = &result
+        && let Some(options) = visible_root.take()
+        && creator.borrow().is_some()
+    {
+        log::warn!("windowless root unavailable ({reason}); starting with a visible root window");
+        windowless.store(false, Relaxed);
+        return run(options);
+    }
+    result
+}
+
 /// Parses the command line, installs logging and the panic hook, restores preferences and window
 /// geometry, opens requested documents or the Start screen, starts the control server when
 /// asked, and runs the eframe event loop.
@@ -492,6 +547,9 @@ fn main() -> eframe::Result {
     let updates_unsafe = start_over_failed.is_some();
     #[cfg(not(target_os = "linux"))]
     let updates_unsafe = false;
+    // Before any thread or logger starts: re-exec on Linux glibc with MALLOC_TRIM_THRESHOLD_
+    // fixed so large freed document/render buffers return to the OS.
+    wordcraft_engine::malloc_tuning::apply();
     // First, so the panic hook (set once, by this call; the later one only gives it the crash-log
     // folder) and every start-up warning are recorded.
     let logger = logs::install(LogNames::new("wordcraft"));
@@ -673,6 +731,7 @@ fn main() -> eframe::Result {
     // Registered before the event loop starts, so it catches the Finder event that launched us as
     // well as later ones. Lives until the event loop returns.
     let drops = intake.sender();
+    options.viewport_hooks = Some(Arc::new(ChildDrops(drops.clone())));
     #[cfg(target_os = "macos")]
     let _apple_events = craft::platform::open::apple_events::install(sender);
     #[cfg(not(target_os = "macos"))]
@@ -702,138 +761,180 @@ fn main() -> eframe::Result {
     let noticed_for_exit = unclean_notice_shown.clone();
     let noticed_in_window = unclean_notice_shown.clone();
     let exit_settings = settings.clone();
-    let result = eframe::run_native(
-        wordcraft_ui_egui::os_window::name_for(wordcraft_ui_egui::os_window::identity()),
-        options,
-        Box::new(move |cc| {
-            let ctx = cc.egui_ctx.clone();
-            let _ = repaint.set(ctx.clone());
-            let wake = {
+    // The root window is never shown (ADR 0001): eframe runs a windowless root and every document is a child
+    // window. X11, XWayland and BSD on X11 cannot, so they keep the visible root (the ADR's amendment). The mode
+    // is read by the app creator, which runs once the mode is settled.
+    let windowless = Arc::new(std::sync::atomic::AtomicBool::new(!x11));
+    let windowless_in_app = windowless.clone();
+    let creator: eframe::AppCreator<'static> = Box::new(move |cc| {
+        let ctx = cc.egui_ctx.clone();
+        let _ = repaint.set(ctx.clone());
+        let wake = {
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        };
+        // The interface language: the saved choice, else the system's.
+        let lang = wordcraft_ui_egui::i18n::Lang::from_pref(&settings.lock().get().language);
+        let (file_service, panels) = FileService::new(Wake::new(wake.clone()));
+        let host = Arc::new(
+            Host::builder(wordcraft_ui_egui::APP)
+                .i18n(wordcraft_ui_egui::i18n::catalogs())
+                .files(Arc::new(file_service))
+                .settings(Arc::new(settings.clone()))
+                .lang(lang.craft_lang())
+                .build(),
+        );
+        let shell = ShellInfo::current().backend(if x11 { Backend::X11 } else { Backend::from_env() });
+        let mut spec = InstallSpec::new(shell, Arc::new(SystemWindows))
+            .app_id(wordcraft_ui_egui::os_window::app_id())
+            .system(SystemReader::start(wake))
+            .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png)))
+            .placement(placement);
+        // The runtime and eframe must agree on the root.
+        if windowless_in_app.load(std::sync::atomic::Ordering::Relaxed) {
+            spec = spec.windowless_root();
+        }
+        // PLAN: assumed `wordcraft_ui_egui::ui_fonts` re-exports sh.A10's `app::fonts::ui_fonts` (`mod app` is private; app-hub/shell-w11).
+        embed::install(&ctx, spec, &wordcraft_ui_egui::ui_fonts(lang)).map_err(|e| format!("the runtime could not be installed: {e}"))?;
+        // The system region picks the new document's paper, the units and the decimal
+        // separator (#838).
+        let region = region::system();
+        let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::blank_document(&region) };
+        let mut session = Session::new(doc);
+        session.system_region = region;
+        // The custom dictionary's words (#40) count as loaded settings.
+        if prefs::enabled()
+            && let Some(path) = prefs::user_dict_path()
+        {
+            prefs::load_user_dictionary(&mut session, &settings, path);
+        }
+        let spool = Spool::new(host.jobs_shared().clone());
+        let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
+        // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
+        if let Some(state) = &cc.wgpu_render_state {
+            let info = state.adapter.get_info();
+            let software = info.device_type == eframe::wgpu::DeviceType::Cpu;
+            if software {
+                log::warn!("graphics: drawing in software on {} ({:?}): animations that follow the system are off", info.name, info.backend);
+            }
+            app.set_software_drawing(software);
+        }
+        // PLAN: writer note 9 puts `with_settings` after `with_control`; it comes first here because
+        // the region check below reads the saved region the settings apply.
+        if std::env::var("WORDCRAFT_FILE_DIALOG").is_ok_and(|v| v.trim().eq_ignore_ascii_case("builtin")) {
+            app = app.with_fallback_chooser(true);
+        }
+        if nightly {
+            // The Launcher installs Nightly; Help › Check for Updates says so instead.
+            app.use_launcher_updates();
+        } else {
+            app.set_startup_update_check(true);
+            // After the preferences, so the reason it gives is in the interface language.
+            if updates_unsafe {
+                app.disable_self_update();
+            }
+        }
+        // Language packs from the suite's font store; an Install click is the person's own.
+        // Nightly keeps its own store in the profile, so a pack installed there is not a
+        // change to the stable apps' shared fonts.
+        match launch_profile::current().root() {
+            Some(root) => wordcraft_engine::packs::use_font_store_in(root.join("FontStore"), true),
+            None => {
+                wordcraft_engine::packs::use_font_store(true);
+            }
+        }
+        // A region chosen in File › Options replaces the system's for the first blank
+        // document too (#838).
+        if !sample && app.session.prefs.region.is_some() {
+            let doc = app.session.blank_document();
+            app.replace_startup_document(doc);
+        }
+        app.tell_about_font_downloads();
+        if prefs::enabled()
+            && let Some(dir) = wordcraft_control_key::settings_dir()
+        {
+            let ctx = ctx.clone();
+            if let Err(e) = app.session.enable_recovery(dir.join("recovery"), Arc::new(move || ctx.request_repaint())) {
+                log::warn!("local recovery unavailable: {e}");
+            }
+        }
+        // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents)
+        // names WordCraft, the agent link serves them and publishes where, so `wordcraft-cli mcp`
+        // finds the window. `--control` runs its own server for the whole run instead. Allow
+        // Agent Control off (File › Options › Agents) refuses both. A Nightly window serves none.
+        let mut control_server = None;
+        if !nightly {
+            let settings_dir = wordcraft_control_key::settings_dir();
+            // A file a crashed launch left behind names a port nothing serves; before this
+            // launch's own listener, so it doesn't keep it.
+            if let Some(dir) = &settings_dir {
+                craft::automation::agents::remove_stale_connection(dir);
+            }
+            let allow = settings.lock().get().integrations.allow_agent_control;
+            let launched = match control.port {
+                Some(port) if !allow => {
+                    complain(format_args!("File › Options › Agents › Allow Agent Control is off: not listening on port {port}"));
+                    None
+                }
+                Some(port) => control_server::start(&control, port, WindowHost::of(&ctx), settings_dir.as_deref()),
+                None => None,
+            };
+            let link = match launched {
+                Some((rx, started)) => {
+                    app = app.with_control(ControlChannel::new(rx));
+                    let (listening, token_file) = started.split();
+                    control_server = Some(token_file);
+                    craft::automation::agents::AgentLink::from_launch(listening)
+                }
+                None => craft::automation::agents::AgentLink::new(settings_dir, format!("WordCraft {}", env!("CARGO_PKG_VERSION"))),
+            };
+            let switch = craft::automation::agents::AgentSwitch::watch(wordcraft_ui_egui::agents::LAUNCHER_APP_ID, {
                 let ctx = ctx.clone();
                 move || ctx.request_repaint()
-            };
-            // The interface language: the saved choice, else the system's.
-            let lang = wordcraft_ui_egui::i18n::Lang::from_pref(&settings.lock().get().language);
-            let (file_service, panels) = FileService::new(Wake::new(wake.clone()));
-            let host = Arc::new(
-                Host::builder(wordcraft_ui_egui::APP)
-                    .i18n(wordcraft_ui_egui::i18n::catalogs())
-                    .files(Arc::new(file_service))
-                    .settings(Arc::new(settings.clone()))
-                    .lang(lang.craft_lang())
-                    .build(),
-            );
-            let shell = ShellInfo::current().backend(if x11 { Backend::X11 } else { Backend::from_env() });
-            let spec = InstallSpec::new(shell, Arc::new(SystemWindows))
-                .app_id(wordcraft_ui_egui::os_window::app_id())
-                .system(SystemReader::start(wake))
-                .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png)))
-                .placement(placement);
-            // PLAN: assumed `wordcraft_ui_egui::ui_fonts` re-exports sh.A10's `app::fonts::ui_fonts` (`mod app` is private; app-hub/shell-w11).
-            embed::install(&ctx, spec, &wordcraft_ui_egui::ui_fonts(lang)).map_err(|e| format!("the runtime could not be installed: {e}"))?;
-            // The system region picks the new document's paper, the units and the decimal
-            // separator (#838).
-            let region = region::system();
-            let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::blank_document(&region) };
-            let mut session = Session::new(doc);
-            session.system_region = region;
-            // The custom dictionary's words (#40) count as loaded settings.
-            if prefs::enabled()
-                && let Some(path) = prefs::user_dict_path()
-            {
-                prefs::load_user_dictionary(&mut session, &settings, path);
+            });
+            app = app.with_agents(wordcraft_ui_egui::agents::Agents::new(link, switch));
+        }
+        // Nothing to open (no files, no sample, no control channel driving the editor): start
+        // on File › Home, as Word does (#766), unless the Start screen option is off. Files
+        // the OS hands over later open on top of it and close it.
+        if files.is_empty() && other_files.is_empty() && !sample && control.port.is_none() {
+            app.start_screen();
+        }
+        // A Word template named here starts a new document based on it (#3433).
+        for f in files {
+            if let Err(e) = app.open_from_platform(&f, None) {
+                app.report_open_failure(&f, &e);
             }
-            let spool = Spool::new(host.jobs_shared().clone());
-            let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
-            // PLAN: writer note 9 puts `with_settings` after `with_control`; it comes first here because
-            // the region check below reads the saved region the settings apply.
-            if std::env::var("WORDCRAFT_FILE_DIALOG").is_ok_and(|v| v.trim().eq_ignore_ascii_case("builtin")) {
-                app = app.with_fallback_chooser(true);
-            }
-            if nightly {
-                // The Launcher installs Nightly; Help › Check for Updates says so instead.
-                app.use_launcher_updates();
-            } else {
-                app.set_startup_update_check(true);
-                // After the preferences, so the reason it gives is in the interface language.
-                if updates_unsafe {
-                    app.disable_self_update();
-                }
-            }
-            // Language packs from the suite's font store; an Install click is the person's own.
-            // Nightly keeps its own store in the profile, so a pack installed there is not a
-            // change to the stable apps' shared fonts.
-            match launch_profile::current().root() {
-                Some(root) => wordcraft_engine::packs::use_font_store_in(root.join("FontStore"), true),
-                None => {
-                    wordcraft_engine::packs::use_font_store(true);
-                }
-            }
-            // A region chosen in File › Options replaces the system's for the first blank
-            // document too (#838).
-            if !sample && app.session.prefs.region.is_some() {
-                let doc = app.session.blank_document();
-                app.replace_startup_document(doc);
-            }
-            app.tell_about_font_downloads();
-            if prefs::enabled()
-                && let Some(dir) = wordcraft_control_key::settings_dir()
-            {
-                let ctx = ctx.clone();
-                if let Err(e) = app.session.enable_recovery(dir.join("recovery"), Arc::new(move || ctx.request_repaint())) {
-                    log::warn!("local recovery unavailable: {e}");
-                }
-            }
-            let mut control_server = None;
-            if !nightly
-                && let Some(port) = control.port
-                && let Some((rx, started)) =
-                    control_server::start(&control, port, WindowHost::of(&ctx), wordcraft_control_key::settings_dir().as_deref())
-            {
-                app = app.with_control(ControlChannel::new(rx));
-                control_server = Some(started);
-            }
-            // Nothing to open (no files, no sample, no control channel driving the editor): start
-            // on File › Home, as Word does (#766), unless the Start screen option is off. Files
-            // the OS hands over later open on top of it and close it.
-            if files.is_empty() && other_files.is_empty() && !sample && control.port.is_none() {
-                app.start_screen();
-            }
-            // A Word template named here starts a new document based on it (#3433).
-            for f in files {
-                if let Err(e) = app.open_from_platform(&f, None) {
-                    app.report_open_failure(&f, &e);
-                }
-            }
-            for f in other_files {
-                open_non_unicode(&mut app, &f);
-            }
-            // The personal agent files, the session record and the control token all live in the
-            // profile; the app's own services are built with the nightly rule in mind.
-            if let Some(warning) = &session_health_warning {
-                app.status_long(warning.clone());
-            }
-            if previous_nightly_unclean {
-                app.status_long(
+        }
+        for f in other_files {
+            open_non_unicode(&mut app, &f);
+        }
+        // The personal agent files, the session record and the control token all live in the
+        // profile; the app's own services are built with the nightly rule in mind.
+        if let Some(warning) = &session_health_warning {
+            app.status_long(warning.clone());
+        }
+        if previous_nightly_unclean {
+            app.status_long(
                     "The previous WordCraft Nightly session did not finish normally. You can report a problem from Help › About. No diagnostics have been sent.",
                 );
-                noticed_in_window.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            Ok(Box::new(App {
-                #[cfg(target_os = "macos")]
-                native_menu: native_menu::install(&ctx, &app),
-                app,
-                panels,
-                drops,
-                settings,
-                spool,
-                control: control_server,
-                exit: Some(Box::new(move || {
-                    nightly_session::finish_once(&session_for_exit, noticed_for_exit.load(std::sync::atomic::Ordering::Relaxed));
-                })),
-            }))
-        }),
-    );
+            noticed_in_window.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(Box::new(App {
+            #[cfg(target_os = "macos")]
+            native_menu: native_menu::install(&ctx, &app),
+            app,
+            panels,
+            drops,
+            settings,
+            spool,
+            control: control_server,
+            exit: Some(Box::new(move || {
+                nightly_session::finish_once(&session_for_exit, noticed_for_exit.load(std::sync::atomic::Ordering::Relaxed));
+            })),
+        }))
+    });
+    let result = run_with_visible_root_fallback(creator, windowless, options);
     // The exit hook has run; this is the no-op fallback for a start that created no window.
     nightly_session::finish_once(&nightly_watch, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     // The app is dropped by now: whatever it saved on the way out is in the store.
@@ -1197,6 +1298,54 @@ mod smoke {
         run.settle();
         assert!(run.app.app.dialog_host_mut().is_empty(), "Escape dismisses About");
         assert_eq!(run.app.app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), before);
+    }
+
+    /// With a modal dialog open, Quit stays enabled and ⌘Q / menu Quit still run `ui.quit`:
+    /// a clean document quits and a modified one opens Save Changes (#8792).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_quit_works_while_a_modal_dialog_is_open() {
+        use craft::menu::{ItemRole, NativeMenu};
+
+        let mut clean = Run::new();
+        let fake = native_menu::FakeBackend::default();
+        let synced = fake.synced.clone();
+        let events = fake.events.clone();
+        let dispatch_cell = fake.dispatch.clone();
+        clean.app.native_menu = Some(NativeMenu::new(Box::new(fake)));
+        clean.app.app.run("ui.dialog", json!({"name": "about"})).unwrap();
+        clean.settle();
+        assert!(clean.app.app.dialog_host_mut().shows_modal());
+        let quit = {
+            let bars = synced.borrow();
+            let bar = bars.last().unwrap();
+            let about = bar.items().into_iter().find(|item| item.role == Some(ItemRole::About)).unwrap();
+            let quit = bar.items().into_iter().find(|item| item.role == Some(ItemRole::Quit)).unwrap();
+            assert!(!about.enabled, "About is greyed while About is open");
+            assert!(quit.enabled, "Quit stays enabled while About is open");
+            quit.clone()
+        };
+        let dispatch = dispatch_cell.borrow().as_ref().unwrap().clone();
+        let cmd_q = quit.shortcut.unwrap();
+        events.borrow_mut().push(dispatch.chosen(&quit.command, Some(&cmd_q), quit.layout_shortcut, true, cmd_q.mods, None));
+        clean.settle();
+        assert!(clean.app.app.quit_requested, "Cmd+Q quits a clean document while About is open");
+
+        let mut dirty = Run::new();
+        let fake = native_menu::FakeBackend::default();
+        let events = fake.events.clone();
+        let dispatch_cell = fake.dispatch.clone();
+        dirty.app.native_menu = Some(NativeMenu::new(Box::new(fake)));
+        dirty.app.app.run("text.insert", json!({"text": "unsaved"})).unwrap();
+        dirty.app.app.run("ui.dialog", json!({"name": "paragraph"})).unwrap();
+        dirty.settle();
+        assert!(dirty.app.app.dialog_host_mut().shows_modal());
+        let dispatch = dispatch_cell.borrow().as_ref().unwrap().clone();
+        events.borrow_mut().push(dispatch.chosen(&quit.command, Some(&cmd_q), quit.layout_shortcut, false, Default::default(), None));
+        dirty.settle();
+        assert!(!dirty.app.app.quit_requested, "Quit asks Save Changes first for a modified document");
+        dirty.app.app.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+        assert!(dirty.app.app.quit_requested, "Don't Save completes the quit");
     }
 }
 
