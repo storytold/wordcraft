@@ -2,7 +2,7 @@
 //! with the ordinary validator tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -54,50 +54,77 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
 
     // Struct-literal construction of authority-sealed types is forbidden everywhere outside
     // `src/package/authority.rs` (distinguished from `-> Type {` function signatures).
-    let forbidden_struct_literals = ["Withheld", "OpcScope", "EntryScope", "TransitionalScope", "PartRef", "RawZip", "SealedPackage"];
+    let forbidden_struct_literals =
+        ["Withheld", "OpcScope", "EntryScope", "TransitionalScope", "OwnerScope", "PartRef", "MediaMismatch", "RawZip", "SealedPackage"];
 
-    // Reading ZIP archives outside authority.
-    let zip_reader_tokens = ["ZipArchive", "ZipFile"];
-
-    // Raw ZIP central/local/EOCD header signatures (matched case-insensitively with `_` stripped).
-    let raw_zip_signatures = ["0x02014b50", "0x04034b50", "0x06054b50"];
-
-    // Synthetic ZIP fixture writing (`zip::`, `ZipWriter`).
-    let zip_writer_tokens = ["zip::", "ZipWriter"];
-
-    // Reviewed exception list: independent test oracles allowed to read fixture ZIPs directly.
-    let zip_reader_oracle_exceptions: BTreeSet<&str> = BTreeSet::from([
-        "src/zip_name_tests.rs", // independent `zip` filename-decoding oracle included in authority::tests
-        "tests/it/round21.rs",   // independent fixture ZIP oracle
-        "tests/it/round22.rs",   // independent central-directory / EOCD fixture oracle
-        "tests/it/round23.rs",   // independent central-directory / EOCD fixture oracle
+    // Reviewed token-precise exception table for test/oracle files outside `package::authority`.
+    // Every entry names the EXACT ZIP reader/writer identifiers and raw-header signature tokens
+    // permitted in that file:
+    //   - any detected token absent from a file's permitted set FAILS the test;
+    //   - any permitted token no longer present in the file FAILS as stale (substring imports such
+    //     as `raw_zip::` never satisfy `zip::` or writer identifiers).
+    // For `src/` files this exception applies strictly to `#[cfg(test)]` / `*_tests.rs`; production
+    // `src/` code has ZERO exceptions.
+    let reviewed_exceptions: BTreeMap<&str, &[&str]> = BTreeMap::from([
+        // #[cfg(test)] synthetic .docx fixture builders (`ZipWriter`) + local/central uncompressed-size patching
+        ("src/lib.rs", &["zip::", "ZipWriter", "SimpleFileOptions", "CompressionMethod", "raw-lfh-bstr", "raw-cdfh-bstr"][..]),
+        // synthetic .docx fixture builder (`ZipWriter`)
+        ("src/resolution_tests.rs", &["zip::", "ZipWriter", "SimpleFileOptions", "CompressionMethod"][..]),
+        // independent `zip` filename-decoding oracle included in `authority::tests`
+        ("src/zip_name_tests.rs", &["zip::", "ZipArchive"][..]),
+        // shared integration-test fixture builder (`ZipWriter`) + case/duplicate raw-header patching
+        ("tests/common/mod.rs", &["zip::", "ZipWriter", "SimpleFileOptions", "CompressionMethod", "raw-lfh-bytes", "raw-cdfh-bytes"][..]),
+        // synthetic stored-ZIP fixture builder
+        ("tests/common/raw_zip.rs", &["raw-lfh-hex", "raw-cdfh-hex", "raw-eocd-hex"][..]),
+        // synthetic deflated-payload fixture builder (`ZipWriter`) + byte-string local/central header patching
+        (
+            "tests/it/round20.rs",
+            &["zip::", "ZipWriter", "FileOptions", "ExtendedFileOptions", "CompressionMethod", "raw-lfh-bstr", "raw-cdfh-bstr"][..],
+        ),
+        // synthetic encrypted-flag local/central header patching
+        ("tests/it/round20_recording.rs", &["raw-lfh-bstr", "raw-cdfh-bstr"][..]),
+        // synthetic raw-ZIP EOCD/CD fixture builder + independent `ZipArchive` oracle
+        (
+            "tests/it/round21.rs",
+            &["zip::", "ZipArchive", "raw-lfh-hex", "raw-cdfh-hex", "raw-eocd-hex", "raw-zip64-eocd-hex", "raw-zip64-loc-hex"][..],
+        ),
+        // synthetic malformed/EOCD fixture builder + independent `ZipArchive` oracle
+        (
+            "tests/it/round22.rs",
+            &[
+                "zip::",
+                "ZipArchive",
+                "ZipWriter",
+                "SimpleFileOptions",
+                "CompressionMethod",
+                "raw-lfh-bytes",
+                "raw-lfh-hex",
+                "raw-cdfh-hex",
+                "raw-eocd-hex",
+                "raw-zip64-eocd-hex",
+                "raw-zip64-loc-hex",
+            ][..],
+        ),
+        // synthetic malformed/EOCD fixture builder + independent `ZipArchive` oracle
+        (
+            "tests/it/round23.rs",
+            &[
+                "zip::",
+                "ZipArchive",
+                "ZipWriter",
+                "SimpleFileOptions",
+                "CompressionMethod",
+                "raw-lfh-bytes",
+                "raw-lfh-hex",
+                "raw-cdfh-hex",
+                "raw-eocd-hex",
+                "raw-zip64-eocd-hex",
+                "raw-zip64-loc-hex",
+            ][..],
+        ),
     ]);
 
-    // Reviewed exception list: synthetic malformed/stored raw-ZIP fixture builders.
-    let raw_zip_fixture_exceptions: BTreeSet<&str> = BTreeSet::from([
-        "tests/common/raw_zip.rs", // synthetic stored-ZIP fixture builder
-        "tests/it/round21.rs",     // synthetic raw-ZIP EOCD/CD fixture builder
-        "tests/it/round22.rs",     // synthetic malformed/EOCD ZIP fixture builder
-        "tests/it/round23.rs",     // synthetic malformed/EOCD ZIP fixture builder
-    ]);
-
-    // Reviewed exception list: test files allowed to construct synthetic ZIP fixtures with `zip::`
-    // (for `src/` files this exception applies strictly to `#[cfg(test)]` / `*_tests.rs`, never prod).
-    let zip_test_fixture_exceptions: BTreeSet<&str> = BTreeSet::from([
-        "src/lib.rs",              // #[cfg(test)] synthetic .docx fixture builders (`ZipWriter` only)
-        "src/resolution_tests.rs", // synthetic .docx fixture builder (`ZipWriter` only)
-        "src/zip_name_tests.rs",   // independent `zip` filename-decoding oracle
-        "tests/common/mod.rs",     // shared integration test fixture builder (`ZipWriter` only)
-        "tests/it/round20.rs",     // synthetic deflated-payload fixture builder (`ZipWriter` only)
-        "tests/it/round21.rs",     // independent fixture ZIP oracle
-        "tests/it/round22.rs",     // synthetic fixture builder + independent oracle
-        "tests/it/round23.rs",     // synthetic fixture builder + independent oracle
-    ]);
-
-    let mut used_reader_exceptions: BTreeSet<String> = BTreeSet::new();
-    let mut used_raw_sig_exceptions: BTreeSet<String> = BTreeSet::new();
-    let mut used_writer_exceptions: BTreeSet<String> = BTreeSet::new();
-
+    let mut visited_exception_files: BTreeSet<String> = BTreeSet::new();
     let mut saw_authority = false;
 
     for path in src_files.iter().chain(test_files.iter()) {
@@ -106,6 +133,7 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
             continue;
         }
         let raw = fs::read_to_string(path).unwrap();
+        let comments_stripped = strip_comments_only(&raw);
         let masked = strip_comments_and_strings(&raw);
 
         if rel == "src/package/authority.rs" {
@@ -119,8 +147,8 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
         //    zero exceptions for any raw ZIP, authority-internal, or capability token.
         if rel.starts_with("src/") && !rel.ends_with("_tests.rs") {
             let prod = strip_cfg_test_modules(&masked);
-            let prod_norm = normalize_hex_tokens(&prod);
-            for needle in forbidden_authority_tokens.iter().chain(&zip_reader_tokens).chain(&zip_writer_tokens) {
+            let prod_comments = strip_cfg_test_modules_using(&comments_stripped, &masked);
+            for needle in forbidden_authority_tokens {
                 assert!(
                     !prod.contains(needle),
                     "authority boundary violation in {rel} (production): forbidden token `{needle}` found outside package::authority"
@@ -132,12 +160,11 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
                     "authority boundary violation in {rel} (production): forbidden struct literal `{ty} {{` found outside package::authority"
                 );
             }
-            for sig in raw_zip_signatures {
-                assert!(
-                    !prod_norm.contains(sig),
-                    "authority boundary violation in {rel} (production): raw ZIP signature `{sig}` found outside package::authority"
-                );
-            }
+            let prod_zip_tokens = collect_zip_and_raw_tokens(&prod, &prod_comments);
+            assert!(
+                prod_zip_tokens.is_empty(),
+                "authority boundary violation in {rel} (production): forbidden ZIP/raw-header tokens {prod_zip_tokens:?} found outside package::authority"
+            );
         }
 
         // 2. Full file (including `#[cfg(test)]`, `*_tests.rs`, and `tests/**`):
@@ -152,48 +179,140 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
             );
         }
 
-        //    - ZIP reader tokens require a named entry in `zip_reader_oracle_exceptions`.
-        let uses_reader = zip_reader_tokens.iter().any(|needle| masked.contains(needle));
-        if uses_reader {
-            assert!(
-                zip_reader_oracle_exceptions.contains(rel.as_str()),
-                "authority boundary violation in {rel}: ZIP reader (`ZipArchive`/`ZipFile`) outside reviewed oracle exception list"
-            );
-            used_reader_exceptions.insert(rel.clone());
+        //    - ZIP reader/writer identifiers and raw-header signatures require an exact token-precise
+        //      entry in `reviewed_exceptions`.
+        let actual_tokens = collect_zip_and_raw_tokens(&masked, &comments_stripped);
+        let permitted_tokens: BTreeSet<&str> = reviewed_exceptions.get(rel.as_str()).map(|list| list.iter().copied().collect()).unwrap_or_default();
+        if reviewed_exceptions.contains_key(rel.as_str()) {
+            visited_exception_files.insert(rel.clone());
         }
-
-        //    - Raw ZIP signatures require a named entry in `raw_zip_fixture_exceptions`.
-        let masked_norm = normalize_hex_tokens(&masked);
-        let uses_raw_sig = raw_zip_signatures.iter().any(|sig| masked_norm.contains(sig));
-        if uses_raw_sig {
-            assert!(
-                raw_zip_fixture_exceptions.contains(rel.as_str()),
-                "authority boundary violation in {rel}: raw ZIP signature outside reviewed fixture exception list"
-            );
-            used_raw_sig_exceptions.insert(rel.clone());
-        }
-
-        //    - `zip::` / `ZipWriter` fixture helpers require a named entry in `zip_test_fixture_exceptions`.
-        let uses_writer = zip_writer_tokens.iter().any(|needle| masked.contains(needle));
-        if uses_writer {
-            assert!(
-                zip_test_fixture_exceptions.contains(rel.as_str()),
-                "authority boundary violation in {rel}: `zip::`/`ZipWriter` outside reviewed test-fixture exception list"
-            );
-            used_writer_exceptions.insert(rel.clone());
-        }
+        let unpermitted: Vec<&str> = actual_tokens.difference(&permitted_tokens).copied().collect();
+        assert!(
+            unpermitted.is_empty(),
+            "authority boundary violation in {rel}: unpermitted ZIP/raw-header tokens {unpermitted:?} outside reviewed exception list"
+        );
+        let stale: Vec<&str> = permitted_tokens.difference(&actual_tokens).copied().collect();
+        assert!(stale.is_empty(), "stale exception tokens in reviewed_exceptions for {rel}: {stale:?} are no longer present in the file");
     }
 
     assert!(saw_authority, "expected src/package/authority.rs to exist");
-    for exc in &zip_reader_oracle_exceptions {
-        assert!(used_reader_exceptions.contains(*exc), "stale entry in zip_reader_oracle_exceptions: {exc}");
+    for exc in reviewed_exceptions.keys() {
+        assert!(visited_exception_files.contains(*exc), "stale file entry in reviewed_exceptions: {exc}");
     }
-    for exc in &raw_zip_fixture_exceptions {
-        assert!(used_raw_sig_exceptions.contains(*exc), "stale entry in raw_zip_fixture_exceptions: {exc}");
+}
+
+#[test]
+fn token_precise_boundary_scanner_rejects_raw_zip_import_as_zip_crate_match() {
+    // Astra's mutation probe: removing real ZIP/writer identifiers while leaving `use raw_zip::Record;`
+    // must NOT satisfy `zip::` or writer tokens.
+    let mutated = r#"
+        #[path = "../common/raw_zip.rs"]
+        mod raw_zip;
+        use raw_zip::Record;
+        fn helper(_r: &[Record]) {}
+    "#;
+    let tokens = collect_zip_and_raw_tokens(&strip_comments_and_strings(mutated), &strip_comments_only(mutated));
+    assert!(tokens.is_empty(), "raw_zip:: import must never satisfy zip:: or writer tokens, got {tokens:?}");
+}
+
+fn collect_zip_and_raw_tokens(code_masked: &str, comments_stripped: &str) -> BTreeSet<&'static str> {
+    let mut found = BTreeSet::new();
+
+    // Standalone `zip::` crate path root (identifier-boundary checked so `raw_zip::` never matches).
+    if contains_standalone_path_root(code_masked, "zip") {
+        found.insert("zip::");
     }
-    for exc in &zip_test_fixture_exceptions {
-        assert!(used_writer_exceptions.contains(*exc), "stale entry in zip_test_fixture_exceptions: {exc}");
+
+    // Exact whole-identifier matches for `zip` crate reader and writer types.
+    for ident in ["ZipArchive", "ZipFile", "ZipWriter", "SimpleFileOptions", "FileOptions", "ExtendedFileOptions", "CompressionMethod"] {
+        if contains_ident(code_masked, ident) {
+            found.insert(ident);
+        }
     }
+
+    // Raw ZIP signatures as hex u32 literals (e.g. `0x0403_4b50u32`).
+    let code_norm = normalize_hex_tokens(code_masked);
+    for (needle, label) in [
+        ("0x04034b50", "raw-lfh-hex"),
+        ("0x02014b50", "raw-cdfh-hex"),
+        ("0x06054b50", "raw-eocd-hex"),
+        ("0x06064b50", "raw-zip64-eocd-hex"),
+        ("0x07064b50", "raw-zip64-loc-hex"),
+    ] {
+        if code_norm.contains(needle) {
+            found.insert(label);
+        }
+    }
+
+    // Raw ZIP signatures as 4-byte array literals (e.g. `[0x50, 0x4B, 0x03, 0x04]`).
+    let code_compact: String = code_masked.bytes().filter(|b| !b.is_ascii_whitespace()).map(|b| (b as char).to_ascii_lowercase()).collect();
+    for (needle, label) in [
+        ("[0x50,0x4b,0x03,0x04]", "raw-lfh-bytes"),
+        ("[0x50,0x4b,0x01,0x02]", "raw-cdfh-bytes"),
+        ("[0x50,0x4b,0x05,0x06]", "raw-eocd-bytes"),
+        ("[0x50,0x4b,0x06,0x06]", "raw-zip64-eocd-bytes"),
+        ("[0x50,0x4b,0x07,0x06]", "raw-zip64-loc-bytes"),
+    ] {
+        if code_compact.contains(needle) {
+            found.insert(label);
+        }
+    }
+
+    // Raw ZIP signatures as byte-string literals (e.g. `b"PK\x03\x04"`), scanned on comment-stripped
+    // source so string masking does not hide raw-header patching. Constructed with `concat!` so this
+    // test file does not match itself.
+    let comments_lower = comments_stripped.to_ascii_lowercase();
+    for (needle, label) in [
+        (concat!("b\"pk", "\\x03\\x04\""), "raw-lfh-bstr"),
+        (concat!("b\"pk", "\\x01\\x02\""), "raw-cdfh-bstr"),
+        (concat!("b\"pk", "\\x05\\x06\""), "raw-eocd-bstr"),
+        (concat!("b\"pk", "\\x06\\x06\""), "raw-zip64-eocd-bstr"),
+        (concat!("b\"pk", "\\x07\\x06\""), "raw-zip64-loc-bstr"),
+    ] {
+        if comments_lower.contains(needle) {
+            found.insert(label);
+        }
+    }
+
+    found
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_ident(src: &str, ident: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = src[pos..].find(ident) {
+        let start = pos + rel;
+        let end = start + ident.len();
+        pos = end;
+        let prev_ident = start > 0 && is_ident_byte(bytes[start - 1]);
+        let next_ident = end < bytes.len() && is_ident_byte(bytes[end]);
+        if !prev_ident && !next_ident {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_standalone_path_root(src: &str, root: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = src[pos..].find(root) {
+        let start = pos + rel;
+        let end = start + root.len();
+        pos = end;
+        let prev_ident = start > 0 && is_ident_byte(bytes[start - 1]);
+        if prev_ident {
+            continue;
+        }
+        if src[end..].trim_start().starts_with("::") {
+            return true;
+        }
+    }
+    false
 }
 
 fn normalize_hex_tokens(s: &str) -> String {
@@ -271,6 +390,76 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+fn strip_comments_only(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = skip_line_comment(bytes, i, &mut out);
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i, &mut out);
+        } else if let Some(next) = copy_raw_string(bytes, i, &mut out) {
+            i = next;
+        } else if bytes[i] == b'"' {
+            i = copy_quoted_string(bytes, i, &mut out);
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn copy_raw_string(bytes: &[u8], i: usize, out: &mut Vec<u8>) -> Option<usize> {
+    let prefix_start = if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'r') {
+        i + 2
+    } else if bytes[i] == b'r' {
+        i + 1
+    } else {
+        return None;
+    };
+    let mut hashes = 0usize;
+    let mut j = prefix_start;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    j += 1;
+    out.extend_from_slice(&bytes[i..j]);
+    while j < bytes.len() {
+        if bytes[j] == b'"' && (0..hashes).all(|k| bytes.get(j + 1 + k) == Some(&b'#')) {
+            out.extend_from_slice(&bytes[j..=j + hashes]);
+            return Some(j + 1 + hashes);
+        }
+        out.push(bytes[j]);
+        j += 1;
+    }
+    Some(j)
+}
+
+fn copy_quoted_string(bytes: &[u8], mut i: usize, out: &mut Vec<u8>) -> usize {
+    out.push(bytes[i]);
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            out.push(bytes[i]);
+            out.push(bytes[i + 1]);
+            i += 2;
+        } else if bytes[i] == b'"' {
+            out.push(bytes[i]);
+            return i + 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    i
 }
 
 fn strip_comments_and_strings(src: &str) -> String {
@@ -377,7 +566,12 @@ fn skip_quoted_string(bytes: &[u8], mut i: usize, out: &mut Vec<u8>) -> usize {
 }
 
 fn strip_cfg_test_modules(masked: &str) -> String {
-    let mut out = masked.as_bytes().to_vec();
+    strip_cfg_test_modules_using(masked, masked)
+}
+
+fn strip_cfg_test_modules_using(target: &str, masked: &str) -> String {
+    debug_assert_eq!(target.len(), masked.len());
+    let mut out = target.as_bytes().to_vec();
     let mut pos = 0;
     while let Some(rel) = masked[pos..].find("#[cfg(test)]") {
         let start = pos + rel;
