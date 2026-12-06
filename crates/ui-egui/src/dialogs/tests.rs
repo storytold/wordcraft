@@ -2599,14 +2599,19 @@ fn unsaved_changes_dialog_shakes_on_outside_click_and_clears_on_close() {
 
         // Attempt window close while dirty. Prompt opens peacefully without shaking.
         h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
-        h.step();
-        h.step();
+        h.run_steps(6);
 
         let prompt_id = h.state().closing.as_ref().and_then(|c| c.prompt).expect("Save Changes prompt is open");
         let key = chrome::nudge_id(&h.ctx, prompt_id);
         let started = |h: &egui_kittest::Harness<'_, WordApp>| h.ctx.data(|d| d.get_temp::<f64>(key));
 
         assert_eq!(started(&h), None, "{animations:?}: prompt opens peacefully without shaking");
+
+        let rect = craft::ui::runtime::overlay::top(&h.ctx)
+            .and_then(|id| craft::ui::runtime::overlay::entry(&h.ctx, id))
+            .map(|e| e.rect)
+            .or_else(|| h.ctx.memory(|m| m.top_modal_layer().and_then(|l| m.area_rect(l.id))))
+            .expect("dialog rect exists");
 
         let look = |h: &egui_kittest::Harness<'_, WordApp>| {
             let shapes = &h.output().shapes;
@@ -2628,8 +2633,19 @@ fn unsaved_changes_dialog_shakes_on_outside_click_and_clears_on_close() {
                 egui::Shape::Text(t) if t.galley.text() == "Save" || t.galley.text() == "Don't Save" || t.galley.text() == "Cancel" => Some(t.pos.x),
                 _ => None,
             });
-            let border_flashes =
-                flat.iter().filter(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.fill == egui::Color32::TRANSPARENT)).count();
+            let border_flashes = flat
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s,
+                        egui::Shape::Rect(r)
+                            if r.stroke.width > 0.0
+                                && r.fill == egui::Color32::TRANSPARENT
+                                && r.rect.expand(4.0).contains_rect(rect)
+                                && rect.expand(8.0).contains_rect(r.rect)
+                    )
+                })
+                .count();
             (save_x, border_flashes)
         };
 
@@ -2637,11 +2653,6 @@ fn unsaved_changes_dialog_shakes_on_outside_click_and_clears_on_close() {
         let baseline_flashes = look(&h).1;
 
         // Clicking beside the dialog triggers the nudge
-        let rect = craft::ui::runtime::overlay::top(&h.ctx)
-            .and_then(|id| craft::ui::runtime::overlay::entry(&h.ctx, id))
-            .map(|e| e.rect)
-            .or_else(|| h.ctx.memory(|m| m.top_modal_layer().and_then(|l| m.area_rect(l.id))))
-            .expect("dialog rect exists");
         let beside = egui::pos2(rect.min.x - 20.0, rect.min.y - 20.0);
         assert!(!rect.contains(beside));
 
