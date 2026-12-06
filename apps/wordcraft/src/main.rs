@@ -114,10 +114,18 @@ impl App {
 
     fn pump_file_panels(&mut self, frame: Option<&eframe::Frame>) {
         #[cfg(target_os = "macos")]
-        if let Some(window) = self.dialog_windows.get(self.app.active_viewport()) {
+        if let Some(owner) = self.app.file_panel_owner() {
+            let window = self.app.window_viewport(owner).and_then(|viewport| self.dialog_windows.get(viewport));
+            if window.is_some() {
+                self.app.submit_file_panel(owner);
+            }
             // The native macOS backend resolves the borrowed handle and starts the sheet
             // during the pump. AppKit keeps the sheet and its parent for the presentation.
-            self.panels.pump_with(self.app.dialog_host_mut(), Some(window.as_ref()));
+            if let Some(dialogs) = self.app.window_dialog_host_mut(owner) {
+                self.panels.pump_with(dialogs, window.as_deref());
+            } else {
+                self.panels.pump_with(self.app.dialog_host_mut(), None::<&winit::window::Window>);
+            }
             return;
         }
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
@@ -971,6 +979,8 @@ fn main() -> eframe::Result {
                 );
             noticed_in_window.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(target_os = "macos")]
+        let app = app.with_window_file_panels();
         Ok(Box::new(App {
             #[cfg(target_os = "macos")]
             native_menu: native_menu::install(&ctx, &app),

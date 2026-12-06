@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use craft::automation::control::{ControlRequest, Reply};
-use craft::host::{Picked, ScriptedFiles};
+use craft::host::{Files, Picked, ScriptedFiles};
 use craft_ui_test_kit::windows::Windows as Kit;
 use egui::{ViewportCommand, ViewportEvent, ViewportId, ViewportInfo};
 use serde_json::json;
@@ -1023,6 +1023,36 @@ fn blank_beside_a_document() -> (Rig, WordApp, Shown, u64) {
     assert!(a.window_count() == 2 && a.session.is_untouched_blank());
     let blank = a.windows.shown();
     (rig, a, files, blank)
+}
+
+#[test]
+fn queued_save_as_stays_with_its_requesting_window() {
+    let (mut rig, app, files, second) = blank_beside_a_document();
+    let mut a = app.with_window_file_panels();
+    let first = a.windows.root_key();
+    assert_ne!(first, second);
+    assert!(a.enter_window(first));
+    a.run("file.saveAs", json!({})).unwrap();
+    assert_eq!(a.file_panel_owner(), Some(first));
+    assert!(files.pending_pick().is_none());
+    a.submit_file_panel(first);
+    assert!(files.pending_pick().is_some());
+
+    assert!(a.enter_window(second));
+    a.run("file.saveAs", json!({})).unwrap();
+    assert_eq!(a.file_panel_owner(), Some(first));
+    a.submit_file_panel(second);
+    assert!(files.answer(Picked::Cancelled).is_some());
+    rig.frames(&mut a, 2);
+    assert!(files.pending_pick().is_none(), "the second request still needs its own window");
+
+    assert!(a.enter_window(first));
+    assert_eq!(a.file_panel_owner(), Some(second));
+    a.submit_file_panel(second);
+    assert_eq!(a.file_panel_owner(), Some(second));
+    assert!(files.answer(Picked::Cancelled).is_some());
+    rig.frames(&mut a, 2);
+    assert_eq!(a.file_panel_owner(), None);
 }
 
 /// Each way of opening a file replaces an untouched blank document in its own window, even
