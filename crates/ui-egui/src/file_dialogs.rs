@@ -60,6 +60,9 @@ pub(crate) enum AfterPick {
     OpenDocument { document: u64 },
     /// Insert the picked picture, or replace the pending Change Picture target.
     Picture,
+    /// Insert the contents of the picked file at the caret.
+    #[cfg(not(target_arch = "wasm32"))]
+    Object { document: u64 },
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
@@ -191,6 +194,28 @@ impl WordApp {
         export
     }
 
+    /// Use the built-in chooser for the same insertion if the system picker is unavailable.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn recover_object_picker(&mut self, folder: Option<&str>) -> Option<Result<Value, String>> {
+        if !matches!(self.file_dialog.as_ref()?.after, AfterPick::Object { .. }) {
+            return None;
+        }
+        let pending = self.file_dialog.take()?;
+        self.host.files().forget(pending.id);
+        self.ui.backstage = false;
+        let folder = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok());
+        Some(wordcraft_engine::file_access::confine(pending.roots.as_ref(), || {
+            let mut request = with_open_filters(PickRequest::open("object"), "document").fallback(true);
+            if let Some(folder) = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok()) {
+                request = request.directory(folder);
+            }
+            if let Asked::Done(Err(err)) = self.ask_file(request, pending.after) {
+                return Err(err);
+            }
+            Ok(json!({"open": self.file_dialog_open()}))
+        }))
+    }
+
     /// Do what the dialog was for with the picked paths (none: the user cancelled). Only Add Font
     /// takes more than one; the others use the first.
     fn finish_picks(&mut self, after: AfterPick, picked: Vec<String>) -> Result<Value, String> {
@@ -283,6 +308,17 @@ impl WordApp {
                     return Ok(json!({"cancelled": true}));
                 };
                 self.insert_or_change_picture(json!({"path": path}))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::Object { document } => {
+                self.canvas.focus_page_after_pass();
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if document != self.session.document_id() {
+                    let error = tl!("The document changed while the file dialog was open.").to_string();
+                    self.status(error.clone());
+                    return Err(error);
+                }
+                self.run("insert.object", json!({"path": path}))
             }
             AfterPick::Font => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
@@ -526,6 +562,16 @@ impl WordApp {
     pub(crate) fn pick_picture(&mut self) {
         let req = with_open_filters(PickRequest::open("picture"), "picture");
         let _ = self.ask_file(req, AfterPick::Picture);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pick_object(&mut self) -> Result<Value, String> {
+        let req = with_open_filters(PickRequest::open("object"), "document");
+        match self.ask_file(req, AfterPick::Object { document: self.session.document_id() }) {
+            Asked::Pending => Ok(json!({"pending": "insertObject"})),
+            Asked::Done(result) => result,
+            Asked::Busy => Err(tl!("A file dialog is already open.").to_string()),
+        }
     }
 
     /// Pick one or more font files to add (Add Font…).
