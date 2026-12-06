@@ -3684,6 +3684,50 @@ fn a_nested_table_stays_upright_inside_a_turned_cell() {
 }
 
 #[test]
+fn paragraph_space_after_moves_upright_nested_table_in_a_turned_cell() {
+    let x = |direction, space| {
+        let mut doc = turned_table(direction, "Side label", Some(80.0));
+        let outer = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        let blocks = &mut outer.rows[0].cells[1].blocks;
+        let Block::Para(p) = Arc::make_mut(&mut blocks[0]) else { panic!("turned paragraph") };
+        p.props.space_after = Some(space);
+        blocks.push(Arc::new(Block::Table(Table::new(1, 1, 40.0))));
+        lay(&doc).pages[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Cell { table, rect, .. } if table.0 == [1, 0, 1, 1] => Some(rect.x),
+                _ => None,
+            })
+            .unwrap()
+    };
+    for (direction, sign) in [(TextDirection::Up, 1.0), (TextDirection::Down, -1.0)] {
+        assert!((x(direction, 18.0) - x(direction, 0.0) - sign * 18.0).abs() < 0.1, "{direction:?}");
+    }
+}
+
+#[test]
+fn a_nested_table_keeps_its_document_order_inside_a_turned_cell() {
+    let mut doc = turned_table(TextDirection::Up, "Before", Some(80.0));
+    let outer = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let blocks = &mut outer.rows[0].cells[1].blocks;
+    let mut inner = Table::new(1, 1, 40.0);
+    inner.rows[0].cells[0] = wordcraft_doc::Cell::with_text("Inside");
+    blocks.push(Arc::new(Block::Table(inner)));
+    blocks.extend(wordcraft_doc::Cell::with_text("After").blocks);
+    let layout = lay(&doc);
+    let paths: Vec<_> = layout.pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Lines { path, .. } if path.0.starts_with(&[1, 0, 1]) => Some(path.0.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, [&[1, 0, 1, 0][..], &[1, 0, 1, 1, 0, 0, 0], &[1, 0, 1, 2]]);
+}
+
+#[test]
 fn an_upright_nested_table_does_not_set_its_turned_cells_row_height() {
     let mut doc = turned_table(TextDirection::Up, "", None);
     let baseline = lay(&doc);

@@ -981,9 +981,16 @@ fn cont_height(cont: &[Vec<usize>], heights: &[f32], ri: usize, g: usize, rh: f3
 }
 
 fn place_upright_tables(tables: Vec<UprightTable>, turn: TextDirection, ox: f32, oy: f32, top: f32, items: &mut Vec<Placed>) {
+    if tables.is_empty() {
+        return;
+    }
+    let mut turned = std::mem::take(items).into_iter();
+    let mut preceding = 0;
     for table in tables {
+        items.extend(turned.by_ref().take(table.preceding_items - preceding));
+        preceding = table.preceding_items;
         let (x, y) = match turn {
-            TextDirection::Up => (ox + table.offset, if table.after_text { oy - table.height } else { top }),
+            TextDirection::Up => (ox + table.offset, if table.preceding_items > 0 { oy - table.height } else { top }),
             _ => (ox - table.offset - table.width, top),
         };
         items.extend(table.items.into_iter().map(|mut item| {
@@ -991,6 +998,7 @@ fn place_upright_tables(tables: Vec<UprightTable>, turn: TextDirection, ox: f32,
             item
         }));
     }
+    items.extend(turned);
 }
 
 /// Place the laid-out cells of every row: vertical alignment, turned text, borders and the cell

@@ -445,7 +445,7 @@ pub(crate) fn layout_box_with_upright_tables(ctx: &mut Ctx, input: BoxInput<'_>,
                 if let Some(table_width) = table_width.filter(|_| t.props.float.is_none() && depth <= 8) {
                     let layout = table::layout_table(ctx, story, t, &path, table_width, depth + 1);
                     let width = layout.width;
-                    upright_tables.push(UprightTable::from_layout(layout, y, !items.is_empty()));
+                    upright_tables.push(UprightTable::from_layout(layout, y, items.len()));
                     y += width;
                     prev_after = 0.0;
                     prev_style = None;
@@ -532,11 +532,11 @@ pub(crate) struct UprightTable {
     pub(crate) offset: f32,
     pub(crate) width: f32,
     pub(crate) height: f32,
-    pub(crate) after_text: bool,
+    pub(crate) preceding_items: usize,
 }
 
 impl UprightTable {
-    fn from_layout(layout: table::TableLayout, offset: f32, after_text: bool) -> Self {
+    fn from_layout(layout: table::TableLayout, offset: f32, preceding_items: usize) -> Self {
         let mut height = 0.0;
         let mut items = Vec::new();
         for row in layout.rows {
@@ -546,7 +546,7 @@ impl UprightTable {
             }));
             height += row.height;
         }
-        Self { items, offset, width: layout.width, height, after_text }
+        Self { items, offset, width: layout.width, height, preceding_items }
     }
 }
 
