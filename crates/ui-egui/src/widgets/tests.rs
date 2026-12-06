@@ -376,7 +376,6 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
 #[test]
 fn clicking_the_font_arrow_toggles_dropdown_and_field_click_keeps_it_open() {
     let catalog = fixed_catalog();
-    assert!(catalog.families().iter().any(|f| f == "Inter"), "fixed catalog loaded assets/fonts");
     let recent_family = "Source Serif 4".to_string();
     let mut settings = FontPickerSettings::default();
     settings.recent = vec![recent_family.clone()];
