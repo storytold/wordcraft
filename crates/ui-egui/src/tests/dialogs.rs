@@ -581,3 +581,68 @@ fn find_next_from_dialog_does_not_paint_nav_pane_highlights_when_pane_query_diff
     assert_eq!(found_count(&mut h), 0, "Find Next with a different query must not paint nav pane highlights");
     assert!(h.query_by_label("0 results").is_some(), "Results tab must not list matches from a different query");
 }
+
+#[test]
+fn advanced_find_with_same_text_but_different_scope_or_options_does_not_repaint_nav_pane_highlights() {
+    let cases = [
+        ("in: selection", true, json!({"text": "Kilns", "in": "selection"})),
+        ("matchCase", false, json!({"text": "Kilns", "matchCase": true})),
+        ("wholeWord", false, json!({"text": "Kilns", "wholeWord": true})),
+    ];
+    for (label, select_first, params) in cases {
+        let mut app =
+            WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. kilns cool. Kilnstones warm.")), Services::default());
+        app.session.view.nav_pane = true;
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+        h.run_steps(2);
+        let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+            let lay = h.state_mut().session.layout();
+            crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+        };
+
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+        h.step();
+        h.event(egui::Event::Text("Kilns".into()));
+        h.run_steps(2);
+        assert_eq!(found_count(&mut h), 3, "{label}: nav pane search highlights all three matches");
+        assert!(h.query_by_label("3 results").is_some(), "{label}: Results tab lists all three matches");
+
+        if select_first {
+            let start = wordcraft_doc::Pos::body(0, 0);
+            let end = wordcraft_doc::Pos::body(0, 10);
+            h.state_mut().run("select.range", json!({"anchor": start, "focus": end})).unwrap();
+        }
+        h.state_mut().run("edit.advancedFind", params).unwrap();
+        h.run_steps(2);
+        assert_eq!(h.state().session.find.query, "Kilns", "{label}: dialog searched the same text");
+        assert!(!h.state().session.find.results.is_empty(), "{label}: dialog produced its own filtered results");
+        assert_eq!(found_count(&mut h), 0, "{label}: dialog results must not replace nav pane highlights");
+        assert!(h.query_by_label("0 results").is_some(), "{label}: Results tab must not show dialog-filtered results");
+    }
+}
+
+#[test]
+fn find_next_after_nav_pane_search_keeps_nav_pane_highlights() {
+    for command in ["edit.findNext", "edit.findPrevious"] {
+        let mut app =
+            WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. kilns cool. Kilnstones warm.")), Services::default());
+        app.session.view.nav_pane = true;
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+        h.run_steps(2);
+        let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+            let lay = h.state_mut().session.layout();
+            crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+        };
+
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+        h.step();
+        h.event(egui::Event::Text("Kilns".into()));
+        h.run_steps(2);
+        assert_eq!(found_count(&mut h), 3, "{command}: nav pane search highlights all three matches");
+
+        h.state_mut().run(command, json!({})).unwrap();
+        h.run_steps(2);
+        assert_eq!(found_count(&mut h), 3, "{command}: stepping through the pane's hits keeps the highlights");
+        assert!(h.query_by_label("3 results").is_some(), "{command}: Results tab still lists the matches");
+    }
+}
