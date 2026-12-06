@@ -399,6 +399,10 @@ fn paints_inside(h: &H, rect: Rect, text: &str) -> bool {
         match shape {
             egui::Shape::Text(t) => t.galley.text().contains(text) && visible.contains_rect(shape.visual_bounding_rect()),
             egui::Shape::Vec(children) => children.iter().any(|child| walk(child, visible, text)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| {
+                let child_visible = visible.intersect(child.clip_rect);
+                child_visible.is_positive() && walk(&child.shape, child_visible, text)
+            }),
             _ => false,
         }
     }
@@ -415,6 +419,7 @@ fn paints_whole(h: &H, text: &str) -> bool {
         match shape {
             egui::Shape::Text(t) => t.galley.text() == text && clip.expand(1.0).contains_rect(shape.visual_bounding_rect()),
             egui::Shape::Vec(children) => children.iter().any(|child| walk(child, clip, text)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| walk(&child.shape, clip.intersect(child.clip_rect), text)),
             _ => false,
         }
     }
