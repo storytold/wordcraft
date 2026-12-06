@@ -19,6 +19,8 @@ mod build_channel;
 mod build_flavor;
 mod control_server;
 mod default_apps;
+#[cfg(target_os = "macos")]
+mod font_panel;
 mod launch_profile;
 #[cfg(target_os = "macos")]
 mod native_menu;
@@ -58,6 +60,9 @@ struct App {
     app: WordApp,
     #[cfg(target_os = "macos")]
     native_menu: Option<craft::menu::NativeMenu>,
+    /// The system font panel (macOS), shown through `Services::show_fonts`.
+    #[cfg(target_os = "macos")]
+    fonts: Option<std::rc::Rc<font_panel::FontPanel>>,
     /// The native panels behind the file service the app reaches through `Host::files`.
     panels: FilePanels,
     /// Feeds the files dropped on the window into the app's intake (`Services::intake`), the one
@@ -86,6 +91,14 @@ impl App {
     /// One frame's logic: what the OS asked, the app, its file dialogs, then the root window's close
     /// path. Without `frame` (a test over no window) the dialogs have no parent window.
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &self.fonts {
+            for pick in panel.picks() {
+                apply_font_pick(&mut self.app, &pick);
+            }
+            let app = &mut self.app;
+            panel.follow(|| selection_face(app));
+        }
         self.app.logic(ctx);
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
@@ -240,6 +253,50 @@ fn x11_libraries() -> Result<(), String> {
         missing.push("libxkbcommon-x11.so.0 could not be loaded".into());
     }
     if missing.is_empty() { Ok(()) } else { Err(missing.join("; ")) }
+}
+
+/// The selection's font, as the ribbon's Font group shows it.
+#[cfg(target_os = "macos")]
+fn selection_face(app: &mut WordApp) -> font_panel::Face {
+    let st = app.session.run("format.state", &serde_json::json!({})).unwrap_or_default();
+    font_panel::Face {
+        family: st["font"].as_str().unwrap_or("").into(),
+        size: st["size"].as_f64().unwrap_or(12.0),
+        bold: st["bold"] == true,
+        italic: st["italic"] == true,
+    }
+}
+
+/// Formats the selection with what the user changed in the font panel, as the ribbon's Font
+/// group and the Font dialog do.
+#[cfg(target_os = "macos")]
+fn apply_font_pick(app: &mut WordApp, pick: &font_panel::Pick) {
+    use font_panel::Line;
+    use serde_json::json;
+    let family = pick.family.as_ref().map(|f| app.previews.font_stored(f));
+    let underline = |line: Line| match line {
+        Line::None => json!({"value": false}),
+        Line::Single => json!({"style": "single"}),
+        Line::Double => json!({"style": "double"}),
+    };
+    // Single and double strikethrough are separate properties; one is set, the other cleared.
+    let strike = |line: Line| [("format.strikethrough", line == Line::Single), ("format.doubleStrikethrough", line == Line::Double)];
+    let runs = [
+        family.map(|name| ("format.font", json!({"name": name}))),
+        pick.size.map(|size| ("format.size", json!({"size": size}))),
+        pick.bold.map(|value| ("format.bold", json!({"value": value}))),
+        pick.italic.map(|value| ("format.italic", json!({"value": value}))),
+        pick.color.map(|[r, g, b]| ("format.color", json!({"color": format!("{r:02X}{g:02X}{b:02X}")}))),
+        pick.underline.map(|line| ("format.underline", underline(line))),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(pick.strike.into_iter().flat_map(strike).map(|(id, value)| (id, json!({"value": value}))));
+    for (id, params) in runs {
+        if let Err(e) = app.run(id, params) {
+            log::warn!("font panel: {id}: {e}");
+        }
+    }
 }
 
 /// The type of the "make WordCraft the default app" button's action.
@@ -810,6 +867,17 @@ fn main() -> eframe::Result {
         }
         let spool = Spool::new(host.jobs_shared().clone());
         let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
+        #[cfg(target_os = "macos")]
+        let fonts = objc2::MainThreadMarker::new().map(|mtm| {
+            let wake = ctx.clone();
+            std::rc::Rc::new(font_panel::FontPanel::new(mtm, move || wake.request_repaint()))
+        });
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = fonts.clone() {
+            app.services.show_fonts = Some(Box::new(move |family, size, bold, italic| {
+                panel.show(font_panel::Face { family: family.into(), size, bold, italic });
+            }));
+        }
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();
@@ -923,6 +991,8 @@ fn main() -> eframe::Result {
         Ok(Box::new(App {
             #[cfg(target_os = "macos")]
             native_menu: native_menu::install(&ctx, &app),
+            #[cfg(target_os = "macos")]
+            fonts,
             app,
             panels,
             drops,
@@ -1143,6 +1213,8 @@ mod smoke {
                 app: App {
                     #[cfg(target_os = "macos")]
                     native_menu: None,
+                    #[cfg(target_os = "macos")]
+                    fonts: None,
                     app,
                     panels,
                     drops,
