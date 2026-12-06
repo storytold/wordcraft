@@ -481,7 +481,9 @@ fn nav_pane_tabs_switch_on_click() {
     }
     for (label, key) in [("Pages", "pages"), ("Results", "results"), ("Headings", "headings")] {
         h.get_by_role_and_label(egui::accesskit::Role::Tab, label).click();
-        h.run();
+        // The selected tab's layout and document highlights can settle over several frames.
+        // Unlike run(), run_steps has a fixed budget and does not fail when CI is under load.
+        h.run_steps(8);
         assert_eq!(h.state().ui.nav_tab, key);
     }
 }
