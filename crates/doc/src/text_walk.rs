@@ -118,8 +118,25 @@ pub(crate) fn walk_between(bl: &Blocks, prefix: &mut Vec<u32>, out: &mut Vec<Pat
                     }
                 }
                 Block::Table(t) => {
-                    for (r, row) in t.rows.iter().enumerate() {
-                        for (c, cell) in row.cells.iter().enumerate() {
+                    // The rows and cells before the ones the range starts in are not in it, and
+                    // neither are those after the ones it ends in: the walk starts and stops at
+                    // the range's own rows and cells, as it starts at the block the range starts
+                    // in (a Replace All over a long table was quadratic).
+                    let (row_from, col_from) = cell_of(prefix, i, a).unwrap_or((0, 0));
+                    let (row_to, col_to) = cell_of(prefix, i, b).unwrap_or((usize::MAX, usize::MAX));
+                    for (ro, row) in t.rows[row_from.min(t.rows.len())..].iter().enumerate() {
+                        let r = row_from + ro;
+                        if r > row_to {
+                            break;
+                        }
+                        let from = if r == row_from { col_from } else { 0 };
+                        let to = if r == row_to { col_to } else { usize::MAX };
+                        for (co, cell) in row.cells[from.min(row.cells.len())..].iter().enumerate() {
+                            let c = from + co;
+                            if c > to {
+                                break;
+                            }
+                            crate::work::steps(1);
                             prefix.push(r as u32);
                             prefix.push(c as u32);
                             if side(prefix, a) != Less && side(prefix, b) != Greater {
@@ -134,6 +151,14 @@ pub(crate) fn walk_between(bl: &Blocks, prefix: &mut Vec<u32>, out: &mut Vec<Pat
         }
         prefix.pop();
     }
+}
+
+/// The row and cell of `p` in the table `prefix` is walking (block `i` of the container before
+/// it), when `p` is in that table; `None` when it is not, so the whole table is in the range.
+fn cell_of(prefix: &[u32], i: usize, p: &[u32]) -> Option<(usize, usize)> {
+    let level = prefix.len().saturating_sub(1);
+    (p.get(level) == Some(&(i as u32)) && p.get(..level) == Some(&prefix[..level]))
+        .then(|| (p.get(level + 1).copied().unwrap_or(0) as usize, p.get(level + 2).copied().unwrap_or(0) as usize))
 }
 
 /// Which text of a paragraph [`text_of`] collects.
