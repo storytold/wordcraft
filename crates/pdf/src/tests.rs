@@ -4513,3 +4513,24 @@ fn devanagari_prebase_vowels_extract_in_logical_order() {
     assert!(text.contains("नमस्ते"), "{text:?}");
     assert_eq!(text.trim(), "किताब दिन हिंदी नमस्ते");
 }
+
+/// #7288: a footnote's and an endnote's reference marks link to their notes, as in Word's PDF.
+#[test]
+fn note_reference_marks_link_to_their_notes() {
+    use wordcraft_doc::para::{InlineObject, NoteKind};
+    let mut d = Document::from_text("Body text here.");
+    let mut note = |kind, part, at: usize, text: &str| {
+        let id = d.add_part(part, vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(text, Default::default()))]);
+        d.insert_object(&wordcraft_doc::Pos::body(0, at), InlineObject::NoteRef { kind, id, custom: String::new() }, &Default::default()).unwrap();
+    };
+    note(NoteKind::Endnote, wordcraft_doc::PartKind::Endnote, 15, "The endnote.");
+    note(NoteKind::Footnote, wordcraft_doc::PartKind::Footnote, 4, "The footnote.");
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap()).into_owned();
+    let links = raw.matches("/Subtype /Link").count() + raw.matches("/Subtype/Link").count();
+    assert_eq!(links, 2, "one link from each mark");
+    assert!(raw.contains("Go to footnote") && raw.contains("Go to endnote"), "each says where it goes");
+    assert!(!raw.contains("note:"), "no internal target name in the file");
+    // Without links, none.
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, links: false, ..Default::default() }).unwrap()).into_owned();
+    assert!(!raw.contains("/Subtype /Link") && !raw.contains("/Subtype/Link"));
+}

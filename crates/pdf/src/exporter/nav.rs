@@ -6,6 +6,10 @@ use super::{
     XyzDestination, krilla, write,
 };
 
+/// The start of a link target naming a footnote or endnote story by its id (#7288): no bookmark or
+/// address can start with it.
+pub(crate) const NOTE_TARGET: &str = "\u{1}note:";
+
 /// A leading page or column break can be placed separately from the heading.
 pub(super) fn first_heading_line(para: &wordcraft_layout::para::ParaLayout) -> usize {
     para.lines
@@ -71,6 +75,12 @@ impl Exporter<'_> {
     }
 
     pub(super) fn link_target(&self, target: &str) -> Option<Target> {
+        if let Some(id) = target.strip_prefix(NOTE_TARGET) {
+            let id: u32 = id.parse().ok()?;
+            return self
+                .locate(StoryRef::Part(id), &DocPath::top(0))
+                .map(|(page, x, y)| Target::Destination(XyzDestination::new(page, Point::from_xy(x, y)).into()));
+        }
         if let Some(name) = target.strip_prefix('#') {
             self.bookmark(name).map(|(page, x, y)| Target::Destination(XyzDestination::new(page, Point::from_xy(x, y)).into()))
         } else {
@@ -89,9 +99,41 @@ impl Exporter<'_> {
                 Some((para, child)) => LinkTag::Group { para, child, at: link.at },
                 None => LinkTag::Standalone(link.at),
             };
-            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), tag));
+            // A note's link says where it goes, not the target's internal name.
+            let alt = match link.target.strip_prefix(NOTE_TARGET).and_then(|id| id.parse::<u32>().ok()) {
+                Some(id) if self.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Endnote) => "Go to endnote".to_string(),
+                Some(_) => "Go to footnote".to_string(),
+                None => link.target.clone(),
+            };
+            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(alt)), tag));
         }
         v
+    }
+
+    /// Links from the footnote and endnote reference marks on layout page `pi` to their notes, as
+    /// Word's PDF export makes them (#7288): over each mark, to the top of its note's first line.
+    pub(crate) fn note_links(&mut self, pi: usize) {
+        let Some(page) = self.lay.pages.get(pi) else { return };
+        let mut found = Vec::new();
+        for it in &page.items {
+            let Placed::Lines { story, path, para, l0, l1, .. } = it else { continue };
+            let (Some(first), Some(last)) = (para.lines.get(*l0), l1.checked_sub(1).and_then(|l| para.lines.get(l))) else { continue };
+            for &(ci, id) in &para.notes {
+                // Marks on this piece's lines, in another story than the note's own.
+                if !(first.c0..last.c1).contains(&ci) || *story == StoryRef::Part(id) {
+                    continue;
+                }
+                let Some(c) = para.clusters.get(ci) else { continue };
+                let at = |off| self.lay.caret_on(&wordcraft_doc::Pos { story: *story, path: path.clone(), off }, pi).filter(|c| c.page == pi);
+                let (Some(a), Some(b)) = (at(c.start), at(c.end)) else { continue };
+                found.push((a.x.min(b.x), a.top, a.x.max(b.x), a.top + a.height, id));
+            }
+        }
+        for (x0, y0, x1, y1, id) in found {
+            if x1 > x0 && y1 > y0 && self.links.len() < 10_000 {
+                self.links.push(super::LinkRect { x0, y0, x1, y1, target: format!("{NOTE_TARGET}{id}"), tag: None, at: self.at });
+            }
+        }
     }
 
     /// The outline from body headings (outline levels 1–9) on the exported pages.
