@@ -2911,6 +2911,23 @@ mod test_support {
         pub(crate) fn test_part_decode_error(&self, part: PartRef<'_>) -> Option<&crate::scan::DecodeError> {
             self.part_decode_error(part)
         }
+
+        /// Repack one synthetic part while preserving archive ordering and all other payloads.
+        /// Kept inside `package::authority::test_support` so unit tests outside authority never
+        /// open a `zip::ZipArchive`.
+        pub(crate) fn test_replace_part(bytes: &[u8], target: &str, text: &str) -> Vec<u8> {
+            use std::io::Write;
+            let mut input = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+            let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for i in 0..input.len() {
+                let mut entry = input.by_index(i).unwrap();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                output.start_file(entry.name(), zip::write::SimpleFileOptions::default()).unwrap();
+                output.write_all(if entry.name() == target { text.as_bytes() } else { &data }).unwrap();
+            }
+            output.finish().unwrap().into_inner()
+        }
     }
 }
 

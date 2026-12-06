@@ -10088,26 +10088,11 @@ mod round5_completeness_tests {
         assert!(failures.is_empty(), "false absences from archive prefixes: {failures:?}");
     }
 
-    /// Repack one synthetic part while preserving archive ordering and all other payloads.
-    fn replace_part(bytes: &[u8], target: &str, text: &str) -> Vec<u8> {
-        use std::io::Read;
-        let mut input = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
-        let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        for i in 0..input.len() {
-            let mut entry = input.by_index(i).unwrap();
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data).unwrap();
-            output.start_file(entry.name(), zip::write::SimpleFileOptions::default()).unwrap();
-            output.write_all(if entry.name() == target { text.as_bytes() } else { &data }).unwrap();
-        }
-        output.finish().unwrap().into_inner()
-    }
-
     /// Unreadable or parser-failed second contributors have the same source-set requirements as caps.
     #[test]
     fn round5_shared_unavailable_source() {
         for text in [r#"<?xml version="1.0" encoding="X-unknown"?><comments/>"#, "<"] {
-            let bytes = replace_part(&shared(true, false), "word/comments.xml", text);
+            let bytes = SealedPackage::test_replace_part(&shared(true, false), "word/comments.xml", text);
             let report = validate_bytes(&bytes);
             eprintln!("shared unavailable {text}: {report:?}");
             assert!(!report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("no paragraph")), "{report:?}");
@@ -10253,7 +10238,10 @@ mod round5_completeness_tests {
             r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/data.xml" ContentType="text/xml"/>{padding}<Override PartName="/word/extra.dat" ContentType="application/xml"/></Types>"#,
             package::MAIN_CONTENT_TYPE
         );
-        let report = validate_bytes_limited(&replace_part(&bytes, "[Content_Types].xml", &ct), Limits { entries: 10, ..Limits::default() });
+        let report = validate_bytes_limited(
+            &SealedPackage::test_replace_part(&bytes, "[Content_Types].xml", &ct),
+            Limits { entries: 10, ..Limits::default() },
+        );
         eprintln!("unknown contentPart owner type: {report:?}");
         assert!(!report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{report:?}");
         assert_eq!(validate_bytes(&bytes).verdict, Verdict::Pass);

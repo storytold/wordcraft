@@ -2,6 +2,7 @@
 //! with the ordinary validator tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,56 +19,214 @@ fn observation_contracts_are_current_and_reject_undeclared_consumption() {
 
 #[test]
 fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
-    files.sort();
+    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_root = crate_root.join("src");
+    let tests_root = crate_root.join("tests");
 
-    let forbidden_outside_authority = [
-        "zip::",
-        "ZipArchive",
-        "ZipFile",
-        "ZipWriter",
+    let mut src_files = Vec::new();
+    collect_rs_files(&src_root, &mut src_files);
+    src_files.sort();
+
+    let mut test_files = Vec::new();
+    collect_rs_files(&tests_root, &mut test_files);
+    test_files.sort();
+
+    // Forbidden everywhere outside `src/package/authority.rs`, in both production and test code
+    // (zero exceptions).
+    let forbidden_authority_tokens = [
         "CentralDirectory",
         "find_eocd",
         "reader_checked_directory",
-        "0x0201_4B50",
-        "0x0403_4B50",
-        "0x0605_4B50",
         "SealedEntry",
+        "RecordMeta",
+        "RawDirectory",
+        "RawDirectoryView",
+        "UnconditionalArchiveFatalProof",
         "Withheld(",
         "OpcScope(",
         "EntryScope(",
         "TransitionalScope(",
-        "PartRef {",
-        "RawZip {",
-        "SealedPackage {",
+        "part_bytes(",
+        "part_decoded(",
+        "complete_records_sorted(",
+        "raw_directory_view(",
     ];
 
+    // Struct-literal construction of authority-sealed types is forbidden everywhere outside
+    // `src/package/authority.rs` (distinguished from `-> Type {` function signatures).
+    let forbidden_struct_literals = ["Withheld", "OpcScope", "EntryScope", "TransitionalScope", "PartRef", "RawZip", "SealedPackage"];
+
+    // Reading ZIP archives outside authority.
+    let zip_reader_tokens = ["ZipArchive", "ZipFile"];
+
+    // Raw ZIP central/local/EOCD header signatures (matched case-insensitively with `_` stripped).
+    let raw_zip_signatures = ["0x02014b50", "0x04034b50", "0x06054b50"];
+
+    // Synthetic ZIP fixture writing (`zip::`, `ZipWriter`).
+    let zip_writer_tokens = ["zip::", "ZipWriter"];
+
+    // Reviewed exception list: independent test oracles allowed to read fixture ZIPs directly.
+    let zip_reader_oracle_exceptions: BTreeSet<&str> = BTreeSet::from([
+        "src/zip_name_tests.rs", // independent `zip` filename-decoding oracle included in authority::tests
+        "tests/it/round21.rs",   // independent fixture ZIP oracle
+        "tests/it/round22.rs",   // independent central-directory / EOCD fixture oracle
+        "tests/it/round23.rs",   // independent central-directory / EOCD fixture oracle
+    ]);
+
+    // Reviewed exception list: synthetic malformed/stored raw-ZIP fixture builders.
+    let raw_zip_fixture_exceptions: BTreeSet<&str> = BTreeSet::from([
+        "tests/common/raw_zip.rs", // synthetic stored-ZIP fixture builder
+        "tests/it/round21.rs",     // synthetic raw-ZIP EOCD/CD fixture builder
+        "tests/it/round22.rs",     // synthetic malformed/EOCD ZIP fixture builder
+        "tests/it/round23.rs",     // synthetic malformed/EOCD ZIP fixture builder
+    ]);
+
+    // Reviewed exception list: test files allowed to construct synthetic ZIP fixtures with `zip::`
+    // (for `src/` files this exception applies strictly to `#[cfg(test)]` / `*_tests.rs`, never prod).
+    let zip_test_fixture_exceptions: BTreeSet<&str> = BTreeSet::from([
+        "src/lib.rs",              // #[cfg(test)] synthetic .docx fixture builders (`ZipWriter` only)
+        "src/resolution_tests.rs", // synthetic .docx fixture builder (`ZipWriter` only)
+        "src/zip_name_tests.rs",   // independent `zip` filename-decoding oracle
+        "tests/common/mod.rs",     // shared integration test fixture builder (`ZipWriter` only)
+        "tests/it/round20.rs",     // synthetic deflated-payload fixture builder (`ZipWriter` only)
+        "tests/it/round21.rs",     // independent fixture ZIP oracle
+        "tests/it/round22.rs",     // synthetic fixture builder + independent oracle
+        "tests/it/round23.rs",     // synthetic fixture builder + independent oracle
+    ]);
+
+    let mut used_reader_exceptions: BTreeSet<String> = BTreeSet::new();
+    let mut used_raw_sig_exceptions: BTreeSet<String> = BTreeSet::new();
+    let mut used_writer_exceptions: BTreeSet<String> = BTreeSet::new();
+
     let mut saw_authority = false;
-    for path in files {
-        let rel = path.strip_prefix(&src_root).unwrap().to_string_lossy().replace('\\', "/");
-        if rel.ends_with("_tests.rs") || rel == "contracts_generated.rs" {
+
+    for path in src_files.iter().chain(test_files.iter()) {
+        let rel = path.strip_prefix(crate_root).unwrap().to_string_lossy().replace('\\', "/");
+        if rel == "src/contracts_generated.rs" {
             continue;
         }
-        let raw = fs::read_to_string(&path).unwrap();
-        let prod = strip_cfg_test_modules(&strip_comments_and_strings(&raw));
+        let raw = fs::read_to_string(path).unwrap();
+        let masked = strip_comments_and_strings(&raw);
 
-        if rel == "package/authority.rs" {
+        if rel == "src/package/authority.rs" {
             saw_authority = true;
+            let prod = strip_cfg_test_modules(&masked);
             assert_authority_internal_invariants(&prod);
             continue;
         }
-        for needle in forbidden_outside_authority {
-            assert!(!prod.contains(needle), "authority boundary violation in {rel}: forbidden token `{needle}` found outside package::authority");
+
+        // 1. Production code in `src/` (excluding `*_tests.rs` and `#[cfg(test)]` modules):
+        //    zero exceptions for any raw ZIP, authority-internal, or capability token.
+        if rel.starts_with("src/") && !rel.ends_with("_tests.rs") {
+            let prod = strip_cfg_test_modules(&masked);
+            let prod_norm = normalize_hex_tokens(&prod);
+            for needle in forbidden_authority_tokens.iter().chain(&zip_reader_tokens).chain(&zip_writer_tokens) {
+                assert!(
+                    !prod.contains(needle),
+                    "authority boundary violation in {rel} (production): forbidden token `{needle}` found outside package::authority"
+                );
+            }
+            for ty in forbidden_struct_literals {
+                assert!(
+                    !contains_struct_literal(&prod, ty),
+                    "authority boundary violation in {rel} (production): forbidden struct literal `{ty} {{` found outside package::authority"
+                );
+            }
+            for sig in raw_zip_signatures {
+                assert!(
+                    !prod_norm.contains(sig),
+                    "authority boundary violation in {rel} (production): raw ZIP signature `{sig}` found outside package::authority"
+                );
+            }
+        }
+
+        // 2. Full file (including `#[cfg(test)]`, `*_tests.rs`, and `tests/**`):
+        //    - Authority-internal and capability tokens have ZERO exceptions.
+        for needle in forbidden_authority_tokens {
+            assert!(!masked.contains(needle), "authority boundary violation in {rel}: forbidden token `{needle}` found outside package::authority");
+        }
+        for ty in forbidden_struct_literals {
+            assert!(
+                !contains_struct_literal(&masked, ty),
+                "authority boundary violation in {rel}: forbidden struct literal `{ty} {{` found outside package::authority"
+            );
+        }
+
+        //    - ZIP reader tokens require a named entry in `zip_reader_oracle_exceptions`.
+        let uses_reader = zip_reader_tokens.iter().any(|needle| masked.contains(needle));
+        if uses_reader {
+            assert!(
+                zip_reader_oracle_exceptions.contains(rel.as_str()),
+                "authority boundary violation in {rel}: ZIP reader (`ZipArchive`/`ZipFile`) outside reviewed oracle exception list"
+            );
+            used_reader_exceptions.insert(rel.clone());
+        }
+
+        //    - Raw ZIP signatures require a named entry in `raw_zip_fixture_exceptions`.
+        let masked_norm = normalize_hex_tokens(&masked);
+        let uses_raw_sig = raw_zip_signatures.iter().any(|sig| masked_norm.contains(sig));
+        if uses_raw_sig {
+            assert!(
+                raw_zip_fixture_exceptions.contains(rel.as_str()),
+                "authority boundary violation in {rel}: raw ZIP signature outside reviewed fixture exception list"
+            );
+            used_raw_sig_exceptions.insert(rel.clone());
+        }
+
+        //    - `zip::` / `ZipWriter` fixture helpers require a named entry in `zip_test_fixture_exceptions`.
+        let uses_writer = zip_writer_tokens.iter().any(|needle| masked.contains(needle));
+        if uses_writer {
+            assert!(
+                zip_test_fixture_exceptions.contains(rel.as_str()),
+                "authority boundary violation in {rel}: `zip::`/`ZipWriter` outside reviewed test-fixture exception list"
+            );
+            used_writer_exceptions.insert(rel.clone());
         }
     }
+
     assert!(saw_authority, "expected src/package/authority.rs to exist");
+    for exc in &zip_reader_oracle_exceptions {
+        assert!(used_reader_exceptions.contains(*exc), "stale entry in zip_reader_oracle_exceptions: {exc}");
+    }
+    for exc in &raw_zip_fixture_exceptions {
+        assert!(used_raw_sig_exceptions.contains(*exc), "stale entry in raw_zip_fixture_exceptions: {exc}");
+    }
+    for exc in &zip_test_fixture_exceptions {
+        assert!(used_writer_exceptions.contains(*exc), "stale entry in zip_test_fixture_exceptions: {exc}");
+    }
+}
+
+fn normalize_hex_tokens(s: &str) -> String {
+    s.bytes().filter(|&b| b != b'_').map(|b| (b as char).to_ascii_lowercase()).collect()
+}
+
+fn contains_struct_literal(src: &str, name: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = src[pos..].find(name) {
+        let start = pos + rel;
+        let end = start + name.len();
+        pos = end;
+        let prev_ident = start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        if prev_ident {
+            continue;
+        }
+        let after = src[end..].trim_start();
+        if !after.starts_with('{') {
+            continue;
+        }
+        let before = src[..start].trim_end();
+        if before.ends_with("->") || before.ends_with("struct") || before.ends_with("impl") {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 fn assert_authority_internal_invariants(prod: &str) {
     // `Withheld` has a single private constructor choke point (`CheckCtx::issue_withheld`)
-    // plus its tuple-struct declaration (`struct Withheld(())`).
+    // plus its tuple-struct declaration (`struct Withheld(...)`).
     let withheld_tokens: Vec<_> = prod.match_indices("Withheld(").collect();
     assert_eq!(
         withheld_tokens.len(),
@@ -75,12 +234,24 @@ fn assert_authority_internal_invariants(prod: &str) {
         "expected exactly 1 struct definition + 1 constructor site for Withheld in package/authority.rs, found {}",
         withheld_tokens.len()
     );
-    assert!(
-        !prod.contains("pub struct SealedEntry")
-            && !prod.contains("pub(crate) struct SealedEntry")
-            && !prod.contains("pub(super) struct SealedEntry"),
-        "SealedEntry must remain private to package::authority"
-    );
+    for private_type in
+        ["struct SealedEntry", "struct RecordMeta", "struct RawDirectory", "struct RawDirectoryView", "enum UnconditionalArchiveFatalProof"]
+    {
+        assert!(
+            !prod.contains(&format!("pub {private_type}"))
+                && !prod.contains(&format!("pub(crate) {private_type}"))
+                && !prod.contains(&format!("pub(super) {private_type}")),
+            "{private_type} must remain private to package::authority"
+        );
+    }
+    for private_fn in ["fn part_bytes", "fn part_decoded", "fn part_decode_error", "fn complete_records_sorted", "fn raw_directory_view"] {
+        assert!(
+            !prod.contains(&format!("pub {private_fn}"))
+                && !prod.contains(&format!("pub(crate) {private_fn}"))
+                && !prod.contains(&format!("pub(super) {private_fn}")),
+            "{private_fn} must remain private to package::authority"
+        );
+    }
     let start = prod.find("pub(crate) struct SealedPackage {").expect("SealedPackage definition");
     let body_start = start + "pub(crate) struct SealedPackage {".len();
     let body_end = closing_brace(prod, body_start - 1).expect("SealedPackage closing brace");
