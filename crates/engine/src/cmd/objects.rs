@@ -24,7 +24,7 @@ pub use arrange::moves_with_text;
 pub(crate) use arrange::{anchor_paragraph, nearest_line, shifted_float_offset};
 #[cfg(test)]
 use group::ungroup;
-pub use picture::{OriginalSize, PictureLook, cropped_original_size, fit_size, original_size};
+pub use picture::{OriginalSize, PictureBorder, PictureLook, cropped_original_size, fit_size, original_size, selected_border, selected_border_color};
 #[cfg(test)]
 use picture::{clear_background, grown, picture_style};
 #[cfg(test)]

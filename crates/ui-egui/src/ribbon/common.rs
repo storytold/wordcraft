@@ -231,6 +231,22 @@ pub(crate) fn size_menu(ui: &mut Ui, app: &mut WordApp) {
 /// The outline weights Word offers, in points: Text Outline, Shape Outline and the border dialogs.
 const OUTLINE_WEIGHTS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.25, 3.0, 4.5, 6.0];
 
+/// The dash patterns Word offers, in its order: the label and the DrawingML name
+/// (`a:prstDash`) the engine takes.
+pub(crate) const DASHES: [(&str, &str); 11] = [
+    ("Solid", "solid"),
+    ("Round Dot", "dot"),
+    ("Square Dot", "sysDot"),
+    ("Dash", "dash"),
+    ("Dash Dot", "dashDot"),
+    ("Long Dash", "lgDash"),
+    ("Long Dash Dot", "lgDashDot"),
+    ("Long Dash Dot Dot", "lgDashDotDot"),
+    ("System Dash", "sysDash"),
+    ("System Dash Dot", "sysDashDot"),
+    ("System Dash Dot Dot", "sysDashDotDot"),
+];
+
 /// An outline's Weight submenu (#3917): each weight as its label and a line sample drawn at that
 /// weight, the `current` one checked. Choosing one runs `id` with `params(weight)`.
 pub(crate) fn weight_menu(ui: &mut Ui, _app: &mut WordApp, id: &str, current: Option<f32>, params: impl Fn(f32) -> Value) {

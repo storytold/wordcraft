@@ -556,7 +556,9 @@ fn picture_format_offers_multi_picture_commands_for_a_shape_first_selection() {
     assert!(h.query_by_label("Crop").is_none());
     h.get_by_role_and_label(Role::Button, "Border").click();
     crate::test_harness::frames(&mut h, 2);
-    assert!(h.query_by_label("Thin").is_some(), "the Picture Border menu can be opened");
+    // The border's rows are Word's list: the weight in points and the dash patterns (#9231).
+    assert!(h.query_by_label("Weight").is_some(), "the Picture Border menu can be opened");
+    assert!(h.query_by_label("Dashes").is_some(), "the Picture Border menu offers the dashes");
 }
 
 #[test]
@@ -621,6 +623,66 @@ fn picture_width_typed_in_pixels_keeps_the_proportions() {
     assert_eq!(object_size(h.state()), Some((15.0, 7.5)), "Esc cancels the typing");
     assert_eq!(h.state().session.undo_depth(), undo_before, "and leaves no undo step");
     assert!(undo_before <= undo + 1);
+}
+
+/// #9231: Picture Format › Border offers the colours and No Outline: a pick sets the picture's
+/// border colour, and No Outline takes the border away.
+#[test]
+fn picture_border_offers_a_colour_and_no_outline() {
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("insert.picture", json!({"data": png_data()})).unwrap();
+    let mut h = tab_harness(a, "Picture Format");
+    let border = |h: &Harness| wordcraft_engine::cmd::objects::selected_border_color(&h.state().session);
+    let colour = h.state().session.doc.settings.theme_colors.first().copied().expect("the document theme has colours");
+    click_button(&mut h, "Border");
+    assert!(h.query_by_label_contains("No Outline").is_some(), "the menu offers No Outline");
+    click_row(&mut h, &colour.hex());
+    assert_eq!(border(&h), Some(colour), "the picked colour is the picture's border colour");
+    click_button(&mut h, "Border");
+    click_row(&mut h, "No Outline");
+    assert_eq!(border(&h), None, "No Outline takes the border away");
+}
+
+/// #9231: Picture Format › Border offers Word's Standard Colors row, so a colour the document
+/// theme has none of (FF0000) can be picked; the pick sets the border colour and closes the
+/// drop-down.
+#[test]
+fn picture_border_offers_the_standard_colors_and_closes_after_a_pick() {
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("insert.picture", json!({"data": png_data()})).unwrap();
+    let mut h = tab_harness(a, "Picture Format");
+    let border = |h: &Harness| wordcraft_engine::cmd::objects::selected_border_color(&h.state().session);
+    assert!(
+        !h.state().session.doc.settings.theme_colors.iter().any(|c| c.hex() == "FF0000"),
+        "FF0000 is no theme colour, so the swatch can only come from Standard Colors"
+    );
+    click_button(&mut h, "Border");
+    assert!(h.query_by_label_contains("FF0000").is_some(), "the menu offers the Standard Colors");
+    click_row(&mut h, "FF0000");
+    assert_eq!(border(&h), Some(wordcraft_doc::Rgb::parse("FF0000").unwrap()), "the picked colour is the picture's border colour");
+    assert!(h.query_by_label_contains("No Outline").is_none(), "the drop-down closes after the pick");
+}
+
+/// #9231: Picture Format › Border › Weight offers Word's weights in points and › Dashes the
+/// dash patterns; a pick sets the picture's border weight or dash and leaves the other alone.
+#[test]
+fn picture_border_offers_the_weight_and_dash_lists() {
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("insert.picture", json!({"data": png_data()})).unwrap();
+    let mut h = tab_harness(a, "Picture Format");
+    let border = |h: &Harness| wordcraft_engine::cmd::objects::selected_border(&h.state().session);
+    click_button(&mut h, "Border");
+    click_row(&mut h, "Weight");
+    click_row(&mut h, "3 pt");
+    let after = border(&h).expect("a border");
+    assert_eq!(after.weight, 3.0, "the weight that was picked");
+    // The dash list keeps the weight the weight list set.
+    click_button(&mut h, "Border");
+    click_row(&mut h, "Dashes");
+    click_row(&mut h, "Dash Dot");
+    let after = border(&h).expect("a border");
+    assert_eq!(after.weight, 3.0, "the dash keeps the weight");
+    assert!(!after.dash.is_solid(), "the dash that was picked");
 }
 
 /// #4196: Shape Format › Size shows the interface unit, in every unit, and takes a size typed in
