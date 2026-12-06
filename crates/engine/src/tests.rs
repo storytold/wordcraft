@@ -16868,5 +16868,46 @@ fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     o.run("text.insert", &json!({"text": "edit "})).unwrap();
     assert!(o.run("file.save", &json!({"ifUnchanged": true})).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    // Renamed after another program changed it: still changed (a rename keeps the file as it is).
+    let mut r = crate::Session::new(wordcraft_doc::Document::new());
+    r.run("file.open", &json!({"path": p})).unwrap();
+    write_theirs();
+    r.run("file.rename", &json!({"name": "renamed"})).unwrap();
+    r.run("text.insert", &json!({"text": "edit "})).unwrap();
+    assert!(r.run("file.save", &json!({"ifUnchanged": true})).is_err());
+    assert_eq!(std::fs::read(dir.join("renamed.docx")).unwrap(), theirs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #7069 review: the check a save that may write only over an unchanged file makes once its new
+/// bytes are ready, just before they replace the file; the stamp it returns is the written file's.
+#[test]
+fn a_checked_save_writes_only_over_the_file_it_expects() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-7069-checked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shared.docx");
+    let theirs = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    };
+    std::fs::write(&path, b"first").unwrap();
+    let first = crate::io::file_stamp(&path).unwrap();
+    theirs(b"theirs, newer");
+    let doc = wordcraft_doc::Document::from_text("Mine");
+    let opts = crate::io::ExportOptions::default();
+    let err = crate::io::save_path_checked(&path, &doc, None, &opts, Some(first)).unwrap_err();
+    assert!(err.contains("shared.docx") && err.contains("another program"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"theirs, newer");
+    let err = crate::io::save_text_path_checked(&path, "mine", Some(first)).unwrap_err();
+    assert!(err.contains("another program"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"theirs, newer");
+
+    let now = crate::io::file_stamp(&path).unwrap();
+    let stamp = crate::io::save_path_checked(&path, &doc, None, &opts, Some(now)).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), b"theirs, newer");
+    assert_eq!(crate::io::file_stamp(&path), Some(stamp), "the stamp of the file written");
+    let stamp = crate::io::save_text_path_checked(&path, "mine", Some(stamp)).unwrap();
+    assert_eq!(crate::io::file_stamp(&path), Some(stamp));
     let _ = std::fs::remove_dir_all(&dir);
 }

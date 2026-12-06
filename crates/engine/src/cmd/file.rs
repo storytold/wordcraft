@@ -70,10 +70,8 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
             {
                 crate::io::rename_file(path, &destination).map_err(CmdError::Failed)?;
             }
-            // Renamed, the file is the same one: its stamp goes with it.
-            if s.disk_stamp.is_some() {
-                s.disk_stamp = crate::io::file_stamp(&destination);
-            }
+            // Renamed, the file is the same one, with the same size and modified time: the stamp
+            // taken when it was read or saved still says whether another program changed it.
             s.path = Some(destination);
             s.relayout();
         }
@@ -260,6 +258,9 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         );
     }
     let password = p::str(v, "password");
+    // How the file looks before it is read (none for bytes passed in): one another program
+    // replaces while it is being read then no longer matches, and AutoSave leaves it (#7069).
+    let disk_stamp = if p::str(v, "data").is_none() { crate::io::file_stamp(std::path::Path::new(path)) } else { None };
     // An empty file opens as a new blank document that saves back to it (#1384).
     let (doc, encrypted) = read_document(s, path, v)?;
     match s.used_because() {
@@ -273,8 +274,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         super::view::restore_zoom(s, z);
     }
     s.path = Some(path.into());
-    // How the file looked as it was read (none for bytes passed in): AutoSave checks it (#7069).
-    s.disk_stamp = if p::str(v, "data").is_none() { crate::io::file_stamp(std::path::Path::new(path)) } else { None };
+    s.disk_stamp = disk_stamp;
     // A Markdown file's own text, for the view to show and Save to write back as it is.
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
         s.md_file = markdown_file_text(path, v);
@@ -419,10 +419,11 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
     // AutoSave (`ifUnchanged`) never writes over the document's own file once another program has
     // changed it since the document was read from it or last saved to it: that program's changes
-    // would be lost without a word (#7069). A save the user asks for writes as before.
-    if p::bool(v, "ifUnchanged") == Some(true)
-        && s.path.as_deref() == Some(path.as_path())
-        && let Some(stamp) = s.disk_stamp
+    // would be lost without a word (#7069). Checked again just before the new bytes replace the
+    // file (`unchanged`); first here, so a changed file costs no serializing. A save the user asks
+    // for writes as before.
+    let unchanged = if p::bool(v, "ifUnchanged") == Some(true) && s.path.as_deref() == Some(path.as_path()) { s.disk_stamp } else { None };
+    if let Some(stamp) = unchanged
         && crate::io::file_stamp(&path) != Some(stamp)
     {
         let name = path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
@@ -470,14 +471,14 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let exact = super::md_source::text_to_save(s, &path, opts.markup);
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
     let written = match &exact {
-        Some(text) => crate::io::save_text_path(&path, text),
-        None => crate::io::save_path_with(&path, copy.as_ref().unwrap_or(&s.doc), password, &opts),
+        Some(text) => crate::io::save_text_path_checked(&path, text, unchanged),
+        None => crate::io::save_path_checked(&path, copy.as_ref().unwrap_or(&s.doc), password, &opts, unchanged),
     };
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
     if written.is_err() || as_copy {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
     }
-    written.map_err(CmdError::Failed)?;
+    let stamp = written.map_err(CmdError::Failed)?;
     if as_copy {
         return Ok(json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted, "copy": true}));
     }
@@ -488,7 +489,8 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
     if own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str()) {
         s.path = Some(path.clone());
-        s.disk_stamp = crate::io::file_stamp(&path);
+        // The file this save wrote, not whatever is there by the time it is looked at again.
+        s.disk_stamp = Some(stamp);
         s.dirty = false;
         s.relayout();
         // What the file holds now.
