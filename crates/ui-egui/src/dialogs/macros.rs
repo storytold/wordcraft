@@ -70,6 +70,7 @@ impl StackDialog for MacrosDialog {
         let dialog = ListManager::new(tl!("Macros").to_string(), tl!("Macro name:").to_string(), self.entries.clone(), actions)
             .empty(Label::from(tl!("There are no macros yet. Record one to add it here.").to_string()))
             .cancel_label(tl!("Close").to_string())
+            .framed(true)
             // PLAN: assumed `ListManager::name_box(self, Bind<'a, String>) -> Self` (dialogs-w5, S-L310)
             .name_box(Bind::bound(&mut self.name));
         let out = dialog.show(ui);

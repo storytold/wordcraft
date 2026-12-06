@@ -7,8 +7,9 @@
 //! answer is inferred from side effects.
 
 use craft::color_ui::ui::{ColorPickerDialog, ColorPickerTab};
-use craft::ui::contract::Bind;
+use craft::ui::contract::{Bind, FieldLayout, ShowContainer as _};
 use craft::ui::dialog::{ChildDialog, DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
+use craft::ui::form::Field;
 use craft::ui::patterns::form_dialogs::{AboutTab, FormButtons, FormCx, FormDialog, HostedAbout};
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::FooterButton;
@@ -108,12 +109,19 @@ pub(crate) fn settle(app: &mut WordApp, ctx: &Context) {
 /// More Colors targets, so none outlives its dialog.
 pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) {
     let ids: Vec<DialogId> = app.dialog_host.open_dialogs().into_iter().rev().map(|dialog| dialog.id).collect();
+    let had_dialogs = !ids.is_empty();
     for id in ids {
         app.dialog_host.cancel_by_id(ctx, id);
     }
     settle(app, ctx);
     // PLAN: assumed `WordApp::more_colors` with `clear()` (ribbon-w11, rb.A4's target map)
     app.more_colors.clear();
+    if had_dialogs && !app.file_dialog_open() && !app.ui.backstage {
+        app.canvas.focus_page(ctx);
+        app.canvas.focus_pending = true;
+        app.canvas.focus_page_after_pass();
+        ctx.request_repaint();
+    }
 }
 
 /// Opens the About dialog on `tab`. A second About while one is open opens nothing: the first keeps the input.
@@ -248,6 +256,10 @@ pub(crate) trait WordForm: Clone + Default + PartialEq + Serialize + Deserialize
     /// every pass of the dialog.
     fn prepare(&mut self, app: &WordApp) {
         let _ = app;
+    }
+    /// Like [`prepare`](Self::prepare), when refreshing a form needs mutable app caches.
+    fn prepare_mut(&mut self, app: &mut WordApp) {
+        self.prepare(app);
     }
     /// Writes app state the body edits in place back to the app; runs after every pass and on the confirmed form in
     /// the pass the dialog finishes.
@@ -410,6 +422,23 @@ impl<F: WordForm> StackDialog for FormHost<F> {
     }
 }
 
+/// `show` (given `label` to name its control, and the field's `Ui`) with `label` drawn beside the control. A text box,
+/// number box or drop-down names itself but draws no caption, so every bare one in a dialog goes through here
+/// (#7976). `None` when the field is not shown this pass.
+pub(crate) fn labelled<R>(ui: &mut Ui, label: impl Into<Label>, show: impl FnMut(Label, &mut Ui) -> R) -> Option<R> {
+    field(ui, FieldLayout::Beside, label.into(), show)
+}
+
+/// `labelled`, with the caption above the control: for a radio group or a preview, which has no box for a side label
+/// to sit against (#7976).
+pub(crate) fn captioned<R>(ui: &mut Ui, label: impl Into<Label>, show: impl FnMut(Label, &mut Ui) -> R) -> Option<R> {
+    field(ui, FieldLayout::Above, label.into(), show)
+}
+
+fn field<R>(ui: &mut Ui, layout: FieldLayout, label: Label, mut show: impl FnMut(Label, &mut Ui) -> R) -> Option<R> {
+    Field::new(label.clone()).layout(layout).show(ui, |ui, _| show(label.clone(), ui)).inner
+}
+
 /// Opens `form` as a dialog, over `parent` when there is one.
 pub(crate) fn open_form<F: WordForm>(app: &mut WordApp, parent: Option<DialogId>, form: F) -> DialogId {
     let id = open_node(app, parent, FormHost::new(form, parent));
@@ -432,7 +461,7 @@ fn form_hooks<F: WordForm>() -> DialogHooks {
 /// Runs the form's `prepare` on a clone of the host's form and puts it back.
 fn prepare_form<F: WordForm>(app: &mut WordApp, id: DialogId) {
     let Some(mut form) = current::<F>(app, id) else { return };
-    form.prepare(app);
+    form.prepare_mut(app);
     if let Some(host) = app.dialog_host.get_mut_by_id::<FormHost<F>>(id) {
         *host.form_mut() = form;
     }

@@ -59,6 +59,10 @@ pub struct Session {
     /// Last highlighter choice for the shortcut; palette state, outside document undo.
     pub(crate) last_highlight: wordcraft_doc::props::Highlight,
     pub path: Option<std::path::PathBuf>,
+    /// How `path` looked on disk (size and modified time) when the document was read from it or
+    /// last saved to it: AutoSave writes it only while it still looks so (#7069). `None` when the
+    /// document didn't come from that file here.
+    pub disk_stamp: Option<crate::io::FileStamp>,
     /// Name given to a document not saved yet (File › Info › Rename): what Save suggests. A file
     /// name, not document metadata, so it is not part of the document or its undo history.
     pub file_name: Option<String>,
@@ -108,10 +112,14 @@ pub struct Session {
     pub new_header_parts: Vec<u32>,
     /// The body selection a command left for a header or footer: `insert.closeHeader` puts it back.
     pub hf_return: Option<Selection>,
+    /// The section of the page whose header or footer is open, which section commands act on
+    /// (#5855). Kept apart from `page_hint`, which stops naming that section once a taller footer
+    /// repaginates the pages, and from `hf_return`, which stays the body position to go back to.
+    pub(crate) hf_section: Option<usize>,
     /// The style-definition change Next / Previous Change selected, for the Accept or Reject that
     /// follows (`cmd::review`). It names its document and selection, so it is shared by the open
     /// documents and stops counting once either changes.
-    pub(crate) review_style: Option<crate::cmd::review::StyleTarget>,
+    pub(crate) review_target: Option<crate::cmd::review::ReviewTarget>,
     /// Undo and redo steps. Shared so `run` can snapshot both stacks cheaply (a pointer per
     /// step) and put them back exactly when a command fails.
     history: Vec<Arc<Undo>>,
@@ -149,6 +157,8 @@ pub struct Session {
     /// ([`Session::why_disabled`]): computed once per document, revision and author instead of
     /// for every button on every frame.
     protect_facts: std::sync::Mutex<Option<((u64, u64, String), crate::cmd::protect::Facts)>>,
+    /// Cached result of [`crate::cmd::format::cached_state`] and the state key it was made for.
+    pub(crate) format_state: std::sync::Mutex<Option<crate::cmd::format::StateCache>>,
     /// How many times the document's body was replaced under the same [`Self::document_id`]
     /// (`document.setText`, version restore, compare, Undo/Redo). It is the body's IME
     /// replacement epoch: a composition must not survive the swap, even when the new body has
@@ -228,6 +238,9 @@ pub struct Session {
     pub editing_lang: Option<String>,
     /// Editing inside an equation: which one and the caret in it.
     pub math: Option<MathEdit>,
+    /// The running command left the equation being edited before it ran (see [`Session::run`]),
+    /// so Left/Right don't open the equation the caret now sits next to (#4138).
+    pub(crate) math_left: bool,
     /// Equations are typed in LaTeX rather than the linear format.
     pub math_latex: bool,
     /// Text typed into equations is normal (non-math) text.
@@ -292,5 +305,21 @@ impl Session {
             self.findings = Some((stamp, crate::cmd::accessibility::check(&self.doc)));
         }
         self.findings.as_ref().map_or(&[], |(_, findings)| findings.as_slice())
+    }
+
+    /// Update `page_hint` and, when editing a header or footer, keep `hf_section` aligned
+    /// with the section of `page` if that section displays the active part.
+    pub fn set_page_hint(&mut self, page: usize) {
+        self.page_hint = page;
+        if let StoryRef::Part(id) = self.sel.focus.story
+            && self.doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+            && let Some(sec) = self.cached_layout().and_then(|l| l.pages.get(page)).map(|pg| pg.section)
+        {
+            let sections = self.doc.sections();
+            let sec = sec.min(sections.len().saturating_sub(1));
+            if crate::cmd::page::section_uses_hf_part(&sections, sec, id) {
+                self.hf_section = Some(sec);
+            }
+        }
     }
 }
