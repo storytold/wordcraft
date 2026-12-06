@@ -120,7 +120,7 @@ impl Session {
             new_header_parts,
             hf_return,
             hf_section,
-            review_style: None,
+            review_target: None,
             history,
             undo_evicted,
             redo,

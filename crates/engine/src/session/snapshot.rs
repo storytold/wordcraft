@@ -107,7 +107,7 @@ impl Session {
             hf_return: _,
             hf_section: _,
             // Which navigated style change Accept/Reject acts on: it checks the selection itself.
-            review_style: _,
+            review_target: _,
             history,
             undo_evicted,
             redo,
