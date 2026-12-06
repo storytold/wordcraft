@@ -19848,9 +19848,9 @@ fn keep_lines_counts_the_group_end_room_of_a_member() {
         d.body = vec![para_block(filler), para_block(kept), para_block(ruled_para("two", ruled))];
         d
     };
+    // The next member starts where the kept one's text ends (no between border).
     let tops = line_tops(&lay(&doc(0.0)));
-    let h = tops[2] - tops[1];
-    let l = lay(&doc(720.0 - 5.0 - tops[4] - h));
+    let l = lay(&doc(720.0 - 5.0 - tops[2]));
     let pieces = pieces_of(&l, 1);
     assert_eq!(pieces.len(), 1, "the kept member stays whole: {pieces:?}");
 }
@@ -19873,8 +19873,7 @@ fn keep_with_next_counts_the_group_end_room_of_the_next_member() {
         d
     };
     let tops = line_tops(&lay(&doc(0.0)));
-    let h = tops[1] - tops[0];
-    let l = lay(&doc(720.0 - 5.0 - tops[2] - h));
+    let l = lay(&doc(720.0 - 5.0 - tops[3]));
     let page = |block: usize| pieces_of(&l, block).first().map(|p| p.0);
     assert_eq!(page(1), page(2), "the heading goes on with its member");
 }
