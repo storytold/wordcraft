@@ -7,8 +7,8 @@
 //! layouts with compression on and off and are relative to the font size, never font metrics.
 //!
 //! Its own test binary: the bundled fonts the layout tests are pinned to have no CJK face, so
-//! this one adds `fixtures/wc-cjk-test.ttf` (built by `wc-cjk-test.py`), whose ideographs and
-//! full-width marks advance one em, the fallback for the text's CJK characters.
+//! this one adds [`cjk_test_font`], whose ideographs and full-width marks advance one em, the
+//! fallback for the text's CJK characters.
 
 use std::sync::Arc;
 use wordcraft_doc::props::Align;
@@ -23,9 +23,123 @@ fn lay(doc: &Document) -> DocLayout {
     static FONTS: std::sync::Once = std::sync::Once::new();
     FONTS.call_once(|| {
         assert!(wordcraft_fonts::FontDb::init_test_fonts(), "fonts were looked up before the test fonts were set");
-        wordcraft_fonts::FontDb::global().add_font(include_bytes!("fixtures/wc-cjk-test.ttf").to_vec());
+        wordcraft_fonts::FontDb::global().add_font(cjk_test_font());
     });
     layout(doc, &mut LayoutCache::new(), &LayoutOptions::default())
+}
+
+/// A minimal TrueType font built here, so no font file joins the repository: family `Wc CJK
+/// Test`, whose glyph for each of `CHARS` (ideographs and full-width marks) is blank and advances
+/// one em. Layout reads only advances and metrics; the text's CJK characters fall back to it.
+fn cjk_test_font() -> Vec<u8> {
+    const CHARS: &str = "中国汉字书他你再好瑞甲见说关于通知文本日语一下作保减双工平序有理确稳行，。、；：！？）》」』】〕〉（《「『【〔〈";
+    let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
+    let be32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_be_bytes());
+    let mut head = Vec::new();
+    for x in [0x0001_0000u32, 0x0001_0000, 0, 0x5F0F_3CF5] {
+        be32(&mut head, x);
+    }
+    for x in [0x000Bu16, 1000] {
+        be16(&mut head, x); // flags, unitsPerEm
+    }
+    head.extend_from_slice(&[0; 16]); // created, modified
+    for x in [0u16, (-120i16) as u16, 1000, 880, 0, 8, 2, 0, 0] {
+        be16(&mut head, x); // bbox, macStyle, lowestRecPPEM, direction, loca short, glyf format
+    }
+    let mut hhea = Vec::new();
+    be32(&mut hhea, 0x0001_0000);
+    for x in [880u16, (-120i16) as u16, 0, 1000, 0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0, 2] {
+        be16(&mut hhea, x); // ascender … caretOffset, reserved, metricDataFormat, numberOfHMetrics
+    }
+    let mut maxp = Vec::new();
+    be32(&mut maxp, 0x0001_0000);
+    be16(&mut maxp, 2);
+    maxp.extend_from_slice(&[0; 26]);
+    let mut hmtx = Vec::new();
+    for x in [500u16, 0, 1000, 0] {
+        be16(&mut hmtx, x);
+    }
+    let loca = vec![0u8; 6]; // both glyphs blank
+    let mut chars: Vec<u32> = CHARS.chars().map(u32::from).collect();
+    chars.sort_unstable();
+    chars.dedup();
+    let mut cmap = Vec::new();
+    for x in [0u16, 1, 3, 10] {
+        be16(&mut cmap, x); // version, one table: Windows, UCS-4
+    }
+    be32(&mut cmap, 12);
+    let groups = u32::try_from(chars.len()).unwrap_or(0);
+    for x in [12u32 << 16, 16 + 12 * groups, 0, groups] {
+        be32(&mut cmap, x); // format 12, length, language, groups
+    }
+    for c in &chars {
+        for x in [*c, *c, 1] {
+            be32(&mut cmap, x);
+        }
+    }
+    let names = [(1u16, "Wc CJK Test"), (2, "Regular"), (4, "Wc CJK Test Regular"), (6, "WcCJKTest-Regular")];
+    let mut strings = Vec::new();
+    let mut name = Vec::new();
+    for x in [0u16, names.len() as u16, 6 + 12 * names.len() as u16] {
+        be16(&mut name, x);
+    }
+    for (id, text) in names {
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for x in [3u16, 1, 0x409, id, utf16.len() as u16, strings.len() as u16] {
+            be16(&mut name, x);
+        }
+        strings.extend(utf16);
+    }
+    name.extend(strings);
+    let mut os2 = Vec::new();
+    for x in [4u16, 1000, 400, 5, 0] {
+        be16(&mut os2, x); // version, xAvgCharWidth, weight, width, fsType
+    }
+    os2.extend_from_slice(&[0; 20]); // sub/superscript, strikeout
+    be16(&mut os2, 0); // sFamilyClass
+    os2.extend_from_slice(&[0; 10 + 16 + 4]); // panose, unicode ranges, vendor
+    for x in [0x40u16, 0x4E00, 0xFF1F, 880, (-120i16) as u16, 0, 880, 120] {
+        be16(&mut os2, x); // fsSelection, first/last char, typo metrics, win metrics
+    }
+    be32(&mut os2, 1 << 18); // code page ranges: Chinese (PRC)
+    be32(&mut os2, 0);
+    for x in [500u16, 700, 0, 0x20, 0] {
+        be16(&mut os2, x); // xHeight, capHeight, defaultChar, breakChar, maxContext
+    }
+    let mut post = Vec::new();
+    be32(&mut post, 0x0003_0000);
+    post.extend_from_slice(&[0; 28]);
+    let tables: [(&[u8; 4], Vec<u8>); 10] = [
+        (b"OS/2", os2),
+        (b"cmap", cmap),
+        (b"glyf", Vec::new()),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", loca),
+        (b"maxp", maxp),
+        (b"name", name),
+        (b"post", post),
+    ];
+    let mut out = Vec::new();
+    be32(&mut out, 0x0001_0000);
+    for x in [tables.len() as u16, 128, 3, 32] {
+        be16(&mut out, x); // numTables, searchRange, entrySelector, rangeShift
+    }
+    let mut offset = 12 + 16 * tables.len();
+    let mut body = Vec::new();
+    for (tag, data) in &tables {
+        out.extend_from_slice(*tag);
+        be32(&mut out, 0); // checksum: not checked
+        be32(&mut out, offset as u32);
+        be32(&mut out, data.len() as u32);
+        body.extend_from_slice(data);
+        let pad = (4 - data.len() % 4) % 4;
+        body.extend(std::iter::repeat_n(0, pad));
+        offset += data.len() + pad;
+    }
+    out.extend(body);
+    out
 }
 
 fn first_para(l: &DocLayout) -> Arc<ParaLayout> {
