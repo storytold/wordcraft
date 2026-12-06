@@ -2917,7 +2917,7 @@ mod test_support {
         }
 
         pub(crate) fn test_mark_content_types_unavailable(&mut self) {
-            if let Some(e) = self.entries.iter_mut().find(|e| e.name == "[Content_Types].xml") {
+            if let Some(e) = self.entries.iter_mut().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
                 e.content_unavailable = true;
                 e.decoded = None;
             }
@@ -2925,14 +2925,14 @@ mod test_support {
         }
 
         pub(crate) fn test_remove_content_types(&mut self, truncated: bool) {
-            self.entries.retain(|e| e.name != "[Content_Types].xml");
+            self.entries.retain(|e| e.is_dir || !e.name.eq_ignore_ascii_case("[Content_Types].xml"));
             self.content_types_present = false;
             self.entries_truncated = truncated;
             self.content_types.incomplete = truncated;
         }
 
         pub(crate) fn test_mark_rels_incomplete(&mut self, rels_name: &str) {
-            if let Some(r) = self.rels.iter_mut().find(|r| r.name == rels_name) {
+            if let Some(r) = self.rels.iter_mut().find(|r| r.name.eq_ignore_ascii_case(rels_name)) {
                 r.incomplete = true;
             }
         }
@@ -3169,5 +3169,48 @@ mod tests {
             ctx.mark_incomplete_for_seal_loss(None);
         }
         assert_eq!(acc.finish().verdict, crate::Verdict::Pass);
+    }
+
+    #[test]
+    fn test_mutators_match_manifest_and_rels_case_insensitively() {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("[content_types].xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        )
+        .unwrap();
+        w.start_file("_RELS/.RELS", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        )
+        .unwrap();
+        w.start_file("word/document.xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#,
+        )
+        .unwrap();
+        w.start_file("word/_rels/DOCUMENT.XML.RELS", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
+        )
+        .unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+
+        let mut pkg = SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert!(matches!(pkg.test_content_unavailable("[Content_Types].xml"), Resolution::One(false)));
+        pkg.test_mark_content_types_unavailable();
+        assert!(matches!(pkg.test_content_unavailable("[Content_Types].xml"), Resolution::One(true)));
+
+        assert!(!relationships_incomplete(&pkg, "word/document.xml"));
+        pkg.test_mark_rels_incomplete("word/_rels/document.xml.rels");
+        assert!(relationships_incomplete(&pkg, "word/document.xml"));
+
+        pkg.test_remove_content_types(false);
+        assert!(matches!(pkg.test_content_unavailable("[Content_Types].xml"), Resolution::Absent));
     }
 }
