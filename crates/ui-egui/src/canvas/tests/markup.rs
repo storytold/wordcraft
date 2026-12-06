@@ -1158,3 +1158,22 @@ fn double_clicking_a_resolved_comment_balloon_does_not_open_edit() {
     assert!(h.state().canvas.comments.editing.is_none(), "a resolved balloon must not enter edit mode");
     assert!(edit_field(&h).is_none(), "no inline edit field should open for a resolved balloon");
 }
+
+/// A list's indents come from its level, not from the paragraph or its style: the ruler's markers stand where the
+/// page draws the bullet and the text, not at the margin (#8135).
+#[test]
+fn ruler_indent_markers_stand_at_a_list_paragraphs_bullet_and_text() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Bread"})).unwrap();
+    a.run("para.bullets", json!({})).unwrap();
+    a.run("caret.home", json!({})).unwrap();
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    let mut h = window(a);
+    let marker = |h: &H, name: &str| h.query_all_by_label_contains(name).next().expect("the marker").rect().center().x;
+    let (first, hanging) = (marker(&h, "First Line Indent"), marker(&h, "Hanging Indent"));
+    let body_x = h.state_mut().session.layout().pages[0].body.x;
+    let margin = page_to_screen(h.state_mut(), 0, body_x, 0.0).expect("on screen").x;
+    let text = caret_screen(h.state_mut()).expect("the caret").0.x;
+    assert!(margin < first && first < hanging, "the bullet is indented and the text hangs past it: {margin} {first} {hanging}");
+    assert!((hanging - text).abs() < 1.5, "the hanging indent marker is over the start of the text: {hanging} vs {text}");
+}
