@@ -884,50 +884,63 @@ enum PartIrKind<'a> {
     CustomProperties,
 }
 
-/// Exhaustive check registration category: every check stage declares its exact capability
-/// requirement and receives only the input its category permits.
-enum CheckEntry<'a> {
+/// Pre-XML check registration category: every stage declares its exact capability requirement
+/// without accepting an optional `XmlScan`.
+enum PreXmlCheckEntry<'a> {
     /// Authority-internal complete central-directory audit (withholds when truncated, never exposes raw names).
     CompleteArchiveAudit,
-    /// Pure XML/story IR checks with zero visibility into package state.
-    PureIr(fn(&XmlScan, &mut FindingSink<'_>)),
     /// Single-part text IR checks extracted per resolved supporting part with zero package visibility.
     PurePartIr(PartIrKind<'a>, fn(ResolvedTextPart<'_>, usize, &mut FindingSink<'_>)),
-    /// Per-story checks executed once per resolved XML/story part via `for_each_resolved_story`.
-    PerStory(fn(StoryPartView<'_>, &mut FindingSink<'_>)),
     /// Cross-part OPC-level checks running before the Transitional profile gate.
     DynamicOpcCtx(fn(&mut CheckCtx<'_, '_>, OpcScope) -> CheckResult),
     /// Cross-part checks gated by `TransitionalScope` that do not require `XmlScan`.
     DynamicCtx(fn(&mut CheckCtx<'_, '_>, TransitionalScope) -> CheckResult),
-    /// Cross-part checks gated by `TransitionalScope` that join package state with `XmlScan`.
+}
+
+/// Post-XML check registration category: every stage receives a non-optional [`XmlScan`] (or
+/// strictly restricted [`PureXmlIr`] without `PartGraph` or package visibility).
+enum XmlCheckEntry {
+    /// Pure XML/story IR checks with zero visibility into package state or `PartGraph`.
+    PureIr(fn(PureXmlIr<'_>, &mut FindingSink<'_>)),
+    /// Cross-part checks gated by `TransitionalScope` that do not require `XmlScan`.
+    DynamicCtx(fn(&mut CheckCtx<'_, '_>, TransitionalScope) -> CheckResult),
+    /// Cross-part checks gated by `TransitionalScope` that join package state or `PartGraph` with `XmlScan`.
     DynamicXmlCtx(fn(&mut CheckCtx<'_, '_>, TransitionalScope, &XmlScan) -> CheckResult),
 }
 
-/// Dispatch one typed [`CheckEntry`] with only the capability its variant authorizes.
-fn run_check_entry(entry: &CheckEntry<'_>, ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: Option<&XmlScan>) -> CheckResult {
+/// Dispatch one pre-XML [`PreXmlCheckEntry`] with only the capability its variant authorizes.
+fn run_pre_xml_check(entry: &PreXmlCheckEntry<'_>, ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> CheckResult {
     match entry {
-        CheckEntry::CompleteArchiveAudit => ctx.audit_complete_archive_records(scope),
-        CheckEntry::PureIr(check) => {
-            if let Some(xml) = xml {
-                check(xml, &mut ctx.sink());
-            }
-            Ok(())
-        }
-        CheckEntry::PurePartIr(kind, check) => run_pure_part_ir(*kind, *check, ctx, scope),
-        CheckEntry::PerStory(check) => {
-            ctx.for_each_resolved_story(scope, |story, sink| check(story, sink));
-            Ok(())
-        }
-        CheckEntry::DynamicOpcCtx(check) => {
+        PreXmlCheckEntry::CompleteArchiveAudit => ctx.audit_complete_archive_records(scope),
+        PreXmlCheckEntry::PurePartIr(kind, check) => run_pure_part_ir(*kind, *check, ctx, scope),
+        PreXmlCheckEntry::DynamicOpcCtx(check) => {
             let opc = ctx.opc_scope()?;
             check(ctx, opc)
         }
-        CheckEntry::DynamicCtx(check) => check(ctx, scope),
-        CheckEntry::DynamicXmlCtx(check) => match xml {
-            Some(xml) => check(ctx, scope, xml),
-            None => Ok(()),
-        },
+        PreXmlCheckEntry::DynamicCtx(check) => check(ctx, scope),
     }
+}
+
+/// Dispatch one post-XML [`XmlCheckEntry`] with a non-optional [`XmlScan`] (never silently skipped).
+fn run_xml_check(entry: &XmlCheckEntry, ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
+    match entry {
+        XmlCheckEntry::PureIr(check) => {
+            check(xml.pure_ir(), &mut ctx.sink());
+            Ok(())
+        }
+        XmlCheckEntry::DynamicCtx(check) => check(ctx, scope),
+        XmlCheckEntry::DynamicXmlCtx(check) => check(ctx, scope, xml),
+    }
+}
+
+/// Dispatch the dynamic cross-part XML scan stage (reads package relationships, content types,
+/// and `PartGraph` alongside per-story XML streaming to build [`XmlScan`]).
+fn run_dynamic_xml_scan(
+    scan: fn(&mut CheckCtx<'_, '_>, TransitionalScope) -> XmlScan,
+    ctx: &mut CheckCtx<'_, '_>,
+    scope: TransitionalScope,
+) -> XmlScan {
+    scan(ctx, scope)
 }
 
 /// Extract the resolved text part for a `PurePartIr` check and invoke it with zero package access.
@@ -960,32 +973,29 @@ fn run_pure_part_ir(
     }
 }
 
-/// Per-story runner hook (per-story XML scanning runs via `for_each_resolved_story` in `check_xml`).
-fn verify_per_story_hook(_story: StoryPartView<'_>, _sink: &mut FindingSink<'_>) {}
-
 /// Pre-Transitional OPC-level checks.
-const OPC_CHECKS: &[CheckEntry<'static>] = &[CheckEntry::DynamicOpcCtx(check_doctypes)];
+const OPC_CHECKS: &[PreXmlCheckEntry<'static>] = &[PreXmlCheckEntry::DynamicOpcCtx(check_doctypes)];
 
 /// Authority-internal complete-directory audit stage (unconditional prefix checks execute at seal).
-const RAW_RECORD_AUDIT_CHECKS: &[CheckEntry<'static>] = &[CheckEntry::CompleteArchiveAudit];
+const RAW_RECORD_AUDIT_CHECKS: &[PreXmlCheckEntry<'static>] = &[PreXmlCheckEntry::CompleteArchiveAudit];
 
 /// Story-level checks executed in exact base order when `!ctx.roots_ambiguous()`.
-const STORY_CHECKS: &[CheckEntry<'static>] = &[
-    CheckEntry::PureIr(check_story_counts),
-    CheckEntry::PureIr(check_comment_dups),
-    CheckEntry::DynamicXmlCtx(check_comment_refs),
-    CheckEntry::DynamicXmlCtx(report_unreferenced_comments),
-    CheckEntry::PureIr(check_story_id_dups),
-    CheckEntry::DynamicXmlCtx(check_note_refs),
-    CheckEntry::DynamicXmlCtx(check_header_footer_refs_ctx),
-    CheckEntry::DynamicXmlCtx(check_style_refs),
-    CheckEntry::DynamicCtx(check_vocabulary),
-    CheckEntry::DynamicXmlCtx(check_numbering),
-    CheckEntry::DynamicXmlCtx(check_commentex),
-    CheckEntry::PureIr(register_streaming_story_rules),
-    CheckEntry::DynamicXmlCtx(check_custom_xml),
-    CheckEntry::PureIr(report_unowned_reference_scope),
-    CheckEntry::DynamicXmlCtx(check_note_pr),
+const STORY_CHECKS: &[XmlCheckEntry] = &[
+    XmlCheckEntry::PureIr(check_story_counts),
+    XmlCheckEntry::PureIr(check_comment_dups),
+    XmlCheckEntry::DynamicXmlCtx(check_comment_refs),
+    XmlCheckEntry::DynamicXmlCtx(report_unreferenced_comments),
+    XmlCheckEntry::PureIr(check_story_id_dups),
+    XmlCheckEntry::DynamicXmlCtx(check_note_refs),
+    XmlCheckEntry::DynamicXmlCtx(check_header_footer_refs_ctx),
+    XmlCheckEntry::DynamicXmlCtx(check_style_refs),
+    XmlCheckEntry::DynamicCtx(check_vocabulary),
+    XmlCheckEntry::DynamicXmlCtx(check_numbering),
+    XmlCheckEntry::DynamicXmlCtx(check_commentex),
+    XmlCheckEntry::PureIr(register_streaming_story_rules),
+    XmlCheckEntry::DynamicXmlCtx(check_custom_xml),
+    XmlCheckEntry::DynamicXmlCtx(report_unowned_reference_scope),
+    XmlCheckEntry::DynamicXmlCtx(check_note_pr),
 ];
 
 /// [`validate_bytes`] with explicit [`Limits`] (used by the budget tests).
@@ -1001,7 +1011,7 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
     };
     let mut ctx = pkg.context(&mut acc);
     for check in OPC_CHECKS {
-        if let CheckEntry::DynamicOpcCtx(f) = check
+        if let PreXmlCheckEntry::DynamicOpcCtx(f) = check
             && let Ok(opc) = ctx.opc_scope()
         {
             let _ = f(&mut ctx, opc);
@@ -1015,19 +1025,18 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
 fn check_document_ctx(ctx: &mut CheckCtx<'_, '_>) -> CheckResult {
     let scope = ctx.transitional_scope()?;
     for entry in RAW_RECORD_AUDIT_CHECKS {
-        let _ = run_check_entry(entry, ctx, scope, None);
+        let _ = run_pre_xml_check(entry, ctx, scope);
     }
-    let _ = run_check_entry(&CheckEntry::DynamicCtx(check_content_types), ctx, scope, None);
-    let xml = check_xml(ctx, scope);
-    let _ = run_check_entry(&CheckEntry::PerStory(verify_per_story_hook), ctx, scope, Some(&xml));
-    let _ = run_check_entry(&CheckEntry::DynamicXmlCtx(check_rels), ctx, scope, Some(&xml));
-    let _ = run_check_entry(&CheckEntry::DynamicXmlCtx(check_content_part_types_ctx), ctx, scope, Some(&xml));
+    let _ = run_pre_xml_check(&PreXmlCheckEntry::DynamicCtx(check_content_types), ctx, scope);
+    let xml = run_dynamic_xml_scan(check_xml, ctx, scope);
+    let _ = run_xml_check(&XmlCheckEntry::DynamicXmlCtx(check_rels), ctx, scope, &xml);
+    let _ = run_xml_check(&XmlCheckEntry::DynamicXmlCtx(check_content_part_types_ctx), ctx, scope, &xml);
     if !ctx.roots_ambiguous() {
         for entry in STORY_CHECKS {
-            let _ = run_check_entry(entry, ctx, scope, Some(&xml));
+            let _ = run_xml_check(entry, ctx, scope, &xml);
         }
     }
-    let _ = run_check_entry(&CheckEntry::DynamicXmlCtx(check_media), ctx, scope, Some(&xml));
+    let _ = run_xml_check(&XmlCheckEntry::DynamicXmlCtx(check_media), ctx, scope, &xml);
     Ok(())
 }
 
@@ -1362,6 +1371,34 @@ struct XmlScan {
     compat: Compat,
 }
 
+/// Pure XML/story IR view handed to `PureIr` checks — excludes package state and `PartGraph`
+/// so pure checks cannot query ownership membership or unknown status.
+#[derive(Clone, Copy)]
+struct PureXmlIr<'a> {
+    parts: &'a std::collections::BTreeMap<PartId, PartFacts>,
+    compat: Compat,
+}
+
+impl PureXmlIr<'_> {
+    /// Explicit package-global scope for counts and legacy document-wide duplicate rules.
+    fn package_facts(&self) -> scan::StoryFacts {
+        observation_contract! {
+            rules: "-";
+            collections: "access.append*1,field.parts*1";
+            scope: "intentional package-wide reductions for counts and document-wide duplicates, including unreached stories; definition duplicates remain per definition part";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain count/duplicate evidence from observed prefixes; loss remains recorded at each source; owner-local joins assemble their own scope";
+            package_loss: "independent";
+        }
+
+        let mut result = scan::StoryFacts::default();
+        for part in self.parts.values() {
+            result.append(&part.facts);
+        }
+        result
+    }
+}
+
 /// Per-part facts retain completeness beside each collection, rather than in a global pool.
 struct PartFacts {
     name: String,
@@ -1438,22 +1475,22 @@ impl XmlScan {
 
         self.parts.values().filter(|p| !p.content.prefix().is_empty()).map(|p| (p.name.clone(), p.content.prefix().clone())).collect()
     }
-    /// Explicit package-global scope for counts and legacy document-wide duplicate rules.
-    fn package_facts(&self) -> scan::StoryFacts {
+    /// Borrow the restricted pure-IR view without `PartGraph`.
+    fn pure_ir(&self) -> PureXmlIr<'_> {
         observation_contract! {
             rules: "-";
-            collections: "access.append*1,field.parts*1";
-            scope: "intentional package-wide reductions for counts and document-wide duplicates, including unreached stories; definition duplicates remain per definition part";
+            collections: "field.parts*1";
+            scope: "restricted pure-IR view over per-part XML facts without PartGraph";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-            fallback: "retain count/duplicate evidence from observed prefixes; loss remains recorded at each source; owner-local joins assemble their own scope";
+            fallback: "retains per-part observed prefixes and completeness metadata";
             package_loss: "independent";
         }
 
-        let mut result = scan::StoryFacts::default();
-        for part in self.parts.values() {
-            result.append(&part.facts);
-        }
-        result
+        PureXmlIr { parts: &self.parts, compat: self.compat }
+    }
+    /// Explicit package-global scope for counts and legacy document-wide duplicate rules.
+    fn package_facts(&self) -> scan::StoryFacts {
+        self.pure_ir().package_facts()
     }
     /// Assemble the settings-listing rule's explicit source-scoped view.
     fn note_listings(&self) -> (Vec<(DecimalId, String)>, Vec<(DecimalId, String)>) {
@@ -2773,7 +2810,7 @@ fn check_typed_content(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml
 }
 
 /// Check story-level count thresholds and Word 97-2003 compatibility limits (pure XML IR).
-fn check_story_counts(xml: &XmlScan, sink: &mut FindingSink<'_>) {
+fn check_story_counts(xml: PureXmlIr<'_>, sink: &mut FindingSink<'_>) {
     observation_contract! {
         rules: "BOOKMARK-COUNT,COMMENT-RANGE-COUNT,MOVE-RANGE-COUNT,PERM-COUNT";
         collections: "field.bookmark_starts*2";
@@ -2838,7 +2875,7 @@ fn check_story_counts(xml: &XmlScan, sink: &mut FindingSink<'_>) {
 }
 
 /// Check duplicate comment definition IDs from extracted XML IR.
-fn check_comment_dups(xml: &XmlScan, sink: &mut FindingSink<'_>) {
+fn check_comment_dups(xml: PureXmlIr<'_>, sink: &mut FindingSink<'_>) {
     observation_contract! {
         rules: "ID-COMMENT-DUP";
         collections: "access.prefix*1,field.comment_defs*1";
@@ -2871,7 +2908,7 @@ fn check_comment_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml:
 }
 
 /// Check package-wide story duplicate IDs and register streaming unpaired/paraId rules (pure XML IR).
-fn check_story_id_dups(xml: &XmlScan, sink: &mut FindingSink<'_>) {
+fn check_story_id_dups(xml: PureXmlIr<'_>, sink: &mut FindingSink<'_>) {
     observation_contract! {
         rules: "BOOKMARK-UNPAIRED,COMMENT-RANGE-UNPAIRED,ID-BOOKMARK-DUP,ID-DOCPR-DUP,ID-REVISION-DUP,NOTE-DUP,PARAID-DUP,PARAID-VALUE";
         collections: "access.prefix*5,field.bookmarks*1,field.docpr*1,field.endnote_defs*1,field.footnote_defs*1,field.revisions*1";
@@ -2926,7 +2963,7 @@ fn check_header_footer_refs_ctx(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalS
 }
 
 /// Register story rules whose findings are emitted during streaming XML scanning (pure XML IR).
-fn register_streaming_story_rules(_xml: &XmlScan, sink: &mut FindingSink<'_>) {
+fn register_streaming_story_rules(_xml: PureXmlIr<'_>, sink: &mut FindingSink<'_>) {
     sink.ran("FLD-UNBALANCED");
     sink.ran("STRUCT-TC-NO-P");
     sink.ran("STRUCT-DELTEXT");
@@ -2934,7 +2971,8 @@ fn register_streaming_story_rules(_xml: &XmlScan, sink: &mut FindingSink<'_>) {
 }
 
 /// One bounded count explains established exclusions without treating non-ownership as loss.
-fn report_unowned_reference_scope(xml: &XmlScan, sink: &mut FindingSink<'_>) {
+/// Categorized as `DynamicXmlCtx` because it queries the package-wide `PartGraph`.
+fn report_unowned_reference_scope(ctx: &mut CheckCtx<'_, '_>, _scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
     observation_contract! {
         rules: "-";
         collections: "access.prefix*5,field.comment_refs*1,field.endnote_refs*1,field.footnote_refs*1,field.num_ids*1,field.parts*1,field.style_refs*1";
@@ -2958,10 +2996,11 @@ fn report_unowned_reference_scope(xml: &XmlScan, sink: &mut FindingSink<'_>) {
         })
         .count();
     if excluded > 0 {
-        sink.note(format!(
+        ctx.note(format!(
             "{excluded} established-unowned parts contain references excluded from owner-local note/comment/style/numbering joins (out of scope)"
         ));
     }
+    Ok(())
 }
 
 /// Duplicate decimal IDs are forbidden within a definition part, not between independent owners.
@@ -3419,11 +3458,11 @@ fn check_vocabulary(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> Che
 
     let owners = ctx.owner_scopes();
     for owner in &owners {
-        let _ = run_check_entry(&CheckEntry::PurePartIr(PartIrKind::OwnerStyles(owner.root()), check_styles_vocabulary), ctx, scope, None);
-        let _ = run_check_entry(&CheckEntry::PurePartIr(PartIrKind::OwnerFontTable(owner.root()), check_font_table_vocabulary), ctx, scope, None);
+        let _ = run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::OwnerStyles(owner.root()), check_styles_vocabulary), ctx, scope);
+        let _ = run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::OwnerFontTable(owner.root()), check_font_table_vocabulary), ctx, scope);
     }
     let custom_properties_checked =
-        run_check_entry(&CheckEntry::PurePartIr(PartIrKind::CustomProperties, check_custom_props_vocabulary), ctx, scope, None).is_ok();
+        run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::CustomProperties, check_custom_props_vocabulary), ctx, scope).is_ok();
     ctx.ran("STYLE-DUP-ID");
     ctx.ran("STYLE-DUP-NAME");
     ctx.ran("STYLE-RESERVED-NAME");

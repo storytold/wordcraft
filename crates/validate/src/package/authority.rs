@@ -952,7 +952,7 @@ pub(crate) struct MediaCandidate<'pkg> {
     pub(crate) content_type: Option<&'pkg str>,
 }
 
-/// Per-story / per-XML-part view handed to `PerStory` extractors via `for_each_resolved_story`.
+/// Per-XML-part view handed to dynamic XML scan callbacks via `for_each_resolved_story`.
 #[derive(Clone, Copy)]
 pub(crate) struct StoryPartView<'pkg> {
     pub(crate) name: &'pkg str,
@@ -1333,8 +1333,9 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         }
     }
 
-    /// Iterate every resolved XML/story part in legacy archive order, handing only a read-only
-    /// [`StoryPartView`] and [`FindingSink`] to the per-story callback.
+    /// Iterate every resolved XML/story part in legacy archive order for dynamic XML extraction,
+    /// handing a read-only [`StoryPartView`] and [`FindingSink`] to the callback (callers in
+    /// dynamic stages such as `check_xml` may also hold package views like relationships/content types).
     pub(crate) fn for_each_resolved_story(&mut self, scope: TransitionalScope, mut visit: impl FnMut(StoryPartView<'pkg>, &mut FindingSink<'_>)) {
         if !scope.matches(self) {
             let _ = self.withhold(CoverageReason::MismatchedScope);
