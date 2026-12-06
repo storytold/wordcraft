@@ -19,6 +19,8 @@ pub struct Resolved {
     pub synth_italic: bool,
     /// The requested family wasn't available.
     pub substituted: bool,
+    /// Core family whose requested candidate required substitution, if any.
+    pub substituted_core: Option<&'static str>,
 }
 
 /// Substitutes to try, in order, for a family that isn't installed. Open fonts that are
@@ -38,7 +40,15 @@ pub fn has_named_substitutes(family: &str) -> bool {
     substitutes_by_name(charset_base_family(family)).1
 }
 
+/// Whether the resolver uses its generic serif or monospace list for the family.
+pub fn uses_generic_serif_or_monospace_fallback(family: &str) -> bool {
+    let candidates = substitutes(charset_base_family(family));
+    candidates == SERIF || candidates == MONO
+}
+
 const SANS: &[&str] = &["Carlito", "Helvetica Neue", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans", "Source Sans 3"];
+const SERIF: &[&str] = &["Caladea", "Times New Roman", "Liberation Serif", "Georgia", "Noto Serif", "DejaVu Serif", "Source Serif 4"];
+const MONO: &[&str] = &["Courier New", "Liberation Mono", "Cousine", "Menlo", "Consolas", "DejaVu Sans Mono", "JetBrains Mono"];
 
 /// Word's symbol fonts (Symbol, Wingdings…) are proprietary: their characters are drawn as their
 /// Unicode equivalents (`wordcraft_doc::symbol_fonts`) from these faces or any face that has them.
@@ -75,8 +85,6 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
             return substitutes_by_name(first);
         }
     }
-    const SERIF: &[&str] = &["Caladea", "Times New Roman", "Liberation Serif", "Georgia", "Noto Serif", "DejaVu Serif", "Source Serif 4"];
-    const MONO: &[&str] = &["Courier New", "Liberation Mono", "Cousine", "Menlo", "Consolas", "DejaVu Sans Mono", "JetBrains Mono"];
     const ARIAL: &[&str] = &["Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
     const ARIAL_UNICODE: &[&str] = &["Arial", "Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
     const TIMES: &[&str] = &["Liberation Serif", "Tinos", "Times", "Source Serif 4"];
@@ -494,35 +502,13 @@ fn substitute(db: &FontDb, family: &str) -> Option<&'static str> {
         .or_else(|| installed.first().copied())
 }
 
-/// Word's core families, each with the open fonts that share its metrics. Without the family or
-/// a twin, text set in it wraps and paginates differently from Word (Times New Roman drawn in a
-/// wider serif fits fewer lines to a page).
-const CORE_METRIC_FONTS: &[(&str, &[&str])] = &[
-    ("Times New Roman", &["Liberation Serif", "Tinos"]),
-    ("Arial", &["Liberation Sans", "Arimo"]),
-    ("Courier New", &["Liberation Mono", "Cousine"]),
-    ("Calibri", &["Carlito"]),
-    ("Cambria", &["Caladea"]),
-];
+/// Core Word families covered by the conversion notice.
+pub const CORE_METRIC_FONTS: [&str; 5] = ["Times New Roman", "Arial", "Courier New", "Calibri", "Cambria"];
 
-/// Word's core families not drawn with themselves or a metric twin, paired with the primary
-/// resolved family. Glyphs the primary family cannot draw may still use glyph fallback.
-pub fn missing_metric_fonts() -> Vec<(&'static str, String)> {
-    missing_metric_fonts_in(FontDb::global())
-}
-
-pub(crate) fn missing_metric_fonts_in(db: &FontDb) -> Vec<(&'static str, String)> {
-    CORE_METRIC_FONTS
-        .iter()
-        .filter_map(|(word, twins)| {
-            let resolved = resolve_with_db(db, word, false, false);
-            if has_metric_resolution(db.has_family(word), twins, &resolved.face.family) { None } else { Some((*word, resolved.face.family.clone())) }
-        })
-        .collect()
-}
-
-fn has_metric_resolution(installed_word_font: bool, twins: &[&str], resolved_family: &str) -> bool {
-    installed_word_font || twins.iter().any(|twin| resolved_family.eq_ignore_ascii_case(twin))
+/// The core family this name refers to.
+pub fn core_metric_font(family: &str) -> Option<&'static str> {
+    let family = charset_base_family(family.trim());
+    CORE_METRIC_FONTS.iter().copied().find(|word| word.eq_ignore_ascii_case(family))
 }
 
 fn style_name(bold: bool, italic: bool) -> &'static str {
@@ -554,7 +540,7 @@ struct FallbackListMemo {
     generation: u64,
     families: std::collections::HashSet<String>,
     probed: HashMap<String, bool>,
-    lists: HashMap<(u64, usize), (String, (String, bool))>,
+    lists: HashMap<(u64, usize), (String, FamilyResolution)>,
     long_resolved: HashMap<(u64, usize, bool, bool), (String, Resolved)>,
     classes: HashMap<(u64, usize), (String, ListClass)>,
 }
@@ -612,8 +598,10 @@ fn candidate_has_family(db: &FontDb, cand: &str, direct_probes: &mut usize) -> b
     hit
 }
 
-/// Record a resolved `(family, substituted)` pair for a semicolon-separated fallback list.
-fn remember_list_resolution(generation: u64, key: (u64, usize), family: &str, result: (String, bool)) -> (String, bool) {
+type FamilyResolution = (String, bool, Option<&'static str>);
+
+/// Memoize the chosen family with the core candidate responsible for any substitution.
+fn remember_list_resolution(generation: u64, key: (u64, usize), family: &str, result: FamilyResolution) -> FamilyResolution {
     let mut c = fallback_list_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if c.generation == generation {
         if c.lists.len() >= FAMILY_CACHE_MAX {
@@ -624,16 +612,16 @@ fn remember_list_resolution(generation: u64, key: (u64, usize), family: &str, re
     result
 }
 
-/// Resolve a single family or semicolon-separated fallback list to `(family_name, substituted)`.
-fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
+/// Resolve a single family or a semicolon-separated fallback list.
+fn resolve_family(db: &FontDb, family: &str) -> FamilyResolution {
     if !family.contains(';') {
         let base = if family.trim().eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(family) };
         return if db.has_family(family) {
-            (family.to_string(), false)
+            (family.to_string(), false, None)
         } else if base != family && db.has_family(base) {
-            (base.to_string(), false)
+            (base.to_string(), false, None)
         } else {
-            (substitute(db, base).unwrap_or(crate::FALLBACK_FAMILY).to_string(), true)
+            (substitute(db, base).unwrap_or(crate::FALLBACK_FAMILY).to_string(), true, core_metric_font(base))
         };
     }
 
@@ -650,9 +638,14 @@ fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
         }
     }
 
+    let result = resolve_fallback_list(db, family, |candidate, probes| candidate_has_family(db, candidate, probes));
+    remember_list_resolution(generation, list_key, family, result)
+}
+
+fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &mut usize) -> bool) -> FamilyResolution {
     let candidates: Vec<&str> = family.split(';').map(str::trim).filter(|s| !s.is_empty() && s.len() <= FAMILY_KEY_MAX).collect();
     if candidates.is_empty() {
-        return remember_list_resolution(generation, list_key, family, (crate::FALLBACK_FAMILY.to_string(), true));
+        return (crate::FALLBACK_FAMILY.to_string(), true, None);
     }
 
     let mut direct_probes = MAX_DIRECT_CANDIDATE_PROBES;
@@ -660,11 +653,11 @@ fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
     // 1. First installed family in the list:
     for &cand in &candidates {
         let base = if cand.eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(cand) };
-        if candidate_has_family(db, cand, &mut direct_probes) {
-            return remember_list_resolution(generation, list_key, family, (cand.to_string(), false));
+        if has_family(cand, &mut direct_probes) {
+            return (cand.to_string(), false, None);
         }
-        if base != cand && candidate_has_family(db, base, &mut direct_probes) {
-            return remember_list_resolution(generation, list_key, family, (base.to_string(), false));
+        if base != cand && has_family(base, &mut direct_probes) {
+            return (base.to_string(), false, None);
         }
     }
 
@@ -675,11 +668,11 @@ fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
         if is_thai_family(base)
             && let Some(sub) = substitute(db, base)
         {
-            return remember_list_resolution(generation, list_key, family, (sub.to_string(), true));
+            return (sub.to_string(), true, core_metric_font(base));
         }
         let mut twin_probes = MAX_DIRECT_CANDIDATE_PROBES;
-        if let Some(twin) = metric_twins(base).find(|t| candidate_has_family(db, t, &mut twin_probes)) {
-            return remember_list_resolution(generation, list_key, family, (twin.to_string(), true));
+        if let Some(twin) = metric_twins(base).find(|t| has_family(t, &mut twin_probes)) {
+            return (twin.to_string(), true, core_metric_font(base));
         }
     }
 
@@ -690,7 +683,7 @@ fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
         if (named || is_thai_family(base) || subs != SANS)
             && let Some(sub) = substitute(db, base)
         {
-            return remember_list_resolution(generation, list_key, family, (sub.to_string(), true));
+            return (sub.to_string(), true, core_metric_font(base));
         }
     }
 
@@ -698,11 +691,12 @@ fn resolve_family(db: &FontDb, family: &str) -> (String, bool) {
     if let Some(&first) = candidates.first() {
         let base = if first.eq_ignore_ascii_case("Symbol (PCL6)") { "Symbol" } else { charset_base_family(first) };
         if let Some(sub) = substitute(db, base) {
-            return remember_list_resolution(generation, list_key, family, (sub.to_string(), true));
+            return (sub.to_string(), true, core_metric_font(base));
         }
     }
 
-    remember_list_resolution(generation, list_key, family, (crate::FALLBACK_FAMILY.to_string(), true))
+    let core = candidates.first().and_then(|candidate| core_metric_font(candidate));
+    (crate::FALLBACK_FAMILY.to_string(), true, core)
 }
 
 /// Resolve `family` with bold/italic to a face (memoised until user fonts are added or removed,
@@ -757,10 +751,16 @@ pub fn resolve(family: &str, bold: bool, italic: bool) -> Resolved {
     r
 }
 
-fn resolve_with_db(db: &FontDb, family: &str, bold: bool, italic: bool) -> Resolved {
-    let (fam, substituted) = resolve_family(db, family);
+pub(crate) fn resolve_with_db(db: &FontDb, family: &str, bold: bool, italic: bool) -> Resolved {
+    let (fam, substituted, substituted_core) = resolve_family(db, family);
     let face = db.face(&fam, style_name(bold, italic));
-    Resolved { synth_bold: bold && face.weight < 600.0, synth_italic: italic && !face.italic, substituted, face: FaceRef::of(&face) }
+    Resolved {
+        synth_bold: bold && face.weight < 600.0,
+        synth_italic: italic && !face.italic,
+        substituted,
+        substituted_core,
+        face: FaceRef::of(&face),
+    }
 }
 
 /// A line's (ascent, descent) from hhea values, both positive: the line gap goes above the ascent.
@@ -1130,45 +1130,54 @@ mod tests {
     }
 
     #[test]
-    fn core_font_notice_uses_the_actual_installed_face() {
-        const SERIF: &[u8] = include_bytes!("../../../assets/fonts/SourceSerif4-Regular.ttf");
-        let database = |name: Option<&str>| {
-            let db = FontDb::with_font_dirs(Vec::new());
-            db.set_system_fallback(false);
-            if let Some(name) = name {
-                assert_eq!(db.add_document_fonts(vec![(SERIF.to_vec(), name.to_owned())]), 1);
-            }
-            db
-        };
+    fn installed_helvetica_is_a_metric_twin_for_the_arial_notice() {
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        db.remove_document_fonts(&["Arial", "Helvetica", "Liberation Sans", "Arimo"]);
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Helvetica".to_owned())]), 1);
+        let face = resolve_with_db(&db, "Arial", false, false).face;
+        assert_eq!(face.family, "Helvetica");
+        let core = core_metric_font(" Arial CE ").unwrap();
+        assert_eq!(core, "Arial");
+        assert!(metric_compatible(core, &face.family));
+        assert!(metric_compatible(core, "Liberation Sans"));
+        assert!(!metric_compatible(core, "Source Sans 3"));
+        assert_eq!(core_metric_font("Helvetica"), None);
 
-        let original = database(Some("Times New Roman"));
-        assert!(missing_metric_fonts_in(&original).iter().all(|(family, _)| *family != "Times New Roman"));
-        assert_eq!(resolve_with_db(&original, "Times New Roman", false, false).face.family, "Times New Roman");
-
-        let twin = database(Some("Liberation Serif"));
-        assert!(missing_metric_fonts_in(&twin).iter().all(|(family, _)| *family != "Times New Roman"));
-        assert_eq!(resolve_with_db(&twin, "Times New Roman", false, false).face.family, "Liberation Serif");
-
-        let fallback = database(None);
-        assert_eq!(
-            missing_metric_fonts_in(&fallback).iter().find(|(family, _)| *family == "Times New Roman"),
-            Some(&("Times New Roman", "Source Serif 4".to_owned()))
-        );
-        assert_eq!(resolve_with_db(&fallback, "Times New Roman", false, false).face.family, "Source Serif 4");
-
-        let no_carlito = database(Some("DejaVu Sans"));
-        assert!(!no_carlito.has_family("Carlito"));
-        assert_eq!(resolve_with_db(&no_carlito, "Calibri", false, false).face.family, "DejaVu Sans");
-        assert_eq!(
-            missing_metric_fonts_in(&no_carlito).iter().find(|(family, _)| *family == "Calibri"),
-            Some(&("Calibri", "DejaVu Sans".to_owned()))
-        );
+        let original = FontDb::with_font_dirs(Vec::new());
+        original.set_system_fallback(false);
+        assert_eq!(original.add_document_fonts(vec![(SANS.to_vec(), "Times New Roman".to_owned())]), 1);
+        let requested = core_metric_font("Times New Roman").unwrap();
+        let resolved = resolve_with_db(&original, requested, false, false);
+        assert_eq!(resolved.face.family, requested);
+        assert!(metric_compatible(requested, &resolved.face.family));
     }
 
     #[test]
-    fn a_listed_but_uninstalled_carlito_does_not_hide_the_chosen_fallback() {
-        assert!(!has_metric_resolution(false, &["Carlito"], "DejaVu Sans"));
-        assert!(has_metric_resolution(false, &["Carlito"], "Carlito"));
+    fn list_resolution_records_the_core_candidate_that_really_needed_substitution() {
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        db.remove_document_fonts(&["Arial", "Liberation Sans", "Helvetica", "Arimo", "Cambria", "Caladea"]);
+
+        let choose = |name| resolve_fallback_list(&db, name, |candidate, _| db.has_family(candidate));
+        let (exact_alternative, substituted, core) = choose("Arial;Source Sans 3");
+        assert!(!substituted);
+        assert_eq!(core, None);
+        let (non_metric, substituted, core) = choose("Arial;WordCraft Nonexistent");
+        assert!(substituted && !metric_compatible("Arial", &non_metric));
+        assert_eq!(core, Some("Arial"));
+        assert_eq!(non_metric, exact_alternative, "the same face is an exact alternative or a substitute");
+
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Caladea".to_owned())]), 1);
+        let (twin, substituted, core) = choose("Arial;Cambria");
+        assert!(substituted);
+        assert_eq!(core, Some("Cambria"), "a later metric twin wins over an earlier nonmetric fallback");
+        assert!(metric_compatible("Cambria", &twin));
+
+        assert_eq!(db.add_document_fonts(vec![(SANS.to_vec(), "Arial".to_owned())]), 1);
+        assert_eq!(choose("Arial;Source Sans 3"), ("Arial".into(), false, None));
     }
 
     /// Semicolon-separated fallback lists resolve to the first installed family, or to a

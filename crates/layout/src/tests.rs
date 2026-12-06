@@ -1003,7 +1003,21 @@ fn a_megabyte_long_word_lays_out_quickly() {
 
 /// A cluster with the given advance and kind, for the tests that measure a word by hand.
 fn word_cluster(kind: para::ClKind, adv: f32, break_after: bool) -> para::Cluster {
-    para::Cluster { start: 0, end: 1, adv, kind, style: 0, g0: 0, g1: 1, break_after, obj_h: 0.0, obj_d: 0.0, dot: false, kern: 0.0 }
+    para::Cluster {
+        start: 0,
+        end: 1,
+        adv,
+        kind,
+        style: 0,
+        g0: 0,
+        g1: 1,
+        break_after,
+        obj_h: 0.0,
+        obj_d: 0.0,
+        dot: false,
+        kern: 0.0,
+        metric_notice: 0,
+    }
 }
 
 /// A word that a negative advance makes narrower still fits beside a float: the width of a word
@@ -1508,32 +1522,31 @@ fn a_missing_font_is_drawn_in_its_font_table_alternate() {
     // or modern font, Calibri for a swiss one.
     #[derive(Clone, Copy)]
     enum Family {
-        Swiss,
+        Unclassified,
         Roman,
         Modern,
     }
-    let face_of = |alt: Option<&str>, family: Family| {
+    let face_of = |font: &str, alt: Option<&str>, family: Family| {
         let mut d = Document::from_text("Lanterns");
         if let Some(alt) = alt {
-            d.settings.font_alt_names = vec![("No Such Brand Font".into(), alt.into())];
+            d.settings.font_alt_names = vec![(font.into(), alt.into())];
         }
         match family {
-            Family::Roman => d.settings.roman_fonts = vec!["No Such Brand Font".into()],
-            Family::Modern => d.settings.modern_fonts = vec!["No Such Brand Font".into()],
-            Family::Swiss => {}
+            Family::Roman => d.settings.roman_fonts = vec![font.into()],
+            Family::Modern => d.settings.modern_fonts = vec![font.into()],
+            Family::Unclassified => {}
         }
         let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
-        p.runs[0].props.font = Some("No Such Brand Font".into());
+        p.runs[0].props.font = Some(font.into());
         let l = lay(&d);
         let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!("no text") };
         let first = para.clusters.first().expect("a cluster");
         para.styles[first.style as usize].face
     };
-    let face = |alt: Option<&str>, roman: bool| face_of(alt, if roman { Family::Roman } else { Family::Swiss });
+    let face = |alt: Option<&str>, roman: bool| face_of("No Such Brand Font", alt, if roman { Family::Roman } else { Family::Unclassified });
     let resolve = |f: &str| wordcraft_fonts::word::resolve(f, false, false).face;
     let (courier, times, calibri, cambria) = (resolve("Courier New"), resolve("Times New Roman"), resolve("Calibri"), resolve("Cambria"));
-    // A missing font that isn't roman is drawn in Calibri (Word for Windows 16.0.20625): here the
-    // bundled face Calibri resolves to, on Windows Calibri itself.
+    // A missing font with no recognized family is drawn in Calibri, here its bundled substitute.
     let generic = face(None, false);
     assert_eq!(generic, calibri);
     // Serif and sans faces are bundled, so these differ on any machine.
@@ -1557,9 +1570,16 @@ fn a_missing_font_is_drawn_in_its_font_table_alternate() {
     assert_eq!(face(Some("No Such Alternate, Times New Roman"), true), cambria);
     // A modern font: its installed alternate draws it, a missing alternate leaves it in Cambria,
     // and with no alternate at all it is drawn in Calibri.
-    assert_eq!(face_of(Some("Courier New"), Family::Modern), courier);
-    assert_eq!(face_of(Some("No Such Alternate"), Family::Modern), cambria);
-    assert_eq!(face_of(None, Family::Modern), generic);
+    assert_eq!(face_of("No Such Brand Font", Some("Courier New"), Family::Modern), courier);
+    assert_eq!(face_of("No Such Brand Font", Some("No Such Alternate"), Family::Modern), cambria);
+    assert_eq!(face_of("No Such Brand Font", None, Family::Modern), generic);
+    for font in ["Liberation Serif", "Georgia", "Liberation Mono", "Source Code Pro"] {
+        let fallback = resolve(font);
+        assert_ne!(fallback, generic, "{font} has a different substitute from Calibri");
+        assert_eq!(face_of(font, None, Family::Unclassified), fallback, "{font} keeps its substitute without a recorded class");
+    }
+    assert_eq!(face_of("Liberation Mono", None, Family::Modern), generic, "a recorded class still applies");
+    assert_eq!(face_of("Georgia", Some("Courier New"), Family::Unclassified), courier, "a drawable alternate still wins");
     // An alternate that names another missing font with an alternate of its own: the chain isn't
     // followed.
     let mut d = Document::from_text("Lanterns");
@@ -19527,6 +19547,67 @@ fn a_list_item_that_shows_nothing_reports_no_missing_font() {
     assert!(!gone.iter().any(|(f, _)| f == "Wordcraft Gone Number Face"), "{gone:?}");
 }
 
+#[test]
+fn core_font_notices_ignore_both_general_report_caps() {
+    let make = |s: String| CharProps { font: Some(s), ..Default::default() };
+    let core = make("Cambria;WordcraftMissingCoreAlternative".into());
+    let misses = |i| make(format!("WordcraftMissingNonCore{i:04}"));
+    let cap = crate::MAX_SUBSTITUTED;
+    let mut p = Paragraph::new();
+    for n in 0..65 {
+        p.insert_text(p.len(), "x ", &misses(n)).unwrap();
+    }
+    p.insert_text(p.len(), "Core after the paragraph cap", &core).unwrap();
+
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p.clone())];
+    let pl = lay(&d);
+    assert_eq!(pl.substituted_fonts().len(), 64);
+    assert_eq!(DocLayout::metric_font_notices_on(&pl.pages)[0].0, "Cambria");
+
+    d.body = (0..=cap)
+        .map(|i| wordcraft_doc::para_block(Paragraph::with_text("x", misses(i))))
+        .chain(std::iter::once(wordcraft_doc::para_block(p)))
+        .collect();
+    let pl = lay(&d);
+    assert_eq!(pl.substituted_fonts().len(), cap);
+    assert!(pl.substituted_fonts().iter().all(|(name, _)| !name.starts_with("Cambria")));
+    let notices = DocLayout::metric_font_notices_on(&pl.pages);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].0, "Cambria");
+}
+
+#[test]
+fn core_font_notices_read_the_lines_of_each_shared_paragraph_piece() {
+    let lead = "Bundled line\n".repeat(16);
+    let mut p = Paragraph::with_text(&lead, CharProps { font: Some("Source Sans 3".into()), ..Default::default() });
+    p.insert_text(p.len(), "Cambria only on page two", &CharProps { font: Some("Cambria".into()), ..Default::default() }).unwrap();
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(17.0));
+    let mut d = Document::new();
+    d.last_section.page_h = 240.0;
+    d.last_section.margin_top = 24.0;
+    d.last_section.margin_bottom = 24.0;
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let lay = lay(&d);
+    assert_eq!(lay.pages.len(), 2);
+    let pieces: Vec<_> = lay
+        .pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .filter_map(|item| match item {
+            Placed::Lines { para, l0, l1, story: StoryRef::Body, .. } => Some((para, *l0, *l1)),
+            _ => None,
+        })
+        .collect();
+    let [(first, first_start, first_end), (later, later_start, later_end)] = pieces.as_slice() else { panic!("expected two paragraph pieces") };
+    assert!(Arc::ptr_eq(first, later));
+    assert_eq!((*first_start, *first_end), (0, *later_start));
+    assert!(first.lines[*first_end - 1].stop <= lead.len() && later.lines[*later_end - 1].stop > lead.len());
+    assert!(DocLayout::metric_font_notices_on(&lay.pages[..1]).is_empty());
+    assert_eq!(DocLayout::metric_font_notices_on(&lay.pages[1..])[0].0, "Cambria");
+    assert_eq!(DocLayout::metric_font_notices_on(&lay.pages)[0].0, "Cambria");
+}
+
 fn boundary_header_para() -> Paragraph {
     let mut p = Paragraph::with_text("One\nTwo\nThree\nFour\nFive", Default::default());
     p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(10.0));
@@ -19646,7 +19727,9 @@ fn header_margin_tracks_body_bottom() {
 fn header_margin_wrap_keeps_measured_header_height() {
     use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
     for wrap in [Wrap::BehindText, Wrap::Square] {
-        let mut doc = Document::from_text("Body");
+        let mut doc = Document::from_text("Body on page one\nBody on page two");
+        doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+        doc.settings.even_odd_headers = true;
         let s = &mut doc.last_section;
         s.margin_top = 20.0;
         s.margin_bottom = 20.0;
@@ -19662,18 +19745,63 @@ fn header_margin_wrap_keeps_measured_header_height() {
         hp.insert_object(0, rect_shape(pw, h, float), &Default::default()).unwrap();
         let header = doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
         doc.last_section.headers.default = Some(header);
+        doc.last_section.headers.even = Some(header);
         let footer = doc.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(boundary_header_para())]);
         doc.last_section.footers.default = Some(footer);
         let laid = lay(&doc);
-        let page = &laid.pages[0];
-        assert_eq!((page.body.y, page.body.bottom()), (86.0, ph - 86.0), "{wrap:?}: body {:?}", page.body);
-        let tops: Vec<f32> = page.header.iter().filter_map(|i| if let Placed::Lines { y, .. } = i { Some(*y) } else { None }).collect();
-        assert_eq!(tops, [36.0], "{wrap:?}: the header's lines stay where the body top was measured");
-        let expected = if wrap == Wrap::Square { ph - 20.0 - h } else { page.body.bottom() - h };
-        let rects = shapes(&page.header);
-        assert_eq!(rects.len(), 1);
-        assert!((rects[0].y - expected).abs() < 0.01, "{wrap:?}: {:?}, expected {expected}", rects[0]);
+        assert_eq!(laid.pages.len(), 2);
+        assert_eq!(laid.pages[1].hf_slot, crate::placed::HfSlot::Even);
+        for page in &laid.pages {
+            assert_eq!(page.header_story, Some(header));
+            assert_eq!((page.body.y, page.body.bottom()), (86.0, ph - 86.0), "{wrap:?}: body {:?}", page.body);
+            let tops: Vec<f32> = page.header.iter().filter_map(|i| if let Placed::Lines { y, .. } = i { Some(*y) } else { None }).collect();
+            assert_eq!(tops, [36.0], "{wrap:?}, page {}: header stays where its height was measured", page.number);
+            let expected = if wrap == Wrap::Square { ph - 20.0 - h } else { page.body.bottom() - h };
+            let rects = shapes(&page.header);
+            assert_eq!(rects.len(), 1);
+            assert!((rects[0].y - expected).abs() < 0.01, "{wrap:?}, page {}: {:?}, expected {expected}", page.number, rects[0]);
+        }
     }
+}
+
+/// #9386: an exact top margin lets the body overlap the header; the header keeps the
+/// margin-relative placement it had in the rendered frame.
+#[test]
+fn exact_top_margin_header_keeps_its_rendered_margin_frame() {
+    use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
+
+    let mut doc = Document::from_text("Body");
+    let s = &mut doc.last_section;
+    s.margin_top = -20.0;
+    s.margin_bottom = 20.0;
+    s.header = 36.0;
+    s.footer = 36.0;
+    let (pw, ph) = (s.page_w, s.page_h);
+    let h = ph - 136.0;
+    let mut hp = boundary_header_para();
+    let float = Float { wrap: Wrap::Square, h_rel: Anchor::Page, v_rel: Anchor::Margin, v_align: Some(FloatAlign::End), ..Default::default() };
+    hp.insert_object(0, rect_shape(pw, h, float), &Default::default()).unwrap();
+    let header = doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+    doc.last_section.headers.default = Some(header);
+    let footer = doc.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(boundary_header_para())]);
+    doc.last_section.footers.default = Some(footer);
+    let laid = lay(&doc);
+    let page = &laid.pages[0];
+    assert_eq!(page.header_story, Some(header));
+    assert_eq!((page.body.y, page.body.bottom()), (20.0, ph - 86.0), "the exact top margin reserves no header space");
+    let [shape] = shapes(&page.header).try_into().expect("the wrapping header shape");
+    let expected = page.body.bottom() - h;
+    assert!((shape.y - expected).abs() < 0.01, "{shape:?}, expected {expected}");
+    let header_bottom = page
+        .header
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Lines { y, para, l0, l1, .. } => crate::item_bottom(*y, para, *l0, *l1),
+            _ => None,
+        })
+        .reduce(f32::max)
+        .expect("drawn header text");
+    assert!(header_bottom > page.body.y, "the exact top margin allows overlap");
 }
 
 /// The header laid out again with the declared margins (above) counts its list labels from the
@@ -19711,8 +19839,8 @@ fn header_margin_wrap_retry_counts_labels_once() {
     assert_eq!(retried, labels(Wrap::BehindText), "the retried header counts like the one laid out once");
 }
 
-/// #9226: an even-page header is never measured for `page.body.y`, so it keeps its rendered
-/// margin-area layout instead of retrying with the declared margins.
+/// #9226: a distinct even-page header is not measured for `page.body.y`, so it keeps its
+/// rendered margin-area layout.
 #[test]
 fn even_page_header_does_not_retry_with_declared_margins() {
     use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
@@ -19741,7 +19869,13 @@ fn even_page_header_does_not_retry_with_declared_margins() {
         s.footers.default = Some(def_f);
         let laid = lay(&doc);
         assert!(laid.pages.len() >= 2);
-        shapes(&laid.pages[1].header)[0].y
+        let page = &laid.pages[1];
+        assert_eq!(page.header_story, Some(even_h));
+        assert_eq!(page.hf_slot, crate::placed::HfSlot::Even);
+        let rect = shapes(&page.header)[0];
+        let expected = page.body.bottom() - (ph - 136.0);
+        assert!((rect.y - expected).abs() < 0.01, "{wrap:?}: {rect:?}, expected {expected}");
+        rect.y
     };
     assert!((even_shape_y(Wrap::Square) - even_shape_y(Wrap::BehindText)).abs() < 0.01);
 }
