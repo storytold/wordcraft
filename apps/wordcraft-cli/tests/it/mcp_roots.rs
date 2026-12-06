@@ -1,6 +1,7 @@
 //! Shared rule 18 (#7124): `wordcraft-cli mcp` refuses to start without both
-//! `--automation-read-root` and `--automation-write-root` unless the ArtCraft Launcher's switch
-//! lets agents into WordCraft's window (which confines them to its agent folder), takes the
+//! `--automation-read-root` and `--automation-write-root` unless the person lets agents into
+//! WordCraft's window (File › Options › Agents, or with the suite's AI-MCP flag the ArtCraft
+//! Launcher's switch), which confines them to its agent folder, takes the
 //! deprecated `--connect` with a note, and with both roots refuses files outside them, through the
 //! real binary. Each run gets its own suite flags, launcher folder and settings folder, so this
 //! machine's own never count.
@@ -50,9 +51,12 @@ fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// Run `wordcraft-cli mcp <args>` without the suite's AI-MCP flag, send `lines` on stdin, then hang up.
+/// Run `wordcraft-cli mcp <args>` without the suite's AI-MCP flag and with a settings folder that
+/// doesn't exist (nothing saved, so agents aren't let into the window), send `lines` on stdin, then
+/// hang up.
 fn mcp(args: &[String], lines: &[Value]) -> Output {
-    mcp_with(args, lines, &[("CRAFT_FLAGS", "-AI-MCP".into())])
+    let no_profile = std::env::temp_dir().join(format!("wc-cli-mcp-roots-no-profile-{}", std::process::id()));
+    mcp_with(args, lines, &[("CRAFT_FLAGS", "-AI-MCP".into()), ("WORDCRAFT_PROFILE_DIR", no_profile.into_os_string())])
 }
 
 /// [`mcp`] with these environment variables.
@@ -152,6 +156,34 @@ fn with_the_flag_the_launcher_switch_lets_plain_mcp_start() {
     let cli = s(Path::new(env!("CARGO_BIN_EXE_wordcraft-cli")));
     let list = json!({"version": 1, "apps": [{"id": "wordcraft", "name": "WordCraft", "command": cli, "args": ["mcp"]}]});
     std::fs::write(launcher.join("apps.json"), list.to_string()).unwrap();
+    let on = mcp_with(&[], &[ping, tool(2, "list_documents", json!({}))], &env);
+    let stderr = String::from_utf8_lossy(&on.stderr);
+    assert!(on.status.success(), "stderr: {stderr}");
+    let replies: Vec<Value> =
+        String::from_utf8_lossy(&on.stdout).lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(replies.iter().any(|r| r["id"] == 1 && r.get("error").is_none()), "{replies:?}");
+    let call = replies.iter().find(|r| r["id"] == 2).expect("the tool call is answered");
+    assert_eq!(call["result"]["isError"], true, "{call}");
+    assert!(call.to_string().contains("isn't running"), "the closed-app choice answers: {call}");
+}
+
+/// Without the suite's AI-MCP flag, File › Options › Agents › Let AI agents use this window
+/// (`connectAgents`) lets plain `mcp` start without roots and go to the window, as the launcher's
+/// switch does with the flag (here the app is closed, so the closed-app choice answers).
+#[test]
+fn without_the_flag_the_persons_consent_lets_plain_mcp_start() {
+    let folders = Folders::new("consent");
+    let settings = folders.0.join("settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    let env = [("CRAFT_FLAGS", std::ffi::OsString::from("-AI-MCP")), ("WORDCRAFT_PROFILE_DIR", settings.clone().into_os_string())];
+    let ping: Value = serde_json::from_str(PING).unwrap();
+    std::fs::write(settings.join("config.toml"), "schema_version = 1\n[integrations]\nwhenAppClosed = \"error\"\n").unwrap();
+    let off = mcp_with(&[], std::slice::from_ref(&ping), &env);
+    let stderr = String::from_utf8_lossy(&off.stderr);
+    assert!(!off.status.success() && off.stdout.is_empty(), "started without consent: {stderr}");
+    assert!(stderr.contains("File › Options › Agents") && stderr.contains("--automation-read-root"), "{stderr}");
+
+    std::fs::write(settings.join("config.toml"), "schema_version = 1\n[integrations]\nconnectAgents = true\nwhenAppClosed = \"error\"\n").unwrap();
     let on = mcp_with(&[], &[ping, tool(2, "list_documents", json!({}))], &env);
     let stderr = String::from_utf8_lossy(&on.stderr);
     assert!(on.status.success(), "stderr: {stderr}");

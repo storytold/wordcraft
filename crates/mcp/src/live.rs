@@ -1,5 +1,6 @@
 //! Plain `wordcraft-cli mcp`: each tool call goes to the open WordCraft window while the person
-//! lets agents use it (the ArtCraft Launcher's switch), found through the connection file its
+//! lets agents use it (File › Options › Agents › Let AI agents use this window; with the suite's
+//! `AI-MCP` flag, the ArtCraft Launcher's switch), found through the connection file its
 //! agent link publishes, and otherwise to a session without a window. The file is read again
 //! before every call, so the app may start, quit or move to another port while the MCP client
 //! stays connected, and the client's configuration holds no port and no token.
@@ -41,7 +42,19 @@ const APP_EXE: &str = "wordcraft";
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct AgentPrefs {
-    integrations: AgentSettings,
+    integrations: Integrations,
+}
+
+/// File › Options › Agents as the app saves it (`wordcraft_ui_egui::prefs::Integrations`): the
+/// framework's agent settings flat in the `integrations` section, and the person's own consent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Integrations {
+    #[serde(flatten)]
+    pub agents: AgentSettings,
+    /// Without the suite's `AI-MCP` flag, the person lets agents use the open window
+    /// (`connectAgents`, File › Options › Agents › Let AI agents use this window).
+    pub connect_agents: bool,
 }
 
 impl Settings for AgentPrefs {
@@ -53,19 +66,36 @@ impl Settings for AgentPrefs {
 /// the file can't be read (a value that doesn't fit resets only itself, as in the app). The CLI
 /// never fails over the app's settings.
 pub fn read_agent_settings(dir: &Path) -> AgentSettings {
+    read_integrations(dir).agents
+}
+
+/// [`read_agent_settings`] with the person's own consent.
+pub fn read_integrations(dir: &Path) -> Integrations {
     SettingsStore::<AgentPrefs>::read(&OpenOptions::new(Location::Dir(dir.to_path_buf()))).0.integrations
 }
 
-/// The suite's `AI-MCP` flag (`ArtCraft/flags.toml` or `CRAFT_FLAGS`): without it the launcher's
-/// switch means nothing and `mcp` is headless, as before the switch.
+/// The suite's `AI-MCP` flag (`ArtCraft/flags.toml` or `CRAFT_FLAGS`): with it the launcher's
+/// switch decides whether agents may use the window; without it the person's consent in File ›
+/// Options › Agents.
 pub fn mcp_flag() -> bool {
     agents::mcp_flag()
 }
 
-/// Whether the person lets agents use the open window now: the suite's `AI-MCP` flag and the
-/// launcher's switch. WordCraft had no consent of its own before the switch.
-pub fn agents_allowed_now() -> bool {
-    agents::agents_allowed(agents::mcp_flag(), agents::launcher_allows(LAUNCHER_APP_ID), false)
+/// Whether the person lets agents use the open window now ([`agents::agents_allowed`]): with the
+/// suite's `AI-MCP` flag the launcher's switch, without it `connect_agents` (File › Options ›
+/// Agents › Let AI agents use this window).
+pub fn agents_allowed_now(connect_agents: bool) -> bool {
+    agents::agents_allowed(agents::mcp_flag(), agents::launcher_allows(LAUNCHER_APP_ID), connect_agents)
+}
+
+/// Where the person lets agents use WordCraft's window, for messages: the launcher's switch with the
+/// suite's `AI-MCP` flag, otherwise File › Options › Agents.
+pub fn how_to_let_agents_in() -> &'static str {
+    if agents::mcp_flag() {
+        "turn on AI agents in ArtCraft Launcher › Settings › AI agents"
+    } else {
+        "turn on File › Options › Agents › Let AI agents use this window in WordCraft"
+    }
 }
 
 /// What `mcp` needs to find the window, and to work without one.
@@ -83,8 +113,9 @@ pub struct LiveConfig {
     /// Starts the app; `None` when this install can't ([`launcher`]).
     pub launch: Option<LaunchFn>,
     pub launch_timeout: Duration,
-    /// Whether the person lets agents use the app now ([`agents_allowed_now`]); tests replace it.
-    pub allowed: fn() -> bool,
+    /// Whether the person lets agents use the app now, given the saved `connect_agents`
+    /// ([`agents_allowed_now`]); tests replace it.
+    pub allowed: fn(bool) -> bool,
     /// The folder agents use when the person chose none: `Documents/ArtCraft/Agents/WordCraft`;
     /// tests replace it.
     pub default_folder: Option<PathBuf>,
@@ -124,7 +155,7 @@ pub struct Live {
     when_closed: Option<WhenAppClosed>,
     read_root: Option<PathBuf>,
     write_root: Option<PathBuf>,
-    allowed: fn() -> bool,
+    allowed: fn(bool) -> bool,
 }
 
 /// A headless session confined to `folders`: never one without folders (rule 18).
@@ -132,7 +163,8 @@ fn headless(folders: &HeadlessFolders, author: Option<&str>) -> Result<Arc<Mutex
     let read = folders.read.first().map(PathBuf::as_path);
     let roots = AutomationRoots::new(read, folders.write.as_deref())?.ok_or_else(|| {
         format!(
-            "no folders to work in: give --automation-read-root DIR and --automation-write-root DIR, or turn on AI agents in ArtCraft Launcher › Settings › AI agents to use {APP_NAME}'s agent folder"
+            "no folders to work in: give --automation-read-root DIR and --automation-write-root DIR, or {} to use {APP_NAME}'s agent folder",
+            how_to_let_agents_in()
         )
     })?;
     let mut session = Headless::default().with_automation_roots(Some(roots));
@@ -145,7 +177,10 @@ fn headless(folders: &HeadlessFolders, author: Option<&str>) -> Result<Arc<Mutex
 impl Live {
     pub fn new(cfg: LiveConfig) -> Self {
         let LiveConfig { config_dir, when_closed, read_root, write_root, author, launch, launch_timeout, allowed, default_folder } = cfg;
-        let consent = move |dir: &Path| Consent::new(allowed(), read_agent_settings(dir));
+        let consent = move |dir: &Path| {
+            let saved = read_integrations(dir);
+            Consent::new(allowed(saved.connect_agents), saved.agents)
+        };
         let connect = |w: &Window| Ok(Arc::new(Mutex::new(Remote::window(&w.addr(), w.token.clone()))));
         let make_headless = move |folders: &HeadlessFolders| headless(folders, author.as_deref());
         let mut shared = agents::LiveConfig::new(APP_NAME, config_dir.clone(), consent, connect, make_headless);
@@ -176,7 +211,12 @@ impl Backend for Live {
             Some(Route::Window(window)) => window.lock().unwrap_or_else(PoisonError::into_inner).describe(),
             Some(Route::Headless(_)) => "headless session (no window)".into(),
             None => {
-                format!("the open {APP_NAME} window while AI agents are on in ArtCraft Launcher › Settings › AI agents, otherwise a headless session")
+                let how = if agents::mcp_flag() {
+                    "AI agents are on in ArtCraft Launcher › Settings › AI agents"
+                } else {
+                    "File › Options › Agents lets AI agents use it"
+                };
+                format!("the open {APP_NAME} window while {how}, otherwise a headless session")
             }
         }
     }
@@ -193,9 +233,10 @@ impl Backend for Live {
             Some(Route::Window(_)) => return answer(&read_agent_settings(&self.config_dir).folders_with(self.default_folder.as_deref())),
             None => {}
         }
-        let settings = read_agent_settings(&self.config_dir);
+        let saved = read_integrations(&self.config_dir);
+        let settings = saved.agents;
         let window = matches!(agents::find_window(&self.config_dir, APP_NAME), Ok(Some(_)));
-        let allowed = (self.allowed)() && settings.allow_agent_control;
+        let allowed = (self.allowed)(saved.connect_agents) && settings.allow_agent_control;
         let headless = !window && (!allowed || self.when_closed.unwrap_or(settings.when_app_closed) == WhenAppClosed::Headless);
         if !headless {
             return answer(&settings.folders_with(self.default_folder.as_deref()));
