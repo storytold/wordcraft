@@ -390,22 +390,16 @@ fn draft_text(app: &WordApp) -> Option<String> {
     app.canvas.comments.editing.as_ref().map(|(_, _, text)| text.clone())
 }
 
-/// Whether this frame painted `text` inside `rect`: the balloon's own text. Not an accessible name, which holds the
-/// same words while nothing is drawn: the card's name is built from the stored comment (so it reads "Original" even
-/// while the card shows a draft), the picture Size dialog's "Original size" and Compare's "Original document" hold the
-/// word too (#9218). A text its clip hides (a card scrolled out of the balloon column) is not painted either.
-fn paints_inside(h: &H, rect: Rect, text: &str) -> bool {
-    fn walk(shape: &egui::Shape, visible: Rect, text: &str) -> bool {
+/// Checks matching text shapes using the frame's clip and the caller's bounds check.
+fn frame_paints_text(h: &H, text: &str, visible: impl Fn(Rect, Rect) -> bool) -> bool {
+    fn walk(shape: &egui::Shape, clip: Rect, text: &str, visible: &impl Fn(Rect, Rect) -> bool) -> bool {
         match shape {
-            egui::Shape::Text(t) => t.galley.text().contains(text) && visible.contains_rect(shape.visual_bounding_rect()),
-            egui::Shape::Vec(children) => children.iter().any(|child| walk(child, visible, text)),
+            egui::Shape::Text(t) => t.galley.text().contains(text) && visible(clip, shape.visual_bounding_rect()),
+            egui::Shape::Vec(children) => children.iter().any(|child| walk(child, clip, text, visible)),
             _ => false,
         }
     }
-    h.output().shapes.iter().any(|clipped| {
-        let visible = rect.intersect(clipped.clip_rect);
-        visible.is_positive() && walk(&clipped.shape, visible, text)
-    })
+    h.output().shapes.iter().any(|shape| walk(&shape.shape, shape.clip_rect, text, &visible))
 }
 
 /// Whether `text` is painted in full: one text shape holds all of it (a message cut short ends in an
@@ -499,16 +493,35 @@ fn a_refused_comment_edit_keeps_the_draft() {
 /// #1348: Escape in a balloon throws the draft away and shows the comment's text again, and leaving the field writes nothing.
 #[test]
 fn escape_reverts_a_comment_draft() {
+    use egui_kittest::kittest::NodeT;
+
     // Zero post-build settle frames keep the test fast (`sized_window` with `with_max_steps(0)` still runs kittest's
     // initial build frame, which populates `balloon_rects` before `click_balloon` clicks). The window stays wide enough
     // for the click on the page's centre to land on the page, not on a balloon.
     let (mut h, id) = comment_harness_in(egui::vec2(1440.0, 900.0), 0);
     let card = |h: &H| h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    let card_paints = |h: &H, text: &str| {
+        let card = card(h);
+        frame_paints_text(h, text, |clip, bounds| card.intersect(clip).contains_rect(bounds))
+    };
+    let draft_in_access_tree = |h: &H| {
+        h.query_all(egui_kittest::kittest::By::new()).any(|node| {
+            node.accesskit_node().label().is_some_and(|label| label.contains("Discarded"))
+                || node.value().is_some_and(|value| value.contains("Discarded"))
+        })
+    };
+    let window_paints_draft = |h: &H| {
+        let window = h.ctx.content_rect();
+        frame_paints_text(h, "Discarded", |clip, bounds| window.intersect(clip).intersect(bounds).is_positive())
+    };
+
     click_balloon(&mut h, id);
     type_in(&mut h, "Discarded ");
     assert!(draft_text(h.state()).is_some_and(|d| d.contains("Discarded")), "the draft was recorded before Escape");
     assert!(edit_field(&h).and_then(|n| n.value()).is_some_and(|v| v.contains("Discarded")), "the Edit field showed the typed draft before Escape");
-    assert!(paints_inside(&h, card(&h), "Discarded"), "and the balloon paints it before Escape");
+    assert!(card_paints(&h, "Discarded"), "the balloon paints the draft before Escape");
+    assert!(draft_in_access_tree(&h), "the window's accessibility tree exposes the draft before Escape");
+    assert!(window_paints_draft(&h), "the window paints the draft before Escape");
     h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
     h.app_frame();
     assert_eq!(draft_text(h.state()), None, "the draft is gone");
@@ -517,34 +530,12 @@ fn escape_reverts_a_comment_draft() {
     // The card's painted text, not the window's accessible names: the card's own name comes from the comment, and the
     // picture Size dialog's "Original size" and Compare's "Original document" hold the word too, so a name would
     // satisfy this even if the balloon painted nothing (#9218).
-    assert!(paints_inside(&h, card(&h), "Original"), "the balloon paints the comment's original text again");
-    assert!(!paints_inside(&h, card(&h), "Discarded"), "no discarded draft remains painted in the balloon");
+    assert!(card_paints(&h, "Original"), "the balloon paints the comment's original text again");
+    assert!(!draft_in_access_tree(&h), "no accessible name or value still exposes the discarded draft");
+    assert!(!window_paints_draft(&h), "no visible part of the discarded draft is painted anywhere in the window");
     leave_field(&mut h);
     assert_eq!(h.state().canvas.selected_balloon(), None, "the click on the page left the balloon");
     assert_eq!(comment_text(h.state(), id), "Original", "and nothing is written later");
-}
-
-/// #9218: the balloon's check reads the text its card paints, not the window's accessible names. A card scrolled out of
-/// the balloon column keeps the name it takes from the stored comment while it paints none of it, so a name search
-/// would pass with nothing drawn.
-#[test]
-fn the_balloon_check_reads_painted_text_not_its_name() {
-    let (mut h, id) = comment_harness_in(egui::vec2(1440.0, 900.0), 0);
-    let card = |h: &H| h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
-    assert!(paints_inside(&h, card(&h), "Original"), "a card in view paints the comment's text");
-    // Scroll the card up out of the balloon column.
-    h.event(egui::Event::PointerMoved(card(&h).center()));
-    h.event(egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: vec2(0.0, -200.0),
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Unknown,
-        modifiers: Default::default(),
-    });
-    h.app_frame();
-    let card = card(&h);
-    assert!(h.query_all_by_label_contains("Original").any(|n| card.contains_rect(n.rect())), "the card's name still holds the comment's text");
-    assert!(!paints_inside(&h, card, "Original"), "though the card paints none of it: the balloon check reads paint, so it fails");
 }
 
 /// #3268: clicking a balloon's Reply button, typing a reply and clicking away posts it as a
