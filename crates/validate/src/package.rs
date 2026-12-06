@@ -295,8 +295,13 @@ pub(crate) struct Package {
     /// Main target established by a complete, unambiguous root relationships source,
     /// even when the archive body budget prevents ordinary owner-dependent checks.
     pub observed_main: Option<String>,
-    /// Whether root `_rels/.rels` discovery or parsing was truncated or duplicated, leaving main selection open.
+    /// Whether root `_rels/.rels` discovery or parsing lost evidence (unnamed entry, collapsed or
+    /// unexamined duplicate, suffix root, truncated root, or an edge-incomplete duplicate root
+    /// variant), leaving main selection open across all main-typed parts.
     pub root_selection_truncated: bool,
+    /// Lowercased internal `officeDocument` targets named across examined duplicate `_rels/.rels`
+    /// variants when the root inventory is complete (`!root_selection_truncated`); empty otherwise.
+    pub duplicate_root_main_candidates: HashSet<String>,
     /// The uniquely selected glossary, from the main document's relationships or content type.
     pub glossary: Resolution<String>,
     /// Competing document roots leave owner-dependent checks without an established scope.
@@ -545,7 +550,15 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
         .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
-    let root_selection_truncated = unnamed_entry || package_rels_duplicated || root_in_entry_suffix || package_rels.is_some_and(|rp| rp.truncated);
+    let root_rels_truncated = rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.truncated);
+    let root_rels_edges_incomplete = rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.edges_incomplete);
+    let root_selection_truncated = unnamed_entry
+        || package_rels_collapsed
+        || root_has_unexamined_duplicate
+        || root_in_entry_suffix
+        || root_rels_truncated
+        || (package_rels_duplicated && root_rels_edges_incomplete);
+    let duplicate_root_main_candidates = duplicate_root_main_candidates(&rels, package_rels_duplicated && !root_selection_truncated);
     let observed_main = main.clone().filter(|_| {
         !unknown_unreadable
             && !main_ambiguous
@@ -580,6 +593,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         main,
         observed_main,
         root_selection_truncated,
+        duplicate_root_main_candidates,
         glossary,
         roots_ambiguous,
         reachable,
@@ -593,6 +607,30 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         unexamined_duplicate_names,
         identity_incomplete: unknown_unreadable,
     })
+}
+
+/// Collect all lowercased internal `officeDocument` targets named across examined `_rels/.rels`
+/// variants when duplicate root selection has a complete inventory (`collect == true`).
+fn duplicate_root_main_candidates(rels: &[RelsPart], collect: bool) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1,type.HashSet*2";
+        scope: "internal officeDocument targets across examined duplicate _rels/.rels variants";
+        loss: "caller ensures all root variants were examined without truncation, collapse, or edge loss";
+        fallback: "when root evidence is missing, caller sets root_selection_truncated for type-wide withholding";
+        package_loss: "independent";
+    }
+
+    if !collect {
+        return HashSet::new();
+    }
+    rels.iter()
+        .filter(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels"))
+        .flat_map(|rp| rp.rels.iter())
+        .filter(|r| !r.external && is_office_document_relationship(&r.kind))
+        .filter_map(|r| r.target_abs.as_deref())
+        .map(|t| t.trim_start_matches('/').to_ascii_lowercase())
+        .collect()
 }
 
 fn note_main_ambiguity(package_rels_duplicated: bool, main_ambiguous: bool, root_variants: &[IndexedPart], acc: &mut Acc) {

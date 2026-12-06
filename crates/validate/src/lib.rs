@@ -919,34 +919,35 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     }
 }
 
-/// Whether truncated discovery could still classify `name` (or its relationships owner) as a measured
-/// adverse DOCTYPE role; when true, `XML-DOCTYPE` withholds the finding rather than downgrading it.
+/// Whether truncated discovery or complete duplicate-root selection could still classify `name`
+/// (or its relationships owner) as a measured adverse DOCTYPE role; when true, `XML-DOCTYPE`
+/// withholds the finding rather than downgrading it.
 fn doctype_grade_incomplete(pkg: &Package, name: &str, form: scan::DoctypeForm, rels_owner: Option<&str>) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*4,field.incomplete*2";
-        scope: "DOCTYPE adverse-role completeness from the shared package reachability and manifest inventory";
-        loss: "truncated rooted reachability, truncated root selection, or incomplete content types";
+        collections: "field.content_types*3,field.duplicate_root_main_candidates*1,field.incomplete*2";
+        scope: "DOCTYPE adverse-role completeness from the shared package reachability, root selection and manifest inventory";
+        loss: "truncated rooted reachability, incomplete root selection, complete duplicate-root candidate ambiguity, or incomplete content types";
         fallback: "withhold XML-DOCTYPE and mark Incomplete instead of downgrading to Warning";
         package_loss: "independent";
     }
 
     use scan::DoctypeForm::{ExternalOnly, InternalAttlist, InternalEntity, Other};
 
+    let main_role_uncertain = |part: &str| {
+        pkg.content_types.of(part) == Some(package::MAIN_CONTENT_TYPE)
+            && (pkg.root_selection_truncated
+                || pkg.duplicate_root_main_candidates.contains(part.trim_start_matches('/').to_ascii_lowercase().as_str()))
+    };
+
     match (form, rels_owner) {
         (Other, _) => false,
         (_, _) if name.eq_ignore_ascii_case("_rels/.rels") => false,
         (ExternalOnly, Some(_)) => false,
         (InternalEntity | InternalAttlist, Some(owner)) => {
-            pkg.reachable_truncated
-                || pkg.content_types.incomplete
-                || (form == InternalEntity && pkg.content_types.of(owner) == Some(package::MAIN_CONTENT_TYPE) && pkg.root_selection_truncated)
+            pkg.reachable_truncated || pkg.content_types.incomplete || (form == InternalEntity && main_role_uncertain(owner))
         }
-        (_, None) => {
-            pkg.content_types.incomplete
-                || (form == InternalEntity && pkg.reachable_truncated)
-                || (pkg.content_types.of(name) == Some(package::MAIN_CONTENT_TYPE) && pkg.root_selection_truncated)
-        }
+        (_, None) => pkg.content_types.incomplete || (form == InternalEntity && pkg.reachable_truncated) || main_role_uncertain(name),
     }
 }
 
