@@ -66,7 +66,7 @@ use serde::Serialize;
 
 use package::authority::{
     CheckCtx, CheckResult, ContentTypesView, FindingSink, MediaAlternate, OpcScope, OwnerScope, PartRef, ResolvedTextPart, SealedPackage,
-    StoryPartView, SupportingRole, SupportingTextRole, TransitionalScope, Withheld,
+    SelectedSupportingPart, StoryPartView, SupportingRole, SupportingTextRole, TransitionalScope, Withheld,
 };
 #[cfg(test)]
 use package::relationship_kind;
@@ -1079,9 +1079,10 @@ fn check_doctypes(ctx: &mut CheckCtx<'_, '_>, opc: OpcScope) -> CheckResult {
     let mut roles = None;
     let mut alt_chunk_targets = None;
     let mut custom_xml_targets = None;
-    for part in ctx.xml_file_parts() {
+    for xml_part in ctx.xml_file_parts() {
+        let part = xml_part.as_part_ref();
         let name = ctx.part_name(part);
-        let declared = ctx.xml_prolog_doctype(opc, part)?;
+        let declared = ctx.xml_prolog_doctype(opc, xml_part)?;
         if let Some(form) = declared {
             use scan::DoctypeForm::{ExternalOnly, InternalAttlist, InternalEntity, Other};
 
@@ -3680,24 +3681,24 @@ fn check_numbering(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
     // that owner's references are not established as dangling and its dependent checks are skipped
     // (H8).
     let mut num_sets: Vec<Option<CompleteSet<DecimalId>>> = Vec::with_capacity(owners.len());
-    let mut style_checks: Vec<(String, ResolvedTextPart<'_>, CompleteSet<DecimalId>)> = Vec::new();
+    let mut style_checks: Vec<(SelectedSupportingPart<'_>, CompleteSet<DecimalId>)> = Vec::new();
     for owner in &owners {
-        let selection = ctx.supporting_part_relookup_text_legacy(scope, owner, SupportingTextRole::Numbering);
-        let num_part = match selection {
-            Ok(Some((selected_name, relooked))) => Some((selected_name.to_string(), relooked)),
-            Ok(None) | Err(_) => None,
-        };
-        let num_set: Option<CompleteSet<DecimalId>> = match &num_part {
-            Some((np, relooked)) => {
+        let selection = ctx.select_supporting_part_for_text(scope, owner, SupportingTextRole::Numbering);
+        let num_set: Option<CompleteSet<DecimalId>> = match selection {
+            Ok(Some(selected)) => {
+                let np = selected.name();
                 if let Some(cached) = numbering_cache.get(np) {
                     cached.clone()
                 } else {
-                    let parsed = process_numbering_part(ctx, xml, np, *relooked, cap);
-                    numbering_cache.insert(np.clone(), parsed.clone());
+                    let parsed = match ctx.relookup_selected_supporting_part_text_legacy(scope, selected) {
+                        Ok(Some(relooked)) => process_numbering_part(ctx, xml, np, relooked, cap),
+                        Ok(None) | Err(_) => None,
+                    };
+                    numbering_cache.insert(np.to_string(), parsed.clone());
                     parsed
                 }
             }
-            None => {
+            Ok(None) | Err(_) => {
                 // A readable discovery source that reaches no numbering part establishes that the
                 // owner has none (an empty set, exactly as before). When the discovery source
                 // itself could not be read, the owner's numbering is unknown, not absent: its
@@ -3711,11 +3712,12 @@ fn check_numbering(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
         };
         let num_set = if ctx.owner_discovery_unavailable(owner.root()) { None } else { num_set };
         // Each owner's styles are checked against that owner's own numbering set, and only when it
-        // could actually be examined.
-        if let Ok(Some((selected_name, relooked))) = ctx.supporting_part_relookup_text_legacy(scope, owner, SupportingTextRole::Styles)
+        // could actually be examined. Selection still runs per owner to preserve coverage notes,
+        // while the secondary name re-lookup is deferred until `style_checks` is consumed.
+        if let Ok(Some(selected_styles)) = ctx.select_supporting_part_for_text(scope, owner, SupportingTextRole::Styles)
             && let Some(set) = &num_set
         {
-            style_checks.push((selected_name.to_string(), relooked, set.clone()));
+            style_checks.push((selected_styles, set.clone()));
         }
         num_sets.push(num_set);
     }
@@ -3723,8 +3725,10 @@ fn check_numbering(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
     // A shared styles source can be valid for one owner and dangling for another. Deduplicate
     // only established findings, after evaluating every available owner/definition-set pairing.
     let mut reported = HashSet::new();
-    for (name, relooked, num_set) in &style_checks {
-        report_style_num_refs(ctx, name, *relooked, num_set, cap, &mut reported);
+    for (selected_styles, num_set) in &style_checks {
+        if let Ok(Some(relooked)) = ctx.relookup_selected_supporting_part_text_legacy(scope, *selected_styles) {
+            report_style_num_refs(ctx, selected_styles.name(), relooked, num_set, cap, &mut reported);
+        }
     }
     Ok(())
 }
@@ -4368,8 +4372,10 @@ fn check_media(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlSc
     for candidate in mismatches {
         let name = candidate.name;
         let kind = candidate.kind;
-        let l = name.to_ascii_lowercase();
-        let unused = drawing_targets.get_or_insert_with(|| possible_drawing_targets(ctx, xml)).as_ref().is_some_and(|targets| targets.missing(&l));
+        let unused = drawing_targets
+            .get_or_insert_with(|| possible_drawing_targets(ctx, xml))
+            .as_ref()
+            .is_some_and(|targets| targets.missing(&candidate.name_lower));
         let warn = unused
             || match candidate.alternate_raster() {
                 MediaAlternate::UnsupportedFormat(format) => {

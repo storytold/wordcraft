@@ -46,6 +46,7 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
         "OpcScope(",
         "EntryScope(",
         "TransitionalScope(",
+        "XmlPartRef(",
         "part_bytes(",
         "part_decoded(",
         "complete_records_sorted(",
@@ -54,8 +55,19 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
 
     // Struct-literal construction of authority-sealed types is forbidden everywhere outside
     // `src/package/authority.rs` (distinguished from `-> Type {` function signatures).
-    let forbidden_struct_literals =
-        ["Withheld", "OpcScope", "EntryScope", "TransitionalScope", "OwnerScope", "PartRef", "MediaMismatch", "RawZip", "SealedPackage"];
+    let forbidden_struct_literals = [
+        "Withheld",
+        "OpcScope",
+        "EntryScope",
+        "TransitionalScope",
+        "OwnerScope",
+        "PartRef",
+        "XmlPartRef",
+        "SelectedSupportingPart",
+        "MediaMismatch",
+        "RawZip",
+        "SealedPackage",
+    ];
 
     // Reviewed token-precise exception table for test/oracle files outside `package::authority`.
     // Every entry names the EXACT ZIP reader/writer identifiers and raw-header signature tokens
