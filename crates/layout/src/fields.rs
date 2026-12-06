@@ -100,10 +100,10 @@ pub fn field_name(instr: &str) -> String {
     instr.split_whitespace().next().unwrap_or("").trim_start_matches('=').to_ascii_uppercase()
 }
 
-/// REF and PAGEREF use the hyperlink switch to link their displayed text to the bookmark.
+/// REF, PAGEREF and NOTEREF use the hyperlink switch to link their displayed text to the bookmark.
 pub(crate) fn reference_link(instr: &str) -> Option<String> {
     let (name, args) = instr.trim_start().split_once(char::is_whitespace)?;
-    if !name.eq_ignore_ascii_case("REF") && !name.eq_ignore_ascii_case("PAGEREF") {
+    if !["REF", "PAGEREF", "NOTEREF"].iter().any(|field| name.eq_ignore_ascii_case(field)) {
         return None;
     }
     let args = args.trim_start();
@@ -388,10 +388,10 @@ mod tests {
     #[test]
     fn ref_link_switches() {
         crate::test_fonts();
-        for instr in [r"REF mark\w\h", r#" REF "mark" \h"#, "REF\tmark \\H"] {
+        for instr in [r"REF mark\w\h", r#" REF "mark" \h"#, "REF\tmark \\H", r"NOTEREF mark \h"] {
             assert_eq!(reference_link(instr).as_deref(), Some("#mark"), "{instr}");
         }
-        for instr in ["", "REF", r"REF \h", r#"REF "" \h"#, r#"REF "mark \h"#, r"REF mark \hidden", r"NOTEREF mark \h", r#"REF mark \d "\h""#] {
+        for instr in ["", "REF", r"REF \h", r#"REF "" \h"#, r#"REF "mark \h"#, r"REF mark \hidden", "NOTEREF mark", r#"REF mark \d "\h""#] {
             assert_eq!(reference_link(instr), None, "{instr}");
         }
     }
