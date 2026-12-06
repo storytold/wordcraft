@@ -66,7 +66,7 @@ use serde::Serialize;
 
 use package::authority::{
     CheckCtx, CheckResult, ContentTypesView, FindingSink, MediaAlternate, OpcScope, OwnerScope, PartRef, ResolvedTextPart, SealedPackage,
-    StoryPartView, SupportingRole, SupportingTextRole, TransitionalScope,
+    StoryPartView, SupportingRole, SupportingTextRole, TransitionalScope, Withheld,
 };
 #[cfg(test)]
 use package::relationship_kind;
@@ -911,8 +911,17 @@ enum XmlCheckEntry {
     DynamicXmlCtx(fn(&mut CheckCtx<'_, '_>, TransitionalScope, &XmlScan) -> CheckResult),
 }
 
-/// Dispatch one pre-XML [`PreXmlCheckEntry`] with only the capability its variant authorizes.
+/// Dispatch one pre-Transitional OPC [`PreXmlCheckEntry`] after validating its [`OpcScope`] witness
+/// before any callback runs.
+fn run_opc_check(entry: &PreXmlCheckEntry<'_>, ctx: &mut CheckCtx<'_, '_>, opc: OpcScope) -> CheckResult {
+    ctx.verify_opc_scope(opc)?;
+    if let PreXmlCheckEntry::DynamicOpcCtx(check) = entry { check(ctx, opc) } else { Ok(()) }
+}
+
+/// Dispatch one pre-XML [`PreXmlCheckEntry`] with only the capability its variant authorizes,
+/// validating the [`TransitionalScope`] witness before any callback runs.
 fn run_pre_xml_check(entry: &PreXmlCheckEntry<'_>, ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> CheckResult {
+    ctx.verify_transitional_scope(scope)?;
     match entry {
         PreXmlCheckEntry::CompleteArchiveAudit => ctx.audit_complete_archive_records(scope),
         PreXmlCheckEntry::PurePartIr(kind, check) => run_pure_part_ir(*kind, *check, ctx, scope),
@@ -924,8 +933,10 @@ fn run_pre_xml_check(entry: &PreXmlCheckEntry<'_>, ctx: &mut CheckCtx<'_, '_>, s
     }
 }
 
-/// Dispatch one post-XML [`XmlCheckEntry`] with a non-optional [`XmlScan`] (never silently skipped).
+/// Dispatch one post-XML [`XmlCheckEntry`] with a non-optional [`XmlScan`] (never silently skipped),
+/// validating the [`TransitionalScope`] witness before any callback runs.
 fn run_xml_check(entry: &XmlCheckEntry, ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
+    ctx.verify_transitional_scope(scope)?;
     match entry {
         XmlCheckEntry::PureIr(check) => {
             check(xml.pure_ir(), &mut ctx.sink());
@@ -937,12 +948,14 @@ fn run_xml_check(entry: &XmlCheckEntry, ctx: &mut CheckCtx<'_, '_>, scope: Trans
 }
 
 /// Dispatch the dynamic cross-part XML scan stage (reads package relationships, content types,
-/// and `PartGraph` alongside per-story XML streaming to build [`XmlScan`]).
+/// and `PartGraph` alongside per-story XML streaming to build [`XmlScan`]), validating the
+/// [`TransitionalScope`] witness before the scan runs.
 fn run_dynamic_xml_scan(
-    scan: fn(&mut CheckCtx<'_, '_>, TransitionalScope) -> XmlScan,
+    scan: fn(&mut CheckCtx<'_, '_>, TransitionalScope) -> Result<XmlScan, Withheld>,
     ctx: &mut CheckCtx<'_, '_>,
     scope: TransitionalScope,
-) -> XmlScan {
+) -> Result<XmlScan, Withheld> {
+    ctx.verify_transitional_scope(scope)?;
     scan(ctx, scope)
 }
 
@@ -1014,13 +1027,11 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
     };
     let mut ctx = pkg.context(&mut acc);
     for check in OPC_CHECKS {
-        if let PreXmlCheckEntry::DynamicOpcCtx(f) = check {
-            let res = match ctx.opc_scope() {
-                Ok(opc) => f(&mut ctx, opc),
-                Err(withheld) => Err(withheld),
-            };
-            ctx.consume_result(res);
-        }
+        let res = match ctx.opc_scope() {
+            Ok(opc) => run_opc_check(check, &mut ctx, opc),
+            Err(withheld) => Err(withheld),
+        };
+        ctx.consume_result(res);
     }
     let res = check_document_ctx(&mut ctx);
     ctx.consume_result(res);
@@ -1036,7 +1047,7 @@ fn check_document_ctx(ctx: &mut CheckCtx<'_, '_>) -> CheckResult {
     }
     let res = run_pre_xml_check(&PreXmlCheckEntry::DynamicCtx(check_content_types), ctx, scope);
     ctx.consume_result(res);
-    let xml = run_dynamic_xml_scan(check_xml, ctx, scope);
+    let xml = run_dynamic_xml_scan(check_xml, ctx, scope)?;
     let res = run_xml_check(&XmlCheckEntry::DynamicXmlCtx(check_rels), ctx, scope, &xml);
     ctx.consume_result(res);
     let res = run_xml_check(&XmlCheckEntry::DynamicXmlCtx(check_content_part_types_ctx), ctx, scope, &xml);
@@ -1063,14 +1074,14 @@ fn check_doctypes(ctx: &mut CheckCtx<'_, '_>, opc: OpcScope) -> CheckResult {
         package_loss: "independent";
     }
 
+    let ct = ctx.content_types_opc(opc)?;
     ctx.ran("XML-DOCTYPE");
-    let ct = ctx.content_types_opc(opc);
     let mut roles = None;
     let mut alt_chunk_targets = None;
     let mut custom_xml_targets = None;
     for part in ctx.xml_file_parts() {
         let name = ctx.part_name(part);
-        let declared = ctx.xml_prolog_doctype(opc, part);
+        let declared = ctx.xml_prolog_doctype(opc, part)?;
         if let Some(form) = declared {
             use scan::DoctypeForm::{ExternalOnly, InternalAttlist, InternalEntity, Other};
 
@@ -1226,6 +1237,7 @@ fn check_content_types(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> 
         package_loss: "CT-UNDECLARED,CT-MAIN-TYPE";
     }
 
+    ctx.verify_transitional_scope(scope)?;
     if !ctx.content_types_present() {
         return Ok(());
     }
@@ -1236,7 +1248,7 @@ fn check_content_types(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> 
     if ctx.part_content_unavailable(ct_part) {
         return Ok(());
     }
-    let ct = ctx.content_types(scope);
+    let ct = ctx.content_types(scope)?;
     ctx.ran("CT-UNDECLARED");
     let mut internal_targets = None;
     for part in ctx.file_parts() {
@@ -1247,7 +1259,7 @@ fn check_content_types(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> 
         }
         if !ct.is_incomplete() && ct.lookup_part(part).is_none() {
             let message = format!("part {name} has no effective content type");
-            if ctx.is_tombstone_part(scope, part)
+            if ctx.is_tombstone_part(scope, part)?
                 && internal_targets.get_or_insert_with(|| complete_internal_targets(ctx)).as_ref().is_some_and(|targets| targets.missing(&l))
             {
                 if !ctx.absence_suppressed("CT-UNDECLARED", Severity::Error) {
@@ -1267,7 +1279,7 @@ fn check_content_types(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> 
         }
     }
     ctx.ran("CT-DUP-MAIN");
-    check_dup_main(ctx, scope);
+    check_dup_main(ctx, scope)?;
     ctx.ran("CT-DUP-DEFAULT");
     for ext in ct.dup_defaults() {
         ctx.add(
@@ -1314,7 +1326,7 @@ fn is_main_typed_part(ct: ContentTypesView<'_>, part: PartRef<'_>) -> bool {
 /// §11.3.10). Every main-typed part other than the one the package's `officeDocument` relationship
 /// reaches is reported. An untargeted ordinary document beside an established ordinary main is
 /// inert and appears in coverage instead of findings.
-fn check_dup_main(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) {
+fn check_dup_main(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> CheckResult {
     observation_contract! {
         rules: "CT-DUP-MAIN";
         collections: "access.missing*1,field.content_types*1,type.Vec*1";
@@ -1324,14 +1336,14 @@ fn check_dup_main(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) {
         package_loss: "independent";
     }
 
-    let ct = ctx.content_types(scope);
+    let ct = ctx.content_types(scope)?;
     let main_typed: Vec<(PartRef<'_>, &str)> = ctx
         .file_parts()
         .filter(|&part| !ctx.part_name(part).eq_ignore_ascii_case("[Content_Types].xml") && is_main_typed_part(ct, part))
         .map(|part| (part, ctx.part_name(part)))
         .collect();
     if main_typed.len() <= 1 {
-        return;
+        return Ok(());
     }
     let anchor = match ctx.main_name() {
         Resolution::One(name) => Some(name),
@@ -1364,6 +1376,7 @@ fn check_dup_main(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) {
         };
         ctx.add("CT-DUP-MAIN", Some(name.to_string()), message);
     }
+    Ok(())
 }
 
 /// Whether settings carries `w:uiCompat97to2003`, the flag the compat count
@@ -1609,7 +1622,7 @@ fn report_decode_error(story: StoryPartView<'_>, err: &DecodeError, sink: &mut F
 }
 
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
-fn check_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> XmlScan {
+fn check_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> Result<XmlScan, Withheld> {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
         collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.content_types*1,field.dml_coordinate_warnings*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
@@ -1619,6 +1632,7 @@ fn check_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> XmlScan {
         package_loss: "independent";
     }
 
+    let ct = ctx.content_types(scope)?;
     ctx.ran("XML-MALFORMED");
     ctx.ran("XML-UNDECLARED-PREFIX");
     ctx.ran("XML-INVALID-CHAR");
@@ -1626,7 +1640,6 @@ fn check_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> XmlScan {
     ctx.ran("MATH-PLACEMENT");
     ctx.ran("PROTECTION-PASSWORD");
     ctx.ran("HEADERSOURCE-PRESENT");
-    let ct = ctx.content_types(scope);
     let roles = story_roles(ctx, ct);
     report_unknown_story_reachability(ctx, ct);
     let graph = ctx.build_part_graph();
@@ -1763,7 +1776,7 @@ fn check_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> XmlScan {
         if let Some(desc) = scan::invalid_literal_char(text) {
             sink.add("XML-INVALID-CHAR", Some(story.name.to_string()), format!("{} contains {desc}, which is illegal in XML 1.0", story.name));
         }
-    });
+    })?;
     flush_dml_coordinate_warnings(dml_coordinate_warnings, &mut ctx.sink());
     let limits = ctx.limits();
     if pooled_capped {
@@ -1791,7 +1804,7 @@ fn check_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> XmlScan {
     }
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, limits.facts);
     store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
-    XmlScan { graph, parts, compat }
+    Ok(XmlScan { graph, parts, compat })
 }
 
 type DeferredDmlWarning = (String, scan::DmlWarnEvidence, String);
@@ -2062,18 +2075,18 @@ fn check_note_pr(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &Xml
     let note_listings = xml.note_listings();
     let special_notes = xml.special_notes();
 
+    let ct = ctx.content_types(scope)?;
     ctx.ran("NOTE-PR-LISTING");
     ctx.ran("NOTE-PR-DANGLING");
     let owner_map = &xml.graph;
-    let ct = ctx.content_types(scope);
     let roles = story_roles(ctx, ct);
     let owners = ctx.owner_scopes();
     for (index, owner) in owners.iter().enumerate() {
         let index = OwnerId(index);
         let selected = [
-            ctx.supporting_part(owner, SupportingRole::Settings),
-            ctx.supporting_part(owner, SupportingRole::Footnotes),
-            ctx.supporting_part(owner, SupportingRole::Endnotes),
+            ctx.supporting_part(scope, owner, SupportingRole::Settings),
+            ctx.supporting_part(scope, owner, SupportingRole::Footnotes),
+            ctx.supporting_part(scope, owner, SupportingRole::Endnotes),
         ];
         let discovered = !ctx.owner_discovery_unavailable(owner.root());
         let complete =
@@ -2268,8 +2281,8 @@ fn check_content_part_types(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope
         package_loss: "independent";
     }
 
+    let ct_view = ctx.content_types(scope)?;
     ctx.ran("CONTENTPART-TYPE");
-    let ct_view = ctx.content_types(scope);
     for (owner, ids) in content_parts {
         let Some(rp) = ctx.part_rels(owner)? else { continue };
         let by_id = package::relationship_bindings(rp);
@@ -2400,6 +2413,7 @@ fn check_rels(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlSca
         package_loss: "REL-DANGLING";
     }
 
+    ctx.verify_transitional_scope(scope)?;
     let refs = xml.references();
     let all_rels = ctx.all_rels_legacy();
     ctx.ran("REL-DUP-ID");
@@ -2434,7 +2448,7 @@ fn check_rels(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlSca
     if check_part_refs(ctx, xml).ran() {
         ctx.ran("REL-REF-MISSING");
     }
-    check_typed_content(ctx, scope, xml);
+    check_typed_content(ctx, scope, xml)?;
     Ok(())
 }
 
@@ -2519,7 +2533,7 @@ fn check_typed_image_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, 
         package_loss: "REL-TYPED";
     }
 
-    let ct_view = ctx.content_types(scope);
+    let ct_view = ctx.content_types(scope)?;
     for (part, values) in refs {
         let Some(rp) = ctx.part_rels(part)? else { continue };
         let by_id = package::relationship_bindings(rp);
@@ -2615,7 +2629,7 @@ fn check_typed_targets(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> 
         ctx.note(format!("the main part {main} has no relationships part; typed targets were not checked"));
         return Ok(());
     };
-    let ct_view = ctx.content_types(scope);
+    let ct_view = ctx.content_types(scope)?;
     for r in &rp.rels {
         let Some(target) = &r.target_abs else { continue };
         let ct = ct_view.lookup_target_legacy(target);
@@ -2737,7 +2751,7 @@ fn content_consumption(ctx: &CheckCtx<'_, '_>, ct_view: ContentTypesView<'_>, xm
 }
 
 /// Verify that fixed-type relationships in the package match their prescribed part content types.
-fn check_typed_content(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) {
+fn check_typed_content(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
     observation_contract! {
         rules: "CT-MISMATCH";
         collections: "access.into_complete_set*1,access.missing*1,field.content_types*1,field.rels*1,type.HashSet*2,type.Observed*1";
@@ -2747,8 +2761,8 @@ fn check_typed_content(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml
         package_loss: "independent";
     }
 
+    let ct_view = ctx.content_types(scope)?;
     ctx.ran("CT-MISMATCH");
-    let ct_view = ctx.content_types(scope);
     let main_rels = (match ctx.main_name() {
         Resolution::One(name) => Some(name),
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
@@ -2811,6 +2825,7 @@ fn check_typed_content(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml
             );
         }
     }
+    Ok(())
 }
 
 /// Check story-level count thresholds and Word 97-2003 compatibility limits (pure XML IR).
@@ -2904,7 +2919,7 @@ fn check_comment_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml:
         package_loss: "independent";
     }
 
-    if check_owned_ids(ctx, scope, xml, SupportingRole::Comments, |f| &f.comment_defs, |f| &f.comment_refs).ran() {
+    if check_owned_ids(ctx, scope, xml, SupportingRole::Comments, |f| &f.comment_defs, |f| &f.comment_refs)?.ran() {
         ctx.ran("ID-COMMENT-REF");
     }
     Ok(())
@@ -2951,8 +2966,8 @@ fn check_note_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
         package_loss: "independent";
     }
 
-    let footnotes = check_owned_ids(ctx, scope, xml, SupportingRole::Footnotes, |f| &f.footnote_defs, |f| &f.footnote_refs);
-    let endnotes = check_owned_ids(ctx, scope, xml, SupportingRole::Endnotes, |f| &f.endnote_defs, |f| &f.endnote_refs);
+    let footnotes = check_owned_ids(ctx, scope, xml, SupportingRole::Footnotes, |f| &f.footnote_defs, |f| &f.footnote_refs)?;
+    let endnotes = check_owned_ids(ctx, scope, xml, SupportingRole::Endnotes, |f| &f.endnote_defs, |f| &f.endnote_refs)?;
     if footnotes.merge(endnotes).ran() {
         ctx.ran("REF-NOTE");
     }
@@ -3074,7 +3089,7 @@ fn check_owned_ids(
     role: SupportingRole,
     definitions: fn(&scan::StoryFacts) -> &Observed<Vec<(DecimalId, String)>>,
     references: fn(&scan::StoryFacts) -> &Observed<Vec<(DecimalId, String)>>,
-) -> JoinCompletion {
+) -> Result<JoinCompletion, Withheld> {
     observation_contract! {
         rules: "ID-COMMENT-REF,REF-NOTE";
         collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.content_types*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
@@ -3086,7 +3101,7 @@ fn check_owned_ids(
 
     let owners = ctx.owner_scopes();
     let owner_map = &xml.graph;
-    let ct_view = ctx.content_types(scope);
+    let ct_view = ctx.content_types(scope)?;
     let mut completion = JoinCompletion::vacuous();
     for (index, owner) in owners.iter().enumerate() {
         let index = OwnerId(index);
@@ -3106,7 +3121,7 @@ fn check_owned_ids(
             completion.skipped = true;
             continue;
         }
-        let source = ctx.supporting_part(owner, role);
+        let source = ctx.supporting_part(scope, owner, role);
         let observed = match source {
             Ok(Some(part_ref)) => {
                 let name = ctx.part_name(part_ref);
@@ -3156,7 +3171,7 @@ fn check_owned_ids(
             _ => {}
         }
     }
-    completion
+    Ok(completion)
 }
 
 /// Record unreferenced comments only when the owner's entire reference set was observed.
@@ -3173,7 +3188,7 @@ fn report_unreferenced_comments(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalS
     let facts = xml.package_facts();
     let owner_map = &xml.graph;
     let package_registry = ownership::PackageRegistryContext::new(owner_map);
-    let ct_view = ctx.content_types(scope);
+    let ct_view = ctx.content_types(scope)?;
     let roles = story_roles(ctx, ct_view);
     let mut incomplete_owners = HashSet::new();
     // A retained membership is positive evidence only: traversal loss can hide another owner
@@ -3195,7 +3210,7 @@ fn report_unreferenced_comments(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalS
     let owners = ctx.owner_scopes();
     for (index, owner) in owners.iter().enumerate() {
         let index = OwnerId(index);
-        if ctx.supporting_part(owner, SupportingRole::Comments).is_err() {
+        if ctx.supporting_part(scope, owner, SupportingRole::Comments).is_err() {
             // Neither candidate's use as the owner's comments source is established.
             incomplete_owners.insert(index);
         }
@@ -3257,7 +3272,7 @@ fn check_header_footer_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope
         }
         return Ok(());
     };
-    let ct_view = ctx.content_types(scope);
+    let ct_view = ctx.content_types(scope)?;
     let by_id = package::relationship_bindings(rp);
     let groups: [(&str, &str, &str, &[(RelId, String)]); 2] = [
         ("header", package::HEADER_CONTENT_TYPE, "headerReference", facts.header_refs.prefix()),
@@ -3900,15 +3915,14 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
     let cap = ctx.limits().facts;
     let owners = ctx.owner_scopes();
     let owner_map = &xml.graph;
-    let ct_view = ctx.content_types(scope);
+    let ct_view = ctx.content_types(scope)?;
     let roles = story_roles(ctx, ct_view);
-    let active_owners: Vec<bool> = owners
-        .iter()
-        .map(|owner| {
-            !matches!(ctx.supporting_part_probe(owner, SupportingRole::CommentsExtended), Resolution::Absent)
-                || !matches!(ctx.supporting_part_probe(owner, SupportingRole::CommentsIds), Resolution::Absent)
-        })
-        .collect();
+    let mut active_owners = Vec::with_capacity(owners.len());
+    for owner in &owners {
+        let ext_present = !matches!(ctx.supporting_part_probe(scope, owner, SupportingRole::CommentsExtended)?, Resolution::Absent);
+        let ids_present = !matches!(ctx.supporting_part_probe(scope, owner, SupportingRole::CommentsIds)?, Resolution::Absent);
+        active_owners.push(ext_present || ids_present);
+    }
     if !active_owners.iter().any(|&active| active) {
         return Ok(());
     }
@@ -3918,7 +3932,7 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
             continue;
         }
         let i = OwnerId(i);
-        let comments_source = ctx.supporting_part(owner, SupportingRole::Comments);
+        let comments_source = ctx.supporting_part(scope, owner, SupportingRole::Comments);
         let comments_name = match comments_source {
             Ok(Some(part)) => Some(ctx.part_name(part)),
             Ok(None) | Err(_) => None,
@@ -4121,12 +4135,12 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
         package_loss: "CUSTOMXML-SCHEMA";
     }
 
+    let ct_view = ctx.content_types(scope)?;
     ctx.ran("CUSTOMXML-SCHEMA");
     let cap = ctx.limits().facts;
     let owners = ctx.owner_scopes();
     let owner_map = &xml.graph;
     let package_registry = ownership::PackageRegistryContext::new(owner_map);
-    let ct_view = ctx.content_types(scope);
     // Schema availability and definitions are tracked per owner (J3): a glossary-only attached
     // schema cannot satisfy a main-owned reference, and an unreadable settings part disables the
     // checks for its owner alone. `None` = that owner's settings could not be established, so its
@@ -4235,7 +4249,7 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
             }
         }
     }
-    for prop_part in ctx.custom_xml_props_parts(scope) {
+    for prop_part in ctx.custom_xml_props_parts(scope)? {
         let name = prop_part.name;
         let schemas: Vec<_> = package_registry.contexts(name).iter().filter_map(|&owner| per_owner.get(owner.0).and_then(Option::as_ref)).collect();
         if schemas.is_empty() {
@@ -4341,6 +4355,7 @@ fn check_media(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlSc
         package_loss: "independent";
     }
 
+    let mismatches = ctx.media_mismatches(scope)?;
     ctx.ran("MEDIA-MAGIC");
     let mut drawing_targets = None;
     let mut decode_bytes = ctx.limits().total_bytes;
@@ -4350,7 +4365,7 @@ fn check_media(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlSc
     let mut tiff_directory_bound = Vec::new();
     let mut deferred_tiffs: Vec<(&str, &str, DeferredTiff<'_>)> = Vec::new();
     let mut warnings = Vec::new();
-    for candidate in ctx.media_mismatches(scope) {
+    for candidate in mismatches {
         let name = candidate.name;
         let kind = candidate.kind;
         let l = name.to_ascii_lowercase();
@@ -8186,7 +8201,7 @@ mod budget_tests {
         {
             let mut ctx = pkg.context(&mut control);
             let scope = ctx.transitional_scope().ok().unwrap();
-            check_dup_main(&mut ctx, scope);
+            let _ = check_dup_main(&mut ctx, scope);
         }
         assert_eq!(control.coverage.len(), 1);
         assert!(control.findings.is_empty());
@@ -8196,7 +8211,7 @@ mod budget_tests {
         {
             let mut ctx = pkg.context(&mut partial);
             let scope = ctx.transitional_scope().ok().unwrap();
-            check_dup_main(&mut ctx, scope);
+            let _ = check_dup_main(&mut ctx, scope);
         }
         assert!(partial.coverage.is_empty());
         assert_eq!(partial.findings.len(), 1);
@@ -8209,7 +8224,7 @@ mod budget_tests {
         {
             let mut ctx = pkg.context(&mut unknown);
             let scope = ctx.transitional_scope().ok().unwrap();
-            check_dup_main(&mut ctx, scope);
+            let _ = check_dup_main(&mut ctx, scope);
         }
         assert!(unknown.coverage.is_empty());
         assert_eq!(unknown.findings.len(), 2);
@@ -9870,7 +9885,7 @@ mod round5_completeness_tests {
         let xml = {
             let mut ctx = pkg.context(&mut setup);
             let scope = ctx.transitional_scope().ok().unwrap();
-            check_xml(&mut ctx, scope)
+            check_xml(&mut ctx, scope).ok().unwrap()
         };
 
         let mut control = Acc::default();
