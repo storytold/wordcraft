@@ -774,7 +774,7 @@ fn font_dialog_reads_pending_markdown_source_formatting() {
     app.session.run("view.markdownSource", &json!({"value": true})).unwrap();
     app.session.run("view.markdownSourceText", &json!({"text": "**Example**\n"})).unwrap();
     assert!(app.session.md_source.as_ref().unwrap().is_pending());
-    assert_eq!(wordcraft_engine::cmd::format::state_with_named_east_asian_font(&app.session).0["bold"], false);
+    assert_eq!(wordcraft_engine::cmd::format::cached_state(&app.session)["bold"], false);
     assert_eq!(app.session.undo_depth(), undo_before);
 
     app.run("ui.dialog", json!({"name": "font"})).unwrap();
@@ -821,6 +821,7 @@ fn font_dialog_shows_asian_picker_for_a_named_face_text_or_locale_but_not_a_lati
         h.run_steps(2);
         let before = h.state_mut().session.run("format.state", &json!({})).unwrap();
         assert_eq!(before["fontEastAsia"], latin, "both cases report the same displayed family");
+        assert_eq!(before["namedEastAsianFont"], !theme, "format.state exposes whether the East Asian family is named");
 
         let previous = crate::i18n::current();
         crate::i18n::apply_language(lang);
