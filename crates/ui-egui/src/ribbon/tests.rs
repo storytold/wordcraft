@@ -623,6 +623,44 @@ fn picture_width_typed_in_pixels_keeps_the_proportions() {
     assert!(undo_before <= undo + 1);
 }
 
+/// #9231: Picture Format › Border offers the colours and No Outline: a pick sets the picture's
+/// border colour, and No Outline takes the border away.
+#[test]
+fn picture_border_offers_a_colour_and_no_outline() {
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("insert.picture", json!({"data": png_data()})).unwrap();
+    let mut h = tab_harness(a, "Picture Format");
+    let border = |h: &Harness| wordcraft_engine::cmd::objects::selected_border_color(&h.state().session);
+    let colour = h.state().session.doc.settings.theme_colors.first().copied().expect("the document theme has colours");
+    click_button(&mut h, "Border");
+    assert!(h.query_by_label_contains("No Outline").is_some(), "the menu offers No Outline");
+    click_row(&mut h, &colour.hex());
+    assert_eq!(border(&h), Some(colour), "the picked colour is the picture's border colour");
+    click_button(&mut h, "Border");
+    click_row(&mut h, "No Outline");
+    assert_eq!(border(&h), None, "No Outline takes the border away");
+}
+
+/// #9231: Picture Format › Border offers Word's Standard Colors row, so a colour the document
+/// theme has none of (FF0000) can be picked; the pick sets the border colour and closes the
+/// drop-down.
+#[test]
+fn picture_border_offers_the_standard_colors_and_closes_after_a_pick() {
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("insert.picture", json!({"data": png_data()})).unwrap();
+    let mut h = tab_harness(a, "Picture Format");
+    let border = |h: &Harness| wordcraft_engine::cmd::objects::selected_border_color(&h.state().session);
+    assert!(
+        !h.state().session.doc.settings.theme_colors.iter().any(|c| c.hex() == "FF0000"),
+        "FF0000 is no theme colour, so the swatch can only come from Standard Colors"
+    );
+    click_button(&mut h, "Border");
+    assert!(h.query_by_label_contains("FF0000").is_some(), "the menu offers the Standard Colors");
+    click_row(&mut h, "FF0000");
+    assert_eq!(border(&h), Some(wordcraft_doc::Rgb::parse("FF0000").unwrap()), "the picked colour is the picture's border colour");
+    assert!(h.query_by_label_contains("No Outline").is_none(), "the drop-down closes after the pick");
+}
+
 /// #4196: Shape Format › Size shows the interface unit, in every unit, and takes a size typed in
 /// any unit once typed (Enter, Tab), each side on its own, as one undo step; Esc throws it away.
 /// A field focused and left without typing changes nothing, in Picture Format too, where the

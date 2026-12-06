@@ -1,7 +1,7 @@
 use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, unalign};
 use super::group::{add_object, group, ungroup};
 use super::picture::{
-    adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
+    adjust, adjust_media, clear_lum, compress, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
 };
 use super::select::{
     all_objects, alt_text, can_group, edit_obj, has_any_movable, has_any_picture, has_any_shape, has_floating, has_group, has_movable, has_object,
@@ -160,7 +160,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("picture.compress", "Compress Pictures", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
                 let max = p::u64(v, "maxPixels").unwrap_or(1600).clamp(32, 20000) as u32;
-                adjust(s, move |img| Ok(if img.width().max(img.height()) > max { img.resize(max, max, image::imageops::FilterType::Lanczos3) } else { img }))
+                compress(s, max)
             })
         })
         .params(r#"{"maxPixels"?: n}"#)
@@ -212,14 +212,52 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"style": "simpleFrame|thickFrame|rounded|softEdge|shadow"} (replaces the picture's style and border)"#)
         .when(has_any_picture),
         CommandSpec::new("picture.border", "Picture Border", "Picture Format › Picture Styles", |s, v| {
+            // The colour and the width are each left as they are unless the params name them, so a
+            // colour pick keeps the picture's weight and a width pick keeps its colour. A null
+            // colour removes the border, as `shape.outline` does (#9231).
+            let color = match v.get("color") {
+                None => None,
+                Some(serde_json::Value::Null) => Some(None),
+                Some(_) => {
+                    let hex = p::str(v, "color")
+                        .and_then(Rgb::parse)
+                        .ok_or_else(|| CmdError::Params("`color`: \"RRGGBB\" or null".into()))?;
+                    Some(Some(hex))
+                }
+            };
+            // The width in the bitmap's own pixels. A width that is there but not a number is
+            // refused, and one that is out of range is clamped: it is a width, not a bare
+            // invocation that would draw the default border (#9231).
+            let width = match v.get("width") {
+                None => None,
+                Some(val) => {
+                    let w = val
+                        .as_f64()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| CmdError::Params("`width`: 1..200 pixels".into()))?;
+                    Some(w.round().clamp(1.0, 200.0) as u32)
+                }
+            };
             each_picture(s, |s| {
-                let c = p::str(v, "color").and_then(Rgb::parse).unwrap_or(Rgb::BLACK);
-                let w = p::u64(v, "width").unwrap_or(4).clamp(1, 200) as u32;
                 // Replaces the picture's border, keeping its style (#2052).
-                relook(s, move |l| l.border = Some((c, w)))
+                relook(s, move |l| match (color, width) {
+                    // No Outline: the picture keeps its style and loses its border.
+                    (Some(None), _) => l.border = None,
+                    (Some(Some(c)), w) => {
+                        let w = w.unwrap_or_else(|| l.border.map_or(4, |b| b.1));
+                        l.border = Some((c, w));
+                    }
+                    (None, Some(w)) => {
+                        let c = l.border.map_or(Rgb::BLACK, |b| b.0);
+                        l.border = Some((c, w));
+                    }
+                    // Neither: the border it has always drawn when the command is invoked
+                    // without params, as command search and saved macros invoke it.
+                    (None, None) => l.border = Some((Rgb::BLACK, 4)),
+                })
             })
         })
-        .params(r#"{"color"?: "RRGGBB", "width"?: px} (replaces the picture's border)"#)
+        .params(r#"{"color"?: "RRGGBB" | null, "width"?: px} (sets the picture's border colour, or removes the border with a null colour; a colour keeps the width, a width keeps the colour)"#)
         .when(has_any_picture),
         CommandSpec::new("arrange.rotate", "Rotate", "Layout › Arrange", |s, v| {
             // Turns and flips are the object's angle and mirroring (DrawingML `a:xfrm`): the
