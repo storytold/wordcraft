@@ -2473,3 +2473,79 @@ fn cr8303_r3_finding1_mixed_case_custom_xml_owner_rels_doctype_grades_error_obse
         );
     }
 }
+
+/// PR #8303 review 6210005610 finding 2: when both `_rels/.rels` and `_RELS/.RELS` are present in
+/// the examined prefix, `observed_main` is `None` while both bodies are walked (`reachable_truncated`
+/// is `false`). A main-typed part (or its `.rels`) carrying an `InternalEntity` DOCTYPE must be
+/// withheld (`Incomplete` coverage note, no `XML-DOCTYPE` finding) rather than downgraded to
+/// `Warning / ByConstruction`, while an unreached non-main XML part keeps `Warning / ByConstruction`.
+#[test]
+fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_withhold_main_typed_doctype() {
+    let ct = common::content_types_xml(&[], &[]);
+    let doc_with_doctype = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><!DOCTYPE w:document [<!ENTITY greeting "hello">]><w:document {NS}><w:body><w:p/></w:body></w:document>"#
+    )
+    .into_bytes();
+    let doc_rels_with_doctype =
+        br#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+            .to_vec();
+    let unused_with_doctype = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let valid_root = common::package_rels_xml();
+    let empty_root = common::rels_xml("");
+
+    for (label, first_root, second_root) in [
+        ("lower-valid-upper-empty", ("_rels/.rels", &valid_root), ("_RELS/.RELS", &empty_root)),
+        ("upper-empty-lower-valid", ("_RELS/.RELS", &empty_root), ("_rels/.rels", &valid_root)),
+        ("both-valid", ("_rels/.rels", &valid_root), ("_RELS/.RELS", &valid_root)),
+    ] {
+        let report = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            (first_root.0.to_string(), first_root.1.clone()),
+            (second_root.0.to_string(), second_root.1.clone()),
+            ("word/document.xml".to_string(), doc_with_doctype.clone()),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels_with_doctype.clone()),
+            ("word/unused.xml".to_string(), unused_with_doctype.clone()),
+        ]));
+
+        for part in ["word/document.xml", "word/_rels/document.xml.rels"] {
+            assert!(
+                !report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
+                "{label}: duplicate root variants must withhold XML-DOCTYPE on {part} instead of downgrading to Warning: {:?}",
+                report.findings
+            );
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
+                "{label}: expected XML-DOCTYPE withholding coverage note for {part}: {:?}",
+                report.coverage_notes
+            );
+        }
+
+        // Control: non-main unreached XML part with both root bodies walked cleanly stays Warning/ByConstruction.
+        let f_unused = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/unused.xml"))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE Warning on word/unused.xml: {report:?}"));
+        assert_eq!(
+            (f_unused.severity, f_unused.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "{label}: non-main unused part should keep Warning/ByConstruction: {f_unused:?}"
+        );
+    }
+
+    // Single-root control: without duplicate root variants, word/document.xml and its .rels still grade Error/Observed.
+    let single = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), valid_root),
+        ("word/document.xml".to_string(), doc_with_doctype),
+        ("word/_rels/document.xml.rels".to_string(), doc_rels_with_doctype),
+    ]));
+    for part in ["word/document.xml", "word/_rels/document.xml.rels"] {
+        let f_single = single
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("single-root control: expected XML-DOCTYPE on {part}: {single:?}"));
+        assert_eq!((f_single.severity, f_single.evidence), (Severity::Error, Evidence::Observed), "{part}: {f_single:?}");
+    }
+}
