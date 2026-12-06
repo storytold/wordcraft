@@ -4743,3 +4743,43 @@ fn a_note_link_in_a_turned_text_box_turns_with_it() {
     assert!((got.0 - want.0).abs() < 0.5 && (got.1 - want.1).abs() < 0.5, "the link is over the turned mark at {want:?}: {got:?}");
     assert!((boxes[0].2 - boxes[0].0 - mark.h).abs() < 0.5, "turned a quarter, the mark is as wide as it was tall: {boxes:?} {mark:?}");
 }
+
+/// #9837 review: a note mark in a table in a turned text box, cut off by its cell (a row of exact
+/// height), isn't linked: the cell clips the box's lines before they are turned.
+#[test]
+fn a_note_mark_cut_off_by_a_cell_in_a_turned_text_box_is_not_linked() {
+    use wordcraft_doc::para::{Anchor, Float, NoteKind, ShapeKind, Wrap};
+    let mut d = Document::from_text("Body");
+    let note = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    let mut off = Paragraph::with_text("Off", CharProps::default());
+    off.insert_object(3, InlineObject::NoteRef { kind: NoteKind::Footnote, id: note, custom: String::new() }, &CharProps::default()).unwrap();
+    let mut t = Table::new(1, 1, 150.0);
+    t.rows[0].props.height = Some(20.0);
+    t.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::Exact;
+    t.rows[0].cells[0].blocks = vec![
+        para_block(Paragraph::with_text("Shown", CharProps::default())),
+        para_block(Paragraph::with_text("Cut", CharProps::default())),
+        para_block(off),
+    ];
+    let story = d.add_part(wordcraft_doc::PartKind::TextBox, vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())]);
+    let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 100.0, y: 300.0, rot: 90.0, ..Default::default() };
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 200.0,
+        h: 120.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float,
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    d.insert_object(&wordcraft_doc::Pos::body(0, 4), shape, &Default::default()).unwrap();
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let laid = lay.pages[0].items.iter().any(|it| matches!(it, Placed::Lines { para, .. } if !para.notes.is_empty()));
+    assert!(laid, "the mark's line is laid out (and cut off by its cell)");
+    let boxes = note_link_boxes(&d, &lay);
+    assert!(boxes.is_empty(), "the mark the cell cuts off isn't linked: {boxes:?}");
+}

@@ -241,7 +241,7 @@ pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect,
 /// `clip`), by story and the path of their content (table, row, cell): their area, and the
 /// order they come in (the first of two that hold a line clips it).
 /// Where the lines of a page are cut off as [`page_display`] draws them: a line in a clipped
-/// table cell (a row of exact height) only inside that cell, except in a turned text box.
+/// table cell (a row of exact height) only inside that cell, before a turned text box turns it.
 pub struct LineClips {
     clips: Clips,
     frames: Vec<(u32, Rect, Spin)>,
@@ -253,12 +253,9 @@ impl LineClips {
         LineClips { clips: clipped_cells(items), frames: text_frames(items) }
     }
 
-    /// The area the lines `it` are drawn in, when they are cut off.
+    /// The area the lines `it` are drawn in, when they are cut off, in the lines' own frame (before a turned text box turns them).
     pub fn of(&self, it: &Placed) -> Option<Rect> {
         let Placed::Lines { story, path, .. } = it else { return None };
-        if turned_frame(&self.frames, it).is_some() {
-            return None;
-        }
         cell_clip(&self.clips, *story, &path.0)
     }
 
