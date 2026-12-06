@@ -29,6 +29,7 @@ pub(crate) struct WindowUi {
     pub(crate) recipient_list_pending: bool,
     pub(crate) ribbon_dropped: bool,
     pub(crate) nav_search_focus: bool,
+    pub(crate) nav_query: String,
     pub(crate) escape_free: bool,
     pub(crate) status_counts: (u64, crate::StatusCounts),
     /// Per window, as each window shows its own layout: one shared list would be read again
@@ -83,6 +84,7 @@ impl WindowUi {
             recipient_list_pending: false,
             ribbon_dropped: false,
             nav_search_focus: false,
+            nav_query: String::new(),
             escape_free: false,
             status_counts: NOT_COUNTED,
             missing_fonts: Default::default(),
@@ -207,6 +209,7 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
             escape_free,
             status_counts,
             missing_fonts,
@@ -307,6 +310,7 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
             escape_free,
             status_counts,
             missing_fonts,
@@ -343,6 +347,7 @@ impl WordApp {
         // arriving one's, as production did with its app-wide drafts. Swapped with the canvas, the switch would park the
         // arriving window's state under the document that left.
         std::mem::swap(&mut canvas.comments, &mut w.canvas.comments);
+        std::mem::swap(&mut canvas.comment_draft_id, &mut w.canvas.comment_draft_id);
     }
 }
 

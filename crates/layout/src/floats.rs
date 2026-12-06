@@ -61,8 +61,8 @@ pub(crate) fn floating(o: &InlineObject) -> Option<(f32, f32, &Float)> {
 /// frame (table cells, text boxes, notes) positions relative to the page or margins fall back
 /// to the box itself.
 pub(crate) fn float_rect(frame: Option<PageFrame>, col: (f32, f32), y0: f32, w: f32, h: f32, float: &Float) -> Rect {
-    // Thinner than a point stays thin (a 0.25 pt rule, a flat line): Word keeps the size.
-    let (w, h) = (wordcraft_geom::finite(w).clamp(0.0, 4000.0), wordcraft_geom::finite(h).clamp(0.0, 4000.0));
+    // The size it is drawn at ([`drawn_size`]), a share of the page or a margin already applied.
+    let (w, h) = (wordcraft_geom::finite(w).clamp(0.0, MAX_SHARE), wordcraft_geom::finite(h).clamp(0.0, MAX_SHARE));
     // Each axis: the reference area's start and extent, in page coordinates. Across, as laid out
     // before an even page is mirrored (less the shift it then gets).
     let page_x = |f: &PageFrame| {
@@ -97,6 +97,70 @@ pub(crate) fn float_rect(frame: Option<PageFrame>, col: (f32, f32), y0: f32, w: 
     // line instead of being pushed up by half its height or more.
     let v_align = if frame.is_none() { None } else { float.v_align };
     Rect::new(align_in(hx, float.x, w, h_align), align_in(vy, float.y, h, v_align), w, h)
+}
+
+/// The size of an object `w` by `h` on the page `f`: a width or height given as a share of the page
+/// or a margin (`wp14:sizeRelH`, `wp14:sizeRelV`) is that share of it, any other its own. As
+/// measured in Word for Windows (#6770): the page's width or height, the text area's (the page less
+/// the margins), or the margin's own width, the left and right ones as they are on the page (swapped
+/// on an even page with mirror margins); on an odd page the inside margin across is the right one
+/// and the outside the left, swapped on an even page, and down both are the top margin on an odd
+/// page and the bottom one on an even page. A share of 0 leaves the object its own size, and a
+/// share past 100 % reaches past the page, past the 4000 pt an object's own size stops at too
+/// (Word for Windows: 600 % of an A4 page's margin height is 4185 pt), up to [`MAX_SHARE`].
+pub(crate) fn relative_size(f: &PageFrame, float: &Float, w: f32, h: f32) -> (f32, f32) {
+    let share = |len: Option<f32>| len.map(|l| wordcraft_geom::finite(l).clamp(0.0, MAX_SHARE));
+    let w = share(float.rel_w.and_then(|r| r.of(share_base(f, r.from, true)))).unwrap_or(w);
+    let h = share(float.rel_h.and_then(|r| r.of(share_base(f, r.from, false)))).unwrap_or(h);
+    (w, h)
+}
+
+/// What a share of `from` is a share of on the page `f`, across (`across`) or down: the page's
+/// width or height, the text area's, or a margin's, as [`relative_size`] describes.
+pub(crate) fn share_base(f: &PageFrame, from: wordcraft_doc::para::SizeFrom, across: bool) -> f32 {
+    use wordcraft_doc::para::SizeFrom;
+    let s = f.sect;
+    let even = f.even();
+    // The margins as they are on this page: swapped on an even page with mirror margins.
+    let (left, right, _) = f.sides();
+    let (top, bottom) = (s.margin_top.abs(), s.margin_bottom.abs());
+    let wide = |from: SizeFrom| match from {
+        SizeFrom::Page => s.page_w,
+        SizeFrom::Margin => s.text_width(),
+        SizeFrom::LeftMargin => left,
+        SizeFrom::RightMargin => right,
+        SizeFrom::InsideMargin if even => left,
+        SizeFrom::OutsideMargin if even => right,
+        SizeFrom::InsideMargin => right,
+        SizeFrom::OutsideMargin => left,
+        SizeFrom::TopMargin | SizeFrom::BottomMargin => s.page_w,
+    };
+    let tall = |from: SizeFrom| match from {
+        SizeFrom::Page => s.page_h,
+        SizeFrom::Margin => s.page_h - top - bottom,
+        SizeFrom::TopMargin => top,
+        SizeFrom::BottomMargin => bottom,
+        SizeFrom::InsideMargin | SizeFrom::OutsideMargin if even => bottom,
+        SizeFrom::InsideMargin | SizeFrom::OutsideMargin => top,
+        SizeFrom::LeftMargin | SizeFrom::RightMargin => s.page_h,
+    };
+    if across { wide(from) } else { tall(from) }
+}
+
+/// Longest side a share of the page or a margin gives an object ([`wordcraft_doc::para::MAX_SHARE_LEN`]).
+pub(crate) const MAX_SHARE: f32 = wordcraft_doc::para::MAX_SHARE_LEN;
+
+/// The size floating object `o`, `w` by `h` and placed as `float`, is drawn at on the page
+/// `frame` ([`float_rect`] places it at that size): its own, up to 4000 pt, or its share of the
+/// page or a margin ([`relative_size`]); then for a text box that resizes to fit its text, as tall
+/// as its text is at that width, its share of a height notwithstanding (Word for Windows: five
+/// lines 120.95 pt high where half the margin is 346.9 pt).
+pub(crate) fn drawn_size(ctx: &mut Ctx, frame: Option<&PageFrame>, o: &InlineObject, w: f32, h: f32, float: &Float) -> (f32, f32) {
+    // Thinner than a point stays thin (a 0.25 pt rule, a flat line): Word keeps the size.
+    let own = |v: f32| wordcraft_geom::finite(v).clamp(0.0, 4000.0);
+    let (w, h) = frame.map_or((own(w), own(h)), |f| relative_size(f, float, own(w), own(h)));
+    let fitted = ctx.float_height(o, w, h);
+    (w, if fitted == h { h } else { own(fitted) })
 }
 
 /// Where an object of `size` starts on one axis of `area` (start, extent): at `offset` from the
@@ -440,10 +504,10 @@ pub(crate) fn fitting(pl: &ParaLayout, l0: usize, top: f32, bottom: f32, (mut mo
 pub(crate) fn place_late(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, oi: usize, top: f32, late: &mut LateFloats) {
     let Some(o) = p.objects.get(oi) else { return };
     let Some((w, h, float)) = floating(o) else { return };
-    let h = ctx.float_height(o, w, h);
     let frame = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
+    let (w, h) = drawn_size(ctx, Some(&frame), o, w, h, float);
     let rect = float_rect(Some(frame), (pb.col_x(), pb.col_w()), top, w, h, float);
-    let outline = ctx.wrap_outline(o);
+    let outline = ctx.wrap_outline(o, (rect.w, rect.h));
     let area = wrap_area(rect, float, outline.as_deref().map(Vec::as_slice)).map(|a| {
         let bounds = a.0;
         pb.excl.push(a);
@@ -530,10 +594,10 @@ fn anchor_floats_but(
                 ctx.floats_above.remove(&(block, oi));
                 continue;
             }
-            let h = ctx.float_height(o, w, h);
+            let (w, h) = drawn_size(ctx, Some(&frame), o, w, h, float);
             // Positions relative to the paragraph start above its space before (Word for Windows).
             let mut r = float_rect(Some(frame), (col_x, width), y0 - before, w, h, float);
-            let outline = ctx.wrap_outline(o);
+            let outline = ctx.wrap_outline(o, (r.w, r.h));
             let outline = outline.as_deref().map(Vec::as_slice);
             let mut area = wrap_area(r, float, outline);
             if pb.settle && text_before {
@@ -836,7 +900,7 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
                 match floats.get(&oi) {
                     Some(placed) => (placed.rect, placed.pushed_origin.unwrap_or(at.para_y)),
                     None => {
-                        let h = ctx.float_height(obj, w, h);
+                        let (w, h) = drawn_size(ctx, at.page.as_ref(), obj, w, h, float);
                         (float_rect(at.page, at.col, at.para_y, w, h, float), at.para_y)
                     }
                 }
