@@ -16,10 +16,10 @@ mod layout;
 mod select;
 mod structure;
 
-pub(super) use cells::grid_cols;
 pub use cells::selected_cells;
 use cells::{cell, with_cells, with_table};
 pub(crate) use cells::{cell_text, row_ends};
+pub(super) use cells::{grid_cols, in_one_table, shade_cells};
 pub(super) use clear::clear_range_cells;
 pub(crate) use clear::{backspace_cells, clear_cells};
 use clear::{cell_prefix, guard_delete, text_spans};
@@ -93,7 +93,7 @@ pub fn specs() -> Vec<CommandSpec> {
         )),
         t(CommandSpec::new("table.shading", "Shading", "Table Design › Table Styles", |s, v| {
             let c = p::str(v, "color").and_then(Rgb::parse);
-            with_cells(s, |cl| cl.props.shading = c)
+            shade_cells(s, c)
         })
         .params(r#"{"color": "RRGGBB" | null}"#)),
         t(CommandSpec::new("table.borders", "Borders", "Table Design › Borders", borders)
