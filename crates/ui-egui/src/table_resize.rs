@@ -50,6 +50,11 @@ pub(crate) struct ResizeDrag {
 }
 
 impl ResizeDrag {
+    /// Started on a ruler marker.
+    pub(crate) fn on_ruler(&self) -> bool {
+        self.ruler
+    }
+
     /// Who makes up a column border's move, by the keys held: Ctrl the columns on the
     /// right; Shift nobody on the page but the neighbour on a ruler marker, which works the other
     /// way round; else the neighbour on the page and nobody on the ruler. The one place the key rule lives.
@@ -78,21 +83,85 @@ impl ResizeDrag {
         }
     }
 
-    /// Where grid line `line` (the table's left edge is 0) stands on the page while a ruler drag of a column border is
-    /// in progress, with the keys `mods` held; `None` when no such drag runs. The ruler's markers follow it: the
-    /// framework ruler draws each marker where the app says its border is.
-    pub(crate) fn ruler_line_x(&self, mods: Mods, line: usize) -> Option<f32> {
-        if !self.ruler || !matches!(self.target.edge, Edge::Column(_)) {
-            return None;
-        }
-        let plan = self.plan(mods);
-        Some(self.target.planned_x(&plan, plan.cells.first().map(|(r, _)| *r), line))
-    }
-
     /// Whether the pointer has moved from where it went down.
     fn moved(&self) -> bool {
         (self.to.0 - self.from.0).abs() >= 0.5 || (self.to.1 - self.from.1).abs() >= 0.5
     }
+}
+
+fn caret_drag(app: &WordApp, page: usize) -> Option<&ResizeDrag> {
+    let caret = app.session.sel.focus.path.cell().map(|(tp, _, _)| tp);
+    app.canvas
+        .table_resize
+        .as_ref()
+        .filter(|d| d.page == page && d.target.story == app.session.sel.focus.story && caret.as_ref() == Some(&d.target.table))
+}
+
+/// Whether the rulers show the caret's table's column widths: Alt is held while one of its
+/// column borders (or its left edge) is dragged on `page`, as in Word.
+pub(crate) fn measuring(app: &WordApp, ctx: &egui::Context, page: usize) -> bool {
+    ctx.input(|i| i.modifiers.alt) && caret_drag(app, page).is_some_and(|d| matches!(d.target.edge, Edge::Column(_)))
+}
+
+/// The visible borders of the caret row, in page order, with their drawn grid-line numbers.
+pub(crate) struct RulerRow {
+    row: usize,
+    pub(crate) borders: Vec<(usize, f32)>,
+    pub(crate) y: f32,
+}
+
+impl RulerRow {
+    /// The same borders with the active column drag's preview applied.
+    pub(crate) fn positions(&self, app: &WordApp, page: usize, mods: Mods) -> Vec<f32> {
+        let preview = caret_drag(app, page).filter(|d| matches!(d.target.edge, Edge::Column(_))).map(|d| (d, d.plan(mods)));
+        self.borders
+            .iter()
+            .map(|&(line, x)| match &preview {
+                Some((drag, plan)) if line < drag.target.cols.len() => drag.target.planned_x(plan, Some(self.row), line),
+                _ => x,
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn ruler_row(app: &WordApp, layout: &DocLayout, page: usize) -> Option<RulerRow> {
+    let focus = &app.session.sel.focus;
+    let (path, row, _) = focus.path.cell()?;
+    let table = app.session.doc.table(focus.story, &path)?;
+    let page = layout.pages.get(page)?;
+    let model_row = table.rows.get(row)?;
+    // Index by model cell so a page can draw only part of the row or draw cells out of order.
+    let mut grid_spans = Vec::with_capacity(model_row.cells.len());
+    let mut start = model_row.first_grid();
+    for cell in &model_row.cells {
+        let end = start.saturating_add(cell.span());
+        grid_spans.push((start, end));
+        start = end;
+    }
+    let rtl_columns = table.props.bidi_visual.then(|| table.cols());
+    let mut drawn = Vec::new();
+    for item in &page.items {
+        let wordcraft_layout::Placed::Cell { rect, table: drawn_table, row: r, cell, story, .. } = item else { continue };
+        if *story != focus.story || *drawn_table != path || *r != row {
+            continue;
+        }
+        let Some(&(start, end)) = grid_spans.get(*cell) else { continue };
+        let (left, right) = rtl_columns.map_or((start, end), |n| (n.saturating_sub(end), n.saturating_sub(start)));
+        drawn.push((*rect, left, right));
+    }
+    drawn.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    let &(first, left, _) = drawn.first()?;
+    let borders = std::iter::once((left, first.x)).chain(drawn.iter().map(|(rect, _, right)| (*right, rect.right()))).collect();
+    Some(RulerRow { row, borders, y: first.y + first.h / 2.0 })
+}
+
+/// The column widths of the caret table row during an Alt drag.
+pub(crate) fn widths(app: &WordApp, ctx: &egui::Context, layout: &DocLayout, page: usize) -> Vec<(f32, f32)> {
+    if !measuring(app, ctx, page) {
+        return Vec::new();
+    }
+    let Some(row) = ruler_row(app, layout, page) else { return Vec::new() };
+    row.positions(app, page, mods_now(ctx)).windows(2).map(|w| ((w[0] + w[1]) / 2.0, w[1] - w[0])).collect()
 }
 
 /// Page y of the bottom of `tg`'s row `row` with `plan` applied (rows above it that change move

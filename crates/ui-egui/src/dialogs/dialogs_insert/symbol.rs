@@ -3,23 +3,25 @@ use std::sync::Arc;
 use craft::behavior::{ColumnWidth, Selection, SelectionChange, keyed};
 use craft::font_manager::Catalog;
 use craft::font_manager::picker::FontPickerSettings;
-use craft::ui::contract::{Bind, CollectionEvent, ColumnKey, ColumnSpec, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::theme::Mode;
+use craft::ui::contract::{Bind, CollectionEvent, ColumnKey, ColumnSpec, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Kbd, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::Stack;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ListRow, ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{FormCx, FormDialog};
 use craft::ui::primitives::ContentPainterCx;
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
 use craft::ui::table::Table;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
+use craft::ui::text::TextField;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{select_index, settled, text_field, word};
+use super::{select_index, settled, word};
 use crate::WordApp;
 use crate::dialogs::host::{DialogHooks, Settle, open_with};
 use crate::widgets::font_box::font_picker;
@@ -29,12 +31,17 @@ use crate::widgets::font_box::font_picker;
 
 /// A symbol inserted from the Symbol dialog, kept for its Recently used row and the ribbon's
 /// Symbol gallery (`font` empty = the text's own font).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RecentSymbol {
     pub ch: String,
     pub font: String,
 }
+
+/// Characters per row of the Symbols map (Word's grid is 16 wide).
+const GRID_COLUMNS: usize = 16;
+/// Rows of the Symbols map shown before it scrolls.
+const GRID_ROWS: u16 = 8;
 
 /// How many recent symbols are kept.
 pub const RECENT_SYMBOLS: usize = 20;
@@ -546,7 +553,7 @@ fn special_table(ui: &mut Ui, form: &mut SymbolForm) -> bool {
     let columns = vec![
         ColumnSpec::new(glyph.clone(), Label::Empty, ColumnWidth::fill(0.5)),
         ColumnSpec::new(name.clone(), word("Special Characters"), ColumnWidth::fill(2.0)),
-        ColumnSpec::new(keys.clone(), word("Shortcut key:"), ColumnWidth::fill(1.0)),
+        ColumnSpec::new(keys.clone(), word("Shortcut key:"), ColumnWidth::Content),
     ];
     let positions: Vec<usize> = (0..SPECIAL.len()).collect();
     let source = keyed(&positions, |at: &usize| *at);
@@ -614,14 +621,20 @@ fn symbol_page(ui: &mut Ui, form: &mut SymbolForm, catalog: Option<&Arc<Catalog>
     {
         form.jump_to(name);
     }
-    let dark = ui.visuals().dark_mode;
-    let activated = glyph_grid(ui, form, dark);
-    recent_row(ui, form, dark);
+    // The theme's mode, not egui's `dark_mode`, which the craft theme does not drive (light tiles in the light theme, #8021).
+    let dark = Env::of(ui).view().mode() == Mode::Dark;
+    let activated = glyph_grid(ui, form, dark) | recent_row(ui, form, dark);
     if let Some(c) = form.selected {
         Text::new(Label::from(format!("U+{:04X}", c as u32))).show(ui);
     }
     let before = form.code.clone();
-    text_field(ui, "symbol_code", &word("Character code:"), &mut form.code);
+    let label = word("Character code:");
+    Field::new(label.clone()).id_salt("symbol_code").show(ui, |ui, _| {
+        Row::new().show(ui, |ui, _| {
+            TextField::new(label.clone(), Bind::bound(&mut form.code)).show(ui);
+            Text::new(word("from Unicode (hex)")).show(ui);
+        });
+    });
     if form.code != before {
         let code = form.code.clone();
         form.select_code(&code);
@@ -629,43 +642,56 @@ fn symbol_page(ui: &mut Ui, form: &mut SymbolForm, catalog: Option<&Arc<Catalog>
     activated
 }
 
-/// The recently inserted symbols as one row of glyphs, each in its own font; a click picks one.
-fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) {
+/// The recently inserted symbols as one row of glyphs, each in its own font; a click picks one,
+/// and whether one was activated.
+fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
+    // The heading shows while the row is empty too, as Word does; with symbols it labels the row.
     if form.recent.is_empty() {
-        return;
+        Text::new(word("Recently used symbols:")).show(ui);
+        return false;
     }
-    let positions: Vec<usize> = (0..form.recent.len()).collect();
-    let source = keyed(&positions, |at: &usize| *at);
-    let events = {
-        let recent = &form.recent;
-        TileGrid::new(word("Recently used symbols:"))
+    let mut events = Vec::new();
+    Field::new(word("Recently used symbols:")).show(ui, |ui, _| {
+        let source = keyed(&form.recent, |r: &RecentSymbol| r.clone());
+        events = TileGrid::new(word("Recently used symbols:"))
             .thumb_size(ThumbSize::Medium)
             .select(SelectMode::Single)
             .caption(CaptionPlace::None)
             .card_columns(RECENT_SYMBOLS)
             .natural_height(true)
             .selection(Bind::given(Selection::default()))
-            .show_items(ui, &source, &mut |at, _| {
-                let r = recent.get(*at).cloned().unwrap_or_default();
+            .show_items(ui, &source, &mut |r, _| {
                 let ch = r.ch.chars().next().unwrap_or(' ');
-                let font = r.font;
-                Tile::new(r.ch).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark))
+                let font = r.font.clone();
+                Tile::new(r.ch.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark))
             })
             .response
-            .events
-    };
+            .events;
+    });
+    let (mut picked, mut activated) = (None, false);
     for event in events {
-        if let CollectionEvent::Selection { change: SelectionChange::Set(rows), .. } = event
-            && let Some(r) = rows.last().and_then(|i| form.recent.get(*i)).cloned()
-            && let Some(c) = r.ch.chars().next()
-        {
-            form.font = r.font;
-            form.selected = Some(c);
-            form.load();
-            form.sync_code();
-            form.reveal = form.index_of(c);
+        match event {
+            CollectionEvent::Selection { change: SelectionChange::Set(rows), .. } => picked = rows.last().cloned().or(picked),
+            CollectionEvent::Activate(row) => {
+                picked = Some(row);
+                activated = true;
+            }
+            _ => {}
         }
     }
+    if let Some(r) = picked
+        && let Some(c) = r.ch.chars().next()
+    {
+        form.font = r.font;
+        form.selected = Some(c);
+        form.load();
+        // `load()` falls back to the font's first glyph if `c` is absent; keep `c` so selecting
+        // or activating a cross-font recent entry inserts the clicked symbol, not a fallback.
+        form.selected = Some(c);
+        form.sync_code();
+        form.reveal = form.index_of(c);
+    }
+    activated
 }
 
 /// The characters of the shown font as a single-selection grid, each painted in the font; whether
@@ -685,7 +711,8 @@ fn glyph_grid(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
         let mut grid = TileGrid::new(word("Symbols"))
             .thumb_size(ThumbSize::Medium)
             .select(SelectMode::Single)
-            .max_rows(8)
+            .max_rows(GRID_ROWS)
+            .card_columns(GRID_COLUMNS)
             .caption(CaptionPlace::None)
             .selection(Bind::bound(&mut selection));
         if let Some(at) = reveal {

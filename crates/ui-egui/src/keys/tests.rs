@@ -349,6 +349,63 @@ fn an_unrelated_keys_modifiers_do_not_steer_a_later_paste() {
     }
 }
 
+/// #5616: the browser paste event after a formatting paste is dropped before an open equation
+/// can type it (while the same paste without Mod+Shift+V first reaches the equation).
+#[test]
+fn the_ignored_paste_event_never_reaches_an_open_equation() {
+    // Control: without Mod+Shift+V first, the paste reaches the open equation.
+    let mut control = app_harness(copied_bold_app());
+    control.state_mut().canvas.paste_event_follows_chord = true;
+    offer(&control, vec![ClipItem::Text("zzz".into())]);
+    run(&mut control, "insert.equation", json!({"linear": "abc"}));
+    mods_frame(&mut control, mod_held(), vec![egui::Event::Paste("zzz".into())]);
+    assert_eq!(linear(&mut control), "abczzz", "control: Paste reaches an open equation without Mod+Shift+V first");
+
+    // Same-frame and delayed browser paste after Mod+Shift+V (Paste Formatting) are both ignored.
+    for same_frame in [false, true] {
+        let mut h = app_harness(copied_bold_app());
+        h.state_mut().canvas.paste_event_follows_chord = true;
+        offer(&h, vec![ClipItem::Text("zzz".into())]);
+        run(&mut h, "insert.equation", json!({"linear": "abc"}));
+        let chord = Modifiers { shift: true, ..mod_held() };
+        let before = h.state().session.math.clone();
+        assert!(before.is_some());
+        if same_frame {
+            batch_frame(&mut h, vec![key_event(Key::V, true, chord), egui::Event::Paste("zzz".into())]);
+            crate::test_harness::frame(&mut h);
+        } else {
+            mods_frame(&mut h, chord, vec![key_event(Key::V, true, chord)]);
+            mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+            mods_frame(&mut h, mod_held(), vec![egui::Event::Paste("zzz".into())]);
+        }
+        assert_eq!(h.state().session.math, before, "same_frame={same_frame}: Paste Formatting keeps the equation open");
+        assert_eq!(linear(&mut h), "abc", "same_frame={same_frame}: the ignored paste typed nothing into the equation");
+        assert_eq!(body(h.state()), "source abc", "same_frame={same_frame}: the ignored paste did not paste into the body");
+    }
+}
+
+/// #5616: Mod+V with `ControlLeft` released before `V` still pastes HTML formatting, and a
+/// subsequent plain `V` does not paste the new clipboard offer (passing the text event through
+/// instead; extends `mod_v_released_mod_first_pastes_the_clipboard_picture` to HTML bold paste).
+#[test]
+fn mod_v_released_mod_first_pastes_html_and_later_v_does_not_paste() {
+    let ctrl = mod_held();
+    let mut h = alt_frame_app();
+    run(&mut h, "text.insert", json!({"text": "x"}));
+    run(&mut h, "select.all", json!({}));
+    offer(&h, bold_flavours("external"));
+    mods_frame(&mut h, ctrl, vec![key_event(Key::ControlLeft, true, ctrl), key_event(Key::V, true, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "external");
+    assert!(is_bold(&mut h), "Mod+V keeps HTML formatting even when Mod is released before V");
+
+    offer(&h, bold_flavours("again"));
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, true, Modifiers::NONE), egui::Event::Text("v".into())]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "externalv", "plain V after Mod+V release does not paste \"again\" (text event passes through)");
+}
+
 /// Paste Formatting on a chord the user bound pastes the copied formatting once.
 #[test]
 fn paste_formatting_on_another_key_pastes_the_copied_formatting() {
@@ -360,6 +417,41 @@ fn paste_formatting_on_another_key_pastes_the_copied_formatting() {
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::P, false, Modifiers::NONE)]);
     assert_eq!(body(h.state()), "source target", "the text stays");
     assert!(is_bold(&mut h), "the formatting was pasted onto the selection");
+}
+
+/// F4 bound alongside Mod+Shift+V neither falls back to plain-text paste nor arms browser paste
+/// suppression when its modifiers are released.
+#[test]
+fn paste_formatting_on_f4_alongside_mod_shift_v_leaves_later_paste_alone() {
+    let mut app = copied_bold_app();
+    app.session.keymap_mut().insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "F4".to_string()]);
+    let mut h = app_harness(app);
+    h.state_mut().canvas.paste_event_follows_chord = true;
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F4, true, Modifiers::NONE)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F4, false, Modifiers::NONE)]);
+    assert!(is_bold(&mut h), "F4 pasted formatting");
+    assert!(!h.state().canvas.ignore_next_paste, "F4 does not arm browser paste suppression even while Mod+Shift+V is bound");
+    offer(&h, vec![ClipItem::Text("!".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("!".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source !", "a standalone paste right after F4 is not swallowed");
+}
+
+/// A delayed browser paste followed immediately by typing in the same frame after Mod+Shift+V
+/// still suppresses the paired paste before typing runs.
+#[test]
+fn delayed_ignored_paste_followed_by_typing_in_same_frame_drops_only_paste() {
+    let mut h = app_harness(copied_bold_app());
+    h.state_mut().canvas.paste_event_follows_chord = true;
+    offer(&h, vec![ClipItem::Text("zzz".into())]);
+    let chord = Modifiers { shift: true, ..mod_held() };
+    mods_frame(&mut h, chord, vec![key_event(Key::V, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert!(h.state().canvas.ignore_next_paste);
+
+    batch_frame(&mut h, vec![egui::Event::Paste("zzz".into()), key_event(Key::A, true, Modifiers::NONE), egui::Event::Text("a".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source a", "paired paste dropped, subsequent typing kept");
 }
 
 /// A press or release of `key` with `modifiers`.
@@ -382,19 +474,33 @@ fn mod_v_released_mod_first_pastes_the_clipboard_picture() {
     assert_eq!(body(h.state()), "external");
     assert!(is_bold(&mut h), "Mod+V keeps the HTML's formatting");
 
-    let mut h = picture_app();
+    let mut h = alt_frame_app();
+    let before = h.state().session.doc.clone();
+    let url = "https://example.test/picture.png";
+    offer(
+        &h,
+        vec![
+            ClipItem::Image(std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied([4, 4], &[200u8; 4 * 4 * 4]))),
+            ClipItem::Html(format!(r#"<img src="{url}">"#).into()),
+            ClipItem::Text(url.into()),
+        ],
+    );
     mods_frame(&mut h, ctrl, vec![key_event(Key::ControlLeft, true, ctrl), key_event(Key::V, true, ctrl)]);
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
     assert_eq!(pictures(h.state_mut()), 1);
+    run(&mut h, "edit.undo", json!({}));
+    assert!(before.same_content(&h.state().session.doc), "one Undo restores the document before paste");
+    assert_eq!(pictures(h.state_mut()), 0);
     // A plain V afterwards is not a paste.
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, true, Modifiers::NONE)]);
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
-    assert_eq!(pictures(h.state_mut()), 1);
+    assert_eq!(pictures(h.state_mut()), 0);
 }
 
-/// #5859: Mod+V admits a rich-only clipboard (HTML or RTF with no plain-text or picture flavor)
-/// and still routes an image+HTML clipboard with no plain-text flavor to picture paste.
+/// #5859: Mod+V admits a rich-only clipboard (HTML or RTF with no plain-text or picture flavor).
+/// With no plain text, a single-image HTML offer pastes its bitmap, while a formatted selection
+/// offered beside a bitmap keeps its formatting.
 #[test]
 fn mod_v_pastes_rich_only_clipboard_and_preserves_picture_routing() {
     let ctrl = mod_held();
@@ -413,18 +519,23 @@ fn mod_v_pastes_rich_only_clipboard_and_preserves_picture_routing() {
     assert_eq!(body(h.state()), "rtf-only", "Mod+V pastes RTF-only clipboard");
     assert!(is_bold(&mut h), "RTF-only paste keeps formatting");
 
+    let image = || ClipItem::Image(std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied([4, 4], &[200u8; 4 * 4 * 4])));
+    let img = r#"<img src="https://example.test/picture.png">"#;
+
     let mut h = alt_frame_app();
-    offer(
-        &h,
-        vec![
-            ClipItem::Image(std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied([4, 4], &[200u8; 4 * 4 * 4]))),
-            ClipItem::Html("<p><b>fallback</b></p>".into()),
-        ],
-    );
+    offer(&h, vec![image(), ClipItem::Html(img.into())]);
     mods_frame(&mut h, ctrl, vec![key_event(Key::V, true, ctrl)]);
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
-    assert_eq!(pictures(h.state_mut()), 1, "image+HTML with no plain text routes to picture paste");
+    assert_eq!(pictures(h.state_mut()), 1, "a single-image HTML offer with no plain text pastes its bitmap");
     assert_eq!(body(h.state()), "", "picture paste does not fall back to HTML text");
+
+    let mut h = alt_frame_app();
+    offer(&h, vec![image(), ClipItem::Html(format!("<p><b>fallback</b>{img}</p>").into())]);
+    mods_frame(&mut h, ctrl, vec![key_event(Key::V, true, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(pictures(h.state_mut()), 0, "a formatted selection with no plain text is not replaced by its bitmap");
+    assert_eq!(body(h.state()), "fallback");
+    assert!(is_bold(&mut h), "the formatted selection keeps its bold");
 
     let dir = std::env::temp_dir().join(format!("wc-mod-v-uri-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
