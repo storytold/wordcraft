@@ -5462,6 +5462,38 @@ fn an_empty_first_line_over_a_selection_is_not_expanded() {
     assert_eq!(s.doc.paragraph_count(), 9_803, "the paragraphs the request made");
 }
 
+/// A selection that spans paragraphs keeps the text before it, which the first line joins:
+/// the first Enter ends that paragraph, so what it expands is the text before the selection
+/// plus the first line, not the first line alone.
+#[test]
+fn a_selection_across_paragraphs_keeps_its_prefix() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "x\rsecond", "raw": true}));
+    // From the end of the first paragraph to the end of the second.
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 1}, "focus": {"block": 1, "off": 6}}));
+    // The prefix "x" keeps the joined paragraph from being a formula, so the first Enter
+    // is a plain break: 1 + 49 x 200 + 99 = 9,899 paragraphs, under the cap.
+    let text = format!("{}\n{}{}", "=rand(200,1)", "=rand(200,1)\n".repeat(49), "x\n".repeat(99));
+    run(&mut s, "text.insert", json!({"text": text, "paragraphs": true, "raw": true}));
+    assert_eq!(s.doc.paragraph_count(), 9_901, "the paragraphs the request made");
+}
+
+/// A table-line Enter leaves the emptied paragraph after the table, so it makes a paragraph
+/// per cell and keeps the one the line was typed in: as many paragraphs as the line has
+/// columns.
+#[test]
+fn a_table_line_enter_makes_a_paragraph_per_column() {
+    use crate::CmdError;
+    let mut s = s();
+    // A three-column line and plain lines after it: 3 + 9,998 = 10,001 paragraphs.
+    let text = format!("{}\n{}", "+---+---+---+", "x\n".repeat(9_998)) + "x";
+    match s.run("text.insert", &json!({"text": text, "paragraphs": true, "raw": true})) {
+        Err(CmdError::Params(m)) => assert!(m.contains("would make 10001 paragraphs"), "{m}"),
+        r => panic!("not refused: {r:?}"),
+    }
+    assert_eq!(s.doc.paragraph_count(), 1, "nothing typed");
+}
+
 /// The one-line control exemption holds only for a selection wholly inside it: a selection
 /// that reaches out of the control leaves the caret outside it when it is deleted, where
 /// the breaks are honored, so the limit applies there too.

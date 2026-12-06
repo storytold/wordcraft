@@ -153,9 +153,9 @@ fn paragraphs_of_enter(s: &Session) -> usize {
         return paragraphs;
     }
     if let Some(cols) = super::autoformat::table_line(s, &s.sel.focus) {
-        // The line's paragraph becomes a table of one row: a paragraph per cell, less the
-        // paragraph it replaces.
-        return cols.len().saturating_sub(1);
+        // The line's paragraph becomes a table of one row and stays emptied after it: a
+        // paragraph per cell, and the paragraph the line was typed in.
+        return cols.len();
     }
     1
 }
@@ -194,18 +194,25 @@ fn paragraphs_made(s: &Session, lines: &[&str]) -> usize {
 /// `None` when the first line does not leave the caret at the end of that paragraph, which
 /// is where a formula has to be for Enter to expand it.
 fn first_paragraph_text(s: &Session, first: &str) -> Option<String> {
-    let para = s.doc.para_at(&s.sel.focus)?;
-    let text = para.text.as_str();
-    let path = &s.sel.focus.path;
     let (a, b) = s.sel.ordered();
-    // The caret ends where the first line ends: at the paragraph's end only when the
-    // selection ended there.
-    if &b.path != path || b.off != text.len() {
+    // The text goes in where the selection was: at its start, and the paragraphs the
+    // selection spans are joined into one. Across two cells the deletion takes the cells
+    // out instead of joining two paragraphs, so nothing is predicted there.
+    let parent = |p: &wordcraft_doc::Path| p.0.len().saturating_sub(1);
+    let (a_parent, b_parent) = (parent(&a.path), parent(&b.path));
+    if a_parent != b_parent || a.path.0[..a_parent] != b.path.0[..b_parent] {
         return None;
     }
-    let start = if &a.path == path { a.off.min(text.len()) } else { 0 };
-    let mut out = String::with_capacity(text.len() + first.len());
-    out.push_str(text.get(..start)?);
+    // The caret ends where the first line ends: at the end of the paragraph the selection
+    // ended in, which is where a formula has to be for Enter to expand it.
+    if b.off != s.doc.para_at(&b)?.text.len() {
+        return None;
+    }
+    // What stays before the first line is the text before the selection: in the paragraph
+    // the selection started in, which the deletion joins to the one it ended in.
+    let prefix = s.doc.para_at(&a)?.text.get(..a.off)?;
+    let mut out = String::with_capacity(prefix.len() + first.len());
+    out.push_str(prefix);
     out.push_str(first);
     Some(out)
 }
