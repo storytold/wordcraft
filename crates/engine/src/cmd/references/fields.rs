@@ -372,7 +372,7 @@ pub(crate) fn page_text(number: u32, fmt: NumFormat) -> String {
 /// "1" when no page holds it.
 pub(crate) fn page_label(s: &mut Session, pos: &Pos) -> String {
     let formats = page_formats(s);
-    let l = s.layout();
+    let l = s.page_layout();
     page_at(&l, &formats, pos).map_or_else(|| "1".into(), |(_, n, fmt)| page_text(n, fmt))
 }
 
@@ -400,7 +400,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     let marks = s.doc.bookmarks();
     for (name, pos) in marks {
         let pos = bookmark_page_pos(&s.doc, &name, pos);
-        let l = s.layout();
+        let l = s.page_layout();
         let page_info = page_at(&l, &formats, &pos).map_or((1, NumFormat::Decimal), |(_, n, fmt)| (n, fmt));
         pages.entry(name).or_insert(page_info);
     }
