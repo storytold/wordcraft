@@ -251,6 +251,21 @@ fn read_mode_pages_fit_the_reading_area() {
     }
 }
 
+/// Read Mode › Layout › Pages in a window too small to leave room for the gap shows the pages as small as the page
+/// view goes, not at full size.
+#[test]
+fn read_mode_pages_in_a_window_smaller_than_the_gap_take_the_smallest_zoom() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello WordCraft")), Default::default());
+    a.run("view.readMode", json!({})).unwrap();
+    a.run("view.readLayout", json!({"value": "pages"})).unwrap();
+    let layout = a.session.layout();
+    let gap = 16.0;
+    for size in [egui::vec2(20.0, 10.0), egui::vec2(30.0, 400.0), egui::vec2(0.0, 0.0)] {
+        let zoom = pages_zoom(&layout, Rect::from_min_size(pos2(0.0, 0.0), size), gap);
+        assert_eq!(zoom, 0.1, "{size:?}");
+    }
+}
+
 /// Read Mode shows the pages as they print: their headers and footers aren't faded, as they are
 /// while the body is being edited in Print Layout.
 #[test]

@@ -738,12 +738,17 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
 }
 
 /// The zoom that fits every printed page in Read Mode's `area` (#7634): the tallest page's whole height, and the widest
-/// page's width with a gap on each side.
+/// page's width with a gap on each side. It goes no lower than the page view's smallest zoom, 10%, so a window too small
+/// to leave room for the gap shows the pages that small, never at full size; 100% is for a layout without a page size,
+/// or an area that has no size.
 fn pages_zoom(layout: &DocLayout, area: Rect, gap: f32) -> f32 {
     let (w, h) = layout.pages.iter().fold((0.0_f32, 0.0_f32), |(w, h), p| (w.max(p.w), h.max(p.h)));
     let per_point = ReadingView::screen_scale(1.0);
+    if !(w > 0.0 && h > 0.0) {
+        return 1.0;
+    }
     let fit = ((area.height() - gap) / (h * per_point)).min((area.width() - 2.0 * gap) / (w * per_point));
-    if fit.is_finite() && fit > 0.0 { fit } else { 1.0 }
+    if fit.is_finite() { fit.max(0.1) } else { 1.0 }
 }
 
 /// Render the document canvas for the current frame: the pages (or Read Mode's columns) and everything over them.
