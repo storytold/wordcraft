@@ -2016,3 +2016,96 @@ fn compare_ruby_text_side_repeated_spaces_collapse_and_options_match_base_owners
         assert_eq!(tracked_runs(&doc), want_tracked, "{tag}: case-only diff must not track");
     }
 }
+
+/// #8049 CodeRabbit 4817797824: with `formatting: false`, Ruby guide formatting properties
+/// (`props`, `align`, `size`, `raise`, `base_size`, `lang`) are excluded from the comparison key so
+/// formatting-only differences do not emit a deleted+inserted Ruby guide, while the revised guide's
+/// formatting is kept in output and base/reading edits are still tracked.
+#[test]
+fn compare_ruby_guide_formatting_honors_formatting_false() {
+    // 1. Same-text paragraph, bold-only guide change with formatting=false: zero changes, revised bold kept.
+    let (r_same, doc_same) = compare_ruby_docs(
+        "ruby-fmt-false-same-bold",
+        ruby_para(ruby_with_text("漢字", "かんじ", false)),
+        ruby_para(ruby_with_text("漢字", "かんじ", true)),
+        json!({"formatting": false}),
+    );
+    assert_eq!(r_same["changes"], 0, "formatting=false must ignore Ruby guide bold-only change: {r_same}");
+    let p_same = doc_same.body[0].as_para().unwrap();
+    assert_eq!(p_same.objects.len(), 1, "unchanged Ruby must not be split into del+ins");
+    assert_eq!(p_same.objects[0], ruby_with_text("漢字", "かんじ", true), "revised guide formatting must be kept");
+
+    // 2. Same-text paragraph, Ruby layout/presentation properties (align, size, raise, base_size, lang) with formatting=false.
+    let orig_layout = InlineObject::Ruby {
+        base: "漢字".into(),
+        ruby: "かんじ".into(),
+        align: RubyAlign::Center,
+        size: 6.0,
+        raise: 11.0,
+        base_size: 11.0,
+        lang: "ja-JP".into(),
+        props: Box::new(CharProps::default()),
+    };
+    let rev_layout = InlineObject::Ruby {
+        base: "漢字".into(),
+        ruby: "かんじ".into(),
+        align: RubyAlign::DistributeSpace,
+        size: 8.0,
+        raise: 13.0,
+        base_size: 12.0,
+        lang: "zh-CN".into(),
+        props: Box::new(CharProps { bold: Some(true), ..CharProps::default() }),
+    };
+    let (r_layout, doc_layout) =
+        compare_ruby_docs("ruby-fmt-false-layout", ruby_para(orig_layout), ruby_para(rev_layout.clone()), json!({"formatting": false}));
+    assert_eq!(r_layout["changes"], 0, "formatting=false must ignore Ruby guide layout/lang/props changes: {r_layout}");
+    let p_layout = doc_layout.body[0].as_para().unwrap();
+    assert_eq!(p_layout.objects.len(), 1);
+    assert_eq!(p_layout.objects[0], rev_layout, "revised guide presentation must be kept");
+
+    // 3. word_diff path: surrounding text changed + guide bold changed with formatting=false.
+    let (_, doc_wd) = compare_ruby_docs(
+        "ruby-fmt-false-word-diff",
+        para_with_surrounding_text_and_ruby("old ", ruby_with_text("漢字", "かんじ", false), ""),
+        para_with_surrounding_text_and_ruby("new ", ruby_with_text("漢字", "かんじ", true), ""),
+        json!({"formatting": false}),
+    );
+    let p_wd = doc_wd.body[0].as_para().unwrap();
+    assert_eq!(p_wd.objects.len(), 1, "word_diff with formatting=false must keep Ruby matched as Op::Same");
+    assert_eq!(p_wd.objects[0], ruby_with_text("漢字", "かんじ", true), "revised guide bold must be preserved");
+    let wd_tracked: Vec<(String, bool, bool)> = p_wd
+        .run_ranges()
+        .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+        .map(|(rng, c)| (p_wd.text[rng].to_string(), c.ins.is_some(), c.del.is_some()))
+        .collect();
+    assert_eq!(wd_tracked, vec![("old ".to_string(), false, true), ("new ".to_string(), true, false)]);
+
+    // 4. Controls with formatting=false: base and reading changes still track as del+ins.
+    let (r_base, doc_base) = compare_ruby_docs(
+        "ruby-fmt-false-base-diff",
+        ruby_para(ruby_with_text("漢字", "かんじ", false)),
+        ruby_para(ruby_with_text("文字", "かんじ", true)),
+        json!({"formatting": false}),
+    );
+    assert!(r_base["changes"].as_u64().unwrap_or(0) >= 1, "base change must still report with formatting=false");
+    assert_eq!(doc_base.body[0].as_para().unwrap().objects.len(), 2);
+
+    let (r_rt, doc_rt) = compare_ruby_docs(
+        "ruby-fmt-false-reading-diff",
+        ruby_para(ruby_with_text("漢字", "かんじ", false)),
+        ruby_para(ruby_with_text("漢字", "よみ", false)),
+        json!({"formatting": false}),
+    );
+    assert!(r_rt["changes"].as_u64().unwrap_or(0) >= 1, "reading change must still report with formatting=false");
+    assert_eq!(doc_rt.body[0].as_para().unwrap().objects.len(), 2);
+
+    // 5. Control with formatting=true: guide bold change still reports.
+    let (r_on, doc_on) = compare_ruby_docs(
+        "ruby-fmt-true-bold",
+        ruby_para(ruby_with_text("漢字", "かんじ", false)),
+        ruby_para(ruby_with_text("漢字", "かんじ", true)),
+        json!({"formatting": true}),
+    );
+    assert!(r_on["changes"].as_u64().unwrap_or(0) >= 1, "formatting=true must still report Ruby guide bold change");
+    assert_eq!(doc_on.body[0].as_para().unwrap().objects.len(), 2);
+}

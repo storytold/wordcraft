@@ -2058,9 +2058,10 @@ fn ruby_text_span(p: &Paragraph, opts: &CompareOptions) -> Option<ParaTextSpan> 
 }
 
 /// Computes a comparison key for an inline object, taking text box content from `parts` into
-/// account, ignoring source-only revision metadata carried in annotation properties, and
-/// normalizing Ruby base text through `opts` while preserving a single boundary space where it
-/// separates the base from adjacent text.
+/// account, ignoring source-only revision metadata carried in annotation properties, normalizing
+/// Ruby base text through `opts` while preserving a single boundary space where it separates the
+/// base from adjacent text, and excluding Ruby guide formatting properties when `opts.formatting`
+/// is disabled.
 fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, o: &InlineObject, boundary: RubyBoundary) -> Key {
     let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
     let mut o = o.clone();
@@ -2068,8 +2069,16 @@ fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &
         *story = None;
     }
     strip_object_revisions_with(&mut o, true);
-    if let InlineObject::Ruby { base, .. } = &mut o {
+    if let InlineObject::Ruby { base, align, size, raise, base_size, lang, props, .. } = &mut o {
         *base = opts.ruby_base_key(base, boundary);
+        if !opts.formatting {
+            *align = wordcraft_doc::para::RubyAlign::default();
+            *size = 0.0;
+            *raise = 0.0;
+            *base_size = 0.0;
+            lang.clear();
+            **props = CharProps::default();
+        }
     }
     Key::Obj(Box::new(o), texts)
 }
