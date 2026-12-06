@@ -4696,3 +4696,50 @@ fn a_note_link_after_right_to_left_text_covers_only_its_mark() {
     let w = boxes[0].2 - boxes[0].0;
     assert!(w > 0.0 && w <= adv + 0.5, "the link is as wide as the mark ({adv}), not the Hebrew text beside it: {w}");
 }
+
+/// #9837 review: a note mark in a turned text box is linked where it is drawn, turned with the box
+/// about the box's centre.
+#[test]
+fn a_note_link_in_a_turned_text_box_turns_with_it() {
+    use wordcraft_doc::para::{Anchor, Float, NoteKind, ShapeKind, Wrap};
+    let mut d = Document::from_text("Body");
+    let note = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    let mut p = Paragraph::with_text("Mark", CharProps::default());
+    p.insert_object(4, InlineObject::NoteRef { kind: NoteKind::Footnote, id: note, custom: String::new() }, &CharProps::default()).unwrap();
+    let story = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(p)]);
+    let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 100.0, y: 300.0, rot: 90.0, ..Default::default() };
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 200.0,
+        h: 40.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float,
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    d.insert_object(&wordcraft_doc::Pos::body(0, 4), shape, &Default::default()).unwrap();
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &lay.pages[0];
+    let frame = page.items.iter().find_map(|it| if let Placed::Object { rect, text_box: Some(_), .. } = it { Some(*rect) } else { None }).unwrap();
+    let (line, para) = page
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { story: wordcraft_doc::StoryRef::Part(id), para, .. } if *id == story => Some((it, para)),
+            _ => None,
+        })
+        .unwrap();
+    let c = para.notes.first().and_then(|n| para.clusters.get(n.0)).unwrap();
+    let mark = wordcraft_layout::DocLayout::text_boxes_in(line, c.start, c.end)[0];
+    let (cx, cy) = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
+    let want = wordcraft_geom::Spin::new(90.0, false, false).apply(cx, cy, mark.x + mark.w / 2.0, mark.y + mark.h / 2.0);
+    let boxes = note_link_boxes(&d, &lay);
+    assert_eq!(boxes.len(), 1, "{boxes:?}");
+    let got = ((boxes[0].0 + boxes[0].2) / 2.0, (boxes[0].1 + boxes[0].3) / 2.0);
+    assert!((got.0 - want.0).abs() < 0.5 && (got.1 - want.1).abs() < 0.5, "the link is over the turned mark at {want:?}: {got:?}");
+    assert!((boxes[0].2 - boxes[0].0 - mark.h).abs() < 0.5, "turned a quarter, the mark is as wide as it was tall: {boxes:?} {mark:?}");
+}

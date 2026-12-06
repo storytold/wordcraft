@@ -261,6 +261,12 @@ impl LineClips {
         }
         cell_clip(&self.clips, *story, &path.0)
     }
+
+    /// The frame and turn of the turned text box the lines `it` are in: [`page_display`] turns
+    /// them with it, about the frame's centre.
+    pub fn spin_of(&self, it: &Placed) -> Option<(Rect, Spin)> {
+        turned_frame(&self.frames, it).and_then(|k| self.frames.get(k)).map(|(_, rect, spin)| (*rect, *spin))
+    }
 }
 type Clips = HashMap<StoryRef, HashMap<Vec<u32>, (usize, Rect)>>;
 

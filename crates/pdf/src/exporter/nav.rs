@@ -147,6 +147,18 @@ impl Exporter<'_> {
                         }
                         None => (r.x, r.y, r.right(), r.bottom()),
                     };
+                    // In a turned text box, turned with its lines about the box's centre: the
+                    // box around the turned mark (a link is upright).
+                    let r = match clips.spin_of(it) {
+                        Some((frame, spin)) => {
+                            let (cx, cy) = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
+                            let corners = [(r.0, r.1), (r.2, r.1), (r.0, r.3), (r.2, r.3)].map(|(x, y)| spin.apply(cx, cy, x, y));
+                            corners
+                                .iter()
+                                .fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, &(x, y)| (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y)))
+                        }
+                        None => r,
+                    };
                     found.push((r.0, r.1, r.2, r.3, id, read));
                 }
             }
