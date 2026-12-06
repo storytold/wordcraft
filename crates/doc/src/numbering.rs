@@ -87,6 +87,10 @@ pub struct AbstractNum {
     /// `None`: derived from the levels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multi_level_type: Option<String>,
+    /// The list starts over after each section break, continuous or not (Word 2013's
+    /// `w15:restartNumberingAfterBreak`; measured in Word for Windows, #7382).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restart_after_section_break: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -379,6 +383,19 @@ impl Counters {
         let n = numbering.num(num)?;
         let abs = numbering.abstract_for(n)?;
         self.next_label_from(n, abs, level)
+    }
+
+    /// A section ends: the lists that start over after a section break
+    /// ([`AbstractNum::restart_after_section_break`]) do, every level, as if not used yet. A
+    /// list's start overrides aren't applied again: after the break it counts from its levels'
+    /// starts (measured in Word for Windows, #7382). Walks that count labels in document order
+    /// call it after each paragraph that ends a section.
+    pub fn section_break(&mut self, numbering: &Numbering) {
+        for a in numbering.abstracts.iter().filter(|a| a.restart_after_section_break) {
+            self.state.remove(&a.id);
+            self.flags.remove(&a.id);
+            self.labels.retain(|(id, _), _| *id != a.id);
+        }
     }
 
     /// Like [`Self::values`], using one walk's borrowed definition index.
@@ -866,6 +883,35 @@ mod tests {
         let b = n.add_list(ListKind::Bullet);
         assert_eq!(c.next_label(&n, b, 0).unwrap().0, "•");
         assert_eq!(n.find_kind(ListKind::Bullet), Some(b));
+    }
+
+    #[test]
+    fn a_list_flagged_to_restart_after_a_section_break_starts_over_there() {
+        let mut n = Numbering::default();
+        let flagged = n.add_list(ListKind::Numbered);
+        let abs = n.num(flagged).unwrap().abstract_id;
+        n.abstracts.iter_mut().find(|a| a.id == abs).unwrap().restart_after_section_break = true;
+        let mut other_levels = n.abstract_of(flagged).unwrap().levels.clone();
+        other_levels[0].text = "(%1)".into();
+        let other = n.try_add_levels(None, other_levels).unwrap();
+        // The same list's other instance, with a start override it applies once.
+        let overridden = n.free_num_id().unwrap();
+        n.nums.push(Num { id: overridden, abstract_id: abs, start_overrides: vec![(0, 5)], ..Default::default() });
+        let mut c = Counters::default();
+        let next = |c: &mut Counters, num, level| c.next_label(&n, num, level).unwrap().0;
+        assert_eq!([next(&mut c, flagged, 0), next(&mut c, flagged, 0), next(&mut c, other, 0)], ["1.", "2.", "(1)"]);
+        next(&mut c, flagged, 1);
+        c.section_break(&n);
+        // Every level of the flagged list starts over; the other list goes on.
+        assert_eq!(c.values(&n, flagged), Some([0; 9]));
+        assert_eq!(next(&mut c, other, 0), "(2)");
+        next(&mut c, flagged, 1);
+        assert_eq!(c.values(&n, flagged).unwrap()[..2], [1, 1], "the level above counts its first number");
+        assert_eq!(next(&mut c, flagged, 0), "2.");
+        // An override already used isn't applied again after a break.
+        assert_eq!(next(&mut c, overridden, 0), "5.");
+        c.section_break(&n);
+        assert_eq!(next(&mut c, overridden, 0), "1.");
     }
 
     #[test]

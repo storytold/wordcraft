@@ -277,8 +277,14 @@ pub(super) fn nav_headings(doc: &Document) -> Vec<(Path, u8, String)> {
     // Every numbered paragraph advances the list counters, headings or not.
     let mut counters = Counters::default();
     let mut items = Vec::new();
+    // The paragraph before ended a section: the lists that start over there do (#7382).
+    let mut section_ended = false;
     for path in doc.para_paths(StoryRef::Body) {
+        if std::mem::take(&mut section_ended) {
+            counters.section_break(&doc.numbering);
+        }
         let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
+        section_ended = p.section.is_some();
         let rp = doc.styles.resolve_para(&p.props);
         let number = p
             .props
