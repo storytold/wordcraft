@@ -90,6 +90,10 @@ pub(crate) enum AfterSave {
 pub(crate) struct PendingDialog {
     id: PickId,
     after: AfterPick,
+    /// The folders in force when it opened: an agent's, when its input or request asked
+    /// ([`crate::agents`]). Its answer arrives on a later frame and is handled inside them, so a
+    /// path an agent typed into the fallback chooser can't reach outside them.
+    roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
 }
 
 /// How asking for a file went.
@@ -125,7 +129,7 @@ impl WordApp {
         }
         let fallback = req.fallback || self.fallback_chooser;
         let id = self.host.files().pick(req.fallback(fallback));
-        self.file_dialog = Some(PendingDialog { id, after });
+        self.file_dialog = Some(PendingDialog { id, after, roots: wordcraft_engine::file_access::current() });
         // A service that answered at once is handled right away.
         self.poll_file_dialog().map_or(Asked::Pending, Asked::Done)
     }
@@ -139,6 +143,12 @@ impl WordApp {
         if matches!(d.after, AfterPick::Recipients) {
             self.recipient_list_pending = false;
         }
+        let roots = d.roots.clone();
+        wordcraft_engine::file_access::confine(roots.as_ref(), || self.finish_dialog(d, picked))
+    }
+
+    /// Finishes what the dialog `d` was for with its answer `picked`.
+    fn finish_dialog(&mut self, d: PendingDialog, picked: Picked) -> Option<Result<Value, String>> {
         match picked {
             Picked::Cancelled => Some(self.finish_pick(d.after, None)),
             Picked::Unavailable(cause) => {

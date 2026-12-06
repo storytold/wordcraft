@@ -81,6 +81,9 @@ fn open_edit_on_double_click(app: &mut WordApp, ui: &Ui) {
         return;
     }
     let Some(c) = app.session.doc.comments.get(&id) else { return };
+    if c.resolved {
+        return;
+    }
     let text = app.session.doc.plain_text(StoryRef::Part(c.part));
     app.canvas.comments.edit(thread_id(id), 0, text);
 }
@@ -102,6 +105,9 @@ fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit) {
         }
         CommentEdit::Edit { thread, index, text, .. } => {
             let Some(id) = app_id(thread).and_then(|t| message_id(app, t, index)) else { return };
+            if app.session.doc.comments.get(&id).is_some_and(|c| c.resolved) {
+                return;
+            }
             // An empty comment is deleted, as Word does.
             let _ = if text.trim().is_empty() {
                 app.run("review.deleteComment", json!({"id": id}))
