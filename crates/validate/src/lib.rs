@@ -446,35 +446,91 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// (`http://purl.oclc.org/ooxml/drawingml/main`) in a Transitional package —
 /// while opening the integer twin (`407`) cleanly.
 /// Follow-up context probes (Word for Mac 16.114.4) narrowed refusal further:
-/// Word refuses fractional radii in the selected `mc:Choice` (first Supported
-/// Choice, including a Choice with no `Requires` attribute — probe `r1`) or
-/// outside any `mc:AlternateContent` (bare `w:drawing` — probe `r2`), while
-/// opening fractional radii in an unselected second `mc:Choice`, in
-/// `mc:Fallback` when a Supported Choice precedes it, or in a Strict part
-/// (`http://purl.oclc.org/ooxml/...` root namespace). The foreign-namespace
-/// `mc:Fallback` probe is confounded (Word refuses that file for its MCE
-/// construction rather than measurably for the geometry), so `mc:Fallback` is
-/// treated as selected only when `mc:AlternateContent` contains no `Choice` at
-/// all.
+/// Word refuses fractional radii in a definitively selected `mc:Choice` (first
+/// Supported `Choice` before any uncertainty or leading `Fallback`, including a
+/// `Choice` with no `Requires` attribute — probe `r1`) or outside any
+/// `mc:AlternateContent` (bare `w:drawing` — probe `r2`), while opening
+/// fractional radii in a later `mc:Choice` or `mc:Fallback` after a Supported
+/// `Choice` with no pending uncertainty, or in a Strict part
+/// (`http://purl.oclc.org/ooxml/...` root namespace). Matched integer controls
+/// showed that `s1-int` (trailing foreign-`Requires` `Choice` after a selected
+/// `wps` `Choice`) and `s2-int` (Fallback-first construction before a `Choice`)
+/// refuse independently of the radii (as does `q1b`, `mc:Fallback` behind a
+/// foreign-namespace `Choice`). Accordingly, direct child branches of an
+/// `mc:AlternateContent` are evaluated locally in document order (a later
+/// branch's capability is not its selection state):
+/// - An Unresolved `Choice` (or a direct-child named entity reference whose
+///   replacement markup was not examined) before selection leaves uncertainty
+///   persisting forward through later branches (even when a later `Choice`
+///   names a supported capability) and never reaches back to an earlier
+///   definitively selected Supported `Choice` (in `s1`, the first `Choice`'s
+///   `Error` rests on its own definitively selected branch state being a
+///   measured refusal cause in isolation, and the package verdict coincides
+///   with Word's refusal either way); after selection is established, an
+///   Unresolved `Choice` is definitively unselected and a direct-child
+///   unexamined entity does not unset selection.
+/// - An `mc:Fallback` before any `Choice` (and before any earlier `Fallback`)
+///   when no selection is established and no uncertainty is pending has no
+///   selection established and selection is not yet determinable at that
+///   position. Because `Error` requires selection proven at block close, its
+///   geometry reaches `Error` only when the `mc:AlternateContent` block closes
+///   containing exactly one resolved `mc:Fallback`, no `Choice`, no unresolved
+///   branch, no second resolved `Fallback`, and no direct-child entity
+///   reference with unexamined replacement markup, and — when nested inside
+///   another pending leading `Fallback` — only once every pending outer block
+///   also closes satisfying that same condition. By deliberate design of the
+///   deferral rule (not as incidents), this has three consequences:
+///   (1) a leading `Fallback` followed by any `Choice` → `Warning` (selection
+///   unestablished; measured `s2`/`s2b` + `s2-int`);
+///   (2) a block with a second resolved `Fallback`, an unresolved branch, or a
+///   direct-child entity reference with unexamined replacement markup → the
+///   first `Fallback` is not established as selected → `Warning` (and
+///   `Incomplete` from the unexamined entity when no `Error` is emitted);
+///   (3) an unclosed block, or a scan budget stop before the block closes →
+///   selection unproven → no `Error` from the deferred findings (the verdict
+///   may be `Incomplete` from the stop itself).
+///   In each non-Error case, the deferred findings grade `Warning` /
+///   `MsDocumented` in a non-Strict part with no definitively unselected
+///   enclosing branch (Strict parts and definitively unselected enclosing
+///   branches stay `Warning` / `Observed`). A `Fallback` is definitively
+///   unselected only when a Supported `Choice` precedes it with no pending
+///   uncertainty; after `Choice`s when no selection is established, it has
+///   unresolved selection.
+///
 /// Error requires ALL of: Transitional part profile (root namespace resolved to
-/// a non-Strict URI) + Supported-selected branch at every enclosing level (bare
-/// drawing, Supported `mc:Choice`, or choice-less `mc:Fallback`, with `Requires`
-/// evaluated against a closed exact-URI allowlist of Word MCE capabilities
-/// including `w` and `wps`) + measured fractional geometry (raw XML attribute
-/// values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable whole
-/// part in `a:arcTo` `wR`/`hR` in Transitional or Strict DrawingML namespace).
+/// a non-Strict URI), definitively selected branch at every enclosing level
+/// (bare drawing, first Supported `mc:Choice` before any uncertainty or leading
+/// `Fallback`, or a leading `mc:Fallback` in a closed block containing exactly
+/// one resolved `mc:Fallback`, no `Choice`, no unresolved branch, no second
+/// resolved `Fallback`, and no direct-child entity reference with unexamined
+/// replacement markup, with `Requires` prefixes validated as XML 1.0 `NCName`s
+/// and evaluated against a closed exact-URI allowlist of Word MCE capabilities
+/// including `w` and `wps`), and measured fractional geometry (raw XML
+/// attribute values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an
+/// `i64`-representable whole part in `a:arcTo` `wR`/`hR` in Transitional or
+/// Strict DrawingML namespace).
 /// Every other invalid geometry finding is graded Warning via
 /// [`Acc::add_graded`]. Warning grade precedence for measured fractional radii:
-/// Strict parts and definitively unselected enclosing `mc:AlternateContent`
-/// branches report `Warning` / `Observed`; unresolved part profiles and
-/// unresolved `AlternateContent` selections (including any `Choice` with an
-/// unlisted, undeclared, empty, or entity-obscured `Requires`, or a `Fallback`
-/// behind any `Choice`) report `Warning` / `MsDocumented` only in a non-Strict
-/// part with no definitively unselected enclosing branch. Unmeasured sibling
-/// attributes and unmeasured invalid lexical classes (`+`-prefixed fractions,
-/// non-space padding, entity/character-reference encodings, exponent forms,
-/// leading/trailing dots, empty/whitespace-only, out-of-schema-range integers,
-/// or out-of-`i64`-range whole parts) emit `Warning` / `MsDocumented`.
+/// Strict parts, definitively unselected enclosing `mc:AlternateContent`
+/// branches (a later `Choice` or `Fallback` after a Supported `Choice` with no
+/// pending uncertainty), and unresolved part profiles alone (selection
+/// established or bare content) report `Warning` / `Observed`; `Warning` /
+/// `MsDocumented` is reserved for unresolved `AlternateContent` selection
+/// (including an Unresolved `Choice` or direct-child entity reference with
+/// unexamined replacement markup before selection, any later branch in that
+/// block even when a later `Choice` names a supported capability, an
+/// `mc:Fallback` after `Choice`s when no selection is established, a leading
+/// `Fallback` followed by any `Choice`, a second resolved `Fallback`, an
+/// unresolved branch, or a direct-child entity reference with unexamined
+/// replacement markup, or an unclosed or scan-budget-stopped leading-`Fallback`
+/// block) in a non-Strict part with no definitively unselected enclosing branch
+/// (Strict parts and definitively unselected enclosing branches always take
+/// precedence and report `Warning` / `Observed`).
+/// Unmeasured sibling attributes and unmeasured invalid lexical classes
+/// (`+`-prefixed fractions, non-space padding, entity/character-reference
+/// encodings, exponent forms, leading/trailing dots, empty/whitespace-only,
+/// out-of-schema-range integers, or out-of-`i64`-range whole parts) emit
+/// `Warning` / `MsDocumented`.
 pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: a `w:contentPart` element whose relationship target's
 /// effective content type is not `text/xml`. MS-OI29500 Part 1 §17.3.3.2
