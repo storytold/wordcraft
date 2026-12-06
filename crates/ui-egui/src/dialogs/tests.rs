@@ -949,21 +949,23 @@ fn font_dialog_formats_a_bullet_and_hands_it_back() {
 /// The Font dialog's missing-font notes update when the font in either box changes.
 #[test]
 fn font_dialog_missing_font_note_updates_when_font_changes() {
+    use craft::ui::fonts::{I18nScripts, UiFonts};
     use egui::accesskit::Role;
 
-    // `FontPicker` stays disabled while `Catalog::global()` scans in a fresh nextest process.
-    let catalog = craft::font_manager::Catalog::global();
-    catalog.scan_in_background();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !catalog.is_ready() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(catalog.is_ready(), "font catalog finished scanning");
-
     let mut app = app_with("Hello 你好");
+    app.font_catalog = Some(crate::test_harness::fixed_catalog());
     let _ = app.run("select.all", json!({}));
     let _ = app.run("format.set", json!({"props": {"font": "JetBrains Mono", "fontEa": "JetBrains Mono"}}));
-    let mut h = app_harness(app);
+    let mut h = crate::test_harness::builder_with_fonts(|| UiFonts::new(&I18nScripts).languages(&["en"]).ui_language("en"))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(2);
 
     let id = open_named(&mut h, "font", json!({}));
