@@ -603,22 +603,24 @@ records that corpus document
 `ef8618d18c2b28212d341b7954c17d925b38219fb3866c6aea3429286fb89be0`
 (false-negative census, signature 8; `0x0314` on 29 of 31 entries) failed the
 Windows census leg and was refused by Word for Mac `16.114.4` in the recovery
-class (No/Yes "unreadable content"). Issue `#8233` further records the
+class (unreadable-content, No/Yes). Issue `#8233` further records the
 fixed-payload control outcomes below: normalizing the field to the plain
 version (`20/10`) in both local and central headers opens the document, fixing
 only one header copy still refuses, a single entry (`[Content_Types].xml`
 alone) carrying `0x0314` suffices to refuse, and uniform version `45`
-(`0x002d`) opens. Campaign artefacts date the census leg to 2026-11-23 and the Mac oracle
-capture of this document to 2026-11-30 (recovery-prompt text recorded in the
-table). Details not recorded in `#8233` or the campaign artefacts (exact Word
-for Windows build number, and per-probe dates/open-path detail for the
-follow-up control probes) remain explicitly marked **unrecorded** below
-rather than invented.
+(`0x002d`) opens. Campaign artefacts date the census leg to 2026-11-23 and the
+Mac oracle capture of this document to 2026-11-30 (recovery-prompt class
+recorded in the table). No number in this section was measured from Word's
+output or UI: `0x0314` and the control values are byte values read from the
+package files themselves; Word contributed only open/refuse outcomes. Details
+not recorded in `#8233` or the campaign artefacts (exact Word for Windows build
+number, and per-probe dates/open-path detail for the follow-up control probes)
+remain explicitly marked **unrecorded** below rather than invented.
 
 | Probe (same package, fixed part bytes) | Consumer & open path | Build | Date | Outcome |
 |---|---|---|---|---|
 | Raw `0x0314` in both local and central header copies (29 of 31 entries) | Desktop Word on Windows (false-negative census leg, signature 8) | Unrecorded | 2026-11-23 (census artefacts) | Failed |
-| Raw `0x0314` in both local and central header copies (29 of 31 entries) | Desktop Word for Mac — recovery prompt: "Word found unreadable content in sig8-ef8618d18c2b.docx. Do you want to recover the contents of this document? If you trust the source of this document, click Yes." (oracle capture, 2026-11-30) | `16.114.4` | 2026-11-30 | Refused, recovery class (No/Yes "unreadable content") |
+| Raw `0x0314` in both local and central header copies (29 of 31 entries) | Desktop Word for Mac — recovery prompt (unreadable-content class, No/Yes; oracle capture, 2026-11-30) | `16.114.4` | 2026-11-30 | Refused, recovery class (unreadable-content, No/Yes) |
 | Single affected entry (`[Content_Types].xml` alone) carrying `0x0314` | Desktop Word (per-probe open-path/platform detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Refused to open |
 | Normalized only the central copy to plain version (`20/10`; local copy left at `0x0314`) | Desktop Word (per-probe open-path/platform detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Still refused |
 | Normalized only the local copy to plain version (`20/10`; central copy left at `0x0314`) | Desktop Word (per-probe open-path/platform detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Still refused |
@@ -631,8 +633,10 @@ rather than invented.
   in either the local or the central header copy, on any entry. Nothing else is
   graded `Error`.
 - **Warning / MsDocumented (EXPEDIENT INTERIM — measurement owed)**: any other
-  raw version-needed-to-extract value above `0x003f` (63, above every
-  APPNOTE-defined version) in either header copy. No value in `0x0040`–`0xFFFF`
+  raw version-needed-to-extract value above `0x003f` in either header copy
+  (PKWARE `APPNOTE.TXT` §4.4.3 defines the version-needed-to-extract values,
+  and 63 / `0x003f`, ZIP 6.3, is the highest value APPNOTE defines; values
+  above it are undefined by the specification). No value in `0x0040`–`0xFFFF`
   other than `0x0314` has been consumer-measured yet.
 - **No finding**: raw values `<= 0x003f`.
 

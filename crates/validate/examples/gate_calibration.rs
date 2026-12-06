@@ -1,3 +1,7 @@
+//! Example binary used by the calibration gate: runs `wordcraft-validate` over
+//! every `.docx` in `crates/validate/corpus/calibration` and writes one JSON
+//! report per fixture to the directory named by its first argument.
+
 use std::{
     error::Error,
     fs, io,
