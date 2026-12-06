@@ -60,6 +60,9 @@ pub(crate) enum AfterPick {
     OpenDocument { document: u64 },
     /// Insert the picked picture, or replace the pending Change Picture target.
     Picture,
+    /// Insert the contents of the picked file at the caret.
+    #[cfg(not(target_arch = "wasm32"))]
+    Object,
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
@@ -283,6 +286,11 @@ impl WordApp {
                     return Ok(json!({"cancelled": true}));
                 };
                 self.insert_or_change_picture(json!({"path": path}))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::Object => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                self.run("insert.object", json!({"path": path}))
             }
             AfterPick::Font => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
@@ -526,6 +534,16 @@ impl WordApp {
     pub(crate) fn pick_picture(&mut self) {
         let req = with_open_filters(PickRequest::open("picture"), "picture");
         let _ = self.ask_file(req, AfterPick::Picture);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pick_object(&mut self) -> Result<Value, String> {
+        let req = with_open_filters(PickRequest::open("object"), "document");
+        match self.ask_file(req, AfterPick::Object) {
+            Asked::Pending => Ok(json!({"pending": "insertObject"})),
+            Asked::Done(result) => result,
+            Asked::Busy => Err(tl!("A file dialog is already open.").to_string()),
+        }
     }
 
     /// Pick one or more font files to add (Add Font…).

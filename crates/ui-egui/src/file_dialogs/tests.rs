@@ -78,6 +78,27 @@ fn status_text(a: &WordApp) -> String {
     a.status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
 }
 
+#[test]
+fn insert_object_picks_a_file_and_inserts_its_contents() {
+    let dir = scratch("insert-object");
+    let path = dir.join("quote.txt");
+    std::fs::write(&path, "Imported quotation").unwrap();
+    let (mut a, files) = async_app();
+
+    a.run("insert.object", json!({})).unwrap();
+    assert_eq!(request(&files, 0).purpose, "object");
+    answer(&files, None);
+    a.poll_file_dialog().unwrap().unwrap();
+    assert!(!a.session.dirty);
+
+    a.run("insert.object", json!({})).unwrap();
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Imported quotation"));
+    assert!(a.session.dirty);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// #2445: Save on an imported binary Word file asks for DOCX, preserving the import on Cancel.
 #[test]
 fn imported_word_save_asks_for_docx_and_preserves_the_original() {
