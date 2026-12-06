@@ -9,8 +9,8 @@ use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Sizing, cli
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{PreviewPane, PreviewState, PreviewZoom};
+use craft::ui::primitives::ContentPainterCx;
 use craft::ui::primitives::textures::{Priority, Revision, TextureState, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
-use craft::ui::primitives::{ContentPainterCx, StrokeWidth};
 use egui::{Color32, ColorImage, Mesh, Rect, Shape, Stroke, StrokeKind, Ui, Vec2, pos2};
 use wordcraft_layout::DocLayout;
 
@@ -111,7 +111,7 @@ fn paint_sheet_edge(draw: &ContentPainterCx, picture: Rect) {
     let outline = picture.expand(gap);
     let clip = painter.clip_rect();
     let room = (picture.min - clip.min).min(clip.max - picture.max).min_elem();
-    if room <= 0.0 || room < draw.stroke_width(StrokeWidth::Thin) || clip.contains_rect(outline.expand(EDGE_WIDTH)) {
+    if room <= 0.0 || clip.contains_rect(outline.expand(EDGE_WIDTH)) {
         painter.rect_stroke(outline, 0, Stroke::new(EDGE_WIDTH, SHEET_EDGE), StrokeKind::Outside);
         return;
     }
@@ -447,6 +447,70 @@ mod tests {
                 "the offscreen outline still follows the paper's real edge"
             );
         }
+    }
+
+    #[test]
+    fn sub_point_room_keeps_the_sheet_outline_inside_the_clip() {
+        use craft::ui::patterns::form_dialogs::PreviewView;
+        use egui::load::SizedTexture;
+
+        struct Fixture {
+            texture: SizedTexture,
+            view: PreviewView,
+            well: Vec2,
+            clip_height: f32,
+            geometry: Option<(Rect, Rect)>,
+        }
+
+        for (ppp, previous) in [(1.0, 0.5), (2.0, 0.125)] {
+            let view = PrintPage::fit_view().zoomed_to(previous).zoomed_in();
+            let width = 362.5;
+            let long = ThumbRequest::for_cell(width, ppp).side as f32;
+            let texture_size = Vec2::new(long * 0.75, long);
+            let sheet_h = long * view.transform.scale;
+            let well = Vec2::new(width, sheet_h + 2.5);
+            let texture = SizedTexture::new(egui::TextureId::User(9693), texture_size);
+            let mut h = crate::test_harness::builder().with_size(Vec2::splat(480.0)).with_pixels_per_point(ppp).build_ui_state(
+                |ui, state: &mut Fixture| {
+                    let rect = Rect::from_min_size(ui.next_widget_position(), state.well);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        let view = state.view.clone();
+                        let tight = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), state.clip_height));
+                        ui.set_clip_rect(tight);
+                        PreviewPane::state("Print preview", PreviewState::Ready(state.texture), &view)
+                            .sizing(Sizing::Fill)
+                            .overlay(|draw, _, picture| {
+                                state.geometry = Some((picture, draw.painter.clip_rect()));
+                                paint_sheet_edge(draw, picture);
+                            })
+                            .show(ui);
+                    });
+                },
+                Fixture { texture, view, well, clip_height: sheet_h + 1.0, geometry: None },
+            );
+            h.run_steps(2);
+            let (picture, clip) = h.state().geometry.unwrap();
+            let room = (picture.min - clip.min).min(clip.max - picture.max).min_elem();
+            assert!(room > 0.0 && room < 1.0, "expected sub-point room, got {room}");
+            let mut shapes = Vec::new();
+            sheet_shapes(&h.output().shapes, &mut shapes);
+            let edge = shapes
+                .iter()
+                .find_map(|(shape, _)| match shape {
+                    egui::Shape::Mesh(mesh) if mesh.vertices.len() == 16 && mesh.vertices.iter().all(|v| v.color == SHEET_EDGE) => Some(mesh),
+                    _ => None,
+                })
+                .expect("sub-point room still emits the band outline inside the clip");
+            assert!(clip.contains_rect(edge.calc_bounds()));
+        }
+    }
+
+    #[test]
+    fn sheet_edge_meets_3_to_1_contrast_against_white() {
+        let srgb = f64::from(SHEET_EDGE.r()) / 255.0;
+        let lum = if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) };
+        let contrast = 1.05 / (lum + 0.05);
+        assert!(contrast >= 3.0, "sheet edge contrast {contrast:.2}:1 is below 3:1");
     }
 
     fn contrast_against_white(c: Color32) -> f64 {
