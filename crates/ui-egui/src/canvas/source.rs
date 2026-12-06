@@ -50,11 +50,12 @@ pub(super) struct WordPages {
 /// (`ThumbRequest::side`).
 const SIDE_STEP: u32 = 16;
 
-/// The most pixels a caret-page picture may have and still render in the pass: about 10 ms at the measured
-/// 3-5 ms per letter page at 100 % (0.9 Mpx), so a key stays inside a frame. A larger picture (high zoom, HiDPI)
-/// renders on a worker; zoomed past the texture side, the part in view usually fits and the whole page does not.
+/// The most pixels a caret-page picture may have and still render in the pass: a Letter or A4 page at 100 % on a
+/// 2x display (about 3.4 Mpx, 13-22 ms at the measured 3-5 ms per 0.9 Mpx), which is no slower than the frame or
+/// more a worker render waits. A larger picture (high zoom on HiDPI) renders on a worker; zoomed past the texture
+/// side, the part in view usually fits and the whole page does not.
 // lean: fixed pixel budget; time renders and adapt it if machines differ widely.
-const SYNC_PIXELS: f32 = 2.5e6;
+const SYNC_PIXELS: f32 = 4.0e6;
 
 impl WordPages {
     /// The source of `layout` for this pass. The page fingerprints move out of the app for the pass; give them back
