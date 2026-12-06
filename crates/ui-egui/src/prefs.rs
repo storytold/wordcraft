@@ -167,6 +167,10 @@ pub struct Prefs {
     /// How far a touchpad swipe the system reports in points (Wayland, macOS) scrolls (#6146).
     #[serde(default, alias = "touchpadScrollSpeed")]
     pub touchpad_scroll_speed: ScrollSpeed,
+    /// File › Options › Agents: the port agents connect on, the folders they may open from and save
+    /// to, and what `wordcraft-cli mcp` does while the app is closed ([`crate::agents`]). Saved as
+    /// the `integrations` section, which `wordcraft-cli mcp` reads too. Agents can't change it.
+    pub integrations: craft::automation::agents::AgentSettings,
 }
 
 impl Default for Prefs {
@@ -228,6 +232,7 @@ impl Default for Prefs {
             font_download_notice: true,
             scroll_speed: ScrollSpeed::default(),
             touchpad_scroll_speed: ScrollSpeed::default(),
+            integrations: craft::automation::agents::AgentSettings::default(),
         }
     }
 }
@@ -290,7 +295,17 @@ fn tab_name(v: &toml_edit::Value) -> Option<String> {
     Some(name.map_or_else(|| v.to_string().trim().to_string(), str::to_lowercase))
 }
 
-/// Reads the `ui.json` older builds wrote: the [`LegacyFile::parse`](craft::settings::LegacyFile) of the
+/// [`legacy_ui_json`] over the one `ui.json` slot craft-libs' legacy import hands the parse
+/// (desktop `ui.json`, web `wordcraft.ui`).
+pub fn legacy_ui_json_slots(slots: &[Result<Option<&[u8]>, &std::io::Error>]) -> Result<(Prefs, Vec<SectionError>), String> {
+    match slots.first() {
+        Some(Ok(Some(bytes))) => legacy_ui_json(bytes),
+        Some(Ok(None)) | None => Err("ui.json is missing".to_string()),
+        Some(Err(e)) => Err(e.to_string()),
+    }
+}
+
+/// Reads the `ui.json` older builds wrote, for [`legacy_ui_json_slots`] in the
 /// one-time import. A setting with a value of the wrong type (or a newer or older version's idea of
 /// it) falls back to its default and is reported as a [`SectionError`] with its path; unknown keys are
 /// dropped. `Err` only when the file isn't a JSON object.
@@ -451,3 +466,106 @@ pub fn import_legacy_window(bytes: &[u8], store: &mut craft::window::restore::St
 
 #[cfg(test)]
 mod tests;
+
+/// Returns the user's home directory from `HOME` or `USERPROFILE`, if set and non-empty.
+/// Windows checks `USERPROFILE` first: there `HOME` is often a mapped network drive or
+/// Git for Windows' home, not the profile folder.
+fn home_dir() -> Option<std::path::PathBuf> {
+    let var = |key: &str| std::env::var_os(key).filter(|h| !h.is_empty());
+    let (first, second) = if cfg!(windows) { ("USERPROFILE", "HOME") } else { ("HOME", "USERPROFILE") };
+    var(first).or_else(|| var(second)).map(std::path::PathBuf::from)
+}
+
+fn strip_tilde_prefix(path: &str) -> Option<&str> {
+    if cfg!(windows) { path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) } else { path.strip_prefix("~/") }
+}
+
+fn split_tilde_rest(rest: &str) -> impl Iterator<Item = &str> {
+    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    rest.split(is_sep).filter(|s| !s.is_empty())
+}
+
+fn strip_home_prefix<'a>(path: &'a std::path::Path, home: &std::path::Path) -> Option<Vec<std::path::Component<'a>>> {
+    if cfg!(not(windows)) {
+        return path.strip_prefix(home).ok().map(|rel| rel.components().collect());
+    }
+    let mut path_comps = path.components();
+    for h in home.components() {
+        let p = path_comps.next()?;
+        let matches = match (h, p) {
+            (std::path::Component::Prefix(a), std::path::Component::Prefix(b)) => {
+                a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+            }
+            (std::path::Component::RootDir, std::path::Component::RootDir) | (std::path::Component::CurDir, std::path::Component::CurDir) => true,
+            (std::path::Component::ParentDir, std::path::Component::ParentDir) => true,
+            (std::path::Component::Normal(a), std::path::Component::Normal(b)) => {
+                a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            }
+            _ => false,
+        };
+        if !matches {
+            return None;
+        }
+    }
+    Some(path_comps.collect())
+}
+
+/// Contracts a path inside `home` to `~/...` with `/` separators for cross-OS profile sync (#8189).
+/// Paths outside `home`, containing `..`, or (on Unix) literal backslashes are returned unchanged.
+pub(crate) fn contract_recent_path_with(path: &str, home: Option<&std::path::Path>) -> String {
+    if let Some(rest) = strip_tilde_prefix(path) {
+        let parts: Vec<_> = split_tilde_rest(rest).collect();
+        return if parts.is_empty() { path.to_string() } else { format!("~/{}", parts.join("/")) };
+    }
+    let Some(home) = home else {
+        return path.to_string();
+    };
+    let Some(rel) = strip_home_prefix(std::path::Path::new(path), home) else {
+        return path.to_string();
+    };
+    let mut parts = Vec::new();
+    for c in rel {
+        match c {
+            std::path::Component::Normal(s) => {
+                let s = s.to_string_lossy();
+                if s.contains('\\') {
+                    return path.to_string();
+                }
+                parts.push(s);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return path.to_string();
+            }
+        }
+    }
+    if parts.is_empty() { path.to_string() } else { format!("~/{}", parts.join("/")) }
+}
+
+/// Expands a `~/...` recent-file path against `home`; other paths (or entries whose components
+/// would replace `home`, such as `..` or a Windows drive prefix) are returned unchanged (#8189).
+pub(crate) fn expand_recent_path_with(path: &str, home: Option<&std::path::Path>) -> String {
+    let Some(rest) = strip_tilde_prefix(path) else {
+        return path.to_string();
+    };
+    let Some(home) = home else {
+        return path.to_string();
+    };
+    let mut out = home.to_path_buf();
+    for part in split_tilde_rest(rest) {
+        let mut comps = std::path::Path::new(part).components();
+        if !matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None)) {
+            return path.to_string();
+        }
+        out.push(part);
+    }
+    out.to_string_lossy().into_owned()
+}
+
+pub(crate) fn contract_recent_path(path: &str) -> String {
+    contract_recent_path_with(path, home_dir().as_deref())
+}
+
+pub(crate) fn expand_recent_path(path: &str) -> String {
+    expand_recent_path_with(path, home_dir().as_deref())
+}
