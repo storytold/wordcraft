@@ -263,12 +263,9 @@ mod tests {
     use wordcraft_engine::Session;
 
     /// #7317: the real ribbon `Font Size` `ComboBox` places its dropdown chevron on the trailing
-    /// side of the field in LTR (right) and a `ComboBox` in an RTL flow places it on the left.
+    /// side of the field in both LTR (right) and RTL (left), inside the shared field outline.
     #[test]
     fn combo_chevron_sits_on_the_trailing_side_in_ltr_and_rtl() {
-        use craft::ui::contract::{Bind, Entry, Show as _};
-        use craft::ui::pickers::ComboBox;
-
         fn collect_stroke_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
             match shape {
                 egui::Shape::Vec(children) => {
@@ -313,23 +310,29 @@ mod tests {
             }
         }
 
-        // 1. LTR: real WordApp ribbon Font Size ComboBox.
         let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), crate::Services::default());
         app.run("ui.tab", json!({"tab": "Home"})).unwrap();
-        let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_eframe(|_| app);
-        h.run_steps(3);
+        let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 400.0)).build_ui_state(
+            |ui, (app, rtl): &mut (WordApp, bool)| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                if *rtl {
+                    ctx.global_style_mut(|s| s.right_to_left = true);
+                    craft::ui::runtime::env::with_env(ui, |o| o.direction = Some(craft::i18n::Direction::Rtl), |ui| app.ui(ui));
+                    ctx.global_style_mut(|s| s.right_to_left = false);
+                } else {
+                    app.ui(ui);
+                }
+            },
+            (app, false),
+        );
+        // 1. LTR: real WordApp ribbon Font Size ComboBox.
+        h.run_steps(2);
         assert_chevron_side(&mut h, false);
 
-        // 2. RTL: ComboBox inside an RTL flow places its chevron on the left (trailing) side.
-        let entries = [Entry::new("12".to_string(), "12".to_string()), Entry::new("14".to_string(), "14".to_string())];
-        let mut value = "12".to_string();
-        let mut h_rtl = crate::test_harness::builder().with_size(vec2(300.0, 120.0)).build_ui(move |ui| {
-            let _ = ComboBox::new("Font Size", Bind::bound(&mut value), &entries).show(ui);
-        });
-        craft::ui::shell::embed::before_input(&h_rtl.ctx, |_| {
-            craft::ui::runtime::frame::FrameInput::new(craft::ui::runtime::env::RootEnv::new().direction(craft::i18n::Direction::Rtl))
-        });
-        h_rtl.step();
-        assert_chevron_side(&mut h_rtl, true);
+        // 2. RTL: same real WordApp ribbon Font Size ComboBox under an RTL flow.
+        h.state_mut().1 = true;
+        h.run_steps(2);
+        assert_chevron_side(&mut h, true);
     }
 }
