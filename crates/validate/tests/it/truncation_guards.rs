@@ -2415,3 +2415,61 @@ fn cr8303_r2_item2_third_predicate_nmtoken_exemption_and_controls() {
         );
     }
 }
+
+/// PR #8303 review 6210005610 finding 1: a mixed- or upper-case `.rels` part for a reachable
+/// `customXml` owner containing an `InternalEntity` (or `InternalAttlist`) DOCTYPE must grade
+/// `Error / Observed`, never `Warning / ByConstruction`.
+#[test]
+fn cr8303_r3_finding1_mixed_case_custom_xml_owner_rels_doctype_grades_error_observed() {
+    let ct = common::content_types_xml(&[], &[("/customXml/Item1.xml", "application/xml")]);
+    let doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/Item1.xml"/>"#));
+    let rels_cases = [
+        ("mixed-case-entity", "CustomXml/_rels/Item1.xml.rels", r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#),
+        ("upper-case-entity", "CUSTOMXML/_RELS/ITEM1.XML.RELS", r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#),
+        ("mixed-case-attlist", "CustomXml/_rels/Item1.xml.rels", r#"<!DOCTYPE Relationships [<!ATTLIST Relationships probe CDATA "x">]>"#),
+    ];
+
+    for (label, rels_name, dtd) in rels_cases {
+        let rels_body = format!(r#"<?xml version="1.0"?>{dtd}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#)
+            .into_bytes();
+
+        let reached = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels.clone()),
+            ("customXml/Item1.xml".to_string(), b"<root/>".to_vec()),
+            (rels_name.to_string(), rels_body.clone()),
+        ]));
+        assert_eq!(reached.verdict, Verdict::Fail, "{label}: expected Fail: {reached:?}");
+        let f_reached = reached
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(rels_name))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE on {rels_name}: {reached:?}"));
+        assert_eq!(
+            (f_reached.severity, f_reached.evidence),
+            (Severity::Error, Evidence::Observed),
+            "{label}: mixed-case customXml owner .rels must grade Error/Observed: {f_reached:?}"
+        );
+
+        let unreached = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+            ("customXml/Item1.xml".to_string(), b"<root/>".to_vec()),
+            (rels_name.to_string(), rels_body),
+        ]));
+        let f_unreached = unreached
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(rels_name))
+            .unwrap_or_else(|| panic!("{label} unreached control: expected XML-DOCTYPE on {rels_name}: {unreached:?}"));
+        assert_eq!(
+            (f_unreached.severity, f_unreached.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "{label} unreached control must stay Warning/ByConstruction: {f_unreached:?}"
+        );
+    }
+}
