@@ -1,8 +1,8 @@
 use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, unalign};
 use super::group::{add_object, group, ungroup};
 use super::picture::{
-    DEFAULT_BORDER_WEIGHT, PictureBorder, adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background,
-    reset, shape_size, size,
+    DEFAULT_BORDER_WEIGHT, PictureBorder, adjust, adjust_media, clear_lum, compress, crop, each_picture, original_media, recolor, relook,
+    remove_background, reset, shape_size, size,
 };
 use super::select::{
     all_objects, alt_text, can_group, edit_obj, has_any_movable, has_any_picture, has_any_shape, has_floating, has_group, has_movable, has_object,
@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("picture.compress", "Compress Pictures", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
                 let max = p::u64(v, "maxPixels").unwrap_or(1600).clamp(32, 20000) as u32;
-                adjust(s, move |img| Ok(if img.width().max(img.height()) > max { img.resize(max, max, image::imageops::FilterType::Lanczos3) } else { img }))
+                compress(s, max)
             })
         })
         .params(r#"{"maxPixels"?: n}"#)
