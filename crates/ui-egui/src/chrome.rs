@@ -30,6 +30,20 @@ pub(crate) struct ChromeOpen {
     /// Cached word count `(document_id, count_key, words)` for [`StatusCount::Words`] so typing
     /// avoids full-document text extraction and character scans.
     pub(crate) status_words: Option<(u64, u64, usize)>,
+    /// Cached ribbon output for `keytips::show` when the ribbon slot replays via `MemoView`.
+    pub(crate) last_ribbon: Option<craft::menu::RibbonOutput<String>>,
+    /// True while a ribbon context menu is held open so `ribbon_slot_version` advances each frame
+    /// (keeping `MemoView` mounted with the same `Id` while bypassing replay so `HeldMenu.frame` stays fresh).
+    pub(crate) ribbon_context_menu: bool,
+    /// Per-frame counter bumped in `paint_window` while [`ChromeOpen::ribbon_context_menu`] is true.
+    pub(crate) ribbon_context_menu_tick: u64,
+    /// Per-frame counter bumped in `paint_window` while keyboard focus sits outside the document canvas,
+    /// keeping `MemoView` mounted with the same `Id` while preventing stale focus/tooltip replay.
+    pub(crate) focus_tick: u64,
+    /// The laid-out page count, read in `paint_window` before the slots are versioned. Every layout input
+    /// that does not bump `rev` (markup display, Read Mode sizing, hidden text) changes it, so the status
+    /// bar's "Page x of y" replays only while it is current.
+    pub(crate) page_total: usize,
 }
 
 /// The steps a bar's group of controls takes in a narrow window, from the fullest to the most compact.
@@ -286,6 +300,321 @@ impl WordApp {
                 (key, StatusCounts { words, chars: wordcraft_doc::count_chars(&text), chars_no_spaces: wordcraft_doc::count_chars_no_spaces(&text) });
         }
         self.status_counts.1
+    }
+
+    /// Version stamp for `AppShell`'s `title_bar` slot (`None` while popups/keytips are active so they run live).
+    pub(crate) fn title_bar_slot_version(&self) -> Option<u64> {
+        use std::hash::{Hash as _, Hasher as _};
+        if self.chrome.undo || self.chrome.undo_closing.is_some() || self.chrome.search || self.keytips_active {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.has_document().hash(&mut h);
+        self.windows.shown().hash(&mut h);
+        self.session.document_id().hash(&mut h);
+        self.session.doc.core.title.hash(&mut h);
+        self.session.dirty.hash(&mut h);
+        self.session.path.hash(&mut h);
+        self.session.file_name.hash(&mut h);
+        self.session.md_source.is_some().hash(&mut h);
+        self.autosaves().hash(&mut h);
+        self.autosave_block().map(|b| std::mem::discriminant(&b)).hash(&mut h);
+        self.session.undo_label().hash(&mut h);
+        self.session.author.hash(&mut h);
+        self.session.user_initials().hash(&mut h);
+        self.session.ribbon.qat().hash(&mut h);
+        std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
+        self.ui.language.hash(&mut h);
+        self.ui.quick_access_toolbar.hash(&mut h);
+        self.ui.show_discord.hash(&mut h);
+        self.ui.backstage.hash(&mut h);
+        self.chrome.title_fit.step().hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
+        self.command_states.revision().hash(&mut h);
+        Some(h.finish())
+    }
+
+    /// Version stamp for `AppShell`'s `screenBar` slot.
+    pub(crate) fn screen_bar_slot_version(&self) -> Option<u64> {
+        use std::hash::{Hash as _, Hasher as _};
+        if self.chrome.search || self.keytips_active {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(&Screen::of(&self.session.view)).hash(&mut h);
+        self.windows.shown().hash(&mut h);
+        self.ui.language.hash(&mut h);
+        std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
+        self.command_states.revision().hash(&mut h);
+        Some(h.finish())
+    }
+
+    /// Version stamp for `AppShell`'s `ribbon` / `ribbonDrop` slots (`None` when dropped down, Backstage, or Keytips are active).
+    pub(crate) fn ribbon_slot_version(&self) -> Option<u64> {
+        use std::hash::{Hash as _, Hasher as _};
+        if self.ribbon_dropped || self.ui.backstage || self.keytips_active || !self.dialog_host.is_empty() {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.has_document().hash(&mut h);
+        self.windows.shown().hash(&mut h);
+        self.session.document_id().hash(&mut h);
+        let home_collapsed = self.ui.tab == "Home"
+            && self.session.sel.is_collapsed()
+            && self.session.painter.is_none()
+            && self.session.column.is_none()
+            && !self.session.selects_whole_story();
+        home_collapsed.hash(&mut h);
+        if home_collapsed {
+            self.session.sel.focus.story.hash(&mut h);
+            self.session.sel.focus.path.hash(&mut h);
+            self.session.can_undo().hash(&mut h);
+            self.session.can_redo().hash(&mut h);
+            crate::ribbon::contextual_tabs(&self.session).hash(&mut h);
+            std::sync::Arc::as_ptr(&self.session.doc.styles).hash(&mut h);
+            self.session.doc.styles.gallery().len().hash(&mut h);
+            std::sync::Arc::as_ptr(&self.session.doc.numbering).hash(&mut h);
+            for c in &self.session.doc.settings.theme_colors {
+                (c.0, c.1, c.2).hash(&mut h);
+            }
+            let st = wordcraft_engine::cmd::format::cached_state(&self.session);
+            hash_json_value(&st, &mut h);
+            if let Some(p) = self.session.doc.para_at(&self.session.sel.focus) {
+                p.props.align.hash(&mut h);
+                p.props.bidi.hash(&mut h);
+                p.props.numbering.is_some().hash(&mut h);
+                if let Some(n) = &p.props.numbering {
+                    (n.num, n.level).hash(&mut h);
+                }
+            }
+        } else {
+            self.session.rev().hash(&mut h);
+            self.session.sel.anchor.hash(&mut h);
+            self.session.sel.focus.hash(&mut h);
+        }
+        self.session.pending.is_some().hash(&mut h);
+        if let Some(p) = &self.session.pending {
+            p.style.hash(&mut h);
+            p.font.hash(&mut h);
+            p.size.map(f32::to_bits).hash(&mut h);
+            p.bold.hash(&mut h);
+            p.italic.hash(&mut h);
+            p.strike.hash(&mut h);
+            p.double_strike.hash(&mut h);
+            p.underline.is_some().hash(&mut h);
+            p.color.is_some().hash(&mut h);
+            p.highlight.is_some().hash(&mut h);
+        }
+        self.session.copied_format.is_some().hash(&mut h);
+        self.session.painter.as_ref().map(|(_, _, sticky)| *sticky).hash(&mut h);
+        self.session.math.is_some().hash(&mut h);
+        self.session.md_source.is_some().hash(&mut h);
+        self.session.member.is_some().hash(&mut h);
+        self.session.also_selected.len().hash(&mut h);
+        self.session.column_mode.hash(&mut h);
+        self.session.column.is_some().hash(&mut h);
+        self.canvas.last_font_color.hash(&mut h);
+        self.canvas.last_shading.hash(&mut h);
+        self.canvas.last_highlight.hash(&mut h);
+        self.session.doc.settings.track_changes.hash(&mut h);
+        let v = &self.session.view;
+        std::mem::discriminant(&v.mode).hash(&mut h);
+        v.read_mode.hash(&mut h);
+        v.focus_mode.hash(&mut h);
+        v.full_screen_view.hash(&mut h);
+        v.marks.hash(&mut h);
+        v.field_codes.hash(&mut h);
+        self.session.prefs.marks.hidden.hash(&mut h);
+        v.ruler.hash(&mut h);
+        v.gridlines.hash(&mut h);
+        v.table_gridlines.hash(&mut h);
+        v.nav_pane.hash(&mut h);
+        v.styles_pane.hash(&mut h);
+        v.style_inspector.hash(&mut h);
+        v.comments_pane.hash(&mut h);
+        v.clipboard_pane.hash(&mut h);
+        v.smart_art_pane.hash(&mut h);
+        v.accessibility_pane.hash(&mut h);
+        v.alt_text_pane.hash(&mut h);
+        v.format_shape_pane.hash(&mut h);
+        v.multi_page.hash(&mut h);
+        v.single_column.hash(&mut h);
+        v.fit.hash(&mut h);
+        v.zoom.to_bits().hash(&mut h);
+        v.dark_mode.hash(&mut h);
+        v.show_markup.hash(&mut h);
+        v.track_changes_pane.hash(&mut h);
+        v.proofing.hash(&mut h);
+        v.hide_white_space.hash(&mut h);
+        v.full_screen.hash(&mut h);
+        v.hide_ink.hash(&mut h);
+        v.design_mode.hash(&mut h);
+        v.outline.show_level.hash(&mut h);
+        v.outline.first_line_only.hash(&mut h);
+        v.outline.hide_formatting.hash(&mut h);
+        v.read_column_width.map(f32::to_bits).hash(&mut h);
+        v.read_zoom.to_bits().hash(&mut h);
+        v.read_line_spacing.map(f32::to_bits).hash(&mut h);
+        std::mem::discriminant(&v.read_page_color).hash(&mut h);
+        std::mem::discriminant(&v.draw.mode).hash(&mut h);
+        for pen in [v.draw.pen, v.draw.pencil, v.draw.highlighter] {
+            pen.color.hash(&mut h);
+            pen.width.to_bits().hash(&mut h);
+        }
+        v.draw.ink_to_shape.hash(&mut h);
+        v.draw.replay.hash(&mut h);
+        v.draw.pens.len().hash(&mut h);
+        for p in &v.draw.pens {
+            p.kind.hash(&mut h);
+            p.color.hash(&mut h);
+            p.width.to_bits().hash(&mut h);
+        }
+        self.session.ribbon.tabs.len().hash(&mut h);
+        for t in &self.session.ribbon.tabs {
+            t.name.hash(&mut h);
+            t.hidden.hash(&mut h);
+            t.custom.hash(&mut h);
+            t.groups.len().hash(&mut h);
+            for g in &t.groups {
+                g.commands.hash(&mut h);
+            }
+        }
+        self.session.ribbon.qat().hash(&mut h);
+        std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
+        std::mem::discriminant(&self.session.units()).hash(&mut h);
+        self.session.prefs.region.hash(&mut h);
+        self.session.merge.kind.hash(&mut h);
+        self.session.merge.headers.hash(&mut h);
+        self.session.merge.rows.len().hash(&mut h);
+        self.session.merge.preview.hash(&mut h);
+        self.session.merge.record.hash(&mut h);
+        self.session.merge.highlight.hash(&mut h);
+        self.session.bib_style.hash(&mut h);
+        self.session.doc.sources.len().hash(&mut h);
+        for s in &self.session.doc.sources {
+            s.tag.hash(&mut h);
+            s.author.hash(&mut h);
+            s.title.hash(&mut h);
+        }
+        self.session.windows.available.hash(&mut h);
+        self.session.windows.current.hash(&mut h);
+        self.session.windows.side_by_side.hash(&mut h);
+        self.session.windows.sync_scroll.hash(&mut h);
+        self.session.windows.others.len().hash(&mut h);
+        for o in &self.session.windows.others {
+            o.id.hash(&mut h);
+            o.title.hash(&mut h);
+        }
+        self.ui.tab.hash(&mut h);
+        self.ui.nav_tab.hash(&mut h);
+        std::mem::discriminant(&self.ui.theme).hash(&mut h);
+        self.ui.ribbon_collapsed.hash(&mut h);
+        self.ui.quick_access_toolbar.hash(&mut h);
+        self.ui.language.hash(&mut h);
+        self.ui.recent_colors.hash(&mut h);
+        self.ui.recent_symbols.len().hash(&mut h);
+        for sym in &self.ui.recent_symbols {
+            sym.ch.hash(&mut h);
+            sym.font.hash(&mut h);
+        }
+        self.ui.font_picker.recent.hash(&mut h);
+        self.ui.font_picker.favorites.hash(&mut h);
+        self.ui.dark_page.hash(&mut h);
+        self.font_generation.hash(&mut h);
+        if self.ui.tab == "Review" {
+            wordcraft_engine::proof::dictionary_generation().hash(&mut h);
+        }
+        self.equation_symbol_set.hash(&mut h);
+        self.smart_art_item.hash(&mut h);
+        self.canvas.object_gesture().is_some().hash(&mut h);
+        self.canvas.table_tool.hash(&mut h);
+        self.canvas.link_from.is_some().hash(&mut h);
+        self.command_states.revision().hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
+        if self.chrome.ribbon_context_menu {
+            (true, self.chrome.ribbon_context_menu_tick).hash(&mut h);
+        }
+        Some(h.finish())
+    }
+
+    /// Version stamp for `AppShell`'s `status` slot (`None` while a transient status message is shown).
+    pub(crate) fn status_bar_slot_version(&self) -> Option<u64> {
+        use std::hash::{Hash as _, Hasher as _};
+        // A message runs live: the kept-draft reason stands in for a status message, so it does too.
+        if self.status_message().is_some() || crate::panes::resolved_comment_draft(self).is_some() || self.keytips_active {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.has_document().hash(&mut h);
+        self.windows.shown().hash(&mut h);
+        self.session.document_id().hash(&mut h);
+        self.session.rev().hash(&mut h);
+        self.session.sel.anchor.hash(&mut h);
+        self.session.sel.focus.hash(&mut h);
+        self.canvas.viewed_page.hash(&mut h);
+        self.session.page_hint.hash(&mut h);
+        self.status_counts.0.hash(&mut h);
+        std::mem::discriminant(&self.ui.status_count).hash(&mut h);
+        self.ui.language.hash(&mut h);
+        self.session.prefs.default_language.hash(&mut h);
+        self.session.prefs.overtype.hash(&mut h);
+        self.session.prefs.count_notes.hash(&mut h);
+        self.session.prefs.marks.hidden.hash(&mut h);
+        std::mem::discriminant(&self.session.view.mode).hash(&mut h);
+        self.session.view.read_mode.hash(&mut h);
+        self.session.view.read_zoom.to_bits().hash(&mut h);
+        self.session.view.zoom.to_bits().hash(&mut h);
+        self.session.view.dark_mode.hash(&mut h);
+        self.session.view.marks.hash(&mut h);
+        self.session.view.field_codes.hash(&mut h);
+        self.session.view.show_markup.hash(&mut h);
+        self.session.view.read_width.to_bits().hash(&mut h);
+        self.session.view.read_height.to_bits().hash(&mut h);
+        self.session.view.read_line_spacing.map(f32::to_bits).hash(&mut h);
+        self.session.view.read_column_width.map(f32::to_bits).hash(&mut h);
+        self.chrome.page_total.hash(&mut h);
+        self.session.doc.settings.track_changes.hash(&mut h);
+        self.session.read_aloud.open.hash(&mut h);
+        self.chrome.status_fit.step().hash(&mut h);
+        self.font_generation.hash(&mut h);
+        wordcraft_engine::proof::dictionary_generation().hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
+        self.command_states.revision().hash(&mut h);
+        Some(h.finish())
+    }
+}
+
+/// Hashes a cached `format::state` JSON value without allocating.
+fn hash_json_value(v: &serde_json::Value, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    std::mem::discriminant(v).hash(h);
+    match v {
+        serde_json::Value::Null => {}
+        serde_json::Value::Bool(b) => b.hash(h),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                (0u8, u).hash(h);
+            } else if let Some(i) = n.as_i64() {
+                (1u8, i).hash(h);
+            } else if let Some(f) = n.as_f64() {
+                (2u8, f.to_bits()).hash(h);
+            }
+        }
+        serde_json::Value::String(s) => s.hash(h),
+        serde_json::Value::Array(arr) => {
+            arr.len().hash(h);
+            for item in arr {
+                hash_json_value(item, h);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            map.len().hash(h);
+            for (k, val) in map {
+                k.hash(h);
+                hash_json_value(val, h);
+            }
+        }
     }
 }
 

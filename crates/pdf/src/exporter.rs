@@ -1,5 +1,5 @@
 use super::export::Fit;
-use super::glyphs::{baseline, cluster_ends, glyph_id, glyph_outlines, left_to_right, split_clusters, visual_order};
+use super::glyphs::{baseline, cluster_ends, glyph_id, glyph_outlines, left_to_right, split_clusters_with_actual, visual_order};
 use super::options::{PdfError, PdfOptions};
 use super::paint::{append_path, fill, grown, norm, ok, paint_fill, pdf_line_cap, rect_path, shape_effects, shape_path};
 use super::picture::{Vector, build_vector, load_image, paint_of, vector_picture};
@@ -17,6 +17,29 @@ mod nav;
 mod objects;
 pub(crate) use objects::ObjectLookup;
 mod text;
+
+/// Where a link annotation's `OBJR` attaches in the structure tree.
+#[derive(Clone, Copy)]
+pub(crate) enum LinkTag {
+    /// Inside an existing `Tag::Link` group at `(para, child)` in `Exporter::tags`, with
+    /// reading-order position `at` as fallback.
+    Group { para: usize, child: usize, at: (usize, usize) },
+    /// Outside any paragraph (for example a header or footer artifact), as its own `Link`
+    /// structure element placed at reading-order position `at`.
+    Standalone((usize, usize)),
+}
+
+pub(crate) struct LinkRect {
+    pub(crate) x0: f32,
+    pub(crate) y0: f32,
+    pub(crate) x1: f32,
+    pub(crate) y1: f32,
+    pub(crate) target: String,
+    /// `(para_idx, child_idx)` in `Exporter::tags` for this link's `Tag::Link` group.
+    pub(crate) tag: Option<(usize, usize)>,
+    /// Reading-order position ([`TagEntry::at`]) where this link was drawn.
+    pub(crate) at: (usize, usize),
+}
 
 pub(crate) struct Exporter<'a> {
     pub(crate) doc: &'a Document,
@@ -42,8 +65,10 @@ pub(crate) struct Exporter<'a> {
     pub(crate) objects: ObjectLookup<'a>,
     /// Where the item being drawn is read ([`TagEntry::at`]).
     pub(crate) at: (usize, usize),
-    /// Link rectangles on the current page: (x0, y0, x1, y1, target).
-    pub(crate) links: Vec<(f32, f32, f32, f32, String)>,
+    /// Link rectangles on the current page.
+    pub(crate) links: Vec<LinkRect>,
+    /// Index in `links` touched by the most recent `Draw::Glyphs` item, if any.
+    pub(crate) last_link: Option<usize>,
     /// Bookmark positions by name (the first of a name wins), gathered once: looking each internal
     /// link up by walking the whole document made a long document with a linked table of contents
     /// take seconds to export.
@@ -194,11 +219,60 @@ impl Exporter<'_> {
         }
     }
 
+    /// Attach a paragraph's marked-content `id` to its `Tag::Link` group when `draw` recorded a
+    /// link rectangle, or directly to the paragraph entry otherwise.
+    fn attach_para_link(&mut self, idx: usize, id: Identifier) {
+        if let Some(li) = self.last_link.take()
+            && let Some(link) = self.links.get_mut(li)
+        {
+            if let Some((p_idx, c_idx)) = link.tag
+                && let Some(Node::Group(g)) = self.tags.get_mut(p_idx).and_then(|e| e.children.get_mut(c_idx))
+            {
+                g.push(Node::Leaf(id));
+                return;
+            }
+            if let Some(e) = self.tags.get_mut(idx) {
+                let c_idx = e.children.len();
+                e.children.push(Node::Group(TagGroup::with_children(Tag::Link, vec![Node::Leaf(id)])));
+                link.tag = Some((idx, c_idx));
+                return;
+            }
+        }
+        if let Some(e) = self.tags.get_mut(idx) {
+            e.children.push(Node::Leaf(id));
+        }
+    }
+
+    /// Attach a link annotation's `OBJR` identifier to its `Tag::Link` group, or add a standalone
+    /// `Div -> Link` entry holding just the `OBJR` when the link has no paragraph group (such as
+    /// a link drawn inside a header or footer artifact).
+    pub(crate) fn attach_link_annotation(&mut self, tag: LinkTag, annot_id: Identifier) {
+        if let LinkTag::Group { para, child, .. } = tag
+            && let Some(Node::Group(g)) = self.tags.get_mut(para).and_then(|e| e.children.get_mut(child))
+        {
+            g.children.insert(0, Node::Leaf(annot_id));
+            return;
+        }
+        let at = match tag {
+            LinkTag::Group { at, .. } | LinkTag::Standalone(at) => at,
+        };
+        let g = TagGroup::with_children(Tag::Link, vec![Node::Leaf(annot_id)]);
+        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source: None, at });
+    }
+
     /// One draw of a paragraph's line, tagged for what it is: text as the paragraph's content
     /// (structure entry `idx`), pictures and figures on their own, anything else an artifact.
     fn line_item(&mut self, s: &mut Surface, d: &Draw, idx: usize, story: StoryRef, path: &DocPath) {
         match d {
-            Draw::Glyphs { .. } | Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
+            Draw::Glyphs { link: Some(_), .. } if self.opts.tagged && self.opts.links => {
+                self.last_link = None;
+                let id = s.start_tagged(ContentTag::Span(SpanTag::empty()));
+                self.draw(s, d);
+                s.end_tagged();
+                self.attach_para_link(idx, id);
+            }
+            Draw::Glyphs { .. } => self.draw_glyphs_item(s, d, Some(idx)),
+            Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
             // A picture marked decorative: an artifact screen readers skip.
             Draw::Image { decorative: true, .. } => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
             Draw::Image { alt, .. } => self.tagged(s, Role::Figure(Some((story, path))), Some(alt), |me, s| me.draw(s, d)),
@@ -231,6 +305,9 @@ impl Exporter<'_> {
     /// Draws the content of a single page (background, watermark, headers, footers, body items, and comments) onto the surface.
     pub(crate) fn page(&mut self, s: &mut Surface, page: &Page, w: f32, h: f32) {
         self.at = (self.at.0.saturating_add(1), 0);
+        // A paragraph's continuation gets its own entry so this page's header links and the
+        // previous page's footer links are read before the continued text.
+        self.tag_index.clear();
         if let Some(c) = self.doc.settings.page_color
             && let Some(p) = rect_path(&Rect::new(0.0, 0.0, w, h))
         {
@@ -253,7 +330,17 @@ impl Exporter<'_> {
         let dopts = self.opts.display_options();
         // What the items share (the authors' colours, the clipped cells) is worked out once per page.
         let shown = ItemDisplay::new(self.doc, page);
-        for it in page.header.iter().chain(page.footer.iter()) {
+        self.at.1 = 0;
+        for it in &page.header {
+            let draws = shown.draws(it, &dopts);
+            self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
+                for d in &draws {
+                    me.draw(s, d);
+                }
+            });
+        }
+        self.at.1 = usize::MAX;
+        for it in &page.footer {
             let draws = shown.draws(it, &dopts);
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
                 for d in &draws {
@@ -262,11 +349,11 @@ impl Exporter<'_> {
             });
         }
         for (i, it) in page.items.iter().enumerate() {
-            self.at.1 = page.reading.get(i).copied().unwrap_or(i);
+            self.at.1 = page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1);
             let draws = shown.draws(it, &dopts);
             match it {
-                Placed::Lines { story, path, para, .. } => {
-                    let idx = self.entry(*story, path, para);
+                Placed::Lines { story, path, para, l0, l1, .. } => {
+                    let idx = self.entry(*story, path, para, *l0..*l1);
                     for d in &draws {
                         self.line_item(s, d, idx, *story, path);
                     }
@@ -326,21 +413,33 @@ impl Exporter<'_> {
         p.text_without(&dropped)
     }
 
-    /// The structure entry for a paragraph (created on first sight, in reading order).
-    fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout) -> usize {
-        if let Some(i) = self.tag_index.get(&(story, path.clone())) {
-            return *i;
-        }
-        let kind: TagKind = match self.doc.para(story, path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
-            Some(Some(l)) if l < 6 => {
+    /// The structure entry for a paragraph on this page. A heading starts at its first visible line.
+    fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout, lines: std::ops::Range<usize>) -> usize {
+        let key = (story, path.clone());
+        let existing = self.tag_index.get(&key).copied();
+        let heading: Option<TagKind> = match self.doc.para(story, path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
+            Some(Some(l)) if l < 6 && lines.contains(&nav::first_heading_line(pl)) => {
                 let title = self.doc.para(story, path).map(|p| self.title_text(p, pl).trim().chars().take(200).collect::<String>());
-                Tag::Hn(NonZeroU16::new(u16::from(l) + 1).unwrap_or(NonZeroU16::MIN), title).into()
+                Some(Tag::Hn(NonZeroU16::new(u16::from(l) + 1).unwrap_or(NonZeroU16::MIN), title).into())
             }
-            _ => Tag::P.into(),
+            _ => None,
         };
-        self.tags.push(TagEntry { kind, children: Vec::new(), source: Some((story, path.clone())), at: self.at });
+        if let Some(i) = existing {
+            // A break-only piece in an earlier column can already have opened an entry: empty, or
+            // holding only the list number the layout still draws before a column break.
+            if let Some(kind) = heading
+                && !matches!(self.tags[i].kind, TagKind::Hn(..))
+            {
+                self.tags[i].kind = kind;
+                if self.tags[i].children.is_empty() {
+                    self.tags[i].at = self.at;
+                }
+            }
+            return i;
+        }
+        self.tags.push(TagEntry { kind: heading.unwrap_or_else(|| Tag::P.into()), children: Vec::new(), source: Some(key.clone()), at: self.at });
         let i = self.tags.len() - 1;
-        self.tag_index.insert((story, path.clone()), i);
+        self.tag_index.insert(key, i);
         i
     }
 
