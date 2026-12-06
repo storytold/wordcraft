@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use craft::font_manager::missing::MissingFontsWords;
-use craft::font_manager::picker::FontPickerSettings;
 use craft::host::{Host, PickKind, ScriptedFiles};
 use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Bind, Props as _, Show as _, tooltip};
+use craft::ui::contract::{Props as _, Show as _, tooltip};
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::kittest::{By, NodeT, Queryable};
@@ -371,22 +370,23 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
     assert_eq!(h.state().1, MISSING, "picking Add Font… should leave the family unchanged");
 }
 
-/// #6722: clicking the dropdown arrow in `font_picker` opens Recently Used Fonts and All Fonts;
+/// #6722: clicking the dropdown arrow in `font_box` opens Recently Used Fonts and All Fonts;
 /// clicking inside the field keeps the dropdown open; clicking the arrow again closes it.
 #[test]
 fn clicking_the_font_arrow_toggles_dropdown_and_field_click_keeps_it_open() {
-    let catalog = fixed_catalog();
     let recent_family = "Source Serif 4".to_string();
-    let mut settings = FontPickerSettings::default();
-    settings.recent = vec![recent_family.clone()];
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default());
+    app.ui.language = "en".into();
+    app.font_catalog = Some(fixed_catalog());
+    app.ui.font_picker.recent = vec![recent_family.clone()];
     let mut family = "Source Sans 3".to_string();
 
     let mut h = crate::test_harness::builder().with_size(vec2(400.0, 600.0)).build_ui(move |ui| {
-        let _ = super::font_picker("Font", Bind::bound(&mut family), &catalog, Bind::bound(&mut settings), &[], None).show(ui);
+        let _ = super::font_box(ui, &mut app, "Font", &mut family);
     });
     h.run_steps(2);
 
-    h.get(By::new().role(Role::Button).label_contains("Font")).click();
+    h.get(By::new().role(Role::Button).label("Fonts")).click();
     h.run_steps(2);
     assert!(h.query_by_label("Recently Used Fonts").is_some(), "recently used fonts show up on arrow click");
     assert!(h.query_by_label("All Fonts").is_some(), "all fonts show up on arrow click");
@@ -396,7 +396,7 @@ fn clicking_the_font_arrow_toggles_dropdown_and_field_click_keeps_it_open() {
     h.run_steps(2);
     assert!(h.query_by_label("All Fonts").is_some(), "dropdown remains open on click inside field");
 
-    h.get(By::new().role(Role::Button).label_contains("Font")).click();
+    h.get(By::new().role(Role::Button).label("Fonts")).click();
     h.run_steps(2);
     assert!(h.query_by_label("All Fonts").is_none(), "dropdown closes on arrow click toggle");
 }
