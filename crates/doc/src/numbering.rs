@@ -403,6 +403,13 @@ impl Counters {
         // A "none" level (Word's numFmt none) still counts and restarts the levels below it; only
         // its number reads as nothing, so its literal text ("RESPONSE:") shows (#4985).
         let def = level_def(lv)?.clone();
+        // A level not restarted yet counts from its abstract list's start: one this list defines
+        // itself counts on with the abstract list. A level a paragraph of this list restarts, by
+        // counting above it, starts again at this list's start override for it, every time, or
+        // else at the start of this list's definition of it (measured in Word for Windows, #7381).
+        let start_of = |k: usize| abs.levels.get(k).or_else(|| level_def(k)).map_or(1, |l| l.start);
+        let restart_at =
+            |k: usize| n.start_overrides.iter().find(|(l, _)| *l as usize == k).map(|(_, s)| *s).or_else(|| level_def(k).map(|l| l.start));
         let st = self.state.entry(abs.id).or_insert([0; 9]);
         let fl = self.flags.entry(abs.id).or_default();
         // Only this level's override, not the num's others: the counters are shared by every
@@ -433,11 +440,11 @@ impl Counters {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => None,
             };
-            *v = start.or(f.first).unwrap_or_else(|| level_def(k).map_or(1, |l| l.start));
+            *v = start.or(f.first).unwrap_or_else(|| start_of(k));
             *f = LevelFlags { started: true, first: None };
         }
         if let (Some(v), Some(f)) = (st.get_mut(lv), fl.get_mut(lv)) {
-            *v = if f.started { v.saturating_add(1) } else { f.first.unwrap_or(def.start) };
+            *v = if f.started { v.saturating_add(1) } else { f.first.unwrap_or_else(|| start_of(lv)) };
             *f = LevelFlags { started: true, first: None };
         }
         // Deeper levels restart, unless they never restart or only restart after a level above
@@ -446,7 +453,7 @@ impl Counters {
             let restarts = level_def(d).is_none_or(|l| l.restart && l.restart_after.is_none_or(|k| lv < k as usize));
             if restarts {
                 *deeper = 0;
-                *f = LevelFlags::default();
+                *f = LevelFlags { started: false, first: restart_at(d) };
                 self.labels.remove(&(abs.id, d as u8));
             }
         }
@@ -602,13 +609,66 @@ mod tests {
         assert_eq!(counters.started(&numbering, second_id).unwrap()[..2], [true, true]);
     }
 
+    /// #7381: a level a list defines itself (Word's lvlOverride/lvl) counts on with its abstract
+    /// list, from the abstract list's start; its own start counts with a start override, which
+    /// restarts the level there (measured in Word for Windows: 5. F. G. 8. I. and 5. C. D. 5. F.).
+    #[test]
+    fn a_level_a_list_defines_itself_counts_on_with_its_abstract_list() {
+        for (overrides, want) in [(vec![], ["5.", "F.", "G.", "8.", "I."]), (vec![(0, 3)], ["5.", "C.", "D.", "5.", "F."])] {
+            let mut n = Numbering::default();
+            let first = n.add_list(ListKind::Numbered);
+            let abs = n.num(first).unwrap().abstract_id;
+            n.abstracts.iter_mut().find(|a| a.id == abs).unwrap().levels[0].start = 5;
+            let letters = Level { format: NumFormat::UpperLetter, text: "%1.".into(), start: 3, ..Level::default() };
+            let second = n.free_num_id().unwrap();
+            n.nums.push(Num { id: second, abstract_id: abs, start_overrides: overrides.clone(), level_overrides: vec![(0, letters)] });
+            let labels = |order: &[u32]| {
+                let mut c = Counters::default();
+                order.iter().map(|id| c.next_label(&n, *id, 0).unwrap().0).collect::<Vec<String>>()
+            };
+            assert_eq!(labels(&[first, second, second, first, second]), want, "{overrides:?}");
+            if overrides.is_empty() {
+                // Used first, it starts at the abstract list's 5, not its own 3: E. F. 7. H.
+                assert_eq!(labels(&[second, second, first, second]), ["E.", "F.", "7.", "H."]);
+            }
+        }
+    }
+
+    /// A level 2 that list 2 defines itself (upper letters from 3, the abstract list's from 5)
+    /// starts at the abstract list's start until a level 1 restarts it, and then at the start the
+    /// restarting paragraph's list gives it: its start override, every time, or its own
+    /// definition's start (measured in Word for Windows, #7381).
+    #[test]
+    fn a_restarted_level_starts_where_the_restarting_list_says() {
+        let lvl = |format, text: &str, start| Level { format, text: text.into(), start, ..Level::default() };
+        let case = |overrides: Vec<(u8, u32)>, own: Option<Level>, items: &[(u32, u8)]| {
+            let mut n = Numbering::default();
+            let plain = n.try_add_levels(None, vec![lvl(NumFormat::Decimal, "%1.", 1), lvl(NumFormat::UpperLetter, "%2)", 5)]).unwrap();
+            let abs = n.num(plain).unwrap().abstract_id;
+            let id = n.free_num_id().unwrap();
+            n.nums.push(Num { id, abstract_id: abs, start_overrides: overrides, level_overrides: own.into_iter().map(|l| (1, l)).collect() });
+            let mut c = Counters::default();
+            items.iter().map(|&(list, level)| c.next_label(&n, if list == 1 { plain } else { id }, level).unwrap().0).collect::<Vec<String>>()
+        };
+        let own = || Some(lvl(NumFormat::UpperLetter, "%2)", 3));
+        let nested = [(2, 0), (2, 1), (2, 1), (2, 0), (2, 1)];
+        assert_eq!(case(vec![], own(), &nested), ["1.", "C)", "D)", "2.", "C)"]);
+        assert_eq!(case(vec![(1, 3)], own(), &nested), ["1.", "C)", "D)", "2.", "C)"]);
+        assert_eq!(case(vec![(1, 7)], None, &nested), ["1.", "G)", "H)", "2.", "G)"], "the override again at each restart");
+        assert_eq!(case(vec![], own(), &[(2, 1), (2, 1), (2, 0), (2, 1)]), ["E)", "F)", "2.", "C)"], "not restarted yet");
+        assert_eq!(case(vec![], own(), &[(1, 0), (2, 1), (2, 1), (1, 0), (2, 1)]), ["1.", "E)", "F)", "2.", "E)"], "restarted by the plain list");
+        assert_eq!(case(vec![], own(), &[(2, 0), (1, 1), (2, 1), (2, 0), (1, 1)]), ["1.", "C)", "D)", "2.", "C)"], "restarted by list 2");
+    }
+
     #[test]
     fn a_huge_level_text_gives_a_bounded_label() {
         let mut n = Numbering::default();
         let id = n.add_list(ListKind::Numbered);
         let huge = Level { format: NumFormat::UpperRoman, text: "%1".repeat(30_000), start: u32::MAX, ..Level::default() };
         if let Some(num) = n.nums.iter_mut().find(|x| x.id == id) {
+            // The level's own start counts with a start override (as Word's lvlOverride reads).
             num.level_overrides = vec![(0, huge)];
+            num.start_overrides = vec![(0, u32::MAX)];
         }
         let mut c = Counters::default();
         let label = c.next_label(&n, id, 0).unwrap().0;
