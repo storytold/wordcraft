@@ -122,6 +122,8 @@ impl FontRequest {
             form.color = bullet.color;
             form.for_bullet = true;
             form.opened();
+            // Treat bullet-font initialization as initial dialog open so sync_notes does not announce (#9671).
+            form.notes_for = None;
             form.sync_notes(app);
         }
         form
@@ -264,18 +266,21 @@ impl FontForm {
                 }
             }
         }
-        let was_open = self.notes_for.is_some();
+        let prev_names = self.notes_for.as_ref().map(|(f, ea, _)| (f.trim().to_string(), ea.trim().to_string()));
         let prev_font = self.shown_as.clone();
         let prev_ea = self.shown_as_ea.clone();
         let stored_font = self.box_stored(0, self.font.trim());
         let stored_ea = self.box_stored(1, self.font_ea.trim());
         let next_font = app.font_dialog_warning(&stored_font);
         let next_ea = app.east_asian_font_box_warning(&stored_ea, &stored_font);
-        if was_open {
+        if let Some((prev_name_font, prev_name_ea)) = prev_names {
             let words = app.host.words().set::<craft::font_manager::missing::MissingFontsWords>();
             let mut notes = Vec::new();
-            for (family, prev, next) in [(self.font_ea.trim(), &prev_ea, &next_ea), (self.font.trim(), &prev_font, &next_font)] {
-                if next != prev
+            for (family, prev_family, prev, next) in [
+                (self.font_ea.trim(), prev_name_ea.as_str(), &prev_ea, &next_ea),
+                (self.font.trim(), prev_name_font.as_str(), &prev_font, &next_font),
+            ] {
+                if (family != prev_family || next != prev)
                     && let Some(face) = next
                 {
                     // The note the font box shows: the missing-font sentence, then the advice for its Add Font… row.
@@ -640,5 +645,17 @@ mod tests {
 
         assert_eq!(form.box_stored(0, form.font.trim()), missing_stored);
         assert_eq!(form.shown_as(), app.font_dialog_warning(missing_stored).as_deref());
+    }
+
+    #[test]
+    fn bullet_font_request_does_not_announce_missing_note_on_open() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        const MISSING: &str = "MissingBulletFontXyz";
+        assert!(app.font_dialog_warning(MISSING).is_some(), "missing bullet font must produce a warning");
+
+        let form = FontRequest::bullet(DefineBulletForm { font: MISSING.into(), ..Default::default() }).into_form(&mut app);
+
+        assert_eq!(form.shown_as(), app.font_dialog_warning(MISSING).as_deref());
+        assert!(app.announcement.is_none(), "opening Font from Define New Bullet must not announce");
     }
 }

@@ -26,18 +26,18 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
     let list = app.session.run("review.comments", &json!({})).unwrap_or_default();
     // Comment ids are the document's own; another window's document has the same ones.
     let document = app.session.document_id();
-    let draft_blocked = resolved_comment_draft(app).is_some();
+    let kept_draft = resolved_comment_draft(app);
     Stack::new().fill_width().show(ui, |ui, _| {
         for c in list.as_array().cloned().unwrap_or_default() {
             let id = c.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
             let author = c.get("author").and_then(Value::as_str).unwrap_or("").to_owned();
-            GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c, draft_blocked));
+            GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c, kept_draft));
         }
     });
 }
 
 /// One comment's card: its time and state, its text, and its actions.
-fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, c: &Value, draft_blocked: bool) {
+fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, c: &Value, kept_draft: Option<u32>) {
     let when = app.session.doc.comments.get(&id).map(crate::local_time::comment_time).unwrap_or_default();
     let resolved = c.get("resolved").and_then(Value::as_bool).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -46,7 +46,10 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
             Text::new(tl!("Resolved").to_owned()).show(ui);
         }
     });
-    comment_field(app, ui, document, id, resolved, draft_blocked);
+    if kept_draft == Some(id) {
+        Text::new(tl!("Reopen this comment to recover its draft.").to_owned()).show(ui);
+    }
+    comment_field(app, ui, document, id, resolved, kept_draft.is_some());
     let open_key = egui::Id::unique(("comment_reply_open", document, id));
     let mut replying = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {

@@ -1180,6 +1180,23 @@ fn changing_font_to_missing_announces_note_in_live_region() {
     }
     let announced = live_text(&h);
     assert!(announced.iter().any(|t| t == &note), "expected live announcement {note:?}, got {announced:?}");
+
+    // #9670: switching to another missing font with the same substitute still announces the new note.
+    const MISSING_TWO: &str = "MissingScreenReaderFontTwo";
+    let sub_two = h.state_mut().font_dialog_warning(MISSING_TWO).expect("second missing font warning");
+    assert_eq!(sub_two, substitute);
+    let note_two = format!("{} {}", words.shown_as.fill(&[("family", MISSING_TWO), ("face", &sub_two)]), words.add_font.as_str());
+    h.get_by_role_and_label(Role::ComboBox, "Font:").click();
+    h.step();
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(egui::Event::Text(MISSING_TWO.into()));
+    h.step();
+    h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    let announced = live_text(&h);
+    assert!(announced.iter().any(|t| t == &note_two), "expected live announcement {note_two:?}, got {announced:?}");
 }
 
 // ---------------------------------------------------------------- Find and Replace
@@ -1485,6 +1502,9 @@ fn page_setup_stages_a_reduced_gutter_before_resizing() {
         ((600.0, 900.0), (-400.0, 400.0, 20.0, 20.0), 500.0, (500.0, 1000.0), (-400.0, 500.0, 20.0, 20.0), 20.0),
         // Even the reduced gutter cannot fit the turned old width of 600 pt.
         ((900.0, 600.0), (20.0, 20.0, 20.0, 20.0), 800.0, (650.0, 800.0), (30.0, 30.0, 10.0, 10.0), 590.0),
+        // #9667: a larger or unchanged gutter on a rotated page also clears the turned old width.
+        ((900.0, 600.0), (20.0, 20.0, 100.0, 100.0), 590.0, (700.0, 800.0), (20.0, 20.0, 10.0, 10.0), 600.0),
+        ((900.0, 600.0), (20.0, 20.0, 100.0, 100.0), 590.0, (700.0, 800.0), (20.0, 20.0, 10.0, 10.0), 590.0),
     ] {
         let mut app = app_with("Page");
         let s = &mut app.session.doc.last_section;

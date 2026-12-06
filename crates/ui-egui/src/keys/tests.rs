@@ -388,7 +388,7 @@ fn the_ignored_paste_event_never_reaches_an_open_equation() {
 /// subsequent plain `V` does not paste the new clipboard offer (passing the text event through
 /// instead; extends `mod_v_released_mod_first_pastes_the_clipboard_picture` to HTML bold paste).
 #[test]
-fn mod_v_released_mod_first_pastes_html_and_later_v_types() {
+fn mod_v_released_mod_first_pastes_html_and_later_v_does_not_paste() {
     let ctrl = mod_held();
     let mut h = alt_frame_app();
     run(&mut h, "text.insert", json!({"text": "x"}));

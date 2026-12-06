@@ -543,6 +543,12 @@ mod comment_wrapping {
 
         let mut h = pane(&["First comment.".to_owned()]);
         let id = *h.state().session.doc.comments.keys().next().expect("a comment");
+        h.state_mut().run("review.reply", json!({"id": id, "text": "A reply."})).unwrap();
+        // Move the caret into the second paragraph (`Beta`), which has no comment, so `resolveComment` without an id fails.
+        h.state_mut().run("select.text", json!({"text": "Beta"})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        // 1. Comment draft stays uncommitted and undo depth unchanged across all three refusal paths.
         let field = field_lines(&h, "Comment", "First comment.").0.center();
         click_at(&mut h, field);
         press_key(&mut h, egui::Key::End);
@@ -550,6 +556,7 @@ mod comment_wrapping {
         assert!(crate::panes::has_comment_drafts(h.state()));
 
         let undo_before = h.state().session.undo_depth();
+        assert!(h.state_mut().execute("review.resolveComment", json!({})).is_err());
         assert!(h.state_mut().execute("review.resolveComment", json!({"id": "bad"})).is_err());
         assert!(h.state_mut().execute("review.resolveComment", json!({"id": 999_999})).is_err());
 
@@ -557,6 +564,25 @@ mod comment_wrapping {
         assert_eq!(doc.plain_text(StoryRef::Part(doc.comments[&id].part)), "First comment.");
         assert!(!doc.comments[&id].resolved);
         assert_eq!(h.state().session.undo_depth(), undo_before);
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        // 2. Reply draft also stays uncommitted and undo depth unchanged on refused resolve.
+        let reply_field = field_lines(&h, "Comment", "A reply.").0.center();
+        click_at(&mut h, reply_field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Reply draft.");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        let undo_before_reply = h.state().session.undo_depth();
+        assert!(h.state_mut().execute("review.resolveComment", json!({})).is_err());
+        assert!(h.state_mut().execute("review.resolveComment", json!({"id": "bad"})).is_err());
+        assert!(h.state_mut().execute("review.resolveComment", json!({"id": 999_999})).is_err());
+
+        let doc = &h.state().session.doc;
+        let reply = doc.comments.values().find(|c| c.parent == Some(id)).expect("the reply");
+        assert_eq!(doc.plain_text(StoryRef::Part(reply.part)), "A reply.");
+        assert!(!doc.comments[&id].resolved);
+        assert_eq!(h.state().session.undo_depth(), undo_before_reply);
         assert!(crate::panes::has_comment_drafts(h.state()));
     }
 }

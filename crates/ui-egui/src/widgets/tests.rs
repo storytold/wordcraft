@@ -396,6 +396,24 @@ fn clicking_the_font_arrow_toggles_dropdown_and_field_click_keeps_it_open() {
     h.run_steps(2);
     assert!(h.query_by_label("All Fonts").is_some(), "dropdown remains open on click inside field");
 
+    // Scroll to the bottom of the dropdown to verify `font_box` action rows are wired.
+    let list_center = h.get_by_role_and_label(Role::ListBox, "Fonts").rect().center();
+    h.event(egui::Event::PointerMoved(list_center));
+    for _ in 0..30 {
+        if h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some() {
+            break;
+        }
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Page,
+            delta: vec2(0.0, -20.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        h.step();
+    }
+    assert!(h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some(), "font_box action rows show up in dropdown");
+
     h.get(By::new().role(Role::Button).label("Fonts")).click();
     h.run_steps(2);
     assert!(h.query_by_label("All Fonts").is_none(), "dropdown closes on arrow click toggle");
