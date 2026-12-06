@@ -111,7 +111,7 @@ pub struct FindState {
     /// Matches from the last search: (start, end).
     #[serde(skip)]
     pub results: Vec<(Pos, Pos)>,
-    /// Generation counter bumped every time `results` is replaced or cleared.
+    /// Generation counter bumped every time `results` changes.
     #[serde(skip)]
     pub results_gen: u64,
     pub current: usize,
@@ -123,14 +123,20 @@ pub struct FindState {
 }
 
 impl FindState {
+    /// Replaces `results`, bumping `results_gen` only when they differ, so a repeated search that
+    /// finds the same matches (Find Next after a Navigation pane search) keeps the generation.
     pub fn set_results(&mut self, results: Vec<(Pos, Pos)>) {
-        self.results = results;
-        self.results_gen = self.results_gen.wrapping_add(1);
+        if self.results != results {
+            self.results = results;
+            self.results_gen = self.results_gen.wrapping_add(1);
+        }
     }
 
     pub fn clear_results(&mut self) {
-        self.results.clear();
-        self.results_gen = self.results_gen.wrapping_add(1);
+        if !self.results.is_empty() {
+            self.results.clear();
+            self.results_gen = self.results_gen.wrapping_add(1);
+        }
     }
 }
 
