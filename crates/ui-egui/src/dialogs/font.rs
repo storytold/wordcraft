@@ -271,19 +271,18 @@ impl FontForm {
         let next_font = app.font_dialog_warning(&stored_font);
         let next_ea = app.east_asian_font_box_warning(&stored_ea, &stored_font);
         if was_open {
-            let mut parts = Vec::new();
-            if next_ea != prev_ea
-                && let Some(text) = &next_ea
-            {
-                parts.push(text.as_str());
+            let words = app.host.words().set::<craft::font_manager::missing::MissingFontsWords>();
+            let mut notes = Vec::new();
+            for (family, prev, next) in [(self.font_ea.trim(), &prev_ea, &next_ea), (self.font.trim(), &prev_font, &next_font)] {
+                if next != prev
+                    && let Some(face) = next
+                {
+                    // The note the font box shows: the missing-font sentence, then the advice for its Add Font… row.
+                    notes.push(format!("{} {}", words.shown_as.fill(&[("family", family), ("face", face)]), words.add_font.as_str()));
+                }
             }
-            if next_font != prev_font
-                && let Some(text) = &next_font
-            {
-                parts.push(text.as_str());
-            }
-            if !parts.is_empty() {
-                crate::announce::say(app, parts.join("; "));
+            if !notes.is_empty() {
+                crate::announce::say(app, notes.join(" "));
             }
         }
         self.shown_as = next_font;

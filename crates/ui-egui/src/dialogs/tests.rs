@@ -1075,14 +1075,17 @@ fn changing_font_to_missing_announces_note_in_live_region() {
             .filter_map(|n| n.accesskit_node().value())
             .collect::<Vec<_>>()
     };
-    let want = h.state_mut().font_dialog_warning("MissingScreenReaderFont").expect("missing font warning");
-    assert!(!live_text(&h).iter().any(|t| t == &want), "opening the dialog does not announce an unchanged note");
+    const MISSING: &str = "MissingScreenReaderFont";
+    let substitute = h.state_mut().font_dialog_warning(MISSING).expect("missing font warning");
+    let words = h.state().host.words().set::<craft::font_manager::missing::MissingFontsWords>();
+    let note = format!("{} {}", words.shown_as.fill(&[("family", MISSING), ("face", &substitute)]), words.add_font.as_str());
+    assert!(!live_text(&h).iter().any(|t| t == &note), "opening the dialog does not announce an unchanged note");
 
     h.get_by_role_and_label(Role::ComboBox, "Font:").click();
     h.step();
     h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
     h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND });
-    h.event(egui::Event::Text("MissingScreenReaderFont".into()));
+    h.event(egui::Event::Text(MISSING.into()));
     h.step();
     h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
     h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
@@ -1090,10 +1093,10 @@ fn changing_font_to_missing_announces_note_in_live_region() {
 
     {
         let form = h.state().dialog_host.get_by_id::<FontHost>(_id).expect("font dialog open").form();
-        assert_eq!(form.shown_as(), Some(want.as_str()), "shown_as updated");
+        assert_eq!(form.shown_as(), Some(substitute.as_str()), "shown_as updated");
     }
     let announced = live_text(&h);
-    assert!(announced.iter().any(|t| t == &want), "expected live announcement {want:?}, got {announced:?}");
+    assert!(announced.iter().any(|t| t == &note), "expected live announcement {note:?}, got {announced:?}");
 }
 
 // ---------------------------------------------------------------- Find and Replace
