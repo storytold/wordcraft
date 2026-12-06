@@ -295,7 +295,7 @@ pub(crate) struct Package {
     /// Main target established by a complete, unambiguous root relationships source,
     /// even when the archive body budget prevents ordinary owner-dependent checks.
     pub observed_main: Option<String>,
-    /// Whether root `_rels/.rels` discovery or parsing was truncated, leaving main selection open.
+    /// Whether root `_rels/.rels` discovery or parsing was truncated or duplicated, leaving main selection open.
     pub root_selection_truncated: bool,
     /// The uniquely selected glossary, from the main document's relationships or content type.
     pub glossary: Resolution<String>,
@@ -545,8 +545,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
         .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
-    let root_selection_truncated =
-        unnamed_entry || root_has_unexamined_duplicate || root_in_entry_suffix || package_rels.is_some_and(|rp| rp.truncated);
+    let root_selection_truncated = unnamed_entry || package_rels_duplicated || root_in_entry_suffix || package_rels.is_some_and(|rp| rp.truncated);
     let observed_main = main.clone().filter(|_| {
         !unknown_unreadable
             && !main_ambiguous
