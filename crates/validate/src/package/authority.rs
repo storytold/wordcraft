@@ -13,14 +13,14 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::marker::PhantomData;
 
-use crate::Acc;
-use crate::Limits;
+use crate::ownership::{OwnerContext, PartGraph, owner_scopes};
 use crate::package::{
     ContentTypes, EntryPointProfile, GLOSSARY_CONTENT_TYPE, RelsPart, is_office_document_relationship, is_text_part, is_xml_content_type,
     is_xml_relationship_kind, parse_content_types, parse_rels, relationship_kind, rels_dir, rels_part_name,
 };
 use crate::resolution::Resolution;
 use crate::scan::ParseGuard;
+use crate::{Acc, Evidence, Limits, NS_W, Severity};
 
 /// Raw ZIP archive wrapper consumed by value at seal time.
 pub(crate) struct RawZip<'a> {
@@ -289,9 +289,293 @@ impl SealedPackage {
 
     /// Legacy lookup returning an opaque [`PartRef`] matching `name` (case-insensitive, leading `/` ignored).
     pub(crate) fn part_ref_by_name_legacy(&self, name: &str) -> Resolution<PartRef<'_>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.entries*1";
+            scope: "package entry identity and opaque PartRef handle; named unreadable entries remain present";
+            loss: "archive entry cap or unreadable entry with unrecoverable identity; named byte/decode loss preserves presence";
+            fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown";
+            package_loss: "independent";
+        }
+
         let n = name.trim_start_matches('/');
         let found = self.entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)).map(PartRef::new);
         Resolution::discovered(found, !self.entries_truncated && !self.identity_incomplete)
+    }
+
+    /// Resolve a [`PartRef`] back to its stored entry inside `package::authority`.
+    fn slot(&self, part: PartRef<'_>) -> Option<&Entry> {
+        self.entries.get(part.index())
+    }
+
+    /// Stored case-preserving part name for an opaque [`PartRef`].
+    pub(crate) fn part_name(&self, part: PartRef<'_>) -> &str {
+        self.slot(part).map_or("", |e| e.name.as_str())
+    }
+
+    /// Raw decompressed bytes for an opaque [`PartRef`], when available.
+    pub(crate) fn part_bytes(&self, part: PartRef<'_>) -> Option<&[u8]> {
+        self.slot(part).and_then(|e| e.bytes.as_deref())
+    }
+
+    /// Strictly decoded XML/text content for an opaque [`PartRef`], when available.
+    pub(crate) fn part_decoded(&self, part: PartRef<'_>) -> Option<&str> {
+        self.slot(part).and_then(|e| e.decoded.as_deref())
+    }
+
+    /// Strict decode error recorded for an opaque [`PartRef`], if any.
+    pub(crate) fn part_decode_error(&self, part: PartRef<'_>) -> Option<&crate::scan::DecodeError> {
+        self.slot(part).and_then(|e| e.decode_error.as_ref())
+    }
+
+    /// Whether the part's bytes/text could not be read.
+    pub(crate) fn part_content_unavailable(&self, part: PartRef<'_>) -> bool {
+        self.slot(part).is_none_or(|e| e.content_unavailable)
+    }
+
+    /// Iterate non-directory file parts in legacy archive order, yielding only opaque [`PartRef`] handles.
+    pub(crate) fn file_parts(&self) -> impl Iterator<Item = PartRef<'_>> {
+        self.entries.iter().enumerate().filter(|(_, e)| !e.is_dir).map(|(i, _)| PartRef::new(i))
+    }
+
+    /// Iterate non-directory XML-classified parts in legacy archive order, yielding only opaque [`PartRef`] handles.
+    pub(crate) fn xml_file_parts(&self) -> impl Iterator<Item = PartRef<'_>> {
+        self.file_parts().filter(|&part| self.is_xml_part_ref(part))
+    }
+
+    /// Whether an opaque [`PartRef`] is classified as XML.
+    pub(crate) fn is_xml_part_ref(&self, part: PartRef<'_>) -> bool {
+        self.is_xml_part_name(self.part_name(part))
+    }
+
+    /// Whether `name` is classified as XML by the package's single XML classification (J4).
+    pub(crate) fn is_xml_part_name(&self, name: &str) -> bool {
+        self.xml_parts.contains(&name.to_ascii_lowercase())
+    }
+
+    /// Content type of an opaque [`PartRef`] (witness-gated lookup).
+    pub(crate) fn content_type_of_part(&self, part: PartRef<'_>) -> Option<&str> {
+        self.content_types.of(self.part_name(part))
+    }
+
+    /// Legacy content-type lookup by target path for relationship targets whose part may be absent.
+    pub(crate) fn content_type_of_target_legacy(&self, target: &str) -> Option<&str> {
+        self.content_types.of(target)
+    }
+
+    /// Whether `[Content_Types].xml` is present in the examined entries.
+    pub(crate) fn content_types_present(&self) -> bool {
+        self.content_types_present
+    }
+
+    /// Whether `[Content_Types].xml` declarations were incomplete.
+    pub(crate) fn content_types_incomplete(&self) -> bool {
+        self.content_types.incomplete
+    }
+
+    /// All loaded `.rels` parts in legacy archive order.
+    pub(crate) fn all_rels_legacy(&self) -> &[RelsPart] {
+        &self.rels
+    }
+
+    /// Loaded `.rels` part for `owner`, if present.
+    pub(crate) fn rels_for_owner_legacy(&self, owner: &str) -> Option<&RelsPart> {
+        let want = rels_part_name(owner);
+        self.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want))
+    }
+
+    /// Resolved main document part name.
+    pub(crate) fn main_name(&self) -> Resolution<&str> {
+        match &self.main {
+            Resolution::One(name) => Resolution::One(name.as_str()),
+            Resolution::Absent => Resolution::discovered(None, true),
+            Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
+            Resolution::Unknown(reason) => Resolution::Unknown(reason),
+        }
+    }
+
+    /// Resolved glossary document part name.
+    pub(crate) fn glossary_name(&self) -> Resolution<&str> {
+        match &self.glossary {
+            Resolution::One(name) => Resolution::One(name.as_str()),
+            Resolution::Absent => Resolution::discovered(None, true),
+            Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
+            Resolution::Unknown(reason) => Resolution::Unknown(reason),
+        }
+    }
+
+    /// Whether competing main/glossary roots were detected at seal time.
+    pub(crate) fn roots_ambiguous(&self) -> bool {
+        self.roots_ambiguous
+    }
+
+    /// Whether `part_name` is reachable from the package root.
+    pub(crate) fn is_reachable(&self, part_name: &str) -> bool {
+        self.reachable.contains(&part_name.to_ascii_lowercase())
+    }
+
+    /// Whether `part_name` had duplicate central-directory records (exact stored spelling).
+    pub(crate) fn is_collapsed(&self, part_name: &str) -> bool {
+        self.collapsed_names.contains(part_name)
+    }
+
+    /// Whether `part_name` had duplicate central-directory records (case-insensitive).
+    pub(crate) fn is_collapsed_ci(&self, part_name: &str) -> bool {
+        self.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(part_name))
+    }
+
+    /// Whether any duplicate central-directory records were collapsed by the ZIP reader.
+    pub(crate) fn has_collapsed_names(&self) -> bool {
+        !self.collapsed_names.is_empty()
+    }
+
+    /// Whether `owner` resolves uniquely to an existing non-directory package entry under complete
+    /// archive entry-identity and duplicate discovery.
+    pub(crate) fn has_unique_rels_owner(&self, owner: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.collapsed_names*1,field.entries*1,lookup.canonical_entry*1";
+            scope: "relationships owner part identity; requires complete archive entry-identity and duplicate discovery and an observed entry with no duplicate or case-colliding archive record";
+            loss: "archive entry cap, raw central-directory record cap, or unreadable entry with unrecoverable identity";
+            fallback: "incomplete discovery or absent, unknown, duplicated, or case-colliding owners return false and never supply observed owner evidence";
+            package_loss: "independent";
+        }
+
+        if self.entries_truncated || self.identity_incomplete || self.directory_truncated {
+            return false;
+        }
+        let owner = owner.trim_start_matches('/');
+        let Resolution::One(_) = canonical_entry(self, owner) else {
+            return false;
+        };
+        if self.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(owner)) {
+            return false;
+        }
+        let mut matched = 0usize;
+        for entry in &self.entries {
+            if !entry.is_dir && entry.name.eq_ignore_ascii_case(owner) {
+                matched += 1;
+                if matched > 1 {
+                    return false;
+                }
+            }
+        }
+        matched == 1
+    }
+
+    /// Whether the source that would discover an owner's supporting part could not be read.
+    pub(crate) fn discovery_unavailable(&self, owner: Option<&str>) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.content_types*1,field.incomplete*1,lookup.content_unavailable*1";
+            scope: "source-local bounded extraction; no implicit document owner";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        if self.entries_truncated || self.identity_incomplete {
+            return true;
+        }
+        match owner {
+            Some(owner) => relationships_incomplete(self, owner),
+            None => {
+                (match content_unavailable(self, "[Content_Types].xml") {
+                    Resolution::One(unavailable) => unavailable,
+                    Resolution::Absent => false,
+                    Resolution::Unknown(_) => true,
+                    Resolution::Ambiguous(_) => true,
+                }) || self.content_types.incomplete
+            }
+        }
+    }
+
+    /// Whether all sources that can discover owner subtrees have been examined.
+    pub(crate) fn ownership_discovery_complete(&self) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.content_types*1,field.incomplete*2,field.rels*1,lookup.content_unavailable*1";
+            scope: "source-local bounded extraction; no implicit document owner";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        !self.entries_truncated
+            && !self.identity_incomplete
+            && !self.content_types.incomplete
+            && !(match content_unavailable(self, "[Content_Types].xml") {
+                Resolution::One(unavailable) => unavailable,
+                Resolution::Absent => false,
+                Resolution::Unknown(_) => true,
+                Resolution::Ambiguous(_) => true,
+            })
+            && !self.rels.iter().any(|rp| rp.incomplete)
+    }
+
+    /// Legacy content-type singleton lookup returning an opaque [`PartRef`].
+    pub(crate) fn find_by_type_legacy(&self, ct: &str) -> Resolution<PartRef<'_>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.content_types*1,field.entries*1";
+            scope: "source-local bounded extraction; no implicit document owner";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        let mut candidates =
+            self.entries.iter().enumerate().filter(|(_, e)| !e.is_dir && self.content_types.of(&e.name) == Some(ct)).map(|(i, _)| PartRef::new(i));
+        let first = candidates.next();
+        if candidates.next().is_some() {
+            return Resolution::Ambiguous("multiple content-type candidates compete");
+        }
+        Resolution::discovered(first, !self.discovery_unavailable(None))
+    }
+
+    /// Select an owner's official role target, deduplicating canonical part identities.
+    pub(crate) fn owner_rel_part_legacy(&self, owner: &str, kind: &str) -> Resolution<PartRef<'_>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.rels*2";
+            scope: "source-local bounded extraction; no implicit document owner";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        let Some(rp) = self.rels_for_owner_legacy(owner) else {
+            return Resolution::discovered(None, !self.discovery_unavailable(Some(owner)));
+        };
+        let mut target: Option<&str> = None;
+        for r in &rp.rels {
+            if r.external || r.role.kind() != Some(kind) {
+                continue;
+            }
+            if let Some(t) = r.target_abs.as_deref() {
+                if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
+                    return Resolution::Ambiguous("distinct official targets compete");
+                }
+                target = Some(t);
+            }
+        }
+        match target {
+            Some(name) => match self.part_ref_by_name_legacy(name) {
+                Resolution::One(part) => Resolution::One(part),
+                Resolution::Absent => Resolution::discovered(None, !self.discovery_unavailable(Some(owner))),
+                Resolution::Unknown(reason) => Resolution::Unknown(reason),
+                Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
+            },
+            None => Resolution::discovered(None, !self.discovery_unavailable(Some(owner))),
+        }
+    }
+
+    /// Resolve a role without recording coverage, including the explicit no-owner fallback.
+    pub(crate) fn owner_rel_selection_legacy(&self, owner: Option<&str>, kind: &str, ct: &str) -> Resolution<PartRef<'_>> {
+        match owner {
+            Some(owner) => self.owner_rel_part_legacy(owner, kind),
+            None => self.find_by_type_legacy(ct),
+        }
     }
 
     /// Canonically sorted central-directory records when the directory is complete.
@@ -303,6 +587,506 @@ impl SealedPackage {
     pub(crate) fn raw_directory_view(&self, _proof: UnconditionalArchiveFatalProof) -> Option<RawDirectoryView<'_>> {
         self.raw_directory.as_ref().map(RawDirectory::view)
     }
+
+    /// Create a [`CheckCtx`] bound to this sealed package and accumulator.
+    pub(crate) fn context<'pkg, 'acc>(&'pkg self, acc: &'acc mut Acc) -> CheckCtx<'pkg, 'acc> {
+        CheckCtx { pkg: self, acc }
+    }
+}
+
+/// Append-only finding and coverage sink given to pure checks with zero package visibility.
+pub(crate) struct FindingSink<'acc> {
+    acc: &'acc mut Acc,
+}
+
+impl<'acc> FindingSink<'acc> {
+    pub(crate) fn new(acc: &'acc mut Acc) -> Self {
+        Self { acc }
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        self.acc.limits
+    }
+
+    pub(crate) fn ran(&mut self, rule: &'static str) {
+        self.acc.ran(rule);
+    }
+
+    pub(crate) fn add(&mut self, rule: &'static str, part: Option<String>, message: String) {
+        self.acc.add(rule, part, message);
+    }
+
+    pub(crate) fn add_graded(&mut self, rule: &'static str, severity: Severity, evidence: Evidence, part: Option<String>, message: String) {
+        self.acc.add_graded(rule, severity, evidence, part, message);
+    }
+
+    pub(crate) fn add_proven(&mut self, rule: &'static str, part: Option<String>, message: String) {
+        self.acc.add_proven(rule, part, message);
+    }
+
+    pub(crate) fn note(&mut self, message: String) {
+        self.acc.note(message);
+    }
+
+    pub(crate) fn set_incomplete(&mut self) {
+        self.acc.set_incomplete();
+    }
+
+    pub(crate) fn absence_suppressed(&self, rule: &str, severity: Severity) -> bool {
+        self.acc.absence_suppressed(rule, severity)
+    }
+
+    pub(crate) fn dml_coordinate_errors(&self) -> usize {
+        self.acc.dml_coordinate_errors()
+    }
+
+    pub(crate) fn scan_part(&mut self, part_name: &str, text: &str, role: crate::scan::PartRole) -> crate::scan::PartScan {
+        crate::scan::scan_part(part_name, text, role, self.acc)
+    }
+}
+
+/// Read-only view of `[Content_Types].xml` bound to a [`SealedPackage`].
+#[derive(Clone, Copy)]
+pub(crate) struct ContentTypesView<'pkg> {
+    pkg: &'pkg SealedPackage,
+}
+
+impl<'pkg> ContentTypesView<'pkg> {
+    /// Look up the effective content type of an unambiguously resolved [`PartRef`].
+    pub(crate) fn lookup_part(&self, part: PartRef<'pkg>) -> Option<&'pkg str> {
+        self.pkg.content_type_of_part(part)
+    }
+
+    /// Legacy content-type lookup by relationship target path (for targets that may be absent
+    /// from the archive).
+    pub(crate) fn lookup_target_legacy(&self, target: &str) -> Option<&'pkg str> {
+        self.pkg.content_type_of_target_legacy(target)
+    }
+
+    pub(crate) fn is_incomplete(&self) -> bool {
+        self.pkg.content_types.incomplete
+    }
+
+    pub(crate) fn dup_defaults(&self) -> impl Iterator<Item = &'pkg str> {
+        self.pkg.content_types.dup_defaults.iter().map(String::as_str)
+    }
+
+    pub(crate) fn dup_overrides(&self) -> impl Iterator<Item = &'pkg str> {
+        self.pkg.content_types.dup_overrides.iter().map(String::as_str)
+    }
+}
+
+/// Pure single-part text IR handed to `PurePartIr` extractors (styles, fontTable, customProps).
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedTextPart<'pkg> {
+    pub(crate) name: &'pkg str,
+    pub(crate) decoded: Option<&'pkg str>,
+}
+
+/// Per-story / per-XML-part view handed to `PerStory` extractors via `for_each_resolved_story`.
+#[derive(Clone, Copy)]
+pub(crate) struct StoryPartView<'pkg> {
+    pub(crate) part: PartRef<'pkg>,
+    pub(crate) name: &'pkg str,
+    pub(crate) decoded: Option<&'pkg str>,
+    pub(crate) decode_error: Option<&'pkg crate::scan::DecodeError>,
+}
+
+/// Structured reasons why a [`CheckCtx`] query withholds execution.
+pub(crate) enum CoverageReason {
+    MixedEntryPointProfiles,
+    StrictProfileUnsupported,
+    UnsupportedOwnerRoot(String),
+    AmbiguousSupportingPart { kind: &'static str, owner: Option<String>, reason: &'static str },
+    UnknownSupportingPart { kind: &'static str, owner: Option<String>, reason: &'static str },
+    CustomPropertiesUnavailable { kind: &'static str, reason: &'static str },
+    UnresolvedPart { name: String, reason: &'static str },
+    IncompleteDirectory,
+}
+
+impl CoverageReason {
+    fn into_message(self) -> String {
+        match self {
+            Self::MixedEntryPointProfiles => {
+                "mixed Transitional/Strict officeDocument entry points leave the package profile uncertain; document checks were skipped".to_string()
+            }
+            Self::StrictProfileUnsupported => "the Strict OOXML profile is unsupported; document checks require the Transitional profile".to_string(),
+            Self::UnsupportedOwnerRoot(message) => message,
+            Self::AmbiguousSupportingPart { kind, owner, reason } => {
+                format!("ambiguous {kind} selection for {}: {reason}; dependent checks were skipped", owner.as_deref().unwrap_or("the package"))
+            }
+            Self::UnknownSupportingPart { kind, owner, reason } => {
+                format!("unknown {kind} selection for {}: {reason}; dependent checks were skipped", owner.as_deref().unwrap_or("the package"))
+            }
+            Self::CustomPropertiesUnavailable { kind, reason } => {
+                format!("custom-properties selection is {kind} ({reason}); PROP-DUP-NAME was not checked")
+            }
+            Self::UnresolvedPart { name, reason } => {
+                format!("part {name} could not be resolved ({reason}); dependent checks were skipped")
+            }
+            Self::IncompleteDirectory => {
+                "the zip central directory was truncated or unavailable; complete-directory record checks were skipped".to_string()
+            }
+        }
+    }
+
+    fn deduplicate(&self) -> bool {
+        matches!(
+            self,
+            Self::AmbiguousSupportingPart { .. } | Self::UnknownSupportingPart { .. } | Self::UnresolvedPart { .. } | Self::IncompleteDirectory
+        )
+    }
+}
+
+/// Capability-gated validation context: the sole constructor of [`Withheld`] and scope tokens.
+pub(crate) struct CheckCtx<'pkg, 'acc> {
+    pkg: &'pkg SealedPackage,
+    acc: &'acc mut Acc,
+}
+
+impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
+    /// Internal choke point: the ONLY constructor of [`Withheld`] in the entire crate.
+    /// Atomically guarantees the coverage note exists in `acc` and the run is marked incomplete
+    /// before returning [`Withheld`].
+    fn issue_withheld(&mut self, message: String, deduplicate: bool) -> Withheld {
+        if !deduplicate || !self.acc.has_coverage_note(&message) {
+            self.acc.note(message);
+        }
+        self.acc.set_incomplete();
+        Withheld(())
+    }
+
+    /// Record the coverage note for `reason`, mark incomplete, and return [`Withheld`].
+    fn withhold(&mut self, reason: CoverageReason) -> Withheld {
+        let deduplicate = reason.deduplicate();
+        self.issue_withheld(reason.into_message(), deduplicate)
+    }
+
+    /// Obtain the OPC-level scope witness (PR 1A legacy mode: no new withholding yet).
+    pub(crate) fn opc_scope(&mut self) -> Result<OpcScope, Withheld> {
+        Ok(OpcScope(()))
+    }
+
+    /// Obtain the entry-point scope witness (PR 1A legacy mode: delegates to existing
+    /// `entry_point_profile` and `roots_ambiguous` checks).
+    pub(crate) fn entry_scope(&mut self) -> Result<EntryScope, Withheld> {
+        if !self.pkg.roots_ambiguous {
+            match entry_point_profile(self.pkg) {
+                Resolution::Ambiguous(_) => return Err(self.withhold(CoverageReason::MixedEntryPointProfiles)),
+                Resolution::One(EntryPointProfile::Strict) => return Err(self.withhold(CoverageReason::StrictProfileUnsupported)),
+                Resolution::One(EntryPointProfile::Transitional) | Resolution::Absent | Resolution::Unknown(_) => {}
+            }
+        }
+        Ok(EntryScope(()))
+    }
+
+    /// Obtain the Transitional WordprocessingML scope witness (PR 1A legacy mode: delegates to
+    /// `entry_scope()` followed by existing `owner_roots_supported` checks).
+    pub(crate) fn transitional_scope(&mut self) -> Result<TransitionalScope, Withheld> {
+        let _entry = self.entry_scope()?;
+        if !self.pkg.roots_ambiguous {
+            let mut notes = unsupported_owner_root_notes(self.pkg, self.acc.limits.events);
+            if let Some(last) = notes.pop() {
+                for note in notes {
+                    self.acc.note(note);
+                }
+                return Err(self.withhold(CoverageReason::UnsupportedOwnerRoot(last)));
+            }
+        }
+        Ok(TransitionalScope(()))
+    }
+
+    /// Pull-based part resolution that atomically withholds on unresolved slots.
+    pub(crate) fn part(&mut self, name: &str) -> Result<Option<PartRef<'pkg>>, Withheld> {
+        match self.pkg.part_ref_by_name_legacy(name) {
+            Resolution::One(part) => Ok(Some(part)),
+            Resolution::Absent => Ok(None),
+            Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => {
+                Err(self.withhold(CoverageReason::UnresolvedPart { name: name.to_string(), reason }))
+            }
+        }
+    }
+
+    /// Legacy part resolution returning `Resolution<PartRef>` without emitting an extra per-call note.
+    pub(crate) fn lookup_part_legacy(&self, name: &str) -> Resolution<PartRef<'pkg>> {
+        self.pkg.part_ref_by_name_legacy(name)
+    }
+
+    /// Legacy canonical entry name lookup without emitting an extra per-call note.
+    pub(crate) fn canonical_entry_legacy(&self, name: &str) -> Resolution<String> {
+        canonical_entry(self.pkg, name)
+    }
+
+    /// Legacy content unavailability lookup without emitting an extra per-call note.
+    pub(crate) fn content_unavailable_legacy(&self, name: &str) -> Resolution<bool> {
+        content_unavailable(self.pkg, name)
+    }
+
+    /// Resolve an owner's supporting part, atomically withholding with coverage note on ambiguity/unknown.
+    pub(crate) fn supporting_part(&mut self, owner: Option<&str>, kind: &'static str, ct: &str) -> Result<Option<PartRef<'pkg>>, Withheld> {
+        match self.pkg.owner_rel_selection_legacy(owner, kind, ct) {
+            Resolution::One(part) => Ok(Some(part)),
+            Resolution::Absent => Ok(None),
+            Resolution::Ambiguous(reason) => {
+                Err(self.withhold(CoverageReason::AmbiguousSupportingPart { kind, owner: owner.map(str::to_string), reason }))
+            }
+            Resolution::Unknown(reason) => {
+                Err(self.withhold(CoverageReason::UnknownSupportingPart { kind, owner: owner.map(str::to_string), reason }))
+            }
+        }
+    }
+
+    /// Non-withholding probe for supporting part presence (used when checking whether a rule is active).
+    pub(crate) fn supporting_part_probe(&self, owner: Option<&str>, kind: &str, ct: &str) -> Resolution<PartRef<'pkg>> {
+        self.pkg.owner_rel_selection_legacy(owner, kind, ct)
+    }
+
+    /// Resolve `docProps/custom.xml` (by content type), atomically withholding on ambiguity/unknown.
+    pub(crate) fn custom_properties(&mut self, _scope: TransitionalScope) -> Result<Option<PartRef<'pkg>>, Withheld> {
+        match self.pkg.find_by_type_legacy(crate::package::CUSTOM_PROPERTIES_CONTENT_TYPE) {
+            Resolution::One(part) => Ok(Some(part)),
+            Resolution::Absent => Ok(None),
+            Resolution::Ambiguous(reason) => Err(self.withhold(CoverageReason::CustomPropertiesUnavailable { kind: "ambiguous", reason })),
+            Resolution::Unknown(reason) => Err(self.withhold(CoverageReason::CustomPropertiesUnavailable { kind: "unknown", reason })),
+        }
+    }
+
+    /// Content-types manifest view gated by [`TransitionalScope`].
+    pub(crate) fn content_types(&self, _scope: TransitionalScope) -> ContentTypesView<'pkg> {
+        ContentTypesView { pkg: self.pkg }
+    }
+
+    /// Content-types manifest view gated by [`OpcScope`] (for pre-Transitional OPC checks such as `check_doctypes`).
+    pub(crate) fn content_types_opc(&self, _scope: OpcScope) -> ContentTypesView<'pkg> {
+        ContentTypesView { pkg: self.pkg }
+    }
+
+    pub(crate) fn content_types_present(&self) -> bool {
+        self.pkg.content_types_present()
+    }
+
+    /// Lazy sidecar relationships lookup for `owner` (in PR 1A legacy mode: returns loaded `.rels` without withholding).
+    pub(crate) fn part_rels(&mut self, owner: &str) -> Result<Option<&'pkg RelsPart>, Withheld> {
+        Ok(self.pkg.rels_for_owner_legacy(owner))
+    }
+
+    /// Legacy iteration over all loaded `.rels` parts.
+    pub(crate) fn all_rels_legacy(&self) -> &'pkg [RelsPart] {
+        self.pkg.all_rels_legacy()
+    }
+
+    /// Canonically sorted central-directory records; withholds if the directory was truncated or unavailable.
+    pub(crate) fn complete_archive_records(&mut self) -> Result<&'pkg [RecordMeta], Withheld> {
+        match self.pkg.complete_records_sorted() {
+            Some(records) => Ok(records),
+            None => Err(self.withhold(CoverageReason::IncompleteDirectory)),
+        }
+    }
+
+    /// Audited raw central-directory records for explicitly proved unconditional prefix checks.
+    pub(crate) fn unconditional_fatal_records(&self, proof: UnconditionalArchiveFatalProof) -> Option<RawDirectoryView<'pkg>> {
+        self.pkg.raw_directory_view(proof)
+    }
+
+    /// Iterate every resolved XML/story part in legacy archive order, handing only a read-only
+    /// [`StoryPartView`] and [`FindingSink`] to the per-story callback.
+    pub(crate) fn for_each_resolved_story(&mut self, _scope: TransitionalScope, mut visit: impl FnMut(StoryPartView<'pkg>, &mut FindingSink<'_>)) {
+        let mut sink = FindingSink::new(self.acc);
+        for part in self.pkg.xml_file_parts() {
+            let view = StoryPartView {
+                part,
+                name: self.pkg.part_name(part),
+                decoded: self.pkg.part_decoded(part),
+                decode_error: self.pkg.part_decode_error(part),
+            };
+            visit(view, &mut sink);
+        }
+    }
+
+    /// Extract a pure single-part text IR view for a resolved [`PartRef`].
+    pub(crate) fn resolved_text_part(&self, part: PartRef<'pkg>) -> ResolvedTextPart<'pkg> {
+        ResolvedTextPart { name: self.pkg.part_name(part), decoded: self.pkg.part_decoded(part) }
+    }
+
+    pub(crate) fn part_name(&self, part: PartRef<'pkg>) -> &'pkg str {
+        self.pkg.part_name(part)
+    }
+
+    pub(crate) fn part_bytes(&self, part: PartRef<'pkg>) -> Option<&'pkg [u8]> {
+        self.pkg.part_bytes(part)
+    }
+
+    pub(crate) fn part_decoded(&self, part: PartRef<'pkg>) -> Option<&'pkg str> {
+        self.pkg.part_decoded(part)
+    }
+
+    pub(crate) fn part_decode_error(&self, part: PartRef<'pkg>) -> Option<&'pkg crate::scan::DecodeError> {
+        self.pkg.part_decode_error(part)
+    }
+
+    pub(crate) fn part_content_unavailable(&self, part: PartRef<'pkg>) -> bool {
+        self.pkg.part_content_unavailable(part)
+    }
+
+    pub(crate) fn is_xml_part_name(&self, name: &str) -> bool {
+        self.pkg.is_xml_part_name(name)
+    }
+
+    pub(crate) fn file_parts(&self) -> impl Iterator<Item = PartRef<'pkg>> {
+        self.pkg.file_parts()
+    }
+
+    pub(crate) fn xml_file_parts(&self) -> impl Iterator<Item = PartRef<'pkg>> {
+        self.pkg.xml_file_parts()
+    }
+
+    pub(crate) fn main_name(&self) -> Resolution<&'pkg str> {
+        self.pkg.main_name()
+    }
+
+    pub(crate) fn roots_ambiguous(&self) -> bool {
+        self.pkg.roots_ambiguous()
+    }
+
+    pub(crate) fn is_reachable(&self, part_name: &str) -> bool {
+        self.pkg.is_reachable(part_name)
+    }
+
+    pub(crate) fn is_collapsed(&self, part_name: &str) -> bool {
+        self.pkg.is_collapsed(part_name)
+    }
+
+    pub(crate) fn is_collapsed_ci(&self, part_name: &str) -> bool {
+        self.pkg.is_collapsed_ci(part_name)
+    }
+
+    pub(crate) fn has_collapsed_names(&self) -> bool {
+        self.pkg.has_collapsed_names()
+    }
+
+    pub(crate) fn has_unique_rels_owner(&self, owner: &str) -> bool {
+        self.pkg.has_unique_rels_owner(owner)
+    }
+
+    pub(crate) fn discovery_unavailable(&self, owner: Option<&str>) -> bool {
+        self.pkg.discovery_unavailable(owner)
+    }
+
+    pub(crate) fn ownership_discovery_complete(&self) -> bool {
+        self.pkg.ownership_discovery_complete()
+    }
+
+    pub(crate) fn relationships_incomplete(&self, part: &str) -> bool {
+        relationships_incomplete(self.pkg, part)
+    }
+
+    pub(crate) fn owner_scopes(&self) -> Vec<OwnerContext> {
+        owner_scopes(self.pkg)
+    }
+
+    pub(crate) fn build_part_graph(&self) -> PartGraph {
+        PartGraph::new(self.pkg)
+    }
+
+    /// Borrow a restricted [`FindingSink`] for pure helper checks.
+    pub(crate) fn sink(&mut self) -> FindingSink<'_> {
+        FindingSink::new(self.acc)
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        self.acc.limits
+    }
+
+    pub(crate) fn ran(&mut self, rule: &'static str) {
+        self.acc.ran(rule);
+    }
+
+    pub(crate) fn add(&mut self, rule: &'static str, part: Option<String>, message: String) {
+        self.acc.add(rule, part, message);
+    }
+
+    pub(crate) fn add_graded(&mut self, rule: &'static str, severity: Severity, evidence: Evidence, part: Option<String>, message: String) {
+        self.acc.add_graded(rule, severity, evidence, part, message);
+    }
+
+    pub(crate) fn add_proven(&mut self, rule: &'static str, part: Option<String>, message: String) {
+        self.acc.add_proven(rule, part, message);
+    }
+
+    pub(crate) fn note(&mut self, message: String) {
+        self.acc.note(message);
+    }
+
+    pub(crate) fn set_incomplete(&mut self) {
+        self.acc.set_incomplete();
+    }
+
+    pub(crate) fn absence_suppressed(&self, rule: &str, severity: Severity) -> bool {
+        self.acc.absence_suppressed(rule, severity)
+    }
+
+    pub(crate) fn dml_coordinate_errors(&self) -> usize {
+        self.acc.dml_coordinate_errors()
+    }
+
+    /// Temporary bridge during commit 2 before commit 3 migrates all consumers off `(&Package, &mut Acc)`.
+    pub(crate) fn legacy_parts(&mut self) -> (&'pkg SealedPackage, &mut Acc) {
+        (self.pkg, self.acc)
+    }
+}
+
+/// Collect coverage notes for every established owner root that the Transitional scanner cannot interpret.
+fn unsupported_owner_root_notes(pkg: &SealedPackage, event_limit: usize) -> Vec<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "lookup.entry_by_name*1,type.Vec*2";
+        scope: "every independently established main/glossary owner root; Transitional namespace and expected root element";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    use quick_xml::{events::Event, name::ResolveResult};
+    let mut notes = Vec::new();
+    for owner in owner_scopes(pkg) {
+        let (name, expected) = match &owner {
+            OwnerContext::Main(name) => (name, "document"),
+            OwnerContext::Glossary(name) => (name, "glossaryDocument"),
+            OwnerContext::Fallback => continue,
+        };
+        let Resolution::One(entry) = entry_by_name(pkg, name) else { continue };
+        let Some(text) = entry.decoded.as_deref() else { continue };
+        let mut reader = crate::xml::XmlReader::new(text);
+        let mut buf = Vec::new();
+        for _ in 0..event_limit {
+            match reader.read_resolved_event_into(&mut buf) {
+                Ok((namespace, Event::Start(element) | Event::Empty(element))) => {
+                    let unresolved = matches!(namespace, ResolveResult::Unknown(_));
+                    let ns = match namespace {
+                        ResolveResult::Bound(ns) => String::from_utf8_lossy(ns.as_ref()).into_owned(),
+                        ResolveResult::Unbound | ResolveResult::Unknown(_) => String::new(),
+                    };
+                    let local = element.local_name();
+                    if unresolved {
+                        notes.push(format!(
+                            "{} has a root in a namespace that is not resolved (an undeclared prefix or a declaration that cannot be expanded); its ownership is unknown and document checks were not run",
+                            entry.name
+                        ));
+                    } else if ns != NS_W || local.as_ref() != expected.as_bytes() {
+                        let actual = format!("{{{ns}}}{}", String::from_utf8_lossy(local.as_ref()));
+                        let profile =
+                            if ns == "http://purl.oclc.org/ooxml/wordprocessingml/main" { "the Strict OOXML profile is unsupported; " } else { "" };
+                        notes.push(format!("{profile}{} has root {actual}; document checks require {{{NS_W}}}{expected}", entry.name));
+                    }
+                    break;
+                }
+                Ok((_, Event::Eof)) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+    notes
 }
 
 impl RawDirectory {
@@ -1563,4 +2347,44 @@ pub(crate) fn entry_point_profile(pkg: &SealedPackage) -> Resolution<EntryPointP
 #[cfg(test)]
 mod tests {
     include!("../zip_name_tests.rs");
+
+    #[test]
+    fn withheld_token_atomically_records_coverage_note_and_incomplete() {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        std::io::Write::write_all(&mut w, b"").ok();
+        w.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        )
+        .unwrap();
+        w.start_file("_rels/.rels", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        )
+        .unwrap();
+        w.start_file("word/document.xml", opts).unwrap();
+        std::io::Write::write_all(&mut w, br#"<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"/>"#).unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+
+        let mut load_acc = Acc::with_limits(Limits::default());
+        let pkg = SealedPackage::open_and_seal(&bytes, &mut load_acc).unwrap();
+
+        let mut acc = Acc::with_limits(Limits::default());
+        {
+            let mut ctx = pkg.context(&mut acc);
+            let result = ctx.transitional_scope();
+            assert!(result.is_err(), "Strict entry point must return Err(Withheld)");
+            let _ = result;
+        }
+        let report = acc.finish();
+        assert_eq!(report.verdict, crate::Verdict::Incomplete);
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("Strict OOXML profile is unsupported")),
+            "Withheld creation must atomically record its coverage note: {:?}",
+            report.coverage_notes
+        );
+    }
 }

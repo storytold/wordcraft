@@ -683,10 +683,20 @@ impl Acc {
         self.unknown_unreadable = true;
     }
 
+    /// Document-wide count of measured `DML-COORDINATE` Error findings seen so far.
+    pub(crate) fn dml_coordinate_errors(&self) -> usize {
+        self.dml_coordinate_errors
+    }
+
+    /// Whether `message` is already present in recorded coverage notes.
+    pub(crate) fn has_coverage_note(&self, message: &str) -> bool {
+        self.coverage.iter().any(|note| note == message)
+    }
+
     /// Whether an absence-class finding must be suppressed because an entry of unknown identity
     /// exists: absence is not established. Suppression happens at emission, so no count is spent and
     /// no per-rule budget is touched.
-    fn absence_suppressed(&self, rule: &str, severity: Severity) -> bool {
+    pub(crate) fn absence_suppressed(&self, rule: &str, severity: Severity) -> bool {
         self.unknown_unreadable
             && matches!(severity, Severity::Corrupt | Severity::Error)
             && contracts_generated::PACKAGE_ABSENCE_RULES.contains(&rule)
@@ -861,16 +871,25 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
         acc.set_incomplete();
         return acc.finish();
     }
-    let Some(pkg) = package::load(bytes, &mut acc) else {
+    let Some(pkg) = package::authority::SealedPackage::open_and_seal(bytes, &mut acc) else {
         return acc.finish();
     };
-    check_doctypes(&pkg, &mut acc);
-    check_document(&pkg, &mut acc);
+    let mut ctx = pkg.context(&mut acc);
+    let _ = check_doctypes_ctx(&mut ctx);
+    let _ = check_document_ctx(&mut ctx);
     acc.finish()
 }
 
-/// Apply document checks after the package-wide prolog scan.
-fn check_document(pkg: &Package, acc: &mut Acc) {
+/// Apply OPC-level prolog checks via [`package::authority::CheckCtx`].
+fn check_doctypes_ctx(ctx: &mut package::authority::CheckCtx<'_, '_>) -> package::authority::CheckResult {
+    let _opc = ctx.opc_scope()?;
+    let (pkg, acc) = ctx.legacy_parts();
+    check_doctypes(pkg, acc);
+    Ok(())
+}
+
+/// Apply document checks after the package-wide prolog scan via [`package::authority::CheckCtx`].
+fn check_document_ctx(ctx: &mut package::authority::CheckCtx<'_, '_>) -> package::authority::CheckResult {
     observation_contract! {
         rules: "-";
         collections: "field.content_parts*1";
@@ -880,29 +899,8 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
         package_loss: "independent";
     }
 
-    if !pkg.roots_ambiguous {
-        match package::entry_point_profile(pkg) {
-            Resolution::Ambiguous(_) => {
-                acc.note(
-                    "mixed Transitional/Strict officeDocument entry points leave the package profile uncertain; document checks were skipped"
-                        .to_string(),
-                );
-                acc.set_incomplete();
-                return;
-            }
-            Resolution::One(package::EntryPointProfile::Strict) => {
-                // The XML scanner understands Transitional WML only. Running it on Strict markup would
-                // silently skip its elements and could manufacture a PASS without checking that profile.
-                acc.note("the Strict OOXML profile is unsupported; document checks require the Transitional profile".to_string());
-                acc.set_incomplete();
-                return;
-            }
-            Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent | Resolution::Unknown(_) => {}
-        }
-        if !owner_roots_supported(pkg, acc) {
-            return;
-        }
-    }
+    let _scope = ctx.transitional_scope()?;
+    let (pkg, acc) = ctx.legacy_parts();
     check_content_types(pkg, acc);
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
@@ -912,6 +910,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
         check_note_pr(pkg, &xml, acc);
     }
     check_media(pkg, &xml, acc);
+    Ok(())
 }
 
 /// A declaration in the original prolog is sufficient evidence, whatever the document profile.
@@ -1078,66 +1077,6 @@ fn is_diagram_definition_path(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     let Some(("word/diagrams", name)) = path.rsplit_once('/') else { return false };
     name.ends_with(".xml") && (name.starts_with("layout") || name.starts_with("colors") || name.starts_with("quickstyle"))
-}
-
-/// Reject owner roots the Transitional scanner cannot interpret. Malformed or unavailable XML
-/// remains the ordinary XML check's responsibility; this gate checks only an observed root.
-fn owner_roots_supported(pkg: &Package, acc: &mut Acc) -> bool {
-    observation_contract! {
-        rules: "-";
-        collections: "lookup.entry_by_name*1,type.Vec*1";
-        scope: "every independently established main/glossary owner root; Transitional namespace and expected root element";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
-        package_loss: "independent";
-    }
-
-    use quick_xml::{events::Event, name::ResolveResult};
-    let mut supported = true;
-    for owner in owner_scopes(pkg) {
-        let (name, expected) = match &owner {
-            OwnerContext::Main(name) => (name, "document"),
-            OwnerContext::Glossary(name) => (name, "glossaryDocument"),
-            OwnerContext::Fallback => continue,
-        };
-        let Resolution::One(entry) = entry_by_name(pkg, name) else { continue };
-        let Some(text) = entry.decoded.as_deref() else { continue };
-        let mut reader = xml::XmlReader::new(text);
-        let mut buf = Vec::new();
-        for _ in 0..acc.limits.events {
-            match reader.read_resolved_event_into(&mut buf) {
-                Ok((namespace, Event::Start(element) | Event::Empty(element))) => {
-                    let unresolved = matches!(namespace, ResolveResult::Unknown(_));
-                    let ns = match namespace {
-                        ResolveResult::Bound(ns) => String::from_utf8_lossy(ns.as_ref()).into_owned(),
-                        ResolveResult::Unbound | ResolveResult::Unknown(_) => String::new(),
-                    };
-                    let local = element.local_name();
-                    if unresolved {
-                        // An unresolved namespace neither satisfies nor fails the owner check.
-                        acc.note(format!(
-                            "{} has a root in a namespace that is not resolved (an undeclared prefix or a declaration that cannot be expanded); its ownership is unknown and document checks were not run",
-                            entry.name
-                        ));
-                        acc.set_incomplete();
-                        supported = false;
-                    } else if ns != NS_W || local.as_ref() != expected.as_bytes() {
-                        let actual = format!("{{{ns}}}{}", String::from_utf8_lossy(local.as_ref()));
-                        let profile =
-                            if ns == "http://purl.oclc.org/ooxml/wordprocessingml/main" { "the Strict OOXML profile is unsupported; " } else { "" };
-                        acc.note(format!("{profile}{} has root {actual}; document checks require {{{NS_W}}}{expected}", entry.name));
-                        acc.set_incomplete();
-                        supported = false;
-                    }
-                    break;
-                }
-                Ok((_, Event::Eof)) | Err(_) => break,
-                _ => {}
-            }
-            buf.clear();
-        }
-    }
-    supported
 }
 
 /// Validate a document read from a path. An I/O error reading the file is returned; every
@@ -4977,7 +4916,8 @@ mod budget_tests {
     fn document_check_report(bytes: &[u8]) -> Report {
         let mut acc = Acc::default();
         let pkg = package::load(bytes, &mut acc).unwrap();
-        check_document(&pkg, &mut acc);
+        let mut ctx = pkg.context(&mut acc);
+        let _ = check_document_ctx(&mut ctx);
         acc.finish()
     }
 
