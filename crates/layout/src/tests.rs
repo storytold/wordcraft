@@ -110,6 +110,34 @@ fn vertical_table_page_break_keeps_short_destination_column() {
     }
 }
 
+/// In a split row, the short cell and the next row stay connected in both directions.
+#[test]
+fn vertical_table_page_break_leaves_split_row_from_short_cell() {
+    let mut doc = navigation_table_doc(1);
+    let table = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    table.rows.truncate(3);
+    let text = "This cell continues onto the next page. ".repeat(35);
+    for col in [0, 2] {
+        table.rows[1].cells[col].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&text, Default::default()))];
+    }
+    let layout = lay(&doc);
+    let from = Pos::new(StoryRef::Body, Path(vec![1, 1, 1, 0]), 0);
+    let expected = Path(vec![1, 2, 1, 0]);
+    let first_page = layout.caret(&from).unwrap().page;
+    let last_page = layout.caret(&Pos::new(StoryRef::Body, expected.clone(), 0)).unwrap().page;
+    assert!(last_page > first_page, "the destination must be on a later page");
+    assert!(
+        crate::hit::page_lines(&layout.pages[first_page + 1], StoryRef::Body).iter().any(|line| matches!(line.path.0.as_slice(), [1, 1, 0 | 2, 0])),
+        "only the long cells continue the split row"
+    );
+    let (to, gx) = layout.vertical(&from, None, 1, first_page).unwrap();
+    assert_eq!(to.path, expected);
+    assert_eq!(layout.caret_on(&to, last_page).unwrap().page, last_page);
+    let (back, _) = layout.vertical(&to, Some(gx), -1, last_page).unwrap();
+    assert_eq!(back, from);
+    assert_eq!(layout.caret_on(&back, first_page).unwrap().page, first_page);
+}
+
 /// Continuing lines of one tall cell are not mistaken for copies of its heading.
 #[test]
 fn vertical_table_page_break_keeps_split_cell_lines() {
@@ -123,6 +151,7 @@ fn vertical_table_page_break_keeps_split_cell_lines() {
     let layout = lay(&doc);
     assert!(layout.pages.len() >= 3);
     let path = Path(vec![1, 1, 1, 0]);
+    let mut crossings = 0;
     for page in 0..layout.pages.len() - 1 {
         let lines = crate::hit::page_lines(&layout.pages[page], StoryRef::Body);
         let next = crate::hit::page_lines(&layout.pages[page + 1], StoryRef::Body);
@@ -135,7 +164,9 @@ fn vertical_table_page_break_keeps_split_cell_lines() {
         assert!(to.off > from.off);
         let (back, _) = layout.vertical(&to, Some(gx), -1, page + 1).unwrap();
         assert_eq!(back, from);
+        crossings += 1;
     }
+    assert!(crossings > 0, "exercise an actual continuation across a page boundary");
 }
 
 /// Lay out a synthetic document with a fresh cache and default layout options.

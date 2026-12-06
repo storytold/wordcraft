@@ -184,7 +184,7 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
-Up/Down caret navigation across a table page boundary (#3591) skips repeated header copies, retains the column when destination text is shorter, and reaches split-cell continuation lines. Shift+Down extends the selection without changing the document, revision or dirty state. The existing fallback outside table navigation is preserved.
+Up/Down in multi-page tables (#3591) skips repeated headings and keeps the column when only the neighbouring cells continue across the page break. Shift+Down extends the selection without editing the document.
 
 ## Revision history
 
@@ -206,7 +206,6 @@ Up/Down caret navigation across a table page boundary (#3591) skips repeated hea
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-11-02 | trivial | Table page navigation (#3591): repeated headings, short destination cells and split-cell lines; readiness unchanged. |
 | 2026-11-18 | trivial | Pagination gap #4: the note on pictures lowered past their height says that with exact spacing, lowering beyond the picture's height doesn't move the baseline further (#5796 review). |
 | 2026-10-30 | trivial | #29: Left and Right step into an equation next to the caret and leave it on the far side (#4138); right-to-left paragraphs stay open in typing-parity's known gaps; readiness estimates unchanged |
 | 2026-11-21 | trivial | Pagination gap #4: strict column balancing measures kept paragraphs again after moving them to account for wrap areas in the new column (#6821). Readiness estimates unchanged |
@@ -279,6 +278,7 @@ Up/Down caret navigation across a table page boundary (#3591) skips repeated hea
 | 2026-11-03 | trivial | #4: a hyphen before a slash and a letter is a line break opportunity, a hyphen before a slash and a digit stays whole (#3408) |
 | 2026-11-03 | trivial | #8: language-packs-2 published and pinned, 75 packs; Danish, German, Dutch, Swedish, Norwegian, Hungarian, Estonian, Croatian, Persian and Esperanto available as Language packs |
 | 2026-11-03 | trivial | #19 narrowed: an ODT saved without edits keeps what WordCraft doesn't model (unedited paragraphs, tables, named sections, indexes, forms, style definitions, page layouts, document properties written back as read). Over the 133-file corpus 95 files round-trip pixel-identical, and the element kinds a save loses fall from 77 to 19 |
+| 2026-11-02 | trivial | Table page navigation (#3591): skip repeated headings and stay in the same column across split rows. Readiness unchanged. |
 | 2026-11-02 | trivial | Picture hyperlinks show on hover, follow on Ctrl/⌘+click and round-trip as Word stores them (#5267); no ranked gap changed; readiness estimates unchanged |
 | 2026-11-02 | trivial | #26 narrowed: MHT opens and `w:altChunk` content is brought in on open; saving MHT remains |
 | 2026-11-02 | trivial | In Print Layout the horizontal ruler shades the spaces between the caret section's text columns, and their edges drag the spacing (#5197); no ranked gap changed; readiness estimates unchanged |
