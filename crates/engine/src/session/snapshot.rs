@@ -33,6 +33,7 @@ impl Session {
         self.edit_marks.clear();
         self.new_header_parts.clear();
         self.hf_return = None;
+        self.hf_section = None;
         self.review_style = None;
         self.review_para_fmt = None;
         self.review_para_num = None;
@@ -104,6 +105,7 @@ impl Session {
             // Headers just created to edit: closing checks they still exist and are empty.
             new_header_parts: _,
             hf_return: _,
+            hf_section: _,
             // Which navigated style change Accept/Reject acts on: it checks the selection itself.
             review_style: _,
             review_para_fmt: _,

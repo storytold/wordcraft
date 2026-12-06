@@ -519,7 +519,12 @@ impl WordApp {
             return false;
         }
         if self.quit_requested {
-            return true;
+            // A quit that found nothing unsaved: the close that ends it has committed the focused field's typed text,
+            // which is asked about like any other change (#8790). Once only, so an answered prompt is not asked again.
+            if !(std::mem::take(&mut self.quit_recheck) && self.has_unsaved_documents()) {
+                return true;
+            }
+            self.quit_requested = false;
         }
         // Nothing to save, also with no document open in this window (#1129) and none elsewhere.
         if !self.has_unsaved_documents() {

@@ -301,6 +301,11 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
     }
     let out = ContentControls::new(tl!("Content controls").to_string(), &framed, &check_rects, button.as_ref().map(|(last, _)| *last))
         .show_at(ui, body.rect);
+    // The pointer parts preserve the caret. Give the page focus before a popup opens so closing it
+    // returns to the page even when another field had the keyboard before the click.
+    if (out.toggled.is_some() || out.opened) && !app.canvas.focused(ui.ctx()) {
+        app.canvas.focus_page(ui.ctx());
+    }
     if let Some(at) = out.toggled.and_then(|i| check_at.get(i)) {
         let at = serde_json::to_value(at).unwrap_or_default();
         let _ = app.run("developer.toggleCheckBox", json!({"at": at}));
@@ -486,15 +491,19 @@ mod tests {
         assert!(h.state().session.undo_depth() > depth, "the stroke ran table.draw");
     }
 
-    /// #7862: a press on the list button leaves the keyboard with the page, so the list gives it
-    /// back to the page when it closes, by Escape or by a pick.
+    /// #7862 and #8407: closing the list returns focus to the page even when a ribbon field held it
+    /// before the list opened. Clicking the list button still leaves the caret in place.
     #[test]
-    fn closing_the_list_gives_the_keyboard_back_to_the_page() {
+    fn closing_the_list_returns_focus_to_the_page_from_a_ribbon_field() {
         let mut h = dropdown_harness();
-        focus_page(&mut h);
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font Size").focus();
+        crate::test_harness::frames(&mut h, 2);
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font Size").is_focused(), "the ribbon field has the keyboard");
+        let caret = h.state().session.sel.focus.clone();
         let button = h.get_by_label("Choose item").rect().center();
         click_at(&mut h, button);
         assert!(popup_open(h.state()), "the list is open");
+        assert_eq!(h.state().session.sel.focus, caret, "the list button leaves the caret in place");
         h.key_press(egui::Key::Escape);
         crate::test_harness::frames(&mut h, 2);
         assert!(!popup_open(h.state()), "Escape closes the list");

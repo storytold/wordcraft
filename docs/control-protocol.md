@@ -1,10 +1,12 @@
 # Control protocol
 
-> **Last updated:** 2026-11-26 · The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` is refused for now (#7124); the token section describes the bridge for when it returns. Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
+> **Last updated:** 2026-12-02 · The agent link: while ArtCraft Launcher › Settings › AI agents is on, the window serves this channel for agents on its own, confined to the agent folders, and `wordcraft-cli mcp` finds it through `agent-connection.json` (#8415); `--connect` is deprecated. Earlier: The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` was refused (#7124). Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
 
 Start the app with a control port: `wordcraft --control 7981` (or `WORDCRAFT_CONTROL_PORT=7981`).
 A missing or invalid port after `--control` (not 1–65535) prints an error and exits with status 2.
-It listens on `127.0.0.1` only. Authenticate once per connection with the window's token (see
+File › Options › Agents › Allow Agent Control off refuses it (the app says so and runs without
+it). It listens on `127.0.0.1` only. For agents the window serves the same channel by itself:
+see [The agent link](#the-agent-link). Authenticate once per connection with the window's token (see
 [Token](#token)), then send one JSON object per line; each gets one reply line:
 
 ```json
@@ -52,16 +54,43 @@ exit.
   sends. After that, a connection idle for 30 s is closed.
 - At most 16 connections are served at once; the next one gets `connection limit reached`.
 
-`wordcraft-cli mcp --connect` is refused for now, until the app confines this channel to automation
-roots (#3695, #5819; see [docs/mcp.md](mcp.md)). When it returns, it takes the token from
-`WORDCRAFT_CONTROL_TOKEN`, or else from the
-token file for the port it connects to, and reads it again on every new connection (the app may
-have restarted). It sends the token only to the app's own address, `127.0.0.1` (`localhost`
-connects there too, never to `::1`): another loopback address such as `::1` or `127.0.0.2` is not
-where the app listens, so whoever listens there gets no token (#3699). For
-any other host it sends nothing and says why: to drive an app on
-another machine, forward its port to `127.0.0.1` (for example `ssh -L 7981:127.0.0.1:7981 host`)
-and set `WORDCRAFT_CONTROL_TOKEN` to that app's token.
+A channel started with `--control` is not confined to folders (#3695, #5819): it is for scripts and
+tests you run yourself. `wordcraft-cli mcp` doesn't use it.
+
+## The agent link
+
+While ArtCraft Launcher › Settings › AI agents › *Let AI agents use Craft apps* is on (and the
+suite's `AI-MCP` flag), the window serves this channel for agents without `--control`, and stops
+when the switch goes off, with no restart. File › Options › Agents shows where it stands; its
+Control Port is 0 (any free port) unless set there. Its token stays in `<settings>/agent-control.token`
+(owner-only, kept across launches; a file others could read is replaced with a new token), and the
+window publishes where it listens in `<settings>/agent-connection.json`:
+
+```json
+{"version": 1, "pid": 4242, "port": 51234, "tokenFile": "…/agent-control.token", "app": "WordCraft <version>"}
+```
+
+The file holds no secret. A crashed window can leave it behind; the next launch removes it when
+nothing listens on its port. `wordcraft-cli mcp` reads it before every tool call and signs in
+with the challenge handshake, so a program that took the port of a window that quit learns nothing
+derived from the token:
+
+```json
+{"id": 0, "method": "auth.challenge", "params": {"clientNonce": "<64 hex>"}}
+{"id": 0, "ok": true, "result": {"serverNonce": "<64 hex>", "serverProof": "<64 hex>"}}
+{"id": 1, "method": "auth", "params": {"proof": "<64 hex>"}}
+{"id": 1, "ok": true, "result": {"authenticated": true}}
+```
+
+The client checks `serverProof` before it sends its own `proof`; both are HMAC-SHA256 over the
+two nonces, keyed by the token (`craft::automation::security`).
+
+Everything that comes through the agent link reads and writes files only in the agent folders
+(`Documents/ArtCraft/Agents/WordCraft` unless File › Options › Agents names others): the requests,
+the screenshots they save, and the frames that play the clicks and keys an agent sends, with the
+commands those keys fire. What the person does in the window is not confined. `ui.inspect`
+reports the link as `agentLink`: `port`, `launchFlags` (a `--control` server runs instead),
+`error`, `mcpFlag` and `launcher` (the switch names WordCraft).
 
 ## Delivery and startup failures
 
@@ -69,7 +98,7 @@ If the accept thread cannot start, startup reports that the control server is of
 its newly written token file; it does not report a listening server.
 
 A client that encounters a write error or a lost reply must treat delivery as unknown once it
-has attempted to send. The MCP bridge does not replay mutations in this case, or image exports
+has attempted to send. `wordcraft-cli mcp` does not replay mutations in this case, or image exports
 with a string `path`; see [delivery failures](mcp.md#delivery-failures).
 
 A request that times out while still queued is cancelled and cannot run later. If execution
@@ -216,8 +245,9 @@ not activate the native window.
 `ui.capsLock`, `ui.drop` and `ui.focus` defer their successful replies (`"result": null`). The current app
 can send a deferred reply during the final input pass, before the UI has applied that pass.
 `ui.clickText` replies at once with the window point it clicks (`"screen": [x, y]`), before
-the click is processed. `ui.type` sent after it is queued behind the click, but other requests,
-such as `ui.inspect` or `engine.execute`, can run before the click lands. `ui.click` with
+the click is processed. A later `ui.type` is queued behind the click only when both requests
+target the same viewport; changing the active window can route them to separate queues. Other
+requests, such as `ui.inspect` or `engine.execute`, can run before the click lands. `ui.click` with
 `"coordinates": "document"` and the same `page`, `x` and `y` clicks the same point and defers
 its reply. Check that the resulting document or widget state is the one expected before
 continuing with an operation that depends on it; do not replay an edit merely because its

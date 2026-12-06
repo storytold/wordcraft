@@ -813,8 +813,14 @@ impl Document {
     /// Repair every paragraph's runs (see [`Paragraph::normalize`]); for models from untrusted
     /// JSON, whose run lengths may overflow, fall short or split a character.
     pub fn normalize_runs(&mut self) {
-        let mut stories: Vec<&mut Blocks> = vec![&mut self.body];
-        stories.extend(self.parts.values_mut().map(|p| &mut p.blocks));
+        let separators = [&mut self.footnote_separators, &mut self.endnote_separators]
+            .into_iter()
+            .flat_map(|s| [&mut s.separator, &mut s.continuation_separator, &mut s.continuation_notice])
+            .flatten();
+        let stories = std::iter::once(&mut self.body)
+            .chain(self.parts.values_mut().map(|part| &mut part.blocks))
+            .chain(separators)
+            .chain(self.glossary.iter_mut().map(|entry| &mut entry.blocks));
         for blocks in stories {
             for b in blocks.iter_mut() {
                 edit::each_para_mut(Arc::make_mut(b), 0, &mut |p: &mut Paragraph| {

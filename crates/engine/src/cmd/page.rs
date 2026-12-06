@@ -224,8 +224,51 @@ fn manual_hyphenation(s: &mut Session, v: &Value) -> CmdResult {
     Ok(best.map(|(_, v)| v).unwrap_or_else(|| json!({"done": true})))
 }
 
+/// Whether `sec` displays header/footer part `id` (directly or inherited from an earlier section).
+pub(crate) fn section_uses_hf_part(sections: &[(usize, &SectionProps)], sec: usize, id: u32) -> bool {
+    let slice = sections.get(..=sec).unwrap_or(sections);
+    [
+        slice.iter().rev().find_map(|(_, sp)| sp.headers.default),
+        slice.iter().rev().find_map(|(_, sp)| sp.headers.first),
+        slice.iter().rev().find_map(|(_, sp)| sp.headers.even),
+        slice.iter().rev().find_map(|(_, sp)| sp.footers.default),
+        slice.iter().rev().find_map(|(_, sp)| sp.footers.first),
+        slice.iter().rev().find_map(|(_, sp)| sp.footers.even),
+    ]
+    .contains(&Some(id))
+}
+
+/// Resolve the section index associated with a header, footer, or note part `id`.
 pub(crate) fn section_of_part(s: &Session, id: u32) -> usize {
     let sections = s.doc.sections();
+    if s.doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer)) {
+        let uses_hf = |sec: usize| section_uses_hf_part(&sections, sec, id);
+        // The section of the page whose header or footer was opened decides: a footer inherited from
+        // an earlier section still belongs to the later section that shows it. It is kept apart
+        // from the page hint because a taller footer can repaginate the pages under it.
+        if let Some(sec) = s.hf_section.map(|sec| sec.min(sections.len().saturating_sub(1)))
+            && uses_hf(sec)
+        {
+            return sec;
+        }
+        // Entered without a page (Insert › Header, a page number): the page the hint names.
+        if let Some(pg) = s.cached_layout().and_then(|l| l.pages.get(s.page_hint)) {
+            let sec = pg.section.min(sections.len().saturating_sub(1));
+            if uses_hf(sec) {
+                return sec;
+            }
+        }
+        // Neither names a section that uses it (a stale page hint): the body position the header
+        // was entered from.
+        if let Some(ret) = &s.hf_return
+            && ret.focus.story == wordcraft_doc::StoryRef::Body
+        {
+            let sec = s.doc.section_index_of(ret.focus.path.0.first().copied().unwrap_or(0) as usize);
+            if uses_hf(sec) {
+                return sec;
+            }
+        }
+    }
     for (i, (_, sp)) in sections.iter().enumerate() {
         if [sp.headers.default, sp.headers.first, sp.headers.even, sp.footers.default, sp.footers.first, sp.footers.even].contains(&Some(id)) {
             return i;
@@ -289,8 +332,15 @@ fn selected_section_ends(s: &Session) -> Vec<usize> {
     (first..=last).map(|k| ends.get(k).copied().unwrap_or(0)).collect()
 }
 
-/// Apply to the section(s) of the selection.
+/// Apply a mutation to each section touched by the current selection.
+///
+/// When the caret or selection is outside the body (such as in a header, footer, or note),
+/// refreshes the layout so the section resolved from the cached layout reflects the current
+/// document state before mutating section properties.
 pub(crate) fn with_sect(s: &mut Session, f: impl Fn(&mut SectionProps)) -> CmdResult {
+    if s.sel.focus.story != wordcraft_doc::StoryRef::Body {
+        let _ = s.layout();
+    }
     for block in selected_section_ends(s) {
         f(s.doc.section_mut(block));
     }
@@ -514,26 +564,31 @@ fn border_sides_mut(b: &mut Borders) -> impl Iterator<Item = &mut Border> {
 
 fn margins(s: &mut Session, v: &Value) -> CmdResult {
     let preset = p::str(v, "preset");
+    if s.sel.focus.story != wordcraft_doc::StoryRef::Body {
+        let _ = s.layout();
+    }
     let (t, b, l, r) = match preset {
         Some(x) => match MARGIN_PRESETS.iter().find(|(id, _)| *id == x) {
             Some((_, [t, b, l, r])) => (*t, *b, *l, *r),
             None => return Err(CmdError::Params(format!("unknown preset `{x}`"))),
         },
         None => {
+            // A negative margin given counts as zero; one left out keeps its value, so an exact
+            // (negative) top or bottom from the file stays exact when another side changes, as
+            // in Word.
             let c = sect(s);
+            let given = |k: &str| p::f32(v, k).map(|m| m.max(0.0));
             (
-                p::f32(v, "top").unwrap_or(c.margin_top),
-                p::f32(v, "bottom").unwrap_or(c.margin_bottom),
-                p::f32(v, "left").unwrap_or(c.margin_left),
-                p::f32(v, "right").unwrap_or(c.margin_right),
+                given("top").unwrap_or(c.margin_top),
+                given("bottom").unwrap_or(c.margin_bottom),
+                given("left").unwrap_or(c.margin_left.max(0.0)),
+                given("right").unwrap_or(c.margin_right.max(0.0)),
             )
         }
     };
-    // Negative margins count as zero before the fit check, so one can't offset another.
-    let (t, b, l, r) = (t.max(0.0), b.max(0.0), l.max(0.0), r.max(0.0));
     let gutter = p::f32(v, "gutter").map(|g| g.max(0.0));
     let cur = sect(s);
-    if !margins_fit((cur.page_w, cur.page_h), (t, b, l, r), gutter.unwrap_or(cur.gutter)) {
+    if !margins_fit((cur.page_w, cur.page_h), (t.abs(), b.abs(), l, r), gutter.unwrap_or(cur.gutter)) {
         return Err(CmdError::Params("margins leave no room for text".into()));
     }
     // A preset picks mirrored or not, as does `mirror` (Page Setup's Multiple pages); plain numbers
@@ -569,6 +624,7 @@ pub fn margins_fit(page: (f32, f32), (t, b, l, r): (f32, f32, f32, f32), gutter:
 pub const MIN_PAGE_SIDE: f32 = 7.2;
 pub const MAX_PAGE_SIDE: f32 = 1584.0;
 
+/// Change paper size of the selected section(s) to the given dimensions or preset name.
 fn size(s: &mut Session, v: &Value) -> CmdResult {
     let (w, h) = if let Some(n) = p::str(v, "name") {
         let (_, w, h) = wordcraft_geom::PAPER_SIZES
@@ -583,12 +639,15 @@ fn size(s: &mut Session, v: &Value) -> CmdResult {
     let (w, h) = (w.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE), h.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE));
     // Each section keeps its orientation: the long side across in landscape, down in portrait.
     let oriented = |x: &SectionProps| if x.landscape { (w.max(h), w.min(h)) } else { (w.min(h), w.max(h)) };
+    if s.sel.focus.story != wordcraft_doc::StoryRef::Body {
+        let _ = s.layout();
+    }
     let sections = s.doc.sections();
     let fits = |block: usize| {
         sections
             .iter()
             .find(|(e, _)| *e == block)
-            .is_none_or(|(_, x)| margins_fit(oriented(x), (x.margin_top, x.margin_bottom, x.margin_left, x.margin_right), x.gutter))
+            .is_none_or(|(_, x)| margins_fit(oriented(x), (x.margin_top.abs(), x.margin_bottom.abs(), x.margin_left, x.margin_right), x.gutter))
     };
     if !selected_section_ends(s).into_iter().all(fits) {
         return Err(CmdError::Params(MARGINS_DONT_FIT.into()));

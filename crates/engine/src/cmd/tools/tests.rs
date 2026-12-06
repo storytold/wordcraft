@@ -71,6 +71,41 @@ fn resolving_a_middle_paragraph_keeps_the_caret_with_its_text() {
 }
 
 #[test]
+fn resolving_all_keeps_selection_with_surviving_multibyte_text_in_the_same_paragraph() {
+    for (cmd, initial) in [("review.acceptAll", "雪漢字Q"), ("review.rejectAll", "漢字Q")] {
+        let mut original = Session::new(Document::from_text(initial));
+        let removed = "雪".len();
+        let first_kept = "漢".len();
+        original.run("review.trackChanges", &json!({"value": true})).unwrap();
+        if cmd == "review.acceptAll" {
+            original.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, removed) };
+            original.run("text.delete", &json!({})).unwrap();
+        } else {
+            original.sel = Selection::caret(Pos::body(0, 0));
+            original.run("text.insert", &json!({"text": "雪"})).unwrap();
+        }
+        assert_eq!(original.doc.plain_text(StoryRef::Body), "雪漢字Q");
+
+        for (before, after, typed) in [
+            (Selection::caret(Pos::body(0, removed)), Selection::caret(Pos::body(0, 0)), "!漢字Q"),
+            (
+                Selection { anchor: Pos::body(0, removed + first_kept), focus: Pos::body(0, removed) },
+                Selection { anchor: Pos::body(0, first_kept), focus: Pos::body(0, 0) },
+                "!字Q",
+            ),
+        ] {
+            let mut s = Session::new(original.doc.clone());
+            s.sel = before;
+            s.run(cmd, &json!({"stopTracking": true})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), "漢字Q", "{cmd}");
+            assert_eq!(s.sel, after, "{cmd}");
+            s.run("text.insert", &json!({"text": "!"})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), typed, "{cmd}");
+        }
+    }
+}
+
+#[test]
 fn accepting_a_middle_paragraph_join_keeps_the_backward_selection() {
     let mut s = Session::new(Document::from_text("A\néDROP\nX🙂B\nC"));
     s.run("review.trackChanges", &json!({"value": true})).unwrap();
@@ -163,19 +198,20 @@ fn compare_terminal_deleted_paragraph_resolves_fully() {
 
 #[test]
 fn resolving_a_selected_terminal_paragraph_puts_the_caret_before_it() {
-    // A selection inside the terminal paragraph that Reject All (insertion) or Accept All
-    // (deletion) removes ends as a caret at the end of the paragraph before it, not over the
-    // same offsets of that paragraph's text (#8500).
-    let cases = [("A\nKeep this", "A\nKeep this\nNEW", "review.rejectAll"), ("A\nKeep this\nOLD", "A\nKeep this", "review.acceptAll")];
-    for (orig, revised, cmd) in cases {
-        let mut s = Session::new(Document::from_text(orig));
-        s.run("review.compare", &json!({"text": revised})).unwrap();
-        s.sel = Selection { anchor: Pos::body(2, 0), focus: Pos::body(2, 3) };
-        s.run(cmd, &json!({})).unwrap();
-        assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nKeep this", "{cmd}");
-        assert_eq!(s.sel, Selection::caret(Pos::body(1, "Keep this".len())), "{cmd}");
-        s.run("text.insert", &json!({"text": "Z"})).unwrap();
-        assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nKeep thisZ", "{cmd}");
+    let keep = "A\nKeep this";
+    // Both endpoints of the removed paragraph go to the preceding paragraph's end (#8500),
+    // even if removing another paragraph subsequently shifts that paragraph up (#8913).
+    for (changed, last) in [("A\nKeep this\nNEW", 2), ("A\nEarlier\nKeep this\nNEW", 3)] {
+        for (orig, revised, cmd) in [(keep, changed, "review.rejectAll"), (changed, keep, "review.acceptAll")] {
+            let mut s = Session::new(Document::from_text(orig));
+            s.run("review.compare", &json!({"text": revised})).unwrap();
+            s.run("select.range", &json!({"anchor": Pos::body(last, 0), "focus": Pos::body(last, 3)})).unwrap();
+            s.run(cmd, &json!({})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), keep, "{cmd}, last block {last}");
+            assert_eq!(s.sel, Selection::caret(Pos::body(1, "Keep this".len())), "{cmd}, last block {last}");
+            s.run("text.insert", &json!({"text": "Z"})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nKeep thisZ", "{cmd}, last block {last}");
+        }
     }
 }
 
