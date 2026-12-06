@@ -98,7 +98,7 @@ fn resolving_an_addressed_comment_saves_its_parked_drafts() {
     let comment = exec(&mut a, "review.newComment", json!({"text": "Original comment"}));
     let id = comment["result"]["id"].as_u64().expect("a comment was added");
     let thread = ThreadId(id);
-    a.canvas.comments.editing = Some((thread, 0, "Edited comment".into()));
+    crate::panes::set_comment_draft(&mut a, id.try_into().unwrap(), "Edited comment".into());
     a.canvas.comments.selected = Selection::single(thread);
     a.canvas.comments.reply = "New reply".into();
     assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": second}))["ok"], true);
@@ -115,6 +115,73 @@ fn resolving_an_addressed_comment_saves_its_parked_drafts() {
     assert_eq!(comments[1]["parent"], id);
     assert!(comments.iter().all(|c| c["resolved"] == true));
     assert!(!a.document_has_comment_drafts(first));
+}
+
+/// The existing parked Resolve preflight saves new edits on open comments. A draft whose
+/// comment became resolved through parked Undo waits for Reopen, without touching the window's document.
+#[test]
+fn parked_undo_cannot_write_a_draft_into_a_resolved_comment() {
+    let mut a = app();
+    let (first, second) = two_documents(&mut a);
+    assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": first}))["ok"], true);
+    let comment = exec(&mut a, "review.newComment", json!({"text": "Original comment"}));
+    let id = comment["result"]["id"].as_u64().expect("a comment was added");
+    let resolve = |a: &mut WordApp, value| {
+        send(a, "engine.execute", json!({"command": "review.resolveComment", "params": {"id": id, "value": value}, "doc": first}))
+    };
+    assert_eq!(resolve(&mut a, true)["ok"], true);
+    assert_eq!(resolve(&mut a, false)["ok"], true);
+    crate::panes::set_comment_draft(&mut a, id.try_into().unwrap(), "Pending parked draft".into());
+    assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": second}))["ok"], true);
+    let undo = send(&mut a, "engine.execute", json!({"command": "edit.undo", "doc": first}));
+    assert_eq!(undo["ok"], true, "{undo}");
+    assert_eq!(resolve(&mut a, true)["ok"], true);
+    let r = send(&mut a, "engine.execute", json!({"command": "review.comments", "doc": first}));
+    assert_eq!(r["result"][0]["text"], "Original comment");
+    assert_eq!(r["result"][0]["resolved"], true);
+    assert!(a.document_has_comment_drafts(first));
+    assert!(!a.document_has_comment_drafts(second));
+    assert_eq!(a.session.document_id(), second);
+    assert_eq!(body(&a).trim(), "Second");
+
+    assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": first}))["ok"], true);
+    assert_eq!(a.canvas.comment_draft_id, Some(id.try_into().unwrap()));
+    assert_eq!(a.canvas.comments.editing.as_ref().unwrap().2, "Pending parked draft");
+    assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": second}))["ok"], true);
+
+    assert_eq!(resolve(&mut a, false)["ok"], true);
+    assert!(a.document_has_comment_drafts(first));
+    // The next ordinary Resolve can now save the edit.
+    assert_eq!(resolve(&mut a, true)["ok"], true);
+    let r = send(&mut a, "engine.execute", json!({"command": "review.comments", "doc": first}));
+    assert_eq!(r["result"][0]["text"], "Pending parked draft");
+    assert_eq!(r["result"][0]["resolved"], true);
+    assert!(!a.document_has_comment_drafts(first));
+    assert_eq!(a.session.document_id(), second);
+}
+
+/// Undo can remove the drafted reply while its document is parked and reuse its ID later.
+#[test]
+fn parked_undo_clears_a_reply_draft_before_its_id_is_reused() {
+    let mut a = app();
+    let (first, second) = two_documents(&mut a);
+    let addressed = |a: &mut WordApp, command, params| send(a, "engine.execute", json!({"command": command, "params": params, "doc": first}));
+    assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": first}))["ok"], true);
+    let root = addressed(&mut a, "review.newComment", json!({"text": "Root"}))["result"]["id"].as_u64().unwrap();
+    let reply = |a: &mut WordApp, text| addressed(a, "review.reply", json!({"id": root, "text": text}))["result"]["id"].as_u64().unwrap();
+    reply(&mut a, "Earlier reply");
+    let removed = reply(&mut a, "Drafted reply");
+    crate::panes::set_comment_draft(&mut a, removed.try_into().unwrap(), "Unsaved edit".into());
+    assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": second}))["ok"], true);
+
+    assert_eq!(addressed(&mut a, "edit.undo", json!({}))["ok"], true);
+    assert!(!a.document_has_comment_drafts(first), "the original reply has disappeared");
+    assert_eq!(reply(&mut a, "New reply"), removed, "the engine reused the old ID");
+    assert_eq!(addressed(&mut a, "review.resolveComment", json!({"id": root}))["ok"], true);
+    let list = addressed(&mut a, "review.comments", json!({}));
+    assert_eq!(list["result"][1]["text"], "Earlier reply");
+    assert_eq!(list["result"][2]["text"], "New reply");
+    assert_eq!(a.session.document_id(), second);
 }
 
 /// W1: `file.close` addressed to a document in the background refuses its unsaved changes

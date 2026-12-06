@@ -343,6 +343,7 @@ impl WordApp {
         // arriving one's, as production did with its app-wide drafts. Swapped with the canvas, the switch would park the
         // arriving window's state under the document that left.
         std::mem::swap(&mut canvas.comments, &mut w.canvas.comments);
+        std::mem::swap(&mut canvas.comment_draft_id, &mut w.canvas.comment_draft_id);
     }
 }
 
