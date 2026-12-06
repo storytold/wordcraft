@@ -536,6 +536,8 @@ fn nav_pane_switching_tabs_keeps_search_highlights() {
                 break;
             }
         }
+        // Step a few more frames so deferred commands or panel redraws cannot drop highlights unnoticed (#9657).
+        h.run_steps(4);
         assert_eq!(h.state().ui.nav_tab, key);
         assert_eq!(found_count(&mut h), 2, "tab `{label}` must keep both search highlights");
     }
