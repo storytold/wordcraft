@@ -2303,7 +2303,12 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
         }
     }
     for rp in &pkg.rels {
-        if rels_owner_name(&rp.name).is_some_and(|owner| !pkg.reachable.contains(&owner)) {
+        let source_reachable = match rels_owner_name(&rp.name) {
+            Some(owner) => pkg.reachable.contains(&owner),
+            // Only the package relationships have no owning part; `word/_rels/.rels` belongs to nothing.
+            None => rp.name.eq_ignore_ascii_case("_rels/.rels"),
+        };
+        if !source_reachable {
             continue;
         }
         for r in &rp.rels {
