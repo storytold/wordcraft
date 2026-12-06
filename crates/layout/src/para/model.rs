@@ -152,6 +152,8 @@ pub struct Cluster {
     pub kern: f32,
     /// Index into the paragraph’s core-font notice table (zero means none).
     pub(crate) metric_notice: u32,
+    /// Bitmask into `ParaLayout::substituted` for missing fonts used by this cluster (#9533).
+    pub(crate) substituted_mask: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,6 +314,7 @@ impl Line {
 #[derive(Clone, Debug)]
 pub struct Label {
     pub(crate) metric_notice: u32,
+    pub(crate) substituted_mask: u64,
     pub text: String,
     /// Maximum line ascent of every shaped font in the label, including its leading.
     pub ascent: f32,

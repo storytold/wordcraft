@@ -27,7 +27,7 @@ fn app_harness(mut app: WordApp, size: egui::Vec2) -> Harness {
 }
 
 /// A document window on `tab`, wide enough that no tab hides groups behind its scroll arrows.
-fn tab_harness(app: WordApp, tab: &str) -> Harness {
+pub(super) fn tab_harness(app: WordApp, tab: &str) -> Harness {
     let mut app = app;
     app.run("ui.tab", json!({"tab": tab})).unwrap();
     app_harness(app, vec2(2560.0, 900.0))
@@ -113,7 +113,7 @@ fn home_shows_the_paragraph_group_whole_in_a_1440_point_window() {
     assert!(shown("Borders"), "and its Borders button");
 }
 
-fn png_data() -> String {
+pub(super) fn png_data() -> String {
     let img = image::RgbaImage::from_fn(20, 10, |x, y| {
         if x > 2 && x < 17 && y > 2 && y < 7 { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([255, 255, 255, 255]) }
     });
@@ -1981,4 +1981,41 @@ fn enter_in_the_font_size_box_returns_focus_even_with_a_stray_wheel_event() {
     let ctx = h.ctx.clone();
     let page = h.state().canvas.shown.canvas.expect("the page is shown");
     assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter even with a stray wheel event");
+}
+
+/// #9351: wheel steps in the focused Font Size box apply each step and keep focus in the box.
+#[test]
+fn the_wheel_in_the_font_size_box_steps_the_size_and_keeps_focus() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    let node = h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box");
+    node.focus();
+    let at = node.rect().center();
+    crate::test_harness::frames(&mut h, 2);
+    let size =
+        |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::format::cached_state(&h.state().session).get("size").and_then(Value::as_f64);
+    let notch = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+        h.event(egui::Event::PointerMoved(at));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        crate::test_harness::frames(h, 8);
+    };
+    let initial = size(&h);
+    notch(&mut h);
+    let first = size(&h);
+    assert_ne!(first, initial, "one notch steps the font size");
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
+    notch(&mut h);
+    assert_ne!(size(&h), first, "a second notch steps again");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard after the second notch");
 }

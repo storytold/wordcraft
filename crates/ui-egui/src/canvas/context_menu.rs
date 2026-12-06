@@ -228,7 +228,13 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         item(app, ui, "Insert Caption…", "references.caption", json!({}));
     }
     if object {
-        let _ = Menu::submenu_row(ui, tl!("Wrap Text").to_string(), |ui, _cx| crate::ribbon::wrap_text_items(ui, app));
+        let mut ran = false;
+        let _ = Menu::submenu_row(ui, tl!("Wrap Text").to_string(), |ui, _cx| {
+            ran = crate::ribbon::wrap_text_items(ui, app);
+        });
+        if ran {
+            refocus_canvas(app, ui);
+        }
     }
     if craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("shape.fill")).enabled {
         item(app, ui, "Format Shape…", "view.formatShapePane", json!({"value": true}));

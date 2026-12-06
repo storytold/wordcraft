@@ -83,6 +83,7 @@ impl Session {
         // Formatting Backspace carried over is for typing where the character was deleted: a
         // caret the front end moved itself (a click elsewhere) has left it behind (#6518).
         self.drop_stale_carried();
+        self.drop_stale_pronoun();
         let carried_before = self.pending_at.clone().map(|at| (self.pending.clone(), at));
         // The formatting waiting at the caret is not part of the document snapshot a failed
         // command is rolled back to: put it back here, so a refused edit (a Backspace into a
@@ -346,6 +347,7 @@ impl Session {
             self.pending_at = Some(self.sel.focus.clone());
         }
         self.drop_stale_carried();
+        self.drop_stale_pronoun();
     }
 
     fn finish_success(&mut self, context: SuccessContext<'_>) {

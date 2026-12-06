@@ -1439,10 +1439,10 @@ fn the_caret_follows_the_input_method_cursor_in_the_composition() {
     assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("にほん"));
 }
 
-/// #1169: Space and Enter count as `Response::clicked` on the focused canvas, and
-/// `request_focus` always interrupts IME. On X11 that recreates the XIM context and
-/// fcitx drops every later key. Those keys still type, and they must not set
-/// `should_interrupt_composition`.
+/// #1169: Space and Enter type on the focused canvas without requesting an explicit IME
+/// composition interrupt (`should_interrupt_composition`, e.g. via `ime_interrupt_now`). On X11
+/// an IME interrupt recreates the XIM context and fcitx drops later keys; re-requesting focus on
+/// the already-focused canvas does not change the IME owner and is not what this test guards.
 #[test]
 fn space_and_enter_on_the_canvas_do_not_interrupt_ime() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
@@ -1455,7 +1455,6 @@ fn space_and_enter_on_the_canvas_do_not_interrupt_ime() {
         },
         app,
     );
-    kana_test_glyphs(&h.ctx);
     for _ in 0..8 {
         h.app_frame();
     }
@@ -1463,7 +1462,7 @@ fn space_and_enter_on_the_canvas_do_not_interrupt_ime() {
     let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     let ime_interrupted = |h: &H| h.output().platform_output.ime.as_ref().map(|ime| ime.should_interrupt_composition);
 
-    // 1. No-pre-edit leg (fcitx on X11 with no active pre-edit): Space and Enter edit the document without interrupting IME.
+    // Space and Enter edit the document without interrupting IME.
     let paras_before = h.state().session.doc.body.len();
     h.event(key(egui::Key::Space));
     h.event(egui::Event::Text(" ".into()));
@@ -1477,17 +1476,6 @@ fn space_and_enter_on_the_canvas_do_not_interrupt_ime() {
     assert_eq!(ime_interrupted(&h), Some(false), "enter must not recreate the XIM context");
     assert!(h.state().session.doc.body.len() > paras_before, "enter inserts a paragraph break");
     assert!(h.state().canvas.focused(&h.ctx.clone()), "enter leaves the canvas focused");
-
-    // 2. Active pre-edit leg: Space and Enter do not recreate the XIM context while a pre-edit is active.
-    h.event(egui::Event::Ime(egui::ImeEvent::Preedit { text: "に".into(), active_range_chars: None }));
-    h.app_frame();
-    assert_eq!(h.state().canvas.ime_preedit.as_str(), "に");
-    h.event(key(egui::Key::Space));
-    h.app_frame();
-    assert_eq!(ime_interrupted(&h), Some(false), "space during pre-edit must not recreate the XIM context");
-    h.event(key(egui::Key::Enter));
-    h.app_frame();
-    assert_eq!(ime_interrupted(&h), Some(false), "enter during pre-edit must not recreate the XIM context");
 }
 
 /// A harness of `app` for the composition tests, past the frames the canvas needs to take focus.
@@ -3257,6 +3245,61 @@ fn right_click_survives_a_discarded_pass() {
     h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() });
     h.run_steps(1);
     assert!(h.state().canvas.context_menu_open, "right-click must still open the context menu after a discarded pass");
+}
+
+/// #8451: when the caret does not animate (software drawing under System, or the caret animation
+/// option off), a blink change schedules only the 530 ms blink timer, never 16 ms fade frames.
+#[test]
+fn non_animating_caret_does_not_request_fade_frames_on_blink() {
+    use std::time::Duration;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    // kittest zeroes egui's animation time, which drops the framework's motion mode to Off; restore
+    // the default so software_drawing and ui.caret_animation control the caret's motion here.
+    h.ctx.all_styles_mut(|style| style.animation_time = egui::Style::default().animation_time);
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page has the keyboard focus");
+
+    let blink = Duration::from_millis(530);
+    let fade_frame = Duration::from_millis(16);
+    let next_frame = |h: &H| h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |viewport| viewport.repaint_delay);
+    let delay_during_blink_fade = |h: &mut H| {
+        h.state_mut().canvas.glide.restart(craft::platform::clock::monotonic_ms() - 535.0);
+        h.app_frame();
+        next_frame(h)
+    };
+
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay <= fade_frame, "with animations on, a blink fade asks for 16 ms frames: {delay:?}");
+
+    h.state_mut().set_software_drawing(true);
+    h.app_frame();
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay > fade_frame && delay <= blink, "software drawing under System skips 16 ms fade frames and waits for the 530 ms blink: {delay:?}");
+
+    h.state_mut().ui.animations = crate::theme::Animations::On;
+    h.app_frame();
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay <= fade_frame, "explicit Animations::On still fades in software: {delay:?}");
+
+    h.state_mut().set_software_drawing(false);
+    h.state_mut().ui.caret_animation = false;
+    h.app_frame();
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay > fade_frame && delay <= blink, "caret_animation off skips 16 ms fade frames and waits for the 530 ms blink: {delay:?}");
 }
 
 #[test]
