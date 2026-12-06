@@ -3,6 +3,8 @@ name = "wordcraft-docbin"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "WordCraft reader for the Word 97-2003 binary file format (.doc, [MS-DOC])"
 
 [lints]
