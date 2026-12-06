@@ -7,6 +7,7 @@ use serde_json::json;
 use crate::WordApp;
 use wordcraft_engine::ImeEditOutcome;
 
+pub(crate) mod bangla;
 mod canvas;
 mod ime;
 mod shortcuts;

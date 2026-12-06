@@ -23,6 +23,7 @@ mod fallback;
 mod fallback_data;
 mod lookup;
 mod names;
+pub(crate) use names::face_names;
 
 use face::{BUNDLED, FontBytes};
 pub use face::{FALLBACK_FAMILY, FaceRef, FontFace, UnscaledMetrics, bundled, bundled_inter};

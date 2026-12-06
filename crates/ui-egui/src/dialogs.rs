@@ -100,10 +100,12 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         "recipientList" | "newRecipientList" => mailings::open(app, name, params, parent),
         "insertMergeField" | "selectTable" | "findRecipient" | "mergeRecords" | "printRecords" | "ruleIf" | "ruleSkipIf" | "matchFields"
         | "checkErrors" => merge_dialogs::open(app, name, params, parent),
+        "banglaConverter" => Some(bangla_converter::open(app, parent)),
         _ => None,
     }
 }
 
+pub mod bangla_converter;
 pub mod dialogs_bullet;
 pub mod dialogs_chart;
 pub mod dialogs_controls;

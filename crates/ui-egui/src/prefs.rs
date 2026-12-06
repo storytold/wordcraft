@@ -151,6 +151,39 @@ pub struct Prefs {
     pub update_fields_before_print: bool,
     /// The custom dictionary (File › Options › Proofing, Add to Dictionary), kept between runs.
     pub dictionary: Vec<String>,
+    /// Live Bangla Phonetic input buffer (not saved).
+    #[serde(skip)]
+    pub phonetic_buffer: String,
+    /// Number of characters currently rendered on the document for the phonetic buffer (not saved).
+    #[serde(skip)]
+    pub phonetic_rendered_len: usize,
+    /// Dictionary/transliterated candidate words for the phonetic popup (not saved).
+    #[serde(skip)]
+    pub phonetic_candidates: Vec<String>,
+    /// Expected caret position after phonetic insertion, used to detect external caret moves (not saved).
+    #[serde(skip)]
+    pub phonetic_expected_caret: Option<wordcraft_doc::Pos>,
+    /// Pending pre-base vowel sign for Bangla Jatiya layout (not saved).
+    #[serde(skip)]
+    pub jatiya_pre_kar: Option<char>,
+    /// Pending conjunct linker (`g`) for Bangla Jatiya layout (not saved).
+    #[serde(skip)]
+    pub jatiya_linker: bool,
+    /// Pending Reph (`Shift+A`) for Bangla Jatiya layout (not saved).
+    #[serde(skip)]
+    pub jatiya_reph: bool,
+    /// Pending conjunct linker (`g`) for Bangla Bijoy ANSI layout (not saved).
+    #[serde(skip)]
+    pub ansi_linker: bool,
+    /// Previous Bengali character for Bangla Bijoy ANSI cluster tracking (not saved).
+    #[serde(skip)]
+    pub ansi_prev_bn: Option<char>,
+    /// Length of the previously inserted ANSI sequence in bytes (not saved).
+    #[serde(skip)]
+    pub ansi_prev_ansi_len: usize,
+    /// Pending Reph (`Shift+A`) for Bangla Bijoy ANSI layout (not saved).
+    #[serde(skip)]
+    pub ansi_reph: bool,
     /// File › Options › Advanced › Linux display server (#2184): read by the desktop app before
     /// the window opens.
     pub display_server: DisplayServer,
@@ -227,6 +260,17 @@ impl Default for Prefs {
             print_backgrounds: false,
             update_fields_before_print: false,
             dictionary: Vec::new(),
+            phonetic_buffer: String::new(),
+            phonetic_rendered_len: 0,
+            phonetic_candidates: Vec::new(),
+            phonetic_expected_caret: None,
+            jatiya_pre_kar: None,
+            jatiya_linker: false,
+            jatiya_reph: false,
+            ansi_linker: false,
+            ansi_prev_bn: None,
+            ansi_prev_ansi_len: 0,
+            ansi_reph: false,
             display_server: DisplayServer::Auto,
             status_count: StatusCount::default(),
             font_download_notice: true,

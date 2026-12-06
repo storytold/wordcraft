@@ -170,6 +170,19 @@ mod tests {
         let exempt = |c: char, file: &str| match file {
             "equation_tab.rs" => matches!(c, '≜' | '┬'),
             _ if file == "ribbon.rs" || file.starts_with("ribbon/") => c == '➢',
+            _ if file == "keys.rs"
+                || file.starts_with("keys/")
+                || file == "canvas.rs"
+                || file.starts_with("canvas/")
+                || file == "lib.rs"
+                || file == "theme.rs"
+                || file.starts_with("theme/")
+                || file.starts_with("dialogs/")
+                || file == "tests.rs"
+                || file.starts_with("tests/") =>
+            {
+                c == '\u{0964}' || c == '\u{0965}' || ('\u{0980}'..='\u{09ff}').contains(&c)
+            }
             _ => false,
         };
         symbols.retain(|(c, file)| !exempt(*c, file));

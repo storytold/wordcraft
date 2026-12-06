@@ -25,7 +25,10 @@ pub use kurbo::BezPath;
 pub use script::{fallback_rank, is_emoji, joins_cursively, needs_layout_tables, script_fallbacks};
 use skrifa::MetadataProvider;
 use skrifa::instance::Size;
-pub use ui_fallback::is_cjk;
+pub use ui_fallback::{
+    SystemUiFont, is_cjk, system_bengali_ui_font, system_cjk_ui_font, system_cjk_ui_font_for, system_hant_ui_font, ui_needs_system_cjk,
+    ui_uncovered_cjk,
+};
 
 /// A font from the optional craft-fonts build input (https://github.com/storytold/craft-fonts;
 /// empty unless built with `CRAFT_FONTS_DIR`, see `build.rs`).
@@ -52,6 +55,58 @@ pub fn japanese_document_fonts() -> Vec<&'static CraftFont> {
     v
 }
 
+/// Japanese faces in UI order: BIZ UDPGothic first (the UI face), then the others; `bold` puts
+/// bold styles before regular ones.
+pub fn japanese_ui_fonts(bold: bool) -> Vec<&'static CraftFont> {
+    let mut v: Vec<_> = japanese_fonts().collect();
+    v.sort_by_key(|f| (f.family != "BIZ UDPGothic", (f.style == "Bold") != bold));
+    v
+}
+
+/// The craft-fonts faces for Simplified Chinese (`"Hans"`), in manifest order. Empty without
+/// craft-fonts.
+pub fn chinese_fonts() -> impl Iterator<Item = &'static CraftFont> {
+    CRAFT_FONTS.iter().filter(|f| f.scripts.contains(&"Hans"))
+}
+
+/// The craft-fonts faces for Bengali (`"Beng"`), in manifest order. Empty without
+/// craft-fonts.
+pub fn bengali_fonts() -> impl Iterator<Item = &'static CraftFont> {
+    CRAFT_FONTS.iter().filter(|f| f.scripts.contains(&"Beng"))
+}
+
+/// The craft-fonts faces for Korean (`"Kore"`), in manifest order. Empty without craft-fonts.
+pub fn korean_fonts() -> impl Iterator<Item = &'static CraftFont> {
+    CRAFT_FONTS.iter().filter(|f| f.scripts.contains(&"Kore"))
+}
+
+/// The craft-fonts Georgian (`"Geor"`) Regular face for the interface. Empty without craft-fonts.
+pub fn georgian_fonts() -> impl Iterator<Item = &'static CraftFont> {
+    CRAFT_FONTS.iter().filter(|f| f.scripts.contains(&"Geor") && f.style == "Regular")
+}
+
+/// The CJK interface faces, Regular styles only (the UI fakes no bold), with the Japanese UI,
+/// Chinese, and Korean faces ordered for the selected interface language. Mixing the faces within
+/// a line would mix glyph styles, so the first face should cover the interface language. Empty
+/// without craft-fonts.
+pub fn ui_cjk_fonts(prefer_hans: bool) -> Vec<&'static CraftFont> {
+    ui_cjk_fonts_for(prefer_hans, false)
+}
+
+/// The CJK interface faces in the preferred writing system's order.
+pub fn ui_cjk_fonts_for(prefer_hans: bool, prefer_korean: bool) -> Vec<&'static CraftFont> {
+    let regular = |f: &&CraftFont| f.style == "Regular";
+    let ja = japanese_ui_fonts(false).into_iter().filter(regular).take(1);
+    let zh = chinese_fonts().filter(regular).take(1);
+    let ko = korean_fonts().filter(regular).take(1);
+    if prefer_korean {
+        ko.chain(ja).chain(zh).collect()
+    } else if prefer_hans {
+        zh.chain(ja).chain(ko).collect()
+    } else {
+        ja.chain(zh).chain(ko).collect()
+    }
+}
 /// The bundled serif used when a document asks for nothing better.
 pub const DEFAULT_FAMILY: &str = "Source Serif 4";
 

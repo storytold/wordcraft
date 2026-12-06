@@ -152,9 +152,29 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         Entry::new(CommandRef::with_params("review.trackChanges", json!({"value": true})), tl!("Reviewing — edits become suggestions").to_string())
             .checked(track),
     ];
+    let bangla_mode = app.session.bangla_mode;
+    let bangla_label = match bangla_mode {
+        wordcraft_engine::cmd::bangla::BanglaMode::Off => tl!("English").to_string(),
+        wordcraft_engine::cmd::bangla::BanglaMode::Phonetic => tl!("Bangla (Phonetic)").to_string(),
+        wordcraft_engine::cmd::bangla::BanglaMode::Jatiya => tl!("Bangla (Jatiya)").to_string(),
+        wordcraft_engine::cmd::bangla::BanglaMode::Ansi => tl!("Bangla (ANSI)").to_string(),
+    };
+    let bangla_entries = [
+        Entry::new(CommandRef::with_params("tools.banglaMode", json!({"mode": "off"})), tl!("English (F12)").to_string())
+            .checked(bangla_mode == wordcraft_engine::cmd::bangla::BanglaMode::Off),
+        Entry::new(CommandRef::with_params("tools.banglaMode", json!({"mode": "phonetic"})), tl!("Bangla Phonetic (Avro)").to_string())
+            .checked(bangla_mode == wordcraft_engine::cmd::bangla::BanglaMode::Phonetic),
+        Entry::new(CommandRef::with_params("tools.banglaMode", json!({"mode": "jatiya"})), tl!("Bangla Jatiya (National / Ctrl+Alt+V)").to_string())
+            .checked(bangla_mode == wordcraft_engine::cmd::bangla::BanglaMode::Jatiya),
+        Entry::new(CommandRef::with_params("tools.banglaMode", json!({"mode": "ansi"})), tl!("Bangla ANSI (Bijoy / Ctrl+Alt+B)").to_string())
+            .checked(bangla_mode == wordcraft_engine::cmd::bangla::BanglaMode::Ansi),
+        Entry::new(CommandRef::new("tools.banglaConverter"), tl!("Bangla Converter").to_string()),
+    ];
     let ends = [
         // The strip lays these out start to end, so Share, the old strip's outermost button, comes last. Comments and
         // Editing are plain (ghost) buttons, as in v0.18.1; Share is a filled accent button.
+        StripEnd::command(tl!("Bangla Converter").to_string(), IconSpec::svg(IconId::new("translate")), CommandRef::new("tools.banglaConverter")),
+        StripEnd::menu(bangla_label, IconSpec::svg(IconId::new("translate")), &bangla_entries),
         StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane")),
         StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes),
         StripEnd::command(

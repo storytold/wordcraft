@@ -158,6 +158,7 @@ impl Session {
             bib_style,
             merge,
             ui_requests: Vec::new(),
+            bangla_mode: crate::cmd::bangla::BanglaMode::Off,
             math,
             math_left: false,
             math_latex: false,
