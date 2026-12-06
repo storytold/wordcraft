@@ -1,7 +1,24 @@
+use wordcraft_doc::numbering::NumberingIndex;
+use wordcraft_doc::section::NumFormat;
+
 use super::{
-    Annotation, ClKind, DocPath, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, Outline, OutlineNode, Placed, Point, StoryRef, Target,
+    Annotation, ClKind, DocPath, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkTag, Outline, OutlineNode, Placed, Point, StoryRef, Target,
     XyzDestination, krilla, write,
 };
+
+/// A leading page or column break can be placed separately from the heading.
+pub(super) fn first_heading_line(para: &wordcraft_layout::para::ParaLayout) -> usize {
+    para.lines
+        .iter()
+        .take_while(|line| {
+            matches!(line.end, LineEnd::PageBreak | LineEnd::ColumnBreak)
+                && para
+                    .clusters
+                    .get(line.c0..line.c1)
+                    .is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::ColumnBreak | ClKind::Marker)))
+        })
+        .count()
+}
 
 impl Exporter<'_> {
     /// Where a bookmark is: (output page, x, y) — the page and line its start lands on, which
@@ -53,24 +70,26 @@ impl Exporter<'_> {
         None
     }
 
-    pub(crate) fn annotations(&self, fit: Fit) -> Vec<Annotation> {
+    pub(super) fn link_target(&self, target: &str) -> Option<Target> {
+        if let Some(name) = target.strip_prefix('#') {
+            self.bookmark(name).map(|(page, x, y)| Target::Destination(XyzDestination::new(page, Point::from_xy(x, y)).into()))
+        } else {
+            // Unsafe targets (javascript:, file:, shares, other schemes) get no link; the text stays.
+            write::uri_target(target)
+        }
+    }
+
+    pub(crate) fn annotations(&self, fit: Fit) -> Vec<(Annotation, LinkTag)> {
         let mut v = Vec::new();
-        for (x0, y0, x1, y1, target) in &self.links {
-            let ((x0, y0), (x1, y1)) = (fit.point(*x0, *y0), fit.point(*x1, *y1));
+        for link in &self.links {
+            let ((x0, y0), (x1, y1)) = (fit.point(link.x0, link.y0), fit.point(link.x1, link.y1));
             let Some(rect) = krilla::geom::Rect::from_ltrb(x0, y0, x1, y1) else { continue };
-            let t = if let Some(name) = target.strip_prefix('#') {
-                match self.bookmark(name) {
-                    Some((page, x, y)) => Target::Destination(XyzDestination::new(page, Point::from_xy(x, y)).into()),
-                    None => continue,
-                }
-            } else {
-                // Unsafe targets (javascript:, file:, shares, other schemes) get no link; the text stays.
-                match write::uri_target(target) {
-                    Some(t) => t,
-                    None => continue,
-                }
+            let Some(t) = self.link_target(&link.target) else { continue };
+            let tag = match link.tag {
+                Some((para, child)) => LinkTag::Group { para, child, at: link.at },
+                None => LinkTag::Standalone(link.at),
             };
-            v.push(Annotation::new_link(LinkAnnotation::new(rect, t), Some(target.clone())));
+            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), tag));
         }
         v
     }
@@ -78,6 +97,7 @@ impl Exporter<'_> {
     /// The outline from body headings (outline levels 1–9) on the exported pages.
     pub(crate) fn outline(&self, pages: &[usize]) -> Option<Outline> {
         let mut flat: Vec<(u8, String, usize, f32, f32)> = Vec::new();
+        let numbering = NumberingIndex::new(&self.doc.numbering);
         for pi in pages {
             let Some((out, fit)) = self.out_index.get(pi) else { continue };
             let Some(page) = self.lay.pages.get(*pi) else { continue };
@@ -85,27 +105,33 @@ impl Exporter<'_> {
                 let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, y, .. } = it else { continue };
                 let Some(p) = self.doc.para(StoryRef::Body, path) else { continue };
                 let Some(level) = self.doc.styles.resolve_para(&p.props).outline_level else { continue };
-                // A leading page break can be placed on the previous page without the heading.
-                let first = para
-                    .lines
-                    .iter()
-                    .take_while(|line| {
-                        line.end == LineEnd::PageBreak
-                            && para
-                                .clusters
-                                .get(line.c0..line.c1)
-                                .is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::Marker)))
-                    })
-                    .count();
+                let first = first_heading_line(para);
                 if !(*l0..*l1).contains(&first) {
                     continue;
                 }
                 let Some(line) = para.lines.get(first) else { continue };
                 let Some(piece) = para.lines.get(*l0) else { continue };
-                let title: String = self.title_text(p, para).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
-                if title.is_empty() {
+                let text = self.title_text(p, para);
+                if text.trim().is_empty() {
                     continue;
                 }
+                // Layout already counted the label in document order, including headings on omitted pages.
+                let number = para.label.as_ref().filter(|_| {
+                    p.props
+                        .numbering
+                        .or(para.rp.numbering)
+                        .and_then(|n| numbering.level(n.num, n.level.min(8)))
+                        .is_some_and(|level| !matches!(level.format, NumFormat::Bullet | NumFormat::None))
+                });
+                let title: String = number
+                    .map_or("", |label| label.text.as_str())
+                    .split_whitespace()
+                    .chain(text.split_whitespace())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(200)
+                    .collect();
                 let (x, y) = fit.point(*x, *y + line.top - piece.top);
                 flat.push((level.min(8), title, *out, x, y));
             }

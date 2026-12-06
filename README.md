@@ -205,13 +205,17 @@ Web: `cd apps/wordcraft-web && trunk serve`, then open <http://127.0.0.1:8771/?s
 
 WordCraft was designed to be driven by people *and* by AI agents.
 
+With ArtCraft Launcher › Settings › AI agents on, AI apps reach the open WordCraft window through
+the launcher's one `ArtCraft` entry: tool calls act in the window, and files go to the agent folder
+(`Documents/ArtCraft/Agents/WordCraft`, or the folders in File › Options › Agents). Without the
+launcher:
+
 ```sh
 # headless documents; the agent reads only inside the first folder and writes only inside the second
 claude mcp add wordcraft -- wordcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 ```
 
-Both roots are required. Bridging an agent to the running app (`mcp --connect`) is refused until
-the app confines its control channel to the same roots (#3695).
+A headless server needs both roots.
 
 Tools include `list_commands`, `execute`, `batch`, `type_text`, `select_text`, `inspect_document`,
 `render_page` and `save_document`. Agents
@@ -386,9 +390,12 @@ emerge --ask app-office/wordcraft-bin
 
 ### FreeBSD
 
+Prebuilt FreeBSD release archives target FreeBSD 15.1 or newer; FreeBSD 14.x is not supported by these builds.
+
 | Build | File |
 |---|---|
 | x86_64 | `wordcraft-<ver>-freebsd-x86_64.tar.gz` |
+| aarch64 | `wordcraft-<ver>-freebsd-aarch64.tar.gz` |
 
 ### Web (WebAssembly)
 

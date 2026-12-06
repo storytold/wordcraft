@@ -2,8 +2,8 @@ use super::services::Services;
 use super::state::{AutoSaveBlock, PromptSave, keeps_everything};
 use super::{
     DEFAULT_TAB, MAX_DICTIONARY, MAX_RECENT, SaveInFlight, Session, Status, Value, WordApp, applied_font, canvas, chrome, crop, dialogs, documents,
-    file_dialogs, i18n, json, panes, paste_picture, printing, push_recent_font, read_aloud, recent_fonts_from, ribbon, system_clipboard, table_pen,
-    theme, updates_ui, window_ui, windows, zotero,
+    file_dialogs, i18n, json, panes, printing, push_recent_font, read_aloud, recent_fonts_from, ribbon, system_clipboard, table_pen, theme,
+    updates_ui, window_ui, windows, zotero,
 };
 use craft::platform::clock::monotonic_ms;
 use craft::theme::ComponentSet;
@@ -62,6 +62,7 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
             escape_free,
             status_counts,
             missing_fonts,
@@ -118,13 +119,18 @@ impl WordApp {
             font_notices: false,
             packs_rt: Default::default(),
             control: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
+            pass_roots: None,
             capture_token: 0,
             native_scale: 1.0,
+            software_drawing: false,
             auto_scale_limit: f32::INFINITY,
             legacy_interface_size: None,
             applied_editing: None,
             frame_ms: 0.0,
             quit_requested: false,
+            quit_recheck: false,
             autosave: true,
             zotero: zotero::ZoteroLink::default(),
             ctx: None,
@@ -132,9 +138,13 @@ impl WordApp {
             user_origin: false,
             read_aloud_error: None,
             autosave_path: None,
+            autosave_choice: None,
+            read_from: None,
             saves_in_flight: Vec::new(),
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
+            #[cfg(test)]
+            font_catalog: None,
             recovery_seen: false,
             no_document: None,
             parked: Default::default(),
@@ -151,6 +161,7 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
             escape_free,
             status_counts,
             missing_fonts,
@@ -214,9 +225,16 @@ impl WordApp {
             .wheel_speed(WheelSpeed::new(line, point))
             .alt_code_pages(AltCodePages::new(ansi, oem))
             .set(ComponentSet::Productivity);
-        env.motion = self.ui.animations.motion();
+        env.motion = self.ui.animations.motion_drawn(self.software_drawing);
         env.sizes = std::sync::Arc::clone(&APP_SIZES);
         env
+    }
+
+    /// The window is drawn by the processor (`on`), as the desktop app finds once it knows the
+    /// graphics adapter. Animations that follow the system then stop: the caret blinks without
+    /// fading or gliding, and nothing fades, slides or spins. On in File › Options still animates.
+    pub fn set_software_drawing(&mut self, on: bool) {
+        self.software_drawing = on;
     }
 
     /// What this frame's mode and motion choices resolve to: the system's answer replaces `System`.
@@ -250,7 +268,10 @@ impl WordApp {
     /// (a late paste, the control channel) is in `logic`.
     pub fn frame_input(&mut self, out: FrameOutput) -> FrameInput {
         if let Some(ctx) = self.ctx.clone() {
-            self.run_fired(&ctx, &out);
+            // The commands the last pass's keys fired act for whoever pressed them: an agent's
+            // run inside its folders, as that pass did.
+            let roots = self.pass_roots.take();
+            wordcraft_engine::file_access::confine(roots.as_ref(), || self.run_fired(&ctx, &out));
             self.canvas.take_focus_after_pass(&ctx);
             self.native_scale = theme::usable_scale(ctx.native_pixels_per_point().unwrap_or(1.0));
             if let Some(native) = ctx.native_pixels_per_point()
@@ -316,8 +337,16 @@ impl WordApp {
         self.print_feedback();
     }
 
-    /// Per-frame logic before layout: background work, the control channel, file results.
+    /// Per-frame logic before layout: background work, the control channel, file results. A frame
+    /// that plays input an agent sent runs inside the agent's folders ([`crate::agents`]).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        let roots = self.frame_roots(ctx);
+        self.pass_roots = roots.clone();
+        wordcraft_engine::file_access::confine(roots.as_ref(), || self.frame_logic(ctx));
+    }
+
+    /// [`WordApp::logic`] inside the frame's roots, if any.
+    fn frame_logic(&mut self, ctx: &egui::Context) {
         let lang = i18n::Lang::from_pref(&self.ui.language);
         if self.ctx.is_none() {
             theme::set_dark_text_curve(ctx);
@@ -355,6 +384,7 @@ impl WordApp {
         // draws, for itself.
         self.window_work(ctx);
         self.drain_inbox();
+        crate::keys::tick_paste_wait(self, ctx);
         self.paste_arrived(ctx);
         // Focus hides the title bar's search box: a search left open there has no box to show it, and would keep
         // Escape from leaving Focus (#5398).
@@ -362,6 +392,8 @@ impl WordApp {
             self.chrome.search = false;
         }
         self.pump_close_prompt();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_agents(ctx);
         self.control_logic(ctx);
         self.watch_fonts(ctx);
         // A script, an agent or a later result may have made another document the active one.
@@ -409,7 +441,15 @@ impl WordApp {
 
     /// Lay out the windows: on the desktop each open document's in its own native window
     /// ([`windows`]), on the web the one window.
+    /// A frame that plays input an agent sent runs inside the agent's folders ([`crate::agents`]).
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let roots = self.frame_roots(ui.ctx()).or_else(|| self.pass_roots.clone());
+        self.pass_roots = roots.clone();
+        wordcraft_engine::file_access::confine(roots.as_ref(), || self.frame_ui(ui));
+    }
+
+    /// [`WordApp::ui`] inside the frame's roots, if any.
+    fn frame_ui(&mut self, ui: &mut egui::Ui) {
         if self.windows.native() {
             self.windows_ui(ui);
         } else {
