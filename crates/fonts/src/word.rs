@@ -177,16 +177,42 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
         "symbol" | "wingdings" | "wingdings 2" | "wingdings 3" | "segoe ui symbol" | "webdings" => (SYMBOL, true),
         // Serif faces with no open clone of their own: the generic serif list, as for any font.
         _ if KNOWN_SERIFS.contains(&f.as_str()) => (SERIF, false),
-        _ if is_mono_name(&f) => (MONO, false),
+        _ if is_mono_name(family) => (MONO, false),
         _ if f.contains("serif") && !f.contains("sans") => (SERIF, false),
         _ => (SANS, false),
     }
 }
 
-/// Whether `f` (lowercased) names a monospace/coding font by whole word, so `Unicode`,
-/// `Monotype`, and `Barcode` do not match `code` or `mono` (#9542).
-fn is_mono_name(f: &str) -> bool {
-    f.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "mono" | "monospace" | "monospaced" | "code"))
+/// Whether `family` names a monospace/coding font by whole word (including CamelCase boundaries
+/// such as `DejaVuSansMono`, `SourceCodePro`, and `SFMono-Regular`), so `Unicode`, `Monotype`,
+/// and `Barcode` do not match `code` or `mono` (#9542, #9694).
+fn is_mono_name(family: &str) -> bool {
+    let bytes = family.as_bytes();
+    let is_token = |s: &[u8]| [b"mono".as_slice(), b"monospace", b"monospaced", b"code"].iter().any(|w| s.eq_ignore_ascii_case(w));
+    let mut start = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if !b.is_ascii_alphanumeric() {
+            if let Some(s) = start.take()
+                && is_token(&bytes[s..i])
+            {
+                return true;
+            }
+            continue;
+        }
+        if let Some(s) = start {
+            let prev = bytes[i - 1];
+            let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+            if b.is_ascii_uppercase() && (!prev.is_ascii_uppercase() || next_lower) {
+                if is_token(&bytes[s..i]) {
+                    return true;
+                }
+                start = Some(i);
+            }
+        } else {
+            start = Some(i);
+        }
+    }
+    start.is_some_and(|s| is_token(&bytes[s..]))
 }
 
 /// Ascent and descent (em) of Word's symbol fonts, which aren't open fonts. Their characters are
@@ -1300,7 +1326,17 @@ mod tests {
     /// fonts containing `unicode`, `monotype`, or `barcode` keep the generic sans fallback.
     #[test]
     fn mono_and_code_fallback_matches_whole_words_not_unicode_monotype_or_barcode() {
-        for mono in ["Fira Code", "Source Code Pro", "JetBrains Mono", "Noto Sans Mono", "Monospace"] {
+        for mono in [
+            "Fira Code",
+            "Source Code Pro",
+            "JetBrains Mono",
+            "Noto Sans Mono",
+            "Monospace",
+            "DejaVuSansMono",
+            "SourceCodePro",
+            "SFMono-Regular",
+            "UbuntuMono",
+        ] {
             assert!(uses_generic_serif_or_monospace_fallback(mono), "{mono} should use MONO");
         }
         for sans in ["Lucida Sans Unicode", "Monotype Corsiva", "Free 3 of 9 Barcode"] {
