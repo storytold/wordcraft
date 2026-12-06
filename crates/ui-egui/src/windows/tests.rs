@@ -99,6 +99,11 @@ impl Rig {
         }
     }
 
+    /// One frame of every window, whose root pass carries `events`, as the OS gives the root window its keys.
+    fn frame_root(&mut self, a: &mut WordApp, events: Vec<egui::Event>) {
+        self.frame_events(a, events, Vec::new());
+    }
+
     fn frames(&mut self, a: &mut WordApp, n: usize) {
         for _ in 0..n {
             self.frame(a);
@@ -671,6 +676,56 @@ fn docx_on_disk(name: &str, body: &str) -> std::path::PathBuf {
     path
 }
 
+/// A window that gains the OS focus becomes the active one, and its canvas takes the keyboard
+/// focus: a window's page takes the keyboard on its first pass, and nothing re-armed it, so a
+/// window that regained the focus did not respond to typing (#5263) — and the typing that
+/// follows goes into that window's document alone.
+#[test]
+fn a_window_that_regains_the_focus_types_into_its_canvas() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    let first = a.session.document_id();
+    rig.frames(&mut a, 3);
+
+    a.run("file.new", json!({})).unwrap();
+    let second = a.session.document_id();
+    rig.frames(&mut a, 3);
+    let child = a.active_viewport();
+    assert_ne!(child, ViewportId::ROOT, "the new window has a viewport of its own");
+
+    // The OS focus goes to the new window: it becomes the active one, and the typing goes into
+    // its canvas.
+    rig.focus(child);
+    rig.kit.send(child, vec![egui::Event::Text("Second".into())]);
+    rig.frames(&mut a, 3);
+    assert_eq!(a.session.document_id(), second, "the focused window becomes the active one");
+    assert_eq!(a.session.with_document(second, |s| s.doc.plain_text(StoryRef::Body).trim().to_string()).unwrap(), "Second");
+
+    // The OS focus returns to the root window: the typing after the switch goes into the window
+    // that regained the focus, and not into the other window's document.
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    assert_eq!(a.session.document_id(), first, "the focused window becomes the active one");
+    rig.frame_root(&mut a, vec![egui::Event::Text(" back".into())]);
+    assert_eq!(text(&a), "First back", "the typing after the switch goes into the window that regained the focus");
+    assert_eq!(
+        a.session.with_document(second, |s| s.doc.plain_text(StoryRef::Body).trim().to_string()).unwrap(),
+        "Second",
+        "and not into the other window's document"
+    );
+
+    // And the other window's canvas takes it back again.
+    rig.focus(child);
+    rig.frames(&mut a, 2);
+    rig.kit.send(child, vec![egui::Event::Text("!".into())]);
+    rig.frame(&mut a);
+    assert_eq!(
+        a.session.with_document(second, |s| s.doc.plain_text(StoryRef::Body).trim().to_string()).unwrap(),
+        "Second!",
+        "the other window's canvas takes the keyboard focus back again"
+    );
+}
+
 /// Open of a file a window already shows brings that window to the front; Open with only an
 /// untouched blank document open replaces it in its own window.
 #[test]
@@ -737,6 +792,9 @@ fn closing_a_window_asks_first_and_the_root_adopts_another() {
     assert_eq!(a.canvas.view.offset, offset, "its page stays where it was");
     rig.frames(&mut a, 2);
     assert_eq!(rig.drawn, [ViewportId::ROOT]);
+    // The adopted window's canvas takes the keyboard focus, as a new window's does (#5263).
+    rig.frame_root(&mut a, vec![egui::Event::Text("Adopted".into())]);
+    assert_eq!(text(&a), "Adopted", "the adopted window's canvas takes the keyboard focus");
     assert!(a.has_document() && a.session.documents().len() == 1);
 }
 
