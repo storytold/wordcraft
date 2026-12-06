@@ -1508,71 +1508,80 @@ fn is_ns_decl_attr(k: &str) -> bool {
     k == "xmlns" || k.starts_with("xmlns:")
 }
 
-fn collect_ns_decls(attrs: &[(String, String)]) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for (k, v) in attrs {
-        if is_ns_decl_attr(k) {
-            if let Some(existing) = out.iter_mut().find(|(ek, _)| ek == k) {
-                existing.1.clone_from(v);
-            } else {
-                out.push((k.clone(), v.clone()));
+/// Materialize namespace declarations from `frames` (outer-to-inner) onto `el` when not already
+/// declared on `el`, letting innermost bindings win and charging `budget` before allocating each
+/// copied attribute.
+fn apply_ns_frames(el: &mut El, frames: &[NsFrame], budget: &mut Budget) -> bool {
+    if frames.iter().all(|f| f.as_slice().is_empty()) {
+        return true;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for frame in frames.iter().rev() {
+        for (prefix, uri) in frame.as_slice().iter().rev() {
+            if !seen.insert(prefix.as_str()) {
+                continue;
             }
-        }
-    }
-    out
-}
-
-fn merge_ns_decls(outer: &[(String, String)], inner: &[(String, String)]) -> Vec<(String, String)> {
-    let mut out = outer.to_vec();
-    for (k, v) in inner {
-        if let Some(existing) = out.iter_mut().find(|(ek, _)| ek == k) {
-            existing.1.clone_from(v);
-        } else {
-            out.push((k.clone(), v.clone()));
-        }
-    }
-    out
-}
-
-fn apply_ns_decls(el: &mut El, decls: &[(String, String)], budget: &mut Budget) -> bool {
-    for (k, v) in decls {
-        if !el.attrs.iter().any(|(ek, _)| ek == k) {
+            let already = if prefix.is_empty() {
+                el.attrs.iter().any(|(ek, _)| ek == "xmlns")
+            } else {
+                el.attrs.iter().any(|(ek, _)| ek.strip_prefix("xmlns:") == Some(prefix.as_str()))
+            };
+            if already {
+                continue;
+            }
             if el.attrs.len() >= MAX_ATTRS {
                 budget.fail();
                 return false;
             }
-            let cost = Cost { nodes: 0, bytes: k.len().saturating_add(v.len()).saturating_add(ATTR_BYTES_OVERHEAD) };
+            let key_len = if prefix.is_empty() { "xmlns".len() } else { "xmlns:".len().saturating_add(prefix.len()) };
+            let cost = Cost { nodes: 0, bytes: key_len.saturating_add(uri.len()).saturating_add(ATTR_BYTES_OVERHEAD) };
             if !budget.charge(cost) {
                 return false;
             }
-            el.attrs.push((k.clone(), v.clone()));
+            let key = if prefix.is_empty() { "xmlns".to_string() } else { format!("xmlns:{prefix}") };
+            el.attrs.push((key, uri.clone()));
         }
     }
     true
 }
 
-/// Restore any namespace binding active in `ns` at `orig_depth` that `shadowing_attrs` overrides
-/// with a different URI, so a cloned property element (`pPr`/`rPr`) keeps its original bindings.
-fn restore_shadowed_ns(target: &mut El, ns: &NsScope, orig_depth: usize, shadowing_attrs: &[(String, String)], budget: &mut Budget) -> bool {
-    for (k, new_uri) in shadowing_attrs {
-        let prefix = if k == "xmlns" {
-            ""
-        } else if let Some(p) = k.strip_prefix("xmlns:") {
-            p
-        } else {
-            continue;
-        };
-        let orig_uri = ns.uri_of_at_depth(prefix, orig_depth).unwrap_or("");
-        if orig_uri != new_uri.as_str() && !target.attrs.iter().any(|(ek, _)| ek == k) && (k == "xmlns" || !orig_uri.is_empty()) {
+/// Restore any namespace binding active in `ns` at `orig_depth` that frames in
+/// `ns.frames[shadow_start..]` override with a different URI, so a cloned property element
+/// (`pPr`/`rPr`/`sectPr`) keeps its original bindings.
+fn restore_shadowed_ns_frames(target: &mut El, ns: &NsScope, orig_depth: usize, shadow_start: usize, budget: &mut Budget) -> bool {
+    let shadow_frames = ns.frames.get(shadow_start..).unwrap_or_default();
+    if shadow_frames.iter().all(|f| f.as_slice().is_empty()) {
+        return true;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for frame in shadow_frames.iter().rev() {
+        for (prefix, new_uri) in frame.as_slice().iter().rev() {
+            if !seen.insert(prefix.as_str()) {
+                continue;
+            }
+            let orig_uri = ns.uri_of_at_depth(prefix, orig_depth).unwrap_or("");
+            if orig_uri == new_uri.as_str() || (!prefix.is_empty() && orig_uri.is_empty()) {
+                continue;
+            }
+            let already = if prefix.is_empty() {
+                target.attrs.iter().any(|(ek, _)| ek == "xmlns")
+            } else {
+                target.attrs.iter().any(|(ek, _)| ek.strip_prefix("xmlns:") == Some(prefix.as_str()))
+            };
+            if already {
+                continue;
+            }
             if target.attrs.len() >= MAX_ATTRS {
                 budget.fail();
                 return false;
             }
-            let cost = Cost { nodes: 0, bytes: k.len().saturating_add(orig_uri.len()).saturating_add(ATTR_BYTES_OVERHEAD) };
+            let key_len = if prefix.is_empty() { "xmlns".len() } else { "xmlns:".len().saturating_add(prefix.len()) };
+            let cost = Cost { nodes: 0, bytes: key_len.saturating_add(orig_uri.len()).saturating_add(ATTR_BYTES_OVERHEAD) };
             if !budget.charge(cost) {
                 return false;
             }
-            target.attrs.push((k.clone(), orig_uri.to_string()));
+            let key = if prefix.is_empty() { "xmlns".to_string() } else { format!("xmlns:{prefix}") };
+            target.attrs.push((key, orig_uri.to_string()));
         }
     }
     true
@@ -1942,7 +1951,6 @@ fn normalize_inline_children(el: &mut El, ctx: &mut NormCtx) {
 struct ParaTemplate {
     name: String,
     attrs: Vec<(String, String)>,
-    ns_decls: Vec<(String, String)>,
     ns_depth: usize,
     ppr: Option<El>,
     shell_cost: Cost,
@@ -1952,7 +1960,6 @@ struct ParaTemplate {
 struct RunTemplate {
     name: String,
     attrs: Vec<(String, String)>,
-    ns_decls: Vec<(String, String)>,
     ns_depth: usize,
     rpr: Option<El>,
     shell_cost: Cost,
@@ -1962,7 +1969,6 @@ struct RunTemplate {
 struct TextTag<'a> {
     name: &'a str,
     attrs: &'a [(String, String)],
-    ns_decls: Vec<(String, String)>,
     shell_cost: Cost,
 }
 
@@ -1991,15 +1997,15 @@ fn split_sect_pr(ppr: Option<El>, ctx: &mut NormCtx) -> (Option<El>, Option<(El,
     let Some(mut pr) = ppr else {
         return (None, None);
     };
+    let ppr_start = ctx.ns.depth();
     ctx.ns.push(&pr);
-    let ppr_ns_decls = collect_ns_decls(&pr.attrs);
     let mut sect_pr: Option<El> = None;
     let mut kept = Vec::with_capacity(pr.children.len());
     for child in pr.children {
         match child {
             Node::El(mut s) if ctx.ns.w_local_el(&s) == Some("sectPr") => {
                 if sect_pr.is_none() {
-                    if !apply_ns_decls(&mut s, &ppr_ns_decls, &mut ctx.budget) {
+                    if !apply_ns_frames(&mut s, ctx.ns.frames.get(ppr_start..).unwrap_or_default(), &mut ctx.budget) {
                         ctx.ns.pop();
                         return (None, None);
                     }
@@ -2031,16 +2037,15 @@ fn attach_sect_pr(out: &mut Vec<Node>, mut sect_pr: El, ppr_shell: PprShell, ptp
         && let Some(Node::El(last_p)) = out.get_mut(idx)
         && ctx.ns.w_local_el_at_depth(last_p, ptpl.ns_depth) == Some("p")
     {
+        let shadow_start = ctx.ns.depth();
         ctx.ns.push(last_p);
-        let last_p_ns_decls = collect_ns_decls(&last_p.attrs);
         let existing_ppr_idx = last_p.children.iter().position(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("pPr")));
         if let Some(ppr_idx) = existing_ppr_idx {
             if let Some(Node::El(existing_ppr)) = last_p.children.get_mut(ppr_idx) {
                 ctx.ns.push(existing_ppr);
                 let already_has_sect = existing_ppr.children.iter().any(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("sectPr")));
                 if !already_has_sect {
-                    let shadow = merge_ns_decls(&last_p_ns_decls, &collect_ns_decls(&existing_ppr.attrs));
-                    if restore_shadowed_ns(&mut sect_pr, &ctx.ns, ptpl.ns_depth, &shadow, &mut ctx.budget) {
+                    if restore_shadowed_ns_frames(&mut sect_pr, &ctx.ns, ptpl.ns_depth, shadow_start, &mut ctx.budget) {
                         existing_ppr.children.push(Node::El(sect_pr));
                     }
                     ctx.ns.pop();
@@ -2053,7 +2058,7 @@ fn attach_sect_pr(out: &mut Vec<Node>, mut sect_pr: El, ppr_shell: PprShell, ptp
             let ppr_cost = el_shell_cost(&ppr_shell.name, &ppr_shell.attrs);
             if ctx.budget.charge(ppr_cost) {
                 let mut new_ppr = El { name: ppr_shell.name, attrs: ppr_shell.attrs, children: vec![Node::El(sect_pr)] };
-                if restore_shadowed_ns(&mut new_ppr, &ctx.ns, ptpl.ns_depth, &last_p_ns_decls, &mut ctx.budget) {
+                if restore_shadowed_ns_frames(&mut new_ppr, &ctx.ns, ptpl.ns_depth, shadow_start, &mut ctx.budget) {
                     last_p.children.insert(0, Node::El(new_ppr));
                 }
             }
@@ -2079,7 +2084,6 @@ fn attach_sect_pr(out: &mut Vec<Node>, mut sect_pr: El, ppr_shell: PprShell, ptp
 fn lift_blocks_from_para(para: El, ctx: &mut NormCtx) -> Vec<Node> {
     ctx.ns.push(&para);
     let para_ns_depth = ctx.ns.depth();
-    let para_ns_decls = collect_ns_decls(&para.attrs);
     let shell_cost = el_shell_cost(&para.name, &para.attrs);
     let (raw_ppr, children) = extract_first_prop(para.children, &ctx.ns, "pPr");
     let (ppr, sect_pr) = split_sect_pr(raw_ppr, ctx);
@@ -2098,7 +2102,7 @@ fn lift_blocks_from_para(para: El, ctx: &mut NormCtx) -> Vec<Node> {
         },
         None => Cost::default(),
     };
-    let ptpl = ParaTemplate { name: para.name, attrs: para.attrs, ns_decls: para_ns_decls, ns_depth: para_ns_depth, ppr, shell_cost, ppr_cost };
+    let ptpl = ParaTemplate { name: para.name, attrs: para.attrs, ns_depth: para_ns_depth, ppr, shell_cost, ppr_cost };
 
     let mut out: Vec<Node> = Vec::new();
     let mut cur_inline: Vec<Node> = Vec::new();
@@ -2126,7 +2130,6 @@ fn lift_blocks_from_para(para: El, ctx: &mut NormCtx) -> Vec<Node> {
 
 fn build_run_template(run: El, ctx: &mut NormCtx) -> Option<(RunTemplate, Vec<Node>)> {
     let run_ns_depth = ctx.ns.depth();
-    let run_ns_decls = collect_ns_decls(&run.attrs);
     let shell_cost = el_shell_cost(&run.name, &run.attrs);
     let (rpr, children) = extract_first_prop(run.children, &ctx.ns, "rPr");
     let rpr_cost = match rpr.as_ref() {
@@ -2139,7 +2142,7 @@ fn build_run_template(run: El, ctx: &mut NormCtx) -> Option<(RunTemplate, Vec<No
         },
         None => Cost::default(),
     };
-    Some((RunTemplate { name: run.name, attrs: run.attrs, ns_decls: run_ns_decls, ns_depth: run_ns_depth, rpr, shell_cost, rpr_cost }, children))
+    Some((RunTemplate { name: run.name, attrs: run.attrs, ns_depth: run_ns_depth, rpr, shell_cost, rpr_cost }, children))
 }
 
 fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ctx: &mut NormCtx, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
@@ -2148,7 +2151,6 @@ fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ctx: &mut NormCtx, cur_inl
         ctx.ns.pop();
         return;
     };
-    let para_run_ns = merge_ns_decls(&ptpl.ns_decls, &rtpl.ns_decls);
 
     for child in children {
         if ctx.budget.exhausted {
@@ -2156,7 +2158,7 @@ fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ctx: &mut NormCtx, cur_inl
         }
         match child {
             Node::El(t) if is_text_tag(&ctx.ns, &t) => {
-                lift_blocks_from_text_tag(t, ptpl, &rtpl, &para_run_ns, ctx, cur_inline, out);
+                lift_blocks_from_text_tag(t, ptpl, &rtpl, ctx, cur_inline, out);
             }
             Node::El(other) => {
                 if let Some(wrapped) = wrap_in_run(&rtpl, other, &mut ctx.budget) {
@@ -2169,15 +2171,7 @@ fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ctx: &mut NormCtx, cur_inl
     ctx.ns.pop();
 }
 
-fn lift_blocks_from_text_tag(
-    t: El,
-    ptpl: &ParaTemplate,
-    rtpl: &RunTemplate,
-    para_run_ns: &[(String, String)],
-    ctx: &mut NormCtx,
-    cur_inline: &mut Vec<Node>,
-    out: &mut Vec<Node>,
-) {
+fn lift_blocks_from_text_tag(t: El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
     ctx.ns.push(&t);
     let has_blk = t.children.iter().any(|cn| matches!(cn, Node::El(b) if is_block_element(&mut ctx.ns, b)));
     if !has_blk {
@@ -2187,12 +2181,11 @@ fn lift_blocks_from_text_tag(
         }
         return;
     }
-    let t_ns_decls = collect_ns_decls(&t.attrs);
-    let run_t_ns = merge_ns_decls(&rtpl.ns_decls, &t_ns_decls);
-    let para_run_t_ns = merge_ns_decls(para_run_ns, &t_ns_decls);
     let shell_cost = el_shell_cost(&t.name, &t.attrs);
-    let tag = TextTag { name: &t.name, attrs: &t.attrs, ns_decls: t_ns_decls, shell_cost };
+    let tag = TextTag { name: &t.name, attrs: &t.attrs, shell_cost };
     let preserve_space = ctx.ns.preserve_space();
+    let para_ns_start = ptpl.ns_depth.saturating_sub(1);
+    let run_ns_start = rtpl.ns_depth.saturating_sub(1);
     for item in t.children {
         if ctx.budget.exhausted {
             break;
@@ -2200,7 +2193,7 @@ fn lift_blocks_from_text_tag(
         match item {
             Node::El(mut blk) if is_block_element(&mut ctx.ns, &blk) => {
                 flush_inline_to_blocks(cur_inline, ptpl, ctx, out);
-                if !apply_ns_decls(&mut blk, &para_run_t_ns, &mut ctx.budget) {
+                if !apply_ns_frames(&mut blk, ctx.ns.frames.get(para_ns_start..).unwrap_or_default(), &mut ctx.budget) {
                     break;
                 }
                 inherit_para_and_run_props(&mut blk, ptpl, rtpl, ctx);
@@ -2216,7 +2209,7 @@ fn lift_blocks_from_text_tag(
                     cur_inline.push(Node::El(run_el));
                 }
             }
-            Node::El(inner) => push_nested_inline_node(inner, rtpl, &tag, &run_t_ns, ctx, cur_inline),
+            Node::El(inner) => push_nested_inline_node(inner, rtpl, &tag, run_ns_start, ctx, cur_inline),
             Node::Pi { .. } | Node::Comment(_) => {}
         }
     }
@@ -2233,11 +2226,12 @@ fn flush_inline_to_blocks(cur_inline: &mut Vec<Node>, ptpl: &ParaTemplate, ctx: 
         _ => false,
     });
     if !has_content {
+        let para_frame_start = ptpl.ns_depth.saturating_sub(1);
         for n in cur_inline.drain(..) {
             if let Node::El(mut e) = n
                 && is_marker_element_at_depth(&ctx.ns, &e, ptpl.ns_depth)
             {
-                if !apply_ns_decls(&mut e, &ptpl.ns_decls, &mut ctx.budget) {
+                if !apply_ns_frames(&mut e, ctx.ns.frames.get(para_frame_start..ptpl.ns_depth).unwrap_or_default(), &mut ctx.budget) {
                     return;
                 }
                 out.push(Node::El(e));
@@ -2264,6 +2258,7 @@ fn flatten_inline_run(run: El, ctx: &mut NormCtx) -> Vec<Node> {
         ctx.ns.pop();
         return Vec::new();
     };
+    let run_ns_start = rtpl.ns_depth.saturating_sub(1);
 
     let mut out: Vec<Node> = Vec::new();
     for child in children {
@@ -2273,11 +2268,9 @@ fn flatten_inline_run(run: El, ctx: &mut NormCtx) -> Vec<Node> {
         match child {
             Node::El(t) if is_text_tag(&ctx.ns, &t) && has_element_child(&t) => {
                 ctx.ns.push(&t);
-                let t_ns_decls = collect_ns_decls(&t.attrs);
-                let run_t_ns = merge_ns_decls(&rtpl.ns_decls, &t_ns_decls);
                 let shell_cost = el_shell_cost(&t.name, &t.attrs);
-                let tag = TextTag { name: &t.name, attrs: &t.attrs, ns_decls: t_ns_decls, shell_cost };
-                flatten_text_children(t.children, &rtpl, &tag, &run_t_ns, ctx, &mut out);
+                let tag = TextTag { name: &t.name, attrs: &t.attrs, shell_cost };
+                flatten_text_children(t.children, &rtpl, &tag, run_ns_start, ctx, &mut out);
                 ctx.ns.pop();
             }
             Node::El(other) => {
@@ -2295,13 +2288,14 @@ fn flatten_inline_run(run: El, ctx: &mut NormCtx) -> Vec<Node> {
 struct InlineFlatten<'a> {
     rtpl: &'a RunTemplate,
     tag: &'a TextTag<'a>,
+    scope_ns_start: usize,
     ctx: &'a mut NormCtx,
     out: &'a mut Vec<Node>,
     seen_para: bool,
 }
 
 impl InlineFlatten<'_> {
-    fn flatten_nodes(&mut self, children: Vec<Node>, scope_ns: &[(String, String)], emit_text: bool, depth: usize) {
+    fn flatten_nodes(&mut self, children: Vec<Node>, emit_text: bool, depth: usize) {
         for item in children {
             if self.ctx.budget.exhausted {
                 break;
@@ -2330,53 +2324,42 @@ impl InlineFlatten<'_> {
                         self.out.push(Node::El(wrapped));
                     }
                     self.seen_para = true;
-                    flatten_nested_para(p, self.rtpl, self.tag, scope_ns, self.ctx, self.out);
+                    flatten_nested_para(p, self.rtpl, self.tag, self.scope_ns_start, self.ctx, self.out);
                 }
                 Node::El(ac)
                     if depth <= MAX_DEPTH
                         && self.ctx.ns.mc_local_el(&ac) == Some("AlternateContent")
                         && classify_mc_alternate_content(&mut self.ctx.ns, &ac, depth) == McBranchKind::Block =>
                 {
-                    self.flatten_mc_block(ac, scope_ns, depth);
+                    self.flatten_mc_block(ac, depth);
                 }
-                Node::El(inner) => push_nested_inline_node(inner, self.rtpl, self.tag, scope_ns, self.ctx, self.out),
+                Node::El(inner) => push_nested_inline_node(inner, self.rtpl, self.tag, self.scope_ns_start, self.ctx, self.out),
                 _ => {}
             }
         }
     }
 
-    fn flatten_mc_block(&mut self, ac: El, scope_ns: &[(String, String)], depth: usize) {
+    fn flatten_mc_block(&mut self, ac: El, depth: usize) {
         let Some(branch_idx) = select_mc_branch_index(&mut self.ctx.ns, &ac) else {
             return;
         };
         self.ctx.ns.push(&ac);
-        let ac_ns = merge_ns_decls(scope_ns, &collect_ns_decls(&ac.attrs));
         if let Some(Node::El(branch)) = ac.children.into_iter().nth(branch_idx) {
             self.ctx.ns.push(&branch);
-            let branch_ns = merge_ns_decls(&ac_ns, &collect_ns_decls(&branch.attrs));
-            self.flatten_nodes(branch.children, &branch_ns, false, depth + 1);
+            self.flatten_nodes(branch.children, false, depth + 1);
             self.ctx.ns.pop();
         }
         self.ctx.ns.pop();
     }
 }
 
-fn flatten_text_children(
-    children: Vec<Node>,
-    rtpl: &RunTemplate,
-    tag: &TextTag<'_>,
-    run_t_ns: &[(String, String)],
-    ctx: &mut NormCtx,
-    out: &mut Vec<Node>,
-) {
-    let mut state = InlineFlatten { rtpl, tag, ctx, out, seen_para: false };
-    state.flatten_nodes(children, run_t_ns, true, 0);
+fn flatten_text_children(children: Vec<Node>, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>) {
+    let mut state = InlineFlatten { rtpl, tag, scope_ns_start, ctx, out, seen_para: false };
+    state.flatten_nodes(children, true, 0);
 }
 
-fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, run_t_ns: &[(String, String)], ctx: &mut NormCtx, out: &mut Vec<Node>) {
+fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>) {
     ctx.ns.push(&p);
-    let p_ns_decls = collect_ns_decls(&p.attrs);
-    let run_t_p_ns = merge_ns_decls(run_t_ns, &p_ns_decls);
     let preserve_space = ctx.ns.preserve_space();
     for pc in p.children {
         if ctx.budget.exhausted {
@@ -2385,10 +2368,10 @@ fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, run_t_ns: &
         match pc {
             Node::El(c) if ctx.ns.w_local_el(&c) == Some("pPr") => {}
             Node::El(mut c) => {
-                if !apply_ns_decls(&mut c, &run_t_p_ns, &mut ctx.budget) {
+                if !apply_ns_frames(&mut c, ctx.ns.frames.get(scope_ns_start..).unwrap_or_default(), &mut ctx.budget) {
                     break;
                 }
-                inherit_run_props(&mut c, rtpl, ctx, &[]);
+                inherit_run_props(&mut c, rtpl, ctx);
                 if !ctx.budget.exhausted {
                     out.push(Node::El(c));
                 }
@@ -2404,27 +2387,20 @@ fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, run_t_ns: &
     ctx.ns.pop();
 }
 
-fn push_nested_inline_node(
-    mut inner: El,
-    rtpl: &RunTemplate,
-    tag: &TextTag<'_>,
-    run_t_ns: &[(String, String)],
-    ctx: &mut NormCtx,
-    out: &mut Vec<Node>,
-) {
+fn push_nested_inline_node(mut inner: El, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>) {
     if ctx.budget.exhausted {
         return;
     }
     let mc_kind = (ctx.ns.mc_local_el(&inner) == Some("AlternateContent")).then(|| classify_mc_alternate_content(&mut ctx.ns, &inner, 0));
     if is_run_child_element(&ctx.ns, &inner) || mc_kind == Some(McBranchKind::RunChild) {
-        if apply_ns_decls(&mut inner, &tag.ns_decls, &mut ctx.budget)
+        if apply_ns_frames(&mut inner, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
             && let Some(wrapped) = wrap_in_run(rtpl, inner, &mut ctx.budget)
         {
             out.push(Node::El(wrapped));
         }
     } else if is_inline_element(&ctx.ns, &inner) || mc_kind == Some(McBranchKind::Inline) {
-        if apply_ns_decls(&mut inner, run_t_ns, &mut ctx.budget) {
-            inherit_run_props(&mut inner, rtpl, ctx, &[]);
+        if apply_ns_frames(&mut inner, ctx.ns.frames.get(scope_ns_start..).unwrap_or_default(), &mut ctx.budget) {
+            inherit_run_props(&mut inner, rtpl, ctx);
             if !ctx.budget.exhausted {
                 out.push(Node::El(inner));
             }
@@ -2451,17 +2427,11 @@ fn push_nested_inline_node(
 }
 
 fn inherit_para_and_run_props(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx) {
-    inherit_para_and_run_props_at_depth(blk, ptpl, rtpl, ctx, &[], 0);
+    let shadow_start = ctx.ns.depth();
+    inherit_para_and_run_props_at_depth(blk, ptpl, rtpl, ctx, shadow_start, 0);
 }
 
-fn inherit_para_and_run_props_at_depth(
-    blk: &mut El,
-    ptpl: &ParaTemplate,
-    rtpl: &RunTemplate,
-    ctx: &mut NormCtx,
-    ancestor_ns_decls: &[(String, String)],
-    depth: usize,
-) {
+fn inherit_para_and_run_props_at_depth(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx, shadow_start: usize, depth: usize) {
     if ctx.budget.exhausted || depth > MAX_DEPTH {
         return;
     }
@@ -2470,16 +2440,14 @@ fn inherit_para_and_run_props_at_depth(
             return;
         };
         ctx.ns.push(blk);
-        let ac_ns = merge_ns_decls(ancestor_ns_decls, &collect_ns_decls(&blk.attrs));
         if let Some(Node::El(branch)) = blk.children.get_mut(branch_idx) {
             ctx.ns.push(branch);
-            let branch_ns = merge_ns_decls(&ac_ns, &collect_ns_decls(&branch.attrs));
             for grand in &mut branch.children {
                 if ctx.budget.exhausted {
                     break;
                 }
                 if let Node::El(g) = grand {
-                    inherit_para_and_run_props_at_depth(g, ptpl, rtpl, ctx, &branch_ns, depth + 1);
+                    inherit_para_and_run_props_at_depth(g, ptpl, rtpl, ctx, shadow_start, depth + 1);
                 }
             }
             ctx.ns.pop();
@@ -2491,7 +2459,6 @@ fn inherit_para_and_run_props_at_depth(
         return;
     }
     ctx.ns.push(blk);
-    let blk_ns_decls = merge_ns_decls(ancestor_ns_decls, &collect_ns_decls(&blk.attrs));
     if let Some(pr) = &ptpl.ppr
         && !blk.children.iter().any(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("pPr")))
     {
@@ -2500,7 +2467,7 @@ fn inherit_para_and_run_props_at_depth(
             return;
         }
         let mut pr = pr.clone();
-        if !restore_shadowed_ns(&mut pr, &ctx.ns, ptpl.ns_depth, &blk_ns_decls, &mut ctx.budget) {
+        if !restore_shadowed_ns_frames(&mut pr, &ctx.ns, ptpl.ns_depth, shadow_start, &mut ctx.budget) {
             ctx.ns.pop();
             return;
         }
@@ -2512,18 +2479,19 @@ fn inherit_para_and_run_props_at_depth(
                 break;
             }
             if let Node::El(r) = child {
-                inherit_run_props(r, rtpl, ctx, &blk_ns_decls);
+                inherit_run_props_at_depth(r, rtpl, ctx, shadow_start, 0);
             }
         }
     }
     ctx.ns.pop();
 }
 
-fn inherit_run_props(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx, parent_ns_decls: &[(String, String)]) {
-    inherit_run_props_at_depth(el, rtpl, ctx, parent_ns_decls, 0);
+fn inherit_run_props(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx) {
+    let shadow_start = ctx.ns.depth();
+    inherit_run_props_at_depth(el, rtpl, ctx, shadow_start, 0);
 }
 
-fn inherit_run_props_at_depth(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx, parent_ns_decls: &[(String, String)], depth: usize) {
+fn inherit_run_props_at_depth(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx, shadow_start: usize, depth: usize) {
     let Some(pr) = &rtpl.rpr else {
         return;
     };
@@ -2535,16 +2503,14 @@ fn inherit_run_props_at_depth(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx
             return;
         };
         ctx.ns.push(el);
-        let ac_ns = merge_ns_decls(parent_ns_decls, &collect_ns_decls(&el.attrs));
         if let Some(Node::El(branch)) = el.children.get_mut(branch_idx) {
             ctx.ns.push(branch);
-            let branch_ns = merge_ns_decls(&ac_ns, &collect_ns_decls(&branch.attrs));
             for grand in &mut branch.children {
                 if ctx.budget.exhausted {
                     break;
                 }
                 if let Node::El(g) = grand {
-                    inherit_run_props_at_depth(g, rtpl, ctx, &branch_ns, depth + 1);
+                    inherit_run_props_at_depth(g, rtpl, ctx, shadow_start, depth + 1);
                 }
             }
             ctx.ns.pop();
@@ -2557,19 +2523,16 @@ fn inherit_run_props_at_depth(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx
     }
     ctx.ns.push(el);
     let has_rpr = el.children.iter().any(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("rPr")));
-    ctx.ns.pop();
-    if has_rpr {
-        return;
-    }
-    if !ctx.budget.charge(rtpl.rpr_cost) {
+    if has_rpr || !ctx.budget.charge(rtpl.rpr_cost) {
+        ctx.ns.pop();
         return;
     }
     let mut pr = pr.clone();
-    let combined = merge_ns_decls(parent_ns_decls, &collect_ns_decls(&el.attrs));
-    if !restore_shadowed_ns(&mut pr, &ctx.ns, rtpl.ns_depth, &combined, &mut ctx.budget) {
-        return;
+    let ok = restore_shadowed_ns_frames(&mut pr, &ctx.ns, rtpl.ns_depth, shadow_start, &mut ctx.budget);
+    ctx.ns.pop();
+    if ok {
+        el.children.insert(0, Node::El(pr));
     }
-    el.children.insert(0, Node::El(pr));
 }
 
 fn wrap_in_run(rtpl: &RunTemplate, child: El, budget: &mut Budget) -> Option<El> {
@@ -3228,5 +3191,39 @@ mod tests {
             "Choice must be repaired: {out_str}"
         );
         assert!(out_str.contains(&format!("<mc:Fallback>{huge_wrapped_run}</mc:Fallback>")), "unselected Fallback must stay intact");
+    }
+
+    #[test]
+    fn nested_mc_block_walk_shares_ns_frames_and_charges_budget_before_materializing() {
+        let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+        let big_uri = format!("urn:big:{}", "a".repeat(64 * 1024));
+        // 80 nested selected MC block branches inside an inline hyperlink wrap (160 XML elements + outer shell < MAX_DEPTH).
+        let depth = 80;
+        let mut inner = String::from(r#"<q:p><q:r><q:t>Deep</q:t></q:r></q:p>"#);
+        for level in (0..depth).rev() {
+            let override_attr = if level == depth - 1 { format!(r#" xmlns:q="{W_NS}""#) } else { String::new() };
+            inner = format!(r#"<mc:AlternateContent><mc:Choice Requires="w14"{override_attr}>{inner}</mc:Choice></mc:AlternateContent>"#);
+        }
+        let doc = format!(
+            r#"{DOC_OPEN}<w:p><w:hyperlink><w:r><w:t {mc} xmlns:big="{big_uri}" xmlns:q="urn:outer">{inner}</w:t></w:r></w:hyperlink></w:p>{DOC_CLOSE}"#
+        );
+
+        // With a budget smaller than the 64 KiB declaration, budget charges and aborts before copying big_uri onto the moved run.
+        let mut tight = Budget::new(MAX_ADDED_NODES, 32 * 1024);
+        assert!(
+            normalize_xml_into_budget(doc.as_bytes(), &mut tight, MAX_PART, MAX_ATTRS_TOTAL).is_none(),
+            "tight budget must abort before copying oversized inherited namespace onto moved run"
+        );
+        assert!(tight.exhausted);
+
+        // With a roomy budget, the single moved run receives big_uri and the innermost q override (W_NS).
+        let mut roomy = Budget::new(MAX_ADDED_NODES, 256 * 1024);
+        let out = normalize_xml_into_budget(doc.as_bytes(), &mut roomy, MAX_PART, MAX_ATTRS_TOTAL)
+            .expect("roomy budget must flatten deeply nested MC block branch");
+        let _ = parse_strict_ns(&out);
+        let out_str = String::from_utf8(out).expect("utf-8");
+        assert!(out_str.contains(">Deep</q:t>"), "deeply nested text must survive: {out_str}");
+        assert!(out_str.contains(&format!(r#"xmlns:q="{W_NS}""#)), "innermost namespace override must win");
+        assert_eq!(out_str.matches(&big_uri).count(), 1, "large namespace must be materialized only on the moved run");
     }
 }
