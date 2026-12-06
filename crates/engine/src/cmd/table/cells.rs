@@ -51,8 +51,14 @@ pub(super) fn with_cells(s: &mut Session, f: impl Fn(&mut wordcraft_doc::Cell)) 
     sel_result(s)
 }
 
-/// Whether the selection is inside one table: both its ends in cells of the same table.
+/// Whether the selection is inside one table: both its ends in cells of the same table, or whole cells of the
+/// caret's table (a selected cell that starts with a nested table has one end in that table).
 pub(in crate::cmd) fn in_one_table(s: &Session) -> bool {
+    if let (Some(range), Some((tp, ..))) = (s.cell_range(), s.sel.focus.path.cell())
+        && tp == range.table
+    {
+        return true;
+    }
     matches!((s.sel.anchor.path.cell(), s.sel.focus.path.cell()), (Some((a, ..)), Some((b, ..))) if a == b) && s.sel.anchor.story == s.sel.focus.story
 }
 

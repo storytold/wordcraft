@@ -10904,6 +10904,27 @@ fn shading_in_a_table_cell_shades_the_cell() {
     assert_eq!(shadings(&s), (None, None), "No Color clears the cell and the paragraph");
 }
 
+/// A selected cell that starts with a nested table has one end of its selection in that table; Shading still
+/// shades the selected cell, as Table Design's Shading does, and not its paragraphs (noted in review).
+#[test]
+fn shading_a_selected_cell_that_starts_with_a_nested_table_shades_that_cell() {
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Table, para_block};
+    let mut outer = Table::new(1, 2, 200.0);
+    outer.rows[0].cells[0].blocks =
+        vec![std::sync::Arc::new(Block::Table(Table::new(1, 1, 80.0))), para_block(Paragraph::with_text("tail", Default::default()))];
+    let mut d = Document::new();
+    d.body = vec![std::sync::Arc::new(Block::Table(outer)), para_block(Paragraph::new())];
+    let mut s = Session::new(d);
+    let tail = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 1]), 0);
+    run(&mut s, "caret.set", json!({"pos": tail}));
+    run(&mut s, "table.selectCell", json!({}));
+    assert_ne!(s.sel.anchor.path.cell().map(|c| c.0), s.sel.focus.path.cell().map(|c| c.0), "the ends are in different tables");
+    run(&mut s, "para.shading", json!({"color": "FFA500"}));
+    let nested = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(cell_shading(&s, &tail), wordcraft_doc::Rgb::parse("FFA500"), "the selected cell");
+    assert_eq!((cell_shading(&s, &nested), s.doc.para_at(&tail).unwrap().props.shading), (None, None), "not the nested cell or the paragraph");
+}
+
 /// #2738: Home › Underline › Underline Color sets the underline's own colour and leaves its style
 /// alone; `auto` drops it again. One undo step each, kept through a DOCX round trip, and junk is
 /// a params error that changes nothing.

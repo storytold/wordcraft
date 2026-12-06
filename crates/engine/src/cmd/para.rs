@@ -202,7 +202,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 // In a table the cells are shaded, to their edges, as in Word: a paragraph's shading stops at the
                 // cell's margins (#7873). No Color also takes off what the paragraphs carry.
-                if super::table::in_one_table(s) {
+                if shades_cells(s) {
                     super::table::shade_cells(s, c)?;
                     return if c.is_none() { fmt(s, &|p| p.shading = None) } else { sel_result(s) };
                 }
@@ -328,4 +328,10 @@ pub fn shades_text(s: &Session) -> bool {
     }
     let last = s.doc.next_para(a.story, &a.path).is_none_or(|q| q.parent() != a.path.parent());
     !(last && a.off == 0 && b.off >= p.len())
+}
+
+/// Whether Shading (`para.shading` without `paragraph: true`) shades table cells: the selection is inside one
+/// table and is not text within one paragraph ([`shades_text`]). What reads the colour in effect asks this too.
+pub fn shades_cells(s: &Session) -> bool {
+    !shades_text(s) && super::table::in_one_table(s)
 }
