@@ -8471,11 +8471,11 @@ fn styles_modify_rejects_unknown_para_and_chr_fields() {
         matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`para.lineSpacing`") && msg.contains("`Multiple`") && msg.contains("expected `rule` or `value`")),
         "{err:?}"
     );
-    // #9635: type/missing errors inside gradient stops keep the `textEffects.fill.stops[i]` path.
+    // #9635: type/missing errors inside gradient stops keep the full `textEffects.fill.stops[i].field` path (#9663).
     let err = s
         .run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": {"type": "gradient", "stops": [{"pos": "bad"}]}}}}))
         .unwrap_err();
-    assert!(matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`chr.textEffects.fill.stops[0]`")), "{err:?}");
+    assert!(matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`chr.textEffects.fill.stops[0].pos`")), "{err:?}");
 
     s.run(
         "styles.modify",
