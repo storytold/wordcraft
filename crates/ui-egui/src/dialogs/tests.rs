@@ -1052,6 +1052,50 @@ fn font_dialog_ok_keeps_the_font_when_fonts_change_while_it_is_open() {
     }
 }
 
+#[test]
+fn changing_font_to_missing_announces_note_in_live_region() {
+    use egui::accesskit::{Live, Role};
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut app = app_with("Hello");
+    let _ = app.run("select.all", json!({}));
+    let _ = app.run("format.set", json!({"props": {"font": "JetBrains Mono"}}));
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let _id = open_named(&mut h, "font", json!({}));
+    h.run_steps(2);
+    let live_text = |h: &egui_kittest::Harness<'_, WordApp>| {
+        h.query_all(egui_kittest::kittest::By::new().predicate(|n| n.role() == Role::Label && n.data().live() == Some(Live::Polite)))
+            .filter_map(|n| n.accesskit_node().value())
+            .collect::<Vec<_>>()
+    };
+    let want = h.state_mut().font_dialog_warning("MissingScreenReaderFont").expect("missing font warning");
+    assert!(!live_text(&h).iter().any(|t| t == &want), "opening the dialog does not announce an unchanged note");
+
+    h.get_by_role_and_label(Role::ComboBox, "Font:").click();
+    h.step();
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(egui::Event::Text("MissingScreenReaderFont".into()));
+    h.step();
+    h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(_id).expect("font dialog open").form();
+        assert_eq!(form.shown_as(), Some(want.as_str()), "shown_as updated");
+    }
+    let announced = live_text(&h);
+    assert!(announced.iter().any(|t| t == &want), "expected live announcement {want:?}, got {announced:?}");
+}
+
 // ---------------------------------------------------------------- Find and Replace
 
 /// #4177: Replace All in the Find and Replace dialog, with Regular expressions on, expands

@@ -263,10 +263,31 @@ impl FontForm {
                 }
             }
         }
+        let was_open = self.notes_for.is_some();
+        let prev_font = self.shown_as.clone();
+        let prev_ea = self.shown_as_ea.clone();
         let stored_font = app.previews.font_stored(self.font.trim());
         let stored_ea = app.previews.font_stored(self.font_ea.trim());
-        self.shown_as = app.font_dialog_warning(&stored_font);
-        self.shown_as_ea = app.east_asian_font_box_warning(&stored_ea, &stored_font);
+        let next_font = app.font_dialog_warning(&stored_font);
+        let next_ea = app.east_asian_font_box_warning(&stored_ea, &stored_font);
+        if was_open {
+            let mut parts = Vec::new();
+            if next_ea != prev_ea
+                && let Some(text) = &next_ea
+            {
+                parts.push(text.as_str());
+            }
+            if next_font != prev_font
+                && let Some(text) = &next_font
+            {
+                parts.push(text.as_str());
+            }
+            if !parts.is_empty() {
+                crate::announce::say(app, parts.join("; "));
+            }
+        }
+        self.shown_as = next_font;
+        self.shown_as_ea = next_ea;
         self.notes_for = Some((self.font.clone(), self.font_ea.clone(), font_gen));
     }
 
