@@ -55,14 +55,20 @@ mod tests {
 
     /// The browser build: the catalog finishes its scan, so the picker lists its families, and
     /// the faces the app ships are among them (#8836).
+    ///
+    /// The catalog here has no installed fonts for a scan to find, as the browser has none, so
+    /// every family it lists is one this module added.
     #[test]
     fn the_browser_build_lists_the_app_faces() {
-        let catalog = Catalog::global();
-        register_browser_fonts(catalog);
+        let catalog = Catalog::of_files(Vec::new());
+        register_browser_fonts(&catalog);
         assert!(catalog.is_ready(), "the catalog finished scanning, so the picker lists its families");
+        assert!(catalog.scanned_faces().is_empty(), "no installed font is listed: {:?}", catalog.scanned_faces());
         let families = catalog.families();
-        for family in ["Inter", "JetBrains Mono", "Source Sans 3", "Source Serif 4"] {
+        for family in ["Inter", "JetBrains Mono", "Source Sans 3", "Source Serif 4", "WordCraft Math Symbols"] {
             assert!(families.iter().any(|f| f == family), "{family} is listed: {families:?}");
         }
+        let faces = catalog.faces();
+        assert!(faces.iter().all(|f| f.source == Source::Bundled), "every face is one the app ships: {faces:?}");
     }
 }
