@@ -15,6 +15,7 @@ workspace = true
 test-support = []
 
 [dependencies]
+craft-wingman.workspace = true
 craft-mime.workspace = true
 craft-keymap.workspace = true
 craft-codepage.workspace = true

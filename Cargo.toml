@@ -20,6 +20,7 @@ rust-version = "1.95"
 repository = "https://github.com/storytold/wordcraft"
 
 [workspace.dependencies]
+craft-wingman = { git = "https://github.com/CommanderTurtle/craft-libs", rev = "b05483da1d68e22bc0462163dfb6b9598fefe11d", version = "=0.1.0", default-features = false }
 # internal
 wordcraft-geom = { path = "crates/geom" }
 wordcraft-doc = { path = "crates/doc" }

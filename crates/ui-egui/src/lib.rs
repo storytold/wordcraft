@@ -26,6 +26,7 @@ macro_rules! tl {
     };
 }
 
+craft_wingman::host! {
 pub mod a11y;
 pub mod a11y_pane;
 pub mod backstage;
@@ -616,3 +617,4 @@ mod file_browser;
 mod test_harness;
 #[cfg(test)]
 mod tests;
+} // wingman:host
