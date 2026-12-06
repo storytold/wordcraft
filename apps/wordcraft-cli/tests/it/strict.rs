@@ -190,12 +190,12 @@ fn a_corrupt_header_picture_fails_strict_naming_the_part_and_the_header() {
         let r = convert(&input, &out, true);
         assert_eq!(r.status.code(), Some(3), "{}", stderr(&r));
         let text = stderr(&r);
-        assert!(text.contains("word/media/image2.bin (header2.xml): unsupported format"), "{text}");
+        assert!(text.contains("word/media/image2.bin (header2.xml): corrupt (28 bytes)"), "{text}");
         let json = report_json(&r);
         assert_eq!(json["strict"], "failed");
         assert_eq!(
             json["missing_pictures"][0],
-            serde_json::json!({"part": "word/media/image2.bin", "source_part": "word/header2.xml", "reason": "unsupported_format"})
+            serde_json::json!({"part": "word/media/image2.bin", "source_part": "word/header2.xml", "reason": "corrupt", "bytes": 28})
         );
         assert!(!out.exists());
         eprintln!("{text}");
@@ -204,6 +204,47 @@ fn a_corrupt_header_picture_fails_strict_naming_the_part_and_the_header() {
     let out = d.join("lenient.pdf");
     assert_eq!(convert(&input, &out, false).status.code(), Some(0));
     assert!(out.exists());
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn a_10_byte_image_unknown_part_is_reported_as_corrupt_with_its_byte_length() {
+    let d = dir("header-10-byte-unknown");
+    let input = d.join("in.docx");
+    let doc = format!(
+        r#"<w:document {NS}><w:body><w:p><w:r><w:t>text</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr></w:body></w:document>"#
+    );
+    let rels = format!(
+        r#"<Relationships xmlns="{RELS_NS}"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#
+    );
+    let drels = format!(r#"<Relationships xmlns="{RELS_NS}"><Relationship Id="rIdH" Type="{REL}/header" Target="header2.xml"/></Relationships>"#);
+    let hrels = format!(r#"<Relationships xmlns="{RELS_NS}"><Relationship Id="rIdI" Type="{REL}/image" Target="media/image2.bin"/></Relationships>"#);
+    let hdr = format!(r#"<w:hdr {NS}><w:p>{}</w:p></w:hdr>"#, pic("rIdI"));
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="bin" ContentType="image/unknown"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let payload: [u8; 10] = [0x0a, 0x89, 0xa9, 0x6a, 0x7c, 0x8f, 0x89, 0xcb, 0x6e, 0xad];
+    let mut zip = craft_zip::Writer::new();
+    for (name, bytes) in [
+        ("[Content_Types].xml", types.as_bytes()),
+        ("_rels/.rels", rels.as_bytes()),
+        ("word/document.xml", doc.as_bytes()),
+        ("word/_rels/document.xml.rels", drels.as_bytes()),
+        ("word/header2.xml", hdr.as_bytes()),
+        ("word/_rels/header2.xml.rels", hrels.as_bytes()),
+        ("word/media/image2.bin", payload.as_slice()),
+    ] {
+        zip.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
+    }
+    std::fs::write(&input, zip.finish().unwrap()).unwrap();
+    let out = d.join("out.pdf");
+    let r = convert(&input, &out, true);
+    assert_eq!(r.status.code(), Some(3), "{}", stderr(&r));
+    let text = stderr(&r);
+    assert!(text.contains("word/media/image2.bin (header2.xml): corrupt (10 bytes)"), "{text}");
+    let json = report_json(&r);
+    assert_eq!(
+        json["missing_pictures"][0],
+        serde_json::json!({"part": "word/media/image2.bin", "source_part": "word/header2.xml", "reason": "corrupt", "bytes": 10})
+    );
     std::fs::remove_dir_all(d).unwrap();
 }
 

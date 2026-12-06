@@ -21,13 +21,15 @@ pub enum MissingPictureReason {
     LinkOnly,
     /// The bytes are a picture format we know but they do not decode.
     Undecodable,
-    /// The bytes are not a picture format we can draw.
+    /// The bytes are a picture format we recognize but cannot draw.
     UnsupportedFormat,
+    /// The part is empty or its bytes have no recognized picture format.
+    Corrupt,
 }
 
 impl MissingPictureReason {
     /// The words used in reports (`"missing part"`, `"external target"`, `"link only"`,
-    /// `"undecodable"`, `"unsupported format"`).
+    /// `"undecodable"`, `"unsupported format"`, `"corrupt"`).
     pub fn label(self) -> &'static str {
         match self {
             Self::MissingPart => "missing part",
@@ -35,16 +37,19 @@ impl MissingPictureReason {
             Self::LinkOnly => "link only",
             Self::Undecodable => "undecodable",
             Self::UnsupportedFormat => "unsupported format",
+            Self::Corrupt => "corrupt",
         }
     }
 
     /// The reason a [`code`](Self::code) names.
     pub fn from_code(code: &str) -> Option<Self> {
-        [Self::MissingPart, Self::ExternalTarget, Self::LinkOnly, Self::Undecodable, Self::UnsupportedFormat].into_iter().find(|r| r.code() == code)
+        [Self::MissingPart, Self::ExternalTarget, Self::LinkOnly, Self::Undecodable, Self::UnsupportedFormat, Self::Corrupt]
+            .into_iter()
+            .find(|r| r.code() == code)
     }
 
     /// The stable snake_case code the JSON report carries (`"missing_part"`, `"external_target"`,
-    /// `"link_only"`, `"undecodable"`, `"unsupported_format"`); never reworded.
+    /// `"link_only"`, `"undecodable"`, `"unsupported_format"`, `"corrupt"`); never reworded.
     pub fn code(self) -> &'static str {
         match self {
             Self::MissingPart => "missing_part",
@@ -52,6 +57,7 @@ impl MissingPictureReason {
             Self::LinkOnly => "link_only",
             Self::Undecodable => "undecodable",
             Self::UnsupportedFormat => "unsupported_format",
+            Self::Corrupt => "corrupt",
         }
     }
 }
@@ -65,6 +71,9 @@ pub struct MissingPicture {
     /// names it; empty when not known.
     pub story: String,
     pub reason: MissingPictureReason,
+    /// Byte length of the part when known (set for `Corrupt` parts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 
 /// A capped list of [`MissingPicture`]s, with the source names a report needs to say where a
