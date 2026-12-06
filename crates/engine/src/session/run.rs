@@ -62,12 +62,12 @@ impl Session {
 
     /// A navigated style change is for the Accept or Reject that follows: a command that edits
     /// or moves the selection forgets it.
-    fn forget_review_style(&mut self, id: &str, mutates: bool) {
+    fn forget_review_target(&mut self, id: &str, mutates: bool) {
         if (mutates && !matches!(id, "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"))
             || id.starts_with("caret.")
             || id.starts_with("select.")
         {
-            self.review_style = None;
+            self.review_target = None;
         }
     }
 
@@ -120,7 +120,7 @@ impl Session {
         let ime_text_join = self.ime_text_join.take();
         let reg = self.registry.clone();
         let Some(spec) = reg.get(id) else { return Err(CmdError::Unknown(id.to_string())) };
-        self.forget_review_style(id, spec.mutates);
+        self.forget_review_target(id, spec.mutates);
         let join = join
             || (equation_join && matches!(id, "equation.type" | "equation.backspace"))
             || (id == "text.insert" && ime_text_join.as_ref().is_some_and(|sel| sel == &self.sel));

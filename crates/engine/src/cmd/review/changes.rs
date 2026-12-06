@@ -138,45 +138,57 @@ fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result
     Ok(true)
 }
 
-/// The style-definition change Next / Previous Change selected (#2697). Every style change sits
-/// at the same collapsed anchor at the start of the document, so the selection alone can't say
-/// which one it is: this does, for the Accept or Reject that follows, while the selection stays
-/// where the navigation left it.
+/// The change Next / Previous Change selected when the selection alone can't say which one it is,
+/// for the Accept or Reject that follows, while the selection stays where the navigation left it:
+/// a style-definition change (`style`; every one sits at the same collapsed anchor at the start
+/// of the document, #2697), or a table's, row's or cell's change (`style` `None`: formatting, or
+/// a cell's tracked merge or split, at the start of the cell, where tracked text may start too).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StyleTarget {
+pub(crate) struct ReviewTarget {
     document: u64,
     sel: Selection,
-    style: String,
+    style: Option<String>,
     rev: u32,
 }
 
 /// The navigated style change, when the selection is still the one navigation made.
-fn navigated_style(s: &Session) -> Option<StyleTarget> {
-    s.review_style.clone().filter(|t| t.document == s.document_id() && t.sel == s.sel)
+fn navigated_target(s: &Session) -> Option<ReviewTarget> {
+    s.review_target.clone().filter(|t| t.document == s.document_id() && t.sel == s.sel)
 }
 
 /// Accept or reject the navigated style change alone: that revision in that style. Returns whether
 /// it was still there.
-fn resolve_style_change(s: &mut Session, t: &StyleTarget, accept: bool) -> bool {
+fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) -> bool {
     let revs = |st: &wordcraft_doc::styles::Style| [st.para_change.as_ref().map(|c| c.rev), st.chr_change.as_ref().map(|c| c.rev)];
-    if !s.doc.styles.styles.iter().any(|st| st.id == t.style && revs(st).contains(&Some(t.rev))) {
+    if !s.doc.styles.styles.iter().any(|st| st.id == style && revs(st).contains(&Some(rev))) {
         return false;
     }
-    for st in std::sync::Arc::make_mut(&mut s.doc.styles).styles.iter_mut().filter(|st| st.id == t.style) {
-        fmt_revisions::resolve_style_rev(st, t.rev, accept);
+    for st in std::sync::Arc::make_mut(&mut s.doc.styles).styles.iter_mut().filter(|st| st.id == style) {
+        fmt_revisions::resolve_style_rev(st, rev, accept);
     }
     true
 }
 
-/// Select change `c` and remember which style change it is, if it is one.
+/// Select change `c` and remember which style or table change it is, if it is one.
 fn select_change(s: &mut Session, c: &Change) {
     s.sel = Selection { anchor: c.a.clone(), focus: c.b.clone() };
-    s.review_style = c.style.clone().zip(c.rev).map(|(style, rev)| StyleTarget { document: s.document_id(), sel: s.sel.clone(), style, rev });
+    s.review_target = c.rev.filter(|_| c.style.is_some() || c.cell).map(|rev| ReviewTarget {
+        document: s.document_id(),
+        sel: s.sel.clone(),
+        style: c.style.clone(),
+        rev,
+    });
+}
+
+/// Whether `c` is the change target `t` names.
+fn is_target(c: &Change, t: &ReviewTarget) -> bool {
+    c.rev == Some(t.rev) && c.style == t.style && (t.style.is_some() || (c.cell && c.a == t.sel.anchor))
 }
 
 /// A tracked change, for navigation and the Reviewing Pane: its range, kind (`insert`,
-/// `delete`, `format`), revision, and for a formatting change the properties it set; for a
-/// style-definition change, the style's id.
+/// `delete`, `format`, `cellMerge`, `cellSplit`), revision, and for a formatting change the
+/// properties it set; for a style-definition change, the style's id; whether it is a table's,
+/// row's or cell's (resolved with the cell, [`resolve_cell`]).
 struct Change {
     a: Pos,
     b: Pos,
@@ -184,11 +196,12 @@ struct Change {
     rev: Option<u32>,
     props: Vec<Value>,
     style: Option<String>,
+    cell: bool,
 }
 
 impl Change {
     fn format(a: Pos, b: Pos, rev: u32, props: Vec<Value>) -> Change {
-        Change { a, b, kind: "format", rev: Some(rev), props, style: None }
+        Change { a, b, kind: "format", rev: Some(rev), props, style: None, cell: false }
     }
 }
 
@@ -206,7 +219,7 @@ fn mark_change(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> Opti
     } else {
         a.clone()
     };
-    Some(Change { a, b, kind, rev: p.mark.ins.or(p.mark.del), props: Vec::new(), style: None })
+    Some(Change { a, b, kind, rev: p.mark.ins.or(p.mark.del), props: Vec::new(), style: None, cell: false })
 }
 
 /// The kind of an insertion / deletion change: `insert`, `delete`, or for one end of a move
@@ -517,11 +530,14 @@ fn remap_row_props(mut r: &mut wordcraft_doc::props::RowProps, remap: &[Option<u
     changed
 }
 
+// A cell's tracked merge, in the cell's properties as they are and in any it had before a
+// formatting change (one is built without it, but one from elsewhere may hold it).
 fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMut(u32) -> bool) {
-    if let Some(m) = c.merge_change {
-        f(m.rev);
-    }
-    while let Some(ch) = c.fmt_change.as_deref() {
+    loop {
+        if let Some(m) = c.merge_change {
+            f(m.rev);
+        }
+        let Some(ch) = c.fmt_change.as_deref() else { break };
         if !f(ch.rev) {
             break;
         }
@@ -531,14 +547,15 @@ fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMu
 
 fn remap_cell_props(mut c: &mut wordcraft_doc::props::CellProps, remap: &[Option<u32>]) -> bool {
     let mut changed = false;
-    if let Some(m) = c.merge_change {
-        let next = lookup_rev(m.rev, remap).map(|rev| wordcraft_doc::props::CellMergeChange { rev, ..m });
-        if next != c.merge_change {
-            c.merge_change = next;
-            changed = true;
+    loop {
+        if let Some(m) = c.merge_change {
+            let next = lookup_rev(m.rev, remap).map(|rev| wordcraft_doc::props::CellMergeChange { rev, ..m });
+            if next != c.merge_change {
+                c.merge_change = next;
+                changed = true;
+            }
         }
-    }
-    while let Some(old) = step_prop_change(&mut c.fmt_change, remap, &mut changed) {
+        let Some(old) = step_prop_change(&mut c.fmt_change, remap, &mut changed) else { break };
         c = old;
     }
     changed
@@ -974,12 +991,18 @@ fn revision_span(p: &Paragraph, off: usize) -> Option<std::ops::Range<usize>> {
 fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // The style change Next / Previous Change selected: that one alone. A caret put at the
     // document start any other way resolves no style change.
-    let navigated = navigated_style(s);
-    s.review_style = None;
-    if let Some(t) = navigated
-        && resolve_style_change(s, &t, accept)
-    {
-        return if next { select_next_unresolved(s) } else { sel_result(s) };
+    let navigated = navigated_target(s);
+    s.review_target = None;
+    if let Some(t) = navigated {
+        let done = match &t.style {
+            Some(style) => resolve_style_change(s, style, t.rev, accept),
+            // A table's, row's or cell's change: the cell's changes, not tracked text that starts
+            // there too.
+            None => resolve_cell(s, t.sel.anchor.story, &t.sel.anchor.path, accept)?,
+        };
+        if done {
+            return if next { select_next_unresolved(s) } else { sel_result(s) };
+        }
     }
     let (a, b) = s.sel.ordered();
     // Capture this before text revisions are resolved: accepting a deletion or rejecting an
@@ -1050,25 +1073,27 @@ fn changes(s: &Session) -> Vec<Change> {
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         // A table's, row's and cell's changes sit at the start of the cell's first paragraph.
-        if path.last() == 0
-            && let Some((tp, r, c)) = path.cell()
+        // At the cell's first paragraph of its own: after a nested table that starts the cell, say.
+        if let Some((tp, r, c)) = path.cell()
             && let Some(t) = s.doc.table(StoryRef::Body, &tp)
+            && let Some(cell) = t.rows.get(r).and_then(|x| x.cells.get(c))
+            && cell.blocks.iter().position(|b| b.as_para().is_some()) == Some(path.last())
         {
             let row = t.rows.get(r);
-            let cell = row.and_then(|x| x.cells.get(c));
+            let cell = Some(cell);
             let found = [
                 (r == 0 && c == 0).then(|| t.props.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::table_diff(&t.props)))).flatten(),
                 (c == 0).then(|| row.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::row_diff(&x.props))))).flatten(),
                 cell.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::cell_diff(&x.props)))),
             ];
             for (rev, props) in found.into_iter().flatten() {
-                out.push(Change::format(mk(&path, 0), mk(&path, 0), rev, props));
+                out.push(Change { cell: true, ..Change::format(mk(&path, 0), mk(&path, 0), rev, props) });
             }
             // A tracked merge or split of the cell: merged cells when the cell is in a merge after
             // it, else split cells (Word for Windows).
             if let Some(m) = cell.and_then(|x| x.props.merge_change) {
                 let kind = if m.v_merge.is_some() { "cellMerge" } else { "cellSplit" };
-                out.push(Change { a: mk(&path, 0), b: mk(&path, 0), kind, rev: Some(m.rev), props: Vec::new(), style: None });
+                out.push(Change { a: mk(&path, 0), b: mk(&path, 0), kind, rev: Some(m.rev), props: Vec::new(), style: None, cell: true });
             }
         }
         if let Some(ch) = &p.props.fmt_change {
@@ -1077,7 +1102,15 @@ fn changes(s: &Session) -> Vec<Change> {
         for (r, c) in p.run_ranges() {
             let kind = run_kind(&s.doc, c.ins, c.del);
             if !kind.is_empty() {
-                out.push(Change { a: mk(&path, r.start), b: mk(&path, r.end), kind, rev: c.ins.or(c.del), props: Vec::new(), style: None });
+                out.push(Change {
+                    a: mk(&path, r.start),
+                    b: mk(&path, r.end),
+                    kind,
+                    rev: c.ins.or(c.del),
+                    props: Vec::new(),
+                    style: None,
+                    cell: false,
+                });
             }
             let Some(ch) = &c.fmt_change else { continue };
             let props = fmt_revisions::char_diff(c);
@@ -1230,7 +1263,7 @@ pub(super) fn nav_change(s: &mut Session, dir: i32) -> CmdResult {
     let list = changes(s);
     let caret = s.sel.ordered();
     // From a navigated style change, the one next to it in the list (they share their anchor).
-    let at = navigated_style(s).and_then(|t| list.iter().position(|c| c.style.as_deref() == Some(t.style.as_str()) && c.rev == Some(t.rev)));
+    let at = navigated_target(s).and_then(|t| list.iter().position(|c| is_target(c, &t)));
     let t = match at {
         Some(i) if dir > 0 && i + 1 < list.len() => list.get(i + 1),
         Some(i) if dir < 0 && i > 0 => list.get(i - 1),

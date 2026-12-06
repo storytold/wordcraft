@@ -4583,7 +4583,7 @@ fn a_whole_body_selection_resolves_style_changes_after_text_shrinks() {
 /// #2697 review: change navigation selects the collapsed style-change anchor, where an
 /// individual Reject resolves it.
 #[test]
-fn a_navigated_style_change_can_be_resolved_at_its_anchor() {
+fn a_navigated_target_change_can_be_resolved_at_its_anchor() {
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "body"}));
     run(&mut s, "review.trackChanges", json!({"value": true}));
@@ -4604,7 +4604,7 @@ fn a_navigated_style_change_can_be_resolved_at_its_anchor() {
 /// put at the document start by other means resolves none of them; Accept/Reject All still
 /// resolve them all.
 #[test]
-fn a_navigated_style_change_is_resolved_alone() {
+fn a_navigated_target_change_is_resolved_alone() {
     for (command, accept) in [("review.accept", true), ("review.reject", false)] {
         let mut s = s();
         run(&mut s, "document.setText", json!({"text": "body"}));

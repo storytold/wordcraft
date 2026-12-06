@@ -2177,6 +2177,9 @@ fn a_tracked_cell_merge_is_listed_and_resolved_as_word_does() {
         d.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", "2020-03-01T12:00:00Z"));
         d.format_range(&Pos::body(0, 0), &Pos::body(0, 5), &|c| c.ins = Some(0)).unwrap();
         let mut t = Table::new(2, 2, 288.0);
+        // The right column merged down: resolving the records leaves it so.
+        t.rows[0].cells[1].props.vmerge = VMerge::Restart;
+        t.rows[1].cells[1].props.vmerge = VMerge::Continue;
         t.rows[1].cells[0].props.merge_change =
             Some(CellMergeChange { rev: 1, v_merge: Some(MergeMark::Continue), v_merge_orig: Some(MergeMark::Restart) });
         t.rows[1].cells[1].props.merge_change = Some(CellMergeChange { rev: 1, v_merge: None, v_merge_orig: Some(MergeMark::Continue) });
@@ -2209,7 +2212,8 @@ fn a_tracked_cell_merge_is_listed_and_resolved_as_word_does() {
         s.run(all, &json!({})).unwrap();
         assert!(merges(&s).iter().all(Option::is_none));
         let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
-        assert!(t.rows.iter().flat_map(|r| &r.cells).all(|c| c.props.vmerge == VMerge::None), "the cells stay as they are");
+        let vmerges: Vec<VMerge> = t.rows.iter().flat_map(|r| &r.cells).map(|c| c.props.vmerge).collect();
+        assert_eq!(vmerges, [VMerge::None, VMerge::Restart, VMerge::None, VMerge::Continue], "the cells stay as they are");
         assert!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
         assert!(s.doc.revisions.is_empty(), "{:?}", s.doc.revisions);
     }
@@ -2252,6 +2256,10 @@ fn a_tracked_cell_merge_left_by_accept_all_keeps_its_revision() {
     d.format_range(&Pos::body(0, 0), &Pos::body(0, 5), &|c| c.ins = Some(0)).unwrap();
     let mut t = Table::new(1, 1, 144.0);
     t.rows[0].cells[0].props.merge_change = Some(CellMergeChange { rev: 1, v_merge: None, v_merge_orig: Some(MergeMark::Continue) });
+    // A formatting change whose properties before it hold a merge record too.
+    d.revisions.push(Revision::new(RevisionKind::Format, "Earlier", ""));
+    let old = wordcraft_doc::props::CellProps { merge_change: Some(CellMergeChange { rev: 2, ..CellMergeChange::default() }), ..Default::default() };
+    t.rows[0].cells[0].props.fmt_change = wordcraft_doc::props::PropChange::boxed(1, old);
     for _ in 0..20 {
         let mut outer = Table::new(1, 1, 144.0);
         outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(t)), Arc::new(Block::Para(Paragraph::new()))];
@@ -2266,4 +2274,44 @@ fn a_tracked_cell_merge_left_by_accept_all_keeps_its_revision() {
     }
     let m = t.rows[0].cells[0].props.merge_change.expect("past the depth Accept All resolves");
     assert_eq!(s.doc.revisions.get(m.rev as usize).map(|r| r.author.as_str()), Some("Reviewer"), "{:?}", s.doc.revisions);
+    let before = t.rows[0].cells[0].props.fmt_change.as_ref().and_then(|c| c.old.merge_change).expect("kept with the formatting change");
+    assert_eq!(s.doc.revisions.get(before.rev as usize).map(|r| r.author.as_str()), Some("Earlier"));
+}
+
+/// wordcraft#7207 review: Next Change on a cell's tracked split, where tracked text starts the
+/// cell too, then Reject resolves the split, not the text. A cell that starts with a nested table
+/// lists its tracked merge at its own first paragraph, which resolves it.
+#[test]
+fn a_navigated_cell_merge_is_the_one_resolved() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::{CellMergeChange, MergeMark};
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
+    let mut d = Document::from_text("before\nafter");
+    d.revisions.push(Revision::new(RevisionKind::Insert, "Ada", ""));
+    d.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+    let mut t = Table::new(1, 2, 288.0);
+    t.rows[0].cells[0].props.merge_change = Some(CellMergeChange { rev: 1, v_merge: None, v_merge_orig: Some(MergeMark::Continue) });
+    t.rows[0].cells[0].blocks = vec![Arc::new(Block::Para(Paragraph::with_text("new", CharProps { ins: Some(0), ..Default::default() })))];
+    t.rows[0].cells[1].props.merge_change = Some(CellMergeChange { rev: 1, v_merge: Some(MergeMark::Continue), v_merge_orig: None });
+    t.rows[0].cells[1].blocks = vec![Arc::new(Block::Table(Table::new(1, 1, 100.0))), Arc::new(Block::Para(Paragraph::new()))];
+    d.body.insert(1, Arc::new(Block::Table(t)));
+    let mut s = Session::new(d);
+    let kinds = |s: &mut Session| -> Vec<String> {
+        let list = s.run("review.changes", &json!({})).unwrap();
+        list.as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap_or("").to_string()).collect()
+    };
+    // The inserted text and its paragraph mark are two insertions.
+    assert_eq!(kinds(&mut s), ["cellSplit", "insert", "insert", "cellMerge"]);
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    s.run("review.nextChange", &json!({})).unwrap();
+    s.run("review.reject", &json!({})).unwrap();
+    assert_eq!(kinds(&mut s), ["insert", "insert", "cellMerge"], "the split's record went, the inserted text stays");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().map(|p| p.plain_text()), Some("new".to_string()));
+
+    s.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1, 0, 1, 1]), off: 0 });
+    s.run("review.accept", &json!({})).unwrap();
+    assert_eq!(kinds(&mut s), ["insert", "insert"]);
 }
