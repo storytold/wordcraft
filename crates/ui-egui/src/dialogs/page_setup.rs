@@ -39,7 +39,7 @@ pub(super) fn page_layout_commands(
     let cur = sect(&app.session);
     let kept = |shown: f32, now: f32| landscape == cur.landscape && now < 0.0 && shown == now;
     let (keep_top, keep_bottom) = (kept(m.0, cur.margin_top), kept(m.1, cur.margin_bottom));
-    let sizes = |(t, b, l, r): (f32, f32, f32, f32)| (t.abs(), b.abs(), l, r);
+    let sizes = |(t, b, l, r): (f32, f32, f32, f32)| (t.abs(), b.abs(), l.abs(), r.abs());
     // `layout.margins` with the sides it sets: all but the exact ones kept.
     let set_margins = |(t, b, l, r): (f32, f32, f32, f32)| {
         let mut v = json!({"top": t, "bottom": b, "left": l, "right": r});

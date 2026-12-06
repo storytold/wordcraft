@@ -3192,6 +3192,24 @@ fn backspacing_an_automatic_i_keeps_the_retyped_word_lowercase() {
 }
 
 #[test]
+fn automatic_i_keeps_pending_first_letter_exception_from_earlier_sentence_capital() {
+    let mut s = typed("hello there. so i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. So I ");
+    // Backspacing back to "hello there. " and retyping "so " still learns "there.".
+    typ(&mut s, "\u{8}\u{8}\u{8}\u{8}\u{8}so ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. so ");
+    assert_eq!(first_letter_list(&s), ["there."]);
+
+    // Restoring lowercase "i" first still leaves the earlier sentence-capital record intact.
+    let mut s = typed("hello there. so i ");
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. So i");
+    typ(&mut s, " \u{8}\u{8}\u{8}\u{8}\u{8}so ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. so ");
+    assert_eq!(first_letter_list(&s), ["there."]);
+}
+
+#[test]
 fn restoring_a_lowercase_i_preserves_the_deleted_separators_formatting_for_typing() {
     let mut s = typed("so ");
     run(&mut s, "format.bold", json!({"value": true}));
@@ -3479,6 +3497,53 @@ fn backspace_deletes_selected_columns_and_delete_clears_them() {
     run(&mut s, "table.selectColumn", json!({}));
     run(&mut s, "text.delete", json!({}));
     assert_eq!(table_cells(&s), [["a1", "", "c1"], ["a2", "", "c2"], ["a3", "", "c3"]]);
+}
+
+#[test]
+fn promote_and_demote_only_change_list_levels_in_selected_cells() {
+    for (command, changed_level) in [("para.promote", 0), ("para.demote", 2)] {
+        let mut s = table_between(0, 1);
+        let num = Arc::make_mut(&mut s.doc.numbering).try_add_list(wordcraft_doc::ListKind::Numbered).unwrap();
+        let story = StoryRef::Body;
+        for path in s.doc.para_paths(story) {
+            s.doc.para_mut(story, &path).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 1 });
+        }
+
+        run(&mut s, "table.selectColumn", json!({}));
+        let range = s.cell_range().unwrap().clone();
+        assert_eq!((range.rows, range.cols), ((0, 2), (1, 1)));
+        let selected = s.sel.clone();
+        run(&mut s, command, json!({}));
+        assert_eq!(s.sel, selected);
+        for path in s.doc.para_paths(story) {
+            let expected = if path.cell().is_some_and(|(_, _, col)| col == 1) { changed_level } else { 1 };
+            let actual = s.doc.para(story, &path).unwrap().props.numbering;
+            assert_eq!(actual, Some(wordcraft_doc::props::NumRef { num, level: expected }), "{command}: {path:?}");
+        }
+
+        run(&mut s, "edit.undo", json!({}));
+        for path in s.doc.para_paths(story) {
+            assert_eq!(
+                s.doc.para(story, &path).unwrap().props.numbering,
+                Some(wordcraft_doc::props::NumRef { num, level: 1 }),
+                "undo {command}: {path:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn promote_keeps_the_heading_at_the_end_of_a_text_selection_in_scope() {
+    let mut s = typed("First\nSecond\nThird");
+    for index in 0..3 {
+        run(&mut s, "caret.set", json!({"pos": Pos::body(index, 0)}));
+        run(&mut s, "para.style", json!({"style": "Heading2"}));
+    }
+    assert_eq!(wordcraft_layout::outline::levels(&s.doc), [2, 2, 2]);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 1), "focus": Pos::body(1, 0)}));
+    assert!(s.cell_range().is_none());
+    run(&mut s, "para.promote", json!({}));
+    assert_eq!(wordcraft_layout::outline::levels(&s.doc), [1, 1, 2]);
 }
 
 /// The first top-level table's cells, row by row, one entry per block: a paragraph's text, or

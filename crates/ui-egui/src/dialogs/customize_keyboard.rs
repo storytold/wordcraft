@@ -61,7 +61,7 @@ fn tab(def: &CommandDef) -> &str {
 }
 
 /// Tabs that come up with the selection or a view, besides the engine's contextual ones; they share one Categories entry.
-const EXTRA_CONTEXT_TABS: [&str; 3] = ["Header & Footer", "Outlining", "Reading"];
+const EXTRA_CONTEXT_TABS: [&str; 4] = ["Header & Footer", "Outlining", "Reading", "Read Mode"];
 
 fn in_tab<const N: usize>(def: &CommandDef) -> bool {
     tab(def) == TABS[N]
@@ -356,13 +356,17 @@ mod tests {
         let catalog = a.catalog().expect("catalog");
         let areas = super::areas();
 
-        for (id, tab, group) in [("insert.video", "Insert", "Media"), ("draw.inkToMath", "Draw", "Convert")] {
+        for (id, tab, group, category) in [
+            ("insert.video", "Insert", "Media", "Insert"),
+            ("draw.inkToMath", "Draw", "Convert", "Draw"),
+            ("view.readLayout", "Read Mode", "View", "Contextual Tabs"),
+        ] {
             let command = CommandRef::new(id);
             assert!(a.session.registry.get(id).is_none(), "{id} is still unimplemented");
             let def = catalog.defs().iter().find(|def| def.command == command).unwrap_or_else(|| panic!("{id} in catalog"));
             assert_eq!(def.paths, [vec![tab.to_owned(), group.to_owned()]], "{id} keeps its full ribbon path");
             let categories: Vec<_> = areas.iter().filter(|area| (area.rows)(def)).map(|area| area.id).collect();
-            assert_eq!(categories, [tab, "All Commands"], "{id} is filed under its ribbon tab");
+            assert_eq!(categories, [category, "All Commands"], "{id} is filed under its ribbon category");
             assert!(def.defaults.is_empty(), "{id} has no default chord");
             let state = a.command_states.get(&command);
             assert!(state.is_some_and(|state| !state.is_enabled()), "{id} publishes an explicit disabled state");

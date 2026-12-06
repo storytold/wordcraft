@@ -157,7 +157,17 @@ impl WordApp {
         self.execute_command(id, params, false)
     }
 
+    /// Resolving a comment saves the text typed in its open edit first. If that write is
+    /// refused, the comment stays unresolved and the draft is kept.
+    fn save_comment_edit_before(&mut self, id: &str) -> Result<(), String> {
+        if id == "review.resolveComment" {
+            panes::commit_open_comment_edit(self)?;
+        }
+        Ok(())
+    }
+
     fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
+        self.save_comment_edit_before(id)?;
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
@@ -1323,6 +1333,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "tools.customizeRibbon"
             | "view.darkMode"
             | "view.paperColor"
+            | "view.textSmoothing"
             | "view.marks"
             | "view.ruler"
             | "view.numeral"

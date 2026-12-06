@@ -253,6 +253,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // Where the items of this table's rows on the page and column start; none before a row is placed.
     let page_from = std::cell::Cell::new(None::<usize>);
     let pending_end: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
+    let pending_spans: std::cell::RefCell<Vec<(f32, f32)>> = std::cell::RefCell::new(Vec::new());
+    let in_spans = |spans: &[(f32, f32)], rect: &Rect| spans.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01);
     let place = |pb: &mut PageBuilder, row: &table::RowLayout, body: bool| {
         let (x, y) = (pb.col_x() + tl.x, pb.y);
         let limit = pb.bottom.max(y + row.height);
@@ -270,19 +272,28 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     it
                 })
                 .collect();
+            *pending_spans.borrow_mut() = row.merge.spans.iter().map(|&(mx, mw)| (x + mx, mw)).collect();
         }
         if let Some(pg) = pb.page() {
             if starts_page {
                 page_from.set(Some(pg.items.len()));
             }
-            // The continuing fill goes under the row's items (their borders), its top rules over them.
+            // Continuing shading and pictures go under the row's content and borders.
+            // The merge's opening border still goes above the row.
             let top = if starts_page { row.merge.top.as_slice() } else { &[] };
-            let (fills, rules) = (top.iter().filter(|i| matches!(i, Placed::Fill { .. })), top.iter().filter(|i| !matches!(i, Placed::Fill { .. })));
-            for it in fills.chain(&row.items).chain(rules) {
+            let is_background = |it: &&Placed| matches!(it, Placed::Fill { .. } | Placed::Clip { .. });
+            let backgrounds = top.iter().filter(is_background);
+            let rules = top.iter().filter(|it| !is_background(it));
+            for it in backgrounds.chain(&row.items).chain(rules) {
                 let mut it = it.clone();
+                let is_merge = match &it {
+                    Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } => in_spans(&row.merge.spans, rect),
+                    _ => false,
+                };
                 it.translate(x, y);
-                // The area ends at this page's bottom, #8872.
-                if let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = &mut it
+                // The merged cell's area ends at this page's bottom, #8872 / #9191.
+                if is_merge
+                    && let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = &mut it
                     && rect.bottom() > limit
                 {
                     rect.h = (limit - rect.y).max(0.0);
@@ -296,11 +307,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // The page ends here: close the merges running on to the next one.
     let close_merges = |pb: &mut PageBuilder| {
         let end = std::mem::take(&mut *pending_end.borrow_mut());
+        let spans = std::mem::take(&mut *pending_spans.borrow_mut());
         let bottom = pb.y;
         if let Some(pg) = pb.page() {
-            // The merged cells' areas end with the last row on the page.
+            // Only the merged cells' areas end with the last row on the page (#9191).
             for it in pg.items.iter_mut().skip(page_from.get().unwrap_or(usize::MAX)) {
                 if let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = it
+                    && in_spans(&spans, rect)
                     && rect.y < bottom
                     && rect.bottom() > bottom
                 {

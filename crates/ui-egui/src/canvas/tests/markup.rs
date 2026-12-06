@@ -390,6 +390,24 @@ fn draft_text(app: &WordApp) -> Option<String> {
     app.canvas.comments.editing.as_ref().map(|(_, _, text)| text.clone())
 }
 
+/// Whether this frame painted `text` inside `rect`: the balloon's own text. Not an accessible name, which holds the
+/// same words while nothing is drawn: the card's name is built from the stored comment (so it reads "Original" even
+/// while the card shows a draft), the picture Size dialog's "Original size" and Compare's "Original document" hold the
+/// word too (#9218). A text its clip hides (a card scrolled out of the balloon column) is not painted either.
+fn paints_inside(h: &H, rect: Rect, text: &str) -> bool {
+    fn walk(shape: &egui::Shape, visible: Rect, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text().contains(text) && visible.contains_rect(shape.visual_bounding_rect()),
+            egui::Shape::Vec(children) => children.iter().any(|child| walk(child, visible, text)),
+            _ => false,
+        }
+    }
+    h.output().shapes.iter().any(|clipped| {
+        let visible = rect.intersect(clipped.clip_rect);
+        visible.is_positive() && walk(&clipped.shape, visible, text)
+    })
+}
+
 /// #1348: a comment edit typed, then refused (the document became read-only).
 fn refused_draft() -> (H, u32) {
     let (mut h, id) = comment_harness();
@@ -469,20 +487,48 @@ fn escape_reverts_a_comment_draft() {
     // initial build frame, which populates `balloon_rects` before `click_balloon` clicks). The window stays wide enough
     // for the click on the page's centre to land on the page, not on a balloon.
     let (mut h, id) = comment_harness_in(egui::vec2(1440.0, 900.0), 0);
+    let card = |h: &H| h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
     click_balloon(&mut h, id);
     type_in(&mut h, "Discarded ");
     assert!(draft_text(h.state()).is_some_and(|d| d.contains("Discarded")), "the draft was recorded before Escape");
     assert!(edit_field(&h).and_then(|n| n.value()).is_some_and(|v| v.contains("Discarded")), "the Edit field showed the typed draft before Escape");
+    assert!(paints_inside(&h, card(&h), "Discarded"), "and the balloon paints it before Escape");
     h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
     h.app_frame();
     assert_eq!(draft_text(h.state()), None, "the draft is gone");
     assert_eq!(comment_text(h.state(), id), "Original", "nothing was written");
     assert!(edit_field(&h).is_none(), "Escape closes the inline Edit field");
-    assert!(h.query_by_label_contains("Original").is_some(), "the balloon shows the comment's original text again");
-    assert!(h.query_by_label_contains("Discarded").is_none(), "no discarded draft remains shown in the balloon");
+    // The card's painted text, not the window's accessible names: the card's own name comes from the comment, and the
+    // picture Size dialog's "Original size" and Compare's "Original document" hold the word too, so a name would
+    // satisfy this even if the balloon painted nothing (#9218).
+    assert!(paints_inside(&h, card(&h), "Original"), "the balloon paints the comment's original text again");
+    assert!(!paints_inside(&h, card(&h), "Discarded"), "no discarded draft remains painted in the balloon");
     leave_field(&mut h);
     assert_eq!(h.state().canvas.selected_balloon(), None, "the click on the page left the balloon");
     assert_eq!(comment_text(h.state(), id), "Original", "and nothing is written later");
+}
+
+/// #9218: the balloon's check reads the text its card paints, not the window's accessible names. A card scrolled out of
+/// the balloon column keeps the name it takes from the stored comment while it paints none of it, so a name search
+/// would pass with nothing drawn.
+#[test]
+fn the_balloon_check_reads_painted_text_not_its_name() {
+    let (mut h, id) = comment_harness_in(egui::vec2(1440.0, 900.0), 0);
+    let card = |h: &H| h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    assert!(paints_inside(&h, card(&h), "Original"), "a card in view paints the comment's text");
+    // Scroll the card up out of the balloon column.
+    h.event(egui::Event::PointerMoved(card(&h).center()));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -200.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Default::default(),
+    });
+    h.app_frame();
+    let card = card(&h);
+    assert!(h.query_all_by_label_contains("Original").any(|n| card.contains_rect(n.rect())), "the card's name still holds the comment's text");
+    assert!(!paints_inside(&h, card, "Original"), "though the card paints none of it: the balloon check reads paint, so it fails");
 }
 
 /// #3268: clicking a balloon's Reply button, typing a reply and clicking away posts it as a
@@ -1079,4 +1125,36 @@ fn context_menu_paste_inserts_system_clipboard_text() {
     pick(&mut h, &["Paste"]);
     steps(&mut h, 3);
     assert_eq!(h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hello pasted text");
+}
+
+/// #9190: resolving a comment while its balloon is being edited keeps what was typed.
+#[test]
+fn resolving_a_comment_mid_edit_keeps_the_typed_text() {
+    let (mut h, id) = comment_harness();
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Typed ");
+    let resolve = h.get_by_label("Resolve").rect().center();
+    click_at(&mut h, resolve);
+    assert!(h.state().session.doc.comments[&id].resolved);
+    assert_eq!(draft_text(h.state()), None, "resolving ends the edit");
+    h.app_frame();
+    assert!(edit_field(&h).is_none(), "the resolved balloon shows no edit field");
+    leave_field(&mut h);
+    let text = comment_text(h.state(), id);
+    assert!(text.contains("Typed "), "{text:?}");
+}
+
+/// #9190: double-clicking a resolved comment balloon must not open it for editing.
+#[test]
+fn double_clicking_a_resolved_comment_balloon_does_not_open_edit() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().run("review.resolveComment", json!({"id": id})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.state().session.doc.comments[&id].resolved);
+
+    select_balloon_card(&mut h, id);
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    double_click_at(&mut h, card.left_top() + vec2(30.0, 8.0));
+    assert!(h.state().canvas.comments.editing.is_none(), "a resolved balloon must not enter edit mode");
+    assert!(edit_field(&h).is_none(), "no inline edit field should open for a resolved balloon");
 }

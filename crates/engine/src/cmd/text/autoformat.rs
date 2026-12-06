@@ -135,12 +135,12 @@ fn insert_with_target(s: &mut Session, v: &Value, keyboard: bool) -> CmdResult {
             s.push_undo("AutoFormat", doc, sel);
             // Undo right after it makes the capitalised word an exception.
             let depth = s.undo_steps_so_far();
-            if let Some(c) = s.autocap.as_mut().filter(|c| c.depth == u64::MAX) {
-                c.depth = depth;
+            if let Some(c) = s.autocap.as_mut() {
+                c.commit_depth(depth);
             }
         }
     }
-    s.autocap.take_if(|c| c.depth == u64::MAX);
+    crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
     s.set_ime_edit_outcome(outcome);
     sel_result(s)
 }

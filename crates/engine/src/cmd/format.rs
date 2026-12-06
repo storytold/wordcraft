@@ -956,14 +956,16 @@ pub fn state(s: &Session) -> Value {
     (*cached_state(s)).clone()
 }
 
-/// The common East Asian family shown by the font controls. If a slot has no face, keep
-/// showing the named font. Resolve each theme slot once even for a selection with many runs.
+/// The common East Asian family shown by the font controls. A theme slot without a face uses
+/// the run's ordinary font, as layout does. Resolve each theme slot once per selection.
 fn selection_east_asian_font<'a>(doc: &'a Document, runs: &'a [ResolvedChar]) -> Option<&'a str> {
     let mut themes = HashMap::new();
-    let mut fonts = runs.iter().map(|run| {
-        run.font_ea_theme
-            .and_then(|slot| *themes.entry(slot).or_insert_with(|| wordcraft_layout::para::east_asian_font(doc, run)))
-            .or(run.font_ea.as_deref())
+    let mut fonts = runs.iter().map(|run| match run.font_ea_theme {
+        Some(slot) => {
+            let face = *themes.entry(slot).or_insert_with(|| wordcraft_layout::para::east_asian_font(doc, run));
+            Some(face.unwrap_or(&run.font))
+        }
+        None => run.font_ea.as_deref(),
     });
     let first = fonts.next().flatten()?;
     fonts.all(|font| font == Some(first)).then_some(first)

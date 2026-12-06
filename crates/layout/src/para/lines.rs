@@ -600,6 +600,7 @@ impl<'e> Breaker<'e> {
         // mixing fonts is as much taller as its runs' extents make it, once (Word for Mac and
         // Windows: 10 pt Times New Roman with 10 pt Courier New at 1.5 and double spacing).
         let run_leading = if single > 0.0 && !pictures_alone { single.min(text_natural) } else { text_natural };
+        let picture_leading = if pictures_alone { font_natural } else { run_leading };
         // Keep the picture floor independent of list-label metrics.
         let natural = asc + desc;
         let pictures = if obj_asc > asc { obj_asc + desc } else { 0.0 };
@@ -609,7 +610,7 @@ impl<'e> Breaker<'e> {
             (LineSpacing::Multiple(m), Some(g)) => ((g.snap_height(natural) * m).max(g.snap_height(pictures)), true),
             (LineSpacing::AtLeast(v), Some(g)) => (g.snap_height(natural.max(pictures)).max(v), true),
             (LineSpacing::Multiple(m), None) => {
-                ((text_natural + (m - 1.0) * run_leading + label_extra).max(text_pictures + (m - 1.0).max(0.0) * font_natural), false)
+                ((text_natural + (m - 1.0) * run_leading + label_extra).max(text_pictures + (m - 1.0).max(0.0) * picture_leading), false)
             }
             (LineSpacing::AtLeast(v), None) => (natural.max(text_pictures).max(v), false),
             (LineSpacing::Exactly(v), _) => (v, false),

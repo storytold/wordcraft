@@ -229,11 +229,16 @@ fn resolve_entry(path: &str) -> Result<PathBuf, String> {
     let (Some(folder), Some(name)) = (absolute.parent(), absolute.file_name()) else {
         return Err(format!("automation path rejected: not a file name: {path}"));
     };
-    let mut entry = resolve_absolute(path, folder)?;
-    entry.push(name);
-    if std::fs::symlink_metadata(&entry).is_ok_and(|m| !m.file_type().is_symlink()) {
-        // Without its real path the name stays as given, which can only leave a root, not reach one.
-        return Ok(std::fs::canonicalize(&entry).unwrap_or(entry));
+    let resolved_folder = resolve_absolute(path, folder)?;
+    let entry = resolved_folder.join(name);
+    // Only accept `canonicalize` (for on-disk case) when it stays in `resolved_folder` under the
+    // same name, so a symlink swapped in after `symlink_metadata` cannot redirect outside -> inside (#9292).
+    if std::fs::symlink_metadata(&entry).is_ok_and(|m| !m.file_type().is_symlink())
+        && let Ok(canon) = std::fs::canonicalize(&entry)
+        && canon.parent() == Some(resolved_folder.as_path())
+        && canon.file_name().is_some_and(|c| c.to_string_lossy().eq_ignore_ascii_case(&name.to_string_lossy()))
+    {
+        return Ok(canon);
     }
     Ok(entry)
 }
@@ -485,6 +490,18 @@ mod tests {
         let e = roots.check(&s(base.join("out/COM¹.txt")), Access::Write).unwrap_err();
         assert!(e.contains("reserved device names"), "{e}");
         assert_eq!(roots.check(&s(base.join("out/console.txt")), Access::Write), Ok(()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A symlink beside the write root that leads into it is not inside the root: writing would replace the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_sibling_symlink_into_the_write_root_is_rejected() {
+        let (base, roots) = folders("sibling-link");
+        let link = base.join("evil");
+        std::os::unix::fs::symlink(base.join("out"), &link).unwrap();
+        let e = roots.check(&s(link), Access::Write).unwrap_err();
+        assert!(e.contains("outside the write root"), "{e}");
         let _ = std::fs::remove_dir_all(base);
     }
 
