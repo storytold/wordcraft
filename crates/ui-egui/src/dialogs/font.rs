@@ -122,6 +122,8 @@ impl FontRequest {
             form.color = bullet.color;
             form.for_bullet = true;
             form.opened();
+            // Treat bullet-font initialization as initial dialog open so sync_notes does not announce (#9671).
+            form.notes_for = None;
             form.sync_notes(app);
         }
         form
@@ -643,5 +645,17 @@ mod tests {
 
         assert_eq!(form.box_stored(0, form.font.trim()), missing_stored);
         assert_eq!(form.shown_as(), app.font_dialog_warning(missing_stored).as_deref());
+    }
+
+    #[test]
+    fn bullet_font_request_does_not_announce_missing_note_on_open() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        const MISSING: &str = "MissingBulletFontXyz";
+        assert!(app.font_dialog_warning(MISSING).is_some(), "missing bullet font must produce a warning");
+
+        let form = FontRequest::bullet(DefineBulletForm { font: MISSING.into(), ..Default::default() }).into_form(&mut app);
+
+        assert_eq!(form.shown_as(), app.font_dialog_warning(MISSING).as_deref());
+        assert!(app.announcement.is_none(), "opening Font from Define New Bullet must not announce");
     }
 }
