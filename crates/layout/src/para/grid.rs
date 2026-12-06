@@ -62,7 +62,8 @@ pub fn is_east_asian(c: char) -> bool {
 /// `w:w`) plus the grid's adjustment ([`Grid::advance`]: one pitch at the default size) plus their
 /// character spacing, the glyph centred in its advance; Latin text stays proportional. When
 /// everything snaps (`snapToChars`) all text takes whole cells: an East Asian character as many
-/// as its size needs at the default size, other text as many as its advance fills.
+/// as its size fills (WPS: on a 15.8 pt pitch 8–14 pt take one cell, 16–30 pt two, 36 pt three;
+/// on an 18 pt pitch 36 pt takes two), other text as many as its advance fills.
 pub(super) fn snap_chars(b: &mut Builder, text: &str, grid: &Grid) {
     let Some(pitch) = grid.chars else { return };
     let base = grid.font_size.max(1.0);
@@ -77,7 +78,8 @@ pub(super) fn snap_chars(b: &mut Builder, text: &str, grid: &Grid) {
         }
         let st = b.styles.get(c.style as usize);
         let adv = if grid.snap_all {
-            let cells = if east_asian { (st.map_or(base, |st| st.size) / base).round() } else { (c.adv / pitch - 0.01).ceil() };
+            let fill = if east_asian { st.map_or(base, |st| st.size) } else { c.adv };
+            let cells = (fill / pitch - 0.01).ceil();
             cells.clamp(1.0, 64.0) * pitch
         } else {
             // Character scaling (`w:w`) scales the size the grid adds its adjustment to, and

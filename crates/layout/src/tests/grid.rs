@@ -102,10 +102,18 @@ fn east_asian_text_of_any_size_keeps_its_size_plus_the_grid_adjustment() {
 #[test]
 fn snap_to_chars_keeps_every_character_in_whole_cells() {
     // `snapToChars` exists to keep characters in whole cells: East Asian text takes as many cells
-    // as its size needs at the default size (rounded), Latin text as many as its advance fills,
-    // so in a mixed line every character starts on a cell boundary whatever its size.
-    for scale in [1.0, 1.375, 0.75, 2.0] {
-        let (mut d, size, pitch) = tight_grid("关于abc通知");
+    // as its size fills, Latin text as many as its advance fills, so in a mixed line every
+    // character starts on a cell boundary whatever its size. On this pitch (under the default
+    // size) WPS gives even a default-size ideograph two cells.
+    // On a pitch over the default size it is one cell up to the pitch, so 1.375 and 2 times the
+    // default size both take two.
+    let (_, size, _) = tight_grid("");
+    for (wide, scale) in [false, true].into_iter().flat_map(|w| [1.0, 1.375, 0.75, 2.0].map(|s| (w, s))) {
+        let (mut d, _, mut pitch) = tight_grid("关于abc通知");
+        if wide {
+            d = with_grid("关于abc通知", DocGridType::LinesAndChars, DocGrid::char_space_for(size + 2.0, size));
+            pitch = d.last_section.grid_char_pitch(size).unwrap();
+        }
         d.last_section.doc_grid.as_mut().unwrap().kind = DocGridType::SnapToChars;
         if let Some(Block::Para(p)) = d.body.first_mut().map(std::sync::Arc::make_mut) {
             p.runs[0].props.size = Some(size * scale);
@@ -117,7 +125,8 @@ fn snap_to_chars_keeps_every_character_in_whole_cells() {
             let cells = c.adv / pitch;
             assert!((cells - cells.round()).abs() < 0.001 && cells >= 0.999, "cluster {k} at {} pt: {cells} cells", size * scale);
             if text[c.start..].starts_with(|ch: char| para::is_east_asian(ch)) {
-                assert!((cells - scale.round().max(1.0)).abs() < 0.001, "ideograph at {} pt takes {cells} cells", size * scale);
+                let want = (size * scale / pitch - 0.01).ceil();
+                assert!((cells - want).abs() < 0.001, "ideograph at {} pt takes {cells} cells, not {want}", size * scale);
             }
             let x = (line.xs[k] - line.xs[0]) / pitch;
             assert!((x - x.round()).abs() < 0.001, "cluster {k} starts {x} cells in");
