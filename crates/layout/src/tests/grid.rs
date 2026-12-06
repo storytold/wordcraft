@@ -100,6 +100,32 @@ fn east_asian_text_of_any_size_keeps_its_size_plus_the_grid_adjustment() {
 }
 
 #[test]
+fn snap_to_chars_keeps_every_character_in_whole_cells() {
+    // `snapToChars` exists to keep characters in whole cells: East Asian text takes as many cells
+    // as its size needs at the default size (rounded), Latin text as many as its advance fills,
+    // so in a mixed line every character starts on a cell boundary whatever its size.
+    for scale in [1.0, 1.375, 0.75, 2.0] {
+        let (mut d, size, pitch) = tight_grid("关于abc通知");
+        d.last_section.doc_grid.as_mut().unwrap().kind = DocGridType::SnapToChars;
+        if let Some(Block::Para(p)) = d.body.first_mut().map(std::sync::Arc::make_mut) {
+            p.runs[0].props.size = Some(size * scale);
+        }
+        let g = first_para(&lay(&d));
+        let line = &g.lines[0];
+        let text = "关于abc通知";
+        for (k, c) in g.clusters.iter().enumerate() {
+            let cells = c.adv / pitch;
+            assert!((cells - cells.round()).abs() < 0.001 && cells >= 0.999, "cluster {k} at {} pt: {cells} cells", size * scale);
+            if text[c.start..].starts_with(|ch: char| para::is_east_asian(ch)) {
+                assert!((cells - scale.round().max(1.0)).abs() < 0.001, "ideograph at {} pt takes {cells} cells", size * scale);
+            }
+            let x = (line.xs[k] - line.xs[0]) / pitch;
+            assert!((x - x.round()).abs() < 0.001, "cluster {k} starts {x} cells in");
+        }
+    }
+}
+
+#[test]
 fn character_indents_count_grid_cells() {
     // `w:firstLineChars="200"` on a character grid is two cells, not two font sizes: on a pitch
     // under the font size the first line must not lose a character to the indent.
@@ -245,6 +271,23 @@ fn character_grid_places_east_asian_text_on_the_pitch() {
         } else {
             // Latin text keeps its own advances.
             assert!((c.adv - p.clusters[k].adv).abs() < 0.01, "latin cluster {k}");
+        }
+    }
+}
+
+#[test]
+fn grid_advance_follows_character_scaling_and_spacing() {
+    // `w:w` scales the size the grid adjustment is added to, and `w:spacing` comes on top: a red
+    // header title at 90% must not take its full size per character and lose its last one.
+    for (scale, spacing) in [(50.0, 0.0), (90.0, 0.0), (200.0, 0.0), (100.0, 2.0), (90.0, 2.0)] {
+        let (mut d, size, pitch) = tight_grid("关于通知");
+        if let Some(Block::Para(p)) = d.body.first_mut().map(std::sync::Arc::make_mut) {
+            p.runs[0].props.scale = Some(scale);
+            p.runs[0].props.spacing = Some(spacing);
+        }
+        let want = size * scale / 100.0 + pitch - size + spacing;
+        for c in &first_para(&lay(&d)).clusters {
+            assert!((c.adv - want).abs() < 0.01, "advance {} at {scale}% with {spacing} pt spacing, want {want}", c.adv);
         }
     }
 }
