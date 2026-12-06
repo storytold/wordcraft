@@ -27,16 +27,23 @@ struct ElsewhereContext {
     blocks_before: Option<std::collections::BTreeMap<String, Fragment>>,
     default_language_before: Option<String>,
     pending_application_change_before: bool,
+    /// The tracked move the command would have dropped, put back when it fails.
+    move_before: Option<crate::cmd::moves::PendingMove>,
 }
 
 impl Session {
     fn leave_math_for_command(&mut self, id: &str) {
+        self.math_left = false;
         if self.math.is_some()
-            && (id.starts_with("text.") || id.starts_with("caret.") || id.starts_with("select.") || id.starts_with("edit.paste"))
+            && (id.starts_with("text.")
+                || id.starts_with("caret.")
+                || id.starts_with("select.")
+                || (id.starts_with("edit.paste") && id != "edit.pasteFormat"))
             && let Some(m) = self.math.take()
         {
             let off = m.at.off + wordcraft_doc::para::OBJ.len_utf8();
             self.sel = Selection::caret(Pos { off, ..m.at });
+            self.math_left = true;
         }
     }
 
@@ -56,7 +63,10 @@ impl Session {
     /// A navigated style change is for the Accept or Reject that follows: a command that edits
     /// or moves the selection forgets it.
     fn forget_review_style(&mut self, id: &str, mutates: bool) {
-        if (mutates && !matches!(id, "review.accept" | "review.reject")) || id.starts_with("caret.") || id.starts_with("select.") {
+        if (mutates && !matches!(id, "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"))
+            || id.starts_with("caret.")
+            || id.starts_with("select.")
+        {
             self.review_style = None;
         }
     }
@@ -73,6 +83,7 @@ impl Session {
         // Formatting Backspace carried over is for typing where the character was deleted: a
         // caret the front end moved itself (a click elsewhere) has left it behind (#6518).
         self.drop_stale_carried();
+        self.drop_stale_pronoun();
         let carried_before = self.pending_at.clone().map(|at| (self.pending.clone(), at));
         // The formatting waiting at the caret is not part of the document snapshot a failed
         // command is rolled back to: put it back here, so a refused edit (a Backspace into a
@@ -148,6 +159,8 @@ impl Session {
         // Commands may leave an equation (a whole-body replacement) even after they fail; put
         // the editing session back with the document.
         let math_before = spec.mutates.then(|| self.math.clone());
+        // A header or footer edit can take its saved body selection before the protection check.
+        let hf_return_before = spec.mutates.then(|| self.hf_return.clone()).flatten();
         let before_doc: Option<RunSnapshot> = if spec.mutates {
             Some((
                 self.doc.clone(),
@@ -211,7 +224,9 @@ impl Session {
         } else if spec.id.starts_with("caret.") {
             self.typing_open = false;
         }
-        // Only the paste right after a tracked cut makes it a move.
+        // Only the paste right after a tracked cut makes it a move. A command that fails
+        // changed nothing, so the move it would have dropped is put back (below).
+        let move_before = self.pending_move.clone();
         if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo")) && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteSpecial")
         {
             self.pending_move = None;
@@ -237,7 +252,7 @@ impl Session {
         };
         if self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark)) {
             return self.finish_elsewhere(
-                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before },
+                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before },
                 result,
             );
         }
@@ -291,6 +306,7 @@ impl Session {
                 if let Some((d, s, h, r, t, ev, c)) = before_doc {
                     self.doc = d;
                     self.sel = s;
+                    self.hf_return = hf_return_before;
                     self.history = h;
                     self.redo = r;
                     self.typing_open = t;
@@ -302,6 +318,9 @@ impl Session {
                         self.join_anchor = false;
                     }
                 }
+                // The command failed, so the tracked move it would have dropped is still there:
+                // the paste after it is a move, as it was before the command.
+                self.pending_move = move_before;
                 if let Some(dirty) = dirty_before {
                     self.dirty = dirty;
                 }
@@ -328,6 +347,7 @@ impl Session {
             self.pending_at = Some(self.sel.focus.clone());
         }
         self.drop_stale_carried();
+        self.drop_stale_pronoun();
     }
 
     fn finish_success(&mut self, context: SuccessContext<'_>) {
@@ -430,6 +450,10 @@ impl Session {
         }
         if sel_before.focus.story == StoryRef::Body && self.in_header_footer() {
             self.hf_return = Some(sel_before.clone());
+        } else if sel_before.focus.story != StoryRef::Body && !self.in_header_footer() {
+            // Back in the body: a header or footer entered next starts its own return position
+            // and section, so a stale one cannot steer its section commands.
+            self.hf_section = None;
         }
         // A selection command that moves the insertion point ends the typing group, like
         // caret movement: typing, Select, typing are two undo steps (#419).
@@ -453,6 +477,16 @@ impl Session {
                         | "shape.size"
                         | "shape.rotation"
                         | "picture.size"
+                        | "picture.reset"
+                        | "picture.corrections"
+                        | "picture.color"
+                        | "picture.iconColor"
+                        | "picture.effects"
+                        | "picture.transparency"
+                        | "picture.removeBackground"
+                        | "picture.compress"
+                        | "picture.style"
+                        | "picture.border"
                         | "arrange.rotate"
                         | "arrange.rotation"
                         | "shape.alignText"
@@ -480,7 +514,8 @@ impl Session {
     /// as it was (opening a document is no edit to undo there). Failed: the documents the command opened close again and the first document is
     /// active and as it was.
     fn finish_elsewhere(&mut self, context: ElsewhereContext, result: Result<Value, CmdError>) -> Result<Value, CmdError> {
-        let ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before } = context;
+        let ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before } =
+            context;
         // Another document is a state change the input method has to see, never an IME edit.
         self.ime_edit_outcome = ImeEditOutcome::default();
         match &result {
@@ -512,6 +547,9 @@ impl Session {
                         self.undo_evicted = ev;
                         self.column = c;
                     }
+                    // The command failed, so the tracked move it would have dropped is still
+                    // there: the paste after it is a move, as it was before the command.
+                    self.pending_move = move_before;
                 }
                 if let Some(b) = blocks_before {
                     self.building_blocks = b;

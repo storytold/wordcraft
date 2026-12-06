@@ -748,7 +748,7 @@ fn about_stays_at_the_bottom_of_a_side_menu_that_fits() {
 }
 
 /// The side menu is production's rail: 200 pt wide (five rail columns, `LeastWidth::SideMenu`), its page rows about
-/// 38 pt tall one after another. The footer's links are rows of the same place, so they read in the rail's white ink;
+/// 38 pt tall a tight gap apart. The footer's links are rows of the same place, so they read in the rail's white ink;
 /// production's were a little shorter (32 pt), which the side menu place has no row for.
 #[test]
 fn the_side_menu_rows_are_production_s_rail_rows() {
@@ -758,7 +758,9 @@ fn the_side_menu_rows_are_production_s_rail_rows() {
     // The least width holds in the row beside the page: before, the row gave the menu only its widest name (~123 pt).
     assert!((190.0..=260.0).contains(&info.width()), "the menu is production's 200 pt rail: {info:?}");
     assert!((34.0..=44.0).contains(&info.height()), "a page row is a rail row: {info:?}");
-    assert!((recover.min.y - info.max.y).abs() < 1.0, "the rows follow each other without a gap: {info:?} {recover:?}");
+    // v0.19.1's pitch was ~42 pt for 38 pt rows: the rows are a little apart, not touching and not far apart.
+    let gap = recover.min.y - info.max.y;
+    assert!((1.0..=8.0).contains(&gap), "the rows have a small gap between them: {info:?} {recover:?}");
     assert!(about.height() <= info.height() + 1.0, "the footer link is no taller than a page row: {info:?} {about:?}");
 }
 
@@ -938,4 +940,22 @@ fn clicking_beside_the_back_arrow_does_not_close_the_file_page() {
     h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
     h.run_steps(4);
     assert!(h.state().ui.backstage, "clicking beside the arrow leaves the File page open");
+}
+
+/// #7171: in a window too short for the settings column its scroll bar shows, and the buttons stop where the bar's lane
+/// starts instead of running under it. The column also ends short of the preview.
+#[test]
+fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    a.run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
+    let mut h = harness(a, egui::vec2(700.0, 500.0));
+    h.run_steps(6);
+    let column = h.query_all_by_label("Print").map(|n| n.rect()).max_by(|a, b| a.height().total_cmp(&b.height())).expect("the settings column");
+    let pane = h.query_all_by_label("Sheet 1 of 1").map(|n| n.rect()).max_by(|a, b| a.height().total_cmp(&b.height())).expect("the preview");
+    assert!(pane.min.x >= column.max.x + 8.0, "a gap between the column and the preview: {column:?} {pane:?}");
+    for name in ["Save these pages as PDF…", "PDF document (*.pdf)"] {
+        let button = h.get_by_label(name).rect();
+        assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
+    }
 }
