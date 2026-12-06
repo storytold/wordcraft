@@ -500,6 +500,35 @@ fn print_range_changes_start_at_the_first_planned_sheet() {
     }
 }
 
+#[test]
+fn toggling_reverse_print_order_with_the_keyboard_restarts_the_preview() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let doc = wordcraft_doc::Document::from_text("First\u{c}Second\u{c}Third");
+    let mut app = WordApp::new(Session::new(doc), Services::default());
+    app.ui.language = "en".into();
+    app.run("file.print", json!({})).unwrap();
+    app.run("ui.printPage", json!({"preview": 2})).unwrap();
+    let mut h = crate::harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    before_frames(&mut h, 4);
+    assert_eq!(page_of(h.state_mut())["preview"], 2);
+    h.get_by_role_and_label(Role::CheckBox, "Reverse page order").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    let state = page_of(h.state_mut());
+    assert_eq!(state["preview"], 0);
+    assert_eq!(state["reverseOrder"], true);
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Reverse page order").accesskit_node().toggled(), Some(Toggled::True));
+}
+
 /// Native N-up accepts comment balloons and custom ranges from preferences or an explicit markup override.
 #[test]
 fn native_imposed_print_accepts_comment_markup_and_explicit_overrides() {
