@@ -244,7 +244,9 @@ fn assert_authority_internal_invariants(prod: &str) {
             "{private_type} must remain private to package::authority"
         );
     }
-    for private_fn in ["fn part_bytes", "fn part_decoded", "fn part_decode_error", "fn complete_records_sorted", "fn raw_directory_view"] {
+    for private_fn in
+        ["fn part_bytes", "fn part_decoded", "fn part_decode_error", "fn complete_records_sorted", "fn raw_directory_view", "fn set_incomplete"]
+    {
         assert!(
             !prod.contains(&format!("pub {private_fn}"))
                 && !prod.contains(&format!("pub(crate) {private_fn}"))

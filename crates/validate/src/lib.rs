@@ -1011,13 +1011,16 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
     };
     let mut ctx = pkg.context(&mut acc);
     for check in OPC_CHECKS {
-        if let PreXmlCheckEntry::DynamicOpcCtx(f) = check
-            && let Ok(opc) = ctx.opc_scope()
-        {
-            let _ = f(&mut ctx, opc);
+        if let PreXmlCheckEntry::DynamicOpcCtx(f) = check {
+            let res = match ctx.opc_scope() {
+                Ok(opc) => f(&mut ctx, opc),
+                Err(withheld) => Err(withheld),
+            };
+            ctx.consume_result(res);
         }
     }
-    let _ = check_document_ctx(&mut ctx);
+    let res = check_document_ctx(&mut ctx);
+    ctx.consume_result(res);
     acc.finish()
 }
 
@@ -1025,18 +1028,24 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
 fn check_document_ctx(ctx: &mut CheckCtx<'_, '_>) -> CheckResult {
     let scope = ctx.transitional_scope()?;
     for entry in RAW_RECORD_AUDIT_CHECKS {
-        let _ = run_pre_xml_check(entry, ctx, scope);
+        let res = run_pre_xml_check(entry, ctx, scope);
+        ctx.consume_result(res);
     }
-    let _ = run_pre_xml_check(&PreXmlCheckEntry::DynamicCtx(check_content_types), ctx, scope);
+    let res = run_pre_xml_check(&PreXmlCheckEntry::DynamicCtx(check_content_types), ctx, scope);
+    ctx.consume_result(res);
     let xml = run_dynamic_xml_scan(check_xml, ctx, scope);
-    let _ = run_xml_check(&XmlCheckEntry::DynamicXmlCtx(check_rels), ctx, scope, &xml);
-    let _ = run_xml_check(&XmlCheckEntry::DynamicXmlCtx(check_content_part_types_ctx), ctx, scope, &xml);
+    let res = run_xml_check(&XmlCheckEntry::DynamicXmlCtx(check_rels), ctx, scope, &xml);
+    ctx.consume_result(res);
+    let res = run_xml_check(&XmlCheckEntry::DynamicXmlCtx(check_content_part_types_ctx), ctx, scope, &xml);
+    ctx.consume_result(res);
     if !ctx.roots_ambiguous() {
         for entry in STORY_CHECKS {
-            let _ = run_xml_check(entry, ctx, scope, &xml);
+            let res = run_xml_check(entry, ctx, scope, &xml);
+            ctx.consume_result(res);
         }
     }
-    let _ = run_xml_check(&XmlCheckEntry::DynamicXmlCtx(check_media), ctx, scope, &xml);
+    let res = run_xml_check(&XmlCheckEntry::DynamicXmlCtx(check_media), ctx, scope, &xml);
+    ctx.consume_result(res);
     Ok(())
 }
 
@@ -1585,15 +1594,13 @@ fn report_decode_error(story: StoryPartView<'_>, err: &DecodeError, sink: &mut F
     match err {
         DecodeError::Malformed(msg) => report_malformed_story(story, msg, sink),
         DecodeError::Unsupported(enc) => {
-            sink.note(format!("{} declares the unsupported encoding {enc}; its checks were skipped", story.name));
-            sink.set_incomplete();
+            sink.note_incomplete(format!("{} declares the unsupported encoding {enc}; its checks were skipped", story.name));
         }
         DecodeError::IncompleteDeclaration => {
-            sink.note(format!(
+            sink.note_incomplete(format!(
                 "{} begins an XML declaration that does not terminate within the scan bound; its encoding could not be decided, so its checks were skipped",
                 story.name
             ));
-            sink.set_incomplete();
         }
     }
 }
@@ -1621,10 +1628,9 @@ fn check_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> XmlScan {
     report_unknown_story_reachability(ctx, ct);
     let graph = ctx.build_part_graph();
     if graph.budget_exhausted() {
-        ctx.note(
+        ctx.note_incomplete(
             "the owner graph exceeded its traversal budget; established memberships were retained and unreached memberships remain unknown".into(),
         );
-        ctx.set_incomplete();
     }
     let all_rels = ctx.all_rels_legacy();
     let mut parts = std::collections::BTreeMap::new();
@@ -1732,11 +1738,10 @@ fn check_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> XmlScan {
         );
         if scanned.content_part_exemptions_capped || (scanned.ink_content_part_capped && ink_targets) || exemptions_capped {
             content_part_incomplete_owners.insert(story.name.to_string());
-            sink.note(format!(
+            sink.note_incomplete(format!(
                 "the fact budget stopped collection of contentPart pairing exemptions in {}; its customXml pairing was not checked",
                 story.name
             ));
-            sink.set_incomplete();
         }
         if !scanned.syntax_complete || scanned.fact_capped || scanned.refs_capped || scanned.content_part_unresolved {
             content_part_incomplete_owners.insert(story.name.to_string());
@@ -1760,13 +1765,14 @@ fn check_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> XmlScan {
     let limits = ctx.limits();
     if pooled_capped {
         let part = facts_pooled_part.as_deref().unwrap_or("an unknown part");
-        ctx.note(format!("the pooled story facts exceeded {} entries at {part}; later facts were not recorded", limits.facts));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("the pooled story facts exceeded {} entries at {part}; later facts were not recorded", limits.facts));
     }
     if refs_pooled_capped {
         let part = refs_pooled_part.as_deref().unwrap_or("an unknown part");
-        ctx.note(format!("the package's relationship references exceeded {} entries at {part}; later ones were not recorded", limits.facts));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!(
+            "the package's relationship references exceeded {} entries at {part}; later ones were not recorded",
+            limits.facts
+        ));
     }
     let compat = if compat_on {
         Compat::On
@@ -1776,10 +1782,9 @@ fn check_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> XmlScan {
         Compat::Off
     };
     if content_part_capped_any {
-        ctx.note(
+        ctx.note_incomplete(
             "the fact budget stopped collection of some w:contentPart references, so CONTENTPART-TYPE did not check every reference, and CT-MISMATCH's customXml pairing was not applied to owners whose collection stopped".to_string(),
         );
-        ctx.set_incomplete();
     }
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, limits.facts);
     store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
@@ -2109,11 +2114,10 @@ fn check_note_pr(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &Xml
             )
         };
         if !(forward_ok[0] && forward_ok[1]) || reverse_ok.contains(&false) {
-            ctx.note(format!(
+            ctx.note_incomplete(format!(
                 "the footnotePr/endnotePr listings for {} could not be fully joined (ownership, declarations, or source facts were not fully examined)",
                 owner.root().unwrap_or("the package")
             ));
-            ctx.set_incomplete();
         }
         let selected_names = owner.root().is_some().then_some([
             selected[0].as_ref().ok().and_then(|o| o.map(|p| ctx.part_name(p))),
@@ -2127,8 +2131,7 @@ fn check_note_pr(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &Xml
         && (special_notes.iter().any(|(part, ..)| part_owners(owner_map, part).is_empty())
             || note_listings.0.iter().chain(&note_listings.1).any(|(_, part)| part_owners(owner_map, part).is_empty()))
     {
-        ctx.note("the footnotePr/endnotePr join skipped facts whose document ownership could not be established".to_string());
-        ctx.set_incomplete();
+        ctx.note_incomplete("the footnotePr/endnotePr join skipped facts whose document ownership could not be established".to_string());
     }
     Ok(())
 }
@@ -2351,8 +2354,7 @@ fn report_unknown_story_reachability(ctx: &mut CheckCtx<'_, '_>, ct: ContentType
     for part in ctx.file_parts() {
         let name = ctx.part_name(part);
         if !ctx.is_reachable(name) && content_type_role(ct.lookup_part(part)).is_some() {
-            ctx.note(format!("story reachability for {name} is unknown; story-scoped checks were not performed for this part"));
-            ctx.set_incomplete();
+            ctx.note_incomplete(format!("story reachability for {name} is unknown; story-scoped checks were not performed for this part"));
         }
     }
 }
@@ -2774,8 +2776,7 @@ fn check_typed_content(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml
                 if consumed.is_none() {
                     if skipped_consumption.insert(rp_key.clone()) {
                         let source = rels_owner_name(&rp.name).unwrap_or_else(|| rp.name.clone());
-                        ctx.note(format!("{source} was not fully examined as XML; contentPart pairing absence was not checked"));
-                        ctx.set_incomplete();
+                        ctx.note_incomplete(format!("{source} was not fully examined as XML; contentPart pairing absence was not checked"));
                     }
                     continue;
                 }
@@ -2835,8 +2836,7 @@ fn check_story_counts(xml: PureXmlIr<'_>, sink: &mut FindingSink<'_>) {
     sink.ran("MOVE-RANGE-COUNT");
     match compat {
         Compat::Unknown => {
-            sink.note("a settings part could not be read, so the Word 97-2003 compatibility limits on bookmarks, range permissions, and move ranges could not be applied".to_string());
-            sink.set_incomplete();
+            sink.note_incomplete("a settings part could not be read, so the Word 97-2003 compatibility limits on bookmarks, range permissions, and move ranges could not be applied".to_string());
         }
         Compat::On => {
             if facts.bookmark_starts > 16_380 {
@@ -3370,22 +3370,19 @@ fn check_style_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
         let name = style_part.name;
         present = true;
         if !xml_source_complete(ctx, xml, style_part.part) {
-            ctx.note(format!("{name} was not fully examined; style-reference absence was not checked"));
-            ctx.set_incomplete();
+            ctx.note_incomplete(format!("{name} was not fully examined; style-reference absence was not checked"));
             per_owner.push(None);
             continue;
         }
         let mut guard = scan::ParseGuard::new(ctx.limits().events, ctx.limits().depth).watching(&["style"]);
         let parsed = style_part.decoded.map(|text| scan::parse_style_ids(text, cap, &mut guard));
         if !guard.exhausted() && guard.unresolved() {
-            ctx.note(format!("{name} has a style definition whose namespace is not resolved; style-reference absence was not checked"));
-            ctx.set_incomplete();
+            ctx.note_incomplete(format!("{name} has a style definition whose namespace is not resolved; style-reference absence was not checked"));
             per_owner.push(None);
             continue;
         }
         if guard.exhausted() {
-            ctx.note(format!("{name} exceeded the XML {} budget; style definitions were not checked", guard.budget()));
-            ctx.set_incomplete();
+            ctx.note_incomplete(format!("{name} exceeded the XML {} budget; style definitions were not checked", guard.budget()));
             per_owner.push(None);
             continue;
         }
@@ -3413,8 +3410,7 @@ fn check_style_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
         }
     }
     if capped {
-        ctx.note(format!("a styles part exceeded the {cap}-entry budget; later style ids were not recorded"));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("a styles part exceeded the {cap}-entry budget; later style ids were not recorded"));
     }
     if !present {
         if !selection_ambiguous && !facts.style_refs.prefix().is_empty() {
@@ -3458,11 +3454,14 @@ fn check_vocabulary(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> Che
 
     let owners = ctx.owner_scopes();
     for owner in &owners {
-        let _ = run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::OwnerStyles(owner.root()), check_styles_vocabulary), ctx, scope);
-        let _ = run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::OwnerFontTable(owner.root()), check_font_table_vocabulary), ctx, scope);
+        let res = run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::OwnerStyles(owner.root()), check_styles_vocabulary), ctx, scope);
+        ctx.consume_result(res);
+        let res = run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::OwnerFontTable(owner.root()), check_font_table_vocabulary), ctx, scope);
+        ctx.consume_result(res);
     }
-    let custom_properties_checked =
-        run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::CustomProperties, check_custom_props_vocabulary), ctx, scope).is_ok();
+    let custom_properties_res =
+        run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::CustomProperties, check_custom_props_vocabulary), ctx, scope);
+    let custom_properties_checked = ctx.consume_result(custom_properties_res);
     ctx.ran("STYLE-DUP-ID");
     ctx.ran("STYLE-DUP-NAME");
     ctx.ran("STYLE-RESERVED-NAME");
@@ -3491,18 +3490,15 @@ fn check_styles_vocabulary(entry: ResolvedTextPart<'_>, cap: usize, sink: &mut F
     let mut guard = scan::ParseGuard::new(sink.limits().events, sink.limits().depth);
     let parsed = entry.decoded.map(|text| scan::parse_style_defs(text, cap, &mut guard));
     if guard.exhausted() {
-        sink.note(format!("{part} exceeded the XML {} budget; style vocabulary was not checked", guard.budget()));
-        sink.set_incomplete();
+        sink.note_incomplete(format!("{part} exceeded the XML {} budget; style vocabulary was not checked", guard.budget()));
         return;
     }
     let Some(Some((defs, capped, total))) = parsed else {
-        sink.note(format!("{part} is present but does not parse; style vocabulary was not checked"));
-        sink.set_incomplete();
+        sink.note_incomplete(format!("{part} is present but does not parse; style vocabulary was not checked"));
         return;
     };
     if capped {
-        sink.note(format!("{part} exceeded the {cap}-entry budget; later style definitions were not recorded"));
-        sink.set_incomplete();
+        sink.note_incomplete(format!("{part} exceeded the {cap}-entry budget; later style definitions were not recorded"));
     }
     if total > 4079 {
         sink.add(
@@ -3610,18 +3606,15 @@ fn check_name_dups(entry: ResolvedTextPart<'_>, cap: usize, sink: &mut FindingSi
         .decoded
         .map(|text| if fonts { scan::parse_font_names(text, cap, &mut guard) } else { scan::parse_custom_prop_names(text, cap, &mut guard) });
     if guard.exhausted() {
-        sink.note(format!("{part} exceeded the XML {} budget; {rule} was not checked", guard.budget()));
-        sink.set_incomplete();
+        sink.note_incomplete(format!("{part} exceeded the XML {} budget; {rule} was not checked", guard.budget()));
         return;
     }
     let Some(Some((names, capped))) = parsed else {
-        sink.note(format!("{part} is present but does not parse; {rule} was not checked"));
-        sink.set_incomplete();
+        sink.note_incomplete(format!("{part} is present but does not parse; {rule} was not checked"));
         return;
     };
     if capped {
-        sink.note(format!("{part} exceeded the {cap}-entry budget; later names were not recorded"));
-        sink.set_incomplete();
+        sink.note_incomplete(format!("{part} exceeded the {cap}-entry budget; later names were not recorded"));
     }
     let mut groups = HashMap::new();
     let mut duplicates = Vec::new();
@@ -3741,8 +3734,7 @@ fn process_numbering_part(
 
     let part_name = view.name;
     if !xml_source_complete(ctx, xml, view.part) {
-        ctx.note(format!("{name} was not fully examined; list numbering absence was not checked"));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("{name} was not fully examined; list numbering absence was not checked"));
         return None;
     }
     let Some(text) = view.decoded else {
@@ -3752,13 +3744,11 @@ fn process_numbering_part(
     let mut guard = scan::ParseGuard::new(ctx.limits().events, ctx.limits().depth).watching(&["num", "abstractNum", "abstractNumId"]);
     let defs = scan::parse_numbering(text, cap, &mut guard);
     if !guard.exhausted() && guard.unresolved() {
-        ctx.note(format!("{name} has a numbering definition whose namespace is not resolved; list numbering absence was not checked"));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("{name} has a numbering definition whose namespace is not resolved; list numbering absence was not checked"));
         return None;
     }
     if guard.exhausted() {
-        ctx.note(format!("{name} exceeded the XML {} budget; list numbering references were not checked", guard.budget()));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("{name} exceeded the XML {} budget; list numbering references were not checked", guard.budget()));
         return None;
     }
     let Some(defs) = defs else {
@@ -3766,8 +3756,7 @@ fn process_numbering_part(
         return None;
     };
     if defs.capped {
-        ctx.note(format!("{name} exceeded the {cap}-entry budget; numbering definition absence was not checked"));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("{name} exceeded the {cap}-entry budget; numbering definition absence was not checked"));
     }
     report_dups_values(&mut ctx.sink(), &defs.num_ids, part_name, "w:num numId");
     report_dups_values(&mut ctx.sink(), &defs.abstract_ids, part_name, "w:abstractNum abstractNumId");
@@ -3822,8 +3811,7 @@ fn report_style_num_refs(
     let mut guard = scan::ParseGuard::new(ctx.limits().events, ctx.limits().depth);
     let parsed = scan::parse_style_num_ids(text, cap, &mut guard);
     if guard.exhausted() {
-        ctx.note(format!("{styles_name} exceeded the XML {} budget; style numbering references were not checked", guard.budget()));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("{styles_name} exceeded the XML {} budget; style numbering references were not checked", guard.budget()));
         return;
     }
     let Some((vals, capped)) = parsed else {
@@ -3831,8 +3819,7 @@ fn report_style_num_refs(
         return;
     };
     if capped {
-        ctx.note(format!("{styles_name} exceeded the {cap}-entry budget; later numbering references were not recorded"));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("{styles_name} exceeded the {cap}-entry budget; later numbering references were not recorded"));
     }
     for val in &vals {
         if val.is_zero() {
@@ -3970,11 +3957,10 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
             }
         }
         if !comments_complete {
-            ctx.note(format!(
+            ctx.note_incomplete(format!(
                 "comment-threading paragraphs for {} could not be fully checked (comments ownership or source facts were not fully examined)",
                 owner.root().unwrap_or("the package")
             ));
-            ctx.set_incomplete();
         }
         // Paragraphs come from the owner's selected comments target. A shared target is checked
         // independently in every owner that selects it; unrelated discovery cannot add sources.
@@ -4065,8 +4051,7 @@ fn read_comments_ext(ctx: &mut CheckCtx<'_, '_>, view: ResolvedTextPart<'_>, xml
 
     let name = view.name;
     if !xml_source_complete(ctx, xml, view.part) {
-        ctx.note(format!("{name} was not fully examined; commentEx definition absence was not checked"));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("{name} was not fully examined; commentEx definition absence was not checked"));
         return None;
     }
     let Some(text) = view.decoded else {
@@ -4076,8 +4061,7 @@ fn read_comments_ext(ctx: &mut CheckCtx<'_, '_>, view: ResolvedTextPart<'_>, xml
     let mut guard = scan::ParseGuard::new(ctx.limits().events, ctx.limits().depth);
     let ext = scan::parse_comments_extended(text, cap, &mut guard);
     if guard.exhausted() {
-        ctx.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
         return None;
     }
     let Some(ext) = ext else {
@@ -4085,10 +4069,9 @@ fn read_comments_ext(ctx: &mut CheckCtx<'_, '_>, view: ResolvedTextPart<'_>, xml
         return None;
     };
     if ext.capped {
-        ctx.note(format!(
+        ctx.note_incomplete(format!(
             "{name} exceeded the {cap}-entry budget; later commentEx entries were not recorded and commentEx definition absence was not checked"
         ));
-        ctx.set_incomplete();
     }
     Some(ext)
 }
@@ -4107,24 +4090,21 @@ fn read_comments_ids(ctx: &mut CheckCtx<'_, '_>, view: ResolvedTextPart<'_>, xml
 
     let name = view.name;
     if !xml_source_complete(ctx, xml, view.part) {
-        ctx.note(format!("{name} was not fully examined; commentsIds definition absence was not checked"));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("{name} was not fully examined; commentsIds definition absence was not checked"));
         return None;
     }
     let text = view.decoded?;
     let mut guard = scan::ParseGuard::new(ctx.limits().events, ctx.limits().depth);
     let parsed = scan::parse_comments_ids(text, cap, &mut guard);
     if guard.exhausted() {
-        ctx.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
-        ctx.set_incomplete();
+        ctx.note_incomplete(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
         return None;
     }
     let (ids, capped) = parsed?;
     if capped {
-        ctx.note(format!(
+        ctx.note_incomplete(format!(
             "{name} exceeded the {cap}-entry budget; later paraIds were not recorded and commentsIds definition absence was not checked"
         ));
-        ctx.set_incomplete();
     }
     Some((name.to_string(), ids, !capped))
 }
@@ -4165,8 +4145,7 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
         .file_parts()
         .any(|part| ct_view.lookup_part(part) == Some(package::CUSTOM_XML_PROPS_CONTENT_TYPE) && owner_map.unknown(ctx.part_name(part)))
     {
-        ctx.note("custom XML ownership could not be established; custom XML schema references were not checked".to_string());
-        ctx.set_incomplete();
+        ctx.note_incomplete("custom XML ownership could not be established; custom XML schema references were not checked".to_string());
     }
     for (i, owner) in owners.iter().enumerate() {
         let i = OwnerId(i);
@@ -4190,9 +4169,10 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
                     Some(o) => rels_part_name(o),
                     None => "[Content_Types].xml".to_string(),
                 };
-                ctx.note(format!("{source} could not be read; custom XML schema references were not checked"));
+                ctx.note_incomplete(format!("{source} could not be read; custom XML schema references were not checked"));
+            } else {
+                ctx.mark_incomplete_for_seal_loss(owner.root());
             }
-            ctx.set_incomplete();
             per_owner.push(None);
             continue;
         }
@@ -4212,30 +4192,28 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
         };
         let name = settings_view.name;
         if !xml_source_complete(ctx, xml, settings_view.part) {
-            ctx.note(format!("{name} was not fully examined; custom XML schema references were not checked"));
-            ctx.set_incomplete();
+            ctx.note_incomplete(format!("{name} was not fully examined; custom XML schema references were not checked"));
             per_owner.push(None);
             continue;
         }
         let Some(text) = settings_view.decoded else {
-            ctx.note(format!("{name} could not be read; custom XML schema references were not checked"));
-            ctx.set_incomplete();
+            ctx.note_incomplete(format!("{name} could not be read; custom XML schema references were not checked"));
             per_owner.push(None);
             continue;
         };
         let mut guard = scan::ParseGuard::new(ctx.limits().events, ctx.limits().depth).watching(&["attachedSchema"]);
         let parsed = scan::parse_attached_schemas(text, cap, &mut guard);
         if parsed.is_some() && !guard.exhausted() && guard.unresolved() {
-            ctx.note(format!("{name} has an attached-schema element whose namespace is not resolved; attached-schema absence was not checked"));
-            ctx.set_incomplete();
+            ctx.note_incomplete(format!(
+                "{name} has an attached-schema element whose namespace is not resolved; attached-schema absence was not checked"
+            ));
             per_owner.push(None);
             continue;
         }
         match parsed {
             Some((vals, capped)) if !guard.exhausted() => {
                 if capped {
-                    ctx.note(format!("{name} exceeded the {cap}-entry budget; attached-schema absence was not checked"));
-                    ctx.set_incomplete();
+                    ctx.note_incomplete(format!("{name} exceeded the {cap}-entry budget; attached-schema absence was not checked"));
                 }
                 per_owner.push(
                     Observed::with_status(
@@ -4247,12 +4225,11 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
             }
             result => {
                 if guard.exhausted() {
-                    ctx.note(format!("{name} exceeded the XML {} budget; custom XML schema references were not checked", guard.budget()));
+                    ctx.note_incomplete(format!("{name} exceeded the XML {} budget; custom XML schema references were not checked", guard.budget()));
                 } else {
                     debug_assert!(result.is_none());
-                    ctx.note(format!("{name} does not parse; custom XML schema references were not checked"));
+                    ctx.note_incomplete(format!("{name} does not parse; custom XML schema references were not checked"));
                 }
-                ctx.set_incomplete();
                 per_owner.push(None);
             }
         }
@@ -4267,13 +4244,11 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
         let mut guard = scan::ParseGuard::new(ctx.limits().events, ctx.limits().depth);
         let (uris, capped) = scan::parse_custom_xml_schemas(text, cap, &mut guard);
         if guard.exhausted() {
-            ctx.note(format!("{name} exceeded the XML {} budget; custom XML schema references were not checked", guard.budget()));
-            ctx.set_incomplete();
+            ctx.note_incomplete(format!("{name} exceeded the XML {} budget; custom XML schema references were not checked", guard.budget()));
             continue;
         }
         if capped {
-            ctx.note(format!("{name} exceeded the {cap}-entry budget; later schema references were not recorded"));
-            ctx.set_incomplete();
+            ctx.note_incomplete(format!("{name} exceeded the {cap}-entry budget; later schema references were not recorded"));
         }
         for uri in uris {
             // Unknown package identity still prevents proving that a schema is unattached.
@@ -4480,38 +4455,34 @@ fn check_media(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlSc
         }
     }
     if let Some((part, reason)) = decode_limited_at {
-        ctx.note(format!(
+        ctx.note_incomplete(format!(
             "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
         ));
-        ctx.set_incomplete();
     }
     if !tiff_decode_limited.is_empty() {
         tiff_decode_limited.sort();
         for (part, reason) in tiff_decode_limited {
-            ctx.note(format!(
+            ctx.note_incomplete(format!(
                 "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
             ));
         }
-        ctx.set_incomplete();
     }
     if !tiff_directory_incomplete.is_empty() {
         tiff_directory_incomplete.sort_unstable();
         // Only a malformed or cyclic graph reaches here: a bound without an established defect is a lost assessment above.
         for part in tiff_directory_incomplete {
-            ctx.note(format!(
+            ctx.note_incomplete(format!(
                 "MEDIA-MAGIC: TIFF directory assessment stopped at {part} because its directories are malformed or cyclic; affected signature mismatches kept their Error grade"
             ));
         }
-        ctx.set_incomplete();
     }
     if !tiff_directory_bound.is_empty() {
         tiff_directory_bound.sort();
         for (part, reason) in tiff_directory_bound {
-            ctx.note(format!(
+            ctx.note_incomplete(format!(
                 "MEDIA-MAGIC: TIFF directory traversal at {part} also reached a validator bound ({reason}); unexplored branches were not examined"
             ));
         }
-        ctx.set_incomplete();
     }
     for (name, kind) in warnings {
         ctx.add_graded(

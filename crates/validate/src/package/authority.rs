@@ -120,10 +120,11 @@ impl<'pkg> Iterator for PartIter<'pkg> {
     }
 }
 
-/// Private-field withholding token. Checks cannot construct `Withheld` without going through
-/// `CheckCtx`, which atomically records its coverage note and marks the run incomplete.
+/// Private-field withholding token bound to the [`CheckCtx`] that issued it.
+/// Checks cannot construct `Withheld` without going through `CheckCtx::issue_withheld`, which
+/// atomically records its coverage note and marks that context's run incomplete.
 #[must_use]
-pub(crate) struct Withheld(());
+pub(crate) struct Withheld(ContextId);
 
 /// Result of a check that may withhold on unresolved or out-of-scope package inputs.
 pub(crate) type CheckResult = Result<(), Withheld>;
@@ -862,7 +863,15 @@ impl<'acc> FindingSink<'acc> {
         self.acc.note(message);
     }
 
-    pub(crate) fn set_incomplete(&mut self) {
+    /// Atomically record an explanatory coverage note and mark the run incomplete.
+    pub(crate) fn note_incomplete(&mut self, message: String) {
+        self.acc.note(message);
+        self.acc.set_incomplete();
+    }
+
+    /// Private seal-stage marker for authority-internal directory handling where the seal note
+    /// was already recorded in `reader_checked_directory`.
+    fn mark_seal_incomplete(&mut self) {
         self.acc.set_incomplete();
     }
 
@@ -1025,13 +1034,36 @@ pub(crate) struct CheckCtx<'pkg, 'acc> {
 impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     /// Internal choke point: the ONLY constructor of [`Withheld`] in the entire crate.
     /// Atomically guarantees the coverage note exists in `acc` and the run is marked incomplete
-    /// before returning [`Withheld`].
+    /// before returning a [`Withheld`] bound to this context's identity.
     fn issue_withheld(&mut self, message: String, deduplicate: bool) -> Withheld {
         if !deduplicate || !self.acc.has_coverage_note(&message) {
             self.acc.note(message);
         }
         self.acc.set_incomplete();
-        Withheld(())
+        Withheld(self.id)
+    }
+
+    /// Verify a [`Withheld`] token was issued by this context. If a check returns a token from
+    /// a different `CheckCtx`, this context's accumulator has not recorded the explanation; record
+    /// a coverage note and mark this context incomplete so work is never silently skipped.
+    pub(crate) fn verify_withheld(&mut self, token: Withheld) {
+        if token.0 != self.id {
+            self.note_incomplete(
+                "a check returned a withholding token from a different validation context; dependent checks were skipped".to_string(),
+            );
+        }
+    }
+
+    /// Consume a [`CheckResult`] returned by a check invoked against this context, verifying any
+    /// [`Withheld`] token against this context's identity. Returns `true` on `Ok(())`.
+    pub(crate) fn consume_result(&mut self, result: CheckResult) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(withheld) => {
+                self.verify_withheld(withheld);
+                false
+            }
+        }
     }
 
     /// Record the coverage note for `reason`, mark incomplete, and return [`Withheld`].
@@ -1492,8 +1524,18 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         self.acc.note(message);
     }
 
-    pub(crate) fn set_incomplete(&mut self) {
+    /// Atomically record an explanatory coverage note and mark the run incomplete.
+    pub(crate) fn note_incomplete(&mut self, message: String) {
+        self.acc.note(message);
         self.acc.set_incomplete();
+    }
+
+    /// Mark the run incomplete solely when seal-time package/manifest/relationship discovery loss
+    /// was already established for `owner` (which guaranteed a seal-level coverage note in `seal()`).
+    pub(crate) fn mark_incomplete_for_seal_loss(&mut self, owner: Option<&str>) {
+        if self.pkg.discovery_unavailable(owner) {
+            self.acc.set_incomplete();
+        }
     }
 
     pub(crate) fn absence_suppressed(&self, rule: &str, severity: Severity) -> bool {
@@ -2049,7 +2091,7 @@ fn check_duplicate_entries(dir: Option<RawDirectoryView<'_>>, sink: &mut Finding
     }
 
     let Some(dir) = dir else {
-        sink.set_incomplete();
+        sink.mark_seal_incomplete();
         return (HashSet::new(), false);
     };
     sink.ran("PKG-DUP-ENTRY");
@@ -2068,18 +2110,16 @@ fn check_duplicate_entries(dir: Option<RawDirectoryView<'_>>, sink: &mut Finding
     }
     let unexplained = directory_residual(dir.total(), dir.unique_count(), excess, dir.truncated()).is_some_and(|n| n != 0);
     if unexplained {
-        sink.note(
+        sink.note_incomplete(
             "the zip directory record count disagrees with the reader after decoded duplicates; unaccounted records were not examined".to_string(),
         );
-        sink.set_incomplete();
     }
     if dir.truncated() {
-        sink.note(format!(
+        sink.note_incomplete(format!(
             "the zip central directory holds {} records, more than the {} examined; duplicate entry checking stopped early and later names were not checked",
             dir.total(),
             sink.limits().entries
         ));
-        sink.set_incomplete();
     }
     (collapsed_names, unexplained)
 }
@@ -3072,5 +3112,62 @@ mod tests {
         }
         let report_a2 = acc_a2.finish();
         assert_eq!(report_a2.verdict, crate::Verdict::Incomplete);
+    }
+
+    #[test]
+    fn withheld_from_other_context_marks_current_context_incomplete() {
+        // Build a Strict package so ctx_a legitimately issues a Withheld token.
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        )
+        .unwrap();
+        w.start_file("_rels/.rels", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        )
+        .unwrap();
+        w.start_file("word/document.xml", opts).unwrap();
+        std::io::Write::write_all(&mut w, br#"<w:document xmlns:w="http://purl.oclc.org/wordprocessingml/main"/>"#).unwrap();
+        let strict_bytes = w.finish().unwrap().into_inner();
+        let strict_pkg = SealedPackage::open_and_seal(&strict_bytes, &mut Acc::with_limits(Limits::default())).unwrap();
+
+        let mut acc_a = Acc::with_limits(Limits::default());
+        let foreign_withheld = {
+            let mut ctx_a = strict_pkg.context(&mut acc_a);
+            ctx_a.transitional_scope().err().expect("Strict entry point must issue Withheld")
+        };
+
+        let trans_bytes = build_minimal_transitional_zip(&[]);
+        let trans_pkg = SealedPackage::open_and_seal(&trans_bytes, &mut Acc::with_limits(Limits::default())).unwrap();
+        let mut acc_b = Acc::with_limits(Limits::default());
+        {
+            let mut ctx_b = trans_pkg.context(&mut acc_b);
+            assert!(!ctx_b.consume_result(Err(foreign_withheld)));
+        }
+        let report_b = acc_b.finish();
+        assert_eq!(report_b.verdict, crate::Verdict::Incomplete);
+        assert!(
+            report_b.coverage_notes.iter().any(|n| n.contains("different validation context")),
+            "consuming foreign Withheld must record an explanation in the current report: {:?}",
+            report_b.coverage_notes
+        );
+    }
+
+    #[test]
+    fn mark_incomplete_for_seal_loss_is_noop_when_discovery_complete() {
+        let bytes = build_minimal_transitional_zip(&[]);
+        let pkg = SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default())).unwrap();
+        let mut acc = Acc::with_limits(Limits::default());
+        {
+            let mut ctx = pkg.context(&mut acc);
+            ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
+            ctx.mark_incomplete_for_seal_loss(None);
+        }
+        assert_eq!(acc.finish().verdict, crate::Verdict::Pass);
     }
 }
