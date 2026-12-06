@@ -334,18 +334,30 @@ mod tests {
             }
             let mut shapes = Vec::new();
             sheet_shapes(&h.output().shapes, &mut shapes);
-            let (outline_idx, outline, clip) = shapes
+            let gap = 1.0 / h.ctx.pixels_per_point();
+            let (picture_idx, picture_bounds, picture_clip) = shapes
                 .iter()
                 .enumerate()
-                .find_map(|(i, &(shape, clip))| match shape {
-                    egui::Shape::Rect(rect)
-                        if rect.stroke_kind == StrokeKind::Outside && rect.fill == Color32::TRANSPARENT && rect.stroke.width > 0.0 =>
-                    {
-                        Some((i, rect, clip))
+                .filter_map(|(i, &(shape, clip))| match shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => Some((i, mesh.calc_bounds(), clip)),
+                    _ => None,
+                })
+                .max_by(|(_, a, _), (_, b, _)| a.area().total_cmp(&b.area()))
+                .expect("the actual preview draws the page texture");
+            let (outline_idx, outline, clip) = shapes[picture_idx + 1..]
+                .iter()
+                .enumerate()
+                .find_map(|(offset, &(shape, clip))| match shape {
+                    egui::Shape::Rect(rect) if clip == picture_clip && rect.stroke.width > 0.0 => {
+                        let picture = rect.rect.shrink(gap);
+                        let visible = if fits { picture } else { picture.intersect(clip) };
+                        let surrounds_picture = (picture_bounds.center() - visible.center()).length() < 2.0
+                            && (picture_bounds.size() - visible.size()).abs().max_elem() < 4.0;
+                        surrounds_picture.then_some((picture_idx + 1 + offset, rect, clip))
                     }
                     _ => None,
                 })
-                .expect("the actual preview emits its outline");
+                .expect("the actual preview emits its outline around the page texture");
             assert_eq!(outline.stroke_kind, StrokeKind::Outside);
             assert_eq!(outline.fill, Color32::TRANSPARENT);
             let bg = shapes[..outline_idx]
@@ -358,16 +370,7 @@ mod tests {
                 .unwrap_or_else(|| h.ctx.style_of(h.ctx.theme()).visuals.panel_fill);
             let contrast = contrast_ratio(outline.stroke.color, bg);
             assert!(contrast >= 3.0, "rendered sheet edge contrast against {bg:?} ({contrast:.2}:1) is below 3:1");
-            let picture = outline.rect.shrink(1.0 / h.ctx.pixels_per_point());
-            let visible = if fits { picture } else { picture.intersect(clip) };
-            let draws_picture = shapes.iter().any(|&(shape, _)| match shape {
-                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
-                    let bounds = mesh.calc_bounds();
-                    (bounds.center() - visible.center()).length() < 2.0 && (bounds.size() - visible.size()).abs().max_elem() < 4.0
-                }
-                _ => false,
-            });
-            assert!(draws_picture, "the outline follows the page texture at zoom factor {factor}");
+            let picture = outline.rect.shrink(gap);
             if fits {
                 assert!(clip.contains_rect(outline.rect.expand(outline.stroke.width)), "all four outline sides fit");
             } else {
