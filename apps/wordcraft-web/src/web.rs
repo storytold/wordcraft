@@ -357,28 +357,48 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
                 break;
             }
             let font_data = font_list.get(i);
-            let Ok(blob_fn) = js_sys::Reflect::get(&font_data, &wasm_bindgen::JsValue::from_str("blob")) else {
-                continue;
+            let blob_fn = match js_sys::Reflect::get(&font_data, &wasm_bindgen::JsValue::from_str("blob")) {
+                Ok(f) => f,
+                Err(e) => {
+                    log::debug!("local font {i}: no blob accessor: {e:?}");
+                    continue;
+                }
             };
             if !blob_fn.is_function() {
                 continue;
             }
-            let Ok(blob_val) = js_sys::Function::from(blob_fn).call0(&font_data) else {
-                continue;
+            let blob_val = match js_sys::Function::from(blob_fn).call0(&font_data) {
+                Ok(v) => v,
+                Err(e) => {
+                    log::debug!("local font {i}: blob() failed: {e:?}");
+                    continue;
+                }
             };
-            let Ok(blob_js) = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(blob_val)).await else {
-                continue;
+            let blob_js = match wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(blob_val)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    log::debug!("local font {i}: blob promise rejected: {e:?}");
+                    continue;
+                }
             };
-            let Ok(blob) = blob_js.dyn_into::<web_sys::Blob>() else {
-                continue;
+            let blob = match blob_js.dyn_into::<web_sys::Blob>() {
+                Ok(b) => b,
+                Err(e) => {
+                    log::debug!("local font {i}: blob() did not return a Blob: {e:?}");
+                    continue;
+                }
             };
             // Skip a face too big on its own or for what is left of the budget, before reading it.
             let size = blob.size().clamp(0.0, usize::MAX as f64) as usize;
             if size > wordcraft_fonts::MAX_FONT_FILE_BYTES || total_bytes.saturating_add(size) > MAX_SYSTEM_FONT_BYTES {
                 continue;
             }
-            let Ok(array_buffer) = wasm_bindgen_futures::JsFuture::from(blob.array_buffer()).await else {
-                continue;
+            let array_buffer = match wasm_bindgen_futures::JsFuture::from(blob.array_buffer()).await {
+                Ok(b) => b,
+                Err(e) => {
+                    log::debug!("local font {i}: reading the font failed: {e:?}");
+                    continue;
+                }
             };
             let bytes = js_sys::Uint8Array::new(&array_buffer).to_vec();
             if bytes.len() > wordcraft_fonts::MAX_FONT_FILE_BYTES {
