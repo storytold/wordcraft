@@ -21869,11 +21869,41 @@ fn a_bottom_aligned_frames_text_keeps_clear_of_its_float() {
     d.insert_object(&Pos::body(0, 0), rect_shape(150.0, 20.0, float), &Default::default()).unwrap();
     let l = lay(&d);
     let (top, bottom) = (page_h - 30.0, page_h - 10.0);
-    let p = &l.pages[0];
     let len = d.para(StoryRef::Body, &Path::top(0)).unwrap().len();
     for off in 1..len {
         let c = l.caret(&Pos::body(0, off)).unwrap();
         assert!(c.top + c.height <= top + 0.5 || c.top >= bottom - 0.5, "a line at {off} overlaps the float ({top}..{bottom}): {c:?}");
     }
-    let _ = p;
+}
+
+/// #9835 review: laying a framed paragraph out again for its floats doesn't count its automatic
+/// equation number again: it and the next paragraph's read (1) and (2).
+#[test]
+fn a_frame_laid_out_again_keeps_its_equation_number() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let eq = |s: &str| InlineObject::Equation {
+        linear: s.into(),
+        display: true,
+        math: wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear(s), ..Default::default() },
+    };
+    let mut d = Document::from_text("\nAfter");
+    let frame = TextFrame {
+        x: 300.0,
+        y: 100.0,
+        w: Some(200.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    let p0 = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props.frame = Some(frame);
+    p0.insert_object(0, eq("a=b#"), &Default::default()).unwrap();
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, ..page_float(300.0, 100.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(40.0, 40.0, float), &Default::default()).unwrap();
+    let p1 = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let n = p1.len();
+    p1.insert_object(n, eq("c=d#"), &Default::default()).unwrap();
+    assert_eq!(equation_numbers(&lay(&d)), ["(1)", "(2)"]);
 }

@@ -112,6 +112,8 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     let float = frame_float(&fr);
     let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let height = |text: f32| fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
+    // Each layout after the first counts its automatic equation numbers from where the first did.
+    let eq_start = ctx.eq_count;
     let mut pl = ctx.para_labelled(p, width, None, &[], 0.0, label.clone());
     let mut rect = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
     let plain_top = pl.lines.first().map_or(0.0, |l| l.top);
@@ -126,17 +128,19 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
             break;
         }
         let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
-        pl = ctx.para_labelled(p, width, None, &excl, 0.0, label.clone());
+        pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label.clone()));
         let moved = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
         settled = (moved.y - rect.y).abs() < 0.01 && (moved.x - rect.x).abs() < 0.01;
         rect = moved;
         own = frame_float_areas(ctx, p, page, rect, width);
     }
     // Still moving (its text going back and forth around a float): the frame stays where it
-    // ended up, and its text goes around the floats there.
+    // ended up, and its text goes around the floats there. It is as tall as that text is, so the
+    // body text after it keeps clear of all its lines.
     if !settled {
         let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
-        pl = ctx.para_labelled(p, width, None, &excl, 0.0, label);
+        pl = again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, &excl, 0.0, label));
+        rect.h = height(pl.height);
     }
     // A float above the first line (wrapped top and bottom) moves the text down in the frame, as
     // the flow's lead does: the lines start that much further below the frame's top.
