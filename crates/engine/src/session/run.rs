@@ -68,6 +68,9 @@ impl Session {
             || id.starts_with("select.")
         {
             self.review_style = None;
+            self.review_para_fmt = None;
+            self.review_para_num = None;
+            self.review_navigated = None;
         }
     }
 
