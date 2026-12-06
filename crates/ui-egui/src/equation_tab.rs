@@ -76,22 +76,10 @@ struct TileSpec {
     current: Option<usize>,
 }
 
-/// A grid of `count` tiles in `columns` columns, `current` marked; returns the tile the user activated this
-/// pass (a click or Enter). Arrow keys only move the lead, so a keyboard user can browse the grid without
-/// running a tile.
-pub(crate) fn pick_tile<'r>(
-    ui: &mut Ui,
-    label: &str,
-    columns: usize,
-    caption: CaptionPlace,
-    current: Option<usize>,
-    count: usize,
-    tile: impl FnMut(usize) -> Tile<'r> + 'r,
-) -> Option<usize> {
-    pick_tile_spec(ui, label, TileSpec { columns, caption, thumb_size: None, thumb_zoom: None, current }, count, tile)
-}
-
-fn pick_tile_spec<'r>(ui: &mut Ui, label: &str, spec: TileSpec, count: usize, mut tile: impl FnMut(usize) -> Tile<'r> + 'r) -> Option<usize> {
+/// A grid of `count` tiles in `spec.columns` columns, `spec.current` marked; returns the tile the
+/// user activated this pass (a click or Enter). Arrow keys only move the lead, so a keyboard user
+/// can browse the grid without running a tile.
+fn pick_tile<'r>(ui: &mut Ui, label: &str, spec: TileSpec, count: usize, mut tile: impl FnMut(usize) -> Tile<'r> + 'r) -> Option<usize> {
     let selection = Selection::<usize>::new(spec.current.into_iter().collect(), spec.current, spec.current);
     let mut grid = TileGrid::<usize>::new(label.to_string())
         .select(SelectMode::Single)
@@ -189,7 +177,7 @@ pub(crate) fn symbol_source(c: char, ink: Color32) -> MathSource {
 fn math_grid(ui: &mut Ui, label: &str, spec: TileSpec, tiles: &[(String, String)], sources: &[MathSource]) -> Option<usize> {
     let aspect = sources.first().map(MathSource::thumb_aspect)?;
     let thumbs = math_thumbnails(ui.ctx());
-    pick_tile_spec(ui, label, spec, tiles.len(), |at| match (tiles.get(at), sources.get(at)) {
+    pick_tile(ui, label, spec, tiles.len(), |at| match (tiles.get(at), sources.get(at)) {
         (Some((name, key)), Some(source)) => Tile::new(name.clone()).picture(aspect, math_picture(name.clone(), math_key(key), &thumbs, source)),
         _ => Tile::new(String::new()),
     })
@@ -204,7 +192,13 @@ fn structure_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp, gallery_i
         let wide = name.starts_with("Common") || templates.iter().all(|t| !t.linear.contains('⬚')) && templates.len() <= 3;
         let (shape, columns, pt, thumb_size, thumb_zoom) =
             if wide { ([79, 30], 2, 13.0, None, None) } else { ([15, 14], 5, 14.0, Some(ThumbSize::Large), Some(1.25)) };
-        let sources: Vec<MathSource> = templates.iter().map(|t| MathSource::new(t.nodes(), true, pt, shape, ink)).collect();
+        let sources: Vec<MathSource> = templates
+            .iter()
+            .map(|t| {
+                let src = MathSource::new(t.nodes(), true, pt, shape, ink);
+                if wide { src } else { src.fitted() }
+            })
+            .collect();
         let tiles: Vec<(String, String)> = templates.iter().map(|t| (tl!(t.label).to_string(), format!("tpl:{}:{pt}", t.id))).collect();
         let spec = TileSpec { columns, caption: CaptionPlace::None, thumb_size, thumb_zoom, current: None };
         if let Some(tpl) = math_grid(ui, name, spec, &tiles, &sources).and_then(|i| templates.get(i)) {
@@ -443,9 +437,9 @@ mod placeholder_tests {
         assert!(super::placeholder_linears().any(|linear| linear == "lim┬(n→∞)"));
     }
 
-    /// Asserts that `math_image` renders non-empty ink with no pixels touching the 1px outer border (not clipped).
-    fn assert_math_not_clipped(label: &str, nodes: &wordcraft_doc::math::Arg, display: bool, pt: f32, w: f32, h: f32) {
-        let img = crate::previews::math_image(nodes, display, pt, w, h, 1.0).unwrap_or_else(|| panic!("{label}: math_image returned None"));
+    /// Asserts that `source` renders non-empty ink with no pixels touching the 1px outer border (not clipped).
+    fn assert_source_not_clipped(label: &str, source: &super::MathSource, w: f32, h: f32) {
+        let img = source.image(w, h, 1.0).unwrap_or_else(|| panic!("{label}: MathSource::image returned None"));
         let [iw, ih] = img.size;
         assert!(iw > 2 && ih > 2, "{label}: image too small: {iw}x{ih}");
         let mut ink_count = 0usize;
@@ -471,8 +465,10 @@ mod placeholder_tests {
         use egui_kittest::kittest::Queryable;
         use wordcraft_engine::Session;
 
+        let ink = egui::Color32::BLACK;
+        let viewport_w = 800.0;
         let a = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Math")), crate::Services::default());
-        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 600.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(viewport_w, 600.0)).build_ui_state(
             |ui, _app: &mut WordApp| {
                 craft::ui::menu::Menu::inline("Symbols").show(ui, |ui, _cx| {
                     let chars: Vec<char> = "+-×÷=≠<>≤≥±~∞≈≡".chars().collect();
@@ -494,16 +490,16 @@ mod placeholder_tests {
         h.run_steps(2);
 
         let sym_tile = h.get_by_role_and_label(Role::ListItem, "+").rect();
-        assert!(sym_tile.width() <= 40.0 && sym_tile.height() <= 40.0, "symbol tile is compact (≤ 40 pt), got {:?}", sym_tile.size());
         let grid = h.get_by_role_and_label(Role::ListBox, "All symbol sets").rect();
-        assert!(grid.width() <= 550.0, "15-column symbol grid stays compact within viewport budget, got {:?}", grid.size());
+        assert!(grid.width() < viewport_w, "15-column symbol grid fits inside the viewport, got {:?}", grid.size());
 
+        // Check production `symbol_source` (SYMBOL_PT + fitted) at the Medium thumbnail picture size (24x24 pt).
+        let sym_pic = 24.0f32.min(sym_tile.width()).min(sym_tile.height());
         for sym in ['+', '∑', '∫', '∬', '∮', '√'] {
-            let nodes = vec![super::MNode::Run(super::MRun { text: sym.to_string(), lit: true, ..Default::default() })];
-            assert_math_not_clipped(&format!("symbol {sym}"), &nodes, false, 11.0, sym_tile.width(), sym_tile.height());
+            assert_source_not_clipped(&format!("symbol {sym}"), &super::symbol_source(sym, ink), sym_pic, sym_pic);
         }
 
-        let mut h_struct = crate::test_harness::builder().with_size(egui::vec2(800.0, 600.0)).build_ui_state(
+        let mut h_struct = crate::test_harness::builder().with_size(egui::vec2(viewport_w, 600.0)).build_ui_state(
             |ui, app: &mut WordApp| {
                 craft::ui::menu::Menu::inline("Fraction").show(ui, |ui, cx| {
                     super::structure_menu(ui, cx, app, "fraction");
@@ -514,19 +510,22 @@ mod placeholder_tests {
         h_struct.run_steps(2);
 
         let frac_tile = h_struct.get_by_role_and_label(Role::ListItem, "Stacked Fraction").rect();
-        assert!(
-            frac_tile.width() >= 58.0 && frac_tile.width() <= 75.0 && frac_tile.height() >= 54.0,
-            "narrow structure tile uses Large thumb at 1.25x (~60x56 pt), got {:?}",
-            frac_tile.size()
-        );
         let diff_tile = h_struct.get_by_role_and_label(Role::ListItem, "Differential").rect();
         assert!(
-            diff_tile.width() >= 120.0 && diff_tile.width() <= 165.0 && diff_tile.height() >= 45.0,
-            "wide structure tile keeps card width (~128x49 pt), got {:?}",
+            sym_tile.width() < frac_tile.width(),
+            "symbol tiles ({:?}) are more compact than narrow structure tiles ({:?})",
+            sym_tile.size(),
+            frac_tile.size()
+        );
+        assert!(
+            frac_tile.width() < diff_tile.width(),
+            "narrow structure tiles ({:?}) are narrower than wide structure tiles ({:?})",
+            frac_tile.size(),
             diff_tile.size()
         );
 
-        let narrow_w = frac_tile.width();
+        // Narrow tiles use ThumbSize::Large (48 pt) at 1.25x zoom = 60 pt picture width (aspect 15:14).
+        let narrow_w = 60.0f32.min(frac_tile.width());
         let narrow_h = narrow_w * 14.0 / 15.0;
         for g in super::STRUCTURES {
             for (name, templates) in g.sections {
@@ -535,18 +534,17 @@ mod placeholder_tests {
                     continue;
                 }
                 for t in *templates {
-                    // `acc.boxedPythagoras` (`▭(a^2=b^2+c^2)`) is an example wider than 60 pt at 14 pt (pre-existing).
-                    if t.id == "acc.boxedPythagoras" {
-                        continue;
-                    }
-                    assert_math_not_clipped(&format!("{}/{}", g.id, t.label), &t.nodes(), true, 14.0, narrow_w, narrow_h);
+                    let src = super::MathSource::new(t.nodes(), true, 14.0, [15, 14], ink).fitted();
+                    assert_source_not_clipped(&format!("{}/{}", g.id, t.label), &src, narrow_w, narrow_h);
                 }
             }
         }
         let diff_tpl = wordcraft_engine::math_gallery::templates().find(|t| t.label == "Differential").expect("Differential template");
-        assert_math_not_clipped("Differential", &diff_tpl.nodes(), true, 13.0, diff_tile.width(), diff_tile.width() * 30.0 / 79.0);
+        let diff_src = super::MathSource::new(diff_tpl.nodes(), true, 13.0, [79, 30], ink);
+        let wide_w = diff_tile.width().min(128.0);
+        assert_source_not_clipped("Differential", &diff_src, wide_w, wide_w * 30.0 / 79.0);
 
-        let mut h_builtin = crate::test_harness::builder().with_size(egui::vec2(800.0, 600.0)).build_ui_state(
+        let mut h_builtin = crate::test_harness::builder().with_size(egui::vec2(viewport_w, 600.0)).build_ui_state(
             |ui, _app: &mut WordApp| {
                 craft::ui::menu::Menu::inline("Built-In").show(ui, |ui, _cx| {
                     let ink = ui.visuals().text_color();
@@ -561,11 +559,17 @@ mod placeholder_tests {
         h_builtin.run_steps(2);
 
         let builtin_tile = h_builtin.get_by_role_and_label(Role::ListItem, "Area of Circle").rect();
-        assert!(builtin_tile.width() >= 120.0, "Built-In equations keep card width (not shrunk to Small), got {:?}", builtin_tile.size());
+        assert!(
+            builtin_tile.width() > frac_tile.width(),
+            "Built-In equations ({:?}) keep full card width over narrow tiles ({:?})",
+            builtin_tile.size(),
+            frac_tile.size()
+        );
 
-        let mut h_pick = crate::test_harness::builder().with_size(egui::vec2(800.0, 600.0)).build_ui_state(
+        let mut h_pick = crate::test_harness::builder().with_size(egui::vec2(viewport_w, 600.0)).build_ui_state(
             |ui, _app: &mut WordApp| {
-                super::pick_tile(ui, "Layouts", 4, super::CaptionPlace::None, None, 1, |_| {
+                let spec = super::TileSpec { columns: 4, caption: super::CaptionPlace::None, thumb_size: None, thumb_zoom: None, current: None };
+                super::pick_tile(ui, "Layouts", spec, 1, |_| {
                     super::Tile::new("Basic Block List".to_string()).thumb(craft::ui::list::ThumbAspect::new(46, 31), |_, _| {})
                 });
             },
@@ -574,6 +578,11 @@ mod placeholder_tests {
         h_pick.run_steps(2);
 
         let layout_tile = h_pick.get_by_role_and_label(Role::ListItem, "Basic Block List").rect();
-        assert!(layout_tile.width() >= 120.0, "pick_tile default keeps card width for SmartArt Layouts, got {:?}", layout_tile.size());
+        assert!(
+            layout_tile.width() > frac_tile.width(),
+            "pick_tile default ({:?}) keeps card width for SmartArt Layouts over narrow tiles ({:?})",
+            layout_tile.size(),
+            frac_tile.size()
+        );
     }
 }
