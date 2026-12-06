@@ -665,7 +665,8 @@ impl<'a> Flow<'a> {
         // Not in the full-height fallback pass, which must keep the original layout.
         let column = pb.uncapped_bottom() - pb.top;
         let balancing = pb.balance.is_some_and(|(page, h)| page + 1 == pb.pages.len() && h + 0.01 < column);
-        if l0 == 0 || fit.l1 < n || fit.forced.is_some() || !rp.keep_next || !balancing || pb.web {
+        // A paragraph closing a section never shares its column with the next section's first block (#9206).
+        if l0 == 0 || fit.l1 < n || fit.forced.is_some() || !rp.keep_next || self.p.section.is_some() || !balancing || pb.web {
             return fit.l1;
         }
         let (Some(first), Some(last)) = (self.pl.lines.get(l0), self.pl.lines.last()) else { return fit.l1 };
@@ -1325,16 +1326,21 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             // Its border room, unless it joins the paragraph before (or after) in one box.
             let own = Edges::own(&pl, 0, pl.lines.len());
             let top = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block), None) { 0.0 } else { own.top };
+            // Contextual spacing and automatic spacing between list items drop this paragraph's space before (#9208).
+            let prev_para = ctx.doc.body.get(block).and_then(|b| match &**b {
+                Block::Para(prev) => Some(prev),
+                _ => None,
+            });
+            let dropped_before = prev_para.is_some_and(|prev| {
+                let prp = ctx.doc.styles.resolve_para(&prev.props);
+                (pl.rp.style == prp.style && pl.rp.contextual_spacing) || (pl.rp.before_auto && ctx.has_label(prev) && ctx.has_label(p))
+            });
+            let space_before = if dropped_before { 0.0 } else { pl.rp.space_before };
             // The paragraph closing the section, when the next section starts a new page, keeps
             // with nothing on this page (Word ignores its Keep with next).
             if pl.rp.keep_next && depth < 8 && !(new_page && p.section.is_some()) {
                 let bottom = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
-                pl.rp.space_before
-                    + top
-                    + pl.height
-                    + bottom
-                    + pl.rp.space_after
-                    + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters)
+                space_before + top + pl.height + bottom + pl.rp.space_after + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters)
             } else {
                 // The room this one needs to start on the page with the kept paragraph before
                 // it (#966).
@@ -1342,7 +1348,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                     (Some(first), Some(last)) => last.top + last.height - first.top,
                     _ => 0.0,
                 };
-                pl.rp.space_before
+                space_before
                     + top
                     + if pl.rp.keep_lines {
                         pl.height
@@ -1367,6 +1373,38 @@ mod tests {
     use wordcraft_doc::para::{Anchor, Float, LINE_BREAK, Wrap, WrapText};
     use wordcraft_doc::props::LineSpacing;
     use wordcraft_geom::Rect;
+
+    #[test]
+    fn kept_paragraphs_reserve_no_room_for_suppressed_spacing() {
+        crate::test_fonts();
+        let room = |doc: &Document| {
+            let mut reserved = None;
+            crate::pass::with_flow_page(doc, |ctx, pb| {
+                reserved = Some(next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ctx.counters.clone()));
+            });
+            reserved.expect("the flow page was measured")
+        };
+        for automatic_list in [false, true] {
+            let mut base = Document::from_text("Kept paragraph\nFollowing paragraph");
+            if automatic_list {
+                let num = Arc::make_mut(&mut base.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+                for block in 0..2 {
+                    base.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+                }
+            }
+            let q = base.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            q.props.space_before = Some(0.0);
+            let mut spaced = base.clone();
+            let q = spaced.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            q.props.space_before = Some(48.0);
+            if automatic_list {
+                q.props.space_before_auto = Some(true);
+            } else {
+                q.props.contextual_spacing = Some(true);
+            }
+            assert_eq!(room(&spaced), room(&base), "suppressed spacing takes no room (list: {automatic_list})");
+        }
+    }
 
     #[test]
     fn strict_balancing_remeasures_kept_lines_in_the_next_column() {

@@ -85,8 +85,8 @@ pub(crate) fn float_rect(frame: Option<PageFrame>, col: (f32, f32), y0: f32, w: 
         match float.v_rel {
             Anchor::Page => Some((0.0, s.page_h)),
             Anchor::Margin => Some(margin_y(f)),
-            Anchor::TopMargin | Anchor::InsideMargin => Some((0.0, s.margin_top)),
-            Anchor::BottomMargin | Anchor::OutsideMargin => Some((s.page_h - s.margin_bottom, s.margin_bottom)),
+            Anchor::TopMargin | Anchor::InsideMargin => Some((0.0, s.margin_top.abs())),
+            Anchor::BottomMargin | Anchor::OutsideMargin => Some((s.page_h - s.margin_bottom.abs(), s.margin_bottom.abs())),
             _ => None,
         }
     };
@@ -125,6 +125,8 @@ pub(crate) enum AreaKind {
     Tight,
     /// A floating table.
     Table,
+    /// A paragraph continuing after a hidden paragraph mark (`Joint::fit`).
+    Joint,
 }
 
 /// Wrap areas a page starts with (#2048): by page index, the floating objects (block, object
@@ -242,6 +244,7 @@ pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32, space_before: 
             side: *side,
             table: *kind == AreaKind::Table,
             tight: *kind == AreaKind::Tight,
+            joint: *kind == AreaKind::Joint,
         })
         // Top-and-Bottom areas ending within the paragraph's applied space before can still take
         // room, with that space laid out again below them (#7143). Any ending at or above it
