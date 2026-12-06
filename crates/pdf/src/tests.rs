@@ -2143,6 +2143,30 @@ fn outline_keeps_numbered_heading_labels() {
 }
 
 #[test]
+fn print_pdf_keeps_the_outline_hierarchy_when_reversing_pages() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+
+    let mut doc = Document::new();
+    let parent = Paragraph::with_text("Overview", CharProps::default()).styled("Heading1");
+    let mut child = Paragraph::with_text("Details", CharProps::default()).styled("Heading2");
+    child.props.page_break_before = Some(true);
+    doc.body = vec![para_block(parent), para_block(child)];
+    let bytes = export(&doc, &PdfOptions { pages: Some(vec![1, 0]), ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+    let outline = catalog.get::<Dict<'_>>(b"Outlines").unwrap();
+    let parent = outline.get::<Dict<'_>>(b"First").unwrap();
+    let title = |node: &Dict<'_>| pdf_text_string(node.get::<PdfString<'_>>(b"Title").unwrap().as_bytes());
+    assert_eq!(title(&parent), "Overview");
+    let child = parent.get::<Dict<'_>>(b"First").unwrap();
+    assert_eq!(title(&child), "Details");
+    for (node, output_page) in [(parent, 1), (child, 0)] {
+        let destination = node.get::<Array<'_>>(b"Dest").unwrap().iter::<Dict<'_>>().next().unwrap();
+        assert_eq!(destination, *pdf.pages()[output_page].raw());
+    }
+}
+
+#[test]
 fn outline_after_leading_breaks() {
     use hayro_syntax::object::{Array, Dict};
 

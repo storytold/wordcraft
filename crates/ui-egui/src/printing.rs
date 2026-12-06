@@ -316,7 +316,7 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         let orientation = params.get("orientation").and_then(|v| v.as_str()).unwrap_or(&app.print.settings.orientation);
         let mode = wordcraft_engine::print::imposition(params).map_err(|e| e.to_string())?;
         let markup = wordcraft_engine::cmd::file::export_options(&app.session, &pdf_params).markup;
-        let lay = app.session.export_layout_with(markup);
+        let lay = app.session.print_layout(markup);
         // The job's first physical sheet, in points: the paper the printer must load.
         let sheet = if mode != wordcraft_engine::print::Imposition::Single {
             wordcraft_engine::print::sheets(params, &lay, app.session.current_pages(&lay))
@@ -324,7 +324,7 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
                 .first()
                 .map(|s| (s.width, s.height))
         } else {
-            plan.pages.first().and_then(|&page| lay.pages.get(page)).map(|p| (p.w, p.h))
+            plan.pages.first().and_then(|&page| lay.pages.get(page)).map(|p| (p.w - p.markup, p.h))
         };
         let is_landscape = match (mode, orientation) {
             (wordcraft_engine::print::Imposition::Single, "landscape") => true,

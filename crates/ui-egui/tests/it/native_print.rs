@@ -342,6 +342,28 @@ fn native_print_passes_orientation_options_to_spooler() {
     assert_eq!(fake.last_options(), vec![letter, ("orientation-requested".to_owned(), "3".to_owned())]);
 }
 
+#[test]
+fn native_print_keeps_portrait_paper_when_the_first_sheet_has_comment_balloons() {
+    use wordcraft_doc::{Comment, Document, InlineObject, Paragraph, PartKind, Pos, para_block};
+
+    let mut doc = Document::from_text("First page\u{c}Second page");
+    let part = doc.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("Check this page", Default::default()))]);
+    doc.comments.insert(0, Comment { author: "Reviewer".into(), part, ..Default::default() });
+    doc.insert_object(&Pos::body(0, "First page\u{c}".len()), InlineObject::CommentStart { id: 0 }, &Default::default()).unwrap();
+    let fake = Fake::accepting();
+    let mut app = app_with(Session::new(doc), &fake);
+    app.session.prefs.markup.comments = true;
+    let marked = app.session.export_layout_with(true);
+    let second = &marked.pages[1];
+    assert!(second.markup > 0.0 && second.w > second.h, "the markup makes this portrait page look wide");
+
+    choose_queue(&mut app, json!({}));
+    app.run("ui.printSubmit", json!({"markup": true, "reverseOrder": true})).unwrap();
+    let options = fake.last_options();
+    assert!(options.contains(&("orientation-requested".into(), "3".into())), "{options:?}");
+    assert!(options.contains(&("media".into(), "na_letter_8.5x11in".into())), "{options:?}");
+}
+
 /// Scale to paper size (#2108): the job's PDF goes on the chosen paper, the spooler is asked
 /// for that media, and the document keeps its own page size.
 #[test]
