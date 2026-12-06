@@ -230,7 +230,7 @@ pub struct RowProps {
     /// Don't let the row break across pages.
     pub cant_split: bool,
     /// Table properties this row overrides (`w:tblPrEx`, ECMA-376 §17.4.61): width, alignment,
-    /// indent, borders, shading, layout and cell margins. `Some` when the file has the element.
+    /// indent, borders, shading, layout and cell margins. Its `fmt_change` stores `w:tblPrExChange`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exceptions: Option<Box<TableProps>>,
     /// Grid columns skipped before the row's first cell (`w:gridBefore`), and the preferred
@@ -248,6 +248,31 @@ pub struct RowProps {
     /// Tracked formatting change (`w:trPrChange`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fmt_change: Option<Box<PropChange<RowProps>>>,
+    /// Tracked row insertion (`w:ins` in `w:trPr`), a document revision index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ins: Option<u32>,
+    /// Tracked row deletion (`w:del` in `w:trPr`), a document revision index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub del: Option<u32>,
+}
+
+impl RowProps {
+    /// Drop tracked changes without changing this row's current formatting or geometry.
+    pub fn clear_revisions(&mut self) {
+        self.ins = None;
+        self.del = None;
+        self.fmt_change = None;
+        if let Some(ex) = self.exceptions.as_deref_mut() {
+            ex.fmt_change = None;
+        }
+    }
+
+    /// The properties a newly inserted or split row inherits.
+    #[must_use]
+    pub fn without_revisions(mut self) -> Self {
+        self.clear_revisions();
+        self
+    }
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -304,6 +329,12 @@ pub struct CellProps {
     /// none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub picture: Option<Box<CellPicture>>,
+    /// Tracked cell insertion (`w:cellIns`), a document revision index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ins: Option<u32>,
+    /// Tracked cell deletion (`w:cellDel`), a document revision index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub del: Option<u32>,
 }
 
 /// A cell's background picture: drawn at its own size where `align` puts it, tiled, or stretched
@@ -335,6 +366,20 @@ pub enum PictureRepeat {
 }
 
 impl CellProps {
+    /// Drop tracked changes without changing this cell's current formatting or geometry.
+    pub fn clear_revisions(&mut self) {
+        self.ins = None;
+        self.del = None;
+        self.fmt_change = None;
+    }
+
+    /// The properties a newly inserted or split cell inherits.
+    #[must_use]
+    pub fn without_revisions(mut self) -> Self {
+        self.clear_revisions();
+        self
+    }
+
     /// Resolve top, left, bottom and right margins against the current table defaults.
     /// A complete override takes precedence over per-side overrides.
     pub fn resolved_margins(&self, defaults: [f32; 4]) -> [f32; 4] {

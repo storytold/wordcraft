@@ -1682,6 +1682,12 @@ fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {
     }
 
     fn walk_row_props(doc: &Document, label: &str, loc: &str, r: &RowProps, count: &mut usize) {
+        if let Some(i) = r.ins {
+            check_idx(doc, label, &format!("{loc}.ins"), i, RevisionKind::Insert, count);
+        }
+        if let Some(i) = r.del {
+            check_idx(doc, label, &format!("{loc}.del"), i, RevisionKind::Delete, count);
+        }
         if let Some(ex) = r.exceptions.as_deref() {
             walk_table_props(doc, label, &format!("{loc}.exceptions"), ex, count);
         }
@@ -1692,6 +1698,12 @@ fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {
     }
 
     fn walk_cell_props(doc: &Document, label: &str, loc: &str, c: &CellProps, count: &mut usize) {
+        if let Some(i) = c.ins {
+            check_idx(doc, label, &format!("{loc}.ins"), i, RevisionKind::Insert, count);
+        }
+        if let Some(i) = c.del {
+            check_idx(doc, label, &format!("{loc}.del"), i, RevisionKind::Delete, count);
+        }
         if let Some(ch) = &c.fmt_change {
             check_idx(doc, label, &format!("{loc}.fmt_change"), ch.rev, RevisionKind::Format, count);
             walk_cell_props(doc, label, &format!("{loc}.fmt_change.old"), &ch.old, count);
@@ -2156,4 +2168,195 @@ fn accept_and_reject_all_reach_fixed_point_with_buried_rev_in_invalid_outer_chan
         s.run(cmd, &json!({})).unwrap();
         assert_eq!(s.doc, after_first, "{cmd} mixed: second pass must be a no-op");
     }
+}
+
+#[test]
+fn review_lists_table_revisions_and_resolves_them_at_their_cells() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::{PropChange, RowProps, TableProps};
+    use wordcraft_doc::{Block, Path, Pos, Revision, RevisionKind, StoryRef, Table};
+
+    let mut doc = Document::new();
+    doc.revisions = vec![
+        Revision::new(RevisionKind::Format, "Formatting author", ""),
+        Revision::new(RevisionKind::Delete, "Cell author", ""),
+        Revision::new(RevisionKind::Insert, "Row author", ""),
+    ];
+    let mut t = Table::new(2, 2, 200.0);
+    t.rows[0].props.cant_split = true;
+    t.rows[0].props.fmt_change = PropChange::boxed(0, RowProps::default());
+    t.rows[0].props.exceptions = Some(Box::new(TableProps {
+        width: Some(160.0),
+        fmt_change: PropChange::boxed(0, TableProps { width: Some(120.0), ..Default::default() }),
+        ..Default::default()
+    }));
+    t.rows[0].cells[1].props.del = Some(1);
+    t.rows[1].props.ins = Some(2);
+    doc.body = vec![Arc::new(Block::Table(t))];
+
+    let mut s = Session::new(doc);
+    let listed = s.run("review.changes", &json!({})).unwrap();
+    let kinds: Vec<_> = listed.as_array().unwrap().iter().map(|entry| entry["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["format", "format", "delete", "insert"]);
+    let caret = |r, c| crate::Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, r, c, 0]), 0));
+
+    s.sel = caret(0, 1);
+    s.run("review.accept", &json!({})).unwrap();
+    let t = s.doc.body[0].as_table().unwrap();
+    assert_eq!(t.rows[0].cells.len(), 1);
+    assert!(t.rows[0].props.cant_split, "another cell must not resolve row formatting");
+    assert!(super::has_format_changes(&s.doc));
+    assert!(!super::has_deletions(&s.doc));
+
+    s.sel = caret(0, 0);
+    s.run("review.reject", &json!({})).unwrap();
+    let t = s.doc.body[0].as_table().unwrap();
+    assert!(!t.rows[0].props.cant_split);
+    assert_eq!(t.rows[0].props.exceptions.as_ref().and_then(|ex| ex.width), Some(120.0));
+    assert!(!super::has_format_changes(&s.doc));
+
+    s.sel = caret(1, 0);
+    s.run("review.reject", &json!({})).unwrap();
+    assert_eq!(s.doc.body[0].as_table().unwrap().rows.len(), 1);
+    assert_eq!(assert_all_revision_refs_valid(&s.doc, "resolved table"), 0);
+}
+
+#[test]
+fn accepting_a_second_cells_deletion_does_not_accept_the_row_deletion() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, Path, Pos, Revision, RevisionKind, StoryRef, Table};
+
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Editor", ""));
+    let mut t = Table::new(1, 2, 200.0);
+    t.rows[0].props.del = Some(0);
+    t.rows[0].cells[1].props.del = Some(0);
+    doc.body = vec![Arc::new(Block::Table(t))];
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 1, 0]), 0));
+    s.run("review.accept", &json!({})).unwrap();
+    let row = &s.doc.body[0].as_table().unwrap().rows[0];
+    assert_eq!(row.cells.len(), 1);
+    assert_eq!(row.props.del, Some(0));
+}
+
+#[test]
+fn resolving_the_only_row_or_cell_removes_the_table_individually_and_in_bulk() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, Path, Pos, Revision, RevisionKind, StoryRef, Table};
+
+    for (individual, all, kind) in
+        [("review.accept", "review.acceptAll", RevisionKind::Delete), ("review.reject", "review.rejectAll", RevisionKind::Insert)]
+    {
+        for cmd in [individual, all] {
+            for row_marker in [false, true] {
+                let mut doc = Document::new();
+                doc.revisions.push(Revision::new(kind, "Editor", ""));
+                let mut t = Table::new(1, if row_marker || cmd == individual { 1 } else { 2 }, 200.0);
+                let row = &mut t.rows[0];
+                if row_marker {
+                    match kind {
+                        RevisionKind::Insert => row.props.ins = Some(0),
+                        _ => row.props.del = Some(0),
+                    }
+                } else {
+                    for c in &mut row.cells {
+                        match kind {
+                            RevisionKind::Insert => c.props.ins = Some(0),
+                            _ => c.props.del = Some(0),
+                        }
+                    }
+                }
+                doc.body = vec![Arc::new(Block::Table(t))];
+                let mut s = Session::new(doc);
+                s.sel = crate::Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0));
+                s.run(cmd, &json!({})).unwrap();
+                assert!(s.doc.body[0].as_para().is_some_and(|p| p.is_empty()), "{cmd}, row_marker={row_marker}");
+                assert_eq!(s.sel.focus, Pos::body(0, 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_removed_row_preserves_the_vertical_merge_of_surviving_rows() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::VMerge;
+    use wordcraft_doc::{Block, Path, Pos, Revision, RevisionKind, StoryRef, Table};
+
+    for cmd in ["review.accept", "review.acceptAll"] {
+        for row_marker in [false, true] {
+            let mut doc = Document::new();
+            doc.revisions.push(Revision::new(RevisionKind::Delete, "Editor", ""));
+            let mut t = Table::new(3, 1, 200.0);
+            t.merge(0, 2, 0, 0);
+            if row_marker {
+                t.rows[0].props.del = Some(0);
+            } else {
+                t.rows[0].cells[0].props.del = Some(0);
+            }
+            doc.body = vec![Arc::new(Block::Table(t))];
+            let mut s = Session::new(doc);
+            s.sel = crate::Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0));
+            s.run(cmd, &json!({})).unwrap();
+            let rows = &s.doc.body[0].as_table().unwrap().rows;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].cells[0].props.vmerge, VMerge::Restart, "{cmd}, row_marker={row_marker}");
+            assert_eq!(rows[1].cells[0].props.vmerge, VMerge::Continue);
+        }
+    }
+}
+
+#[test]
+fn ranged_reject_resolves_cells_before_earlier_paragraphs_shift_table_paths() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef, Table, para_block};
+
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Insert, "Editor", ""));
+    let mut inserted = Paragraph::with_text("Inserted paragraph", CharProps { ins: Some(0), ..Default::default() });
+    inserted.mark.ins = Some(0);
+    let kept = Paragraph::with_text("Kept paragraph", CharProps::default());
+    let mut t = Table::new(1, 1, 200.0);
+    t.rows[0].props.ins = Some(0);
+    doc.body = vec![para_block(inserted), para_block(kept), Arc::new(Block::Table(t))];
+
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::new(StoryRef::Body, Path(vec![2, 0, 0, 0]), 0) };
+    s.run("review.reject", &json!({})).unwrap();
+    assert_eq!(s.doc.body.len(), 1);
+    assert_eq!(s.doc.body[0].as_para().unwrap().text, "Kept paragraph");
+}
+
+#[test]
+fn ranged_reject_finishes_nested_cells_before_dropping_the_outer_cell() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, Cell, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef, Table, para_block};
+
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Insert, "Editor", ""));
+    let mut inner = Table::new(1, 2, 100.0);
+    inner.rows[0].cells[0].props.ins = Some(0);
+    let mut outer = Table::new(1, 2, 200.0);
+    outer.rows[0].cells[0].blocks = vec![
+        para_block(Paragraph::with_text("Outside selection", CharProps::default())),
+        Arc::new(Block::Table(inner)),
+        para_block(Paragraph::with_text("First outer paragraph in range", CharProps::default())),
+        para_block(Paragraph::with_text("Second outer paragraph in range", CharProps::default())),
+    ];
+    outer.rows[0].cells[0].props.ins = Some(0);
+    outer.rows[0].cells[1] = Cell::with_text("Untouched sibling");
+    outer.rows[0].cells[1].props.ins = Some(0);
+    doc.body = vec![Arc::new(Block::Table(outer))];
+
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection {
+        anchor: Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 1, 0, 0, 0]), 0),
+        focus: Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 3]), 6),
+    };
+    s.run("review.reject", &json!({})).unwrap();
+    let cells = &s.doc.body[0].as_table().unwrap().rows[0].cells;
+    assert_eq!(cells.len(), 1);
+    assert_eq!(cells[0].blocks[0].as_para().unwrap().text, "Untouched sibling");
+    assert_eq!(cells[0].props.ins, Some(0));
 }

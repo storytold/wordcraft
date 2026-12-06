@@ -469,20 +469,31 @@ impl Relink<'_> {
             match b {
                 Block::Para(p) => self.para(p),
                 Block::Table(t) => {
-                    self.style(&mut t.props.style);
-                    self.shift_change(&mut t.props.fmt_change);
-                    if let Some(c) = t.props.fmt_change.as_mut() {
-                        self.style(&mut c.old.style);
-                    }
+                    self.table_props(&mut t.props);
                     for row in t.rows.iter_mut() {
                         self.shift_change(&mut row.props.fmt_change);
+                        row.props.ins = row.props.ins.and_then(|r| self.rev_id(r));
+                        row.props.del = row.props.del.and_then(|r| self.rev_id(r));
+                        if let Some(ex) = row.props.exceptions.as_deref_mut() {
+                            self.table_props(ex);
+                        }
                         for cell in row.cells.iter_mut() {
                             self.shift_change(&mut cell.props.fmt_change);
+                            cell.props.ins = cell.props.ins.and_then(|r| self.rev_id(r));
+                            cell.props.del = cell.props.del.and_then(|r| self.rev_id(r));
                             todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn table_props(&self, props: &mut crate::props::TableProps) {
+        self.style(&mut props.style);
+        self.shift_change(&mut props.fmt_change);
+        if let Some(ch) = props.fmt_change.as_mut() {
+            self.style(&mut ch.old.style);
         }
     }
 

@@ -6,6 +6,8 @@ use super::{
 };
 use wordcraft_doc::para::OBJ;
 
+use crate::cmd::fmt_revisions::{strip_cell, strip_row, strip_table};
+
 /// Compare and Combine take the same settings.
 pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
 
@@ -305,12 +307,9 @@ fn strip_block_revisions(b: &mut Block) {
             Block::Table(t) => {
                 t.props.fmt_change = None;
                 for row in &mut t.rows {
-                    row.props.fmt_change = None;
-                    if let Some(ex) = row.props.exceptions.as_deref_mut() {
-                        ex.fmt_change = None;
-                    }
+                    row.props.clear_revisions();
                     for cell in &mut row.cells {
-                        cell.props.fmt_change = None;
+                        cell.props.clear_revisions();
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }
@@ -1362,21 +1361,6 @@ fn same_table_cells(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::T
         })
 }
 
-/// Strip revision bookkeeping from table properties for formatting comparison.
-fn strip_table_props(t: &wordcraft_doc::props::TableProps) -> wordcraft_doc::props::TableProps {
-    wordcraft_doc::props::TableProps { fmt_change: None, ..t.clone() }
-}
-
-/// Strip revision bookkeeping from row properties (and any nested row table-property exceptions).
-fn strip_row_props(r: &wordcraft_doc::props::RowProps) -> wordcraft_doc::props::RowProps {
-    wordcraft_doc::props::RowProps { fmt_change: None, exceptions: r.exceptions.as_deref().map(|e| Box::new(strip_table_props(e))), ..r.clone() }
-}
-
-/// Strip revision bookkeeping and structural merge fields from cell properties.
-fn strip_cell_props(c: &wordcraft_doc::props::CellProps) -> wordcraft_doc::props::CellProps {
-    wordcraft_doc::props::CellProps { fmt_change: None, span: 0, vmerge: wordcraft_doc::props::VMerge::None, ..c.clone() }
-}
-
 /// Build a formatting [`wordcraft_doc::props::PropChange`] when formatting tracking is active and
 /// `old` differs from `new`.
 fn fmt_prop_change<T: PartialEq>(doc: &mut Document, ctx: &DiffCtx<'_>, old: T, new: &T) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
@@ -1404,8 +1388,8 @@ fn record_cell_change(
     ca: &wordcraft_doc::props::CellProps,
     cb: &wordcraft_doc::props::CellProps,
 ) -> Option<Box<wordcraft_doc::props::PropChange<wordcraft_doc::props::CellProps>>> {
-    let old = strip_cell_props(ca);
-    let new = strip_cell_props(cb);
+    let old = strip_cell(ca);
+    let new = strip_cell(cb);
     if ctx.plain_revised || (!ctx.opts.formatting && ca.picture == cb.picture) || old == new {
         return None;
     }
@@ -1424,13 +1408,24 @@ fn diff_table(
     depth: usize,
 ) -> wordcraft_doc::table::Table {
     let mut t = b.clone();
-    t.props = strip_table_props(&t.props);
-    t.props.fmt_change = record_prop_change(doc, ctx, strip_table_props(&a.props), &t.props);
+    t.props.fmt_change = None;
+    t.props.fmt_change = record_prop_change(doc, ctx, strip_table(&a.props), &t.props);
     for (ra, rb) in a.rows.iter().zip(&mut t.rows) {
-        rb.props = strip_row_props(&rb.props);
-        rb.props.fmt_change = record_prop_change(doc, ctx, strip_row_props(&ra.props), &rb.props);
+        let mut ex = rb.props.exceptions.take();
+        if let Some(ex) = &mut ex {
+            ex.fmt_change = None;
+        }
+        rb.props.clear_revisions();
+        rb.props.fmt_change = record_prop_change(doc, ctx, strip_row(&ra.props), &rb.props);
+        if ctx.opts.formatting && !ctx.plain_revised && (ex.is_some() || ra.props.exceptions.is_some()) {
+            let old = ra.props.exceptions.as_deref().map(strip_table).unwrap_or_default();
+            if let Some(ch) = record_prop_change(doc, ctx, old, ex.as_deref().unwrap_or(&wordcraft_doc::props::TableProps::default())) {
+                ex.get_or_insert_with(Box::default).fmt_change = Some(ch);
+            }
+        }
+        rb.props.exceptions = ex;
         for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
-            cb.props.fmt_change = None;
+            cb.props.clear_revisions();
             cb.props.fmt_change = record_cell_change(doc, ctx, &ca.props, &cb.props);
             if ca.blocks != cb.blocks {
                 cb.blocks = diff_blocks(doc, &ca.blocks, &cb.blocks, ctx, depth + 1);

@@ -99,26 +99,55 @@ fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::
     Ok(true)
 }
 
-/// Accept or reject the changes of the table cell `path` is in: the table's, its row's and the
-/// cell's own. Returns whether there were any.
-fn resolve_cell(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<bool, CmdError> {
-    let Some((tp, r, c)) = path.cell() else { return Ok(false) };
-    let has = s.doc.table(story, &tp).is_some_and(|t| {
-        let row = t.rows.get(r);
-        t.props.fmt_change.is_some()
-            || row.is_some_and(|x| x.props.fmt_change.is_some())
-            || row.and_then(|x| x.cells.get(c)).is_some_and(|x| x.props.fmt_change.is_some())
+/// Resolve a cell's changes, and the row's and table's changes at their first cell only.
+fn resolve_cell(s: &mut Session, story: StoryRef, cell_path: &[u32], accept: bool) -> Result<bool, CmdError> {
+    let [table_path @ .., r, c] = cell_path else { return Ok(false) };
+    let (tp, r, c) = (wordcraft_doc::Path(table_path.to_vec()), *r as usize, *c as usize);
+    let table_anchor = r == 0 && c == 0;
+    let row_anchor = c == 0;
+    let has = s.doc.table(story, &tp).is_some_and(|table| {
+        let row = table.rows.get(r);
+        (table_anchor && table.props.fmt_change.is_some())
+            || (row_anchor
+                && row.is_some_and(|row| {
+                    row.props.ins.is_some()
+                        || row.props.del.is_some()
+                        || row.props.fmt_change.is_some()
+                        || row.props.exceptions.as_deref().is_some_and(|ex| ex.fmt_change.is_some())
+                }))
+            || row
+                .and_then(|row| row.cells.get(c))
+                .is_some_and(|cell| cell.props.ins.is_some() || cell.props.del.is_some() || cell.props.fmt_change.is_some())
     });
     if !has {
         return Ok(false);
     }
     let t = s.doc.table_mut(story, &tp)?;
-    fmt_revisions::resolve_table(t, accept);
+    if table_anchor {
+        fmt_revisions::resolve_table(t, accept);
+    }
     if let Some(row) = t.rows.get_mut(r) {
-        fmt_revisions::resolve_row(row, accept);
-        if let Some(cell) = row.cells.get_mut(c) {
-            fmt_revisions::resolve_cell(cell, accept);
+        let drop_row = row_anchor && fmt_revisions::drops_structure(row.props.ins, row.props.del, accept);
+        let drop_cell = row.cells.get(c).is_some_and(|cell| fmt_revisions::drops_structure(cell.props.ins, cell.props.del, accept));
+        if drop_row || (drop_cell && row.cells.len() == 1) {
+            t.delete_row(r);
+        } else {
+            if row_anchor {
+                row.props.ins = None;
+                row.props.del = None;
+                fmt_revisions::resolve_row(row, accept);
+            }
+            if drop_cell {
+                row.cells.remove(c);
+            } else if let Some(cell) = row.cells.get_mut(c) {
+                cell.props.ins = None;
+                cell.props.del = None;
+                fmt_revisions::resolve_cell(cell, accept);
+            }
         }
+    }
+    if t.rows.is_empty() {
+        s.doc.remove_block(story, &tp)?;
     }
     Ok(true)
 }
@@ -494,6 +523,9 @@ fn remap_table_props(mut t: &mut wordcraft_doc::props::TableProps, remap: &[Opti
 
 fn collect_row_props(mut r: &wordcraft_doc::props::RowProps, f: &mut impl FnMut(u32) -> bool) {
     loop {
+        for id in r.ins.into_iter().chain(r.del) {
+            f(id);
+        }
         if let Some(ex) = r.exceptions.as_deref() {
             collect_table_props(ex, f);
         }
@@ -508,6 +540,8 @@ fn collect_row_props(mut r: &wordcraft_doc::props::RowProps, f: &mut impl FnMut(
 fn remap_row_props(mut r: &mut wordcraft_doc::props::RowProps, remap: &[Option<u32>]) -> bool {
     let mut changed = false;
     loop {
+        changed |= remap_opt_rev(&mut r.ins, remap);
+        changed |= remap_opt_rev(&mut r.del, remap);
         if let Some(ex) = r.exceptions.as_deref_mut() {
             changed |= remap_table_props(ex, remap);
         }
@@ -518,7 +552,11 @@ fn remap_row_props(mut r: &mut wordcraft_doc::props::RowProps, remap: &[Option<u
 }
 
 fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMut(u32) -> bool) {
-    while let Some(ch) = c.fmt_change.as_deref() {
+    loop {
+        for id in c.ins.into_iter().chain(c.del) {
+            f(id);
+        }
+        let Some(ch) = c.fmt_change.as_deref() else { break };
         if !f(ch.rev) {
             break;
         }
@@ -528,7 +566,10 @@ fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMu
 
 fn remap_cell_props(mut c: &mut wordcraft_doc::props::CellProps, remap: &[Option<u32>]) -> bool {
     let mut changed = false;
-    while let Some(old) = step_prop_change(&mut c.fmt_change, remap, &mut changed) {
+    loop {
+        changed |= remap_opt_rev(&mut c.ins, remap);
+        changed |= remap_opt_rev(&mut c.del, remap);
+        let Some(old) = step_prop_change(&mut c.fmt_change, remap, &mut changed) else { break };
         c = old;
     }
     changed
@@ -997,7 +1038,8 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
                 (a.clone(), a)
             }
             None => {
-                if resolve_cell(s, a.story, &a.path, accept)? {
+                if resolve_cell(s, a.story, a.path.parent(), accept)? {
+                    s.clamp_selection();
                     return if next { select_next_unresolved(s) } else { sel_result(s) };
                 }
                 return nav_change(s, 1);
@@ -1008,16 +1050,29 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     };
     // Moves with an end in the range: their other ends go with them.
     let moves = crate::cmd::moves::names_in(s, &a, &b, caret_mark.as_ref());
-    for path in s.doc.paths_between(&a, &b).into_iter().rev() {
-        let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
-        let from = if path == a.path { a.off } else { 0 };
-        let to = if path == b.path { b.off } else { len };
+    let paths = s.doc.paths_between(&a, &b);
+    // A cell is selected when at least one of its own paragraphs is in the range.
+    let selected_cells: std::collections::HashSet<&[u32]> =
+        if ranged { paths.iter().map(wordcraft_doc::Path::parent).filter(|p| !p.is_empty()).collect() } else { Default::default() };
+    for (i, path) in paths.iter().enumerate().rev() {
+        let len = s.doc.para(a.story, path).map(|p| p.len()).unwrap_or(0);
+        let from = if *path == a.path { a.off } else { 0 };
+        let to = if *path == b.path { b.off } else { len };
         // A paragraph's mark is in the selection when the selection goes on past it.
-        let mark = path != b.path || caret_mark.as_ref() == Some(&path);
-        let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
+        let mark = *path != b.path || caret_mark.as_ref() == Some(path);
+        let props = (ranged && (*path != b.path || to > from)) || caret_props.as_ref() == Some(path);
+        let _ = resolve_para(s, a.story, path, (from, to), (mark, props), accept)?;
         if ranged {
-            resolve_cell(s, a.story, &path, accept)?;
+            // Finish a cell only after all its selected content. Go deepest first, before
+            // earlier paragraph/row removals can shift these table paths.
+            let prev = i.checked_sub(1).and_then(|j| paths.get(j));
+            let mut prefix = path.parent();
+            while prefix.len() >= 3 && !prev.is_some_and(|p| p.0.starts_with(prefix)) {
+                if selected_cells.contains(prefix) {
+                    resolve_cell(s, a.story, prefix, accept)?;
+                }
+                prefix = &prefix[..prefix.len() - 3];
+            }
         }
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
@@ -1040,16 +1095,29 @@ fn changes(s: &Session) -> Vec<Change> {
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         // A table's, row's and cell's changes sit at the start of the cell's first paragraph.
-        if path.last() == 0
-            && let Some((tp, r, c)) = path.cell()
+        if let Some((tp, r, c)) = path.cell()
             && let Some(t) = s.doc.table(StoryRef::Body, &tp)
+            && let Some(row) = t.rows.get(r)
+            && let Some(cell) = row.cells.get(c)
+            && cell.blocks.iter().position(|b| b.as_para().is_some()) == Some(path.last())
         {
-            let row = t.rows.get(r);
-            let cell = row.and_then(|x| x.cells.get(c));
+            let mut structural = |ins: Option<u32>, del: Option<u32>| {
+                for (kind, rev) in [("insert", ins), ("delete", del)] {
+                    if rev.is_some() {
+                        out.push(Change { a: mk(&path, 0), b: mk(&path, 0), kind, rev, props: Vec::new(), style: None });
+                    }
+                }
+            };
+            if c == 0 {
+                structural(row.props.ins, row.props.del);
+            }
+            structural(cell.props.ins, cell.props.del);
+            let exceptions = row.props.exceptions.as_deref();
             let found = [
                 (r == 0 && c == 0).then(|| t.props.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::table_diff(&t.props)))).flatten(),
-                (c == 0).then(|| row.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::row_diff(&x.props))))).flatten(),
-                cell.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::cell_diff(&x.props)))),
+                (c == 0).then(|| exceptions.and_then(|ex| ex.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::table_diff(ex))))).flatten(),
+                (c == 0).then(|| row.props.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::row_diff(&row.props)))).flatten(),
+                cell.props.fmt_change.as_ref().map(|ch| (ch.rev, fmt_revisions::cell_diff(&cell.props))),
             ];
             for (rev, props) in found.into_iter().flatten() {
                 out.push(Change::format(mk(&path, 0), mk(&path, 0), rev, props));
@@ -1119,7 +1187,11 @@ pub fn has_format_changes(doc: &wordcraft_doc::Document) -> bool {
                 || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some())
                 || path.cell().and_then(|(tp, r, c)| doc.table(StoryRef::Body, &tp).map(|t| (t, r, c))).is_some_and(|(t, r, c)| {
                     t.props.fmt_change.is_some()
-                        || t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some() || x.cells.get(c).is_some_and(|x| x.props.fmt_change.is_some()))
+                        || t.rows.get(r).is_some_and(|row| {
+                            row.props.fmt_change.is_some()
+                                || row.props.exceptions.as_deref().is_some_and(|ex| ex.fmt_change.is_some())
+                                || row.cells.get(c).is_some_and(|cell| cell.props.fmt_change.is_some())
+                        })
                 })
         })
     })
@@ -1207,6 +1279,9 @@ pub fn has_deletions(doc: &wordcraft_doc::Document) -> bool {
     doc.para_paths(StoryRef::Body).iter().any(|path| {
         doc.para(StoryRef::Body, path)
             .is_some_and(|p| plain_deletion(doc, p.mark.del).is_some() || p.runs.iter().any(|r| plain_deletion(doc, r.props.del).is_some()))
+            || path.cell().and_then(|(tp, r, c)| doc.table(StoryRef::Body, &tp).map(|t| (t, r, c))).is_some_and(|(t, r, c)| {
+                t.rows.get(r).is_some_and(|row| row.props.del.is_some() || row.cells.get(c).is_some_and(|cell| cell.props.del.is_some()))
+            })
     })
 }
 
