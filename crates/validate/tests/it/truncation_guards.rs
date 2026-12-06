@@ -2549,3 +2549,206 @@ fn cr8303_r3_finding2_duplicate_root_variants_in_prefix_withhold_main_typed_doct
         assert_eq!((f_single.severity, f_single.evidence), (Severity::Error, Evidence::Observed), "{part}: {f_single:?}");
     }
 }
+
+/// PR #8303 round-2 review (Astra finding 2): when every duplicate `_rels/.rels` case variant is
+/// fully examined and no root evidence is missing, duplicate-root DOCTYPE withholding is scoped to
+/// candidate targets named as internal `officeDocument` targets by at least one examined root
+/// variant (and their `.rels` sidecars). A main-typed part absent from every root's targets
+/// (`word/secondary.xml`) and its `.rels` must retain `Warning / ByConstruction` without
+/// withholding coverage notes, whereas genuinely evidence-missing roots (reader-collapsed duplicate,
+/// malformed/edge-incomplete or truncated root variant) keep type-wide withholding.
+#[test]
+fn cr8303_r4_finding2_complete_duplicate_roots_scope_doctype_withholding_to_candidates() {
+    let ct = common::content_types_xml(&[], &[("/word/secondary.xml", common::CT_MAIN), ("/word/alt.xml", common::CT_MAIN)]);
+    let doc_rels_with_entity =
+        br#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+            .to_vec();
+    let valid_root = common::package_rels_xml();
+    let alt_root = common::rels_xml(&format!(r#"<Relationship Id="rId1" Type="{R_NS}/officeDocument" Target="word/ALT.xml"/>"#));
+
+    let doctype_forms = [
+        ("InternalEntity", r#"<!DOCTYPE w:document [<!ENTITY greeting "hello">]>"#),
+        ("InternalAttlist", r#"<!DOCTYPE w:document [<!ATTLIST w:document probe CDATA "x">]>"#),
+        ("ExternalOnly", r#"<!DOCTYPE w:document SYSTEM "http://example.invalid/doc.dtd">"#),
+    ];
+
+    // 1. Astra's counterexample: both `_rels/.rels` case variants fully examined and both target
+    //    `word/document.xml`; `word/secondary.xml` (main-typed) and `word/_rels/secondary.xml.rels`
+    //    retain Warning/ByConstruction with no withholding coverage notes, while candidate
+    //    `word/document.xml` and `word/_rels/document.xml.rels` still withhold.
+    for (form_label, dtd) in doctype_forms {
+        let xml_with_dtd =
+            format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{dtd}<w:document {NS}><w:body><w:p/></w:body></w:document>"#)
+                .into_bytes();
+        let report = validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), valid_root.clone()),
+            ("_RELS/.RELS".to_string(), valid_root.clone()),
+            ("word/document.xml".to_string(), xml_with_dtd.clone()),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels_with_entity.clone()),
+            ("word/secondary.xml".to_string(), xml_with_dtd),
+            ("word/_rels/secondary.xml.rels".to_string(), doc_rels_with_entity.clone()),
+        ]));
+
+        // Candidate target and its .rels still withhold.
+        for candidate in ["word/document.xml", "word/_rels/document.xml.rels"] {
+            assert!(
+                !report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(candidate)),
+                "{form_label}: candidate {candidate} must still withhold XML-DOCTYPE: {:?}",
+                report.findings
+            );
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(candidate)),
+                "{form_label}: expected XML-DOCTYPE withholding note for candidate {candidate}: {:?}",
+                report.coverage_notes
+            );
+        }
+
+        // Unselected main-typed part and its .rels retain Warning/ByConstruction with no withholding notes.
+        for non_candidate in ["word/secondary.xml", "word/_rels/secondary.xml.rels"] {
+            let finding = report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(non_candidate))
+                .unwrap_or_else(|| panic!("{form_label}: expected XML-DOCTYPE Warning on {non_candidate}: {report:?}"));
+            assert_eq!(
+                (finding.severity, finding.evidence),
+                (Severity::Warning, Evidence::ByConstruction),
+                "{form_label}: non-candidate {non_candidate} must retain Warning/ByConstruction: {finding:?}"
+            );
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(non_candidate)),
+                "{form_label}: non-candidate {non_candidate} must not emit XML-DOCTYPE withholding note: {:?}",
+                report.coverage_notes
+            );
+        }
+    }
+
+    // 2. Union across examined root variants (case-insensitive): `_rels/.rels` targets
+    //    `word/document.xml` and `_RELS/.RELS` targets `word/ALT.xml`. Both candidates and their
+    //    `.rels` withhold; `word/secondary.xml` and its `.rels` retain Warning/ByConstruction.
+    let entity_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><!DOCTYPE w:document [<!ENTITY greeting "hello">]><w:document {NS}><w:body><w:p/></w:body></w:document>"#
+    )
+    .into_bytes();
+    let union_report = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), valid_root.clone()),
+        ("_RELS/.RELS".to_string(), alt_root),
+        ("word/document.xml".to_string(), entity_doc.clone()),
+        ("word/_rels/document.xml.rels".to_string(), doc_rels_with_entity.clone()),
+        ("word/alt.xml".to_string(), entity_doc.clone()),
+        ("word/_rels/alt.xml.rels".to_string(), doc_rels_with_entity.clone()),
+        ("word/secondary.xml".to_string(), entity_doc.clone()),
+        ("word/_rels/secondary.xml.rels".to_string(), doc_rels_with_entity.clone()),
+    ]));
+    for candidate in ["word/document.xml", "word/_rels/document.xml.rels", "word/alt.xml", "word/_rels/alt.xml.rels"] {
+        assert!(
+            !union_report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(candidate)),
+            "union: candidate {candidate} must withhold: {:?}",
+            union_report.findings
+        );
+        assert!(
+            union_report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(candidate)),
+            "union: expected withholding note for {candidate}: {:?}",
+            union_report.coverage_notes
+        );
+    }
+    for non_candidate in ["word/secondary.xml", "word/_rels/secondary.xml.rels"] {
+        let finding = union_report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(non_candidate))
+            .unwrap_or_else(|| panic!("union: expected Warning on {non_candidate}: {union_report:?}"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction), "{non_candidate}: {finding:?}");
+        assert!(
+            !union_report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(non_candidate)),
+            "union: unexpected withholding note for {non_candidate}: {:?}",
+            union_report.coverage_notes
+        );
+    }
+
+    // 3. Evidence-missing controls: type-wide withholding is retained even for `word/secondary.xml`
+    //    carrying ExternalOnly (which does not consult `reachable_truncated`) and its `.rels`.
+    let external_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><!DOCTYPE w:document SYSTEM "http://example.invalid/doc.dtd"><w:document {NS}><w:body><w:p/></w:body></w:document>"#
+    )
+    .into_bytes();
+
+    // 3a. Reader-collapsed exact-name duplicate `_rels/.rels` (a body may be hidden).
+    let collapsed_zip = common::replace_all(
+        &stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), valid_root.clone()),
+            ("_rels/.xels".to_string(), valid_root.clone()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/secondary.xml".to_string(), external_doc.clone()),
+            ("word/_rels/secondary.xml.rels".to_string(), doc_rels_with_entity.clone()),
+        ]),
+        b"_rels/.xels",
+        b"_rels/.rels",
+    );
+    let collapsed = validate_bytes(&collapsed_zip);
+    for part in ["word/secondary.xml", "word/_rels/secondary.xml.rels"] {
+        assert!(
+            !collapsed.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
+            "collapsed root must withhold {part} type-wide: {:?}",
+            collapsed.findings
+        );
+        assert!(
+            collapsed.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
+            "collapsed root must emit withholding note for {part}: {:?}",
+            collapsed.coverage_notes
+        );
+    }
+
+    // 3b. Malformed (edge-incomplete) second root variant `_RELS/.RELS`.
+    let malformed_second_root = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#.to_vec();
+    let malformed_dup = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), valid_root.clone()),
+        ("_RELS/.RELS".to_string(), malformed_second_root),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/secondary.xml".to_string(), external_doc.clone()),
+        ("word/_rels/secondary.xml.rels".to_string(), doc_rels_with_entity.clone()),
+    ]));
+    for part in ["word/secondary.xml", "word/_rels/secondary.xml.rels"] {
+        assert!(
+            !malformed_dup.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
+            "malformed second root variant must withhold {part} type-wide: {:?}",
+            malformed_dup.findings
+        );
+        assert!(
+            malformed_dup.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
+            "malformed second root variant must emit withholding note for {part}: {:?}",
+            malformed_dup.coverage_notes
+        );
+    }
+
+    // 3c. Truncated second root variant (> ENTRY_LIMIT relationships).
+    let mut many_rels = String::new();
+    for i in 0..=ENTRY_LIMIT {
+        many_rels.push_str(&format!(r#"<Relationship Id="r{i}" Type="{R_NS}/hyperlink" Target="https://example.invalid" TargetMode="External"/>"#));
+    }
+    let truncated_second_root = common::rels_xml(&many_rels);
+    let truncated_dup = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), valid_root),
+        ("_RELS/.RELS".to_string(), truncated_second_root),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/secondary.xml".to_string(), external_doc),
+        ("word/_rels/secondary.xml.rels".to_string(), doc_rels_with_entity),
+    ]));
+    for part in ["word/secondary.xml", "word/_rels/secondary.xml.rels"] {
+        assert!(
+            !truncated_dup.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
+            "truncated second root variant must withhold {part} type-wide: {:?}",
+            truncated_dup.findings
+        );
+        assert!(
+            truncated_dup.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
+            "truncated second root variant must emit withholding note for {part}: {:?}",
+            truncated_dup.coverage_notes
+        );
+    }
+}
