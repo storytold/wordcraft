@@ -116,8 +116,13 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
             GroupChild { x: x - x0, y: y - y0, obj }
         })
         .collect();
-    // The group takes the first member's placement; its members keep their own alt text.
-    let mut float = found.first().and_then(|(o, _)| o.frame()).map(|(_, _, f)| Float { alt: Default::default(), ..f.clone() }).unwrap_or_default();
+    // The group takes the first member's placement, not its size as a share of the page or a
+    // margin (the group's box is the one around its members); its members keep their own alt text.
+    let mut float = found
+        .first()
+        .and_then(|(o, _)| o.frame())
+        .map(|(_, _, f)| Float { alt: Default::default(), rel_w: None, rel_h: None, ..f.clone() })
+        .unwrap_or_default();
     float.set_spin(Spin::default());
     let grouped = InlineObject::Group { w, h, float, ch_w: w, ch_h: h, children, canvas: None };
     // Take the members out, last first so the earlier positions hold, and put the group where
@@ -159,7 +164,13 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
     };
     let obj = s.doc.para_at(&pos).and_then(|p| p.object_at(pos.off)).cloned().ok_or_else(|| CmdError::Failed("object vanished".into()))?;
     let Some((w, h, float)) = obj.frame() else { return Err(CmdError::Failed("object vanished".into())) };
-    let float = float.clone();
+    // A group sized as a share of the page or a margin shows its members at the size it is drawn
+    // at; they take their places and sizes there, not the share (each would be all of it).
+    let (w, h) = match (float.rel_w.is_some() || float.rel_h.is_some()).then(|| s.layout().object(&pos, s.page_hint)).flatten() {
+        Some(hit) => (hit.rect.w, hit.rect.h),
+        None => (w, h),
+    };
+    let float = Float { rel_w: None, rel_h: None, ..float.clone() };
     // Each member where the group shows it: the group's turn moves its centre about the group's
     // centre and adds to its own turn.
     let members: Vec<InlineObject> = shown_members(&obj, [0.0, 0.0, w, h])
