@@ -622,7 +622,7 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
         // Pass 1 lays out with the entries in place, so headings below the TOC sit `entries.len()`
         // blocks further down and their pages account for the TOC's own length.
         s.touch();
-        let l = s.layout();
+        let l = s.page_layout();
         if pass == 1 {
             // Replace the page numbers now that the entries exist.
             for _ in 0..entries.len() {
