@@ -62,6 +62,30 @@ pub(super) fn save_as(ui: &mut Ui, app: &mut WordApp) {
     if let Some(error) = app.backstage_state.save_as_error.clone() {
         error_line(ui, &error);
     }
+    // Where to save, when there is more than one answer to that.
+    if craft::ui::cloud::available(app) {
+        let to_cloud = app.ui.save_to_cloud.unwrap_or_else(|| craft::ui::cloud::prefers_cloud(app));
+        subheading(ui, "Where");
+        // Named here, before anything is picked, so the destination reads as the user's own
+        // account and not as a generic place.
+        craft::ui::cloud::start(app);
+        let account = craft::ui::cloud::destination_name(app);
+        let _ = Row::new().gap(Gap::Tight).show(ui, |ui, _| {
+            if clicked(&Button::new(label("This PC")).id_salt("save-as-local").selected(!to_cloud).show(ui)) {
+                app.ui.save_to_cloud = Some(false);
+            }
+            if clicked(&Button::new(craft::ui::runtime::env::Label::from(account.clone())).id_salt("save-as-cloud").selected(to_cloud).show(ui)) {
+                app.ui.save_to_cloud = Some(true);
+            }
+        });
+        if to_cloud {
+            if craft::ui::cloud::save_page(app, ui) {
+                app.ui.backstage = false;
+                app.canvas.focus_page_after_pass();
+            }
+            return;
+        }
+    }
     if clicked(&Button::new(label("Browse…")).id_salt("save-as-browse").show(ui)) {
         app.save_as_dialog();
     }

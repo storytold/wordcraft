@@ -63,6 +63,7 @@ pub(crate) struct WindowUi {
     pub(crate) tab: String,
     pub(crate) backstage: bool,
     pub(crate) backstage_page: String,
+    pub(crate) save_to_cloud: Option<bool>,
     pub(crate) nav_collapsed: std::collections::HashSet<wordcraft_doc::Path>,
 }
 
@@ -114,6 +115,7 @@ impl WindowUi {
             tab,
             backstage,
             backstage_page,
+            save_to_cloud: None,
             nav_collapsed,
         }
     }
@@ -157,6 +159,11 @@ impl WordApp {
             printing: _,
             print_feedback_seen: _,
             print_gen: _,
+            // Open, Save and Share against cloud storage (see `craft::ui::cloud`), and who else is
+            // in the document: app-wide like `session`, not swapped per window.
+            cloud: _,
+            share: _,
+            presence: _,
             font_generation: _,
             #[cfg(test)]
                 font_catalog: _,
@@ -297,6 +304,7 @@ impl WordApp {
             tab,
             backstage,
             backstage_page,
+            save_to_cloud,
             nav_collapsed,
         } = ui;
         swap_fields!(w:
@@ -340,6 +348,7 @@ impl WordApp {
             tab,
             backstage,
             backstage_page,
+            save_to_cloud,
             nav_collapsed,
         );
         // The comment panel's state (the selected card and the comment and reply drafts) is the shown document's, not the

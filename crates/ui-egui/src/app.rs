@@ -92,6 +92,7 @@ impl WordApp {
             tab,
             backstage,
             backstage_page,
+            save_to_cloud: _,
             nav_collapsed,
         } = window_ui::WindowUi::new(session.document_id());
         WordApp {
@@ -152,6 +153,9 @@ impl WordApp {
             closing: None,
             print_document: None,
             canvas,
+            cloud: craft::ui::cloud::CloudFiles::new(),
+            share: craft::ui::share::ShareDialog::new(),
+            presence: craft::ui::presence::PresenceBar::new(),
             restrict,
             spelling_review,
             status,
@@ -380,6 +384,8 @@ impl WordApp {
         } else {
             self.poll_printing(ctx);
         }
+        // Answers from the cloud worker, and anything still in flight.
+        craft::ui::cloud::pump(self, ctx);
         // The active window's own work; with native windows each window does it again as it
         // draws, for itself.
         self.window_work(ctx);
