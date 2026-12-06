@@ -3193,6 +3193,61 @@ fn the_caret_blinks_only_while_the_window_is_active() {
     assert!(next_frame(&h) <= blink, "active again, the caret blinks again");
 }
 
+/// #8451: when the caret does not animate (software drawing under System, or the caret animation
+/// option off), a blink change schedules only the 530 ms blink timer, never 16 ms fade frames.
+#[test]
+fn non_animating_caret_does_not_request_fade_frames_on_blink() {
+    use std::time::Duration;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    // kittest zeroes egui's animation time, which drops the framework's motion mode to Off; restore
+    // the default so software_drawing and ui.caret_animation control the caret's motion here.
+    h.ctx.all_styles_mut(|style| style.animation_time = egui::Style::default().animation_time);
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page has the keyboard focus");
+
+    let blink = Duration::from_millis(530);
+    let fade_frame = Duration::from_millis(16);
+    let next_frame = |h: &H| h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |viewport| viewport.repaint_delay);
+    let delay_during_blink_fade = |h: &mut H| {
+        h.state_mut().canvas.glide.restart(craft::platform::clock::monotonic_ms() - 535.0);
+        h.app_frame();
+        next_frame(h)
+    };
+
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay <= fade_frame, "with animations on, a blink fade asks for 16 ms frames: {delay:?}");
+
+    h.state_mut().set_software_drawing(true);
+    h.app_frame();
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay > fade_frame && delay <= blink, "software drawing under System skips 16 ms fade frames and waits for the 530 ms blink: {delay:?}");
+
+    h.state_mut().ui.animations = crate::theme::Animations::On;
+    h.app_frame();
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay <= fade_frame, "explicit Animations::On still fades in software: {delay:?}");
+
+    h.state_mut().set_software_drawing(false);
+    h.state_mut().ui.caret_animation = false;
+    h.app_frame();
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay > fade_frame && delay <= blink, "caret_animation off skips 16 ms fade frames and waits for the 530 ms blink: {delay:?}");
+}
+
 #[test]
 fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edit() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
