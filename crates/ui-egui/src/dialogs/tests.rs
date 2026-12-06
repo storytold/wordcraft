@@ -1485,6 +1485,9 @@ fn page_setup_stages_a_reduced_gutter_before_resizing() {
         ((600.0, 900.0), (-400.0, 400.0, 20.0, 20.0), 500.0, (500.0, 1000.0), (-400.0, 500.0, 20.0, 20.0), 20.0),
         // Even the reduced gutter cannot fit the turned old width of 600 pt.
         ((900.0, 600.0), (20.0, 20.0, 20.0, 20.0), 800.0, (650.0, 800.0), (30.0, 30.0, 10.0, 10.0), 590.0),
+        // #9667: a larger or unchanged gutter on a rotated page also clears the turned old width.
+        ((900.0, 600.0), (20.0, 20.0, 100.0, 100.0), 590.0, (700.0, 800.0), (20.0, 20.0, 10.0, 10.0), 600.0),
+        ((900.0, 600.0), (20.0, 20.0, 100.0, 100.0), 590.0, (700.0, 800.0), (20.0, 20.0, 10.0, 10.0), 590.0),
     ] {
         let mut app = app_with("Page");
         let s = &mut app.session.doc.last_section;
