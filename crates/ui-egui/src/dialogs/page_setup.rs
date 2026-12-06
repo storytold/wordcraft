@@ -34,6 +34,7 @@ pub(super) fn page_layout_commands(
     (paper, was): ((f32, f32), (f32, f32)),
     landscape: bool,
     m: (f32, f32, f32, f32),
+    gutter: f32,
 ) -> Result<Vec<(String, Value)>, &'static str> {
     use wordcraft_engine::cmd::page::{MARGINS_DONT_FIT, margins_fit, sect};
     let cur = sect(&app.session);
@@ -51,7 +52,8 @@ pub(super) fn page_layout_commands(
         ("layout.margins".to_string(), v)
     };
     let m = sizes(m);
-    if !margins_fit(paper, m, cur.gutter) {
+    let gutter = gutter.max(0.0);
+    if !margins_fit(paper, m, gutter) {
         return Err(MARGINS_DONT_FIT);
     }
     let turned = |on: bool, (a, b): (f32, f32)| if on { (a.max(b), a.min(b)) } else { (a.min(b), a.max(b)) };
@@ -61,14 +63,23 @@ pub(super) fn page_layout_commands(
     let orientation = ("layout.orientation".to_string(), json!({"value": if landscape { "landscape" } else { "portrait" }}));
     let margins = set_margins(m);
     let old_margins = sizes((cur.margin_top, cur.margin_bottom, cur.margin_left, cur.margin_right));
+    // Size-first still uses the current margins and gutter. A final margins command
+    // changes the margins and gutter together, even when it has to run before size.
     Ok(if !new_size || margins_fit(turned(cur.landscape, paper), old_margins, cur.gutter) {
         let mut v = if new_size { vec![size] } else { Vec::new() };
         v.extend([orientation, margins]);
         v
-    } else if margins_fit(turned(landscape, (cur.page_w, cur.page_h)), m, cur.gutter) {
+    } else if margins_fit(turned(landscape, (cur.page_w, cur.page_h)), m, gutter) {
         vec![orientation, margins, size]
     } else {
-        vec![orientation, set_margins((0.0, 0.0, 0.0, 0.0)), size, margins]
+        let mut temporary = set_margins((0.0, 0.0, 0.0, 0.0));
+        // Neither the saved nor the submitted gutter is sure to fit both intermediate paper
+        // sizes (orientation can already have turned the old one). Zero the gutter during the
+        // resize and restore the submitted gutter with the final margins (#9579, #9667).
+        temporary.1["gutter"] = json!(0.0);
+        let mut final_margins = margins;
+        final_margins.1["gutter"] = json!(gutter);
+        vec![orientation, temporary, size, final_margins]
     })
 }
 
@@ -185,8 +196,14 @@ fn apply(app: &mut WordApp, setup: &PageSetup, was: &PageSetup) -> Result<(), St
     let size = |s: &PageSetup| (s.width as f32, s.height as f32);
     let m = &setup.margins;
     let landscape = setup.orientation == Orientation::Landscape;
-    let mut commands = page_layout_commands(app, (size(setup), size(was)), landscape, (m.top as f32, m.bottom as f32, m.left as f32, m.right as f32))
-        .map_err(|e| tl!(e).to_string())?;
+    let mut commands = page_layout_commands(
+        app,
+        (size(setup), size(was)),
+        landscape,
+        (m.top as f32, m.bottom as f32, m.left as f32, m.right as f32),
+        setup.gutter as f32,
+    )
+    .map_err(|e| tl!(e).to_string())?;
     let cur = sect(&app.session);
     // Mirror margins and the gutter go with the margins (#1181).
     if let Some((_, v)) = commands.iter_mut().rev().find(|(id, _)| id.as_str() == "layout.margins") {

@@ -6,6 +6,20 @@ use super::{
     XyzDestination, krilla, write,
 };
 
+/// A leading page or column break can be placed separately from the heading.
+pub(super) fn first_heading_line(para: &wordcraft_layout::para::ParaLayout) -> usize {
+    para.lines
+        .iter()
+        .take_while(|line| {
+            matches!(line.end, LineEnd::PageBreak | LineEnd::ColumnBreak)
+                && para
+                    .clusters
+                    .get(line.c0..line.c1)
+                    .is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::ColumnBreak | ClKind::Marker)))
+        })
+        .count()
+}
+
 impl Exporter<'_> {
     /// Where a bookmark is: (output page, x, y) — the page and line its start lands on, which
     /// in a paragraph split across pages need not be the paragraph's first page.
@@ -91,18 +105,7 @@ impl Exporter<'_> {
                 let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, y, .. } = it else { continue };
                 let Some(p) = self.doc.para(StoryRef::Body, path) else { continue };
                 let Some(level) = self.doc.styles.resolve_para(&p.props).outline_level else { continue };
-                // A leading page break can be placed on the previous page without the heading.
-                let first = para
-                    .lines
-                    .iter()
-                    .take_while(|line| {
-                        line.end == LineEnd::PageBreak
-                            && para
-                                .clusters
-                                .get(line.c0..line.c1)
-                                .is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::Marker)))
-                    })
-                    .count();
+                let first = first_heading_line(para);
                 if !(*l0..*l1).contains(&first) {
                     continue;
                 }

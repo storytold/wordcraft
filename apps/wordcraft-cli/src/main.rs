@@ -610,8 +610,10 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
     let markup = rest.iter().any(|a| a == "--markup");
     let strict = rest.iter().any(|a| a == "--strict");
     // Before the input is opened: a wrong output type is a usage error, not a file error.
-    let to_png = o.to_ascii_lowercase().ends_with(".png");
-    if strict && !(to_png || o.to_ascii_lowercase().ends_with(".pdf")) {
+    let lower_output = o.to_ascii_lowercase();
+    let to_png = lower_output.ends_with(".png");
+    let rendered = to_png || lower_output.ends_with(".pdf");
+    if strict && !rendered {
         return Err("convert: --strict needs a .pdf or .png output".into());
     }
     let password = password_from(rest)?;
@@ -630,6 +632,10 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
     };
     if let Err(e) = r {
         return Err(if strict { refusal(&mut s, e, markup, to_png.then_some(1)) } else { engine_error(e) });
+    }
+    // A refusal already returned its report. Word, text and other non-rendered copies need no layout.
+    if rendered {
+        report_missing_metric_fonts(&s, markup, to_png);
     }
     // The confirmation is a result, so it goes to stdout with the others (#7070).
     write_stdout(|w| writeln!(w, "wrote {o}"))
@@ -654,6 +660,17 @@ fn run_source_paths(rest: &[String], script: Option<&script::Script>) -> (Option
         from_template = script.and_then(|loaded| loaded.template.clone());
     }
     (from_file, from_template)
+}
+
+fn report_missing_metric_fonts(s: &Session, markup: bool, to_png: bool) {
+    for (word, used) in wordcraft_engine::cmd::font::output_metric_font_notices(s, markup, to_png) {
+        let used = escape_peer(&used);
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "note: {word} is drawn in {used}, which measures differently, so lines and pages may not match Word's; uncovered characters may use glyph fallback"
+        );
+    }
 }
 
 /// Show a successful command's result, or its warning when results aren't printed.

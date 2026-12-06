@@ -12,6 +12,7 @@ pub(crate) const SEARCH_SUGGESTIONS: [&str; 3] = ["review.spelling", "review.wor
 /// Search's "Find … in the document": the Navigation pane opens on its results for `text`.
 pub(crate) fn find_in_navigation_pane(app: &mut WordApp, ctx: &egui::Context, text: &str) {
     let qid = app.window_id("nav_query");
+    app.nav_query = text.to_string();
     ctx.data_mut(|d| d.insert_temp(qid, text.to_string()));
     app.ui.nav_tab = "results".into();
     let _ = app.run("view.navigationPane", json!({"value": true}));

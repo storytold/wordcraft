@@ -4508,6 +4508,14 @@ fn tracked_style_definition_changes_are_recorded_and_resolved() {
     run(&mut s, "review.acceptAll", json!({}));
     assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.bold, Some(true), "accepting keeps the change");
     assert!(s.doc.revisions.is_empty());
+
+    for (command, italic) in [("review.rejectAndNext", None), ("review.acceptAndNext", Some(true))] {
+        run(&mut s, "styles.modify", json!({"style": "Heading1", "chr": {"italic": true}}));
+        run(&mut s, "review.nextChange", json!({}));
+        run(&mut s, command, json!({}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.italic, italic, "{command} resolves the navigated style definition");
+        assert_eq!(run(&mut s, "review.changes", json!({})), json!([]), "{command} leaves no style change behind");
+    }
 }
 
 /// #2697 review: Update Style to Match Selection also rewrites the selected paragraph. Its body
@@ -8446,11 +8454,28 @@ fn styles_modify_rejects_unknown_para_and_chr_fields() {
     let err = s.run("styles.modify", &json!({"style": "Heading1", "chr": {"unknownKey": true}})).unwrap_err();
     assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error, got {err:?}");
 
-    // #9291: unknown keys inside nested structs (such as Borders / Border) are rejected too.
+    // #9291: unknown keys inside nested structs (such as Borders / Border) are rejected too,
+    // naming the path and expected fields (#9411).
     let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"Top": {"width": 1.0}}}})).unwrap_err();
-    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Borders key, got {err:?}");
+    assert!(
+        matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`para.borders`") && msg.contains("`Top`") && msg.contains("`top`")),
+        "{err:?}"
+    );
     let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"top": {"bogus": 1.0}}}})).unwrap_err();
-    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Border key, got {err:?}");
+    assert!(
+        matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`para.borders.top`") && msg.contains("`bogus`") && msg.contains("`width`")),
+        "{err:?}"
+    );
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"lineSpacing": {"Multiple": 1.5}}})).unwrap_err();
+    assert!(
+        matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`para.lineSpacing`") && msg.contains("`Multiple`") && msg.contains("expected `rule` or `value`")),
+        "{err:?}"
+    );
+    // #9635: type/missing errors inside gradient stops keep the full `textEffects.fill.stops[i].field` path (#9663).
+    let err = s
+        .run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": {"type": "gradient", "stops": [{"pos": "bad"}]}}}}))
+        .unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`chr.textEffects.fill.stops[0].pos`")), "{err:?}");
 
     s.run(
         "styles.modify",
@@ -8461,6 +8486,124 @@ fn styles_modify_rejects_unknown_para_and_chr_fields() {
     assert_eq!(h1.para.space_before, Some(123.0));
     assert_eq!(h1.para.page_break_before, Some(true));
     assert!(h1.para.borders.as_ref().and_then(|b| b.top).is_some_and(|t| (t.width - 1.5).abs() < 0.01));
+}
+
+#[test]
+fn styles_modify_checks_tagged_text_fill_fields_before_changing_the_style() {
+    use wordcraft_doc::wordart::TextFill;
+
+    let mut s = s();
+    let before = s.doc.styles.get("Heading1").unwrap().clone();
+    let gradient_stops = json!([{"pos": 0, "color": "112233"}, {"pos": 100, "color": "445566", "transparency": 25}]);
+    for (fill, field) in [
+        (json!({"type": "solid", "color": "FF0000", "bogus": 1}), "bogus"),
+        (json!({"type": "none", "color": "FF0000"}), "color"),
+        (json!({"type": "gradient", "stops": gradient_stops, "color": "FF0000"}), "color"),
+        (json!({"type": "gradient", "stops": [{"pos": 0, "color": "112233", "bogus": 1}]}), "bogus"),
+    ] {
+        let err = s
+            .run(
+                "styles.modify",
+                &json!({"style": "Heading1", "name": "Renamed", "para": {"spaceBefore": 123}, "chr": {"textEffects": {"fill": fill}}}),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(ref detail) if detail.contains(field)), "{err:?}");
+        assert_eq!(s.doc.styles.get("Heading1"), Some(&before), "rejected fill must leave the style unchanged");
+    }
+
+    let fill = |s: &Session| s.doc.styles.get("Heading1").unwrap().chr.text_effects.as_ref().unwrap().fill.clone().unwrap();
+    s.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": {"type": "solid", "color": "FF0000"}}}})).unwrap();
+    assert_eq!(fill(&s), TextFill::Solid { color: wordcraft_doc::Rgb(255, 0, 0), transparency: 0.0 });
+    s.run(
+        "styles.modify",
+        &json!({"style": "Heading1", "chr": {"textEffects": {"fill": {"type": "gradient", "angle": 45, "stops": gradient_stops}}}}),
+    )
+    .unwrap();
+    assert!(matches!(fill(&s), TextFill::Gradient { stops, angle } if angle == 45.0 && stops.len() == 2 && stops[1].transparency == 25.0));
+    s.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": {"type": "none"}}}})).unwrap();
+    assert_eq!(fill(&s), TextFill::None);
+}
+
+#[test]
+fn styles_modify_checks_text_fills_in_positional_arguments() {
+    use serde_json::Value;
+    use wordcraft_doc::wordart::TextFill;
+
+    let chr_with = |text_effects: Value, positional: bool| {
+        if positional {
+            // CharProps puts textEffects after the first 30 optional fields.
+            let mut fields = vec![Value::Null; 30];
+            fields.push(text_effects);
+            Value::Array(fields)
+        } else {
+            json!({"textEffects": text_effects})
+        }
+    };
+    let mut s = s();
+    let stops = json!([{"pos": 0, "color": "112233"}, [100, "445566", 25]]);
+    for (positional_chr, positional_effects) in [(false, false), (false, true), (true, false), (true, true)] {
+        let effects = |fill: Value| if positional_effects { json!([fill]) } else { json!({"fill": fill}) };
+        let before = s.doc.styles.get("Heading1").unwrap().clone();
+        for fill in [
+            json!({"type": "solid", "color": "FF0000", "bogus": 1}),
+            json!({"type": "gradient", "stops": [{"pos": 0, "color": "112233", "bogus": 1}]}),
+            json!(["gradient", [{"pos": 0, "color": "112233", "bogus": 1}], 45]),
+        ] {
+            let chr = chr_with(effects(fill), positional_chr);
+            let params = json!({"style": "Heading1", "name": "Renamed", "para": {"spaceBefore": 123}, "chr": chr});
+            let err = s.run("styles.modify", &params).unwrap_err();
+            assert!(matches!(err, crate::CmdError::Params(ref detail) if detail.contains("unknown field") && detail.contains("bogus")), "{err:?}");
+            assert_eq!(s.doc.styles.get("Heading1"), Some(&before));
+        }
+        for fill in [json!({"type": "gradient", "stops": stops, "angle": 45}), json!(["gradient", stops, 45])] {
+            let chr = chr_with(effects(fill), positional_chr);
+            s.run("styles.modify", &json!({"style": "Heading1", "chr": chr})).unwrap();
+            let fill = s.doc.styles.get("Heading1").unwrap().chr.text_effects.as_ref().unwrap().fill.as_ref().unwrap();
+            assert!(matches!(fill, TextFill::Gradient { stops, angle } if *angle == 45.0 && stops.len() == 2 && stops[1].transparency == 25.0));
+        }
+    }
+
+    let before = s.doc.styles.get("Heading1").unwrap().clone();
+    let old = chr_with(json!([{"type": "solid", "color": "FF0000", "bogus": 1}]), true);
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "chr": {"fmtChange": {"rev": 0, "old": old}}})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(ref detail) if detail.contains("unknown field") && detail.contains("bogus")), "{err:?}");
+    assert_eq!(s.doc.styles.get("Heading1"), Some(&before));
+}
+
+#[test]
+fn styles_modify_checks_numeric_text_fill_tags() {
+    let mut refused = s();
+    let before = refused.doc.styles.get("Heading1").unwrap().clone();
+    for fill in [
+        json!({"type": 0, "bogus": 1}),
+        json!({"type": 1, "color": "FF0000", "bogus": 1}),
+        json!({"type": 2, "stops": [{"pos": 0, "color": "112233"}], "bogus": 1}),
+        json!({"type": 2, "stops": [{"pos": 0, "color": "112233", "bogus": 1}]}),
+        json!([2, [{"pos": 0, "color": "112233", "bogus": 1}], 45]),
+    ] {
+        let err = refused
+            .run("styles.modify", &json!({"style": "Heading1", "name": "Renamed", "para": {"spaceBefore": 123}, "chr": {"textEffects": [fill]}}))
+            .unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(ref detail) if detail.contains("unknown field") && detail.contains("bogus")), "{err:?}");
+        assert_eq!(refused.doc.styles.get("Heading1"), Some(&before));
+    }
+
+    let stops = json!([{"pos": 0, "color": "112233"}, [100, "445566", 25]]);
+    for (fill, named) in [
+        (json!({"type": 0}), json!({"type": "none"})),
+        (json!([0]), json!({"type": "none"})),
+        (json!({"type": 1, "color": "FF0000"}), json!({"type": "solid", "color": "FF0000", "transparency": 0.0})),
+        (json!([1, "FF0000", 0]), json!({"type": "solid", "color": "FF0000", "transparency": 0.0})),
+        (json!({"type": 2, "stops": stops, "angle": 45}), json!({"type": "gradient", "stops": stops, "angle": 45})),
+        (json!([2, stops, 45]), json!({"type": "gradient", "stops": stops, "angle": 45})),
+    ] {
+        let set_fill = |fill| {
+            let mut s = s();
+            s.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": fill}}})).unwrap();
+            s.doc.styles.get("Heading1").unwrap().chr.text_effects.as_ref().unwrap().fill.clone().unwrap()
+        };
+        assert_eq!(set_fill(fill), set_fill(named));
+    }
 }
 
 /// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
@@ -15068,7 +15211,7 @@ fn export_png_refuses_a_path_that_is_not_png() {
 #[test]
 fn ime_body_epoch_marks_body_replacements_not_edits() {
     let mut s = s();
-    let id = s.document_id();
+    let document_id = s.document_id();
     run(&mut s, "text.insert", json!({"text": "one"}));
     let first = s.ime_body_epoch();
     run(&mut s, "text.insert", json!({"text": " two"}));
@@ -15077,7 +15220,7 @@ fn ime_body_epoch_marks_body_replacements_not_edits() {
     run(&mut s, "document.setText", json!({"text": "same text"}));
     let replaced = s.ime_body_epoch();
     assert!(replaced > first, "setText replaces the body under the same document id");
-    assert_eq!(s.document_id(), id, "the document id itself is unchanged");
+    assert_eq!(s.document_id(), document_id, "the document id itself is unchanged");
 
     // The same text again still replaces the body: a composition must not survive on content
     // equality.
@@ -15467,6 +15610,37 @@ fn export_png_rejects_a_page_number_that_does_not_fit() {
     assert!(matches!(r, Err(crate::CmdError::Params(_))), "page u64::MAX: {r:?}");
     assert!(!target.exists(), "no file is written for an invalid page");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn screen_text_smoothing_is_a_persistent_preference_not_document_formatting() {
+    use crate::cmd::view::TextSmoothing;
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Screen text test", "raw": true}));
+    let before = serde_json::to_value(&s.doc).unwrap();
+    let docx_before = wordcraft_docx::write(&s.doc).unwrap();
+    s.dirty = false;
+    assert_eq!(s.prefs.text_smoothing, TextSmoothing::System, "follows the system until the user chooses");
+    for (value, expected) in [("subpixel", TextSmoothing::Subpixel), ("grayscale", TextSmoothing::Grayscale), ("system", TextSmoothing::System)] {
+        let r = run(&mut s, "view.textSmoothing", json!({"value": value}));
+        assert_eq!(r["textSmoothing"], value);
+        assert_eq!(s.prefs.text_smoothing, expected);
+        assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+        assert!(!s.dirty);
+        assert_eq!(wordcraft_docx::write(&s.doc).unwrap(), docx_before);
+        let restored: crate::Prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+        assert_eq!(restored.text_smoothing, expected);
+    }
+    run(&mut s, "view.textSmoothing", json!({"value": "subpixel"}));
+    for v in [json!({}), json!({"value": "lcd"}), json!({"value": 42}), json!({"value": null}), json!({"value": ["subpixel"]})] {
+        assert!(s.run("view.textSmoothing", &v).is_err(), "{v}");
+        assert_eq!(s.prefs.text_smoothing, TextSmoothing::Subpixel, "a refused value changes nothing");
+    }
+    let legacy: crate::Prefs = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(legacy.text_smoothing, TextSmoothing::System);
+    let future: crate::Prefs = serde_json::from_value(json!({"textSmoothing":"future", "countNotes":false})).unwrap();
+    assert_eq!(future.text_smoothing, TextSmoothing::System);
+    assert!(!future.count_notes);
 }
 
 #[test]
