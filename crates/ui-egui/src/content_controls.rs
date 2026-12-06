@@ -497,28 +497,41 @@ mod tests {
         assert!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font Size").is_focused(), "the ribbon field has the keyboard");
     }
 
+    fn assert_list_close_returns_focus_to_page(h: &mut egui_kittest::Harness<'static, WordApp>) {
+        let caret = h.state().session.sel.focus.clone();
+        let button = h.get_by_label("Choose item").rect().center();
+        click_at(h, button);
+        assert!(popup_open(h.state()), "the list is open");
+        assert_eq!(h.state().session.sel.focus, caret, "the list button leaves the caret in place");
+        h.key_press(egui::Key::Escape);
+        crate::test_harness::frames(h, 2);
+        assert!(!popup_open(h.state()), "Escape closes the list");
+        assert!(page_focused(h), "Escape gives the keyboard back to the page");
+
+        click_at(h, button);
+        assert!(popup_open(h.state()), "the list opens again");
+        let row = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "B").rect().center();
+        click_at(h, row);
+        assert!(!popup_open(h.state()), "the pick closes the list");
+        assert!(page_focused(h), "the pick gives the keyboard back to the page");
+    }
+
+    /// #7862: a press on the list button leaves the keyboard with the page, so the list gives it
+    /// back to the page when it closes, by Escape or by a pick.
+    #[test]
+    fn closing_the_list_gives_the_keyboard_back_to_the_page() {
+        let mut h = dropdown_harness();
+        focus_page(&mut h);
+        assert_list_close_returns_focus_to_page(&mut h);
+    }
+
     /// #7862 and #8407: closing the list returns focus to the page even when a ribbon field held it
     /// before the list opened. Clicking the list button still leaves the caret in place.
     #[test]
     fn closing_the_list_returns_focus_to_the_page_from_a_ribbon_field() {
         let mut h = dropdown_harness();
         focus_font_size(&mut h);
-        let caret = h.state().session.sel.focus.clone();
-        let button = h.get_by_label("Choose item").rect().center();
-        click_at(&mut h, button);
-        assert!(popup_open(h.state()), "the list is open");
-        assert_eq!(h.state().session.sel.focus, caret, "the list button leaves the caret in place");
-        h.key_press(egui::Key::Escape);
-        crate::test_harness::frames(&mut h, 2);
-        assert!(!popup_open(h.state()), "Escape closes the list");
-        assert!(page_focused(&h), "Escape gives the keyboard back to the page");
-
-        click_at(&mut h, button);
-        assert!(popup_open(h.state()), "the list opens again");
-        let row = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "B").rect().center();
-        click_at(&mut h, row);
-        assert!(!popup_open(h.state()), "the pick closes the list");
-        assert!(page_focused(&h), "the pick gives the keyboard back to the page");
+        assert_list_close_returns_focus_to_page(&mut h);
     }
 
     fn check_box_is_ticked(h: &egui_kittest::Harness<'static, WordApp>) -> bool {
@@ -595,10 +608,18 @@ mod tests {
         assert!(popup_open(h.state()), "the calendar is open");
         assert_eq!(h.state().session.doc.plain_text(story), "2000-01-15tail text", "the date starts at the fixture value");
         let today_button = h.get_by_label("Today").rect().center();
-        let (year, month, day) = today();
+        let text_for_today = || {
+            let (year, month, day) = today();
+            format!("{year:04}-{month:02}-{day:02}tail text")
+        };
+        // The button uses the date of its click frame, which can cross local midnight.
+        let before_click = text_for_today();
         click_at(&mut h, today_button);
+        let after_click = text_for_today();
         assert!(!popup_open(h.state()), "picking Today closes the calendar");
-        assert_eq!(h.state().session.doc.plain_text(story), format!("{year:04}-{month:02}-{day:02}tail text"), "the pick changes the date");
+        let text = h.state().session.doc.plain_text(story);
+        assert_ne!(text, "2000-01-15tail text", "the pick changes the date");
+        assert!(text == before_click || text == after_click, "Today picked {text:?}; expected {before_click:?} or {after_click:?}");
         end_key_reaches_page(&mut h);
     }
 

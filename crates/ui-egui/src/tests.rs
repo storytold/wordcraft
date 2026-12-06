@@ -100,47 +100,11 @@ fn title_stem_omits_nul_from_each_title_source() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn non_latin_names_in_the_recover_list_get_a_face() {
-    use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    use craft::host::Wake;
-    use craft::i18n::Han;
-    use craft::ui::fonts::{FontCandidates, SystemCandidates};
+    use craft::ui::fonts::FontCandidates;
 
-    struct RecordingCandidates {
-        scripts: Mutex<Vec<String>>,
-    }
-
-    impl RecordingCandidates {
-        fn new() -> Arc<Self> {
-            Arc::new(Self { scripts: Mutex::new(Vec::new()) })
-        }
-
-        fn scripts(&self) -> Vec<String> {
-            self.scripts.lock().map(|guard| guard.clone()).unwrap_or_default()
-        }
-    }
-
-    impl FontCandidates for RecordingCandidates {
-        fn files(&self, script: &str, han: Option<Han>) -> Vec<PathBuf> {
-            if let Ok(mut scripts) = self.scripts.lock() {
-                scripts.push(script.to_owned());
-            }
-            SystemCandidates.files(script, han)
-        }
-
-        fn covers(&self, data: &[u8], c: char) -> Option<u32> {
-            SystemCandidates.covers(data, c)
-        }
-
-        fn pending(&self) -> bool {
-            SystemCandidates.pending()
-        }
-
-        fn wake_when_ready(&self, wake: Wake) {
-            SystemCandidates.wake_when_ready(wake);
-        }
-    }
+    use crate::test_harness::RecordingCandidates;
 
     let with_copy = |name: &str| {
         let root = std::env::temp_dir().join(format!(
@@ -181,8 +145,11 @@ fn non_latin_names_in_the_recover_list_get_a_face() {
     let (h_latin, spy_latin) = with_copy("Synthetic draft");
     assert!(h_latin.query_by_label("Synthetic draft").is_some(), "Latin names are listed");
     assert!(!spy_latin.scripts().iter().any(|s| s == "Hani"), "Latin recovered name asks for no Hani font: {:?}", spy_latin.scripts());
-    let (h_cjk, spy_cjk) = with_copy("会议记录-草稿");
-    assert!(h_cjk.query_by_label("会议记录-草稿").is_some(), "a CJK name in Recover is listed");
+    // Include U+3400 (outside the translation catalog subsets) so an embedded Chinese interface
+    // face still asks the on-demand loader for a Hani face (#9507).
+    let cjk_name = "会议记录-草稿\u{3400}";
+    let (h_cjk, spy_cjk) = with_copy(cjk_name);
+    assert!(h_cjk.query_by_label(cjk_name).is_some(), "a CJK name in Recover is listed");
     assert!(spy_cjk.scripts().iter().any(|s| s == "Hani"), "CJK recovered name asks for a Hani font: {:?}", spy_cjk.scripts());
 }
 
@@ -4465,6 +4432,32 @@ fn shift_f10_opens_the_context_menu_at_the_caret() {
     h.step();
     assert!(h.state().canvas.context_menu_open);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire");
+}
+
+#[test]
+fn context_menu_wrap_text_submenu_returns_focus_to_page() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    for _ in 0..6 {
+        h.step();
+    }
+    h.state_mut().run("insert.shape", json!({"shape": "rect"})).unwrap();
+    h.step();
+    h.state_mut().run("ui.contextMenu", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.state().canvas.context_menu_open, "context menu opened");
+
+    h.get_by_role_and_label(Role::MenuItem, "Wrap Text").hover();
+    h.step();
+    h.step();
+    h.get_by_role_and_label(Role::MenuItemRadio, "Square").click();
+    h.step();
+    h.step();
+
+    let ctx = h.ctx.clone();
+    assert!(h.state().canvas.focused(&ctx), "page regains keyboard focus after Wrap Text submenu action");
 }
 
 /// #7673: with nothing selected the text menu greys Cut and Copy, as production did; a selection enables them.

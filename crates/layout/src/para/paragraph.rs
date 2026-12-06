@@ -64,6 +64,7 @@ impl Slot {
             dot: false,
             kern: 0.0,
             metric_notice: 0,
+            substituted_mask: 0,
         }
     }
 }
@@ -596,7 +597,8 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
         x += c.adv;
     }
     let metric_notice = b.merge_metric_notices(cl.clusters.iter().map(|cluster| cluster.metric_notice));
-    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, metric_notice })
+    let substituted_mask = cl.clusters.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
+    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, metric_notice, substituted_mask })
 }
 
 /// A label's clusters (in visual order) and the glyphs they index, shaped and taken back out of

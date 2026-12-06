@@ -220,6 +220,29 @@ fn resolve(path: &str) -> Result<PathBuf, String> {
     resolve_absolute(path, &absolute)
 }
 
+/// Whether `before` and `after` refer to the same filesystem entry.
+fn same_entry(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (before.dev(), before.ino()) == (after.dev(), after.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (before, after);
+        true
+    }
+}
+
+/// Only accept `canonicalize` (for on-disk case) when `canon` stays in `resolved_folder` under
+/// the same name and, on Unix, matches `entry_meta`'s device and inode, so a symlink swapped in
+/// after `symlink_metadata` cannot redirect outside -> inside (#9292, #9396).
+fn accept_canonical_entry(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path) -> bool {
+    canon.parent() == Some(resolved_folder)
+        && canon.file_name().is_some_and(|c| c.to_string_lossy().eq_ignore_ascii_case(&name.to_string_lossy()))
+        && std::fs::symlink_metadata(canon).is_ok_and(|canon_meta| !canon_meta.file_type().is_symlink() && same_entry(entry_meta, &canon_meta))
+}
+
 /// The directory entry `path` names: its folder resolved as [`resolve`] resolves it, then its own
 /// name as given, so a link there is the entry itself, not what it leads to. That entry is what
 /// replacing or removing the file changes. What exists and isn't a link gets its real case, which
@@ -231,12 +254,10 @@ fn resolve_entry(path: &str) -> Result<PathBuf, String> {
     };
     let resolved_folder = resolve_absolute(path, folder)?;
     let entry = resolved_folder.join(name);
-    // Only accept `canonicalize` (for on-disk case) when it stays in `resolved_folder` under the
-    // same name, so a symlink swapped in after `symlink_metadata` cannot redirect outside -> inside (#9292).
-    if std::fs::symlink_metadata(&entry).is_ok_and(|m| !m.file_type().is_symlink())
+    if let Ok(entry_meta) = std::fs::symlink_metadata(&entry)
+        && !entry_meta.file_type().is_symlink()
         && let Ok(canon) = std::fs::canonicalize(&entry)
-        && canon.parent() == Some(resolved_folder.as_path())
-        && canon.file_name().is_some_and(|c| c.to_string_lossy().eq_ignore_ascii_case(&name.to_string_lossy()))
+        && accept_canonical_entry(resolved_folder.as_path(), name, &entry_meta, &canon)
     {
         return Ok(canon);
     }
@@ -502,6 +523,27 @@ mod tests {
         std::os::unix::fs::symlink(base.join("out"), &link).unwrap();
         let e = roots.check(&s(link), Access::Write).unwrap_err();
         assert!(e.contains("outside the write root"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// On a case-sensitive filesystem, swapping a sibling `OUT` directory for a symlink `OUT -> out`
+    /// between `symlink_metadata` and `canonicalize` must not be accepted as the write root (#9396).
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_case_variant_symlink_is_not_accepted_as_canonical_entry() {
+        let (base, _roots) = folders("case-swap");
+        let sibling = base.join("OUT");
+        if std::fs::create_dir(&sibling).is_ok() {
+            let entry_meta = std::fs::symlink_metadata(&sibling).unwrap();
+            std::fs::remove_dir(&sibling).unwrap();
+            std::os::unix::fs::symlink(base.join("out"), &sibling).unwrap();
+            let resolved_folder = std::fs::canonicalize(&base).unwrap();
+            let canon = std::fs::canonicalize(&sibling).unwrap();
+            assert!(
+                !accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("OUT"), &entry_meta, &canon),
+                "swapped case-variant symlink should be rejected by file identity check"
+            );
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 
