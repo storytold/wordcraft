@@ -37,7 +37,7 @@ pub mod colors;
 pub mod content_controls;
 pub mod control;
 #[cfg(not(target_arch = "wasm32"))]
-mod wingman;
+craft_wingman::bind!(wordcraft);
 #[cfg(not(target_arch = "wasm32"))]
 pub use craft_wingman::set_config_dir as set_wingman_config_dir;
 pub mod credits;
