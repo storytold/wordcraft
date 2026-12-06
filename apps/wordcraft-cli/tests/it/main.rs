@@ -1,6 +1,7 @@
 #[cfg(unix)]
 mod closed_stdout;
 mod convert_fields;
+mod convert_font_notices;
 mod convert_region;
 mod custom_dictionary;
 mod folder_options;
