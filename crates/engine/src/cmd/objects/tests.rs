@@ -2484,3 +2484,55 @@ fn a_share_of_the_page_stays_with_its_object() {
     let (x0, x1) = rects.iter().fold((f32::MAX, f32::MIN), |(a, b), r| (a.min(r[0]), b.max(r[0] + r[2])));
     assert!((x0 - shown[0]).abs() < 0.5 && (x1 - (shown[0] + shown[2])).abs() < 0.5, "{rects:?} in {shown:?}");
 }
+
+/// #9802: `picture.size` / `shape.size` work from the drawn size when a share applies, and clear
+/// the share of any side they set even when the new value equals the object's hidden own size.
+#[test]
+fn size_command_uses_drawn_size_and_clears_share_even_at_own_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let half_page = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+    let share_of = |s: &Session| selected(s).and_then(|(_, o)| o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h)));
+
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one"})).unwrap();
+    let (page_w, page_h) = (s.doc.last_section.page_w, s.doc.last_section.page_h);
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = half_page;
+            f.rel_h = half_page;
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (pos, _) = selected(&s).unwrap();
+    assert!((rect_of(&mut s, &pos)[2] - page_w / 2.0).abs() < 0.5);
+    assert!((rect_of(&mut s, &pos)[3] - page_h / 2.0).abs() < 0.5);
+
+    // Scaling by 50% scales from the drawn half-page size, not the hidden 100x50 own size.
+    s.run("shape.size", &json!({"scale": 50})).unwrap();
+    assert_eq!(share_of(&s), Some((None, None)));
+    let (pos, _) = selected(&s).unwrap();
+    let scaled = rect_of(&mut s, &pos);
+    assert!((scaled[2] - page_w / 4.0).abs() < 0.5, "{scaled:?}");
+    assert!((scaled[3] - page_h / 4.0).abs() < 0.5, "{scaled:?}");
+
+    // Setting width to the hidden own width (100) with lockAspect=false clears rel_w while keeping rel_h.
+    s.run("shape.size", &json!({"width": 100, "height": 50, "lockAspect": false})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = half_page;
+            f.rel_h = half_page;
+        }
+    })
+    .unwrap();
+    s.touch();
+    s.run("shape.size", &json!({"width": 100, "lockAspect": false})).unwrap();
+    assert_eq!(share_of(&s), Some((None, half_page)));
+    let (pos, _) = selected(&s).unwrap();
+    let resized = rect_of(&mut s, &pos);
+    assert!((resized[2] - 100.0).abs() < 0.5, "{resized:?}");
+    assert!((resized[3] - page_h / 2.0).abs() < 0.5, "{resized:?}");
+}
