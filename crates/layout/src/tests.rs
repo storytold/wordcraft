@@ -21691,3 +21691,17 @@ fn top_and_bottom_float_in_cell_keeps_cache_hits_on_shift() {
     assert!(y_after > y_before + 10.0, "cell paragraphs below shifted down ({y_before} -> {y_after})");
     assert_eq!(c.misses, misses + 1, "only the edited cell paragraph should miss the cache");
 }
+
+/// #9830 review: a share in a header or footer is of the page as headers and footers are laid out
+/// on it, upright, even on a page whose body text runs down; the body's is of the page on its side.
+#[test]
+fn a_header_share_is_of_the_upright_page_in_a_turned_section() {
+    let mut d = Document::from_text("Body");
+    d.last_section.text_direction = wordcraft_doc::props::TextDirection::Down;
+    let (w, h) = (d.last_section.page_w, d.last_section.page_h);
+    let l = lay(&d);
+    let opts = LayoutOptions::default();
+    let base = |si| crate::share_base_on(&d, &l.pages[0], si, &opts, wordcraft_doc::para::SizeFrom::Page, true);
+    assert_eq!(base(None), w, "a header's share across is of the page's width");
+    assert_eq!(base(Some(0)), h, "the body's, laid out on the page on its side, is of its height");
+}

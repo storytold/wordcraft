@@ -189,13 +189,23 @@ fn reflow_sect(first: &SectionProps, opts: &LayoutOptions) -> SectionProps {
 }
 
 /// What a share of `from` is a share of, across or down, for a floating object drawn on `page` and
-/// anchored in section `si` (`None`: the page's own, as for a header's or footer's), in a layout
+/// anchored in section `si` (`None`: a header's or footer's, laid out upright on the page with its section's own frame), in a layout
 /// made with `opts`: as layout sized it, on the page frame it placed that section's objects with
 /// there ([`Page::sect_frames`]: as wide as the window in the continuous views, on its side in a
 /// turned section). Ungrouping a share-sized group works its members' shares out from it (#9830).
 pub fn share_base_on(doc: &Document, page: &Page, si: Option<usize>, opts: &LayoutOptions, from: wordcraft_doc::para::SizeFrom, across: bool) -> f32 {
-    let si = si.unwrap_or(page.section);
-    let Some((_, sect)) = page.sect_frames.iter().rev().find(|(s, _)| *s <= si).or_else(|| page.sect_frames.first()) else { return 0.0 };
+    let sections = doc.sections();
+    let sect: &SectionProps = match si {
+        // Headers and footers are laid out upright on the page, with its section's own frame.
+        None => match sections.get(page.section) {
+            Some((_, s)) => s,
+            None => return 0.0,
+        },
+        Some(si) => match page.sect_frames.iter().rev().find(|(s, _)| *s <= si).or_else(|| page.sect_frames.first()) {
+            Some((_, s)) => s,
+            None => return 0.0,
+        },
+    };
     let mirror = doc.settings.mirror_margins && !Mode::of(opts.view).reflow;
     crate::floats::share_base(&crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number: page.number, mirror }, from, across)
 }
