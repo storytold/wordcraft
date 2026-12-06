@@ -897,11 +897,17 @@ impl<'a> Flow<'a> {
             edges.up = (y - edges.top - end).max(0.0);
         }
         let end = push_para(&mut items, (StoryRef::Body, &[self.block as u32]), &self.pl, (l0, l1), (x, y), self.width, edges);
-        // A paragraph all on the line it shares (#3986) drew no box (`push_para`): nothing to close,
-        // and nothing for the next member to join (it draws its own top border).
+        // A paragraph all on the line it shares (#3986) drew no box (`push_para`): that line shows the
+        // box of the paragraph before. Of that one's group, it goes on in its box, keeping its end
+        // and its pending close (and ends it below, ending the group); else the next member draws
+        // its own top border.
         let boxed = !(l0 == 0 && l1 <= 1 && self.pl.shares_line());
-        pb.para_end = boxed.then_some((pb.pages.len(), pb.col, end));
-        pb.group_close = if l1 >= n && rooms.below && boxed { group_end(&self.pl, x, self.width, end) } else { (Vec::new(), end) };
+        if boxed {
+            pb.para_end = Some((pb.pages.len(), pb.col, end));
+            pb.group_close = if l1 >= n && rooms.below { group_end(&self.pl, x, self.width, end) } else { (Vec::new(), end) };
+        } else if !rooms.above {
+            (pb.para_end, pb.group_close) = (None, (Vec::new(), end));
+        }
         // Late floats whose anchor line came here after all are placed with these lines.
         self.late.piece = (pb.pages.len(), pb.col);
         if !pb.web && !self.late.placed.is_empty() {
@@ -940,6 +946,9 @@ impl<'a> Flow<'a> {
         if let (Some(f), Some(l)) = (self.pl.lines.get(l0), self.pl.lines.get(l1 - 1)) {
             pb.y = y + (l.top + l.height - f.top);
             pb.content_bottom = pb.content_bottom.max(pb.y);
+        }
+        if !boxed && rooms.above && !rooms.below {
+            pb.close_group();
         }
         self.l0 = l1;
     }

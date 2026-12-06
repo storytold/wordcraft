@@ -20022,6 +20022,36 @@ fn a_member_after_one_on_a_shared_line_draws_its_top_border() {
     assert_eq!(widths, vec![0.5, 0.5], "Three's own top and bottom rules, no between rule");
 }
 
+/// A member all on the line it shares with a member before it, whose mark is hidden (#3986), goes
+/// on in that one's box: the group closes below it at a page break, joins the next member on the
+/// same page, and ends below it when it is the group's last member.
+#[test]
+fn a_member_on_a_shared_line_goes_on_in_the_box_it_shares() {
+    use wordcraft_doc::para_block;
+    let doc = |c_ruled: bool, c_break: bool| {
+        let mut a = ruled_para("Alpha", boxed(1.0));
+        a.mark.hidden = Some(true);
+        let mut c = ruled_para("Gamma", if c_ruled { boxed(1.0) } else { None });
+        c.props.page_break_before = Some(c_break);
+        let mut d = Document::from_text("");
+        d.body = vec![para_block(a), para_block(ruled_para("Beta", boxed(1.0))), para_block(c)];
+        lay(&d)
+    };
+    let on = |l: &DocLayout, page: usize| horizontal_rules(l).iter().filter(|r| r.0 == page).count();
+    // Gamma on the next page: the first page's box closes, Gamma has its own.
+    let l = doc(true, true);
+    assert_eq!((on(&l, 0), on(&l, 1)), (2, 2), "{:?}", horizontal_rules(&l));
+    // Gamma on the same page: one box from Alpha's top to Gamma's bottom.
+    let l = doc(true, false);
+    assert_eq!(on(&l, 0), 2, "{:?}", horizontal_rules(&l));
+    // Gamma unbordered: the box closes below the shared line, Gamma below its rule.
+    let l = doc(false, false);
+    let rules = horizontal_rules(&l);
+    assert_eq!(rules.len(), 2, "{rules:?}");
+    let gamma = pieces_of(&l, 2)[0].2;
+    assert!(rules.iter().all(|r| r.1 < gamma), "Gamma at {gamma}: {rules:?}");
+}
+
 /// A three-line paragraph at the top of a page with room for two keeps them there (the third
 /// line goes over): its top border's band doesn't make the page count as not empty, which moved
 /// it whole, overflowing a single line (an orphan) instead.
