@@ -23,7 +23,7 @@ use format::{align, asian_typography, cur, direction, line_spacing, ls, set_alig
 pub use format::{cur as selection_para, fmt, indent, outdent};
 pub use lists::{ListButtons, list_buttons, manage_list, touch_all};
 use lists::{list, restart_numbering};
-pub(crate) use outline::{ensure_heading_style, set_heading};
+pub(crate) use outline::{ensure_builtin_style, ensure_heading_style, set_heading};
 use outline::{move_paras, outline_step, sort};
 use styles::{apply_style, apply_styles, create_style, delete_style, modify_style, set_visibility, style_id, update_to_match};
 pub use tabs_borders::border_sides;
