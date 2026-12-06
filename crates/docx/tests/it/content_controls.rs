@@ -1058,3 +1058,20 @@ fn block_mc_unselected_fallback_wrap_preserves_choice_repair() {
     let d = read(&package(&body)).expect("Choice must recover despite wrapped Fallback bomb");
     assert_eq!(d.plain_text(StoryRef::Body), "Choice recovered");
 }
+
+/// Wrapped text inside a selected `mc:AlternateContent` run-child branch (e.g.
+/// `<mc:Choice><w:t><w:r><w:t>X</w:t></w:r></w:t></mc:Choice>`) is repaired so the reader does
+/// not drop `X`, while preserving outer run formatting.
+#[test]
+fn mc_run_child_branch_with_wrapped_text_recovers_inner_run() {
+    let mc =
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+    let body = format!(
+        r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:t>Pre<w:r><w:t>X</w:t></w:r>Post</w:t></mc:Choice><mc:Fallback><w:t>FB</w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    let d = read(&package(&body)).expect("wrapped run-child MC must read");
+    assert_eq!(d.plain_text(StoryRef::Body), "PreXPost");
+    let para = d.body[0].as_para().expect("para");
+    let off_x = para.text.find('X').expect("X");
+    assert_eq!(para.props_of_char(off_x).bold, Some(true), "X must inherit outer bold");
+}

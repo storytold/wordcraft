@@ -2392,8 +2392,16 @@ fn push_nested_inline_node(mut inner: El, rtpl: &RunTemplate, tag: &TextTag<'_>,
         return;
     }
     let mc_kind = (ctx.ns.mc_local_el(&inner) == Some("AlternateContent")).then(|| classify_mc_alternate_content(&mut ctx.ns, &inner, 0));
-    if is_run_child_element(&ctx.ns, &inner) || mc_kind == Some(McBranchKind::RunChild) {
+    if is_run_child_element(&ctx.ns, &inner) {
         if apply_ns_frames(&mut inner, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
+            && let Some(wrapped) = wrap_in_run(rtpl, inner, &mut ctx.budget)
+        {
+            out.push(Node::El(wrapped));
+        }
+    } else if mc_kind == Some(McBranchKind::RunChild) {
+        if mc_run_child_has_wrapped_text(&mut ctx.ns, &inner, 0) {
+            flatten_mc_run_child(inner, rtpl, scope_ns_start, ctx, out, 0);
+        } else if apply_ns_frames(&mut inner, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
             && let Some(wrapped) = wrap_in_run(rtpl, inner, &mut ctx.budget)
         {
             out.push(Node::El(wrapped));
@@ -2424,6 +2432,73 @@ fn push_nested_inline_node(mut inner: El, rtpl: &RunTemplate, tag: &TextTag<'_>,
             out.push(Node::El(run_el));
         }
     }
+}
+
+fn mc_run_child_has_wrapped_text(ns: &mut NsScope, ac: &El, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let Some(branch) = select_mc_branch(ns, ac) else {
+        return false;
+    };
+    ns.push(ac);
+    ns.push(branch);
+    let found = branch.children.iter().any(|n| match n {
+        Node::El(c) if ns.mc_local_el(c) == Some("AlternateContent") => mc_run_child_has_wrapped_text(ns, c, depth + 1),
+        Node::El(c) => is_text_tag(ns, c) && has_element_child(c),
+        _ => false,
+    });
+    ns.pop();
+    ns.pop();
+    found
+}
+
+fn flatten_mc_run_child(ac: El, rtpl: &RunTemplate, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>, depth: usize) {
+    if ctx.budget.exhausted || depth > MAX_DEPTH {
+        return;
+    }
+    let Some(branch_idx) = select_mc_branch_index(&mut ctx.ns, &ac) else {
+        return;
+    };
+    ctx.ns.push(&ac);
+    if let Some(Node::El(branch)) = ac.children.into_iter().nth(branch_idx) {
+        ctx.ns.push(&branch);
+        for item in branch.children {
+            if ctx.budget.exhausted {
+                break;
+            }
+            let Node::El(mut c) = item else {
+                continue;
+            };
+            if ctx.ns.mc_local_el(&c) == Some("AlternateContent")
+                && classify_mc_alternate_content(&mut ctx.ns, &c, depth + 1) == McBranchKind::RunChild
+            {
+                if mc_run_child_has_wrapped_text(&mut ctx.ns, &c, depth + 1) {
+                    flatten_mc_run_child(c, rtpl, scope_ns_start, ctx, out, depth + 1);
+                } else if apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
+                    && let Some(wrapped) = wrap_in_run(rtpl, c, &mut ctx.budget)
+                {
+                    out.push(Node::El(wrapped));
+                }
+            } else if is_text_tag(&ctx.ns, &c) && has_element_child(&c) {
+                if !apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget) {
+                    break;
+                }
+                ctx.ns.push(&c);
+                let shell_cost = el_shell_cost(&c.name, &c.attrs);
+                let inner_tag = TextTag { name: &c.name, attrs: &c.attrs, shell_cost };
+                flatten_text_children(c.children, rtpl, &inner_tag, scope_ns_start, ctx, out);
+                ctx.ns.pop();
+            } else if is_run_child_element(&ctx.ns, &c)
+                && apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
+                && let Some(wrapped) = wrap_in_run(rtpl, c, &mut ctx.budget)
+            {
+                out.push(Node::El(wrapped));
+            }
+        }
+        ctx.ns.pop();
+    }
+    ctx.ns.pop();
 }
 
 fn inherit_para_and_run_props(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx) {
@@ -3225,5 +3300,32 @@ mod tests {
         assert!(out_str.contains(">Deep</q:t>"), "deeply nested text must survive: {out_str}");
         assert!(out_str.contains(&format!(r#"xmlns:q="{W_NS}""#)), "innermost namespace override must win");
         assert_eq!(out_str.matches(&big_uri).count(), 1, "large namespace must be materialized only on the moved run");
+    }
+
+    #[test]
+    fn mc_run_child_branch_repairs_nested_wrapped_text_and_keeps_plain_branch_intact() {
+        let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+
+        // Selected Choice has wrapped `<w:t><w:r><w:t>X</w:t></w:r></w:t>` -> flattened into valid runs.
+        let wrapped = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14" xmlns:q="{W_NS}"><q:t>Before<q:r><q:t>X</q:t></q:r>After</q:t><w:tab/><q:t>Tail</q:t></mc:Choice><mc:Fallback><w:t>FB</w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let out = normalize_xml(wrapped.as_bytes()).expect("wrapped run-child MC must normalize");
+        let _ = parse_strict_ns(&out);
+        let out_str = String::from_utf8(out).expect("utf-8");
+        assert!(out_str.contains(">X</q:t>"), "inner wrapped text X must survive: {out_str}");
+        assert!(!out_str.contains("FB"), "unselected fallback must not leak: {out_str}");
+
+        // Selected Choice has only plain direct-text `<w:t>` -> preserves `<mc:AlternateContent>` wrapper.
+        let plain = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:t>Direct</w:t></mc:Choice><mc:Fallback><w:t>FB</w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let plain_out = normalize_xml(plain.as_bytes()).expect("plain run-child MC must normalize");
+        let _ = parse_strict_ns(&plain_out);
+        let plain_str = String::from_utf8(plain_out).expect("utf-8");
+        assert!(
+            plain_str.contains("<mc:AlternateContent") && plain_str.contains("</mc:AlternateContent>"),
+            "direct-text run-child MC must keep wrapper: {plain_str}"
+        );
     }
 }
