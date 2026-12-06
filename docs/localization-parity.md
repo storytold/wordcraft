@@ -13,7 +13,7 @@ native-speaker review (human).
 
 ## What Word ships (measured by listing the bundle)
 
-- **31 interface languages** (31 `.lproj` folders incl. Base): ar, cs, da, de, el, en, en-GB, es,
+- **30 interface languages** (31 `.lproj` folders incl. Base): ar, cs, da, de, el, en, en-GB, es,
   es-MX, fi, fr, fr-CA, he, hu, id, it, ja, ko, nl, no, pl, pt (BR), pt-PT, ru, sk, sv, th, tr,
   zh-CN, zh-TW. Arabic and Hebrew get a mirrored interface. No Hindi or Vietnamese interface on Mac.
 - **120 proofing tools** (`SharedSupport/Proofing Tools`): spellers for ~50 languages, grammar
@@ -83,7 +83,8 @@ English, as craft-i18n's matching has no Norwegian folding) has 2,590 entries in
 92 are terms that stay in English in Norwegian professional use (citation styles such as APA,
 IEEE and MLA, `Markdown (*.md)`, units such as `cm`, and product names). The catalog is an
 AI-assisted draft written from the English meaning and checked against the sibling catalogs;
-native review is welcome. New documents are written in Norwegian (Bokmål) (`nb-NO`):
+native review is welcome. Unless a saved proofing default (Set As Default) overrides it,
+new documents are written in Norwegian (Bokmål) (`nb-NO`):
 spelling and hyphenation come from the `nb` Language pack (language-packs-2), which the
 missing-pack bar offers to install; there are no Norwegian grammar rules. The interface
 language is chosen in Options or with `{"value":"nb"}`.
