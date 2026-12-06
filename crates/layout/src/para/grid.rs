@@ -58,7 +58,8 @@ pub fn is_east_asian(c: char) -> bool {
         | 0xFE30..=0xFE4F | 0xFF01..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFF)
 }
 
-/// Character grid (`linesAndChars`): East Asian characters advance by their size (scaled by
+/// Character grid (`linesAndChars`): East Asian characters (with those `w:hint="eastAsia"` puts
+/// in the East Asian font) advance by their size (scaled by
 /// `w:w`) plus the grid's adjustment ([`Grid::advance`]: one pitch at the default size) plus their
 /// character spacing, the glyph centred in its advance; Latin text stays proportional. When
 /// everything snaps (`snapToChars`) all text takes whole cells: an East Asian character as many
@@ -72,11 +73,14 @@ pub(super) fn snap_chars(b: &mut Builder, text: &str, grid: &Grid) {
             continue;
         }
         let Some(ch) = text.get(c.start..).and_then(|t| t.chars().next()) else { continue };
-        let east_asian = is_east_asian(ch);
+        let st = b.styles.get(c.style as usize);
+        // Characters `w:hint="eastAsia"` sets in the East Asian font count as East Asian text (WPS:
+        // hinted “ ” — … · advance 15.8 pt on a 15.8 pt grid for 16 pt, as ideographs do, and take
+        // their cells under `snapToChars`).
+        let east_asian = is_east_asian(ch) || (st.is_some_and(|st| st.rc.hint_ea) && hint_ambiguous(ch));
         if !(east_asian || (grid.snap_all && c.kind == ClKind::Text)) {
             continue;
         }
-        let st = b.styles.get(c.style as usize);
         let adv = if grid.snap_all {
             let fill = if east_asian { st.map_or(base, |st| st.size) } else { c.adv };
             let cells = (fill / pitch - 0.01).ceil();

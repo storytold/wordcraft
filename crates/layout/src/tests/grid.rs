@@ -232,6 +232,38 @@ fn east_asian_hint_sets_ambiguous_punctuation_in_the_east_asian_font() {
 }
 
 #[test]
+fn east_asian_hint_puts_ambiguous_punctuation_on_the_character_grid() {
+    // WPS on a 15.8 pt grid for 16 pt: hinted “ ” — … · advance 15.8 pt like the ideographs
+    // beside them (unhinted, in the Latin font, they keep their own widths), and under
+    // `snapToChars` they take as many cells as the ideographs.
+    let text = "汉“汉”—…·";
+    let lay_with = |hint: Option<bool>, snap_all: bool| {
+        let (mut d, _, pitch) = tight_grid(text);
+        if snap_all {
+            d.last_section.doc_grid.as_mut().unwrap().kind = DocGridType::SnapToChars;
+        }
+        if let Some(Block::Para(p)) = d.body.first_mut().map(std::sync::Arc::make_mut) {
+            p.runs[0].props.font = Some("Source Serif 4".into());
+            p.runs[0].props.font_ea = Some("Source Sans 3".into());
+            p.runs[0].props.hint_ea = hint;
+        }
+        let g = first_para(&lay(&d));
+        let advs: Vec<(char, f32)> = g.clusters.iter().filter_map(|c| Some((text.get(c.start..)?.chars().next()?, c.adv / pitch))).collect();
+        advs
+    };
+    for snap_all in [false, true] {
+        let advs = lay_with(Some(true), snap_all);
+        let han = advs[0].1;
+        for (ch, cells) in &advs {
+            assert!((cells - han).abs() < 0.001, "hinted {ch} takes {cells} cells, 汉 {han} (snapToChars {snap_all})");
+        }
+    }
+    let unhinted = lay_with(None, false);
+    let (han, quote) = (unhinted[0].1, unhinted[1].1);
+    assert!((quote - han).abs() > 0.05, "unhinted “ took the grid advance: {quote} cells");
+}
+
+#[test]
 fn east_asian_hint_ignores_a_missing_named_font_with_no_installed_substitute() {
     // A Khmer-named East Asian font has named substitutes (Khmer faces); where none is installed
     // it resolves to the generic fallback, and the hinted quotes stay in the run's font. Machines
