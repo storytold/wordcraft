@@ -44,11 +44,17 @@ fn in_merged_cell(doc: &wordcraft_doc::Document, path: &Path) -> bool {
 pub(super) fn para_numbers(doc: &wordcraft_doc::Document) -> std::collections::HashMap<Path, ParaNumber> {
     let mut counters = Counters::default();
     let mut out = std::collections::HashMap::new();
+    // The paragraph before ended a section: the lists that start over there do (#7382).
+    let mut section_ended = false;
     for path in doc.para_paths(StoryRef::Body) {
+        if std::mem::take(&mut section_ended) {
+            counters.section_break(&doc.numbering);
+        }
+        let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
+        section_ended = p.section.is_some();
         if in_merged_cell(doc, &path) {
             continue;
         }
-        let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
         let Some(n) = p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0) else { continue };
         let Some((_, def)) = counters.next_label(&doc.numbering, n.num, n.level) else { continue };
         if def.format == NumFormat::Bullet {
