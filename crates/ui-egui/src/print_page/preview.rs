@@ -54,11 +54,13 @@ impl ThumbSource<usize> for SheetSource<'_> {
 
     fn render(&self, key: &usize, request: &ThumbRequest) -> ThumbRender {
         let Some(sheet) = self.sheets.get(*key) else { return ThumbRender::Blank };
-        let side = request.side.max(1) as usize;
+        // The 2 px border below is added on top of `side`, so the bordered image stays within the requested side.
+        let side = (request.side as usize).saturating_sub(2).max(1);
         let scale = side as f32 / sheet.width.max(sheet.height).max(1.0);
         let w = ((sheet.width * scale).round() as usize).clamp(1, side);
         let h = ((sheet.height * scale).round() as usize).clamp(1, side);
-        let mut image = ColorImage::filled([w, h], Color32::WHITE);
+        // Reserve a 1 px border around the sheet so `outline_sheet` sits outside the printed content (#9189).
+        let mut image = ColorImage::filled([w + 2, h + 2], Color32::WHITE);
         for slot in &sheet.slots {
             let Some(pg) = self.lay.pages.get(slot.page) else { continue };
             let k = (slot.width / pg.w).min(slot.height / pg.h);
@@ -70,25 +72,52 @@ impl ThumbSource<usize> for SheetSource<'_> {
             let y0 = ((slot.y + (slot.height - pg.h * k) / 2.0) * scale).round() as i64;
             let page = wordcraft_render::render_page(&self.app.session.doc, pg, page_scale, &preview_options(self.app));
             let straight = page.to_straight();
-            let row_len = (page.width as usize).max(1) * 4;
-            for (row, line) in straight.chunks_exact(row_len).enumerate() {
-                let y = y0 + row as i64;
-                if y < 0 || y >= h as i64 {
-                    continue;
-                }
-                for (col, px) in line.as_chunks::<4>().0.iter().enumerate() {
-                    let x = x0 + col as i64;
-                    if x < 0 || x >= w as i64 {
-                        continue;
-                    }
-                    let Some(dst) = image.pixels.get_mut(y as usize * w + x as usize) else { continue };
-                    let a = u32::from(px[3]);
-                    let mix = |src: u8, under: u8| ((u32::from(src) * a + u32::from(under) * (255 - a) + 127) / 255) as u8;
-                    *dst = Color32::from_rgb(mix(px[0], dst.r()), mix(px[1], dst.g()), mix(px[2], dst.b()));
-                }
-            }
+            composite_page(&mut image, &straight, (page.width as usize).max(1), x0, y0, w, h);
         }
+        outline_sheet(&mut image);
         ThumbRender::Ready(image)
+    }
+}
+
+/// Composite straight RGBA page pixels into a `sheet_w` × `sheet_h` sheet with a 1 px outer border.
+fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i64, y0: i64, sheet_w: usize, sheet_h: usize) {
+    let stride = image.size[0];
+    let row_len = page_w * 4;
+    for (row, line) in straight.chunks_exact(row_len).enumerate() {
+        let y = y0 + row as i64;
+        if y < 0 || y >= sheet_h as i64 {
+            continue;
+        }
+        for (col, px) in line.as_chunks::<4>().0.iter().enumerate() {
+            let x = x0 + col as i64;
+            if x < 0 || x >= sheet_w as i64 {
+                continue;
+            }
+            let Some(dst) = image.pixels.get_mut((y as usize + 1) * stride + (x as usize + 1)) else { continue };
+            let a = u32::from(px[3]);
+            let mix = |src: u8, under: u8| ((u32::from(src) * a + u32::from(under) * (255 - a) + 127) / 255) as u8;
+            *dst = Color32::from_rgb(mix(px[0], dst.r()), mix(px[1], dst.g()), mix(px[2], dst.b()));
+        }
+    }
+}
+
+/// A one-pixel grey edge on the sheet. The pane's well is as white as the paper, so without it the sheet's
+/// own shape is invisible and a portrait page looks like a landscape sheet with the page off to one side (#9111).
+const SHEET_EDGE: Color32 = Color32::from_gray(145);
+
+fn outline_sheet(image: &mut ColorImage) {
+    // lean: fixed grey, not a theme token: the sheet is paper, white in every theme; a token needs a craft-libs pane overlay.
+    let [w, h] = image.size;
+    if w == 0 || h == 0 {
+        return;
+    }
+    for x in 0..w {
+        image.pixels[x] = SHEET_EDGE;
+        image.pixels[(h - 1) * w + x] = SHEET_EDGE;
+    }
+    for y in 0..h {
+        image.pixels[y * w] = SHEET_EDGE;
+        image.pixels[y * w + w - 1] = SHEET_EDGE;
     }
 }
 
@@ -161,5 +190,39 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     app.print.view = view;
     if let Some(next) = step {
         app.print.settings.preview = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sheet_edge_sits_outside_printed_content() {
+        let (w, h) = (4, 4);
+        let mut image = ColorImage::filled([w + 2, h + 2], Color32::WHITE);
+        let red = [200u8, 10, 20, 255];
+        let straight = red.repeat(w * h);
+        composite_page(&mut image, &straight, w, 0, 0, w, h);
+        outline_sheet(&mut image);
+
+        let expected_red = Color32::from_rgb(200, 10, 20);
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(image.pixels[(y + 1) * (w + 2) + (x + 1)], expected_red, "content pixel ({x}, {y}) overwritten");
+            }
+        }
+        for x in 0..w + 2 {
+            assert_ne!(image.pixels[x], expected_red);
+            assert_ne!(image.pixels[(h + 1) * (w + 2) + x], expected_red);
+        }
+    }
+
+    #[test]
+    fn sheet_edge_meets_3_to_1_contrast_against_white() {
+        let srgb = f64::from(SHEET_EDGE.r()) / 255.0;
+        let lum = if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) };
+        let contrast = 1.05 / (lum + 0.05);
+        assert!(contrast >= 3.0, "sheet edge contrast {contrast:.2}:1 is below 3:1");
     }
 }

@@ -280,6 +280,22 @@ fn focus_esc_collapses_the_selection_first_then_leaves() {
     assert!(!h.state().session.view.focus_mode, "the second Escape leaves Focus");
 }
 
+/// #8985: Focus hides the ribbon and status bar, so the slim screen bar offers an Exit Focus button
+/// alongside Show the ribbon.
+#[test]
+fn focus_screen_bar_offers_exit_focus_button() {
+    let mut h = harness(app());
+    h.run_steps(4);
+    h.state_mut().run("view.focus", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.view.focus_mode, "view.focus turns Focus on");
+    assert!(!shows_tabs(&h), "Focus hides the ribbon");
+    h.get_by_label("Exit Focus").click();
+    h.run_steps(3);
+    assert!(!h.state().session.view.focus_mode, "clicking Exit Focus leaves Focus");
+    assert!(shows_tabs(&h), "normal chrome returns after exiting Focus");
+}
+
 /// The Options toggle hides the community pill in the title bar; the backstage menu's
 /// Discord link hides with it — one setting, everywhere the link shows.
 ///
@@ -387,6 +403,47 @@ fn blank_document_opens_a_document_from_the_start_screen() {
     assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "Hello");
     let title = a.window_title();
     assert!(title.starts_with(&a.title_stem()), "{title}");
+}
+
+/// #3126: the empty window (Esc on the Start screen, File › Close) is not a dead end: its
+/// page area offers Blank document, Browse… and Home. Home returns to the Start screen and
+/// makes nothing; Blank document makes one and the empty state gives way to the page.
+#[test]
+fn empty_window_offers_ways_to_make_or_open_a_document() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    a.start_screen();
+    let mut h = harness(a);
+    h.run_steps(4);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(!h.state().has_document() && !h.state().ui.backstage, "the empty window");
+    assert!(h.query_by_label("No document is open. Create a document or open one first.").is_some(), "the page area says what to do");
+    assert!(h.query_by_role_and_label(Role::Button, "Blank document").is_some(), "Blank document is offered");
+    assert!(h.query_by_role_and_label(Role::Button, "Browse…").is_some(), "Browse… is offered");
+    // Home in the page area (the ribbon's Home tab shares the label but sits above it) goes
+    // back to the Start screen and creates no document.
+    let home = h
+        .get_all_by_role_and_label(Role::Button, "Home")
+        .max_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .expect("a Home button in the page area");
+    home.click();
+    h.run_steps(4);
+    assert!(h.state().ui.backstage && h.state().ui.backstage_page == "home", "Home reaches the Start screen");
+    assert!(!h.state().has_document(), "Home alone makes no document");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    // Blank document makes one, ready for typing, and the empty state is gone.
+    h.get_by_role_and_label(Role::Button, "Blank document").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("No document is open. Create a document or open one first.").is_none(), "the page takes over");
+    assert!(h.state().has_document() && !h.state().ui.backstage, "Blank document opens one");
+    assert!(h.state().canvas.focused(&h.ctx), "Blank document gives the page the keyboard");
+    // Typed through the harness, as a user types, so the text only lands if the page has focus.
+    h.event(egui::Event::Text("Hello".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "Hello");
 }
 
 /// #1129: a template or a file opened from the Start screen (or handed over later) is the
