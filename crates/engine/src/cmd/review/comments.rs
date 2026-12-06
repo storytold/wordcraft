@@ -163,17 +163,17 @@ fn remove_anchors(s: &mut Session, ids: &BTreeSet<u32>) -> Result<(), CmdError> 
     Ok(())
 }
 
-/// The comment and every reply below it, replies to replies included (#1345). A parent cycle
-/// from a hostile file ends the walk instead of looping.
-fn thread_of(s: &Session, id: u32) -> Vec<u32> {
+/// The comments and every reply below them, replies to replies included (#1345), each once. A
+/// parent cycle from a hostile file ends the walk instead of looping.
+fn threads_of(s: &Session, roots: impl IntoIterator<Item = u32>) -> Vec<u32> {
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (k, c) in &s.doc.comments {
         if let Some(parent) = c.parent {
             children.entry(parent).or_default().push(*k);
         }
     }
-    let mut seen = BTreeSet::from([id]);
-    let mut ids = vec![id];
+    let mut seen = BTreeSet::new();
+    let mut ids: Vec<u32> = roots.into_iter().filter(|id| seen.insert(*id)).collect();
     let mut i = 0;
     while let Some(&at) = ids.get(i) {
         for k in children.get(&at).into_iter().flatten() {
@@ -186,13 +186,49 @@ fn thread_of(s: &Session, id: u32) -> Vec<u32> {
     ids
 }
 
+/// Validates `review.resolveComment` parameters and resolves the target comment id (#9389).
+pub fn resolve_comment_target(s: &Session, v: &Value) -> Result<u32, CmdError> {
+    validate_comment_id(v)?;
+    let id = p::u64(v, "id").map(|x| x as u32).or_else(|| comment_at_caret(s)).ok_or_else(|| CmdError::Params("`id` required".into()))?;
+    if !s.doc.comments.contains_key(&id) {
+        return Err(CmdError::Params("no such comment".into()));
+    }
+    Ok(id)
+}
+
+/// Resolve or reopen the whole discussion, even when the target is a reply. A toggle uses
+/// the target's state, matching its Resolve/Reopen button even in a mixed-state file.
+pub(super) fn resolve_comment(s: &mut Session, v: &Value) -> CmdResult {
+    let id = resolve_comment_target(s, v)?;
+    let c = &s.doc.comments[&id];
+    let resolved = p::bool(v, "value").unwrap_or(!c.resolved);
+    let mut root = id;
+    let mut seen = BTreeSet::new();
+    while seen.insert(root) {
+        match s.doc.comments.get(&root).and_then(|c| c.parent).filter(|p| s.doc.comments.contains_key(p)) {
+            Some(parent) => root = parent,
+            None => break,
+        }
+    }
+    for id in threads_of(s, [root]) {
+        if let Some(c) = s.doc.comments.get_mut(&id) {
+            c.resolved = resolved;
+        }
+    }
+    sel_result(s)
+}
+
 pub(super) fn delete_comment(s: &mut Session, v: &Value) -> CmdResult {
     validate_comment_id(v)?;
-    let ids: Vec<u32> = if p::bool(v, "all").unwrap_or(false) {
+    let ids: Vec<u32> = if p::bool(v, "resolved").unwrap_or(false) {
+        // Delete All Resolved Comments (#7818): each resolved comment goes with its replies.
+        let resolved: Vec<u32> = s.doc.comments.iter().filter(|(_, c)| c.resolved).map(|(k, _)| *k).collect();
+        threads_of(s, resolved)
+    } else if p::bool(v, "all").unwrap_or(false) {
         s.doc.comments.keys().copied().collect()
     } else {
         let id = p::u64(v, "id").map(|x| x as u32).or_else(|| comment_at_caret(s)).ok_or_else(|| CmdError::Params("no comment here".into()))?;
-        thread_of(s, id)
+        threads_of(s, [id])
     };
     remove_anchors(s, &ids.iter().copied().collect())?;
     for id in &ids {

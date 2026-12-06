@@ -60,6 +60,74 @@ fn structures_symbols_and_navigation() {
 }
 
 #[test]
+fn left_and_right_step_into_an_equation_next_to_the_caret() {
+    let mut s = session();
+    s.run("document.setText", &json!({"text": "ab\ncd"})).unwrap();
+    let p0 = s.doc.start_of(s.sel.focus.story);
+    let p1 = Pos { path: s.doc.next_para(p0.story, &p0.path).unwrap(), ..p0.clone() };
+    // An equation between "a" and "b", and another one between "c" and "d".
+    for p in [&p0, &p1] {
+        s.run("caret.set", &json!({"pos": Pos { off: 1, ..p.clone() }})).unwrap();
+        s.run("insert.equation", &json!({"linear": "x+y", "edit": false})).unwrap();
+    }
+    let after = 1 + OBJ.len_utf8();
+    let editing = |s: &Session| s.math.as_ref().map(|m| (m.at.path.clone(), m.at.off, m.pos.clone()));
+
+    // Right from "a|" enters the equation at its start.
+    s.run("caret.set", &json!({"pos": Pos { off: 1, ..p0.clone() }})).unwrap();
+    s.run("caret.right", &json!({})).unwrap();
+    assert_eq!(editing(&s), Some((p0.path.clone(), 1, MathPos::default())));
+    // Leaving it to the right, the next Right goes on to the text, not back in.
+    for _ in 0..10 {
+        if s.math.is_none() {
+            break;
+        }
+        s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    }
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, after));
+    s.run("caret.right", &json!({})).unwrap();
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, after + 1));
+
+    // Left from just after the equation in the second paragraph enters it at its end.
+    s.run("caret.set", &json!({"pos": Pos { off: after, ..p1.clone() }})).unwrap();
+    s.run("caret.left", &json!({})).unwrap();
+    let end = MathPos::new(Vec::new(), me::units(&nodes_of(&s, &Pos { off: 1, ..p1.clone() }).unwrap()));
+    assert_eq!(editing(&s), Some((p1.path.clone(), 1, end)));
+    for _ in 0..10 {
+        if s.math.is_none() {
+            break;
+        }
+        s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    }
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, 1));
+    s.run("caret.left", &json!({})).unwrap();
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, 0));
+
+    // Shift+Right selects over the equation, as before.
+    s.run("caret.set", &json!({"pos": Pos { off: 1, ..p0.clone() }})).unwrap();
+    s.run("caret.right", &json!({"extend": true})).unwrap();
+    assert_eq!((s.math.is_none(), s.sel.anchor.off, s.sel.focus.off), (true, 1, after));
+
+    // caret.left/right sent while editing (the arrow keys go to equation.move instead) leave
+    // the equation and move on, as before, rather than opening the equation they land next to.
+    s.run("caret.set", &json!({"pos": Pos { off: after, ..p0.clone() }})).unwrap();
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("caret.left", &json!({})).unwrap();
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, 1));
+    // With two equations side by side, Right from the first goes on past the second.
+    s.run("caret.set", &json!({"pos": Pos { off: after, ..p1.clone() }})).unwrap();
+    s.run("insert.equation", &json!({"linear": "z", "edit": false})).unwrap();
+    s.run("caret.set", &json!({"pos": Pos { off: 1, ..p1.clone() }})).unwrap();
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("caret.right", &json!({})).unwrap();
+    assert_eq!((s.math.is_none(), s.sel.focus.off), (true, after + OBJ.len_utf8()));
+    // That holds only for the command that left the equation: the next Right opens one again.
+    s.run("caret.set", &json!({"pos": Pos { off: 1, ..p0.clone() }})).unwrap();
+    s.run("caret.right", &json!({})).unwrap();
+    assert_eq!(editing(&s), Some((p0.path.clone(), 1, MathPos::default())));
+}
+
+#[test]
 fn numbering_conversion_and_display() {
     let mut s = session();
     s.run("insert.equation", &json!({"linear": "E=mc^2"})).unwrap();
@@ -103,7 +171,6 @@ fn gallery_lists_everything() {
 
 /// A session on a DOCX whose only paragraph is `<m:oMath>{math}</m:oMath>`.
 fn imported(math: &str) -> Session {
-    use std::io::Write;
     let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     let m = "http://schemas.openxmlformats.org/officeDocument/2006/math";
     let parts = [
@@ -117,24 +184,21 @@ fn imported(math: &str) -> Session {
         ),
         ("word/document.xml", format!(r#"<w:document xmlns:w="{w}" xmlns:m="{m}"><w:body><w:p><m:oMath>{math}</m:oMath></w:p><w:sectPr/></w:body></w:document>"#)),
     ];
-    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut zw = craft_zip::Writer::new();
     for (name, xml) in parts {
-        zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        zw.write_all(xml.as_bytes()).unwrap();
+        zw.add(name, xml.as_bytes(), craft_zip::Compression::Deflated).unwrap();
     }
-    let bytes = zw.finish().unwrap().into_inner();
+    let bytes = zw.finish().unwrap();
     let mut s = Session::new(wordcraft_docx::read(&bytes).unwrap());
     s.run("equation.edit", &json!({})).unwrap();
     s
 }
 
 fn document_xml(s: &Session) -> String {
-    use std::io::Read;
     let bytes = wordcraft_docx::write(&s.doc).unwrap();
-    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
-    let mut xml = String::new();
-    z.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
-    xml
+    let mut z = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+
+    String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap()
 }
 
 #[test]
@@ -638,4 +702,25 @@ fn a_math_name_is_corrected_by_any_character_that_cannot_continue_it() {
     s.run("insert.equation", &json!({})).unwrap();
     s.run("equation.type", &json!({"text": r"\alpha+"})).unwrap();
     assert_eq!(linear(&s), r"\alpha+");
+}
+
+/// Paste Formatting keeps an open equation open (matching other formatting commands and
+/// `cmd::column`), whereas content-pasting commands leave the equation first.
+#[test]
+fn paste_formatting_keeps_an_open_equation_open() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "source "})).unwrap();
+    s.run("select.text", &json!({"text": "source"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("edit.copyFormat", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.equation", &json!({"linear": "x"})).unwrap();
+    let before = s.math.clone();
+    assert!(before.is_some());
+
+    s.run("edit.pasteFormat", &json!({})).unwrap();
+    assert_eq!(s.math, before, "edit.pasteFormat keeps the open equation open");
+
+    s.run("edit.pasteText", &json!({"text": "y"})).unwrap();
+    assert!(s.math.is_none(), "edit.pasteText closes the open equation");
 }
