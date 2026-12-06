@@ -2481,7 +2481,7 @@ fn a_page_picture_never_outgrows_the_largest_texture() {
         for y in [0.0, 0.3, 0.49, 0.6] {
             let scale = (MAX_TEXTURE as f32 + over) / longest;
             a.canvas.settled_pages = vec![(0, Rect::from_min_size(egui::pos2(10.0, y), egui::vec2(w * scale, h * scale)))];
-            let pages = WordPages::new(&mut a, &layout, false, None, Some(scale));
+            let pages = WordPages::new(&mut a, &layout, false, None, Some(scale), None);
             let plan = pages.plan(0, &ThumbRequest::for_cell(longest * scale, 1.0)).unwrap();
             let side = plan.pixels.map_or((longest * plan.scale).ceil() as u32, |(w, h)| w.max(h));
             assert!(side <= MAX_TEXTURE, "{over} at {y}: {side}");
@@ -2534,7 +2534,7 @@ fn page_pictures_fill_the_place_the_view_last_rested_at() {
     let view_scale = 96.0 / 72.0 * 1.1;
     let request = ThumbRequest::for_cell(pw.max(ph) * view_scale, 2.0);
     // Before the view has rested anywhere: one scale, a whole pixel up each way.
-    let fresh = WordPages::new(&mut a, &layout, false, None, Some(view_scale));
+    let fresh = WordPages::new(&mut a, &layout, false, None, Some(view_scale), None);
     let plan = fresh.plan(0, &request).unwrap();
     assert_eq!((plan.pixels, plan.scale), (None, view_scale * 2.0));
     let fresh_revision = fresh.revision(&0, &request);
@@ -2542,7 +2542,7 @@ fn page_pictures_fill_the_place_the_view_last_rested_at() {
     // At rest, a third of a pixel into a pixel: the picture is its place's size, and another picture than before.
     let place = Rect::from_min_size(pos2(321.4615, 178.0), vec2(pw * view_scale, ph * view_scale));
     a.canvas.settled_pages = vec![(0, place)];
-    let rested = WordPages::new(&mut a, &layout, false, None, Some(view_scale));
+    let rested = WordPages::new(&mut a, &layout, false, None, Some(view_scale), None);
     let plan = rested.plan(0, &request).unwrap();
     let (w, h) = plan.pixels.expect("a place to fill");
     assert_eq!(w as f32, (place.max.x * 2.0).round() - (place.min.x * 2.0).round());
@@ -2551,10 +2551,10 @@ fn page_pictures_fill_the_place_the_view_last_rested_at() {
     assert!(rested.plan(1, &request).is_none_or(|plan| plan.pixels.is_none()), "a page with no place");
     a.canvas.page_keys = rested.into_keys();
     // A place from another zoom is not this zoom's; Read Mode's columns use none.
-    let zoomed = WordPages::new(&mut a, &layout, false, None, Some(view_scale * 1.3));
+    let zoomed = WordPages::new(&mut a, &layout, false, None, Some(view_scale * 1.3), None);
     assert_eq!(zoomed.plan(0, &ThumbRequest::for_cell(pw.max(ph) * view_scale * 1.3, 2.0)).unwrap().pixels, None);
     a.canvas.page_keys = zoomed.into_keys();
-    let reading = WordPages::new(&mut a, &layout, false, None, None);
+    let reading = WordPages::new(&mut a, &layout, false, None, None, None);
     assert_eq!(reading.plan(0, &request).unwrap().pixels, None);
     a.canvas.page_keys = reading.into_keys();
 }
@@ -2569,7 +2569,7 @@ fn page_pictures_take_subpixel_text_only_at_the_screens_own_scale() {
     let longest = layout.pages[0].w.max(layout.pages[0].h);
     let view_scale = 96.0 / 72.0 * 1.1;
     let request = |ppp: f32| ThumbRequest::for_cell(longest * view_scale, ppp);
-    let pages = |a: &mut WordApp, scale: Option<f32>| WordPages::new(a, &layout, false, None, scale);
+    let pages = |a: &mut WordApp, scale: Option<f32>| WordPages::new(a, &layout, false, None, scale, None);
     // Greyscale until chosen (tests never ask the system), at the screen's own scale.
     let grey = pages(&mut a, Some(view_scale));
     let plan = grey.plan(0, &request(2.0)).unwrap();
@@ -3252,22 +3252,42 @@ fn non_animating_caret_does_not_request_fade_frames_on_blink() {
 fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edit() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
     let layout = app.session.layout();
-    let first = super::source::WordPages::new(&mut app, &layout, false, None, None);
+    let first = super::source::WordPages::new(&mut app, &layout, false, None, None, None);
     let doc1 = first.doc();
     app.canvas.page_keys = first.into_keys();
 
-    let second = super::source::WordPages::new(&mut app, &layout, false, None, None);
+    let second = super::source::WordPages::new(&mut app, &layout, false, None, None, None);
     let doc2 = second.doc();
     app.canvas.page_keys = second.into_keys();
     assert!(std::sync::Arc::ptr_eq(&doc1, &doc2), "unchanged frame reuses cached Arc<Document> snapshot");
 
     app.run("text.insert", json!({"text": " world"})).unwrap();
     let layout2 = app.session.layout();
-    let third = super::source::WordPages::new(&mut app, &layout2, false, None, None);
+    let third = super::source::WordPages::new(&mut app, &layout2, false, None, None, None);
     let doc3 = third.doc();
     app.canvas.page_keys = third.into_keys();
     assert!(!std::sync::Arc::ptr_eq(&doc1, &doc3), "editing document invalidates cached snapshot");
     assert_eq!(doc3.plain_text(wordcraft_doc::StoryRef::Body), " worldhello");
+}
+
+#[test]
+fn word_pages_renders_the_caret_page_in_the_pass() {
+    use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource};
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
+    let layout = app.session.layout();
+    let whole = ThumbRequest::for_cell(32.0, 1.0);
+    let part = whole.region(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(0.5, 0.5)));
+
+    let caret = super::source::WordPages::new(&mut app, &layout, false, None, None, Some(0));
+    assert!(matches!(caret.render(&0, &whole), ThumbRender::Ready(_)), "the caret's page is rendered when asked");
+    assert!(matches!(caret.render(&0, &part), ThumbRender::Ready(_)), "so is the part of it in view");
+    let large = ThumbRequest::for_cell(4096.0, 1.0);
+    assert!(matches!(caret.render(&0, &large), ThumbRender::Later(_)), "a picture too large to render in a frame goes to a worker");
+    app.canvas.page_keys = caret.into_keys();
+
+    let other = super::source::WordPages::new(&mut app, &layout, false, None, None, None);
+    assert!(matches!(other.render(&0, &whole), ThumbRender::Later(_)), "a page without the caret renders on a worker");
+    app.canvas.page_keys = other.into_keys();
 }
 
 /// #5602: clicking a picture that is partly off the window's edge, or taller than a small
