@@ -1015,14 +1015,18 @@ fn a_shape_dragged_onto_the_next_page_is_dropped_there() {
 
 /// A settled canvas for the rotation regressions, without taking focus on the desktop.
 fn rotation_window(app: WordApp) -> crate::table_resize::tests::H {
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(0.25).build_ui_state(
-        |ui, app: &mut WordApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let jobs = std::sync::Arc::new(craft::host::InlineJobs);
+    let mut h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().jobs(jobs))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .with_step_dt(0.25)
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
     crate::table_resize::tests::steps(&mut h, 6);
     h
 }
@@ -1474,8 +1478,25 @@ fn rotation_drag_keeps_text_boxes_outline_only_until_their_text_can_rotate() {
     let top = crate::canvas::page_to_screen(h.state_mut(), 0, cx, bx.rect.y).unwrap();
     let radius = center.distance(top) + 22.0;
     let (start, end) = (center - egui::vec2(0.0, radius), center + egui::vec2(radius, 0.0));
-    // The frame's textured meshes at rest: a preview texture would add one.
+    // The frame's textured meshes at rest: wait for page textures / initial repaints to settle
+    // before sampling `at_rest`, so a late upload on slower runners does not add a mesh mid-drag (#9821).
     let meshes = |h: &crate::table_resize::tests::H| h.output().shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
+    let mut prev = meshes(&h);
+    let mut stable = 0;
+    for _ in 0..32 {
+        h.step();
+        let now = meshes(&h);
+        let delay = h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+        if now == prev && delay > std::time::Duration::ZERO {
+            stable += 1;
+            if stable >= 4 {
+                break;
+            }
+        } else {
+            stable = 0;
+            prev = now;
+        }
+    }
     let at_rest = meshes(&h);
     h.event(egui::Event::PointerMoved(start));
     button(&h, start, true);
