@@ -7559,6 +7559,46 @@ fn page_float(x: f32, y: f32) -> wordcraft_doc::para::Float {
     }
 }
 
+/// #6770: a floating object's width or height given as a share of the page or a margin
+/// (`wp14:sizeRelH`, `wp14:sizeRelV`) is that share of it, as measured in Word for Windows: the
+/// page, the text area, a margin; the inside margin across is the right one on an odd page and
+/// the left one on an even page, and both inside and outside down are the top margin on an odd
+/// page and the bottom one on an even page. A share of 0 leaves the object its own size.
+#[test]
+fn a_floats_relative_size_is_a_share_of_the_page_or_a_margin() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let rel = |from, pct| Some(RelSize { from, pct });
+    let mut probe = Document::from_text("x");
+    probe.last_section.margin_left = 90.0;
+    probe.last_section.margin_right = 54.0;
+    probe.last_section.margin_top = 60.0;
+    probe.last_section.margin_bottom = 80.0;
+    let s = probe.last_section.clone();
+    for (even, rel_w, rel_h, want) in [
+        (false, None, rel(SizeFrom::Page, 100_000), (50.0, s.page_h)),
+        (false, rel(SizeFrom::Page, 25_000), rel(SizeFrom::Margin, 50_000), (s.page_w / 4.0, (s.page_h - 140.0) / 2.0)),
+        (false, rel(SizeFrom::Margin, 100_000), None, (s.text_width(), 50.0)),
+        (false, rel(SizeFrom::LeftMargin, 100_000), rel(SizeFrom::BottomMargin, 100_000), (90.0, 80.0)),
+        (false, rel(SizeFrom::InsideMargin, 100_000), rel(SizeFrom::OutsideMargin, 100_000), (54.0, 60.0)),
+        (true, rel(SizeFrom::InsideMargin, 100_000), rel(SizeFrom::InsideMargin, 100_000), (90.0, 80.0)),
+        (true, rel(SizeFrom::OutsideMargin, 100_000), rel(SizeFrom::TopMargin, 100_000), (54.0, 60.0)),
+        (false, rel(SizeFrom::Page, 0), rel(SizeFrom::Page, 0), (50.0, 50.0)),
+    ] {
+        let mut d = probe.clone();
+        d.body = Document::from_text("One\nTwo").body;
+        d.last_section = s.clone();
+        let block = usize::from(even);
+        if even {
+            d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+        }
+        let float = wordcraft_doc::para::Float { rel_w, rel_h, ..page_float(0.0, 0.0) };
+        d.insert_object(&Pos::body(block, 3), rect_shape(50.0, 50.0, float), &Default::default()).unwrap();
+        let l = lay(&d);
+        let r = shapes(&l.pages[block].items)[0];
+        assert!((r.w - want.0).abs() < 0.01 && (r.h - want.1).abs() < 0.01, "{rel_w:?} {rel_h:?} (even {even}): {r:?}, not {want:?}");
+    }
+}
+
 #[test]
 fn text_boxes_show_in_headers_footers_cells_and_notes() {
     crate::test_fonts();

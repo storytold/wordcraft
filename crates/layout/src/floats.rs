@@ -61,6 +61,8 @@ pub(crate) fn floating(o: &InlineObject) -> Option<(f32, f32, &Float)> {
 /// frame (table cells, text boxes, notes) positions relative to the page or margins fall back
 /// to the box itself.
 pub(crate) fn float_rect(frame: Option<PageFrame>, col: (f32, f32), y0: f32, w: f32, h: f32, float: &Float) -> Rect {
+    // On a page, a share of the page or a margin sizes it instead (#6770).
+    let (w, h) = frame.as_ref().map_or((w, h), |f| relative_size(f, float, w, h));
     // Thinner than a point stays thin (a 0.25 pt rule, a flat line): Word keeps the size.
     let (w, h) = (wordcraft_geom::finite(w).clamp(0.0, 4000.0), wordcraft_geom::finite(h).clamp(0.0, 4000.0));
     // Each axis: the reference area's start and extent, in page coordinates. Across, as laid out
@@ -97,6 +99,44 @@ pub(crate) fn float_rect(frame: Option<PageFrame>, col: (f32, f32), y0: f32, w: 
     // line instead of being pushed up by half its height or more.
     let v_align = if frame.is_none() { None } else { float.v_align };
     Rect::new(align_in(hx, float.x, w, h_align), align_in(vy, float.y, h, v_align), w, h)
+}
+
+/// The size of an object `w` by `h` on the page `f`: a width or height given as a share of the page
+/// or a margin (`wp14:sizeRelH`, `wp14:sizeRelV`) is that share of it, any other its own. As
+/// measured in Word for Windows (#6770): the page's width or height, the text area's (the page less
+/// the margins), or the margin's own width; on an odd page the inside margin across is the right
+/// one and the outside the left, swapped on an even page, and down both are the top margin on an
+/// odd page and the bottom one on an even page. A share of 0 leaves the object its own size, and a
+/// share past 100 % reaches past the page.
+pub(crate) fn relative_size(f: &PageFrame, float: &Float, w: f32, h: f32) -> (f32, f32) {
+    use wordcraft_doc::para::SizeFrom;
+    let s = f.sect;
+    let even = f.even();
+    let (left, right) = (s.margin_left + s.gutter, s.margin_right);
+    let (top, bottom) = (s.margin_top.abs(), s.margin_bottom.abs());
+    let across = |from: SizeFrom| match from {
+        SizeFrom::Page => s.page_w,
+        SizeFrom::Margin => s.text_width(),
+        SizeFrom::LeftMargin => left,
+        SizeFrom::RightMargin => right,
+        SizeFrom::InsideMargin if even => left,
+        SizeFrom::OutsideMargin if even => right,
+        SizeFrom::InsideMargin => right,
+        SizeFrom::OutsideMargin => left,
+        SizeFrom::TopMargin | SizeFrom::BottomMargin => s.page_w,
+    };
+    let down = |from: SizeFrom| match from {
+        SizeFrom::Page => s.page_h,
+        SizeFrom::Margin => s.page_h - top - bottom,
+        SizeFrom::TopMargin => top,
+        SizeFrom::BottomMargin => bottom,
+        SizeFrom::InsideMargin | SizeFrom::OutsideMargin if even => bottom,
+        SizeFrom::InsideMargin | SizeFrom::OutsideMargin => top,
+        SizeFrom::LeftMargin | SizeFrom::RightMargin => s.page_h,
+    };
+    let w = float.rel_w.and_then(|r| r.of(across(r.from))).unwrap_or(w);
+    let h = float.rel_h.and_then(|r| r.of(down(r.from))).unwrap_or(h);
+    (w, h)
 }
 
 /// Where an object of `size` starts on one axis of `area` (start, extent): at `offset` from the
