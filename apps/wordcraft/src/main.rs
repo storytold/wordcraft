@@ -1230,8 +1230,8 @@ mod smoke {
         assert!(run.app.app.dialog_host_mut().shows_modal(), "the Save Changes prompt shows");
 
         let tree = run.frames.tree();
-        // The framework words the answer as the platform does: "Don't Save" on macOS, "No" elsewhere.
-        let dont_save = if cfg!(target_os = "macos") { "Don't Save" } else { "No" };
+        // The framework words the answer "Don't Save" on every OS (craft-libs 92ed66b43).
+        let dont_save = "Don't Save";
         // A button is named by the label inside it (`labelled_by`) as often as by its own name, and the label's own
         // node is no button: the testing module's `name` and `is_interactive` read it as the fixture's `by_label` does.
         let button = tree
