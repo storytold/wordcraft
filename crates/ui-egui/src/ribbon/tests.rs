@@ -1798,6 +1798,50 @@ fn picture_and_shape_size_fields_show_unit_hints() {
     }
 }
 
+/// #7317: the real ribbon `Font Size` combo box field and its dropdown chevron share one outer
+/// outline enclosing both parts.
+#[test]
+fn combo_field_and_arrow_share_one_outline() {
+    use egui::accesskit::Role;
+
+    fn collect_stroke_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_stroke_rects(child, out);
+                }
+            }
+            egui::Shape::Rect(r) if r.stroke.width > 0.0 => out.push(r.rect),
+            _ => {}
+        }
+    }
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_eframe(|_| app);
+    h.run_steps(2);
+
+    let combo = h.get(By::new().role(Role::ComboBox).label("Font Size"));
+    let combo_rect = combo.rect();
+    let inputs: Vec<egui::Rect> =
+        h.query_all(By::new().role(Role::TextInput)).map(|n| n.rect()).filter(|r| combo_rect.contains_rect(r.shrink(2.0))).collect();
+    let [input_rect] = inputs[..] else { panic!("expected one TextInput inside Font Size combo {combo_rect:?}, found {inputs:?}") };
+    let arrow_rect = combo.get(By::new().role(Role::Button).label("Options")).rect();
+
+    let mut stroke_rects = Vec::new();
+    for clipped in &h.output().shapes {
+        collect_stroke_rects(&clipped.shape, &mut stroke_rects);
+    }
+
+    let outer = stroke_rects
+        .into_iter()
+        .filter(|r| r.min.y <= input_rect.min.y + 2.0 && r.max.y >= input_rect.max.y - 2.0 && r.contains_rect(input_rect.shrink(2.0)))
+        .min_by(|a, b| a.width().total_cmp(&b.width()))
+        .unwrap_or_else(|| panic!("no outer combo outline around {input_rect:?}"));
+
+    assert!(outer.contains_rect(arrow_rect.shrink(1.0)), "chevron {arrow_rect:?} should sit inside the shared field outline {outer:?}");
+}
+
 /// #4281: the Numbering drop-down lists "a. b. c." and applies it, then switching to another
 /// preset changes the list instead of turning it off.
 #[test]
