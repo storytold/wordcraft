@@ -420,7 +420,8 @@ mod tests {
         let mut a = app();
         a.windows.single();
         let first = a.session.document_id();
-        a.run("file.new", json!({})).unwrap();
+        // A template opens beside the blank: New on a blank would replace it in its window.
+        a.run("file.new", json!({"template": "letter"})).unwrap();
         a.session.with_document(first, |s| s.run("file.print", &json!({}))).unwrap().unwrap();
         for req in std::mem::take(&mut a.session.ui_requests) {
             assert_eq!(req["document"], first);
@@ -446,6 +447,8 @@ mod tests {
         a.run("file.new", json!({})).unwrap();
         let titles = |a: &WordApp| a.session.documents().into_iter().map(|d| d.title).collect::<Vec<_>>();
         assert_eq!(titles(&a), ["Document1"]);
+        // New replaces an untouched blank in its window, so this document is typed in first.
+        a.run("text.insert", json!({"text": "kept"})).unwrap();
         a.run("file.new", json!({})).unwrap();
         assert_eq!(titles(&a), ["Document1", "Document2"]);
     }
