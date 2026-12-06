@@ -7,7 +7,7 @@ use crate::print_page::{NO_SCALING, ORIENTATIONS, PAGES_PER_SHEET, PARITIES, Pri
 /// Metadata for the app-owned commands. Inspecting it never discovers printers or submits.
 pub fn commands(app: &crate::WordApp) -> Vec<Value> {
     let enabled = match &app.services.print {
-        Some(spool) if spool.chooses_printer() => app.printing.ready(),
+        Some(spool) if spool.chooses_printer() => app.printing.ready() && app.properties_error().is_none(),
         Some(_) => true,
         None => false,
     };
@@ -236,6 +236,108 @@ pub(crate) fn printer_name(settings: &Settings) -> &str {
     }
 }
 
+/// Driver data belongs to this window's print draft and must never enter command JSON.
+#[derive(Default)]
+pub(crate) struct DriverProperties {
+    settings: Option<(u64, craft::print::DriverSettings)>,
+    feedback: Option<(u64, String, String)>,
+}
+
+impl DriverProperties {
+    pub(crate) fn discard_accepted_settings(&mut self) {
+        self.settings = None;
+    }
+
+    pub(crate) fn select_queue(&mut self, queue: &str) {
+        self.settings = self.settings.take().filter(|(_, settings)| settings.printer() == queue);
+        self.feedback = self.feedback.take().filter(|(_, printer, _)| printer == queue);
+    }
+
+    fn take_for(self, document: u64, queue: Option<&str>) -> Option<craft::print::DriverSettings> {
+        self.settings.filter(|(doc, settings)| *doc == document && queue == Some(settings.printer())).map(|(_, settings)| settings)
+    }
+}
+
+pub(crate) struct PropertiesRequest {
+    window: u64,
+    document: u64,
+    viewport: egui::ViewportId,
+    queue: String,
+}
+
+pub(crate) fn request_properties(app: &mut crate::WordApp, ctx: &egui::Context) {
+    let queue = printer_name(&app.printing.settings);
+    if queue.is_empty() || !app.printing.ready() || app.services.print_properties.is_none() {
+        return;
+    }
+    app.pending_print_properties = Some(PropertiesRequest {
+        window: app.windows.shown(),
+        document: app.session.document_id(),
+        viewport: craft::ui::runtime::windows::WindowHost::of(ctx).current(),
+        queue: queue.to_owned(),
+    });
+}
+
+impl crate::WordApp {
+    pub(crate) fn properties_error(&self) -> Option<&str> {
+        let (document, printer, message) = self.print.driver_properties.feedback.as_ref()?;
+        (*document == self.session.document_id() && printer == printer_name(&self.printing.settings)).then_some(message.as_str())
+    }
+
+    /// Lets the host present a requested Windows dialog after the frame. The viewport and
+    /// document that asked keep their own draft, even if another window was drawn last.
+    pub fn show_print_properties(&mut self, ctx: &egui::Context) {
+        let Some(request) = self.pending_print_properties.take() else { return };
+        let previous = self.windows.shown();
+        if self.enter_window(request.window) {
+            self.open_print_properties(ctx, request);
+            self.enter_window(previous);
+        }
+    }
+
+    fn open_print_properties(&mut self, ctx: &egui::Context, request: PropertiesRequest) {
+        if !self.ui.backstage
+            || self.ui.backstage_page != "print"
+            || self.session.document_id() != request.document
+            || !self.printing.ready()
+            || printer_name(&self.printing.settings) != request.queue
+        {
+            return;
+        }
+        let Some(open) = self.services.print_properties.as_ref() else { return };
+        let mut job = job_of(&self.printing.settings, self.print.settings.collate, Vec::new());
+        job.driver_settings = self
+            .print
+            .driver_properties
+            .settings
+            .as_ref()
+            .filter(|(doc, settings)| *doc == request.document && settings.printer() == request.queue)
+            .map(|(_, settings)| settings.clone());
+        let result = open(&mut job, ctx, request.viewport).and_then(|accepted| {
+            if !accepted {
+                return Ok(None);
+            }
+            job.driver_settings
+                .filter(|settings| settings.printer() == request.queue)
+                .map(Some)
+                .ok_or_else(|| tl!("The driver did not return settings for the selected printer.").to_owned())
+        });
+        match result {
+            Ok(Some(settings)) => {
+                self.print.driver_properties.settings = Some((request.document, settings));
+                self.print.driver_properties.feedback = None;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let message = crate::i18n::fmt(tl!("Could not open printer properties: {error}"), &[("error", &error)]);
+                self.print.driver_properties.feedback = Some((request.document, request.queue, message.clone()));
+                self.status(message);
+            }
+        }
+        ctx.request_repaint_of(request.viewport);
+    }
+}
+
 /// The spooler's job for `settings`: the app's choices, shrink-to-fit paper and the options list.
 // PLAN: assumed `craft::print` is reachable from ui-egui (the Job is built here, as apps/wordcraft/src/print.rs did).
 fn job_of(settings: &Settings, collate: bool, options: Vec<(String, String)>) -> craft::print::Job {
@@ -268,6 +370,9 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         return Ok(json!({"saveAsPdf": true}));
     }
     let chooses = spool.chooses_printer();
+    if chooses && let Some(error) = app.properties_error() {
+        return Err(error.to_owned());
+    }
     if chooses && !app.printing.ready() {
         return Err("Select an available printer in File > Print before submitting.".into());
     }
@@ -346,7 +451,12 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         } else {
             print_options.push(("orientation-requested".into(), "3".into()));
         }
-        let receiver = spool.submit(bytes, job_of(&settings, collate, print_options));
+        let mut job = job_of(&settings, collate, print_options);
+        let properties = std::mem::take(&mut app.print.driver_properties);
+        if app.ui.backstage && app.ui.backstage_page == "print" {
+            job.driver_settings = properties.take_for(app.session.document_id(), job.printer.as_deref());
+        }
+        let receiver = spool.submit(bytes, job);
         app.printing.begin(receiver).map_err(|_| "A print job is already being submitted.".to_owned())?;
         app.print_feedback_seen = None;
         app.print_gen = app.print_gen.wrapping_add(1);

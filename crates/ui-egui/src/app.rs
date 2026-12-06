@@ -112,6 +112,7 @@ impl WordApp {
             fonts_frames: 0,
             clipboard_published: false,
             printing: Default::default(),
+            pending_print_properties: None,
             print_feedback_seen: None,
             print_gen: 0,
             updates_rt: updates_ui::Runtime::default(),
