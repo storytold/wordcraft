@@ -2,8 +2,8 @@ use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layou
 use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
-    AnchoredFloat, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, float_rect,
-    late_floats, place_late, place_objects, wrap_area,
+    AnchoredFloat, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, drawn_size, fitting,
+    float_rect, floating, late_floats, left_out_objects, place_late, place_objects, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{PageBuilder, PageFrame, item_bottom};
@@ -149,6 +149,21 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     if let Some(area) = wrap_area(rect, &float, None) {
         pb.framed.push(area.0);
         pb.excl.push(area);
+    }
+    // And around its floating objects as theirs say, as when the paragraph flowed: placed as
+    // `place_objects` placed them, from the frame.
+    let left_out = left_out_objects(ctx.doc, p, None, ctx.opts.show_hidden, ctx.hide_deleted);
+    for (oi, o) in p.objects.iter().enumerate() {
+        let Some((w, h, float)) = floating(o) else { continue };
+        if left_out(oi) {
+            continue;
+        }
+        let (w, h) = drawn_size(ctx, Some(&page), o, w, h, float);
+        let r = float_rect(Some(page), (rect.x, width), rect.y, w, h, float);
+        let outline = ctx.wrap_outline(o, (r.w, r.h));
+        if let Some(area) = wrap_area(r, float, outline.as_deref().map(Vec::as_slice)) {
+            pb.excl.push(area);
+        }
     }
     true
 }
