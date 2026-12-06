@@ -1856,6 +1856,17 @@ fn normalize_el(el: &mut El, ctx: &mut NormCtx, in_block_container: bool, depth:
     if ctx.budget.exhausted || depth > MAX_DEPTH {
         return;
     }
+    if ctx.ns.mc_local_el(el) == Some("AlternateContent") {
+        let Some(branch_idx) = select_mc_branch_index(&mut ctx.ns, el) else {
+            return;
+        };
+        ctx.ns.push(el);
+        if let Some(Node::El(branch)) = el.children.get_mut(branch_idx) {
+            normalize_el(branch, ctx, in_block_container, depth + 1);
+        }
+        ctx.ns.pop();
+        return;
+    }
     ctx.ns.push(el);
     let child_block_ctx = match ctx.ns.w_local(&el.name) {
         Some(local) if is_block_root(local) => true,
@@ -3199,5 +3210,23 @@ mod tests {
             normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_part: exact_cap, ..PackageLimits::DEFAULT }).is_some(),
             "replacement that fits max_part after namespace hoisting must publish"
         );
+    }
+
+    #[test]
+    fn block_mc_unselected_fallback_wrap_does_not_exhaust_repair_budget() {
+        let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+        let big_rpr = format!("<w:rPr>{}</w:rPr>", "<w:b/>".repeat(500));
+        let huge_wrapped_run = format!("<w:p><w:r>{big_rpr}<w:t>{}</w:t></w:r></w:p>", "x<w:tab/>".repeat(600));
+        let input = format!(
+            r#"{DOC_OPEN}<mc:AlternateContent {mc}><mc:Choice Requires="w14"><w:p><w:r><w:t><w:p><w:r><w:t>Chosen</w:t></w:r></w:p></w:t></w:r></w:p></mc:Choice><mc:Fallback>{huge_wrapped_run}</mc:Fallback></mc:AlternateContent>{DOC_CLOSE}"#
+        );
+        let out = normalize_xml(input.as_bytes()).expect("unselected Fallback wrap must not exhaust shared repair budget");
+        let _ = parse_strict_ns(&out);
+        let out_str = String::from_utf8(out).expect("utf-8");
+        assert!(
+            out_str.contains("<mc:Choice Requires=\"w14\"><w:p><w:r><w:t>Chosen</w:t></w:r></w:p></mc:Choice>"),
+            "Choice must be repaired: {out_str}"
+        );
+        assert!(out_str.contains(&format!("<mc:Fallback>{huge_wrapped_run}</mc:Fallback>")), "unselected Fallback must stay intact");
     }
 }

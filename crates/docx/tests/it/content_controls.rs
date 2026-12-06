@@ -1042,3 +1042,19 @@ fn flat_opc_binary_data_stories_are_repaired_and_unrelated_binary_parts_stay_int
     let kept = String::from_utf8(d.passthrough.get("customXml/item1.xml").expect("customXml kept").to_vec()).unwrap();
     assert_eq!(kept, custom_xml, "unrelated binaryData XML part must stay byte-for-byte intact");
 }
+
+/// A block-level `mc:AlternateContent` whose unselected `mc:Fallback` contains a budget-exhausting
+/// wrapped run must not discard the repair of the selected `mc:Choice` branch.
+#[test]
+fn block_mc_unselected_fallback_wrap_preserves_choice_repair() {
+    let mc =
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+    let big_rpr = format!("<w:rPr>{}</w:rPr>", "<w:b/>".repeat(500));
+    let fallback_wrap = format!("<w:p><w:r>{big_rpr}<w:t>{}</w:t></w:r></w:p>", "x<w:tab/>".repeat(600));
+    let body = format!(
+        r#"<mc:AlternateContent {mc}><mc:Choice Requires="w14"><w:p><w:r><w:t>{}</w:t></w:r></w:p></mc:Choice><mc:Fallback>{fallback_wrap}</mc:Fallback></mc:AlternateContent>"#,
+        p(&t("Choice recovered"))
+    );
+    let d = read(&package(&body)).expect("Choice must recover despite wrapped Fallback bomb");
+    assert_eq!(d.plain_text(StoryRef::Body), "Choice recovered");
+}
