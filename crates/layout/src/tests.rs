@@ -2813,6 +2813,24 @@ fn an_empty_paragraph_ending_a_section_draws_no_shading_or_borders() {
     }
 }
 
+/// #3975: a bordered paragraph before an empty one that ends a section closes the box itself, as the
+/// empty paragraph draws no borders: its bottom rule is drawn.
+#[test]
+fn a_bordered_paragraph_before_an_empty_section_ending_one_keeps_its_bottom_border() {
+    crate::test_fonts();
+    let orange = wordcraft_doc::props::Rgb(0xFF, 0xC0, 0);
+    let border = Border { color: Some(orange), ..Border::single(3.0) };
+    let mut d = Document::from_text("Intro\nAAA\n\nBBB");
+    for i in [1, 2] {
+        d.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.borders =
+            Some(Borders { top: Some(border), bottom: Some(border), ..Default::default() });
+    }
+    d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().section = Some(Box::default());
+    let l = lay(&d);
+    let rules = l.pages[0].items.iter().filter(|i| matches!(i, Placed::Rule { border, .. } if border.color == Some(orange))).count();
+    assert_eq!(rules, 2, "AAA draws its top and bottom rules");
+}
+
 #[test]
 fn a_joined_paragraphs_shading_and_borders_start_below_the_shared_line() {
     // Word (synthetic DOCX, 16.0.20625): the line a paragraph shares with the one before, whose
