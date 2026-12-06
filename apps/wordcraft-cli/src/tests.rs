@@ -326,9 +326,10 @@ fn every_agent_entry_point_refuses_to_start_without_both_roots() {
     }
 }
 
-/// `mcp`'s plan never runs anything unconfined (shared rule 18): headless needs both roots, and
-/// with the suite's AI-MCP flag the live client runs without them only while the launcher's switch
-/// lets agents into the window, which confines them to its agent folder.
+/// `mcp`'s plan never runs anything unconfined (shared rule 18): headless needs both roots, and the
+/// live client runs without them only while the person lets agents into the window (with the
+/// suite's AI-MCP flag the launcher's switch, without it File › Options › Agents), which confines
+/// them to its agent folder.
 #[test]
 fn mcp_never_plans_an_unconfined_session() {
     let scratch = Scratch::new("mcp-plan");
@@ -337,16 +338,25 @@ fn mcp_never_plans_an_unconfined_session() {
         wordcraft_engine::file_access::AutomationRoots::new(r, w).unwrap()
     };
     let both = || root(true, true);
-    // --headless, or no flag: both roots or nothing.
-    for (headless, flag, switch) in [(true, true, true), (true, false, false), (false, false, true), (false, false, false)] {
-        assert!(matches!(mcp_plan(both(), headless, flag, switch), Ok(McpPlan::Headless(_))));
+    // --headless: both roots or nothing, whatever lets agents in.
+    for (flag, switch) in [(true, true), (true, false), (false, true), (false, false)] {
+        assert!(matches!(mcp_plan(both(), true, flag, switch), Ok(McpPlan::Headless(_))));
         for partial in [None, root(true, false), root(false, true)] {
-            assert_eq!(mcp_plan(partial, headless, flag, switch).unwrap_err(), MCP_NEEDS_ROOTS);
+            assert_eq!(mcp_plan(partial, true, flag, switch).unwrap_err(), MCP_NEEDS_ROOTS);
         }
     }
-    // The flag and the switch: the window, with or without roots.
-    for roots in [None, root(true, false), both()] {
-        assert!(matches!(mcp_plan(roots, false, true, true), Ok(McpPlan::Live(_))));
+    // No flag and agents not let in: headless in both roots, as before, or a refusal that says how
+    // to let them in.
+    assert!(matches!(mcp_plan(both(), false, false, false), Ok(McpPlan::Headless(_))));
+    for partial in [None, root(true, false), root(false, true)] {
+        assert_eq!(mcp_plan(partial, false, false, false).unwrap_err(), MCP_NEEDS_ROOTS_OR_CONSENT);
+    }
+    // Agents let in, by the launcher's switch with the flag or the person's consent without it:
+    // the window, with or without roots.
+    for flag in [true, false] {
+        for roots in [None, root(true, false), both()] {
+            assert!(matches!(mcp_plan(roots, false, flag, true), Ok(McpPlan::Live(_))), "flag {flag}");
+        }
     }
     // The flag without the switch: only with both roots, which confine its headless sessions.
     assert!(matches!(mcp_plan(both(), false, true, false), Ok(McpPlan::Live(Some(_)))));

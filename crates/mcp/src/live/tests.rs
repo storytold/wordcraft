@@ -45,7 +45,7 @@ impl Drop for Folder {
 
 /// A config for the settings folder `dir`, the person letting agents in or not, an agent folder in
 /// `dir`, and nothing to start.
-fn config(dir: &Folder, allowed: fn() -> bool) -> LiveConfig {
+fn config(dir: &Folder, allowed: fn(bool) -> bool) -> LiveConfig {
     let mut cfg = LiveConfig::new(dir.sub("settings"));
     cfg.allowed = allowed;
     cfg.default_folder = Some(dir.0.join("Agents").join("WordCraft"));
@@ -108,7 +108,7 @@ fn serve_window(settings: &std::path::Path) -> mpsc::Receiver<Value> {
 #[test]
 fn a_call_reaches_the_open_window_with_the_challenge_handshake() {
     let dir = Folder::new("window");
-    let cfg = config(&dir, || true);
+    let cfg = config(&dir, |_| true);
     let frames = serve_window(&cfg.config_dir);
     let mut live = Live::new(cfg);
     let reply = live.call("document.inspect", json!({})).unwrap();
@@ -120,17 +120,40 @@ fn a_call_reaches_the_open_window_with_the_challenge_handshake() {
     assert!(proof["params"].get("token").is_none() && !proof.to_string().contains(TOKEN), "{proof}");
 }
 
+/// Without the suite's `AI-MCP` flag the person's own consent saved in File › Options › Agents
+/// (`connectAgents`) decides: off, a call with no folders is refused as a headless one; on, it is
+/// the app's (here closed, so the closed-app choice answers), and once the window publishes, it
+/// goes there.
+#[test]
+fn without_the_flag_the_saved_consent_lets_calls_reach_the_window() {
+    let dir = Folder::new("consent");
+    // `agents_allowed` without the flag: the saved consent alone.
+    let cfg = config(&dir, |connect_agents| connect_agents);
+    let settings = cfg.config_dir.clone();
+    let mut live = Live::new(cfg);
+    std::fs::write(settings.join("config.toml"), "schema_version = 1\n[integrations]\nconnectAgents = false\n").unwrap();
+    let refused = live.call("document.inspect", json!({})).unwrap_err();
+    assert!(refused.contains("--automation-read-root") && !refused.contains("isn't running"), "not let in: {refused}");
+    std::fs::write(settings.join("config.toml"), "schema_version = 1\n[integrations]\nconnectAgents = true\n").unwrap();
+    let closed = live.call("document.inspect", json!({})).unwrap_err();
+    assert!(closed.contains("isn't running"), "let in: the app's call, {closed}");
+    let _frames = serve_window(&settings);
+    let reply = live.call("document.inspect", json!({})).unwrap();
+    assert_eq!(reply["window"], "document.inspect", "let in: the window answers");
+    assert!(live.has_ui());
+}
+
 /// Without the launcher's switch (the app then publishes no window) a call runs headless in the
 /// folders given to the command; with no folders at all it is refused rather than run unconfined.
 #[test]
 fn without_the_switch_calls_run_headless_and_never_unconfined() {
     let dir = Folder::new("off");
-    let mut live = Live::new(config(&dir, || false));
+    let mut live = Live::new(config(&dir, |_| false));
     let refused = live.call("document.inspect", json!({})).unwrap_err();
     assert!(refused.contains("--automation-read-root"), "{refused}");
 
     let work = dir.sub("work");
-    let mut cfg = config(&dir, || false);
+    let mut cfg = config(&dir, |_| false);
     cfg.read_root = Some(work.clone());
     cfg.write_root = Some(work.clone());
     let mut live = Live::new(cfg);
@@ -148,7 +171,7 @@ fn without_the_switch_calls_run_headless_and_never_unconfined() {
 #[test]
 fn a_closed_app_works_without_a_window_in_the_agent_folder() {
     let dir = Folder::new("closed");
-    let mut cfg = config(&dir, || true);
+    let mut cfg = config(&dir, |_| true);
     cfg.when_closed = Some(WhenAppClosed::Headless);
     let agent_folder = cfg.default_folder.clone().unwrap();
     let mut live = Live::new(cfg);
@@ -158,6 +181,23 @@ fn a_closed_app_works_without_a_window_in_the_agent_folder() {
     let outside = dir.0.join("outside.docx");
     assert!(live.call("engine.execute", json!({"command": "file.save", "params": {"path": outside}})).is_err());
     assert!(!outside.exists());
+}
+
+/// The person's consent reads as PhotoCraft's does: off when nothing is saved; a file without
+/// `connectAgents` whose Control Port is a usable port reads as on; a saved `connectAgents` wins.
+#[test]
+fn a_saved_control_port_without_consent_reads_as_on() {
+    let dir = Folder::new("consent-migration");
+    let settings = dir.sub("settings");
+    let read = |toml: &str| {
+        std::fs::write(settings.join("config.toml"), format!("schema_version = 1\n[integrations]\n{toml}\n")).unwrap();
+        read_integrations(&settings).connect_agents
+    };
+    assert!(!read_integrations(&settings).connect_agents, "nothing saved: off");
+    assert!(!read("controlPort = 0"), "any free port is no consent");
+    assert!(read("controlPort = 7878"), "a port chosen before consent was its own setting");
+    assert!(!read("controlPort = 7878\nconnectAgents = false"), "a saved choice wins");
+    assert!(read("connectAgents = true"));
 }
 
 /// The agent settings come from the app's `config.toml` as its store reads them: a value that
@@ -181,7 +221,7 @@ fn the_agent_settings_come_from_the_apps_config_file() {
 
     // The window's folders, as `agent_folders` reports them before any call: the saved ones, the
     // default agent folder for an empty one.
-    let mut live = Live::new(config(&dir, || true));
+    let mut live = Live::new(config(&dir, |_| true));
     let folders = live.agent_folders().unwrap();
     assert_eq!(folders["read_folder"], json!("/in"));
     assert!(folders["write_folder"].as_str().is_some_and(|f| f.ends_with("WordCraft")), "{folders}");
@@ -193,7 +233,7 @@ fn the_agent_settings_come_from_the_apps_config_file() {
 fn agent_folders_before_the_first_call_follow_the_given_roots() {
     let dir = Folder::new("folders-first");
     let work = dir.sub("work");
-    let mut cfg = config(&dir, || true);
+    let mut cfg = config(&dir, |_| true);
     cfg.when_closed = Some(WhenAppClosed::Headless);
     cfg.read_root = Some(work.clone());
     cfg.write_root = Some(work.clone());

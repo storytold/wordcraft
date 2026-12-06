@@ -1,9 +1,11 @@
-//! Agents in the open window, as in every Craft app: while the ArtCraft Launcher's switch
-//! (Settings › AI agents › Let AI agents use Craft apps) names WordCraft, the agent link serves the
-//! control channel on loopback with a token and publishes where in the settings folder, so
-//! `wordcraft-cli mcp` finds the window by itself. Turning the switch off stops it, with no
-//! restart. The link, the switch and the Agents page are the framework's
-//! (`craft::automation::agents`, `craft::automation::ui::agents`); WordCraft supplies the folders
+//! Agents in the open window, as in every Craft app: while the person lets agents in, the agent
+//! link serves the control channel on loopback with a token and publishes where in the settings
+//! folder, so `wordcraft-cli mcp` finds the window by itself. Without the suite's `AI-MCP` flag
+//! the person lets them in with File › Options › Agents › Let AI agents use this window
+//! (`connectAgents`); with the flag the ArtCraft Launcher's switch (Settings › AI agents › Let AI
+//! agents use Craft apps) decides instead. Turning either off stops the link, with no restart. The
+//! link, the switch and the Agents page are the framework's (`craft::automation::agents`,
+//! `craft::automation::ui::agents`); WordCraft supplies its consent without the flag, the folders
 //! agent requests are confined to ([`Agents::roots`]) and the settings they come from
 //! ([`crate::prefs::Prefs::integrations`]), which only the person changes, in File › Options ›
 //! Agents.
@@ -19,8 +21,14 @@ use std::sync::Arc;
 
 use craft::automation::agents::{AgentLink, AgentLinkStatus, AgentSettings, AgentSwitch, LinkProblem};
 use craft::automation::control::ControlChannel;
-use craft::automation::ui::agents::AgentsPage;
+use craft::automation::ui::agents::{AgentsPage, AgentsWords};
+use craft::theme::variant::Tone;
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, Props as _, Show as _};
+use craft::ui::display::{Shade, Text};
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::preferences::SettingsDraft;
+use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::windows::WindowHost;
 use wordcraft_engine::file_access::AutomationRoots;
 
@@ -94,14 +102,14 @@ impl WordApp {
         self
     }
 
-    /// Brings the agent link in line with the launcher's switch and the agent settings: it starts,
-    /// moves or stops its control server, and does nothing while neither changed. WordCraft had no
-    /// consent of its own before the switch, so without the suite's `AI-MCP` flag agents stay out
-    /// (only `--control` serves then).
+    /// Brings the agent link in line with the person's consent and the agent settings: it starts,
+    /// moves or stops its control server, and does nothing while neither changed. With the suite's
+    /// `AI-MCP` flag the launcher's switch alone lets agents in; without it File › Options › Agents
+    /// › Let AI agents use this window (`connectAgents`).
     pub(crate) fn sync_agents(&mut self, ctx: &egui::Context) {
         let Some(agents) = self.agents.as_mut() else { return };
-        let allowed = agents.switch.allows(false);
-        let update = agents.link.sync(allowed.then_some(&self.ui.integrations), &WindowHost::of(ctx));
+        let allowed = agents.switch.allows(self.ui.integrations.connect_agents);
+        let update = agents.link.sync(allowed.then_some(&self.ui.integrations.agents), &WindowHost::of(ctx));
         if update.stopped {
             self.control = None;
         }
@@ -113,7 +121,7 @@ impl WordApp {
         }
         agents.roots = None;
         if agents.link.status().port.is_some() && !agents.link.status().launch_flags {
-            let (roots, problem) = roots_for(&self.ui.integrations, agents.default_folder.as_deref());
+            let (roots, problem) = roots_for(&self.ui.integrations.agents, agents.default_folder.as_deref());
             agents.roots = Some(roots);
             if let Some(problem) = problem {
                 agents.link.note(LinkProblem::App(problem));
@@ -147,27 +155,66 @@ impl WordApp {
     }
 }
 
-/// File › Options › Agents: the framework's Agents page over the agent settings. A change applies
-/// at once, as every other Options row does, and the agent link follows on the next frame. The
-/// page writes the settings directly, not through a command: agents must not widen their own
-/// folders.
+/// File › Options › Agents: without the suite's `AI-MCP` flag, WordCraft's own consent first (Let
+/// AI agents use this window) with where the link stands, then the framework's Agents page over
+/// the agent settings. A change applies at once, as every other Options row does, and the agent
+/// link follows on the next frame. Only the person changes these settings: the page writes them
+/// directly, not through a command, and a change made in a pass that plays input an automation
+/// client sent (an agent's or a `--control` script's click or key) is dropped and the page says
+/// why, so agents can't let themselves in, keep themselves in, or widen their own folders.
 pub(crate) fn page(app: &mut WordApp, ui: &mut egui::Ui) -> bool {
     let status = app.agents.as_ref().map(|agents| agents.link.status().clone()).unwrap_or_default();
     let mcp_flag = app.agents.as_ref().is_some_and(|agents| agents.switch.mcp_flag());
+    let refused_id = egui::Id::new("wordcraft-agents-page-refused");
+    if ui.ctx().data(|d| d.get_temp::<bool>(refused_id)).unwrap_or(false) {
+        Notice::new(Tone::Bad, Label::from(tl!("Only you can change these settings: a click or key an automation client sends doesn't count.")))
+            .layout(NoticeLayout::Inline)
+            .show(ui);
+    }
+    let mut next = app.ui.integrations.clone();
+    if !mcp_flag {
+        consent_rows(&mut next.connect_agents, ui, &status);
+    }
     let mut draft = SettingsDraft::default();
-    if draft.replace(&serde_json::json!({ PAGE: app.ui.integrations })).is_err() {
-        return false;
-    }
-    let out = AgentsPage::new(PAGE, &mut draft, &status).mcp_flag(mcp_flag).show(ui);
-    if !out.changed {
-        return false;
-    }
-    match draft.get::<AgentSettings>(PAGE) {
-        Some(settings) => {
-            app.ui.integrations = settings;
-            true
+    if draft.replace(&serde_json::json!({ PAGE: next.agents })).is_ok() {
+        let out = AgentsPage::new(PAGE, &mut draft, &status).mcp_flag(mcp_flag).show(ui);
+        if out.changed
+            && let Some(settings) = draft.get::<AgentSettings>(PAGE)
+        {
+            next.agents = settings;
         }
-        None => false,
+    }
+    if next == app.ui.integrations {
+        return false;
+    }
+    if WindowHost::of(ui.ctx()).injected_pass() {
+        ui.ctx().data_mut(|d| d.insert_temp(refused_id, true));
+        return false;
+    }
+    ui.ctx().data_mut(|d| d.remove::<bool>(refused_id));
+    app.ui.integrations = next;
+    true
+}
+
+/// Without the suite's `AI-MCP` flag: the checkbox that lets agents use this window (`on`), what it
+/// means, and where the link stands while it is on (the port agents connect on, or why they
+/// can't).
+fn consent_rows(on: &mut bool, ui: &mut egui::Ui, status: &AgentLinkStatus) {
+    let saved = *on;
+    Checkbox::new(Bind::bound(on)).label(Label::from(tl!("Let AI agents use this window"))).show(ui);
+    Text::new(tl!("AI apps on this computer connect through `wordcraft-cli mcp` and open and save files only in WordCraft's agent folder."))
+        .shade(Shade::Muted)
+        .show(ui);
+    if !saved {
+        return;
+    }
+    let words = Env::of(ui).words::<AgentsWords>();
+    if status.launch_flags {
+        Text::new(words.managed.clone()).shade(Shade::Muted).show(ui);
+    } else if let Some(problem) = &status.problem {
+        Notice::new(Tone::Bad, Label::from(words.problem(problem, AGENT_APP_NAME))).layout(NoticeLayout::Inline).show(ui);
+    } else if let Some(port) = status.port {
+        Text::new(words.listening.fill(&[("port", &port.to_string())])).show(ui);
     }
 }
 

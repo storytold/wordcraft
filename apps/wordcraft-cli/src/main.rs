@@ -401,11 +401,17 @@ const MCP_NEEDS_ROOTS: &str = "mcp: give both --automation-read-root DIR and --a
 const MCP_NEEDS_ROOTS_OR_AGENTS: &str = "mcp: give both --automation-read-root DIR and --automation-write-root DIR, or \
      turn on AI agents in ArtCraft Launcher › Settings › AI agents to work in WordCraft's open window and its agent folder";
 
+/// Why `mcp` won't start without the suite's AI-MCP flag while the person hasn't let agents use the
+/// window: without roots it would have no folders to work in.
+const MCP_NEEDS_ROOTS_OR_CONSENT: &str = "mcp: give both --automation-read-root DIR and --automation-write-root DIR, or \
+     turn on File › Options › Agents › Let AI agents use this window in WordCraft to work in its open window and its agent folder";
+
 /// `--connect HOST:PORT`, from before plain `mcp` found the window by itself: kept for one release,
 /// ignored with this note on stderr, then removed.
 const MCP_CONNECT_DEPRECATED: &str = "wordcraft-cli: --connect is deprecated and will be removed in the next release: \
-     plain `wordcraft-cli mcp` finds the open WordCraft window by itself while AI agents are on in ArtCraft Launcher › \
-     Settings › AI agents. The address given is not used.";
+     plain `wordcraft-cli mcp` finds the open WordCraft window by itself while File › Options › Agents › Let AI agents \
+     use this window is on (with the suite's AI-MCP flag: while AI agents are on in ArtCraft Launcher › Settings › AI \
+     agents). The address given is not used.";
 
 const MCP_OPTIONS: &[OptionSpec] = &[
     OptionSpec { name: "--headless", takes_value: false },
@@ -433,11 +439,14 @@ fn take_connect(args: &mut Vec<String>) -> bool {
     found
 }
 
-/// The suite's AI-MCP flag and whether the ArtCraft Launcher's switch lets agents use WordCraft.
+/// The suite's AI-MCP flag and whether the person lets agents use WordCraft's window: with the flag
+/// the ArtCraft Launcher's switch, without it File › Options › Agents › Let AI agents use this
+/// window, saved in the app's settings folder.
 #[cfg(not(test))]
 fn agents_state() -> (bool, bool) {
     let flag = wordcraft_mcp::live::mcp_flag();
-    (flag, flag && wordcraft_mcp::live::agents_allowed_now())
+    let consent = wordcraft_mcp::LiveConfig::installed().is_some_and(|c| wordcraft_mcp::live::read_integrations(&c.config_dir).connect_agents);
+    (flag, wordcraft_mcp::live::agents_allowed_now(consent))
 }
 
 /// Unit tests run `mcp` as without the suite's flag, whatever this machine's flags say; the plan
@@ -457,10 +466,12 @@ enum McpPlan {
     Live(Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>),
 }
 
-/// `mcp`'s plan. With `--headless`, or without the suite's AI-MCP flag (`flag`), a headless session
-/// that needs both roots (shared rule 18). With the flag, the live client when the launcher's
-/// switch lets agents in (`switch`) or both roots are given, so nothing it does is unconfined;
-/// otherwise a refusal.
+/// `mcp`'s plan. With `--headless`, a headless session that needs both roots (shared rule 18).
+/// Otherwise the live client while the person lets agents use the window (`switch`: with the
+/// suite's AI-MCP flag (`flag`) the launcher's switch, without it File › Options › Agents), which
+/// confines them to its agent folders. Without that, as before: without the flag a headless session
+/// in both roots, with it the live client when both roots are given, so nothing it does is
+/// unconfined; otherwise a refusal.
 fn mcp_plan(
     roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
     headless: bool,
@@ -468,10 +479,16 @@ fn mcp_plan(
     switch: bool,
 ) -> Result<McpPlan, &'static str> {
     let both = roots.clone().filter(|r| r.read_root().is_some() && r.write_root().is_some());
-    if headless || !flag {
+    if headless {
         return both.map(McpPlan::Headless).ok_or(MCP_NEEDS_ROOTS);
     }
-    if switch || both.is_some() {
+    if switch {
+        return Ok(McpPlan::Live(roots));
+    }
+    if !flag {
+        return both.map(McpPlan::Headless).ok_or(MCP_NEEDS_ROOTS_OR_CONSENT);
+    }
+    if both.is_some() {
         return Ok(McpPlan::Live(roots));
     }
     Err(MCP_NEEDS_ROOTS_OR_AGENTS)
@@ -958,8 +975,9 @@ fn run_mcp(rest: &[String]) -> Result<(), Failure> {
             config.when_closed = when_closed;
             config.author = author;
             config.launch = std::env::current_exe().ok().and_then(|exe| wordcraft_mcp::live::launcher(&exe));
+            let while_on = if flag { "AI agents are on in ArtCraft Launcher" } else { "File › Options › Agents lets AI agents use it" };
             eprintln!(
-                "wordcraft-cli: tool calls go to the open WordCraft window while AI agents are on in ArtCraft Launcher, otherwise to a headless session (read root {}, write root {}; none: WordCraft's agent folder)",
+                "wordcraft-cli: tool calls go to the open WordCraft window while {while_on}, otherwise to a headless session (read root {}, write root {}; none: WordCraft's agent folder)",
                 show(config.read_root.as_deref()),
                 show(config.write_root.as_deref())
             );

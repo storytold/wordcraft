@@ -1,4 +1,5 @@
-//! Agents in the open window (`agents.rs`): the agent link follows the launcher's switch, and what
+//! Agents in the open window (`agents.rs`): the agent link follows the person's consent (File ›
+//! Options › Agents without the suite's flag, the launcher's switch with it), and what
 //! agents do reads and writes only inside their folders. The link, the switch and the Agents page
 //! have their own tests in craft-automation.
 
@@ -89,8 +90,8 @@ fn the_launcher_switch_starts_and_stops_the_agent_link() {
     assert!(!dir.settings().join(CONNECTION_FILE).exists(), "and the file goes");
 }
 
-/// Without the AI-MCP flag the launcher's list means nothing, and WordCraft had no consent of its
-/// own before the switch: agents stay out.
+/// Without the AI-MCP flag the launcher's list means nothing: until the person lets agents in,
+/// they stay out.
 #[test]
 fn without_the_flag_agents_stay_out() {
     let dir = Folder::new("flag");
@@ -98,6 +99,32 @@ fn without_the_flag_agents_stay_out() {
     let mut app = linked(&dir, AgentSwitch::fixed(false, true));
     app.sync_agents(&ctx);
     assert!(port(&app).is_none() && app.control.is_none());
+}
+
+/// Without the AI-MCP flag, File › Options › Agents › Let AI agents use this window starts the same
+/// agent link the launcher's switch does (port, connection file, agent folder) and turning it off
+/// stops it; with the flag it counts for nothing, the launcher's switch decides.
+#[test]
+fn without_the_flag_the_persons_consent_starts_and_stops_the_agent_link() {
+    let dir = Folder::new("consent");
+    let ctx = crate::test_harness::context();
+    let mut app = linked(&dir, AgentSwitch::fixed(false, false));
+    app.ui.integrations.connect_agents = true;
+    app.sync_agents(&ctx);
+    assert!(port(&app).is_some() && app.control.is_some(), "let in: the link serves");
+    assert!(find_window(&dir.settings(), "WordCraft").unwrap().is_some(), "and `wordcraft-cli mcp` finds it");
+    let roots = app.agent_roots().expect("agent requests are confined");
+    assert!(roots.write_root().is_some_and(|root| root.ends_with("WordCraft")), "to the agent folder");
+
+    app.ui.integrations.connect_agents = false;
+    app.sync_agents(&ctx);
+    assert!(port(&app).is_none() && app.control.is_none() && app.agent_roots().is_none(), "off again: it stops");
+    assert!(!dir.settings().join(CONNECTION_FILE).exists(), "and the file goes");
+
+    app.ui.integrations.connect_agents = true;
+    set_switch(&mut app, AgentSwitch::fixed(true, false));
+    app.sync_agents(&ctx);
+    assert!(port(&app).is_none() && app.control.is_none(), "with the flag the launcher's switch decides");
 }
 
 /// End to end over the agent link's port, token file and challenge handshake: an agent's save goes
