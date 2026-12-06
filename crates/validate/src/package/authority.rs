@@ -165,63 +165,43 @@ impl TransitionalScope {
     }
 }
 
-/// Canonicalized central-directory record metadata held privately inside `package::authority`.
-#[derive(Clone)]
-struct RecordMeta {
-    raw_name: Vec<u8>,
-    decoded_name: String,
-}
-
-impl RecordMeta {
-    /// Raw central-directory entry name bytes as stored in the archive.
-    fn raw_name(&self) -> &[u8] {
-        observation_contract! {
-            rules: "-";
-            collections: "field.raw_name*1";
-            scope: "single raw central-directory record name slice";
-            loss: "central-directory record cap";
-            fallback: "retains observed prefix record bytes";
-            package_loss: "independent";
-        }
-
-        &self.raw_name
-    }
-
-    /// Reader-equivalent decoded entry name before leading-slash trimming.
-    fn decoded_name(&self) -> &str {
-        &self.decoded_name
-    }
-}
-
-/// Retained raw central-directory snapshot held privately inside [`SealedPackage`].
-struct RawDirectory {
-    records: Vec<RecordMeta>,
-    total: u64,
-    truncated: bool,
-    unique_count: usize,
-}
-
-/// Read-only view of raw central-directory records for authority-internal prefix checks.
+/// Borrowed read-only view of raw central-directory records for authority-internal prefix checks
+/// executed during [`SealedPackage::seal`]. Borrows directly from the parsed [`CentralDirectory`]
+/// without copying raw names, cloning metadata, or sorting.
 #[derive(Clone, Copy)]
-struct RawDirectoryView<'pkg> {
-    records: &'pkg [RecordMeta],
+struct RawDirectoryView<'a> {
+    raw_names: &'a [&'a [u8]],
+    decoded_names: &'a [String],
     total: u64,
     truncated: bool,
     unique_count: usize,
 }
 
-impl<'pkg> RawDirectoryView<'pkg> {
-    fn records(&self) -> &'pkg [RecordMeta] {
+impl<'a> RawDirectoryView<'a> {
+    fn decoded_names(&self) -> &'a [String] {
         observation_contract! {
             rules: "-";
-            collections: "field.records*1";
-            scope: "audited raw central-directory prefix records";
+            collections: "field.decoded_names*1";
+            scope: "borrowed decoded central-directory prefix names";
             loss: "central-directory record cap";
-            fallback: "retains observed prefix records";
+            fallback: "retains observed prefix decoded names";
             package_loss: "independent";
         }
 
-        self.records
+        self.decoded_names
+    }
+
+    fn raw_and_decoded(&self) -> impl Iterator<Item = (&'a [u8], &'a str)> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.decoded_names*1";
+            scope: "borrowed raw and decoded central-directory prefix record pairs";
+            loss: "central-directory record cap";
+            fallback: "retains observed prefix record pairs";
+            package_loss: "independent";
+        }
+
+        self.raw_names.iter().copied().zip(self.decoded_names.iter().map(String::as_str))
     }
 
     fn total(&self) -> u64 {
@@ -270,8 +250,8 @@ struct SealedEntry {
 pub(crate) struct SealedPackage {
     id: PackageId,
     entries: Vec<SealedEntry>,
-    records_sorted: Vec<RecordMeta>,
-    raw_directory: Option<RawDirectory>,
+    /// Declared total record count from the verified central directory, if parsed.
+    directory_total: Option<u64>,
     /// Decoded, leading-slash-trimmed names with unexamined competing records.
     collapsed_names: HashSet<String>,
     content_types: ContentTypes,
@@ -334,23 +314,22 @@ impl SealedPackage {
         let unique_count = raw.archive.len();
         let (mut entries, entries_truncated, mut unknown_unreadable) = read_zip_entries(&mut raw.archive, limits, acc);
         let (cd, directory_disagreement) = reader_checked_directory(raw.bytes, &raw.archive, limits.entries, acc);
-        // Consume raw archive immediately after directory verification: no ZIP reader survives past seal.
-        let (raw_directory, records_sorted) = build_raw_directory(cd.as_ref(), unique_count);
-        drop(cd);
-        drop(raw);
 
         unknown_unreadable |= directory_disagreement;
         if directory_disagreement {
             // The reader may have retained an arbitrary decoded-name twin. Even a
             // source-local finding would attribute that record's contents to an
             // unproven part identity, so do not inspect the selected bodies.
+            drop(cd);
+            drop(raw);
             acc.note("the selected entry bodies were not checked because their directory identities could not be established".to_string());
             acc.set_unknown_unreadable();
             acc.set_incomplete();
             return None;
         }
-        let directory_truncated = raw_directory.as_ref().is_none_or(|dir| dir.truncated);
-        let raw_view = raw_directory.as_ref().map(RawDirectory::view);
+        let directory_total = cd.as_ref().map(|dir| dir.total);
+        let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
+        let raw_view = cd.as_ref().map(|dir| dir.view(unique_count));
         let (collapsed_names, unexplained) =
             run_unconditional_duplicate_check(UnconditionalArchiveFatalProof::DuplicateEntryNames, raw_view, &mut FindingSink::new(acc));
         unknown_unreadable |= unexplained;
@@ -358,6 +337,10 @@ impl SealedPackage {
             acc.set_unknown_unreadable();
         }
         run_unconditional_case_collision_check(UnconditionalArchiveFatalProof::AsciiCaseCollisions, raw_view, &entries, &mut FindingSink::new(acc));
+        // Consume raw archive immediately after prefix directory checks: no ZIP reader or borrowed
+        // raw directory bytes survive past seal.
+        drop(cd);
+        drop(raw);
 
         let (content_types, content_types_present) = load_manifest_from_entries(&entries, entries_truncated, limits, acc);
         let rels = load_rels(&entries, acc);
@@ -384,8 +367,7 @@ impl SealedPackage {
         Some(Self {
             id: PackageId::next(),
             entries,
-            records_sorted,
-            raw_directory,
+            directory_total,
             collapsed_names,
             content_types,
             content_types_present,
@@ -777,26 +759,6 @@ impl SealedPackage {
         match owner {
             Some(owner) => self.owner_rel_part_legacy(owner, kind),
             None => self.find_by_type_legacy(ct),
-        }
-    }
-
-    /// Canonically sorted central-directory records when the directory is complete (authority-internal).
-    fn complete_records_sorted(&self) -> Option<&[RecordMeta]> {
-        observation_contract! {
-            rules: "-";
-            collections: "field.records_sorted*1";
-            scope: "canonically sorted central-directory records gated on non-truncation";
-            loss: "central-directory unavailable or truncated";
-            fallback: "returns None so authority withholds via CheckCtx::audit_complete_archive_records";
-            package_loss: "independent";
-        }
-
-        if self.directory_truncated {
-            return None;
-        }
-        match &self.raw_directory {
-            Some(_) => Some(&self.records_sorted),
-            None => None,
         }
     }
 
@@ -1355,14 +1317,11 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         if !scope.matches(self) {
             return Err(self.withhold(CoverageReason::MismatchedScope));
         }
-        match self.pkg.complete_records_sorted() {
-            Some(_records) => Ok(()),
-            None => {
-                let total = self.pkg.raw_directory.as_ref().map(|d| d.total);
-                let limit = self.acc.limits.entries;
-                Err(self.withhold(CoverageReason::IncompleteDirectory(total, limit)))
-            }
+        if self.pkg.directory_truncated || self.pkg.directory_total.is_none() {
+            let limit = self.acc.limits.entries;
+            return Err(self.withhold(CoverageReason::IncompleteDirectory(self.pkg.directory_total, limit)));
         }
+        Ok(())
     }
 
     /// Iterate every resolved XML/story part in legacy archive order for dynamic XML extraction,
@@ -1604,18 +1563,18 @@ fn unsupported_owner_root_notes(pkg: &SealedPackage, event_limit: usize) -> Vec<
     notes
 }
 
-impl RawDirectory {
-    fn view(&self) -> RawDirectoryView<'_> {
+impl<'a> CentralDirectory<'a> {
+    fn view(&'a self, unique_count: usize) -> RawDirectoryView<'a> {
         observation_contract! {
             rules: "-";
-            collections: "field.records*1";
-            scope: "borrows retained raw central-directory prefix";
+            collections: "field.decoded_names*1,field.names*1";
+            scope: "borrows parsed raw central-directory prefix directly without copying or sorting";
             loss: "central-directory record cap";
             fallback: "retains observed prefix records";
             package_loss: "independent";
         }
 
-        RawDirectoryView { records: &self.records, total: self.total, truncated: self.truncated, unique_count: self.unique_count }
+        RawDirectoryView { raw_names: &self.names, decoded_names: &self.decoded_names, total: self.total, truncated: self.truncated, unique_count }
     }
 }
 
@@ -1726,27 +1685,6 @@ fn read_single_entry(
         }
     };
     (Some(entry), false)
-}
-
-/// Convert the borrowed central directory into owned retained and canonically sorted metadata.
-fn build_raw_directory(cd: Option<&CentralDirectory<'_>>, unique_count: usize) -> (Option<RawDirectory>, Vec<RecordMeta>) {
-    observation_contract! {
-        rules: "-";
-        collections: "field.decoded_names*1,field.names*1,field.raw_name*2,type.Vec*3";
-        scope: "owns examined central-directory records and canonically sorted copy";
-        loss: "central-directory unavailable or record cap";
-        fallback: "returns None when central directory could not be parsed";
-        package_loss: "independent";
-    }
-
-    let Some(cd) = cd else {
-        return (None, Vec::new());
-    };
-    let records: Vec<RecordMeta> =
-        cd.names.iter().zip(&cd.decoded_names).map(|(&raw, decoded)| RecordMeta { raw_name: raw.to_vec(), decoded_name: decoded.clone() }).collect();
-    let mut sorted = records.clone();
-    sorted.sort_by(|a, b| a.decoded_name.cmp(&b.decoded_name).then_with(|| a.raw_name.cmp(&b.raw_name)));
-    (Some(RawDirectory { records, total: cd.total, truncated: cd.truncated, unique_count }), sorted)
 }
 
 /// Parse `[Content_Types].xml` from the retained entry list under resource limits.
@@ -2083,7 +2021,7 @@ fn run_unconditional_duplicate_check(
 fn check_duplicate_entries(dir: Option<RawDirectoryView<'_>>, sink: &mut FindingSink<'_>) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY";
-        collections: "field.entries*1,field.records*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
+        collections: "field.decoded_names*1,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2096,8 +2034,8 @@ fn check_duplicate_entries(dir: Option<RawDirectoryView<'_>>, sink: &mut Finding
     };
     sink.ran("PKG-DUP-ENTRY");
     let mut counts: HashMap<&str, usize> = HashMap::new();
-    for rec in dir.records() {
-        *counts.entry(rec.decoded_name().trim_start_matches('/')).or_default() += 1;
+    for decoded_name in dir.decoded_names() {
+        *counts.entry(decoded_name.trim_start_matches('/')).or_default() += 1;
     }
     let excess = counts.values().map(|c| c.saturating_sub(1) as u64).sum();
     let mut dups: Vec<&str> = counts.into_iter().filter(|(_, c)| *c > 1).map(|(n, _)| n).collect();
@@ -2628,7 +2566,7 @@ fn run_unconditional_case_collision_check(
 fn check_case_collisions(dir: Option<RawDirectoryView<'_>>, entries: &[SealedEntry], sink: &mut FindingSink<'_>) {
     observation_contract! {
         rules: "PKG-CASE-COLLISION";
-        collections: "field.raw_name*1,field.records*1,type.HashMap*4,type.Vec*4";
+        collections: "type.HashMap*4,type.Vec*4";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2639,12 +2577,12 @@ fn check_case_collisions(dir: Option<RawDirectoryView<'_>>, entries: &[SealedEnt
     let mut collisions: Vec<Vec<String>> = match dir {
         Some(dir) => {
             let mut groups: HashMap<String, Vec<(&str, &[u8])>> = HashMap::new();
-            for rec in dir.records() {
-                let decoded_trimmed = rec.decoded_name().trim_start_matches('/');
+            for (raw_name, decoded_name) in dir.raw_and_decoded() {
+                let decoded_trimmed = decoded_name.trim_start_matches('/');
                 if decoded_trimmed.ends_with('/') {
                     continue;
                 }
-                groups.entry(decoded_trimmed.to_ascii_lowercase()).or_default().push((decoded_trimmed, trim_leading_slash(rec.raw_name())));
+                groups.entry(decoded_trimmed.to_ascii_lowercase()).or_default().push((decoded_trimmed, trim_leading_slash(raw_name)));
             }
             groups
                 .into_values()
