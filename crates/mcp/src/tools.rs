@@ -324,7 +324,8 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
                 // backslashes are escaped again.
                 size = size.saturating_add(json_len(&Value::String(entry.to_string())));
                 if size > MAX_BATCH_OUTPUT {
-                    out.push(json!({"command": id, "ok": false, "error": format!("the batch's results passed {MAX_BATCH_OUTPUT} bytes; this command's result and the commands after it are left out")}));
+                    // `ok` stays the command's own outcome: a command that ran keeps its effect.
+                    out.push(json!({"command": id, "ok": !failed, "omitted": true, "error": format!("the batch's results passed {MAX_BATCH_OUTPUT} bytes; this command's result is left out and the commands after it did not run")}));
                     failed = true;
                 } else {
                     out.push(entry);
@@ -522,6 +523,9 @@ mod tests {
         let text = r.content[0]["text"].as_str().unwrap_or_default();
         assert!(text.len() <= MAX_BATCH_OUTPUT + 1024, "{}", text.len());
         assert!(text.contains("left out"));
+        // The command whose result was dropped still ran, so it is not reported as failed.
+        let last = serde_json::from_str::<Value>(text).unwrap().as_array().unwrap().last().cloned().unwrap();
+        assert_eq!((last["ok"].clone(), last["omitted"].clone()), (json!(true), json!(true)));
         // A small batch is untouched.
         let r = call_tool(&mut b, "batch", &json!({"commands": [{"command": "edit.copy"}]}));
         assert!(!r.is_error);
