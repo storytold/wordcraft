@@ -294,7 +294,13 @@ fn has_content(d: &Document) -> bool {
 /// [`MAX_PASTE_BYTES`], or it holds nothing to paste (the caller pastes the text then).
 pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").and_then(|html| import_html(html).ok());
+    let doc = fits("html").and_then(|html| match import_html(html) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            log::warn!("paste: html import failed: {e}");
+            None
+        }
+    });
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {
