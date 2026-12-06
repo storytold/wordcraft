@@ -392,3 +392,599 @@ fn range_toc_without_control_stays_unwrapped_and_section_break_toc_control_hands
     let xml_sect = document_xml(&write(&d_sect).unwrap());
     assert!(xml_sect.contains("Chapter One") && xml_sect.contains("Section"), "{xml_sect}");
 }
+
+/// Word-tolerated schema-invalid markup where `<w:p>` is nested inside `<w:t>` (#6291):
+/// content in cell-level, body-level, inline, multi-paragraph, and doubly-nested SDTs is
+/// recovered on read and emitted in schema-valid form on save.
+#[test]
+fn wrapped_paragraph_inside_text_run_survives_in_cell_and_body_sdt() {
+    let wrap_p = |inner: &str| format!(r#"<w:p><w:r><w:t xml:space="preserve">{inner}</w:t></w:r></w:p>"#);
+    let cell_sdt =
+        sdt(r#"<w:id w:val="101"/><w:tag w:val="clause"/><w:alias w:val="Clause"/>"#, &wrap_p(&p(&t("Payment is due within thirty days."))));
+    let table = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc>{}</w:tc><w:tc>{cell_sdt}</w:tc></w:tr></w:tbl>"#,
+        p(&t("Terms")),
+    );
+    let body_sdt = sdt(r#"<w:id w:val="102"/><w:tag w:val="notice"/><w:alias w:val="Notice"/>"#, &wrap_p(&p(&t("Body clause text."))));
+    let multi_sdt = sdt(r#"<w:id w:val="103"/>"#, &wrap_p(&format!("{}{}", p(&t("First line.")), p(&t("Second line.")))));
+    let double_wrapped = sdt(r#"<w:id w:val="104"/>"#, &wrap_p(&wrap_p(&p(&t("Doubly wrapped.")))));
+    let inline_sdt = p(&format!(
+        "{}{}",
+        t("Before "),
+        sdt(r#"<w:id w:val="105"/>"#, &format!(r#"<w:r><w:t xml:space="preserve">{}</w:t></w:r>"#, p(&t("inline wrapped")))),
+    ));
+
+    let bytes = package(&format!("{table}{body_sdt}{multi_sdt}{double_wrapped}{inline_sdt}"));
+    let d = read(&bytes).unwrap();
+
+    // Cell-level SDT recovered with its metadata and text.
+    let tbl = d.body[0].as_table().expect("table block");
+    assert_eq!(tbl.rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "Terms");
+    assert_eq!(tbl.rows[0].cells[1].blocks.len(), 1, "no spurious empty wrapper paragraph");
+    assert_eq!(tbl.rows[0].cells[1].blocks[0].as_para().unwrap().plain_text(), "Payment is due within thirty days.");
+    let c101 = by_id(&d, 101);
+    assert_eq!(c101.tag, "clause");
+    assert_eq!(c101.title, "Clause");
+
+    // Body-level, multi-paragraph, doubly-nested, and inline SDTs all recover without loss.
+    let all_text = d.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(all_text.contains("Body clause text."), "{all_text}");
+    assert!(all_text.contains("First line.\nSecond line."), "{all_text}");
+    assert!(all_text.contains("Doubly wrapped."), "{all_text}");
+    assert!(all_text.contains("Before inline wrapped"), "{all_text}");
+    assert_eq!(by_id(&d, 102).tag, "notice");
+
+    // Saved XML is schema-sane (no <w:p> inside <w:t>) and round-trips identically.
+    let saved = write(&d).unwrap();
+    let xml = document_xml(&saved);
+    assert!(!xml.contains("<w:t><w:p") && !xml.contains(r#"<w:t xml:space="preserve"><w:p"#), "schema-invalid wrapper leaked into output: {xml}");
+    assert!(xml.contains("Payment is due within thirty days."), "{xml}");
+    let back = read(&saved).unwrap();
+    assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), all_text);
+    assert_eq!(controls(&back).len(), controls(&d).len());
+}
+
+/// Deeply nested `<w:p><w:r><w:t>` wrappers stay bounded and never panic or hang.
+#[test]
+fn deeply_nested_wrapped_text_runs_stay_bounded() {
+    let mut inner = p(&t("core"));
+    for _ in 0..300 {
+        inner = format!(r#"<w:p><w:r><w:t>{inner}</w:t></w:r></w:p>"#);
+    }
+    if let Ok(d) = read(&package(&inner)) {
+        let _ = write(&d).unwrap();
+    }
+}
+
+/// Finding 1 (#6291): lifting a block out of `<w:p>/<w:r>/<w:t>` preserves namespace declarations
+/// scoped on the enclosing text, run, or paragraph so the lifted XML stays namespace-valid.
+#[test]
+fn wrapped_paragraph_lift_preserves_enclosing_namespace_declarations() {
+    let on_t = r#"<w:p><w:r><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><q:r><q:t>X</q:t></q:r></w:p></w:t></w:r></w:p>"#;
+    let d1 = read(&package(on_t)).expect("lifted block with xmlns:q on w:t must parse cleanly");
+    assert_eq!(d1.plain_text(wordcraft_doc::StoryRef::Body), "X");
+
+    let q_para = r#"<w:p><w:r><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><q:p><q:r><q:t>Y</q:t></q:r></q:p></w:t></w:r></w:p>"#;
+    let d2 = read(&package(q_para)).expect("lifted q:p declared on w:t must parse cleanly");
+    assert_eq!(d2.plain_text(wordcraft_doc::StoryRef::Body), "Y");
+
+    let on_run_and_p = r#"<w:p xmlns:pns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:r xmlns:rns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:t><w:p><pns:r><rns:t>Z</rns:t></pns:r></w:p></w:t></w:r></w:p>"#;
+    let d3 = read(&package(on_run_and_p)).expect("lifted block with xmlns on w:p and w:r must parse cleanly");
+    assert_eq!(d3.plain_text(wordcraft_doc::StoryRef::Body), "Z");
+}
+
+/// Finding 2 (#6291): legal XML comments, CDATA sections, and processing instructions containing
+/// quote-bearing `<w:t ...` fragments must not disable recovery for the rest of the part.
+#[test]
+fn wrapped_paragraph_recovers_after_comment_pi_or_cdata_with_text_tag_fragment() {
+    let wrapped = r#"<w:p><w:r><w:t xml:space="preserve"><w:p><w:r><w:t>Recovered</w:t></w:r></w:p></w:t></w:r></w:p>"#;
+
+    let with_comment = format!(r#"<!-- <w:t a=' -->{wrapped}"#);
+    let d_comment = read(&package(&with_comment)).unwrap();
+    assert_eq!(d_comment.plain_text(wordcraft_doc::StoryRef::Body), "Recovered");
+
+    let with_pi = format!(r#"<?probe <w:t a=' ?>{wrapped}"#);
+    let d_pi = read(&package(&with_pi)).unwrap();
+    assert_eq!(d_pi.plain_text(wordcraft_doc::StoryRef::Body), "Recovered");
+
+    let with_cdata = format!(r#"<w:p><w:r><w:t><![CDATA[<w:t a=']]></w:t></w:r></w:p>{wrapped}"#);
+    let d_cdata = read(&package(&with_cdata)).unwrap();
+    assert!(d_cdata.plain_text(wordcraft_doc::StoryRef::Body).contains("Recovered"), "{}", d_cdata.plain_text(wordcraft_doc::StoryRef::Body));
+}
+
+/// Finding 3 (#6291): whitespace-only direct text fragments around a nested block are preserved
+/// in order when `xml:space="preserve"` is in effect.
+#[test]
+fn wrapped_paragraph_preserves_explicit_spaces_around_nested_block() {
+    let body = r#"<w:p><w:r><w:t xml:space="preserve"> <w:p><w:r><w:t>X</w:t></w:r></w:p> </w:t></w:r></w:p>"#;
+    let d = read(&package(body)).unwrap();
+    let paras: Vec<String> = d.body.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
+    assert_eq!(paras, vec![" ", "X", " "]);
+}
+
+/// Finding 1 (round 2, #6291): a run-local WordprocessingML namespace alias carrying `<z:rPr>`
+/// must be recognized by the lift's `rPr` check so inherited outer run properties do not produce
+/// duplicate `rPr` elements and override the inner run's explicit formatting.
+#[test]
+fn wrapped_paragraph_run_local_namespace_rpr_is_not_overridden_by_outer_rpr() {
+    let body = r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><q:r xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:rPr><z:i/></z:rPr><z:t>X</z:t></q:r></w:p></w:t></w:r></w:p>"#;
+    let d = read(&package(body)).expect("run-local alias rPr must parse cleanly");
+    let para = d.body[0].as_para().expect("lifted paragraph");
+    assert_eq!(para.plain_text(), "X");
+    assert_eq!(para.runs.len(), 1);
+    assert_eq!(para.runs[0].props.italic, Some(true), "explicit inner italic must be kept");
+    assert_ne!(para.runs[0].props.bold, Some(true), "inherited outer bold must not override inner rPr");
+
+    let saved = write(&d).unwrap();
+    let back = read(&saved).unwrap();
+    let back_p = back.body[0].as_para().expect("round-tripped paragraph");
+    assert_eq!(back_p.plain_text(), "X");
+    assert_eq!(back_p.runs[0].props.italic, Some(true));
+    assert_ne!(back_p.runs[0].props.bold, Some(true));
+}
+
+#[test]
+fn encrypted_wrapped_package_reads_and_errors_cleanly() {
+    let wrapped = package(&sdt(
+        r#"<w:id w:val="201"/>"#,
+        &format!(r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, p(&t("Encrypted wrapped text."))),
+    ));
+    let enc = wordcraft_docx::encrypt_standard_for_tests(&wrapped, "secret", 128).unwrap();
+
+    assert!(matches!(wordcraft_docx::read(&enc), Err(wordcraft_docx::DocxError::PasswordRequired)));
+    assert!(matches!(wordcraft_docx::read_with_password(&enc, Some("wrong")), Err(wordcraft_docx::DocxError::WrongPassword)));
+
+    let doc = wordcraft_docx::read_with_password(&enc, Some("secret")).unwrap();
+    assert_eq!(doc.plain_text(StoryRef::Body), "Encrypted wrapped text.");
+
+    // Post-decrypt error path where normalization runs (invalid root element after normalization) still fails cleanly.
+    let bad_doc = format!(r#"<w:notADocument {NS}><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:notADocument>"#, p(&t("X")));
+    let mut zw = craft_zip::Writer::new();
+    zw.add("_rels/.rels", ROOT_RELS.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    zw.add("word/document.xml", bad_doc.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    let bad_enc = wordcraft_docx::encrypt_standard_for_tests(&zw.finish().unwrap(), "secret", 128).unwrap();
+    assert!(matches!(wordcraft_docx::read_with_password(&bad_enc, Some("secret")), Err(wordcraft_docx::DocxError::NotWord(_))));
+}
+
+/// Crafted large `w:rPr` multiplied across many inline pieces inside `<w:t>` hits the
+/// normalization output budget and falls back cleanly to the unmodified reader path.
+#[test]
+fn large_rpr_with_many_wrapped_pieces_falls_back_to_base_reader() {
+    let big_rpr = format!("<w:rPr>{}</w:rPr>", "<w:b/>".repeat(500));
+    let pieces = "a<w:tab/>".repeat(600);
+    let body = format!(r#"<w:p><w:r>{big_rpr}<w:t xml:space="preserve">{pieces}<w:p><w:r><w:t>NESTED</w:t></w:r></w:p></w:t></w:r></w:p>"#);
+    let d = read(&package(&body)).expect("budget fallback must still read with base behaviour");
+    let text = d.plain_text(StoryRef::Body);
+    assert_eq!(text, "a".repeat(600), "direct text preserved and nested element dropped by base reader fallback");
+    assert!(!text.contains("NESTED"), "partial normalization must not leak nested paragraph");
+
+    // Byte-budget exhaustion (large attribute value in rPr x many pieces) also falls back cleanly.
+    let wide_rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "S".repeat(40 * 1024));
+    let wide_body = format!(
+        r#"<w:p><w:r>{wide_rpr}<w:t xml:space="preserve">{}<w:p><w:r><w:t>NESTED</w:t></w:r></w:p></w:t></w:r></w:p>"#,
+        "b<w:tab/>".repeat(500)
+    );
+    let d2 = read(&package(&wide_body)).expect("byte-budget fallback must still read with base behaviour");
+    assert_eq!(d2.plain_text(StoryRef::Body), "b".repeat(500));
+}
+
+/// Flat OPC repair selects only WordprocessingML story parts and never rewrites `/customXml/*`
+/// passthrough payloads, whether the main story is clean or itself needs repair.
+#[test]
+fn flat_opc_repair_preserves_custom_xml_payloads() {
+    // Include single-quoted attributes, extra tag whitespace, explicit closing empty tags,
+    // numeric character references, and comments so any tree re-serialization would alter bytes.
+    let custom_payload = format!(
+        r#"<root  kind='opaque'  {NS}><!-- keep --><empty></empty><w:r><w:t><w:p><w:r><w:t>App&#39;Payload</w:t></w:r></w:p></w:t></w:r></root>"#
+    );
+    let build_flat = |doc_body: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+      </Relationships>
+    </pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/_rels/document.xml.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rIdC1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>
+      </Relationships>
+    </pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+    <pkg:xmlData><w:document {NS}><w:body>{doc_body}</w:body></w:document></pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/customXml/item1.xml" pkg:contentType="application/xml">
+    <pkg:xmlData>{custom_payload}</pkg:xmlData>
+  </pkg:part>
+</pkg:package>"#
+        )
+    };
+
+    // Clean main story + customXml using w:r/w:t as application data: customXml stays byte-for-byte intact.
+    let clean = build_flat(&p(&t("Clean body")));
+    let d_clean = wordcraft_docx::read_xml(clean.as_bytes()).unwrap();
+    assert_eq!(d_clean.plain_text(StoryRef::Body), "Clean body");
+    let kept_clean_bytes = d_clean.passthrough.get("customXml/item1.xml").expect("customXml kept");
+    let kept_clean = String::from_utf8(kept_clean_bytes.to_vec()).unwrap();
+    assert!(kept_clean.contains("<w:t><w:p><w:r><w:t>App&#39;Payload</w:t></w:r></w:p></w:t>"), "customXml was rewritten: {kept_clean}");
+
+    // Wrapped main story + customXml: main story recovers while customXml matches the unrepaired read byte-for-byte.
+    let wrapped = build_flat(&format!(r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, p(&t("Recovered body"))));
+    let d_wrapped = wordcraft_docx::read_xml(wrapped.as_bytes()).unwrap();
+    assert_eq!(d_wrapped.plain_text(StoryRef::Body), "Recovered body");
+    let kept_wrapped_bytes = d_wrapped.passthrough.get("customXml/item1.xml").expect("customXml kept");
+    assert_eq!(kept_wrapped_bytes.as_slice(), kept_clean_bytes.as_slice(), "unmodified Flat OPC payload bytes must match read without repair");
+}
+
+/// Undefined entities in a wrapped story part still produce an XML error instead of being dropped,
+/// while predefined XML entities (`&amp;`) continue to allow recovery.
+#[test]
+fn wrapped_story_with_undefined_entity_preserves_parse_error() {
+    let bad = format!(r#"<w:p><w:r><w:t>{}</w:t></w:r></w:p><w:p><w:r><w:t>before &missing; after</w:t></w:r></w:p>"#, p(&t("Wrapped")));
+    assert!(matches!(read(&package(&bad)), Err(wordcraft_docx::DocxError::Xml(_))));
+
+    let ok = format!(r#"<w:p><w:r><w:t>{}</w:t></w:r></w:p><w:p><w:r><w:t>A &amp; B</w:t></w:r></w:p>"#, p(&t("Wrapped")));
+    let doc = read(&package(&ok)).unwrap();
+    assert_eq!(doc.plain_text(StoryRef::Body), "Wrapped\nA & B");
+}
+
+/// OPC relationship-selected story parts (even with non-`.xml` suffixes like `.wml`) are repaired,
+/// while unrelated `customXml/` parts remain untouched.
+#[test]
+fn relationship_selected_non_xml_story_part_is_repaired() {
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.wml"/></Relationships>"#;
+    let doc_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdC1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/></Relationships>"#;
+    let body = format!(r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, p(&t("From WML story")));
+    let doc_xml = format!(r#"<w:document {NS}><w:body>{body}</w:body></w:document>"#);
+    let custom_xml = format!(r#"<root {NS}><w:r><w:t><w:p><w:r><w:t>Opaque</w:t></w:r></w:p></w:t></w:r></root>"#);
+    let mut zw = craft_zip::Writer::new();
+    for (name, bytes) in [
+        ("_rels/.rels", rels.as_bytes()),
+        ("word/_rels/document.wml.rels", doc_rels.as_bytes()),
+        ("word/document.wml", doc_xml.as_bytes()),
+        ("customXml/item1.xml", custom_xml.as_bytes()),
+    ] {
+        zw.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
+    }
+    let d = read(&zw.finish().unwrap()).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "From WML story");
+    let kept = String::from_utf8(d.passthrough.get("customXml/item1.xml").expect("customXml kept").to_vec()).unwrap();
+    assert!(kept.contains("<w:t><w:p><w:r><w:t>Opaque</w:t></w:r></w:p></w:t>"), "{kept}");
+}
+
+/// Story target discovery resolves percent-encoded relationship targets the same way as the reader:
+/// literal stored part first, then percent-decoded part when the literal name is absent.
+#[test]
+fn percent_encoded_story_target_resolves_literal_then_decoded() {
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/My%20Story.wml"/></Relationships>"#;
+    let doc_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="My%20Header.wml"/></Relationships>"#;
+    let body = format!(
+        r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/></w:sectPr>"#,
+        p(&t("Decoded story body"))
+    );
+    let doc_xml = format!(
+        r#"<w:document {NS} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>{body}</w:body></w:document>"#
+    );
+    let hdr_xml = format!(r#"<w:hdr {NS}><w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:hdr>"#, p(&t("Decoded header")));
+
+    // ZIP: literal `word/My%20Story.wml` absent -> resolves to stored `word/My Story.wml` and its header.
+    let mut zw = craft_zip::Writer::new();
+    for (name, bytes) in [
+        ("_rels/.rels", rels.as_bytes()),
+        ("word/_rels/My Story.wml.rels", doc_rels.as_bytes()),
+        ("word/My Story.wml", doc_xml.as_bytes()),
+        ("word/My Header.wml", hdr_xml.as_bytes()),
+    ] {
+        zw.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
+    }
+    let d_decoded = read(&zw.finish().unwrap()).unwrap();
+    assert_eq!(d_decoded.plain_text(StoryRef::Body), "Decoded story body");
+    let hid = d_decoded.last_section.headers.default.expect("default header");
+    assert_eq!(d_decoded.plain_text(StoryRef::Part(hid)), "Decoded header");
+
+    // ZIP: when literal `word/My%20Story.wml` IS present, literal wins over decoded.
+    let literal_xml =
+        format!(r#"<w:document {NS}><w:body><w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:body></w:document>"#, p(&t("Literal story")));
+    let mut zw_lit = craft_zip::Writer::new();
+    for (name, bytes) in
+        [("_rels/.rels", rels.as_bytes()), ("word/My%20Story.wml", literal_xml.as_bytes()), ("word/My Story.wml", doc_xml.as_bytes())]
+    {
+        zw_lit.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
+    }
+    let d_literal = read(&zw_lit.finish().unwrap()).unwrap();
+    assert_eq!(d_literal.plain_text(StoryRef::Body), "Literal story");
+
+    // Flat OPC: percent-encoded target resolves to decoded part name as well.
+    let flat = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData>{rels}</pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/My Story.wml" pkg:contentType="application/xml">
+    <pkg:xmlData>{doc_xml}</pkg:xmlData>
+  </pkg:part>
+</pkg:package>"#
+    );
+    let d_flat = wordcraft_docx::read_xml(flat.as_bytes()).unwrap();
+    assert_eq!(d_flat.plain_text(StoryRef::Body), "Decoded story body");
+}
+
+/// BOM-less UTF-16LE story XML is detected by the pre-scan and repaired.
+#[test]
+fn bomless_utf16le_wrapped_document_is_repaired() {
+    let body = format!(r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, p(&t("UTF-16LE wrapped")));
+    let doc = format!(r#"<w:document {NS}><w:body>{body}</w:body></w:document>"#);
+    let mut utf16le = Vec::with_capacity(doc.len() * 2);
+    for unit in doc.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut zw = craft_zip::Writer::new();
+    zw.add("_rels/.rels", ROOT_RELS.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    zw.add("word/document.xml", &utf16le, craft_zip::Compression::Deflated).unwrap();
+    let d = read(&zw.finish().unwrap()).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "UTF-16LE wrapped");
+}
+
+/// Default-namespace `AlternateContent` / `Fallback` inside a table cell preserves block context
+/// so wrapped paragraphs stay separate paragraphs instead of collapsing with a line break.
+#[test]
+fn default_namespace_alternate_content_preserves_block_context() {
+    let cell_xml = format!(
+        r#"<w:tc><AlternateContent xmlns="http://schemas.openxmlformats.org/markup-compatibility/2006"><Fallback><w:p><w:r><w:t>{}{}</w:t></w:r></w:p></Fallback></AlternateContent></w:tc>"#,
+        p(&t("First")),
+        p(&t("Second")),
+    );
+    let tbl = format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr>{cell_xml}</w:tr></w:tbl>"#);
+    let d = read(&package(&tbl)).unwrap();
+    let table = d.body[0].as_table().expect("table");
+    let cell_paras: Vec<String> = table.rows[0].cells[0].blocks.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
+    assert_eq!(cell_paras, vec!["First", "Second"]);
+}
+
+/// Synthesized line breaks in inline flattening derive their prefix from the enclosing run's own
+/// name so a shadowed root alias never hides the break from the reader.
+#[test]
+fn inline_flatten_break_ignores_shadowed_root_wml_alias() {
+    let doc = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:hyperlink xmlns:q="urn:foreign"><w:r><w:t>{}{}</w:t></w:r></w:hyperlink></w:p></w:body></w:document>"#,
+        p(&t("A")),
+        p(&t("B")),
+    );
+    let mut zw = craft_zip::Writer::new();
+    zw.add("_rels/.rels", ROOT_RELS.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    zw.add("word/document.xml", doc.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    let d = read(&zw.finish().unwrap()).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "A\nB");
+}
+
+/// Paragraph-level markers (like `bookmarkStart`) buffered before a wrapped run are classified in
+/// their paragraph namespace scope even when `<w:t>` rebinds the marker's prefix.
+#[test]
+fn buffered_marker_is_classified_in_paragraph_scope() {
+    let body = format!(
+        r#"<w:p xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><q:bookmarkStart w:id="0" w:name="bm"/><w:r><w:t xmlns:q="urn:foreign">{}</w:t></w:r><q:bookmarkEnd w:id="0"/></w:p>"#,
+        p(&t("Marked")),
+    );
+    let d = read(&package(&body)).unwrap();
+    let paras: Vec<String> = d.body.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
+    assert_eq!(paras, vec!["Marked"], "marker-only prefix must not create an empty paragraph");
+    assert!(d.bookmarks().iter().any(|(name, _)| name == "bm"), "bookmark must survive");
+}
+
+/// Non-breaking spaces (U+00A0) are content, not XML indentation, and are preserved even when
+/// `xml:space="preserve"` is absent.
+#[test]
+fn non_breaking_space_is_not_discarded_as_xml_indentation() {
+    let block_body = format!(r#"<w:p><w:r><w:t>{}{}</w:t></w:r></w:p>"#, "\u{00A0}", p(&t("After")));
+    let d_block = read(&package(&block_body)).unwrap();
+    let paras: Vec<String> = d_block.body.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
+    assert_eq!(paras, vec!["\u{00A0}", "After"]);
+
+    let inline_body = format!(r#"<w:p><w:hyperlink><w:r><w:t><w:p>{}{}</w:p></w:t></w:r></w:hyperlink></w:p>"#, "\u{00A0}", t("Inline"));
+    let d_inline = read(&package(&inline_body)).unwrap();
+    assert_eq!(d_inline.plain_text(StoryRef::Body), "\u{00A0}Inline");
+}
+
+/// Splitting a paragraph with `w:sectPr` keeps exactly one section boundary on the last resulting
+/// paragraph while still copying ordinary paragraph formatting.
+#[test]
+fn split_paragraph_keeps_single_section_boundary_on_last_paragraph() {
+    let body = format!(
+        r#"<w:p><w:pPr><w:jc w:val="center"/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t xml:space="preserve">Before{}After</w:t></w:r></w:p>{}"#,
+        p(&t("Middle")),
+        p(&t("Next")),
+    );
+    let d = read(&package(&body)).unwrap();
+    let paras: Vec<_> = d.body.iter().map(|b| b.as_para().expect("para")).collect();
+    let texts: Vec<String> = paras.iter().map(|p| p.plain_text()).collect();
+    assert_eq!(texts, vec!["Before", "Middle", "After", "Next"]);
+    let section_indices: Vec<usize> = paras.iter().enumerate().filter(|(_, p)| p.section.is_some()).map(|(i, _)| i).collect();
+    assert_eq!(section_indices, vec![2], "only the last split paragraph may carry w:sectPr");
+    for (idx, para) in paras.iter().enumerate().take(3) {
+        assert_eq!(para.props.align, Some(wordcraft_doc::props::Align::Center), "para {idx} keeps ordinary pPr formatting");
+    }
+
+    // Without trailing text, the lifted paragraph itself is the last resulting paragraph and keeps
+    // both its own explicit pPr formatting and the single original section boundary.
+    let no_after = format!(
+        r#"<w:p><w:pPr><w:jc w:val="center"/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t xml:space="preserve">Before<w:p><w:pPr><w:jc w:val="right"/></w:pPr>{}</w:p></w:t></w:r></w:p>{}"#,
+        t("Last"),
+        p(&t("Next")),
+    );
+    let d2 = read(&package(&no_after)).unwrap();
+    let paras2: Vec<_> = d2.body.iter().map(|b| b.as_para().expect("para")).collect();
+    assert_eq!(paras2.iter().map(|p| p.plain_text()).collect::<Vec<_>>(), vec!["Before", "Last", "Next"]);
+    let sec2: Vec<usize> = paras2.iter().enumerate().filter(|(_, p)| p.section.is_some()).map(|(i, _)| i).collect();
+    assert_eq!(sec2, vec![1], "lifted last paragraph carries the single section boundary");
+    assert_eq!(paras2[0].props.align, Some(wordcraft_doc::props::Align::Center));
+    assert_eq!(paras2[1].props.align, Some(wordcraft_doc::props::Align::Right));
+}
+
+/// When the last lifted paragraph already has its own `w:sectPr`, both explicit section boundaries
+/// survive: the lifted paragraph keeps its own section properties and a trailing paragraph carries
+/// the original enclosing paragraph's section boundary.
+#[test]
+fn split_paragraph_keeps_both_section_boundaries_when_lifted_last_para_has_sect_pr() {
+    let body = format!(
+        r#"<w:p><w:pPr><w:jc w:val="center"/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t xml:space="preserve">Before<w:p><w:pPr><w:sectPr><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/></w:sectPr></w:pPr>{}</w:p></w:t></w:r></w:p>{}"#,
+        t("Landscape"),
+        p(&t("After")),
+    );
+    let d = read(&package(&body)).unwrap();
+    let paras: Vec<_> = d.body.iter().map(|b| b.as_para().expect("para")).collect();
+    assert_eq!(paras.iter().map(|p| p.plain_text()).collect::<Vec<_>>(), vec!["Before", "Landscape", "", "After"]);
+    let section_indices: Vec<usize> = paras.iter().enumerate().filter(|(_, p)| p.section.is_some()).map(|(i, _)| i).collect();
+    assert_eq!(section_indices, vec![1, 2], "both the lifted paragraph's and the original paragraph's section boundaries must survive");
+    let inner_sec = paras[1].section.as_ref().expect("lifted section");
+    let outer_sec = paras[2].section.as_ref().expect("trailing original section");
+    assert!(inner_sec.landscape && inner_sec.page_w > inner_sec.page_h, "lifted paragraph keeps its landscape section");
+    assert!(!outer_sec.landscape && outer_sec.page_h > outer_sec.page_w, "trailing paragraph preserves the original portrait section");
+}
+
+/// Lifting an element whose combined attributes and inherited namespace declarations would exceed
+/// the reader's 1,024-attribute limit aborts normalization so the reader opens the original input
+/// instead of failing with `DocxError::Limit`.
+#[test]
+fn lifted_element_over_attr_limit_falls_back_to_original_input() {
+    let mut inner_attrs = String::new();
+    for i in 0..512 {
+        inner_attrs.push_str(&format!(r#" a{i}="{i}""#));
+    }
+    let mut ns_512 = String::new();
+    for i in 0..512 {
+        ns_512.push_str(&format!(r#" xmlns:n{i}="urn:n{i}""#));
+    }
+    let ns_513 = format!(r#"{ns_512} xmlns:n512="urn:n512""#);
+
+    // 512 ordinary attrs + 513 xmlns decls = 1,025 > 1,024 -> falls back cleanly to original input.
+    let over_body = format!(r#"<w:p><w:r><w:t{ns_513}>Direct<w:p{inner_attrs}><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>"#);
+    let d_over = read(&package(&over_body)).expect("over-limit lift must fall back to original input, not Limit error");
+    assert_eq!(d_over.plain_text(StoryRef::Body), "Direct");
+
+    // 512 ordinary attrs + 512 xmlns decls = 1,024 <= 1,024 -> normalizes and recovers lifted text.
+    let exact_body = format!(r#"<w:p><w:r><w:t{ns_512}>Direct<w:p{inner_attrs}><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>"#);
+    let d_exact = read(&package(&exact_body)).expect("exact 1,024-attr lift must succeed");
+    assert_eq!(d_exact.plain_text(StoryRef::Body), "Direct\nLifted");
+}
+
+/// `mc:AlternateContent` directly inside `<w:t>` recovers text from only the selected branch
+/// (never concatenating both `mc:Choice` and `mc:Fallback`), across raw text, run-child, inline,
+/// and block shapes, for both supported and unsupported `Requires` prefixes.
+#[test]
+fn alternate_content_inside_text_recovers_only_selected_branch() {
+    let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:future="urn:future-word""#;
+
+    // 1. Plain text directly inside Choice/Fallback (fallback text-extraction path): no duplication.
+    let plain_choice = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14">Shared sentence</mc:Choice><mc:Fallback>Shared sentence</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&plain_choice)).unwrap().plain_text(StoryRef::Body), "Shared sentence");
+
+    let plain_fallback = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="future">Future text</mc:Choice><mc:Fallback>Fallback text</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&plain_fallback)).unwrap().plain_text(StoryRef::Body), "Fallback text");
+
+    // 2. Run-child `<w:t>` inside Choice/Fallback: preserved inside `<w:r>` so reader selects one branch.
+    let run_child_choice = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:t>Choice run child</w:t></mc:Choice><mc:Fallback><w:t>Fallback run child</w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&run_child_choice)).unwrap().plain_text(StoryRef::Body), "Choice run child");
+
+    let run_child_fallback = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="future"><w:t>Future run child</w:t></mc:Choice><mc:Fallback><w:t>Fallback run child</w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&run_child_fallback)).unwrap().plain_text(StoryRef::Body), "Fallback run child");
+
+    // 3. Inline `<w:r>` inside Choice/Fallback: preserved at paragraph level with inherited outer `<w:rPr>`.
+    let inline_choice = format!(
+        r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:r><w:t>Choice run</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t>Fallback run</w:t></w:r></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    let d_inline = read(&package(&inline_choice)).unwrap();
+    assert_eq!(d_inline.plain_text(StoryRef::Body), "Choice run");
+    assert_eq!(d_inline.body[0].as_para().expect("para").runs[0].props.bold, Some(true));
+
+    let inline_fallback = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="future"><w:r><w:t>Future run</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t>Fallback run</w:t></w:r></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&inline_fallback)).unwrap().plain_text(StoryRef::Body), "Fallback run");
+
+    // 4. Block `<w:p>` inside Choice/Fallback: lifted to block level so reader selects one branch.
+    let block_choice = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:p><w:r><w:t>Choice para</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback para</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&block_choice)).unwrap().plain_text(StoryRef::Body), "Choice para");
+
+    let block_fallback = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="future"><w:p><w:r><w:t>Future para</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback para</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&block_fallback)).unwrap().plain_text(StoryRef::Body), "Fallback para");
+}
+
+/// In an inline context (such as a hyperlink), a selected `mc:AlternateContent` block branch sends
+/// its paragraphs through paragraph flattening with branch namespace scope (keeping `<w:br/>`
+/// breaks and run formatting), while a block container like a table cell keeps block-lifting.
+#[test]
+fn inline_mc_block_branch_preserves_breaks_and_formatting_while_cell_lifts_blocks() {
+    let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:future="urn:future-word""#;
+    let w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+    // Choice-selected two-paragraph block branch inside a hyperlink (with branch-scoped alias):
+    // preserves paragraph break and distinct run formatting (bold A, plain B).
+    let link_choice = format!(
+        r#"<w:p><w:hyperlink><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14" xmlns:q="{w_ns}"><q:p><q:r><q:rPr><q:b/></q:rPr><q:t>A</q:t></q:r></q:p><q:p><q:r><q:t>B</q:t></q:r></q:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:hyperlink></w:p>"#
+    );
+    let d_choice = read(&package(&link_choice)).unwrap();
+    assert_eq!(d_choice.plain_text(StoryRef::Body), "A\nB");
+    let para = d_choice.body[0].as_para().expect("hyperlink paragraph");
+    let off_a = para.text.find('A').expect("char A");
+    let off_b = para.text.find('B').expect("char B");
+    assert_eq!(para.props_of_char(off_a).bold, Some(true), "first paragraph bold formatting must survive");
+    assert_ne!(para.props_of_char(off_b).bold, Some(true), "second paragraph must remain plain");
+
+    // Fallback-selected block branch inside a hyperlink also preserves breaks and formatting.
+    let link_fallback = format!(
+        r#"<w:p><w:hyperlink><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="future"><w:p><w:r><w:t>Future</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:rPr><w:i/></w:rPr><w:t>X</w:t></w:r></w:p><w:p><w:r><w:t>Y</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:hyperlink></w:p>"#
+    );
+    let d_fallback = read(&package(&link_fallback)).unwrap();
+    assert_eq!(d_fallback.plain_text(StoryRef::Body), "X\nY");
+    let p_fb = d_fallback.body[0].as_para().expect("fallback hyperlink paragraph");
+    let off_x = p_fb.text.find('X').expect("char X");
+    let off_y = p_fb.text.find('Y').expect("char Y");
+    assert_eq!(p_fb.props_of_char(off_x).italic, Some(true));
+    assert_ne!(p_fb.props_of_char(off_y).italic, Some(true));
+
+    // In a table cell (block container), the same AlternateContent lifts to separate paragraphs.
+    let cell_body = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#
+    );
+    let d_cell = read(&package(&cell_body)).unwrap();
+    let table = d_cell.body[0].as_table().expect("table");
+    let cell_paras: Vec<_> = table.rows[0].cells[0].blocks.iter().map(|b| b.as_para().expect("cell para")).collect();
+    assert_eq!(cell_paras.iter().map(|p| p.plain_text()).collect::<Vec<_>>(), vec!["A", "B"]);
+    assert_eq!(cell_paras[0].runs[0].props.bold, Some(true));
+    assert_ne!(cell_paras[1].runs[0].props.bold, Some(true));
+}
+
+/// A large unselected `mc:Fallback` branch does not exhaust the property-inheritance budget and
+/// cancel recovery of a small selected `mc:Choice` branch.
+#[test]
+fn mc_large_unselected_fallback_does_not_abort_choice_repair() {
+    let mc =
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+    let big_ppr = format!(r#"<w:pPr><w:jc w:val="center"/>{}</w:pPr>"#, "<w:keepNext/>".repeat(500));
+    let huge_fallback = "<w:p><w:r><w:t>Unused</w:t></w:r></w:p>".repeat(600);
+    let body = format!(
+        r#"<w:p>{big_ppr}<w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:p><w:r><w:t>Choice ok</w:t></w:r></w:p></mc:Choice><mc:Fallback>{huge_fallback}</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    let d = read(&package(&body)).expect("selected Choice must recover despite large unselected Fallback");
+    let para = d.body[0].as_para().expect("lifted Choice paragraph");
+    assert_eq!(para.plain_text(), "Choice ok");
+    assert_eq!(para.props.align, Some(wordcraft_doc::props::Align::Center));
+}
