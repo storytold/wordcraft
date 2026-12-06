@@ -385,8 +385,8 @@ fn the_ignored_paste_event_never_reaches_an_open_equation() {
 }
 
 /// #5616: Mod+V with `ControlLeft` released before `V` still pastes HTML formatting, and a
-/// subsequent plain `V` types `'v'` instead of pasting (extending
-/// `mod_v_released_mod_first_pastes_the_clipboard_picture` to HTML bold paste and follow-up `V`).
+/// subsequent plain `V` does not paste the new clipboard offer (passing the text event through
+/// instead; extends `mod_v_released_mod_first_pastes_the_clipboard_picture` to HTML bold paste).
 #[test]
 fn mod_v_released_mod_first_pastes_html_and_later_v_types() {
     let ctrl = mod_held();
@@ -403,7 +403,7 @@ fn mod_v_released_mod_first_pastes_html_and_later_v_types() {
     offer(&h, bold_flavours("again"));
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, true, Modifiers::NONE), egui::Event::Text("v".into())]);
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
-    assert_eq!(body(h.state()), "externalv", "plain V after Mod+V release types 'v' instead of pasting");
+    assert_eq!(body(h.state()), "externalv", "plain V after Mod+V release does not paste \"again\" (text event passes through)");
 }
 
 /// Paste Formatting on a chord the user bound pastes the copied formatting once.
