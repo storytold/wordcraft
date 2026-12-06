@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ownership::{OwnerContext, PartGraph, owner_scopes};
 use crate::package::{
@@ -36,18 +37,46 @@ impl<'a> RawZip<'a> {
     }
 }
 
-/// Opaque handle proving a part was resolved through `package::authority`.
-/// Cannot be forged outside `package::authority`.
+/// Unique per-seal package instance identity binding [`PartRef`] and scope witnesses to one [`SealedPackage`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct PackageId(u64);
+
+impl PackageId {
+    fn next() -> Self {
+        static NEXT_PACKAGE_ID: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_PACKAGE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Unique per-context identity binding scope witnesses and withholding tokens to one [`CheckCtx`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ContextId(u64);
+
+impl ContextId {
+    fn next() -> Self {
+        static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Opaque handle proving a part was resolved through `package::authority` for one specific [`SealedPackage`].
+/// Cannot be forged outside `package::authority` and cannot open a slot in a different package.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct PartRef<'pkg> {
+    pkg_id: PackageId,
     id: usize,
-    _lt: PhantomData<&'pkg [u8]>,
+    _lt: PhantomData<&'pkg SealedPackage>,
 }
 
 impl<'pkg> PartRef<'pkg> {
     /// Construct a handle for an internal entry index inside `package::authority`.
-    fn new(id: usize) -> Self {
-        Self { id, _lt: PhantomData }
+    fn new(pkg_id: PackageId, id: usize) -> Self {
+        Self { pkg_id, id, _lt: PhantomData }
+    }
+
+    /// Retrieve the owning package identity inside `package::authority`.
+    fn package_id(self) -> PackageId {
+        self.pkg_id
     }
 
     /// Retrieve the internal entry index inside `package::authority`.
@@ -85,7 +114,7 @@ impl<'pkg> Iterator for PartIter<'pkg> {
             if self.xml_only && !self.pkg.is_xml_part_name(&entry.name) {
                 continue;
             }
-            return Some(PartRef::new(idx));
+            return Some(PartRef::new(self.pkg.id, idx));
         }
         None
     }
@@ -99,20 +128,41 @@ pub(crate) struct Withheld(());
 /// Result of a check that may withhold on unresolved or out-of-scope package inputs.
 pub(crate) type CheckResult = Result<(), Withheld>;
 
-/// Scope witness: package passed OPC container admission.
+/// Scope witness: package passed OPC container admission for one package and context.
 /// In PR 1A legacy mode this carries no new withholding behaviour yet.
 #[derive(Clone, Copy)]
-pub(crate) struct OpcScope(());
+pub(crate) struct OpcScope {
+    pkg_id: PackageId,
+    ctx_id: ContextId,
+}
 
-/// Scope witness: `_rels/.rels` entry-point profile is admitted.
+impl OpcScope {
+    fn matches(self, ctx: &CheckCtx<'_, '_>) -> bool {
+        self.pkg_id == ctx.pkg.id && self.ctx_id == ctx.id
+    }
+}
+
+/// Scope witness: `_rels/.rels` entry-point profile is admitted for one package and context.
 /// In PR 1A legacy mode this delegates to existing entry-point profile handling.
 #[derive(Clone, Copy)]
-pub(crate) struct EntryScope(());
+pub(crate) struct EntryScope {
+    pkg_id: PackageId,
+    ctx_id: ContextId,
+}
 
-/// Scope witness: Transitional WordprocessingML document profile is admitted.
+/// Scope witness: Transitional WordprocessingML document profile is admitted for one package and context.
 /// In PR 1A legacy mode this delegates to existing owner-root profile handling.
 #[derive(Clone, Copy)]
-pub(crate) struct TransitionalScope(());
+pub(crate) struct TransitionalScope {
+    pkg_id: PackageId,
+    ctx_id: ContextId,
+}
+
+impl TransitionalScope {
+    fn matches(self, ctx: &CheckCtx<'_, '_>) -> bool {
+        self.pkg_id == ctx.pkg.id && self.ctx_id == ctx.id
+    }
+}
 
 /// Canonicalized central-directory record metadata held privately inside `package::authority`.
 #[derive(Clone)]
@@ -217,6 +267,7 @@ struct SealedEntry {
 /// All fields are private to `package::authority`; callers interact exclusively through
 /// [`CheckCtx`], opaque [`PartRef`] handles, and sealed scope/view accessors.
 pub(crate) struct SealedPackage {
+    id: PackageId,
     entries: Vec<SealedEntry>,
     records_sorted: Vec<RecordMeta>,
     raw_directory: Option<RawDirectory>,
@@ -330,6 +381,7 @@ impl SealedPackage {
         let reachable = reachability(&rels, main_name);
 
         Some(Self {
+            id: PackageId::next(),
             entries,
             records_sorted,
             raw_directory,
@@ -360,21 +412,25 @@ impl SealedPackage {
         }
 
         let n = name.trim_start_matches('/');
-        let found = self.entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)).map(PartRef::new);
+        let found = self.entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)).map(|idx| PartRef::new(self.id, idx));
         Resolution::discovered(found, !self.entries_truncated && !self.identity_incomplete)
     }
 
-    /// Resolve a [`PartRef`] back to its stored entry inside `package::authority`.
+    /// Resolve a [`PartRef`] back to its stored entry inside `package::authority`, verifying
+    /// package instance identity so a handle from another package can never open a slot here.
     fn slot(&self, part: PartRef<'_>) -> Option<&SealedEntry> {
         observation_contract! {
             rules: "-";
             collections: "field.entries*1";
             scope: "internal slot lookup by opaque PartRef inside package::authority";
             loss: "archive entry cap";
-            fallback: "returns None if index is out of range";
+            fallback: "returns None if package identity disagrees or index is out of range";
             package_loss: "independent";
         }
 
+        if part.package_id() != self.id {
+            return None;
+        }
         self.entries.get(part.index())
     }
 
@@ -447,7 +503,8 @@ impl SealedPackage {
             package_loss: "independent";
         }
 
-        self.content_types.of(self.part_name(part))
+        let entry = self.slot(part)?;
+        self.content_types.of(&entry.name)
     }
 
     /// Legacy content-type lookup by target path for relationship targets whose part may be absent.
@@ -664,8 +721,12 @@ impl SealedPackage {
             package_loss: "independent";
         }
 
-        let mut candidates =
-            self.entries.iter().enumerate().filter(|(_, e)| !e.is_dir && self.content_types.of(&e.name) == Some(ct)).map(|(i, _)| PartRef::new(i));
+        let mut candidates = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_dir && self.content_types.of(&e.name) == Some(ct))
+            .map(|(i, _)| PartRef::new(self.id, i));
         let first = candidates.next();
         if candidates.next().is_some() {
             return Resolution::Ambiguous("multiple content-type candidates compete");
@@ -740,7 +801,7 @@ impl SealedPackage {
 
     /// Create a [`CheckCtx`] bound to this sealed package and accumulator.
     pub(crate) fn context<'pkg, 'acc>(&'pkg self, acc: &'acc mut Acc) -> CheckCtx<'pkg, 'acc> {
-        CheckCtx { pkg: self, acc }
+        CheckCtx { id: ContextId::next(), pkg: self, acc }
     }
 }
 
@@ -815,21 +876,23 @@ impl<'acc> FindingSink<'acc> {
 }
 
 /// Read-only view of `[Content_Types].xml` bound to a [`SealedPackage`].
+/// If obtained with a mismatched scope witness, every lookup returns `None`, `is_incomplete()`
+/// returns `true`, and duplicate iterators are empty.
 #[derive(Clone, Copy)]
 pub(crate) struct ContentTypesView<'pkg> {
-    pkg: &'pkg SealedPackage,
+    pkg: Option<&'pkg SealedPackage>,
 }
 
 impl<'pkg> ContentTypesView<'pkg> {
     /// Look up the effective content type of an unambiguously resolved [`PartRef`].
     pub(crate) fn lookup_part(&self, part: PartRef<'pkg>) -> Option<&'pkg str> {
-        self.pkg.content_type_of_part(part)
+        self.pkg?.content_type_of_part(part)
     }
 
     /// Legacy content-type lookup by relationship target path (for targets that may be absent
     /// from the archive).
     pub(crate) fn lookup_target_legacy(&self, target: &str) -> Option<&'pkg str> {
-        self.pkg.content_type_of_target_legacy(target)
+        self.pkg?.content_type_of_target_legacy(target)
     }
 
     pub(crate) fn is_incomplete(&self) -> bool {
@@ -842,10 +905,10 @@ impl<'pkg> ContentTypesView<'pkg> {
             package_loss: "independent";
         }
 
-        self.pkg.content_types.incomplete
+        self.pkg.is_none_or(|pkg| pkg.content_types.incomplete)
     }
 
-    pub(crate) fn dup_defaults(&self) -> std::collections::btree_set::Iter<'pkg, String> {
+    pub(crate) fn dup_defaults(&self) -> impl Iterator<Item = &'pkg str> {
         observation_contract! {
             rules: "-";
             collections: "field.content_types*1,field.dup_defaults*1";
@@ -855,10 +918,10 @@ impl<'pkg> ContentTypesView<'pkg> {
             package_loss: "independent";
         }
 
-        self.pkg.content_types.dup_defaults.iter()
+        self.pkg.into_iter().flat_map(|pkg| pkg.content_types.dup_defaults.iter().map(String::as_str))
     }
 
-    pub(crate) fn dup_overrides(&self) -> std::collections::btree_set::Iter<'pkg, String> {
+    pub(crate) fn dup_overrides(&self) -> impl Iterator<Item = &'pkg str> {
         observation_contract! {
             rules: "-";
             collections: "field.content_types*1,field.dup_overrides*1";
@@ -868,7 +931,7 @@ impl<'pkg> ContentTypesView<'pkg> {
             package_loss: "independent";
         }
 
-        self.pkg.content_types.dup_overrides.iter()
+        self.pkg.into_iter().flat_map(|pkg| pkg.content_types.dup_overrides.iter().map(String::as_str))
     }
 }
 
@@ -909,6 +972,7 @@ pub(crate) enum CoverageReason {
     CustomPropertiesUnavailable(&'static str, &'static str),
     UnresolvedPart(String, &'static str),
     IncompleteDirectory(Option<u64>, usize),
+    MismatchedScope,
 }
 
 impl CoverageReason {
@@ -935,16 +999,25 @@ impl CoverageReason {
                 "the zip central directory holds {total} records, more than the {limit} examined; duplicate entry checking stopped early and later names were not checked"
             ),
             Self::IncompleteDirectory(None, _) => "the zip central directory could not be parsed; duplicate entry names were not checked".to_string(),
+            Self::MismatchedScope => "scope witness belongs to a different package or validation context; dependent checks were skipped".to_string(),
         }
     }
 
     fn deduplicate(&self) -> bool {
-        matches!(self, Self::AmbiguousSupportingPart(..) | Self::UnknownSupportingPart(..) | Self::UnresolvedPart(..) | Self::IncompleteDirectory(..))
+        matches!(
+            self,
+            Self::AmbiguousSupportingPart(..)
+                | Self::UnknownSupportingPart(..)
+                | Self::UnresolvedPart(..)
+                | Self::IncompleteDirectory(..)
+                | Self::MismatchedScope
+        )
     }
 }
 
 /// Capability-gated validation context: the sole constructor of [`Withheld`] and scope tokens.
 pub(crate) struct CheckCtx<'pkg, 'acc> {
+    id: ContextId,
     pkg: &'pkg SealedPackage,
     acc: &'acc mut Acc,
 }
@@ -967,13 +1040,13 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         self.issue_withheld(reason.into_message(), deduplicate)
     }
 
-    /// Obtain the OPC-level scope witness (PR 1A legacy mode: no new withholding yet).
+    /// Obtain the OPC-level scope witness bound to this package and context.
     pub(crate) fn opc_scope(&mut self) -> Result<OpcScope, Withheld> {
-        Ok(OpcScope(()))
+        Ok(OpcScope { pkg_id: self.pkg.id, ctx_id: self.id })
     }
 
-    /// Obtain the entry-point scope witness (PR 1A legacy mode: delegates to existing
-    /// `entry_point_profile` and `roots_ambiguous` checks).
+    /// Obtain the entry-point scope witness bound to this package and context (PR 1A legacy mode:
+    /// delegates to existing `entry_point_profile` and `roots_ambiguous` checks).
     pub(crate) fn entry_scope(&mut self) -> Result<EntryScope, Withheld> {
         if !self.pkg.roots_ambiguous {
             match entry_point_profile(self.pkg) {
@@ -982,13 +1055,16 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
                 Resolution::One(EntryPointProfile::Transitional) | Resolution::Absent | Resolution::Unknown(_) => {}
             }
         }
-        Ok(EntryScope(()))
+        Ok(EntryScope { pkg_id: self.pkg.id, ctx_id: self.id })
     }
 
-    /// Obtain the Transitional WordprocessingML scope witness (PR 1A legacy mode: delegates to
-    /// `entry_scope()` followed by existing `owner_roots_supported` checks).
+    /// Obtain the Transitional WordprocessingML scope witness bound to this package and context
+    /// (PR 1A legacy mode: delegates to `entry_scope()` followed by existing `owner_roots_supported` checks).
     pub(crate) fn transitional_scope(&mut self) -> Result<TransitionalScope, Withheld> {
-        let _entry = self.entry_scope()?;
+        let entry = self.entry_scope()?;
+        if entry.pkg_id != self.pkg.id || entry.ctx_id != self.id {
+            return Err(self.withhold(CoverageReason::MismatchedScope));
+        }
         if !self.pkg.roots_ambiguous {
             let mut notes = unsupported_owner_root_notes(self.pkg, self.acc.limits.events);
             if let Some(last) = notes.pop() {
@@ -998,7 +1074,7 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
                 return Err(self.withhold(CoverageReason::UnsupportedOwnerRoot(last)));
             }
         }
-        Ok(TransitionalScope(()))
+        Ok(TransitionalScope { pkg_id: self.pkg.id, ctx_id: self.id })
     }
 
     /// Pull-based part resolution that atomically withholds on unresolved slots.
@@ -1064,11 +1140,14 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     /// with a coverage note on ambiguity/unknown.
     pub(crate) fn supporting_part_text(
         &mut self,
-        _scope: TransitionalScope,
+        scope: TransitionalScope,
         owner: Option<&str>,
         kind: &'static str,
         ct: &str,
     ) -> Result<Option<ResolvedTextPart<'pkg>>, Withheld> {
+        if !scope.matches(self) {
+            return Err(self.withhold(CoverageReason::MismatchedScope));
+        }
         let Some(part) = self.supporting_part(owner, kind, ct)? else {
             return Ok(None);
         };
@@ -1079,11 +1158,14 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     /// numbering and style-numbering checks) without exposing general `PartRef -> &str` access.
     pub(crate) fn supporting_part_relookup_text_legacy(
         &mut self,
-        _scope: TransitionalScope,
+        scope: TransitionalScope,
         owner: Option<&str>,
         kind: &'static str,
         ct: &str,
     ) -> Result<Option<(&'pkg str, ResolvedTextPart<'pkg>)>, Withheld> {
+        if !scope.matches(self) {
+            return Err(self.withhold(CoverageReason::MismatchedScope));
+        }
         let Some(part) = self.supporting_part(owner, kind, ct)? else {
             return Ok(None);
         };
@@ -1096,7 +1178,10 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
 
     /// Resolve `docProps/custom.xml` (by content type) and return its decoded text view, atomically
     /// withholding on ambiguity/unknown.
-    pub(crate) fn custom_properties_text(&mut self, _scope: TransitionalScope) -> Result<Option<ResolvedTextPart<'pkg>>, Withheld> {
+    pub(crate) fn custom_properties_text(&mut self, scope: TransitionalScope) -> Result<Option<ResolvedTextPart<'pkg>>, Withheld> {
+        if !scope.matches(self) {
+            return Err(self.withhold(CoverageReason::MismatchedScope));
+        }
         match self.pkg.find_by_type_legacy(crate::package::CUSTOM_PROPERTIES_CONTENT_TYPE) {
             Resolution::One(part) => Ok(Some(ResolvedTextPart { part, name: self.pkg.part_name(part), decoded: self.pkg.part_decoded(part) })),
             Resolution::Absent => Ok(None),
@@ -1106,28 +1191,34 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     }
 
     /// Extract decoded text views exclusively for custom-XML item-properties parts.
-    pub(crate) fn custom_xml_props_parts(&self, _scope: TransitionalScope) -> Vec<ResolvedTextPart<'pkg>> {
+    pub(crate) fn custom_xml_props_parts(&self, scope: TransitionalScope) -> Vec<ResolvedTextPart<'pkg>> {
         observation_contract! {
             rules: "-";
-            collections: "field.content_types*1,field.entries*1,type.Vec*1";
+            collections: "field.content_types*1,field.entries*1,type.Vec*2";
             scope: "typed text extraction restricted to customXml item-properties parts";
             loss: "archive entry cap or manifest availability";
             fallback: "yields only retained customXml item-properties parts";
             package_loss: "independent";
         }
 
+        if !scope.matches(self) {
+            return Vec::new();
+        }
         self.pkg
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| !e.is_dir && self.pkg.content_types.of(&e.name) == Some(crate::package::CUSTOM_XML_PROPS_CONTENT_TYPE))
-            .map(|(idx, e)| ResolvedTextPart { part: PartRef::new(idx), name: &e.name, decoded: e.decoded.as_deref() })
+            .map(|(idx, e)| ResolvedTextPart { part: PartRef::new(self.pkg.id, idx), name: &e.name, decoded: e.decoded.as_deref() })
             .collect()
     }
 
     /// Extract the XML prolog DOCTYPE form for an XML-classified part without exposing raw bytes
     /// or arbitrary decoded text outside `package::authority`.
-    pub(crate) fn xml_prolog_doctype(&self, _scope: OpcScope, part: PartRef<'pkg>) -> Option<crate::scan::DoctypeForm> {
+    pub(crate) fn xml_prolog_doctype(&self, scope: OpcScope, part: PartRef<'pkg>) -> Option<crate::scan::DoctypeForm> {
+        if !scope.matches(self) {
+            return None;
+        }
         let entry = self.pkg.slot(part)?;
         if !self.pkg.is_xml_part_name(&entry.name) {
             return None;
@@ -1143,7 +1234,10 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
 
     /// Check whether a part matches the `[trash]/XXXX.dat` tombstone name and 4-byte `0xFF`
     /// signature without exposing raw bytes outside `package::authority`.
-    pub(crate) fn is_tombstone_part(&self, _scope: TransitionalScope, part: PartRef<'pkg>) -> bool {
+    pub(crate) fn is_tombstone_part(&self, scope: TransitionalScope, part: PartRef<'pkg>) -> bool {
+        if !scope.matches(self) {
+            return false;
+        }
         let Some(entry) = self.pkg.slot(part) else {
             return false;
         };
@@ -1152,16 +1246,19 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
 
     /// Typed media payload extractor restricted to `word/media/*` entries and `image` relationship
     /// targets whose decompressed bytes were retained.
-    pub(crate) fn media_candidates(&self, _scope: TransitionalScope) -> Vec<MediaCandidate<'pkg>> {
+    pub(crate) fn media_candidates(&self, scope: TransitionalScope) -> Vec<MediaCandidate<'pkg>> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*1,field.content_types*1,field.entries*1,field.rels*2,type.HashSet*2,type.Vec*1";
+            collections: "field.bytes*1,field.content_types*1,field.entries*1,field.rels*2,type.HashSet*2,type.Vec*2";
             scope: "typed media byte extraction restricted to word/media/* and image relationship targets";
             loss: "archive entry cap, relationship discovery, or decompression budget";
             fallback: "yields only retained media candidates with available bytes";
             package_loss: "independent";
         }
 
+        if !scope.matches(self) {
+            return Vec::new();
+        }
         let mut image_targets: HashSet<String> = HashSet::new();
         for rp in &self.pkg.rels {
             for r in &rp.rels {
@@ -1188,13 +1285,13 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     }
 
     /// Content-types manifest view gated by [`TransitionalScope`].
-    pub(crate) fn content_types(&self, _scope: TransitionalScope) -> ContentTypesView<'pkg> {
-        ContentTypesView { pkg: self.pkg }
+    pub(crate) fn content_types(&self, scope: TransitionalScope) -> ContentTypesView<'pkg> {
+        ContentTypesView { pkg: scope.matches(self).then_some(self.pkg) }
     }
 
     /// Content-types manifest view gated by [`OpcScope`] (for pre-Transitional OPC checks such as `check_doctypes`).
-    pub(crate) fn content_types_opc(&self, _scope: OpcScope) -> ContentTypesView<'pkg> {
-        ContentTypesView { pkg: self.pkg }
+    pub(crate) fn content_types_opc(&self, scope: OpcScope) -> ContentTypesView<'pkg> {
+        ContentTypesView { pkg: scope.matches(self).then_some(self.pkg) }
     }
 
     pub(crate) fn content_types_present(&self) -> bool {
@@ -1213,7 +1310,7 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
 
     /// Run authority-internal complete central-directory record auditing; withholds if the
     /// directory was truncated or unavailable without exposing raw names outside authority.
-    pub(crate) fn audit_complete_archive_records(&mut self, _scope: TransitionalScope) -> CheckResult {
+    pub(crate) fn audit_complete_archive_records(&mut self, scope: TransitionalScope) -> CheckResult {
         observation_contract! {
             rules: "-";
             collections: "field.entries*1";
@@ -1223,6 +1320,9 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
             package_loss: "independent";
         }
 
+        if !scope.matches(self) {
+            return Err(self.withhold(CoverageReason::MismatchedScope));
+        }
         match self.pkg.complete_records_sorted() {
             Some(_records) => Ok(()),
             None => {
@@ -1235,7 +1335,11 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
 
     /// Iterate every resolved XML/story part in legacy archive order, handing only a read-only
     /// [`StoryPartView`] and [`FindingSink`] to the per-story callback.
-    pub(crate) fn for_each_resolved_story(&mut self, _scope: TransitionalScope, mut visit: impl FnMut(StoryPartView<'pkg>, &mut FindingSink<'_>)) {
+    pub(crate) fn for_each_resolved_story(&mut self, scope: TransitionalScope, mut visit: impl FnMut(StoryPartView<'pkg>, &mut FindingSink<'_>)) {
+        if !scope.matches(self) {
+            let _ = self.withhold(CoverageReason::MismatchedScope);
+            return;
+        }
         let main = match &self.pkg.main {
             Resolution::One(name) => Some(name.as_str()),
             Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
@@ -2852,5 +2956,103 @@ mod tests {
             "Withheld creation must atomically record its coverage note: {:?}",
             report.coverage_notes
         );
+    }
+
+    fn build_minimal_transitional_zip(extra: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        )
+        .unwrap();
+        w.start_file("_rels/.rels", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        )
+        .unwrap();
+        w.start_file("word/document.xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#,
+        )
+        .unwrap();
+        for (name, body) in extra {
+            w.start_file(*name, opts).unwrap();
+            std::io::Write::write_all(&mut w, body).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn part_ref_from_other_package_cannot_open_slot() {
+        let bytes_a = build_minimal_transitional_zip(&[("[trash]/0001.dat", &[0xff; 8])]);
+        let bytes_b = build_minimal_transitional_zip(&[("[trash]/0001.dat", &[0xff; 8]), ("word/media/pic.png", b"not-png")]);
+        let pkg_a = SealedPackage::open_and_seal(&bytes_a, &mut Acc::with_limits(Limits::default())).unwrap();
+        let pkg_b = SealedPackage::open_and_seal(&bytes_b, &mut Acc::with_limits(Limits::default())).unwrap();
+
+        let Resolution::One(doc_a) = pkg_a.part_ref_by_name_legacy("word/document.xml") else {
+            panic!("expected doc in pkg_a");
+        };
+        let Resolution::One(trash_a) = pkg_a.part_ref_by_name_legacy("[trash]/0001.dat") else {
+            panic!("expected tombstone in pkg_a");
+        };
+        assert_eq!(pkg_a.part_name(doc_a), "word/document.xml");
+        assert!(pkg_a.content_type_of_part(doc_a).is_some());
+
+        // Passing pkg_a's PartRef to pkg_b must never resolve pkg_b's slot at the same index.
+        assert_eq!(pkg_b.part_name(doc_a), "");
+        assert_eq!(pkg_b.content_type_of_part(doc_a), None);
+        assert!(pkg_b.part_content_unavailable(doc_a));
+
+        let mut acc_b = Acc::with_limits(Limits::default());
+        let mut ctx_b = pkg_b.context(&mut acc_b);
+        let scope_b = ctx_b.transitional_scope().ok().unwrap();
+        let ct_b = ctx_b.content_types(scope_b);
+        assert_eq!(ct_b.lookup_part(doc_a), None);
+        assert!(!ctx_b.is_tombstone_part(scope_b, trash_a));
+    }
+
+    #[test]
+    fn scope_tokens_are_bound_to_package_and_context() {
+        let bytes_a = build_minimal_transitional_zip(&[("word/media/pic.png", b"not-png")]);
+        let bytes_b = build_minimal_transitional_zip(&[("word/media/pic.png", b"not-png")]);
+        let pkg_a = SealedPackage::open_and_seal(&bytes_a, &mut Acc::with_limits(Limits::default())).unwrap();
+        let pkg_b = SealedPackage::open_and_seal(&bytes_b, &mut Acc::with_limits(Limits::default())).unwrap();
+
+        let mut acc_a = Acc::with_limits(Limits::default());
+        let (opc_a, trans_a) = {
+            let mut ctx_a = pkg_a.context(&mut acc_a);
+            (ctx_a.opc_scope().ok().unwrap(), ctx_a.transitional_scope().ok().unwrap())
+        };
+
+        // Cross-package scope token must fail closed on pkg_b.
+        let mut acc_b = Acc::with_limits(Limits::default());
+        {
+            let mut ctx_b = pkg_b.context(&mut acc_b);
+            let ct_from_wrong_pkg = ctx_b.content_types(trans_a);
+            assert!(ct_from_wrong_pkg.is_incomplete());
+            assert_eq!(ct_from_wrong_pkg.lookup_target_legacy("word/document.xml"), None);
+            assert!(ctx_b.content_types_opc(opc_a).is_incomplete());
+            assert!(ctx_b.media_candidates(trans_a).is_empty());
+            assert!(ctx_b.audit_complete_archive_records(trans_a).is_err());
+        }
+        let report_b = acc_b.finish();
+        assert_eq!(report_b.verdict, crate::Verdict::Incomplete);
+
+        // Cross-context scope token on the *same* package must also fail closed.
+        let mut acc_a2 = Acc::with_limits(Limits::default());
+        {
+            let mut ctx_a2 = pkg_a.context(&mut acc_a2);
+            assert!(ctx_a2.content_types(trans_a).is_incomplete());
+            assert!(ctx_a2.media_candidates(trans_a).is_empty());
+            let mut visited = 0usize;
+            ctx_a2.for_each_resolved_story(trans_a, |_, _| visited += 1);
+            assert_eq!(visited, 0);
+        }
+        let report_a2 = acc_a2.finish();
+        assert_eq!(report_a2.verdict, crate::Verdict::Incomplete);
     }
 }
