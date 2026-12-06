@@ -989,8 +989,17 @@ fn compute_state(s: &Session) -> Value {
         if all.iter().all(|r| f(r) == v0) { v0 } else { Value::Null }
     };
     // A selected text box shows its own (first) paragraph's style, like its text's formatting.
-    let at = selected_text_box(s).map_or_else(|| s.sel.focus.clone(), |(a, _)| a);
-    let style = s.doc.para_at(&at).and_then(|p| p.props.style.clone()).unwrap_or_else(|| "Normal".into());
+    let f = &s.sel.focus;
+    let para = if let Some((a, _)) = selected_text_box(s) {
+        s.doc.para_at(&a)
+    } else if f.off == 0 && s.sel.anchor.path != f.path && &s.sel.ordered().1 == f {
+        // A forward selection ending at the next paragraph's start includes the previous
+        // paragraph mark, not the next paragraph. Match paragraph-formatting commands (#418).
+        crate::cmd::selected_paths(s).last().and_then(|path| s.doc.para(f.story, path)).or_else(|| s.doc.para_at(f))
+    } else {
+        s.doc.para_at(f)
+    };
+    let style = para.and_then(|p| p.props.style.clone()).unwrap_or_else(|| "Normal".into());
     let style_name = s.doc.styles.get(&style).map(|st| st.name.clone()).unwrap_or(style.clone());
     let font = same(&|r| json!(r.font));
     // The font's substitute when it isn't installed: the face its text is drawn in, apart from
