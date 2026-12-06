@@ -2235,6 +2235,7 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         "link",
         "pasteSpecial",
         "watermark",
+        "signatureLine",
         "renameDocument",
         "zoom",
         "noteOptions",
@@ -3072,4 +3073,27 @@ fn manage_styles_opens_on_caret_style() {
 
     open_named(&mut h, "manageStyles", json!({"style": "Heading1"}));
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
+}
+
+/// Insert › Signature Line from the ribbon asks for the signer's name and title and prints them under the line; a
+/// script that gives no settings still gets a bare line without a dialog.
+#[test]
+fn the_signature_line_button_asks_for_the_signer() {
+    let mut app = app_with("Start");
+    assert_eq!(app.run("insert.signatureLine", json!({})).unwrap(), json!({"pending": "signatureLine"}));
+    let before = body_of(&app);
+    let mut h = app_harness(app);
+    h.run_steps(4);
+    assert!(is_open(h.state(), "signatureLine"));
+    assert_eq!(body_of(h.state()), before, "opening the dialog changes nothing");
+    set_text_field(&mut h, "Signer's name", "Asha Rao");
+    set_text_field(&mut h, "Signer's title", "Director");
+    press(&mut h, "Insert");
+    assert!(!is_open(h.state(), "signatureLine"));
+    let body = body_of(h.state());
+    assert!(body.contains("Asha Rao") && body.contains("Director"), "the line carries the typed signer: {body:?}");
+
+    let mut session = Session::new(wordcraft_doc::Document::new());
+    session.run("insert.signatureLine", &json!({})).unwrap();
+    assert!(session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("____"), "a script still gets a bare line");
 }
