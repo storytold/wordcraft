@@ -65,15 +65,16 @@ pub(super) fn is_followable_link(url: &str) -> bool {
 }
 
 /// `url` as it is handed to the system to open: the characters a Windows command line acts on
-/// (`|`, `<`, `>`, `(`, `)`, `^`, `!`, `"`, spaces and control characters) percent-encoded, which
+/// (`|`, `<`, `>`, `(`, `)`, `^`, `"`, spaces and control characters) percent-encoded, which
 /// a browser reads the same. Under WSL the browser crate starts the link through `cmd.exe /c start`, escaping only
 /// `^` and `&`, so `https://x/a|calc` would run `calc`. `&` is left alone: it separates a query's
-/// fields, and that launcher escapes it.
+/// fields, and that launcher escapes it. `!` is left alone too: `cmd /c` only expands it with
+/// delayed expansion on, and a hashbang route (`#!/inbox`) needs it literal.
 pub(super) fn for_launcher(url: &str) -> String {
     let mut out = String::with_capacity(url.len());
     for c in url.chars() {
         match c {
-            '|' | '<' | '>' | '(' | ')' | '^' | '!' | '"' | ' ' | '\0'..='\x1f' | '\x7f' => out.push_str(&format!("%{:02X}", c as u32)),
+            '|' | '<' | '>' | '(' | ')' | '^' | '"' | ' ' | '\0'..='\x1f' | '\x7f' => out.push_str(&format!("%{:02X}", c as u32)),
             c => out.push(c),
         }
     }
