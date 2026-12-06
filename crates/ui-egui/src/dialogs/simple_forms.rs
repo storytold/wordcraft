@@ -1,4 +1,5 @@
-//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code and Cell Margins.
+//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code, Cell Margins and
+//! Address Block.
 //! Each is a hosted parameter dialog with a held OK: OK files the values, `settle` runs the command and answers the
 //! refusal (shown under the rows) or acceptance.
 
@@ -29,6 +30,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
             Some(open_field_code(app, &ctx, parent, Some(field.instr.clone())))
         }
         "tableCellMargins" => open_cell_margins(app, &ctx, parent),
+        "addressBlock" => Some(open_address_block(app, &ctx, parent)),
         _ => None,
     }
 }
@@ -124,6 +126,36 @@ fn settle_watermark(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
         let text = result.fields.text("text").unwrap_or_default().to_string();
         let diagonal = result.fields.text("layout") != Some("horizontal");
         app.run("design.watermark", json!({"text": text, "diagonal": diagonal})).map(|_| ())
+    })
+}
+
+/// Mailings › Address Block: whether the recipient's country goes in the block. OK inserts the field with it
+/// (`mailings.addressBlock`). The block's lines and their order are fixed: name, company, street, city line, country.
+fn open_address_block(app: &mut WordApp, ctx: &Context, parent: Option<DialogId>) -> DialogId {
+    let fields = DialogFields::from_pairs([("country", "always"), ("except", "")]);
+    let dialog = HostedParamDialog::new(ctx, "addressBlock", fields, |fields| {
+        let except = fields.text("country") == Some("except");
+        let ready = !except || fields.text("except").is_some_and(|c| !c.trim().is_empty());
+        let choices = vec![
+            ("always".to_string(), Label::from(tl!("Always include the country or region").to_string())),
+            ("never".to_string(), Label::from(tl!("Never include the country or region").to_string())),
+            ("except".to_string(), Label::from(tl!("Include it except for this one:").to_string())),
+        ];
+        let params = vec![
+            Param::new("country", tl!("Country or region").to_string(), ParamKind::radio(choices, Some("always".into()))),
+            Param::new("except", tl!("Country or region to leave out").to_string(), ParamKind::text("")).max_chars(100).field_chars(30),
+        ];
+        ParamDialog::command("addressBlock", tl!("Address Block").to_string(), params).ok_enabled(ready).values(Bind::bound(fields)).alt_resets(false)
+    });
+    open_hosted(app, parent, dialog, settle_address_block)
+}
+
+fn settle_address_block(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
+    settle_with(app, id, |app, result| {
+        let country = result.fields.text("country").unwrap_or("always").to_string();
+        let except = result.fields.text("except").unwrap_or_default().trim().to_string();
+        let params = if country == "except" { json!({"country": country, "except": except}) } else { json!({"country": country}) };
+        app.run("mailings.addressBlock", params).map(|_| ())
     })
 }
 

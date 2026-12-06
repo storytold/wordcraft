@@ -2235,6 +2235,7 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         "link",
         "pasteSpecial",
         "watermark",
+        "addressBlock",
         "renameDocument",
         "zoom",
         "noteOptions",
@@ -3072,4 +3073,27 @@ fn manage_styles_opens_on_caret_style() {
 
     open_named(&mut h, "manageStyles", json!({"style": "Heading1"}));
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
+}
+
+/// Mailings › Address Block asks about the country: "except" with a country leaves that country out of its
+/// recipients' blocks and keeps the others'.
+#[test]
+fn the_address_block_button_asks_about_the_country() {
+    let mut app = app_with("");
+    app.run("mailings.recipients", json!({"csv": "First Name,Last Name,City,Country\nAsha,Rao,Pune,India\nAda,Lovelace,London,United Kingdom"}))
+        .unwrap();
+    assert_eq!(app.run("mailings.addressBlock", json!({})).unwrap(), json!({"pending": "addressBlock"}));
+    let mut h = app_harness(app);
+    h.run_steps(4);
+    assert!(is_open(h.state(), "addressBlock"));
+    h.get_by_label("Include it except for this one:").click();
+    h.run_steps(2);
+    set_text_field(&mut h, "Country or region to leave out", "India");
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "addressBlock"));
+    h.state_mut().run("mailings.preview", json!({"value": true})).unwrap();
+    let india = body_of(h.state());
+    assert!(india.contains("Pune") && !india.contains("India"), "{india:?}");
+    h.state_mut().run("mailings.next", json!({})).unwrap();
+    assert!(body_of(h.state()).contains("United Kingdom"));
 }

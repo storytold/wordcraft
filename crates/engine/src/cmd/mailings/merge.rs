@@ -65,7 +65,19 @@ fn value(s: &Session, row: usize, field: &str) -> String {
     s.merge.rows.get(row).and_then(|r| r.get(i)).cloned().unwrap_or_default()
 }
 
+/// A record's address block as envelopes and labels print it: every line the record has.
 pub(super) fn address_block(s: &Session, row: usize) -> String {
+    address_block_for(s, "ADDRESSBLOCK", row)
+}
+
+/// ADDRESSBLOCK for a record: name, company, street, the city line and the country, each when the record has it. Its
+/// `\c` switch decides the country: 0 never, 1 always (the default), 2 unless it is the `\e` country (compared
+/// ignoring case).
+fn address_block_for(s: &Session, instr: &str, row: usize) -> String {
+    let words = field_words(instr);
+    let switch = |name: &str| words.windows(2).find(|w| w[0].0.eq_ignore_ascii_case(name) && !w[0].1).map(|w| w[1].0.clone());
+    let mode = switch("\\c").unwrap_or_else(|| "1".into());
+    let except = switch("\\e").unwrap_or_default();
     let m = address_map(&s.merge.headers);
     let g = |k: &str| m.get(k).and_then(Value::as_str).map(|f| value(s, row, f)).unwrap_or_default();
     let name = [g("title"), g("firstName"), g("lastName")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
@@ -74,7 +86,12 @@ pub(super) fn address_block(s: &Session, row: usize) -> String {
         .filter(|x| !x.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
-    [name, g("company"), g("address"), city_line, g("country")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n")
+    let country = match mode.trim() {
+        "0" => String::new(),
+        "2" if g("country").trim().eq_ignore_ascii_case(except.trim()) => String::new(),
+        _ => g("country"),
+    };
+    [name, g("company"), g("address"), city_line, country].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 fn greeting(s: &Session, row: usize) -> String {
@@ -138,7 +155,7 @@ fn act(s: &Session, instr: &str, row: usize) -> Option<Act> {
         return Some(Act::Text(wordcraft_layout::fields::apply_case_switch(t, value(s, row, &n))));
     }
     Some(match keyword(t).as_str() {
-        "ADDRESSBLOCK" => Act::Text(address_block(s, row)),
+        "ADDRESSBLOCK" => Act::Text(address_block_for(s, t, row)),
         "GREETINGLINE" => Act::Text(greeting(s, row)),
         "MERGEREC" => Act::Text(row.saturating_add(1).to_string()),
         "NEXT" => Act::Next,

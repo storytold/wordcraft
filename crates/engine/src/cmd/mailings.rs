@@ -127,9 +127,12 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"field": string}"#)
         .key(super::non_mac("Alt+Shift+F")),
-        CommandSpec::new("mailings.addressBlock", "Address Block", "Mailings › Write & Insert Fields", |s, _| {
-            insert_field(s, "ADDRESSBLOCK", "«AddressBlock»")
-        }),
+        CommandSpec::new("mailings.addressBlock", "Address Block", "Mailings › Write & Insert Fields", |s, v| {
+            insert_field(s, &address_instr(v)?, "«AddressBlock»")
+        })
+        .params(
+            r#"{"country"?: "never" | "always" | "except" (leave out the country when it is `except`), "except"?: string (e.g. "India")} (no settings: the country when the record has one, as before)"#,
+        ),
         CommandSpec::new("mailings.greetingLine", "Greeting Line", "Mailings › Write & Insert Fields", |s, _| {
             insert_field(s, "GREETINGLINE", "«GreetingLine»")
         }),
@@ -227,6 +230,27 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"text"?: string, "product"?: "letter-3x10|letter-2x10|letter-2x7|letter-2x5|letter-4x20|a4-3x7|a4-2x7|a4-3x8|a4-2x4", "rows"?: n, "cols"?: n, "fromRecipients"?: bool (one label per selected recipient, continuing across sheets), "single"?: {"row": n, "col": n}}"#,
         ),
     ]
+}
+
+/// The ADDRESSBLOCK instruction for `mailings.addressBlock`'s settings: with none, the bare field; otherwise its
+/// `\c` switch (0 never shows the country, 1 always does, 2 shows it unless it is the `\e` country), as ECMA-376
+/// describes the field.
+fn address_instr(v: &Value) -> Result<String, CmdError> {
+    if v.as_object().is_none_or(|o| o.is_empty()) {
+        return Ok("ADDRESSBLOCK".into());
+    }
+    Ok(match p::str(v, "country").unwrap_or("always") {
+        "never" => "ADDRESSBLOCK \\c 0".into(),
+        "always" => "ADDRESSBLOCK \\c 1".into(),
+        "except" => {
+            let except = p::str(v, "except").unwrap_or("").trim();
+            if except.is_empty() {
+                return Err(CmdError::Params("name the country to leave out (`except`)".into()));
+            }
+            format!("ADDRESSBLOCK \\c 2 \\e {}", quoted(except))
+        }
+        other => return Err(CmdError::Params(format!("unknown country setting `{other}` (never, always or except)"))),
+    })
 }
 
 fn insert_field(s: &mut Session, instr: &str, placeholder: &str) -> CmdResult {
