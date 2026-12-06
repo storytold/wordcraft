@@ -25,6 +25,10 @@ pub(crate) struct PaperLabels {
 /// `layout.size` keeps the section's orientation; `layout.orientation` then turns the page and
 /// its margins to what the dialog shows. A size equal to the opened one (either way round,
 /// within 0.01 pt) doesn't run `layout.size`.
+/// An exact (negative) top or bottom the dialog still shows as the section has it, on a page
+/// not turned, is left out of `layout.margins`, which keeps a side left out (a negative given
+/// counts as zero): changing another side keeps it exact, as the ruler does. The fit checks
+/// count an exact margin at its size.
 pub(super) fn page_layout_commands(
     app: &WordApp,
     (paper, was): ((f32, f32), (f32, f32)),
@@ -33,6 +37,20 @@ pub(super) fn page_layout_commands(
 ) -> Result<Vec<(String, Value)>, &'static str> {
     use wordcraft_engine::cmd::page::{MARGINS_DONT_FIT, margins_fit, sect};
     let cur = sect(&app.session);
+    let kept = |shown: f32, now: f32| landscape == cur.landscape && now < 0.0 && shown == now;
+    let (keep_top, keep_bottom) = (kept(m.0, cur.margin_top), kept(m.1, cur.margin_bottom));
+    let sizes = |(t, b, l, r): (f32, f32, f32, f32)| (t.abs(), b.abs(), l.abs(), r.abs());
+    // `layout.margins` with the sides it sets: all but the exact ones kept.
+    let set_margins = |(t, b, l, r): (f32, f32, f32, f32)| {
+        let mut v = json!({"top": t, "bottom": b, "left": l, "right": r});
+        for (keep, k) in [(keep_top, "top"), (keep_bottom, "bottom")] {
+            if keep && let Some(o) = v.as_object_mut() {
+                o.remove(k);
+            }
+        }
+        ("layout.margins".to_string(), v)
+    };
+    let m = sizes(m);
     if !margins_fit(paper, m, cur.gutter) {
         return Err(MARGINS_DONT_FIT);
     }
@@ -41,8 +59,8 @@ pub(super) fn page_layout_commands(
     let new_size = (w0 - w1).abs() >= 0.01 || (h0 - h1).abs() >= 0.01;
     let size = ("layout.size".to_string(), json!({"width": paper.0, "height": paper.1}));
     let orientation = ("layout.orientation".to_string(), json!({"value": if landscape { "landscape" } else { "portrait" }}));
-    let margins = ("layout.margins".to_string(), json!({"top": m.0, "bottom": m.1, "left": m.2, "right": m.3}));
-    let old_margins = (cur.margin_top, cur.margin_bottom, cur.margin_left, cur.margin_right);
+    let margins = set_margins(m);
+    let old_margins = sizes((cur.margin_top, cur.margin_bottom, cur.margin_left, cur.margin_right));
     Ok(if !new_size || margins_fit(turned(cur.landscape, paper), old_margins, cur.gutter) {
         let mut v = if new_size { vec![size] } else { Vec::new() };
         v.extend([orientation, margins]);
@@ -50,7 +68,7 @@ pub(super) fn page_layout_commands(
     } else if margins_fit(turned(landscape, (cur.page_w, cur.page_h)), m, cur.gutter) {
         vec![orientation, margins, size]
     } else {
-        vec![orientation, ("layout.margins".to_string(), json!({"top": 0.0, "bottom": 0.0, "left": 0.0, "right": 0.0})), size, margins]
+        vec![orientation, set_margins((0.0, 0.0, 0.0, 0.0)), size, margins]
     })
 }
 

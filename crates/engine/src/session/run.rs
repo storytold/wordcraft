@@ -63,7 +63,10 @@ impl Session {
     /// A navigated style change is for the Accept or Reject that follows: a command that edits
     /// or moves the selection forgets it.
     fn forget_review_style(&mut self, id: &str, mutates: bool) {
-        if (mutates && !matches!(id, "review.accept" | "review.reject")) || id.starts_with("caret.") || id.starts_with("select.") {
+        if (mutates && !matches!(id, "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"))
+            || id.starts_with("caret.")
+            || id.starts_with("select.")
+        {
             self.review_style = None;
         }
     }
@@ -445,6 +448,10 @@ impl Session {
         }
         if sel_before.focus.story == StoryRef::Body && self.in_header_footer() {
             self.hf_return = Some(sel_before.clone());
+        } else if sel_before.focus.story != StoryRef::Body && !self.in_header_footer() {
+            // Back in the body: a header or footer entered next starts its own return position
+            // and section, so a stale one cannot steer its section commands.
+            self.hf_section = None;
         }
         // A selection command that moves the insertion point ends the typing group, like
         // caret movement: typing, Select, typing are two undo steps (#419).
