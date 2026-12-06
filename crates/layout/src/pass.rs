@@ -14,7 +14,7 @@ use super::placed::Placed;
 use super::table_flow::place_table;
 use super::{
     Arc, Block, Counters, DocLayout, Document, FieldCtx, HashMap, InlineObject, LayoutOptions, Page, Paragraph, Path, SectionProps, SectionStart,
-    StoryRef, TextDirection, ViewMode, balloons, para, vertical,
+    StoryRef, TextDirection, ViewMode, balloons, para, textbox, vertical,
 };
 use wordcraft_doc::legacy_form::LegacyForm;
 
@@ -564,21 +564,23 @@ fn index_lines(pages: &[Page]) -> HashMap<(StoryRef, Path), Vec<(usize, usize)>>
 }
 
 /// One layout pass, numbering footnotes restarted on each page by `note_pages` ([`note_info`]),
-/// with `totals` assumed for the page totals in the body and `marks` for the pages its `PAGEREF`s
-/// show. With `may_repeat`, a pass whose body shows totals that turn out different asks to be
+/// with `totals` assumed for the page totals in the body, `marks` for the pages its `PAGEREF`s
+/// show and `chain_even` for the share-sized linked boxes on even pages
+/// ([`textbox::chain_pages`]). With `may_repeat`, a pass whose body shows totals that turn out different asks to be
 /// done again. Pages start with the wrap areas of the `early` floats; with `may_rewrap`, a pass
 /// that finds others asks to be done again.
 pub(crate) fn layout_pass(
     doc: &Document,
     cache: &mut LayoutCache,
     opts: &LayoutOptions,
-    (note_pages, marks): (&HashMap<u32, usize>, Option<&Arc<BookmarkPages>>),
+    (note_pages, marks, chain_even): (&HashMap<u32, usize>, Option<&Arc<BookmarkPages>>, &Arc<std::collections::BTreeSet<u32>>),
     totals: &Totals,
     may_repeat: bool,
     (early, may_rewrap): (&EarlyFloats, bool),
 ) -> Pass {
     reset_cache(doc, cache, opts);
     let mut ctx = new_ctx(doc, cache, opts, (note_pages, marks, totals));
+    ctx.chains = textbox::Chains::with_even(Arc::clone(chain_even));
     let hf = Arc::clone(&ctx.hf);
     let sections = &hf.sections;
     let mode = Mode::of(opts.view);
