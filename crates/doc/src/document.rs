@@ -7,7 +7,7 @@ use super::settings::{CoreProps, CustomProp, Settings};
 use super::text_walk::{TextMode, notes_and_boxes, story_word_count_of, text_of, walk};
 use std::sync::Arc;
 
-use super::{BTreeMap, CharProps, Document, InlineObject, Numbering, Paragraph, SectionProps, StyleSheet, Table, edit, numbering, para, section};
+use super::{BTreeMap, CharProps, Document, InlineObject, Paragraph, SectionProps, StyleSheet, Table, edit, numbering, para, section};
 
 /// [`Document::media`] by content, so adding media is linear in the bytes added rather than a
 /// scan of every earlier image (CWE-407). Rebuilt whenever `media` changed size behind its back;
@@ -62,8 +62,8 @@ impl Document {
             body: vec![para_block(Paragraph::new())],
             last_section: SectionProps::default(),
             parts: BTreeMap::new(),
-            styles: StyleSheet::builtin(),
-            numbering: Numbering::default(),
+            styles: Arc::new(StyleSheet::builtin()),
+            numbering: Arc::default(),
             comments: BTreeMap::new(),
             revisions: Vec::new(),
             settings: Settings::default(),
@@ -76,6 +76,9 @@ impl Document {
             passthrough: BTreeMap::new(),
             glossary: Vec::new(),
             media_index: MediaIndex::default(),
+            kept: Default::default(),
+            missing_pictures: Default::default(),
+            fit_state: None,
         }
     }
 
@@ -152,6 +155,9 @@ impl Document {
             passthrough,
             glossary,
             media_index: _,
+            kept: _,
+            missing_pictures: _,
+            fit_state: _,
         } = self;
         let Document {
             body: other_body,
@@ -171,6 +177,9 @@ impl Document {
             passthrough: other_passthrough,
             glossary: other_glossary,
             media_index: _,
+            kept: _,
+            missing_pictures: _,
+            fit_state: _,
         } = other;
         same_blocks(body, other_body)
             && same_parts(parts, other_parts)
@@ -210,7 +219,9 @@ impl Document {
         if !parent.len().is_multiple_of(3) {
             return None;
         }
+        crate::work::steps(1);
         for ch in parent.chunks(3) {
+            crate::work::steps(1);
             let [b, r, c] = ch else { return None };
             let Block::Table(t) = &**bl.get(*b as usize)? else { return None };
             bl = &t.rows.get(*r as usize)?.cells.get(*c as usize)?.blocks;
@@ -421,6 +432,7 @@ impl Document {
         }
         let Some(Block::Para(p)) = self.body.get_mut(block).map(Arc::make_mut) else { return false };
         let Some(before) = p.section.take() else { return false };
+        p.touch();
         self.section_mut(block).absorb(&before);
         true
     }
@@ -428,7 +440,10 @@ impl Document {
     /// Allocate a new part id and insert the part. Part ids run out only past `u32::MAX` parts, more
     /// than memory holds; then nothing is added and the id is 0, which [`free_id`] never gives a part.
     pub fn add_part(&mut self, kind: PartKind, blocks: Blocks) -> u32 {
-        self.try_add_part(kind, blocks).unwrap_or(0)
+        self.try_add_part(kind, blocks).unwrap_or_else(|e| {
+            log::error!("add_part: {e}");
+            0
+        })
     }
 
     /// [`Document::add_part`], or an error, adding nothing, when every part id is taken.
@@ -692,25 +707,44 @@ impl Document {
     }
 
     /// A drawing id no shape uses yet (for gluing a connector to a shape that has none).
+    ///
+    /// Returns one past the largest in-use shape id across the body, all secondary parts, and
+    /// footnote/endnote separator stories (walking nested groups and tables); if `u32::MAX` is
+    /// already in use, falls back via [`free_id`] to the smallest unused non-zero id (or `0` only
+    /// if every non-zero `u32` id is taken).
     pub fn next_shape_id(&self) -> u32 {
-        let mut max = 0u32;
+        let mut largest: Option<u32> = None;
+        let mut used: Vec<u32> = Vec::new();
+        let mut record = |id: u32| {
+            if id != 0 {
+                largest = largest.max(Some(id));
+                used.push(id);
+            }
+        };
         let mut see = |o: &InlineObject| match o {
-            InlineObject::Shape { extra, .. } => max = max.max(extra.id),
+            InlineObject::Shape { extra, .. } => record(extra.id),
             InlineObject::Group { children, .. } => {
-                for c in children {
-                    if let InlineObject::Shape { extra, .. } = &c.obj {
-                        max = max.max(extra.id);
+                let mut todo: Vec<&InlineObject> = children.iter().map(|c| &c.obj).collect();
+                while let Some(obj) = todo.pop() {
+                    match obj {
+                        InlineObject::Shape { extra, .. } => record(extra.id),
+                        InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
+                        _ => {}
                     }
                 }
             }
             _ => {}
         };
-        for blocks in std::iter::once(&self.body).chain(self.parts.values().map(|p| &p.blocks)) {
+        let sep_stories = [&self.footnote_separators, &self.endnote_separators]
+            .into_iter()
+            .flat_map(|s| [&s.separator, &s.continuation_separator, &s.continuation_notice])
+            .flatten();
+        for blocks in std::iter::once(&self.body).chain(self.parts.values().map(|p| &p.blocks)).chain(sep_stories) {
             for b in blocks {
                 edit::each_para(b, 0, &mut |p| p.objects.iter().for_each(&mut see));
             }
         }
-        max.saturating_add(1).max(1)
+        free_id(largest, used.into_iter(), 1).unwrap_or(0)
     }
 
     /// Change every inline object in every story (paragraphs inside tables too), copying only
@@ -734,14 +768,69 @@ impl Document {
         }
     }
 
-    /// Repair every paragraph's runs (see [`Paragraph::normalize`]); for models from untrusted
-    /// JSON, whose run lengths may overflow, fall short or split a character.
-    pub fn normalize_runs(&mut self) {
+    /// [`Document::objects_mut`] for filling in what an object shows from what it is (a chart's
+    /// drawing from its data), which doesn't change the document: the markup kept as read for
+    /// the paragraphs and tables holding them (see [`crate::kept`]) follows them.
+    pub fn fill_objects(&mut self, wants: &dyn Fn(&InlineObject) -> bool, f: &mut dyn FnMut(&mut InlineObject)) {
+        // The stories (text boxes', notes') as read before, when filling changes one: they stay
+        // as read after it, so the paragraphs showing them keep their markup.
+        let holds = |b: &Arc<Block>| {
+            let mut any = false;
+            edit::each_para(b, 0, &mut |p| any |= p.objects.iter().any(wants));
+            any
+        };
+        let as_read: Vec<u32> = match self.kept.get() {
+            Some(k) if !k.story_fps.is_empty() && self.parts.values().any(|p| p.blocks.iter().any(holds)) => {
+                k.story_fps.iter().filter(|(id, fp)| **fp == crate::kept::story_fingerprint(self, **id)).map(|(id, _)| *id).collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut moves: Vec<crate::kept::Moved> = Vec::new();
         let mut stories: Vec<&mut Blocks> = vec![&mut self.body];
         stories.extend(self.parts.values_mut().map(|p| &mut p.blocks));
         for blocks in stories {
             for b in blocks.iter_mut() {
-                edit::each_para_mut(Arc::make_mut(b), 0, &mut Paragraph::normalize);
+                let mut any = false;
+                edit::each_para(b, 0, &mut |p| any |= p.objects.iter().any(wants));
+                if !any {
+                    continue;
+                }
+                let before = crate::kept::identities(b);
+                edit::each_para_mut(Arc::make_mut(b), 0, &mut |p| {
+                    if p.objects.iter().any(wants) {
+                        p.objects.iter_mut().filter(|o| wants(o)).for_each(&mut *f);
+                        p.touch();
+                    }
+                });
+                moves.push((before, crate::kept::identities(b)));
+            }
+        }
+        let refreshed: Vec<(u32, u64)> = as_read.into_iter().map(|id| (id, crate::kept::story_fingerprint(self, id))).collect();
+        if let Some(k) = self.kept.get_mut() {
+            for (before, after) in moves {
+                k.follow(&before, &after);
+            }
+            k.story_fps.extend(refreshed);
+        }
+    }
+
+    /// Repair every paragraph's runs (see [`Paragraph::normalize`]); for models from untrusted
+    /// JSON, whose run lengths may overflow, fall short or split a character.
+    pub fn normalize_runs(&mut self) {
+        let separators = [&mut self.footnote_separators, &mut self.endnote_separators]
+            .into_iter()
+            .flat_map(|s| [&mut s.separator, &mut s.continuation_separator, &mut s.continuation_notice])
+            .flatten();
+        let stories = std::iter::once(&mut self.body)
+            .chain(self.parts.values_mut().map(|part| &mut part.blocks))
+            .chain(separators)
+            .chain(self.glossary.iter_mut().map(|entry| &mut entry.blocks));
+        for blocks in stories {
+            for b in blocks.iter_mut() {
+                edit::each_para_mut(Arc::make_mut(b), 0, &mut |p: &mut Paragraph| {
+                    p.normalize();
+                    p.reconcile_objects();
+                });
             }
         }
     }
