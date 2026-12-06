@@ -204,6 +204,9 @@ impl WordApp {
         crate::dialogs::host::prepare(self);
         let had_dialogs = !self.dialog_host.is_empty();
         self.dialog_host.run(ui);
+        // A dialog that asked for a window of its own (a utility panel on macOS) runs beside this
+        // window's pass; with none open this does nothing.
+        self.dialog_host.run_windowed(ctx);
         crate::dialogs::host::settle(self, ctx);
         crate::dialogs::chrome::apply_modal_nudge(self, ui);
         if moved(self) {
