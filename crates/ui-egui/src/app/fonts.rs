@@ -120,6 +120,54 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn switching_to_simplified_chinese_replaces_the_hong_kong_ui_face() {
+        use craft::font_manager::craft_font_catalog::{Source, read_faces};
+        use craft::i18n::Han;
+        use craft::ui::fonts::{FontCandidates, on_demand_registered};
+
+        let hans = Lang::from_pref("zh-hans");
+        if hans == Lang::EN || CRAFT_FONTS.iter().any(|face| face.has_script("Hans")) {
+            // This regression exercises the system fallback in the native build.
+            return;
+        }
+        let pingfang = SystemCandidates.files("Hani", Some(Han::Simplified)).into_iter().find(|path| {
+            let faces = read_faces(path, Source::System);
+            ["PingFangHK-Regular", "PingFangSC-Regular"]
+                .into_iter()
+                .all(|name| faces.iter().any(|face| face.postscript_name.as_deref() == Some(name)))
+        });
+        let Some(pingfang) = pingfang else { return };
+        let faces = read_faces(&pingfang, Source::System);
+
+        let ctx = egui::Context::default();
+        let fonts = ui_fonts_with_optional_faces(Lang::EN, &[]).os_locale("zh-HK");
+        craft::ui::shell::embed::install(&ctx, crate::test_harness::install_spec(), &fonts).unwrap();
+        let mut app = WordApp::new(crate::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.run("ui.language", serde_json::json!({ "value": "en" })).unwrap();
+        crate::test_harness::pass(&ctx, &mut app, egui::RawInput::default());
+
+        let painted_face = || {
+            for _ in 0..6 {
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.label("文件");
+                })
+                .drop_without_applying_deltas();
+            }
+            let list = on_demand_registered(&ctx);
+            let name = ctx.fonts_mut(|fonts| fonts.characters(&egui::FontFamily::Proportional)[&'文'][0].clone());
+            let (_, path, index) = list.iter().find(|(registered, ..)| registered == &name).expect("the label uses a system face");
+            assert_eq!(path, &pingfang);
+            faces.iter().find(|face| face.index == *index).and_then(|face| face.postscript_name.as_deref())
+        };
+
+        assert_eq!(painted_face(), Some("PingFangHK-Regular"));
+        app.run("ui.language", serde_json::json!({ "value": "zh-hans" })).unwrap();
+        crate::test_harness::pass(&ctx, &mut app, egui::RawInput::default());
+        assert_eq!(painted_face(), Some("PingFangSC-Regular"));
+    }
+
     /// A name in every script the app ships must draw in the window caption, comments and the
     /// recent list, which use the interface faces.
     #[test]
