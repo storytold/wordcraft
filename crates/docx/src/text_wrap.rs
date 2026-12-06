@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
+use base64::Engine as _;
 use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity, Writer};
 use craft_zip::{Archive, Compression, Limits as ZipLimits, Writer as ZipWriter};
 use zeroize::{Zeroize, Zeroizing};
@@ -514,16 +515,16 @@ fn flat_opc_scan_options() -> Options<'static> {
     }
 }
 
-struct PendingFlatSpan {
-    range: std::ops::Range<usize>,
-    xml_data_ns: NsFrame,
-    preserve_space: bool,
+enum PendingFlatSpan {
+    Xml { range: std::ops::Range<usize>, xml_data_ns: NsFrame, preserve_space: bool },
+    Binary { range: std::ops::Range<usize> },
 }
 
 struct FlatPartState {
     key: String,
     keep: bool,
     xml_data_start: Option<usize>,
+    binary_data_start: Option<usize>,
     got_data: bool,
     pending_span: Option<PendingFlatSpan>,
 }
@@ -545,9 +546,87 @@ impl FlatOpcPartSpan {
     }
 }
 
+enum FlatOpcCandidate {
+    Xml(FlatOpcPartSpan),
+    Binary { key: String, range: std::ops::Range<usize> },
+}
+
+/// Longest base64 text (whitespace excluded) that decodes to at most `bytes`, matching
+/// `craft_docx::flat::max_base64`.
+fn max_base64_len(bytes: u64) -> u64 {
+    (bytes / 3).saturating_add(1).saturating_mul(4)
+}
+
+/// Decode `<pkg:binaryData>` content within `max_decoded` bytes, mirroring `craft_docx::flat`
+/// (stripping ASCII whitespace, handling CDATA and numeric character references, rejecting
+/// named entities and oversized payloads).
+fn decode_flat_binary_data(raw: &[u8], max_decoded: u64) -> Option<Vec<u8>> {
+    let max_b64 = max_base64_len(max_decoded);
+    let mut b64: Vec<u8> = Vec::new();
+    let push_slice = |b64: &mut Vec<u8>, slice: &[u8]| -> bool {
+        let more = slice.iter().filter(|b| !b.is_ascii_whitespace()).count();
+        if (b64.len().saturating_add(more)) as u64 > max_b64 {
+            return false;
+        }
+        b64.extend(slice.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+        true
+    };
+    let mut i = 0usize;
+    while let Some(&b) = raw.get(i) {
+        if b == b'<' {
+            let rest = raw.get(i..)?;
+            if rest.starts_with(b"<!--") {
+                let end = find_slice(raw, i + 4, b"-->")?;
+                i = end + 3;
+            } else if rest.starts_with(b"<?") {
+                let end = find_slice(raw, i + 2, b"?>")?;
+                i = end + 2;
+            } else if rest.starts_with(b"<![CDATA[") {
+                let end = find_slice(raw, i + 9, b"]]>")?;
+                if !push_slice(&mut b64, raw.get(i + 9..end)?) {
+                    return None;
+                }
+                i = end + 3;
+            } else {
+                return None;
+            }
+        } else if b == b'&' {
+            let semi = find_byte(raw, i + 1, b';')?;
+            let ent = std::str::from_utf8(raw.get(i + 1..semi)?).ok()?;
+            let code = if let Some(hex) = ent.strip_prefix("#x") {
+                u32::from_str_radix(hex, 16).ok()?
+            } else if let Some(dec) = ent.strip_prefix('#') {
+                dec.parse::<u32>().ok()?
+            } else {
+                return None;
+            };
+            let ch = char::from_u32(code)?;
+            let mut buf = [0u8; 4];
+            if !push_slice(&mut b64, ch.encode_utf8(&mut buf).as_bytes()) {
+                return None;
+            }
+            i = semi + 1;
+        } else {
+            if !b.is_ascii_whitespace() {
+                if (b64.len() as u64) >= max_b64 {
+                    return None;
+                }
+                b64.push(b);
+            }
+            i += 1;
+        }
+    }
+    let mut end = b64.len();
+    while end > 0 && b64.get(end - 1) == Some(&b'=') {
+        end -= 1;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64.get(..end)?).ok()?;
+    (decoded.len() as u64 <= max_decoded).then_some(decoded)
+}
+
 /// Normalize only the WordprocessingML story parts inside a Flat OPC (`pkg:package`) XML file,
-/// splicing only repaired story `<pkg:xmlData>` ranges so unmodified parts (such as `/customXml/*`)
-/// remain byte-for-byte identical to the source.
+/// splicing only repaired story `<pkg:xmlData>` and `<pkg:binaryData>` ranges so unmodified parts
+/// (such as `/customXml/*` or binary media) remain byte-for-byte identical to the source.
 pub(crate) fn normalize_flat_opc(bytes: &[u8]) -> Option<Vec<u8>> {
     normalize_flat_opc_with_limits(bytes, PackageLimits::DEFAULT)
 }
@@ -557,7 +636,43 @@ struct FlatOpcScan {
     seen: HashSet<String>,
     ct_stories: Vec<String>,
     rels_map: HashMap<String, Vec<RelEntry>>,
-    part_spans: Vec<FlatOpcPartSpan>,
+    part_spans: Vec<FlatOpcCandidate>,
+}
+
+fn finish_flat_data_end(
+    p: &mut FlatPartState,
+    src: &[u8],
+    end_pos: usize,
+    popped_ns: NsFrame,
+    preserve_space: bool,
+    pkg_limits: PackageLimits,
+    rels_map: &mut HashMap<String, Vec<RelEntry>>,
+) {
+    if let Some(start) = p.xml_data_start.take()
+        && start <= end_pos
+        && let Some(frag) = src.get(start..end_pos)
+    {
+        if p.key.ends_with(".rels") {
+            if let Ok(root) = metadata_parse_options(pkg_limits.max_part).parse(frag) {
+                rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
+            }
+        } else if frag.len() as u64 <= pkg_limits.max_part && might_have_element_inside_text_tag_utf8(frag) {
+            p.pending_span = Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns: popped_ns, preserve_space });
+        }
+    } else if let Some(start) = p.binary_data_start.take()
+        && start <= end_pos
+        && let Some(frag) = src.get(start..end_pos)
+    {
+        if p.key.ends_with(".rels") {
+            if let Some(decoded) = decode_flat_binary_data(frag, pkg_limits.max_part)
+                && let Ok(root) = metadata_parse_options(pkg_limits.max_part).parse(&decoded)
+            {
+                rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
+            }
+        } else {
+            p.pending_span = Some(PendingFlatSpan::Binary { range: start..end_pos });
+        }
+    }
 }
 
 fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
@@ -569,7 +684,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut ct_stories: Vec<String> = Vec::new();
     let mut rels_map: HashMap<String, Vec<RelEntry>> = HashMap::new();
-    let mut part_spans: Vec<FlatOpcPartSpan> = Vec::new();
+    let mut part_spans: Vec<FlatOpcCandidate> = Vec::new();
     let mut cur_part: Option<FlatPartState> = None;
 
     while let Some(ev) = events.next().ok()? {
@@ -600,7 +715,8 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                             if keep && attrs_local(&attrs, "contentType").is_some_and(is_story_content_type) {
                                 ct_stories.push(norm);
                             }
-                            cur_part = Some(FlatPartState { key, keep, xml_data_start: None, got_data: false, pending_span: None });
+                            cur_part =
+                                Some(FlatPartState { key, keep, xml_data_start: None, binary_data_start: None, got_data: false, pending_span: None });
                         }
                     }
                     3 => {
@@ -613,6 +729,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                                 p.xml_data_start = Some(span.end);
                             } else if is_pkg_name(&ns, &name, "binaryData") {
                                 p.got_data = true;
+                                p.binary_data_start = Some(span.end);
                             }
                         }
                     }
@@ -625,30 +742,26 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                 let popped_ns = if depth <= 3 { ns.pop_frame().unwrap_or_default() } else { NsFrame::default() };
                 if depth == 3
                     && let Some(p) = cur_part.as_mut()
-                    && let Some(start) = p.xml_data_start.take()
-                    && start <= span.start
                 {
-                    let range = start..span.start;
-                    if let Some(frag) = src.get(range.clone()) {
-                        if p.key.ends_with(".rels") {
-                            if let Ok(root) = metadata_parse_options(pkg_limits.max_part).parse(frag) {
-                                rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
-                            }
-                        } else if frag.len() as u64 <= pkg_limits.max_part && might_have_element_inside_text_tag_utf8(frag) {
-                            p.pending_span = Some(PendingFlatSpan { range, xml_data_ns: popped_ns, preserve_space });
-                        }
-                    }
+                    finish_flat_data_end(p, src, span.start, popped_ns, preserve_space, pkg_limits, &mut rels_map);
                 } else if depth == 2 {
                     if let Some(p) = cur_part.take()
                         && let Some(pending) = p.pending_span
                     {
-                        part_spans.push(FlatOpcPartSpan {
-                            key: p.key,
-                            range: pending.range,
-                            part_ns: popped_ns,
-                            xml_data_ns: pending.xml_data_ns,
-                            preserve_space: pending.preserve_space,
-                        });
+                        match pending {
+                            PendingFlatSpan::Xml { range, xml_data_ns, preserve_space } => {
+                                part_spans.push(FlatOpcCandidate::Xml(FlatOpcPartSpan {
+                                    key: p.key,
+                                    range,
+                                    part_ns: popped_ns,
+                                    xml_data_ns,
+                                    preserve_space,
+                                }));
+                            }
+                            PendingFlatSpan::Binary { range } => {
+                                part_spans.push(FlatOpcCandidate::Binary { key: p.key, range });
+                            }
+                        }
                     }
                 } else if depth == 1 {
                     pkg_ns = popped_ns;
@@ -671,7 +784,7 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
     }
     let utf8 = craft_xml::to_utf8(bytes);
     let src = utf8.as_ref();
-    if !might_have_element_inside_text_tag_utf8(src) {
+    if !might_have_element_inside_text_tag_utf8(src) && find_slice(src, 0, b"binaryData").is_none() {
         return None;
     }
 
@@ -684,39 +797,62 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
 
     let mut budget = Budget::new(pkg_limits.max_added_nodes, pkg_limits.max_added_bytes);
     let mut replacements: Vec<(std::ops::Range<usize>, Vec<u8>)> = Vec::new();
-    for part_span in scan.part_spans {
+    for candidate in scan.part_spans {
         if budget.exhausted {
             return None;
         }
-        if !story_parts.contains(&part_span.key) {
-            continue;
+        match candidate {
+            FlatOpcCandidate::Xml(part_span) => {
+                if !story_parts.contains(&part_span.key) {
+                    continue;
+                }
+                let Some(frag) = src.get(part_span.range.clone()) else {
+                    continue;
+                };
+                let Ok(mut story_root) = parse_options_for_limit(pkg_limits.max_part, pkg_limits.max_attrs_total).parse(frag) else {
+                    continue;
+                };
+                let outer_frames = part_span.materialize_scope(&scan.pkg_ns);
+                let shared = std::mem::replace(&mut budget, Budget::new(0, 0));
+                let mut ctx = NormCtx::with_budget(shared);
+                ctx.ns.frames = outer_frames.to_vec();
+                ctx.ns.preserve_space = vec![part_span.preserve_space; ctx.ns.frames.len()];
+                normalize_el(&mut story_root, &mut ctx, false, 0);
+                budget = ctx.budget;
+                if budget.exhausted {
+                    return None;
+                }
+                if !ctx.changed || !is_tree_ns_well_formed_in_scope_with_limit(&story_root, &outer_frames, pkg_limits.max_attrs_total) {
+                    continue;
+                }
+                let mut w = Writer::new();
+                w.tree(&story_root);
+                let fixed = w.finish().into_bytes();
+                if fixed.len() as u64 > pkg_limits.max_part {
+                    return None;
+                }
+                replacements.push((part_span.range, fixed));
+            }
+            FlatOpcCandidate::Binary { key, range } => {
+                if !story_parts.contains(&key) {
+                    continue;
+                }
+                let Some(frag) = src.get(range.clone()) else {
+                    continue;
+                };
+                let Some(decoded) = decode_flat_binary_data(frag, pkg_limits.max_part) else {
+                    continue;
+                };
+                let Some(fixed) = normalize_xml_into_budget(&decoded, &mut budget, pkg_limits.max_part, pkg_limits.max_attrs_total) else {
+                    if budget.exhausted {
+                        return None;
+                    }
+                    continue;
+                };
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&fixed).into_bytes();
+                replacements.push((range, encoded));
+            }
         }
-        let Some(frag) = src.get(part_span.range.clone()) else {
-            continue;
-        };
-        let Ok(mut story_root) = parse_options_for_limit(pkg_limits.max_part, pkg_limits.max_attrs_total).parse(frag) else {
-            continue;
-        };
-        let outer_frames = part_span.materialize_scope(&scan.pkg_ns);
-        let shared = std::mem::replace(&mut budget, Budget::new(0, 0));
-        let mut ctx = NormCtx::with_budget(shared);
-        ctx.ns.frames = outer_frames.to_vec();
-        ctx.ns.preserve_space = vec![part_span.preserve_space; ctx.ns.frames.len()];
-        normalize_el(&mut story_root, &mut ctx, false, 0);
-        budget = ctx.budget;
-        if budget.exhausted {
-            return None;
-        }
-        if !ctx.changed || !is_tree_ns_well_formed_in_scope_with_limit(&story_root, &outer_frames, pkg_limits.max_attrs_total) {
-            continue;
-        }
-        let mut w = Writer::new();
-        w.tree(&story_root);
-        let fixed = w.finish().into_bytes();
-        if fixed.len() as u64 > pkg_limits.max_part {
-            return None;
-        }
-        replacements.push((part_span.range, fixed));
     }
 
     if replacements.is_empty() || budget.exhausted {
@@ -2957,5 +3093,29 @@ mod tests {
         let inline_str = String::from_utf8(inline_out).expect("utf-8");
         assert_eq!(inline_str.matches("<w:rPr>").count(), 1, "only the selected Choice run should inherit rPr");
         assert_eq!(inline_str.matches("<w:t>FB</w:t>").count(), 600, "unselected Fallback must remain intact");
+    }
+
+    #[test]
+    fn flat_opc_binary_data_bounded_decode_and_unrelated_parts() {
+        // Bounded decode handles whitespace, CDATA, and numeric character refs, and rejects named entities or oversize payloads.
+        let b64_hello = base64::engine::general_purpose::STANDARD.encode(b"Hello");
+        let with_cdata = format!("  <![CDATA[{}]]> &#x3d; ", b64_hello.trim_end_matches('='));
+        assert_eq!(decode_flat_binary_data(with_cdata.as_bytes(), 16).as_deref(), Some(b"Hello".as_slice()));
+        assert!(decode_flat_binary_data(b64_hello.as_bytes(), 4).is_none(), "decoded payload exceeding max_part must be rejected");
+        assert!(decode_flat_binary_data(b"SGVs&amp;bG8=", 16).is_none(), "named entity in binaryData must be rejected");
+
+        // Unrelated binary part with invalid/oversize base64 does not prevent a binaryData story from repairing.
+        let doc = format!(r#"{DOC_OPEN}<w:p><w:r><w:t><w:p><w:r><w:t>Recovered</w:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let doc_b64 = base64::engine::general_purpose::STANDARD.encode(doc.as_bytes());
+        let unrelated_raw = "NOT-DECODED-UNRELATED-BINARY-DATA";
+        let flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage"><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:binaryData>{doc_b64}</pkg:binaryData></pkg:part><pkg:part pkg:name="/word/media/blob.bin" pkg:contentType="application/octet-stream"><pkg:binaryData>{unrelated_raw}</pkg:binaryData></pkg:part></pkg:package>"#
+        );
+        let repaired = normalize_flat_opc(flat.as_bytes()).expect("binaryData story must normalize");
+        let repaired_str = String::from_utf8(repaired).expect("utf-8");
+        assert!(
+            repaired_str.contains(&format!("<pkg:binaryData>{unrelated_raw}</pkg:binaryData>")),
+            "unrelated binaryData part must remain byte-for-byte untouched"
+        );
     }
 }

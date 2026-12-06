@@ -988,3 +988,57 @@ fn mc_large_unselected_fallback_does_not_abort_choice_repair() {
     assert_eq!(para.plain_text(), "Choice ok");
     assert_eq!(para.props.align, Some(wordcraft_doc::props::Align::Center));
 }
+
+/// Flat OPC stories stored in `<pkg:binaryData>` (both main document and relationship-selected
+/// headers, including when `.rels` itself is base64-encoded) are repaired, while unrelated
+/// `<pkg:binaryData>` parts stay byte-for-byte unchanged.
+#[test]
+fn flat_opc_binary_data_stories_are_repaired_and_unrelated_binary_parts_stay_intact() {
+    use base64::Engine as _;
+
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdC1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/></Relationships>"#;
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {NS} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/></w:sectPr></w:body></w:document>"#,
+        p(&t("Binary main story"))
+    );
+    let hdr_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr {NS}><w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:hdr>"#,
+        p(&t("Binary header story"))
+    );
+    let custom_xml = format!(r#"<custom {NS}><w:t>{}</w:t></custom>"#, p(&t("Keep untouched")));
+
+    let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+    let flat = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:binaryData>{}</pkg:binaryData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/_rels/document.xml.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:binaryData>{}</pkg:binaryData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+    <pkg:binaryData>{}</pkg:binaryData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/header1.xml" pkg:contentType="application/xml">
+    <pkg:binaryData>{}</pkg:binaryData>
+  </pkg:part>
+  <pkg:part pkg:name="/customXml/item1.xml" pkg:contentType="application/xml">
+    <pkg:binaryData>{}</pkg:binaryData>
+  </pkg:part>
+</pkg:package>"#,
+        b64(rels.as_bytes()),
+        b64(doc_rels.as_bytes()),
+        b64(doc_xml.as_bytes()),
+        b64(hdr_xml.as_bytes()),
+        b64(custom_xml.as_bytes()),
+    );
+
+    let d = wordcraft_docx::read_xml(flat.as_bytes()).expect("Flat OPC binaryData document must open");
+    assert_eq!(d.plain_text(StoryRef::Body), "Binary main story");
+    let hid = d.last_section.headers.default.expect("default header");
+    assert_eq!(d.plain_text(StoryRef::Part(hid)), "Binary header story");
+    let kept = String::from_utf8(d.passthrough.get("customXml/item1.xml").expect("customXml kept").to_vec()).unwrap();
+    assert_eq!(kept, custom_xml, "unrelated binaryData XML part must stay byte-for-byte intact");
+}

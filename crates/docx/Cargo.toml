@@ -14,6 +14,7 @@ craft-wordmodel = { workspace = true }
 wordcraft-doc = { workspace = true }
 craft-xml = { workspace = true }
 craft-zip = { workspace = true }
+base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
@@ -22,7 +23,6 @@ zeroize = { workspace = true }
 [dev-dependencies]
 wordcraft-doc = { workspace = true, features = ["test-support"] }
 wordcraft-geom = { workspace = true, features = ["image"] }
-base64 = { workspace = true }
 cfb = { workspace = true }
 proptest = { workspace = true }
 image = { workspace = true }
