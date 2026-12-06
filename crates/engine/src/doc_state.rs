@@ -111,6 +111,9 @@ pub struct FindState {
     /// Matches from the last search: (start, end).
     #[serde(skip)]
     pub results: Vec<(Pos, Pos)>,
+    /// Whether the results came from the Navigation pane's search command.
+    #[serde(skip)]
+    pub results_from_navigation: bool,
     pub current: usize,
     /// Reading Highlight: mark every match of `query` in the body.
     pub highlight: bool,
