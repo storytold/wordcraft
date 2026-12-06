@@ -8454,11 +8454,23 @@ fn styles_modify_rejects_unknown_para_and_chr_fields() {
     let err = s.run("styles.modify", &json!({"style": "Heading1", "chr": {"unknownKey": true}})).unwrap_err();
     assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error, got {err:?}");
 
-    // #9291: unknown keys inside nested structs (such as Borders / Border) are rejected too.
+    // #9291: unknown keys inside nested structs (such as Borders / Border) are rejected too,
+    // naming the path and expected fields (#9411).
     let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"Top": {"width": 1.0}}}})).unwrap_err();
-    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Borders key, got {err:?}");
+    assert!(
+        matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`para.borders`") && msg.contains("`Top`") && msg.contains("`top`")),
+        "{err:?}"
+    );
     let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"top": {"bogus": 1.0}}}})).unwrap_err();
-    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Border key, got {err:?}");
+    assert!(
+        matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`para.borders.top`") && msg.contains("`bogus`") && msg.contains("`width`")),
+        "{err:?}"
+    );
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"lineSpacing": {"Multiple": 1.5}}})).unwrap_err();
+    assert!(
+        matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`para.lineSpacing`") && msg.contains("`Multiple`") && msg.contains("expected `rule` or `value`")),
+        "{err:?}"
+    );
 
     s.run(
         "styles.modify",
