@@ -259,13 +259,23 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
         Ok(())
     }
 
+    fn has_path_prefix(msg: &str, path: &str) -> bool {
+        msg.strip_prefix('`').and_then(|rest| rest.strip_prefix(path)).is_some_and(|rest| matches!(rest.chars().next(), Some('`' | '.' | '[')))
+    }
+
+    fn with_path(path: &str, err: serde_json::Error) -> serde_json::Error {
+        let msg = err.to_string();
+        if has_path_prefix(&msg, path) { err } else { serde::de::Error::custom(format!("`{path}`: {msg}")) }
+    }
+
     impl<'de> SeqAccess<'de> for StrictSeq<'_> {
         type Error = serde_json::Error;
         fn next_element_seed<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<Option<S::Value>, Self::Error> {
             let Some(v) = self.iter.next() else { return Ok(None) };
             let idx = self.index;
             self.index += 1;
-            seed.deserialize(StrictDe { value: v, path: format!("{}[{idx}]", self.path) }).map(Some)
+            let child = format!("{}[{idx}]", self.path);
+            seed.deserialize(StrictDe { value: v, path: child.clone() }).map(Some).map_err(|e| with_path(&child, e))
         }
     }
 
@@ -280,7 +290,8 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
         fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
             let v = self.pending.take().ok_or_else(|| serde::de::Error::custom("missing map value"))?;
             let key = self.current_key.take().unwrap_or("");
-            seed.deserialize(StrictDe { value: v, path: format!("{}.{key}", self.path) })
+            let child = format!("{}.{key}", self.path);
+            seed.deserialize(StrictDe { value: v, path: child.clone() }).map_err(|e| with_path(&child, e))
         }
     }
 
@@ -290,18 +301,18 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
             serde::Deserialize::deserialize(self.value)
         }
         fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
-            seed.deserialize(StrictDe { value: self.value, path: format!("{}.{}", self.path, self.variant) })
+            let child = format!("{}.{}", self.path, self.variant);
+            seed.deserialize(StrictDe { value: self.value, path: child.clone() }).map_err(|e| with_path(&child, e))
         }
         fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error> {
-            serde::Deserializer::deserialize_tuple(StrictDe { value: self.value, path: format!("{}.{}", self.path, self.variant) }, len, visitor)
+            let child = format!("{}.{}", self.path, self.variant);
+            serde::Deserializer::deserialize_tuple(StrictDe { value: self.value, path: child.clone() }, len, visitor)
+                .map_err(|e| with_path(&child, e))
         }
         fn struct_variant<V: Visitor<'de>>(self, fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
-            serde::Deserializer::deserialize_struct(
-                StrictDe { value: self.value, path: format!("{}.{}", self.path, self.variant) },
-                "",
-                fields,
-                visitor,
-            )
+            let child = format!("{}.{}", self.path, self.variant);
+            serde::Deserializer::deserialize_struct(StrictDe { value: self.value, path: child.clone() }, "", fields, visitor)
+                .map_err(|e| with_path(&child, e))
         }
     }
 
@@ -309,7 +320,7 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
         type Error = serde_json::Error;
         type Variant = Self;
         fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
-            let val = seed.deserialize(self.variant.into_deserializer())?;
+            let val = seed.deserialize(self.variant.into_deserializer()).map_err(|e| with_path(&self.path, e))?;
             Ok((val, self))
         }
     }
@@ -343,7 +354,7 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
             visitor: V,
         ) -> Result<V::Value, Self::Error> {
             match self.value {
-                Value::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
+                Value::String(s) => visitor.visit_enum(s.as_str().into_deserializer()).map_err(|e| with_path(&self.path, e)),
                 Value::Object(map) if map.len() == 1 => {
                     if let Some((k, v)) = map.iter().next() {
                         visitor.visit_enum(StrictEnum { variant: k, value: v, path: self.path })
@@ -389,11 +400,7 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
 
     T::deserialize(StrictDe { value: v, path: section.to_string() }).map_err(|e| {
         let msg = e.to_string();
-        if msg.starts_with(&format!("`{section}`")) || msg.starts_with(&format!("`{section}.")) {
-            CmdError::Params(msg)
-        } else {
-            CmdError::Params(format!("`{section}`: {msg}"))
-        }
+        if has_path_prefix(&msg, section) { CmdError::Params(msg) } else { CmdError::Params(format!("`{section}`: {msg}")) }
     })
 }
 
@@ -595,4 +602,21 @@ pub(super) fn set_visibility(s: &mut Session, v: &Value) -> CmdResult {
     let out = json!({"style": st.id, "inGallery": st.quick && !st.hidden && st.kind != StyleKind::Table, "hidden": st.hidden});
     touch_all(s);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_type_and_enum_errors_include_full_path() {
+        let err = deserialize_strict::<ParaProps>("para", &json!({"lineSpacing": {"rule": "bogus"}})).unwrap_err();
+        assert!(matches!(err, CmdError::Params(ref msg) if msg.contains("`para.lineSpacing.rule`")), "{err:?}");
+
+        let err = deserialize_strict::<ParaProps>("para", &json!({"borders": {"top": {"width": "bad"}}})).unwrap_err();
+        assert!(matches!(err, CmdError::Params(ref msg) if msg.contains("`para.borders.top.width`")), "{err:?}");
+
+        let err = deserialize_strict::<ParaProps>("para", &json!({"tabs": [{"pos": "bad"}]})).unwrap_err();
+        assert!(matches!(err, CmdError::Params(ref msg) if msg.contains("`para.tabs[0].pos`")), "{err:?}");
+    }
 }
