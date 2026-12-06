@@ -189,8 +189,11 @@ impl ThumbSource<usize> for WordPages {
             } else {
                 wordcraft_render::render_area(&doc, page, area, scale, &options)
             };
-            // Both are premultiplied RGBA8, so the pixels go across as they are.
-            Some(egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels))
+            // Both are premultiplied RGBA8, so the pixels go across as they are: one memcpy, not a pixel-by-pixel
+            // conversion (about a millisecond for a page at 100 %, in the pass of a typed key).
+            let mut image = egui::ColorImage::filled([img.width as usize, img.height as usize], egui::Color32::TRANSPARENT);
+            image.as_raw_mut().copy_from_slice(&img.pixels);
+            Some(image)
         };
         let (w, h) = pixels.map_or((area.w * scale, area.h * scale), |(w, h)| (w as f32, h as f32));
         if self.caret_page == Some(index) && w * h <= SYNC_PIXELS {
