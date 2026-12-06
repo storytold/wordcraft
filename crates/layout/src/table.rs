@@ -8,7 +8,7 @@ use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
 use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
 
-use crate::boxes::{BoxContext, UprightTable, layout_box_with_upright_tables};
+use crate::boxes::{BoxContext, UprightTable, UprightTables, layout_box_with_upright_tables};
 use crate::para::{CellText, ClKind, ParaLayout};
 use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
 
@@ -810,7 +810,11 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 let preferred = merged.or(row.props.height.filter(|h| h.is_finite() && *h > 0.0)).map(|h| h.clamp(4.0, TURNED_LIMIT));
                 let at_least = merged.is_some() || row.props.height_rule == HeightRule::AtLeast;
                 let wrapped = preferred.filter(|_| !ctx.boxes.inside() && at_least).filter(|h| {
-                    let probe = layout_box_with_upright_tables(ctx, BoxInput::cell(story, &cell.blocks, &cpath, *h, text, depth), Some(cw));
+                    let probe = layout_box_with_upright_tables(
+                        ctx,
+                        BoxInput::cell(story, &cell.blocks, &cpath, *h, text, depth),
+                        UprightTables::Turned { width: cw, reserve_space: false },
+                    );
                     (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
                     probe.height.max(probe.floats_bottom) <= cw + 0.01
                 });
@@ -818,14 +822,21 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     (Some(h), HeightRule::Exact, _) if h > 0.0 => (h + row_bottom - insets).clamp(4.0, TURNED_LIMIT),
                     (_, _, Some(h)) => h,
                     _ => {
-                        let probe =
-                            layout_box_with_upright_tables(ctx, BoxInput::cell(story, &cell.blocks, &cpath, TURNED_MAX, text, depth), Some(cw)).items;
+                        let probe = layout_box_with_upright_tables(
+                            ctx,
+                            BoxInput::cell(story, &cell.blocks, &cpath, TURNED_MAX, text, depth),
+                            UprightTables::Turned { width: cw, reserve_space: false },
+                        )
+                        .items;
                         (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
                         natural_length(&probe).clamp(4.0, TURNED_MAX)
                     }
                 };
-                let BoxLayout { items, upright_tables, height, floats_bottom, .. } =
-                    layout_box_with_upright_tables(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth), Some(cw));
+                let BoxLayout { items, upright_tables, height, floats_bottom, .. } = layout_box_with_upright_tables(
+                    ctx,
+                    BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth),
+                    UprightTables::Turned { width: cw, reserve_space: true },
+                );
                 let across = height.max(floats_bottom);
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t, upright_tables });
                 (items, len)
@@ -990,7 +1001,7 @@ fn place_upright_tables(tables: Vec<UprightTable>, turn: TextDirection, ox: f32,
         items.extend(turned.by_ref().take(table.preceding_items - preceding));
         preceding = table.preceding_items;
         let (x, y) = match turn {
-            TextDirection::Up => (ox + table.offset, if table.preceding_items > 0 { oy - table.height } else { top }),
+            TextDirection::Up => (ox + table.offset, if table.after_text { oy - table.height } else { top }),
             _ => (ox - table.offset - table.width, top),
         };
         items.extend(table.items.into_iter().map(|mut item| {
@@ -1095,7 +1106,11 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     let text = cell_text.iter().find(|(r, _)| *r == tn.region).map(|(_, c)| c);
                     // Same list numbers as the first layout: lay it out from the same counters.
                     let now = (std::mem::replace(&mut ctx.counters, tn.snap.0), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
-                    let b = layout_box_with_upright_tables(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth), Some(cw));
+                    let b = layout_box_with_upright_tables(
+                        ctx,
+                        BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth),
+                        UprightTables::Turned { width: cw, reserve_space: true },
+                    );
                     (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
                     tn.upright_tables = b.upright_tables;
                     (ctx.counters, ctx.eq_count) = now;

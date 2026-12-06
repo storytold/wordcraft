@@ -219,10 +219,16 @@ fn legacy_header_reach(text_bottom: f32, reach: &[(f32, f32)]) -> f32 {
 /// says where the box sits on its page, for floating objects positioned relative to the page or
 /// its margins; without it (cells, notes, text boxes) they're positioned in the box.
 pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
-    layout_box_with_upright_tables(ctx, input, None)
+    layout_box_with_upright_tables(ctx, input, UprightTables::Normal)
 }
 
-pub(crate) fn layout_box_with_upright_tables(ctx: &mut Ctx, input: BoxInput<'_>, table_width: Option<f32>) -> BoxLayout {
+#[derive(Clone, Copy)]
+pub(crate) enum UprightTables {
+    Normal,
+    Turned { width: f32, reserve_space: bool },
+}
+
+pub(crate) fn layout_box_with_upright_tables(ctx: &mut Ctx, input: BoxInput<'_>, tables: UprightTables) -> BoxLayout {
     let BoxInput { story, blocks, prefix, width, context, depth, frame } = input;
     // Deletions in balloons leave the body's text only: a header, note or text box keeps its own
     // inline (restored for the story around this box when it's done).
@@ -442,11 +448,16 @@ pub(crate) fn layout_box_with_upright_tables(ctx: &mut Ctx, input: BoxInput<'_>,
                 prev_style = Some((pl.rp.style.clone(), ctxl));
             }
             Block::Table(t) => {
-                if let Some(table_width) = table_width.filter(|_| t.props.float.is_none() && depth <= 8) {
-                    let layout = table::layout_table(ctx, story, t, &path, table_width, depth + 1);
-                    let width = layout.width;
-                    upright_tables.push(UprightTable::from_layout(layout, y, items.len()));
-                    y += width;
+                if let UprightTables::Turned { width, reserve_space } = tables
+                    && t.props.float.is_none()
+                    && depth <= 8
+                {
+                    let layout = table::layout_table(ctx, story, t, &path, width, depth + 1);
+                    if reserve_space {
+                        let width = layout.width;
+                        upright_tables.push(UprightTable::from_layout(layout, y, items.len() - behind));
+                        y += width;
+                    }
                     prev_after = 0.0;
                     prev_style = None;
                     continue;
@@ -476,6 +487,9 @@ pub(crate) fn layout_box_with_upright_tables(ctx: &mut Ctx, input: BoxInput<'_>,
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
+    for table in &mut upright_tables {
+        table.preceding_items += behind;
+    }
     BoxLayout { items, upright_tables, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), table_areas, page_table_wraps }
 }
 
@@ -533,6 +547,7 @@ pub(crate) struct UprightTable {
     pub(crate) width: f32,
     pub(crate) height: f32,
     pub(crate) preceding_items: usize,
+    pub(crate) after_text: bool,
 }
 
 impl UprightTable {
@@ -546,7 +561,7 @@ impl UprightTable {
             }));
             height += row.height;
         }
-        Self { items, offset, width: layout.width, height, preceding_items }
+        Self { items, offset, width: layout.width, height, preceding_items, after_text: preceding_items > 0 }
     }
 }
 

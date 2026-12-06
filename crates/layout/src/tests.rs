@@ -3987,6 +3987,18 @@ fn turned_text_wraps_in_an_exact_row() {
 }
 
 #[test]
+fn a_nested_table_does_not_change_wrapping_at_the_minimum_row_height() {
+    let mut doc = turned_table(TextDirection::Up, "Compensation pad type", Some(80.0));
+    let outer = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    outer.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+    let cell = &mut outer.rows[0].cells[1];
+    cell.blocks.push(Arc::new(Block::Table(Table::new(1, 1, 400.0))));
+    let layout = lay(&doc);
+    let Placed::Lines { l0, l1, .. } = turned_lines(&layout) else { unreachable!() };
+    assert!(l1 - l0 > 1, "turned text should wrap at the minimum row height");
+}
+
+#[test]
 fn turned_text_uses_min_height() {
     crate::test_fonts();
     for turn in [TextDirection::Up, TextDirection::Down] {
