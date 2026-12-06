@@ -157,11 +157,13 @@ impl WordApp {
         self.execute_command(id, params, false)
     }
 
-    /// Resolving a comment saves the text typed in its open edit first. If that write is
-    /// refused, the comment stays unresolved and the draft is kept.
-    fn save_comment_edit_before(&mut self, id: &str) -> Result<(), String> {
-        if id == "review.resolveComment" {
+    /// Resolving a comment saves the text typed in its open edit first and flushes any reply
+    /// draft, but only after checking that the resolve target is valid (#9389). If saving the
+    /// open edit is refused, the comment stays unresolved and the draft is kept.
+    fn save_comment_drafts_before_resolve(&mut self, params: &Value) -> Result<(), String> {
+        if wordcraft_engine::cmd::review::resolve_comment_target(&self.session, params).is_ok() {
             panes::commit_open_comment_edit(self)?;
+            let _ = panes::flush_reply_draft(self);
         }
         Ok(())
     }
@@ -190,15 +192,7 @@ impl WordApp {
         }
     }
 
-    /// The open edit was handled before Resolve. Give the reply draft the same chance to land.
-    fn flush_reply_before(&mut self, id: &str) {
-        if id == "review.resolveComment" {
-            let _ = panes::flush_reply_draft(self);
-        }
-    }
-
     fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
-        self.save_comment_edit_before(id)?;
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
@@ -206,7 +200,9 @@ impl WordApp {
         if let Some(r) = self.ui_command(id, &params) {
             return r;
         }
-        self.flush_reply_before(id);
+        if id == "review.resolveComment" {
+            self.save_comment_drafts_before_resolve(&params)?;
+        }
         if id == "file.close" {
             return self.close_document(&params);
         }
