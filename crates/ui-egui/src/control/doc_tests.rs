@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use wordcraft_engine::Session;
 
 use craft::automation::control::{ControlRequest, Reply};
+use craft::behavior::Selection;
+use craft::review::ThreadId;
 
 use super::handle;
 use crate::{Services, WordApp};
@@ -85,6 +87,34 @@ fn methods_address_an_open_document_by_id() {
     assert_eq!(body(&a).trim(), "Second!");
     let r = send(&mut a, "document.inspect", json!({"doc": first}));
     assert_eq!(r["result"]["blocks"][0]["text"], "First more", "{r}");
+}
+
+/// A control command resolving a parked thread writes that document's comment and reply drafts first (#9335).
+#[test]
+fn resolving_an_addressed_comment_saves_its_parked_drafts() {
+    let mut a = app();
+    let (first, second) = two_documents(&mut a);
+    assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": first}))["ok"], true);
+    let comment = exec(&mut a, "review.newComment", json!({"text": "Original comment"}));
+    let id = comment["result"]["id"].as_u64().expect("a comment was added");
+    let thread = ThreadId(id);
+    a.canvas.comments.editing = Some((thread, 0, "Edited comment".into()));
+    a.canvas.comments.selected = Selection::single(thread);
+    a.canvas.comments.reply = "New reply".into();
+    assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": second}))["ok"], true);
+    assert!(a.document_has_comment_drafts(first));
+
+    let r = send(&mut a, "engine.execute", json!({"command": "review.resolveComment", "params": {"id": id}, "doc": first}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(a.session.document_id(), second);
+    assert_eq!(body(&a).trim(), "Second");
+    let r = send(&mut a, "engine.execute", json!({"command": "review.comments", "doc": first}));
+    let comments = r["result"].as_array().expect("the parked document's comments");
+    assert_eq!(comments[0]["text"], "Edited comment");
+    assert_eq!(comments[1]["text"], "New reply");
+    assert_eq!(comments[1]["parent"], id);
+    assert!(comments.iter().all(|c| c["resolved"] == true));
+    assert!(!a.document_has_comment_drafts(first));
 }
 
 /// W1: `file.close` addressed to a document in the background refuses its unsaved changes

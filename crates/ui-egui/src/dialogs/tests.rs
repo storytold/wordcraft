@@ -764,6 +764,119 @@ fn paragraph_dialog_changes_direction() {
 // ---------------------------------------------------------------- Font
 
 #[test]
+fn font_dialog_reads_pending_markdown_source_formatting() {
+    let doc = wordcraft_engine::io::open_bytes("font-dialog.md", b"Example\n").unwrap();
+    let mut session = Session::new(doc);
+    session.path = Some("font-dialog.md".into());
+    let mut app = WordApp::new(session, crate::Services::default());
+    app.session.run("select.text", &json!({"text": "Example"})).unwrap();
+    let undo_before = app.session.undo_depth();
+    app.session.run("view.markdownSource", &json!({"value": true})).unwrap();
+    app.session.run("view.markdownSourceText", &json!({"text": "**Example**\n"})).unwrap();
+    assert!(app.session.md_source.as_ref().unwrap().is_pending());
+    assert_eq!(wordcraft_engine::cmd::format::state_with_named_east_asian_font(&app.session).0["bold"], false);
+    assert_eq!(app.session.undo_depth(), undo_before);
+
+    app.run("ui.dialog", json!({"name": "font"})).unwrap();
+    assert!(app.dialog_host.get::<FontHost>().unwrap().form().bold);
+    assert!(!app.session.md_source.as_ref().unwrap().is_pending());
+    assert_eq!(app.session.undo_depth(), undo_before + 1);
+
+    app.session.run("view.markdownSource", &json!({"value": false})).unwrap();
+    assert_eq!(app.session.undo_depth(), undo_before + 1);
+    app.session.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(app.session.run("format.state", &json!({})).unwrap()["bold"], false);
+}
+
+#[test]
+fn font_dialog_shows_asian_picker_for_a_named_face_text_or_locale_but_not_a_latin_fallback() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::ThemeFont;
+    use wordcraft_doc::{Path, StoryRef};
+
+    let en = crate::i18n::Lang::EN;
+    let ja = crate::i18n::fixture_lang("ja", "\tFont\tFont\n");
+    assert_eq!(ja.code(), "ja");
+    let latin = "Source Sans 3";
+    for (text, lang, theme, expect_asian) in
+        [("Example", en, true, false), ("Example", en, false, true), ("Example 日本", en, true, true), ("Example", ja, true, true)]
+    {
+        let mut app = app_with(text);
+        let doc = &mut app.session.doc;
+        let defaults = &mut Arc::make_mut(&mut doc.styles).default_chr;
+        defaults.font = Some(latin.into());
+        defaults.font_ea = Some("SimSun".into());
+        let para = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        para.format(0, para.len(), &|props| {
+            if theme {
+                props.font_ea_theme = Some(ThemeFont::MinorEastAsia);
+            } else {
+                props.font_ea = Some(latin.into());
+            }
+        })
+        .unwrap();
+        app.session.touch();
+        app.run("select.all", json!({})).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        let before = h.state_mut().session.run("format.state", &json!({})).unwrap();
+        assert_eq!(before["fontEastAsia"], latin, "both cases report the same displayed family");
+
+        let previous = crate::i18n::current();
+        crate::i18n::apply_language(lang);
+        let opened = super::open(h.state_mut(), "font", &json!({}));
+        crate::i18n::apply_language(previous);
+        let id = opened.expect("Font dialog opened");
+        h.run_steps(2);
+        assert_eq!(fields_of(h.state(), "font")["asian"], expect_asian, "{text} in {}", lang.code());
+        let visible = |label| h.query_all_by_label(label).any(|node| !node.accesskit_node().is_hidden());
+        assert_eq!(visible("Asian text font:"), expect_asian);
+        assert_eq!(visible("Latin text font:"), expect_asian);
+        assert_eq!(visible("Font:"), !expect_asian);
+        let props = char_props_at_start(h.state());
+        let undo = h.state().session.undo_depth();
+        confirm(&mut h, id);
+        assert_eq!(h.state().session.undo_depth(), undo);
+        let after = char_props_at_start(h.state());
+        assert_eq!((after.font_ea_theme, after.font_ea), (props.font_ea_theme, props.font_ea));
+        assert_eq!(h.state_mut().session.run("format.state", &json!({})).unwrap(), before);
+    }
+}
+
+#[test]
+fn font_dialog_shows_the_east_asian_theme_face_and_only_replaces_it_when_edited() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::ThemeFont;
+    use wordcraft_doc::{Path, StoryRef};
+
+    let mut app = app_with("Example");
+    let doc = &mut app.session.doc;
+    Arc::make_mut(&mut doc.styles).default_chr.font_ea = Some("Times New Roman".into());
+    doc.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(b"minor\tface\tea\tExample CJK Face\n".to_vec()));
+    let para = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    para.format(0, para.len(), &|props| props.font_ea_theme = Some(ThemeFont::MinorEastAsia)).unwrap();
+    app.session.touch();
+    app.run("select.all", json!({})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+
+    apply_font(&mut h, |form| {
+        assert!(form.asian);
+        assert_eq!(form.font_ea, "Example CJK Face");
+    });
+    let props = char_props_at_start(h.state());
+    assert_eq!(props.font_ea_theme, Some(ThemeFont::MinorEastAsia), "unchanged OK keeps the theme slot");
+    assert!(props.font_ea.is_none(), "the inherited name stays inherited");
+
+    apply_font(&mut h, |form| {
+        form.font_ea = "Times New Roman".into();
+    });
+    let props = char_props_at_start(h.state());
+    assert_eq!(props.font_ea.as_deref(), Some("Times New Roman"));
+    assert!(props.font_ea_theme.is_none(), "choosing the inherited name makes it an explicit replacement");
+}
+
+#[test]
 fn font_dialog_sets_the_asian_and_latin_fonts_separately() {
     // #505: the Asian text font box and the Latin text font box each set their own font, and
     // OK leaves the one not changed as it was.
@@ -910,6 +1023,112 @@ fn font_dialog_formats_a_bullet_and_hands_it_back() {
     for button in ["Cancel", "Close"] {
         let (f, _) = back(button, true);
         assert_eq!((f.font.as_str(), f.size.as_str(), f.bold), ("Arial", "", false), "{button} keeps the form");
+    }
+}
+
+/// The Font dialog's missing-font notes update when the font in either box changes.
+#[test]
+fn font_dialog_missing_font_note_updates_when_font_changes() {
+    use egui::accesskit::Role;
+
+    // `FontPicker` stays disabled while `Catalog::global()` scans in a fresh nextest process.
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut app = app_with("Hello 你好");
+    let _ = app.run("select.all", json!({}));
+    let _ = app.run("format.set", json!({"props": {"font": "JetBrains Mono", "fontEa": "JetBrains Mono"}}));
+    let mut h = app_harness(app);
+    h.run_steps(2);
+
+    let id = open_named(&mut h, "font", json!({}));
+    h.run_steps(2);
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as(), None, "installed Latin font starts with no note");
+        assert_eq!(form.shown_as_ea(), None, "installed Asian font starts with no note");
+    }
+
+    let commit_box = |h: &mut egui_kittest::Harness<'_, WordApp>, label: &str, value: &str| {
+        h.get_by_role_and_label(Role::ComboBox, label).click();
+        h.step();
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.event(egui::Event::Text(value.into()));
+        h.step();
+        h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+    };
+
+    commit_box(&mut h, "Latin text font:", "Wordcraft Dialog Gone");
+    let want_latin = h.state_mut().font_dialog_warning("Wordcraft Dialog Gone");
+    assert!(want_latin.is_some(), "missing Latin font has a substitute");
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as(), want_latin.as_deref(), "Latin missing-font note updates when the font changes");
+    }
+
+    commit_box(&mut h, "Asian text font:", "Wordcraft Mincho Gone");
+    let want_ea = h.state_mut().east_asian_font_box_warning("Wordcraft Mincho Gone", "Wordcraft Dialog Gone");
+    assert!(want_ea.is_some(), "missing Asian font has a substitute");
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as_ea(), want_ea.as_deref(), "Asian missing-font note updates when the font changes");
+    }
+
+    commit_box(&mut h, "Latin text font:", " JetBrains Mono ");
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as(), None, "restoring an installed Latin font clears its note");
+    }
+}
+
+/// A font added or removed while the Font dialog is open (Add Font…, the control channel, another window) leaves
+/// the font the user left alone: OK sent the name the box shows (宋体 for SimSun) once the font list changed under it.
+#[test]
+fn font_dialog_ok_keeps_the_font_when_fonts_change_while_it_is_open() {
+    // A font named as the box shows the selection's font, so the box's name now goes to a font of its own.
+    const SHOWN: &str = "Wcsong Shown 4";
+    let mut font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/JetBrainsMono-Regular.ttf")).unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [(utf16("JetBrains Mono"), utf16(SHOWN)), (b"JetBrains Mono".to_vec(), SHOWN.as_bytes().to_vec())] {
+        let mut i = 0;
+        while let Some(at) = font[i..].windows(from.len()).position(|w| w == from) {
+            font[i + at..i + at + to.len()].copy_from_slice(&to);
+            i += at + to.len();
+        }
+    }
+    let data = wordcraft_engine::cmd::insert::base64_encode(&font);
+    let mut app = app_with("Hello");
+    let _ = app.run("select.all", json!({}));
+    let _ = app.run("format.set", json!({"props": {"font": "SimSun", "fontCs": "SimSun"}}));
+    let fonts = |app: &WordApp| {
+        let c = char_props_at_start(app);
+        (c.font, c.font_cs)
+    };
+    let before = fonts(&app);
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let listed = |h: &mut egui_kittest::Harness<'_, WordApp>| h.state_mut().previews.families().iter().any(|f| f == SHOWN);
+    assert!(!listed(&mut h), "{SHOWN} is not installed yet");
+
+    // Added while the dialog is open, then removed while it is open again: OK sends no font either time.
+    for (change, params) in [("font.add", json!({"data": data, "name": "WcsongShown4-Regular.ttf"})), ("font.remove", json!({"family": SHOWN}))] {
+        let id = open_named(&mut h, "font", json!({}));
+        h.state_mut().dialog_host.get_mut_by_id::<FontHost>(id).expect("font dialog open").form_mut().open_on_localized(SHOWN, "SimSun");
+        h.run_steps(2);
+        h.state_mut().run(change, params).unwrap_or_else(|e| panic!("{change}: {e}"));
+        h.run_steps(2);
+        assert_eq!(listed(&mut h), change == "font.add", "{change} changed the font list while the dialog is open");
+        confirm(&mut h, id);
+        assert!(!is_open(h.state(), "font"), "OK closes the dialog");
+        assert_eq!(fonts(h.state()), before, "OK after {change} keeps the font the user left alone");
     }
 }
 
@@ -1138,6 +1357,113 @@ fn page_setup_refuses_margins_that_dont_fit_and_applies_smaller_ones_first() {
     assert!(!is_open(h.state(), "pageSetup"));
     let s = wordcraft_engine::cmd::page::sect(&h.state().session);
     assert_eq!((s.page_w.round(), s.page_h.round(), s.margin_left.round(), s.margin_top.round()), (100.0, 500.0, 18.0, 18.0));
+}
+
+/// #9412: the final fit uses the submitted gutter. When the paper also shrinks,
+/// the size-first check still uses the gutter already in the document.
+#[test]
+fn page_setup_accepts_a_reduced_gutter_and_refuses_an_invalid_increase() {
+    let section = |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::page::sect(&h.state().session);
+    for width in [595.0, 700.0] {
+        let mut app = app_with("Page");
+        let s = &mut app.session.doc.last_section;
+        (s.page_w, s.page_h, s.landscape) = (width, 420.0, true);
+        (s.margin_top, s.margin_bottom, s.margin_left, s.margin_right, s.gutter) = (50.0, 50.0, 230.0, 230.0, 120.0);
+        let mut h = app_harness(app);
+        let before = section(&h);
+        let undo = h.state().session.undo_depth();
+
+        page_setup(&mut h, |setup| {
+            set_paper(setup, (595.0, 420.0));
+            setup.gutter = 20.0;
+        });
+        assert!(!is_open(h.state(), "pageSetup"), "width {width}: the submitted margins fit");
+        let after = section(&h);
+        assert_eq!((after.page_w, after.page_h, after.landscape), (595.0, 420.0, true));
+        assert_eq!((after.margin_left, after.margin_right, after.gutter), (230.0, 230.0, 20.0));
+        assert_eq!(h.state().session.undo_depth(), undo + 1, "the accepted change is one step");
+
+        let id = open_named(&mut h, "pageSetup", json!({}));
+        h.state_mut().dialog_host.get_mut_by_id::<PageSetupHost>(id).unwrap().setup.gutter = 120.0;
+        h.run_steps(2);
+        confirm(&mut h, id);
+        assert!(is_open(h.state(), "pageSetup"));
+        assert!(matches!(h.state().dialog_host.held_state(id), Some(HeldOk::Refused(_))));
+        assert_eq!((section(&h), h.state().session.undo_depth()), (after, undo + 1), "the refused change leaves no step");
+
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.cancel_by_id(&ctx, id);
+        h.run_steps(2);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(section(&h), before, "one undo restores the whole section");
+    }
+}
+
+#[test]
+fn page_setup_leaves_the_gutter_unchanged_until_the_final_margins() {
+    let mut app = app_with("Page");
+    let s = &mut app.session.doc.last_section;
+    (s.page_w, s.page_h) = (500.0, 900.0);
+    (s.margin_top, s.margin_bottom, s.margin_left, s.margin_right, s.gutter) = (400.0, 400.0, 50.0, 50.0, 20.0);
+    let mut h = app_harness(app);
+    let before = wordcraft_engine::cmd::page::sect(&h.state().session);
+    let undo = h.state().session.undo_depth();
+    page_setup(&mut h, |setup| {
+        set_paper(setup, (700.0, 800.0));
+        set_margins(setup, (200.0, 200.0, 220.0, 220.0));
+        setup.gutter = 100.0;
+    });
+    // Old margins do not fit the new height, and the new margins plus gutter
+    // do not fit the old width. Only the intermediate zero margins fit both.
+    assert!(!is_open(h.state(), "pageSetup"));
+    let after = wordcraft_engine::cmd::page::sect(&h.state().session);
+    assert_eq!((after.page_w, after.page_h, after.gutter), (700.0, 800.0, 100.0));
+    assert_eq!((after.margin_top, after.margin_bottom, after.margin_left, after.margin_right), (200.0, 200.0, 220.0, 220.0));
+    assert_eq!(h.state().session.undo_depth(), undo + 1);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(wordcraft_engine::cmd::page::sect(&h.state().session), before);
+}
+
+/// #7108: an exact (negative) top or bottom margin Page Setup's OK didn't change stays exact
+/// when another side changes, as with the ruler and `layout.margins`; one changed in the
+/// dialog takes the value shown.
+#[test]
+fn page_setup_keeps_an_exact_margin_it_didnt_change() {
+    let mut h = app_harness(app_with("Page"));
+    h.run_steps(2);
+    let sect = |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::page::sect(&h.state().session);
+    {
+        let x = &mut h.state_mut().session.doc.last_section;
+        (x.margin_top, x.margin_bottom) = (-60.0, -40.0);
+    }
+    page_setup(&mut h, |f| f.margins.left = 80.0);
+    assert!(!is_open(h.state(), "pageSetup"));
+    let x = sect(&h);
+    assert_eq!((x.margin_top, x.margin_bottom, x.margin_left), (-60.0, -40.0, 80.0), "the exact margins kept");
+    page_setup(&mut h, |f| f.margins.top = 50.0);
+    let x = sect(&h);
+    assert_eq!((x.margin_top, x.margin_bottom, x.margin_left), (50.0, -40.0, 80.0), "the changed one set, the other kept");
+}
+
+#[test]
+fn page_setup_turning_page_keeps_exact_margin_size_on_new_side() {
+    let mut h = app_harness(app_with("Page"));
+    h.run_steps(2);
+    let sect = |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::page::sect(&h.state().session);
+    {
+        let x = &mut h.state_mut().session.doc.last_section;
+        (x.margin_top, x.margin_bottom, x.margin_left, x.margin_right) = (-60.0, -40.0, 72.0, 54.0);
+    }
+    // Turning portrait -> landscape in the dialog rotates the shown margins (top -> right, bottom -> left).
+    page_setup(&mut h, |f| {
+        set_landscape(f, true);
+        let (t, b, l, r) = (f.margins.top, f.margins.bottom, f.margins.left, f.margins.right);
+        (f.margins.top, f.margins.bottom, f.margins.left, f.margins.right) = (l, r, b, t);
+    });
+    assert!(!is_open(h.state(), "pageSetup"));
+    let x = sect(&h);
+    assert!(x.landscape);
+    assert_eq!((x.margin_top, x.margin_bottom, x.margin_left, x.margin_right), (72.0, 54.0, 40.0, 60.0));
 }
 
 /// #1433: one OK in Page Setup is one undo step, whichever order its commands run in (the
@@ -2364,9 +2690,12 @@ fn modal_dialog_with_open_popup_does_not_shake_on_inside_click_but_shakes_on_out
 #[test]
 fn bare_fields_and_groups_draw_their_captions() {
     use egui::accesskit::Role;
-    for (dialog, captions) in
-        [("envelopes", &["Delivery address", "Return address", "Envelope size"][..]), ("dropCap", &["Position", "Lines to drop"][..])]
-    {
+    for (dialog, captions) in [
+        ("envelopes", &["Delivery address", "Return address", "Envelope size"][..]),
+        ("dropCap", &["Position", "Lines to drop"][..]),
+        ("mergeRecords", &["To:"][..]),
+        ("printRecords", &["To:"][..]),
+    ] {
         let mut h = app_harness(app_with("Lanterns"));
         h.state_mut().run("ui.dialog", json!({"name": dialog})).unwrap();
         h.run_steps(6);

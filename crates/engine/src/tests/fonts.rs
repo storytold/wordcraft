@@ -6,6 +6,37 @@ use wordcraft_doc::Pos;
 use crate::Session;
 use crate::cmd::insert::base64_encode;
 
+#[test]
+fn format_state_reports_the_east_asian_theme_face_and_per_run_fallbacks() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::ThemeFont;
+    use wordcraft_doc::{Document, Path, StoryRef};
+
+    let first = "漢".len();
+    let second = "漢字".len();
+    let mut doc = Document::from_text("漢字文");
+    let defaults = &mut Arc::make_mut(&mut doc.styles).default_chr;
+    defaults.font = Some("Example Latin".into());
+    defaults.font_ea = Some("Times New Roman".into());
+    let para = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    para.format(0, second, &|props| props.font_ea_theme = Some(ThemeFont::MinorEastAsia)).unwrap();
+    para.format(first, second, &|props| props.font = Some("Other Latin".into())).unwrap();
+    let mut fallback = Session::new(doc.clone());
+    for (start, end, family) in [(0, first, "Example Latin"), (first, second, "Other Latin")] {
+        fallback.run("select.range", &json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, end)})).unwrap();
+        assert_eq!(fallback.run("format.state", &json!({})).unwrap()["fontEastAsia"], family);
+    }
+    fallback.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, second)})).unwrap();
+    assert!(fallback.run("format.state", &json!({})).unwrap()["fontEastAsia"].is_null(), "the unresolved slot uses each run's own font");
+
+    doc.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(b"minor\tface\tea\tExample CJK Face\n".to_vec()));
+    let mut s = Session::new(doc);
+    s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, second)})).unwrap();
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["fontEastAsia"], "Example CJK Face");
+    s.run("select.all", &json!({})).unwrap();
+    assert!(s.run("format.state", &json!({})).unwrap()["fontEastAsia"].is_null(), "the theme face and named face differ");
+}
+
 /// The bundled face `file` of family `original` renamed `family` (as long as `original`), so it
 /// is a font the database doesn't have.
 fn renamed(file: &str, original: &str, family: &str) -> Vec<u8> {
