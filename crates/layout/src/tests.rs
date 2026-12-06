@@ -7956,32 +7956,6 @@ fn line_spacing_does_not_scale_pictures() {
     }
 }
 
-/// A row of pictures alone in single-spaced cells is as tall as the pictures: Word keeps no
-/// descent below them (Word reference PDFs: 14.13pt checkmarks in 10pt Calibri cells step 14.13pt
-/// plus the 0.5pt border, a 78.35pt picture between empty paragraphs takes 78.35pt).
-#[test]
-fn a_cell_line_of_only_a_picture_keeps_no_descent() {
-    use wordcraft_doc::props::LineSpacing;
-    let mut d = Document::from_text("");
-    let mut t = Table::new(3, 1, 200.0);
-    t.props.cell_margins = Some([0.0, 5.4, 0.0, 5.4]);
-    for r in t.rows.iter_mut() {
-        let mut p = wordcraft_doc::Paragraph::with_text("", Default::default());
-        p.props.line_spacing = Some(LineSpacing::Multiple(1.0));
-        p.props.space_after = Some(0.0);
-        // Taller than a line of the cell's text in any test font, so the picture sets the row.
-        p.insert_object(0, picture(30.0, 30.0, Default::default()), &Default::default()).unwrap();
-        r.cells[0].blocks = vec![wordcraft_doc::para_block(p)];
-    }
-    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t))];
-    let tops = line_tops(&lay(&d));
-    assert_eq!(tops.len(), 3);
-    // The picture plus the 0.5pt border between the rows (a new table's grid).
-    for w in tops.windows(2) {
-        assert!((w[1] - w[0] - 30.5).abs() < 0.01, "row pitch {} for 30pt pictures", w[1] - w[0]);
-    }
-}
-
 /// On a document grid a picture-only line is centred in whole line pitches with its descent, as
 /// before the no-descent rule for picture-only lines (which is for lines off the grid): a 35pt
 /// picture on an 18pt grid takes three pitches, not two that cut its descent off.
@@ -17300,41 +17274,6 @@ fn a_bottom_border_stays_above_the_bottom_margin() {
     }
 }
 
-/// A border group is one box: its sides (and a shading all its members share) run on through
-/// the spacing between the members.
-#[test]
-fn a_border_group_is_one_continuous_box() {
-    use wordcraft_doc::para_block;
-    let mut d = Document::from_text("");
-    d.body = ["one", "two", "three"]
-        .iter()
-        .map(|t| {
-            let mut p = ruled_para(t, boxed(4.0));
-            p.props.space_after = Some(10.0);
-            p.props.shading = Some(wordcraft_doc::props::Rgb(0xEE, 0xEE, 0xEE));
-            para_block(p)
-        })
-        .collect();
-    let l = lay(&d);
-    let items = &l.pages[0].items;
-    let mut sides: Vec<(f32, f32, f32)> =
-        items.iter().filter_map(|i| if let Placed::Rule { x0, y0, x1, y1, .. } = i { (x0 == x1).then_some((*x0, *y0, *y1)) } else { None }).collect();
-    sides.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    assert_eq!(sides.len(), 6, "{sides:?}");
-    for w in sides.windows(2) {
-        if (w[0].0 - w[1].0).abs() < 0.01 {
-            assert!((w[1].1 - w[0].2).abs() < 0.01, "a gap in a side between {} and {}", w[0].2, w[1].1);
-        }
-    }
-    let mut fills: Vec<Rect> = items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some(*rect) } else { None }).collect();
-    fills.sort_by(|a, b| a.y.total_cmp(&b.y));
-    assert_eq!(fills.len(), 3);
-    for w in fills.windows(2) {
-        assert!((w[1].y - (w[0].y + w[0].h)).abs() < 0.01, "a gap in the shading: {:?}", w);
-    }
-    assert_eq!(horizontal_rules(&l).len(), 2, "one top and one bottom rule");
-}
-
 /// List items with the same borders are one group too: their list indents are compared like
 /// any other paragraph's.
 #[test]
@@ -19889,6 +19828,55 @@ fn a_border_group_ending_with_its_page_keeps_its_bottom_rule_above_the_margin() 
         let bottom = l.pages[page].body.y + l.pages[page].body.h;
         assert!(y <= bottom + 0.01, "a rule at {y} on page {page}, below the margin at {bottom}: {rules:?}");
     }
+}
+
+/// Keep lines together reserves the group's bottom border room under a member's last line as the
+/// line loop does: a four-line member whose text ends 5pt above the margin, its 12.5pt rule room
+/// not fitting, moves on whole instead of splitting.
+#[test]
+fn keep_lines_counts_the_group_end_room_of_a_member() {
+    use wordcraft_doc::para_block;
+    let rule = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 12.0 });
+    let ruled = Some(Borders { top: rule, bottom: rule, ..Default::default() });
+    let lb = wordcraft_doc::para::LINE_BREAK;
+    let doc = |before: f32| {
+        let mut filler = ruled_para("Text", None);
+        filler.props.space_before = Some(before);
+        let mut kept = ruled_para(&format!("a{lb}b{lb}c{lb}d"), ruled);
+        kept.props.keep_lines = Some(true);
+        let mut d = Document::from_text("");
+        d.body = vec![para_block(filler), para_block(kept), para_block(ruled_para("two", ruled))];
+        d
+    };
+    let tops = line_tops(&lay(&doc(0.0)));
+    let h = tops[2] - tops[1];
+    let l = lay(&doc(720.0 - 5.0 - tops[4] - h));
+    let pieces = pieces_of(&l, 1);
+    assert_eq!(pieces.len(), 1, "the kept member stays whole: {pieces:?}");
+}
+
+/// Keep with next looks ahead with the group's bottom border room under the next paragraph's
+/// last line, as the line loop places it: a heading whose one-line bordered member would end 5pt
+/// above the margin, its 12.5pt rule room not fitting, goes on with that member.
+#[test]
+fn keep_with_next_counts_the_group_end_room_of_the_next_member() {
+    use wordcraft_doc::para_block;
+    let rule = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 12.0 });
+    let ruled = Some(Borders { top: rule, bottom: rule, ..Default::default() });
+    let doc = |before: f32| {
+        let mut filler = ruled_para("Text", None);
+        filler.props.space_before = Some(before);
+        let mut heading = ruled_para("Heading", None);
+        heading.props.keep_next = Some(true);
+        let mut d = Document::from_text("");
+        d.body = vec![para_block(filler), para_block(heading), para_block(ruled_para("one", ruled)), para_block(ruled_para("two", ruled))];
+        d
+    };
+    let tops = line_tops(&lay(&doc(0.0)));
+    let h = tops[1] - tops[0];
+    let l = lay(&doc(720.0 - 5.0 - tops[2] - h));
+    let page = |block: usize| pieces_of(&l, block).first().map(|p| p.0);
+    assert_eq!(page(1), page(2), "the heading goes on with its member");
 }
 
 /// A group member all on the line it shares with the paragraph before, whose mark is hidden

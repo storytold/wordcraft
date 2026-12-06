@@ -5,7 +5,7 @@ use super::floats::{
     AnchoredFloat, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, WrapArea, anchor_floats, body_wraps, continued_exclusions, drawn_size,
     fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
 };
-use super::notes::{DECOR_STORY, NoteBox, footnote_before, line_hang, para_notes};
+use super::notes::{DECOR_STORY, NoteBox, footnote_before, para_notes};
 use super::page::{PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
@@ -322,9 +322,6 @@ struct Rooms {
     lone: Edges,
     /// The edges it starts with where it is now (`group` or `lone`).
     head: Edges,
-    /// The room below its last line should its group end there, with the page or column
-    /// ([`group_end`]): its own bottom border's, as a paragraph on its own takes.
-    end: f32,
 }
 
 impl Rooms {
@@ -333,15 +330,14 @@ impl Rooms {
         let below = joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None);
         let (group, lone) = (Edges::grouped(pl, above, below).sharing(pl), Edges::grouped(pl, false, below).sharing(pl));
         let head = if above && pb.para_end.is_some_and(|(page, col, _)| (page, col) == (pb.pages.len(), pb.col)) { group } else { lone };
-        Rooms { above, below, group, lone, head, end: Edges::grouped(pl, false, false).sharing(pl).bottom }
+        Rooms { above, below, group, lone, head }
     }
 
     /// Its edges for `pl` laid out again (moved on from a line it shared, `unjoin`), starting in
     /// its group or on its own as before.
     fn relaid(self, pl: &ParaLayout) -> Self {
         let (group, lone) = (Edges::grouped(pl, self.above, self.below).sharing(pl), Edges::grouped(pl, false, self.below).sharing(pl));
-        let end = Edges::grouped(pl, false, false).sharing(pl).bottom;
-        Rooms { group, lone, head: if self.head.joined[0] { group } else { lone }, end, ..self }
+        Rooms { group, lone, head: if self.head.joined[0] { group } else { lone }, ..self }
     }
 
     /// The room below its last line.
@@ -589,11 +585,13 @@ impl<'a> Flow<'a> {
             });
         let height = self.pl.height + rooms.head.top + if break_mark { 0.0 } else { rooms.bottom() };
         // It fits by itself where its last line does, that line's leading past its text in the bottom
-        // margin (Word moves a kept double-spaced caption whose text ends above the margin).
+        // margin (Word moves a kept double-spaced caption whose text ends above the margin), and with
+        // its group's bottom border room as the line loop takes it (`end_room`).
         let noted = self.pl.lines.last().is_some_and(|l| footnote_before(ctx.doc, &para_notes(ctx.doc, self.p, &self.pl), l.c1));
         let room = if pb.notes.is_empty() && !noted { pb.hang_room() } else { 0.0 };
-        let hang = line_hang(&self.pl, self.n().saturating_sub(1), false, room);
-        if !(rp.keep_lines || pb.y + height - hang <= pb.bottom + 0.01) {
+        let hang = line_hang(&self.pl, self.n().saturating_sub(1), room);
+        let alone = self.pl.height + rooms.head.top + (if break_mark { 0.0 } else { end_room(&self.pl) }) - hang;
+        if !(rp.keep_lines || pb.y + alone <= pb.bottom + 0.01) {
             return before;
         }
         // A paragraph closing a section that the next one starts on a new page keeps with
@@ -603,11 +601,12 @@ impl<'a> Flow<'a> {
         // above a table); the document's last paragraph keeps with nothing, its last line hanging
         // as any other's.
         let need = if rp.keep_next && !closes_page && ctx.doc.body.get(self.block + 1).is_some() {
-            height
+            (height
                 + gap_after(ctx, self.block, rp, self.label.is_some())
-                + next_first_line(ctx, self.block, self.laid_width, room, 0, pb.next_starts_page, &mut ctx.counters.clone())
+                + next_first_line(ctx, self.block, self.laid_width, room, 0, pb.next_starts_page, &mut ctx.counters.clone()))
+            .max(alone)
         } else {
-            height - hang
+            alone
         };
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
@@ -721,7 +720,7 @@ impl<'a> Flow<'a> {
             };
             // The line fits when its text does: the extra leading of multiple spacing may hang
             // into the bottom margin (Word; see `line_hang`).
-            let hang = line_hang(pl, fit.l1, !free, pb.hang_room());
+            let hang = line_hang(pl, fit.l1, if free { pb.hang_room() } else { 0.0 });
             let over = bottom + tail - hang > limit + 0.01;
             let split = bottom > limit + 0.01 && notes_split(pb, (&fit.notes, &line_notes), bottom);
             if over && fit.l1 > l0 && !split {
@@ -1102,6 +1101,32 @@ fn notes_limit(pb: &PageBuilder, new_notes: &[NoteBox], line_notes: &[NoteBox]) 
     pb.bottom - height(new_notes) - if pb.notes.is_empty() && !new_notes.is_empty() { pb.seps.sep_h(false) } else { 0.0 } - extra
 }
 
+/// How far line `k` of `pl` may hang its leading below the body (`room`: as far as the page
+/// lets it, see [`PageBuilder::hang_room`]; none with notes on the page or a footnote on the
+/// line, which need the whole line): the line fits when its text does (Word). Only multiple
+/// spacing above single leaves leading below the text ([`para::Line::leading`]); none under
+/// shading or side borders, which run down the line's whole box, nor on a last line with a
+/// bottom border, which has to be on the page (also when it closes its group at the page end).
+fn line_hang(pl: &ParaLayout, k: usize, room: f32) -> f32 {
+    let Some(l) = pl.lines.get(k) else { return 0.0 };
+    let multiple = matches!(pl.rp.line_spacing, wordcraft_doc::props::LineSpacing::Multiple(m) if m > 1.0);
+    let b = pl.rp.borders.unwrap_or_default();
+    let shown = |e: Option<wordcraft_doc::props::Border>| e.is_some_and(|e| e.is_visible());
+    if !multiple || pl.rp.shading.is_some() || shown(b.left) || shown(b.right) || (k + 1 >= pl.lines.len() && shown(b.bottom)) {
+        return 0.0;
+    }
+    l.leading.min(room).max(0.0)
+}
+
+/// The room below a paragraph's last line should its border group end there with the page or
+/// column ([`group_end`]): its own bottom border's, as a paragraph on its own takes. The line loop
+/// and the keep look-aheads reserve it for every member. shortcut: a bottom border room larger
+/// than the next member's first line needs (a large `w:space`) moves a last line on where the
+/// group could go on; not measured in Word, check it there if documents show it.
+fn end_room(pl: &ParaLayout) -> f32 {
+    Edges::own(pl, 0, pl.lines.len()).sharing(pl).bottom
+}
+
 /// Notes too long for the rest of the page continue on the next one: the line still fits if the
 /// notes before its last one, and that one's first line, fit below it. The notes then take the
 /// rest of the page.
@@ -1221,9 +1246,7 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         let Some(first) = f.pl.lines.get(f.l0) else { break };
         let lead = if f.l0 == 0 { first.top.max(0.0) + rooms.head.top } else { 0.0 };
         let notes = para_notes(ctx.doc, p, &f.pl);
-        // A member's last line takes the room of its group's bottom border along, as if the group
-        // ended with the page there: where that room doesn't fit, no next member's line would.
-        let mut fit = f.fit_lines(ctx, pb, &notes, (lead, rooms.end));
+        let mut fit = f.fit_lines(ctx, pb, &notes, (lead, end_room(&f.pl)));
         let (end, widowed) = f.settled_end(ctx, pb, &fit);
         let settled = end;
         fit.l1 = end;
@@ -1471,22 +1494,20 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, hang_room: f32, dept
             if pl.rp.keep_next && depth < 8 && !(new_page && p.section.is_some()) && ctx.doc.body.get(block + 2).is_some() {
                 // Its footnotes go on the page with it: nothing after them hangs there.
                 let room = if footnote_before(ctx.doc, &notes, usize::MAX) { 0.0 } else { hang_room };
-                space_before
-                    + top
-                    + pl.height
-                    + bottom
-                    + gap_after(ctx, block + 1, &pl.rp, listed)
-                    + next_first_line(ctx, block + 1, width, room, depth + 1, new_page, counters)
+                let after = gap_after(ctx, block + 1, &pl.rp, listed);
+                let on = bottom + after + next_first_line(ctx, block + 1, width, room, depth + 1, new_page, counters);
+                // Its last line takes its group's bottom border room along, as in the line loop.
+                space_before + top + pl.height + on.max(end_room(&pl))
             } else {
                 // The room this one needs to start on the page with the kept paragraph before
                 // it (#966). The last line it needs there has to fit with its text only (the
                 // leading below may hang into the bottom margin as the line loop lets it, see
-                // `line_hang`), and with the bottom border's room when that line ends the
-                // paragraph.
-                let doc = ctx.doc;
+                // `line_hang`), and with its group's bottom border room when that line ends the
+                // paragraph (`end_room`).
+                let (doc, end) = (ctx.doc, end_room(&pl));
                 let fit = |h: f32, k: usize| match pl.lines.get(k) {
-                    Some(_) if k + 1 >= pl.lines.len() && bottom > 0.0 => h + bottom,
-                    Some(l) => h - line_hang(&pl, k, footnote_before(doc, &notes, l.c1), hang_room),
+                    Some(_) if k + 1 >= pl.lines.len() && end > 0.0 => h + end,
+                    Some(l) => h - line_hang(&pl, k, if footnote_before(doc, &notes, l.c1) { 0.0 } else { hang_room }),
                     None => h,
                 };
                 let to = |k: usize| match (pl.lines.first(), pl.lines.get(k)) {

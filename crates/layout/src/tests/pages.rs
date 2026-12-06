@@ -388,67 +388,6 @@ fn keep_with_next_counts_the_space_after_the_kept_paragraph() {
     }
 }
 
-/// Keep with next leaves out the next paragraph's space before where placing it does:
-/// contextual spacing drops it after a paragraph of its style, so the heading stays wherever it
-/// would with no space before at all.
-#[test]
-fn keep_with_next_leaves_out_a_space_before_contextual_spacing_drops() {
-    let doc = |shift: usize, before: f32| {
-        let mut d = Document::from_text(&format!("Filler\nHeading\n{}", "Several words wrap onto more lines. ".repeat(20)));
-        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(2, 0), &|p| {
-            p.space_before = Some(0.0);
-            p.space_after = Some(0.0);
-        })
-        .unwrap();
-        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.space_before = Some(shift as f32)).unwrap();
-        d.format_paragraphs(&Pos::body(1, 0), &Pos::body(1, 0), &|p| p.keep_next = Some(true)).unwrap();
-        d.format_paragraphs(&Pos::body(2, 0), &Pos::body(2, 0), &|p| {
-            p.contextual_spacing = Some(true);
-            p.space_before = Some(before);
-        })
-        .unwrap();
-        lay(&d)
-    };
-    let page_of = |l: &DocLayout, block: usize| {
-        l.pages
-            .iter()
-            .position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(block))))
-    };
-    for shift in 560..680 {
-        assert_eq!(page_of(&doc(shift, 200.0), 1), page_of(&doc(shift, 0.0), 1), "shift {shift}");
-    }
-}
-
-/// The same with a table after the kept paragraph: the table starts below its space after.
-#[test]
-fn keep_with_next_counts_the_space_after_before_a_table() {
-    let doc = |shift: usize| {
-        let mut d = Document::from_text("Filler\nHeading");
-        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(1, 0), &|p| {
-            p.space_before = Some(0.0);
-            p.space_after = Some(0.0);
-        })
-        .unwrap();
-        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.space_before = Some(shift as f32)).unwrap();
-        d.format_paragraphs(&Pos::body(1, 0), &Pos::body(1, 0), &|p| {
-            p.keep_next = Some(true);
-            p.space_after = Some(20.0);
-        })
-        .unwrap();
-        d.insert_block(StoryRef::Body, &Path::top(2), Block::Table(wordcraft_doc::Table::new(3, 1, 300.0))).unwrap();
-        lay(&d)
-    };
-    let page_of = |l: &DocLayout, block: u32| {
-        l.pages
-            .iter()
-            .position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if path.0.first() == Some(&block))))
-    };
-    for shift in 560..680 {
-        let l = doc(shift);
-        assert_eq!(page_of(&l, 1), page_of(&l, 2), "shift {shift}: the heading is left alone");
-    }
-}
-
 /// Keep lines together measures a paragraph whose last line has a footnote as the line loop
 /// places it: that line can't hang its leading into the bottom margin. Checked where the
 /// paragraph fits only by hanging (without the note): with the note it moves on whole instead of

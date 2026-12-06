@@ -731,8 +731,6 @@ pub(crate) struct Edges {
     pub(crate) top: f32,
     pub(crate) bottom: f32,
     pub(crate) up: f32,
-    /// The top edge is the group's between border (ISO 29500 §17.3.1.5), not the top border.
-    pub(crate) between: bool,
     pub(crate) joined: [bool; 2],
 }
 
@@ -743,7 +741,8 @@ impl Edges {
         Edges {
             top: if l0 == 0 { border_room(b.top) } else { 0.0 },
             bottom: if l1 >= pl.lines.len() { border_room(b.bottom) } else { 0.0 },
-            ..Edges::default()
+            up: 0.0,
+            joined: [false; 2],
         }
     }
     /// A whole paragraph in its border group: joined to the paragraph `above` it, the between
@@ -753,7 +752,6 @@ impl Edges {
         let mut e = Edges::own(pl, 0, pl.lines.len());
         if above {
             e.top = border_room(pl.rp.borders.and_then(|b| b.between));
-            e.between = true;
         }
         if below {
             e.bottom = 0.0;
@@ -1014,13 +1012,16 @@ pub(crate) fn push_para(
             space + width / 2.0
         };
         let shown = |t: Option<Border>, room: f32| t.filter(|t| room > 0.0 && t.is_visible());
-        let tb = shown(if e.between { None } else { b.top }, e.top);
+        // Joined to the paragraph above, the top edge is the group's between border (ISO 29500
+        // §17.3.1.5), not the top border.
+        let between = e.joined[0];
+        let tb = shown(if between { None } else { b.top }, e.top);
         let bb = shown(b.bottom, e.bottom);
         let ty = tb.map_or(top, |t| y_own - beyond(&t));
         let by = bb.map_or(bottom, |t| y + h + beyond(&t));
         // Open at the top where it goes on over the shared line.
         box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], [e.joined[0] || shared, e.joined[1]]);
-        if let Some(t) = shown(b.between.filter(|_| e.between), e.top) {
+        if let Some(t) = shown(b.between.filter(|_| between), e.top) {
             items.push(cross_rule(t, y_own - beyond(&t), (cl, cr), [b.left, b.right]));
         }
     }
