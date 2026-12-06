@@ -1,6 +1,9 @@
 use super::{Host, Value, WordApp, json};
-use craft_wingman::Suggestions;
-use std::{fs::File, io::Read, path::Path};
+use craft_wingman::{
+    Suggestions,
+    attachments::{Slot, read_selected},
+};
+use std::path::Path;
 use wordcraft_doc::{Pos, StoryRef};
 #[derive(Default)]
 pub(crate) struct Writing {
@@ -8,36 +11,28 @@ pub(crate) struct Writing {
     job: Option<Suggestions>,
     options: Vec<String>,
     note: String,
-    picture: Option<(u64, String, Vec<u8>)>,
-    revision: u64,
+    picture: Slot<u64, (String, Vec<u8>)>,
 }
 const MAX: u64 = 16 * 1024 * 1024;
 
 impl WordApp {
     pub(super) fn picture_token(&self) -> u64 {
-        self.writing.revision
+        self.writing.picture.revision()
     }
     pub(super) fn image_info(&self) -> Value {
-        self.writing
-            .picture
-            .as_ref()
-            .filter(|p| p.0 == self.session.document_id())
-            .map(|(_, name, bytes)| json!({"name":name,"bytes":bytes.len()}))
-            .unwrap_or(Value::Null)
+        self.writing.picture.get(self.session.document_id()).map(|(name, bytes)| json!({"name":name,"bytes":bytes.len()})).unwrap_or(Value::Null)
     }
     pub(super) fn attachment_row(&mut self, ui: &mut egui::Ui) {
-        if self.writing.picture.as_ref().is_some_and(|p| p.0 != self.session.document_id()) {
-            self.writing.picture = None;
-        }
+        let uid = self.session.document_id();
+        self.writing.picture.follow(uid);
         ui.horizontal_wrapped(|ui| {
             if ui.button(tl!("Attach picture…").to_string()).clicked() {
                 self.pick_wingman_picture();
             }
-            if let Some((_, name, _)) = &self.writing.picture {
+            if let Some((name, _)) = self.writing.picture.get(uid) {
                 ui.label(name);
                 if ui.button(tl!("Remove attachment").to_string()).clicked() {
-                    self.writing.picture = None;
-                    self.writing.revision = self.writing.revision.wrapping_add(1);
+                    self.writing.picture.remove();
                 }
             }
         });
@@ -54,22 +49,15 @@ impl WordApp {
             return Err("Picture exceeds 32 megapixels.".into());
         }
         let name = Path::new(name).file_name().unwrap_or_default().to_string_lossy().into_owned();
-        self.writing.picture = Some((uid, name, bytes));
-        self.writing.revision = self.writing.revision.wrapping_add(1);
+        self.writing.picture.replace(uid, (name, bytes));
         Ok(self.image_info())
     }
     pub(crate) fn store_word_image_path(&mut self, uid: u64, path: &str) -> Result<Value, String> {
-        let f = File::open(path).map_err(|e| e.to_string())?;
-        if !f.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err("Choose a regular file.".into());
-        }
-        let mut bytes = Vec::new();
-        f.take(MAX + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        let bytes = read_selected(Path::new(path), MAX, "Choose a regular file.", "Choose an image of at most 16 MiB.")?;
         self.store_word_image(uid, path, bytes)
     }
     pub(super) fn use_word_picture(&mut self, args: &Value) -> Result<Value, String> {
-        let (_, _, bytes) =
-            self.writing.picture.as_ref().filter(|p| p.0 == self.session.document_id()).ok_or("Attach a picture to this document first.")?;
+        let (_, bytes) = self.writing.picture.get(self.session.document_id()).ok_or("Attach a picture to this document first.")?;
         let id = match args["use"].as_str() {
             Some("insert") => "insert.picture",
             Some("replace") => "picture.change",
