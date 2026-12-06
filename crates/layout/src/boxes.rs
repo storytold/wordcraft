@@ -1,7 +1,7 @@
 use super::ctx::{Ctx, Joining, page_anchored};
 use super::floats::{
-    AnchoredFloat, AreaKind, ObjFrame, ObjectPlacement, WrapArea, align_in, float_rect, floating, left_out_objects, place_objects, rel_exclusions,
-    wrap_area,
+    AnchoredFloat, AreaKind, ObjFrame, ObjectPlacement, WrapArea, align_in, drawn_size, float_rect, floating, left_out_objects, place_objects,
+    rel_exclusions, wrap_area,
 };
 use super::flow::again;
 use super::page::{PageFrame, margin_y};
@@ -333,13 +333,18 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     if left_out(oi) {
                         continue;
                     }
-                    let h = ctx.float_height(o, w, h);
-                    if let Some(pin) = ctx.pin.as_ref().filter(|pin| in_cell && pin.story == story && float.outside_cell && page_anchored(float)) {
-                        let page =
-                            PageFrame { sect: &pin.sect, margin_area: pin.margin_area, origin: (0.0, 0.0), number: pin.number, mirror: pin.mirror };
+                    let pin = ctx
+                        .pin
+                        .as_ref()
+                        .filter(|pin| in_cell && pin.story == story && float.outside_cell && page_anchored(float))
+                        .map(|pin| (pin.sect.clone(), pin.margin_area, pin.number, pin.mirror));
+                    if let Some((sect, margin_area, number, mirror)) = pin {
+                        let page = PageFrame { sect: &sect, margin_area, origin: (0.0, 0.0), number, mirror };
+                        let (w, h) = drawn_size(ctx, Some(&page), o, w, h, float);
                         pinned.insert(oi, float_rect(Some(page), (0.0, width), para_top, w, h, float));
                         continue;
                     }
+                    let (w, h) = drawn_size(ctx, frame.as_ref(), o, w, h, float);
                     // Only paragraph-relative placement excludes space-before. Line anchors
                     // and frameless page/margin fallbacks retain the text-top origin.
                     let float_y = if float.v_rel == Anchor::Paragraph { para_top } else { y };

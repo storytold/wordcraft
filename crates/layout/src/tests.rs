@@ -7583,6 +7583,8 @@ fn a_floats_relative_size_is_a_share_of_the_page_or_a_margin() {
         (true, rel(SizeFrom::InsideMargin, 100_000), rel(SizeFrom::InsideMargin, 100_000), (90.0, 80.0)),
         (true, rel(SizeFrom::OutsideMargin, 100_000), rel(SizeFrom::TopMargin, 100_000), (54.0, 60.0)),
         (false, rel(SizeFrom::Page, 0), rel(SizeFrom::Page, 0), (50.0, 50.0)),
+        // Past the 4000 pt an object's own size stops at (Word for Windows: 600 % of a margin's height is 4185 pt).
+        (false, None, rel(SizeFrom::Page, 600_000), (50.0, s.page_h * 6.0)),
     ] {
         let resized = {
             // A size set outright replaces the share of the side it changes.
@@ -14140,7 +14142,15 @@ fn footer_page_total_needs_one_body_pass() {
     d.last_section.footers.default = Some(id);
     let first = |d: &Document| {
         let totals = Totals::first_guess(d.sections().len());
-        layout_pass(d, &mut LayoutCache::new(), &LayoutOptions::default(), (&HashMap::new(), None), &totals, true, (&EarlyFloats::new(), true))
+        layout_pass(
+            d,
+            &mut LayoutCache::new(),
+            &LayoutOptions::default(),
+            (&HashMap::new(), None, &Default::default()),
+            &totals,
+            true,
+            (&EarlyFloats::new(), true),
+        )
     };
     assert!(matches!(first(&d), Pass::Done(l) if l.pages.len() == 3), "the footer's total asked for another pass");
     // The same field in the body is only known once every page is laid out.
@@ -18317,7 +18327,7 @@ fn last_rewrap_pass_keeps_early_floats_clear_of_text() {
             &d,
             &mut LayoutCache::new(),
             &LayoutOptions::default(),
-            (&HashMap::new(), None),
+            (&HashMap::new(), None, &Default::default()),
             &totals,
             false,
             (&EarlyFloats::new(), false),
