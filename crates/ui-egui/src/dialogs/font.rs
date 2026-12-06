@@ -267,10 +267,30 @@ impl FontForm {
                 }
             }
         }
+        let was_open = self.notes_for.is_some();
+        let prev_font = self.shown_as.clone();
+        let prev_ea = self.shown_as_ea.clone();
         let stored_font = self.box_stored(0, self.font.trim());
         let stored_ea = self.box_stored(1, self.font_ea.trim());
-        self.shown_as = app.font_dialog_warning(&stored_font);
-        self.shown_as_ea = app.east_asian_font_box_warning(&stored_ea, &stored_font);
+        let next_font = app.font_dialog_warning(&stored_font);
+        let next_ea = app.east_asian_font_box_warning(&stored_ea, &stored_font);
+        if was_open {
+            let words = app.host.words().set::<craft::font_manager::missing::MissingFontsWords>();
+            let mut notes = Vec::new();
+            for (family, prev, next) in [(self.font_ea.trim(), &prev_ea, &next_ea), (self.font.trim(), &prev_font, &next_font)] {
+                if next != prev
+                    && let Some(face) = next
+                {
+                    // The note the font box shows: the missing-font sentence, then the advice for its Add Font… row.
+                    notes.push(format!("{} {}", words.shown_as.fill(&[("family", family), ("face", face)]), words.add_font.as_str()));
+                }
+            }
+            if !notes.is_empty() {
+                crate::announce::say(app, notes.join(" "));
+            }
+        }
+        self.shown_as = next_font;
+        self.shown_as_ea = next_ea;
         self.notes_for = Some((self.font.clone(), self.font_ea.clone(), font_gen));
     }
 
