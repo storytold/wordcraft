@@ -432,6 +432,7 @@ impl Document {
         }
         let Some(Block::Para(p)) = self.body.get_mut(block).map(Arc::make_mut) else { return false };
         let Some(before) = p.section.take() else { return false };
+        p.touch();
         self.section_mut(block).absorb(&before);
         true
     }

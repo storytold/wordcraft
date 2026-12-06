@@ -21781,3 +21781,27 @@ fn a_page_anchored_frames_front_object_is_drawn_over_later_text() {
     let body = items.iter().position(|it| matches!(it, Placed::Lines { path, .. } if *path == Path::top(1))).unwrap();
     assert!(shape > body, "the shape ({shape}) comes after the body text ({body})");
 }
+
+/// #9791: removing a section break from an empty shaded paragraph must invalidate its cached
+/// layout and bump its revision so its shading is drawn on the next pass.
+#[test]
+fn removing_section_break_invalidates_cached_empty_para_layout() {
+    crate::test_fonts();
+    let mut d = Document::new();
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.shading = Some(wordcraft_doc::props::Rgb(220, 230, 240));
+    p.section = Some(Box::default());
+    let rev_before = p.rev;
+
+    let mut c = LayoutCache::new();
+    let before = layout(&d, &mut c, &LayoutOptions::default());
+    let fill_count = |l: &DocLayout| l.pages[0].items.iter().filter(|it| matches!(it, Placed::Fill { .. })).count();
+    assert_eq!(fill_count(&before), 0, "empty section-ending paragraph hides its shading");
+    let misses = c.misses;
+
+    assert!(d.remove_section_break(0));
+    assert_ne!(d.para(StoryRef::Body, &Path::top(0)).unwrap().rev, rev_before, "remove_section_break bumps rev");
+    let after = layout(&d, &mut c, &LayoutOptions::default());
+    assert!(c.misses > misses, "removing the section break must miss the layout cache");
+    assert_eq!(fill_count(&after), 1, "shading appears once the section break is removed");
+}

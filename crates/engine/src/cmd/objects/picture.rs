@@ -70,9 +70,10 @@ pub fn cropped_original_size(s: &Session, o: &InlineObject) -> Option<(f32, f32)
     Some((orig.w * part(crop[0], crop[2]), orig.h * part(crop[1], crop[3])))
 }
 
-fn planned_size(s: &Session, o: &InlineObject, v: &Value) -> Result<(f32, f32), CmdError> {
+fn planned_size(s: &mut Session, pos: &Pos, o: &InlineObject, v: &Value) -> Result<(f32, f32), CmdError> {
     let lock = p::bool(v, "lockAspect").unwrap_or(true);
-    let (w0, h0) = obj_size(o);
+    let has_share = o.frame().is_some_and(|(_, _, f)| f.rel_w.is_some() || f.rel_h.is_some());
+    let (w0, h0) = if has_share { s.layout().object(pos, s.page_hint).map_or_else(|| obj_size(o), |r| (r.rect.w, r.rect.h)) } else { obj_size(o) };
     let (mut w, mut h) = (w0, h0);
     let scale = p::f32(v, "scale");
     let original = p::bool(v, "original").unwrap_or(false);
@@ -128,15 +129,35 @@ fn size_matching(s: &mut Session, v: &Value, pred: impl Fn(&InlineObject) -> boo
     if targets.is_empty() {
         return Err(CmdError::Disabled(empty_msg.into()));
     }
-    let planned: Vec<(Pos, f32, f32)> =
-        targets.into_iter().map(|(pos, o)| planned_size(s, &o, v).map(|(w, h)| (pos, w, h))).collect::<Result<Vec<_>, _>>()?;
+    let mut planned = Vec::with_capacity(targets.len());
+    for (pos, o) in targets {
+        let (w, h) = planned_size(s, &pos, &o, v)?;
+        planned.push((pos, w, h));
+    }
+    let lock = p::bool(v, "lockAspect").unwrap_or(true);
+    let (has_w, has_h) = (p::f32(v, "width").is_some(), p::f32(v, "height").is_some());
+    let both = p::bool(v, "original").unwrap_or(false) || p::f32(v, "scale").is_some() || (lock && (has_w || has_h));
+    let (clear_w, clear_h) = (both || has_w, both || has_h);
     // Any drawing: a group's members scale with its frame (its child space is kept); a chart or
     // SmartArt graphic lays itself out again at the new size.
     let theme = s.doc.settings.theme_colors.clone();
     let mut last = Value::Null;
     for (pos, w, h) in &planned {
         let o = edit_obj(s, pos, |o| {
+            let saved = o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h));
             o.set_size(*w, *h);
+            if let Some(f) = o.float_mut() {
+                if clear_w {
+                    f.rel_w = None;
+                } else if let Some((rw, _)) = saved {
+                    f.rel_w = rw;
+                }
+                if clear_h {
+                    f.rel_h = None;
+                } else if let Some((_, rh)) = saved {
+                    f.rel_h = rh;
+                }
+            }
             crate::cmd::chart::redraw(o, &theme);
             crate::cmd::smart_art::redraw(o, &theme);
         })?;
