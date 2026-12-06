@@ -121,8 +121,29 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let rect = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height, &float);
     let path = [block as u32];
+    // Its pictures, shapes and text boxes go with it, in line with its text or floating from the
+    // frame (a letterhead's logo in a frame, say, #8530).
+    let at = ObjFrame { page: Some(page), col: (rect.x, width), para_y: rect.y, table_chr: None, pinned: None, late: None };
+    let (behind, front) = place_objects(
+        ctx,
+        &ObjectPlacement {
+            story: StoryRef::Body,
+            path: &path,
+            p,
+            pl: &pl,
+            lines: (0, pl.lines.len()),
+            origin: (rect.x, rect.y),
+            at: &at,
+            floats: &HashMap::new(),
+            depth: 0,
+        },
+    );
     if let Some(page) = pb.page() {
+        for (i, it) in behind.into_iter().enumerate() {
+            page.items.insert(i.min(page.items.len()), it);
+        }
         push_para(&mut page.items, (StoryRef::Body, &path), &pl, (0, pl.lines.len()), (rect.x, rect.y), width, Edges::own(&pl, 0, pl.lines.len()));
+        page.items.extend(front);
     }
     // The body text after the frame wraps around it as its wrap mode says.
     if let Some(area) = wrap_area(rect, &float, None) {
