@@ -779,7 +779,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
 }
 
 fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Option<Vec<u8>> {
-    if bytes.len() as u64 > pkg_limits.max_part {
+    if bytes.len() as u64 > MAX_PART {
         return None;
     }
     let utf8 = craft_xml::to_utf8(bytes);
@@ -828,8 +828,10 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
                 let mut w = Writer::new();
                 w.tree(&story_root);
                 let fixed = w.finish().into_bytes();
-                if fixed.len() as u64 > pkg_limits.max_part {
-                    return None;
+                let hoisted_bytes = outer_hoisted_ns_bytes(&story_root, &outer_frames);
+                let unpacked_len = (fixed.len() as u64).saturating_add(hoisted_bytes as u64);
+                if unpacked_len > pkg_limits.max_part {
+                    continue;
                 }
                 replacements.push((part_span.range, fixed));
             }
@@ -1593,6 +1595,40 @@ fn outer_hoisted_ns_count(root: &El, outer_frames: &[NsFrame]) -> usize {
             };
             if !declared {
                 extra += 1;
+            }
+        }
+    }
+    extra
+}
+
+/// Compute the byte overhead that Flat OPC unpacking (`craft_docx::flat::with_scope`) adds when
+/// hoisting inherited `xmlns` declarations (excluding `xmlns:pkg`, capped at 256 per outer
+/// element) onto `root`.
+fn outer_hoisted_ns_bytes(root: &El, outer_frames: &[NsFrame]) -> usize {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut extra = 0usize;
+    for frame in outer_frames.iter().rev() {
+        for (prefix, uri) in frame.as_slice().iter().take(256).rev() {
+            if prefix == "pkg" || uri.contains('"') || !seen.insert(prefix.as_str()) {
+                continue;
+            }
+            let declared = if prefix.is_empty() {
+                root.attrs.iter().any(|(k, _)| k == "xmlns")
+            } else {
+                root.attrs.iter().any(|(k, _)| k.strip_prefix("xmlns:") == Some(prefix.as_str()))
+            };
+            if !declared {
+                let key_len = if prefix.is_empty() { "xmlns".len() } else { "xmlns:".len().saturating_add(prefix.len()) };
+                let val_len: usize = uri
+                    .bytes()
+                    .map(|b| match b {
+                        b'&' => 5,
+                        b'<' | b'>' => 4,
+                        _ => 1,
+                    })
+                    .sum();
+                // ` {k}="{v}"`
+                extra = extra.saturating_add(key_len).saturating_add(val_len).saturating_add(4);
             }
         }
     }
@@ -3116,6 +3152,52 @@ mod tests {
         assert!(
             repaired_str.contains(&format!("<pkg:binaryData>{unrelated_raw}</pkg:binaryData>")),
             "unrelated binaryData part must remain byte-for-byte untouched"
+        );
+    }
+
+    #[test]
+    fn flat_opc_checks_part_size_after_namespace_hoisting() {
+        // ~8 KiB of inherited namespace declarations on <pkg:package> that craft_docx::flat::with_scope
+        // will hoist onto <w:document>.
+        let mut pkg_ns_decls = String::new();
+        for i in 0..160 {
+            pkg_ns_decls.push_str(&format!(r#" xmlns:ns{i:03}="urn:example:padding:{i:03}:0123456789abcdef""#));
+        }
+        assert!(pkg_ns_decls.len() >= 8 * 1024);
+
+        let rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "R".repeat(512));
+        let story = format!(r#"<w:document><w:body><w:p><w:r>{rpr}<w:t>{}</w:t></w:r></w:p></w:body></w:document>"#, "x<w:tab/>".repeat(6));
+        let flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}"{pkg_ns_decls}><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>{story}</pkg:xmlData></pkg:part></pkg:package>"#
+        );
+
+        let full_repaired = normalize_flat_opc(flat.as_bytes()).expect("default limits repair Flat OPC story");
+        let full_str = String::from_utf8(full_repaired).expect("utf-8");
+        let start = full_str.find("<pkg:xmlData>").expect("xmlData start") + "<pkg:xmlData>".len();
+        let end = full_str.find("</pkg:xmlData>").expect("xmlData end");
+        let fixed_story = &full_str[start..end];
+        assert!(fixed_story.len() > story.len(), "repair must grow the raw story");
+
+        // Exact hoisted overhead matches ` xmlns:w="{W_NS}"` + `pkg_ns_decls`.
+        let hoisted_overhead = format!(r#" xmlns:w="{W_NS}""#).len() + pkg_ns_decls.len();
+        let orig_unpacked = story.len() + hoisted_overhead;
+        let repaired_unpacked = fixed_story.len() + hoisted_overhead;
+        assert!(fixed_story.len() < orig_unpacked && orig_unpacked < repaired_unpacked);
+
+        // Tight cap sits between the original unpacked size (and raw repaired size) and the hoisted
+        // repaired size: original fits, raw repaired fits, hoisted repaired overflows -> keep original.
+        let tight_cap = (repaired_unpacked - 1) as u64;
+        assert!(orig_unpacked as u64 <= tight_cap && (fixed_story.len() as u64) <= tight_cap);
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_part: tight_cap, ..PackageLimits::DEFAULT }).is_none(),
+            "replacement that exceeds max_part only after namespace hoisting must keep original bytes"
+        );
+
+        // Allowing the exact hoisted unpacked size publishes the replacement.
+        let exact_cap = repaired_unpacked as u64;
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_part: exact_cap, ..PackageLimits::DEFAULT }).is_some(),
+            "replacement that fits max_part after namespace hoisting must publish"
         );
     }
 }
