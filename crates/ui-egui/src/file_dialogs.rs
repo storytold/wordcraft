@@ -90,6 +90,10 @@ pub(crate) enum AfterSave {
 pub(crate) struct PendingDialog {
     id: PickId,
     after: AfterPick,
+    /// The folders in force when it opened: an agent's, when its input or request asked
+    /// ([`crate::agents`]). Its answer arrives on a later frame and is handled inside them, so a
+    /// path an agent typed into the fallback chooser can't reach outside them.
+    roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
 }
 
 /// How asking for a file went.
@@ -125,7 +129,7 @@ impl WordApp {
         }
         let fallback = req.fallback || self.fallback_chooser;
         let id = self.host.files().pick(req.fallback(fallback));
-        self.file_dialog = Some(PendingDialog { id, after });
+        self.file_dialog = Some(PendingDialog { id, after, roots: wordcraft_engine::file_access::current() });
         // A service that answered at once is handled right away.
         self.poll_file_dialog().map_or(Asked::Pending, Asked::Done)
     }
@@ -139,6 +143,12 @@ impl WordApp {
         if matches!(d.after, AfterPick::Recipients) {
             self.recipient_list_pending = false;
         }
+        let roots = d.roots.clone();
+        wordcraft_engine::file_access::confine(roots.as_ref(), || self.finish_dialog(d, picked))
+    }
+
+    /// Finishes what the dialog `d` was for with its answer `picked`.
+    fn finish_dialog(&mut self, d: PendingDialog, picked: Picked) -> Option<Result<Value, String>> {
         match picked {
             Picked::Cancelled => Some(self.finish_pick(d.after, None)),
             Picked::Unavailable(cause) => {
@@ -162,6 +172,7 @@ impl WordApp {
                 let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
                 Some(self.finish_picks(d.after, paths))
             }
+            Picked::Saved { path, .. } => Some(self.finish_picks(d.after, vec![path.to_string_lossy().into_owned()])),
             Picked::Contents(files) => Some(self.finish_contents(d.after, files)),
             // The page handed the save over as a download: the save finishes under that name, which
             // the engine answers with `downloaded`, and the document keeps the file it had.
@@ -320,9 +331,11 @@ impl WordApp {
                     }
                     // Word XML even over a Word 2003 XML file, which a save by path would keep.
                     let format = if ext == "xml" { wordcraft_engine::cmd::file::FORMAT_FLAT_OPC } else { crate::print_page::EXPORT_WORD_2003 };
-                    self.run("file.saveAs", json!({"path": path, "format": format}))
+                    // An export is a copy: the document keeps its own file and changes (#6131).
+                    self.run("file.saveAs", json!({"path": path, "format": format, "copy": true}))
                 } else {
-                    self.run("file.saveAs", json!({"path": path}))
+                    // An export is a copy: the document keeps its own file and changes (#6131).
+                    self.run("file.saveAs", json!({"path": path, "copy": true}))
                 };
                 match &r {
                     Ok(_) => {
@@ -376,7 +389,9 @@ impl WordApp {
                     }
                     AfterSave::AutoSave => {
                         if saved {
+                            self.autosave_choice = None;
                             self.autosave = true;
+                            self.session.autosave = true;
                         } else if let Some(Err(error)) = &result {
                             self.fail_save_as(error);
                         }
@@ -537,7 +552,7 @@ mod picture_dispatch_tests {
     use std::sync::Arc;
 
     use craft::host::{AppInfo, Host, Picked, ScriptedFiles};
-    use craft::platform::open::{DropTarget, DroppedFile, FileIntake};
+    use craft::platform::open::{DroppedFile, FileIntake};
 
     use super::*;
 
@@ -568,7 +583,7 @@ mod picture_dispatch_tests {
             let services = crate::Services { intake: Some(intake), ..Default::default() };
             let mut dropped = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), services);
             let document = dropped.session.document_id();
-            sender.dropped(vec![DroppedFile { path: None, name, bytes: Some(bytes.into()) }], DropTarget::Elsewhere);
+            sender.dropped(vec![DroppedFile { path: None, name, bytes: Some(bytes.into()) }]);
             dropped.drain_inbox();
             assert_eq!(dropped.session.document_id(), document, "drop inserts into the current document: {ext}");
             let pictures = dropped.session.run("arrange.selectionPane", &json!({})).unwrap();

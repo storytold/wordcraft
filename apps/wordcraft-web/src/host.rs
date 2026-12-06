@@ -37,9 +37,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use craft::host::{FileError, Files, PickId, PickRequest, Picked};
+use craft::host::{FileError, Files, PendingPick, PickId, PickRequest, Picked, WriteIntent};
 use craft::platform::browser_files::BrowserFiles;
-use craft::platform::open::{DropTarget, DroppedFile, IntakeSender};
+use craft::platform::open::{DroppedFile, IntakeSender};
 use craft::web_host::web::{FileData, Host, Message};
 use wordcraft_ui_egui::{Services, WordApp};
 
@@ -110,7 +110,7 @@ impl Bridge {
     fn listen(&self, intake: IntakeSender) {
         self.host.listen(move |message| {
             if let Message::Open { name, data } = message {
-                deliver_open(&intake, &name, &data);
+                deliver_open(&intake, name.as_deref().unwrap_or("document"), &data);
             }
         });
     }
@@ -119,7 +119,7 @@ impl Bridge {
 /// The file an open message carries, queued for the next frame like a dropped file. A host's file
 /// is untrusted input: an oversized one is refused before it is copied into the app's memory (the
 /// data's own length, not the host's claim). The crate has cleaned the name (and cut it to 255
-/// characters); a blank one comes as `document` and becomes `Document.docx`.
+/// characters); a missing one comes as `None` and becomes `Document.docx`.
 fn deliver_open(intake: &IntakeSender, name: &str, data: &FileData) {
     let name = if name == "document" { DEFAULT_NAME } else { name }.to_string();
     let FileData::Bytes(array) = data else {
@@ -131,7 +131,7 @@ fn deliver_open(intake: &IntakeSender, name: &str, data: &FileData) {
         return;
     }
     let file = DroppedFile { path: None, name, bytes: Some(Arc::from(array.to_vec())) };
-    intake.dropped(vec![file], DropTarget::Elsewhere);
+    intake.dropped(vec![file]);
 }
 
 /// The files of a hosted page: reads go to the browser's files, but a save goes to the host page,
@@ -167,16 +167,16 @@ impl Files for HostedFiles {
         }
     }
 
-    fn pick_pending(&self) -> bool {
-        self.inner.pick_pending()
+    fn pending_pick(&self) -> Option<PendingPick> {
+        self.inner.pending_pick()
     }
 
     fn read(&self, path: &Path) -> Result<Vec<u8>, FileError> {
         self.inner.read(path)
     }
 
-    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FileError> {
-        self.inner.write(path, bytes)
+    fn write(&self, path: &Path, bytes: &[u8], intent: WriteIntent) -> Result<bool, FileError> {
+        self.inner.write(path, bytes, intent)
     }
 
     fn last_folder(&self, purpose: &str) -> Option<PathBuf> {
@@ -192,7 +192,7 @@ impl Files for HostedFiles {
         let answer = match sent {
             // A Save As or first Save makes the page hold the document as this file: the answer
             // names it, and the next Save posts the name with `save_as` false.
-            Ok(()) if request.save_as => Picked::Paths(vec![PathBuf::from(&name)]),
+            Ok(()) if request.save_as => Picked::Saved { path: PathBuf::from(&name), file_type: None },
             // An overwrite of the opened file, or a copy: the document's file stays as it is.
             Ok(()) => Picked::Downloaded(name),
             Err(error) => Picked::Failed(error),
