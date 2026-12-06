@@ -499,7 +499,12 @@ impl Ctx<'_> {
             table: table.map(|t| self.table_key(t)).unwrap_or(0),
             notes: if p.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })) { self.notes_hash } else { 0 },
             excl: if exclusions.is_empty() { 0 } else { hash_of(&format!("{exclusions:?}")) },
-            space_before: space_before.to_bits(),
+            // The space before only reaches into a Top-and-Bottom object in it (the paragraph
+            // is then laid out below it, #7143); without one it changes nothing about the
+            // layout, so keying it would lay the paragraph out again for no reason: the
+            // look-ahead of the paragraph after a kept heading uses no space before, and the
+            // flow places it with its own.
+            space_before: if exclusions.iter().any(|e| e.top_bottom) { space_before.to_bits() } else { 0 },
             eq: if eq_here > 0 { eq_number } else { 0 },
             read_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing.map(f32::to_bits) } else { None },
             grid: self.grid.key(),
