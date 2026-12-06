@@ -577,6 +577,99 @@ fn a_box_over_the_budget_leaves_later_smaller_boxes_their_stories() {
 }
 
 #[test]
+fn part_allocation_failure_warns_once_per_paste_with_adopt_text_box_label() {
+    let small = para_block(Paragraph::with_text("small", CharProps::default()));
+    let mut p = Paragraph::new();
+    for _ in 0..3 {
+        p.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    }
+    let mut parts = BTreeMap::new();
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![small], body: Default::default() });
+    let mut blocks = vec![Block::Para(p)];
+    let mut d = doc(&["x"]);
+    let mut budget = BoxBudget::new();
+    let mut remaining = 1usize;
+    let (_, during) = crate::test_log::warnings(|| {
+        d.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, &mut |doc, bl| {
+            if remaining > 0 {
+                remaining -= 1;
+                doc.try_add_part(PartKind::TextBox, bl)
+            } else {
+                Err(DocError::Invalid("no free part id".into()))
+            }
+        });
+    });
+    assert!(during.is_empty(), "must not log once per failing box: {during:?}");
+    let Some(Block::Para(p)) = blocks.first() else { panic!() };
+    let got: Vec<bool> = p.objects.iter().map(|o| matches!(o, InlineObject::Shape { story: Some(_), .. })).collect();
+    assert_eq!(got, [true, false, false], "first box allocates, remaining two stay empty");
+    assert_eq!(budget.alloc_failed, 2);
+
+    let (_, summary) = crate::test_log::warnings(|| budget.warn_alloc_failed());
+    assert_eq!(summary.len(), 1, "must log one summary warning: {summary:?}");
+    assert!(summary[0].starts_with("adopt_text_box:"), "{summary:?}");
+    assert!(summary[0].contains("2 text boxes are left empty"), "{summary:?}");
+    assert!(summary[0].contains("no free part id"), "{summary:?}");
+}
+
+#[test]
+fn cross_document_paste_combines_note_and_body_alloc_warnings_into_one() {
+    let make_src = || {
+        let mut src = Document::new();
+        let tb1 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("note box", CharProps::default()))]);
+        let tb2 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("body box 1", CharProps::default()))]);
+        let tb3 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("body box 2", CharProps::default()))]);
+        let mut note_para = Paragraph::with_text("fn", CharProps::default());
+        note_para.insert_object(2, box_shape(Some(tb1)), &CharProps::default()).unwrap();
+        let fn_id = src.add_part(PartKind::Footnote, vec![para_block(note_para)]);
+        let mut body_para = Paragraph::with_text("hi", CharProps::default());
+        body_para
+            .insert_object(
+                2,
+                InlineObject::NoteRef { kind: crate::para::NoteKind::Footnote, id: fn_id, custom: String::new() },
+                &CharProps::default(),
+            )
+            .unwrap();
+        body_para.insert_object(0, box_shape(Some(tb2)), &CharProps::default()).unwrap();
+        body_para.insert_object(0, box_shape(Some(tb3)), &CharProps::default()).unwrap();
+        src.body = vec![para_block(body_para)];
+        src
+    };
+
+    // adopt_blocks: note + body failures combine into one summary warning.
+    let mut d = doc(&["x"]);
+    let mut perms = 1;
+    let (_, warned) = crate::test_log::warnings(|| {
+        d.adopt_blocks_with(make_src(), false, &mut perms, &mut |_, _| Err(DocError::Invalid("no free part id".into())))
+    });
+    assert_eq!(warned.len(), 1, "adopt_blocks must log once across notes and body: {warned:?}");
+    assert!(warned[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{warned:?}");
+
+    // adopt_with + insert_fragment: zero warnings during adopt_with, one combined warning on insert_fragment.
+    let mut d = doc(&["x"]);
+    let (frag, during_adopt) =
+        crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert!(during_adopt.is_empty(), "adopt_with must defer note alloc warnings to paste: {during_adopt:?}");
+    let (_, during_insert) = crate::test_log::warnings(|| {
+        d.insert_fragment_with(&Pos::body(0, 1), &frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))).unwrap()
+    });
+    assert_eq!(during_insert.len(), 1, "insert_fragment must log one combined warning: {during_insert:?}");
+    assert!(during_insert[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{during_insert:?}");
+
+    // adopt_with + adopt_fragment: one combined warning, and pending count is drained.
+    let mut d = doc(&["x"]);
+    let (frag, during_adopt) =
+        crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert!(during_adopt.is_empty(), "{during_adopt:?}");
+    let (_, during_frag) = crate::test_log::warnings(|| d.adopt_fragment_with(&frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert_eq!(during_frag.len(), 1, "adopt_fragment must log one combined warning: {during_frag:?}");
+    assert!(during_frag[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{during_frag:?}");
+    // A subsequent paste with no failures must not re-log the drained note failures.
+    let (_, after) = crate::test_log::warnings(|| d.adopt_fragment(&Fragment::from_text("ok")));
+    assert!(after.is_empty(), "{after:?}");
+}
+
+#[test]
 fn many_boxes_sharing_one_story_paste_with_their_text() {
     // Review of #3874: a document converted from PDF has thousands of boxes showing story
     // data they share. 64 boxes x a 1 MiB block is 64 MiB counted per box (over the 32 MiB
@@ -1190,6 +1283,61 @@ fn insert_fragment_remaps_conflicting_media_keys() {
     let para = d.para(StoryRef::Body, &Path::top(0)).unwrap();
     let remapped = para.objects.iter().find_map(|o| if let InlineObject::Image { media, .. } = o { Some(media.as_str()) } else { None }).unwrap();
     assert_eq!(remapped, other_key);
+}
+
+#[test]
+fn adopt_fragment_copies_and_remaps_conflicting_media_in_blocks_and_text_boxes() {
+    let mut d = doc(&["destination"]);
+    d.media.insert("image1.png".into(), Arc::new(vec![1, 1, 1]));
+
+    let mut frag_media = std::collections::BTreeMap::new();
+    frag_media.insert("image1.png".into(), Arc::new(vec![2, 2, 2]));
+    frag_media.insert("missing.png".into(), Arc::new(vec![3, 3, 3]));
+
+    let img = |key: &str| InlineObject::Image {
+        media: key.into(),
+        w: 10.0,
+        h: 10.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+
+    let mut tb_para = Paragraph::with_text(&crate::para::OBJ.to_string(), CharProps::default());
+    tb_para.objects.push(img("image1.png"));
+    let mut parts = std::collections::BTreeMap::new();
+    parts.insert(7, Part { kind: PartKind::TextBox, blocks: vec![para_block(tb_para)], body: Default::default() });
+
+    let mut top_para = Paragraph::with_text(&format!("{}{}", crate::para::OBJ, crate::para::OBJ), CharProps::default());
+    top_para.objects.push(img("missing.png"));
+    top_para.objects.push(InlineObject::Shape {
+        kind: crate::para::ShapeKind::TextBox,
+        w: 40.0,
+        h: 40.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: Some(7),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    });
+    let frag = Fragment { blocks: vec![Block::Para(top_para)], parts, media: frag_media };
+
+    let adopted = d.adopt_fragment(&frag);
+    assert_eq!(d.media["image1.png"].as_slice(), &[1, 1, 1]);
+    assert_eq!(d.media["missing.png"].as_slice(), &[3, 3, 3]);
+    let remapped_key = d.media.keys().find(|k| k.as_str() != "image1.png" && k.as_str() != "missing.png").unwrap();
+    assert_eq!(d.media[remapped_key].as_slice(), &[2, 2, 2]);
+
+    let adopted_para = adopted[0].as_para().unwrap();
+    assert!(matches!(&adopted_para.objects[0], InlineObject::Image { media, .. } if media == "missing.png"));
+    let adopted_tb_id = adopted_para.objects[1].text_box().unwrap();
+    let adopted_tb_para = d.parts[&adopted_tb_id].blocks[0].as_para().unwrap();
+    assert!(matches!(&adopted_tb_para.objects[0], InlineObject::Image { media, .. } if media == remapped_key));
 }
 
 /// #6788: splitting a paragraph after its first letters leaves the drop cap on the first

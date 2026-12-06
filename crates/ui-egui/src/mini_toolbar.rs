@@ -2,7 +2,7 @@
 //! formatting controls. The framework's selection task bar places it (above the selection, flipped
 //! and clamped inside the document area); this module decides when it shows and what it holds.
 
-use craft::behavior::{EditEvent, Preview};
+use craft::behavior::{EditEvent, EditPolicy, Preview};
 use craft::keymap::CommandRef;
 use craft::pages::ui::PageBody;
 use craft::ui::buttons::{Button, ControlPlace, GroupLevel, ToggleButton};
@@ -155,7 +155,7 @@ pub fn context_menu_visible(app: &WordApp) -> bool {
 /// command while the pointer rests on it; the context menu's copy of the bar (which calls this
 /// from `canvas/context_menu.rs`) previews nothing.
 pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
-    let st: Value = wordcraft_engine::cmd::format::state(&app.session);
+    let st = wordcraft_engine::cmd::format::cached_state(&app.session);
     let flag = |k: &str| match st.get(k) {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => !s.is_empty() && s != "none",
@@ -187,6 +187,7 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                 Row::new().gap(Gap::Tight).show(ui, |ui, _| {
                     let mut family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
                     let picked = crate::widgets::font_box::font_box(ui, app, tl!("Font").to_string(), &mut family);
+                    crate::ribbon::common::painted_ibeam_over(ui, &picked.edit.response);
                     follow_list(app, preview, &picked.preview, |f| Some(("format.font".to_string(), json!({"name": f}))));
                     if let Some(f) = &picked.picked {
                         let _ = app.run("format.font", json!({"name": f}));
@@ -198,13 +199,15 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                         .map(|s| Entry::new(number_text(f64::from(*s)), number_text(f64::from(*s))))
                         .collect();
                     let mut text = size.clone();
-                    let combo = ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut text), &sizes).show(ui);
+                    // `text` is rebuilt from the selection on every pass: the box keeps what is typed until Enter.
+                    let combo = ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut text).policy(EditPolicy::OnCommit), &sizes).show(ui);
+                    crate::ribbon::common::painted_ibeam_over(ui, &combo.edit.response);
                     follow_list(app, preview, &combo.preview, |v| {
                         v.trim().parse::<f64>().ok().map(|x| ("format.size".to_string(), json!({"size": x})))
                     });
-                    // Only a pick or Enter applies the size: typing alone is an edit of the box's draft.
-                    let committed =
-                        combo.edit.submitted || combo.edit.events.iter().any(|e| matches!(e, EditEvent::Set { .. } | EditEvent::Commit { .. }));
+                    // Only a pick or Enter applies the size: typing alone is an edit of the box's draft, and leaving the box
+                    // without either drops it.
+                    let committed = combo.edit.submitted || combo.edit.events.iter().any(|e| matches!(e, EditEvent::Set { .. }));
                     if committed
                         && text != size
                         && let Ok(x) = text.trim().parse::<f64>()
@@ -232,11 +235,12 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                     let _ = Divider::vertical().show(ui);
 
                     let hl = crate::colors::highlight_split(ui, app, tl!("Text Highlight Color").to_string());
-                    follow_list(app, preview, &hl.preview, |c| {
-                        wordcraft_doc::props::Highlight::ALL
+                    follow_list(app, preview, &hl.preview, |c| match c {
+                        Some(c) => wordcraft_doc::props::Highlight::ALL
                             .iter()
                             .find(|h| h.rgb().as_ref() == Some(c))
-                            .map(|h| ("format.highlight".to_string(), json!({"color": h.ooxml()})))
+                            .map(|h| ("format.highlight".to_string(), json!({"color": h.ooxml()}))),
+                        None => Some(("format.highlight".to_string(), json!({"color": "none"}))),
                     });
                     // PLAN: assumed ColorPick::hover (ribbon-w11, S-L413)
                     let color = app.canvas.last_highlight.clone();
@@ -250,7 +254,13 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                         tl!("Font Color").to_string(),
                         Target::cmd("format.color").remember(Remember::FontColor),
                     );
-                    follow_list(app, preview, &fc.preview, |c| Some(("format.color".to_string(), json!({"color": c.hex()}))));
+                    follow_list(app, preview, &fc.preview, |c| {
+                        let color = match c {
+                            Some(c) => c.hex(),
+                            None => "auto".to_string(),
+                        };
+                        Some(("format.color".to_string(), json!({"color": color})))
+                    });
                     // PLAN: assumed ColorPick::hover (ribbon-w11, S-L413)
                     let color = app.canvas.last_font_color.clone();
                     preview_on_hover(app, fc.hover, fc.response.enabled(), "format.color", json!({"color": color}), preview);

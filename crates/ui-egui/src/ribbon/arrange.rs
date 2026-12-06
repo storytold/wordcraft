@@ -28,24 +28,29 @@ pub(crate) const WRAP_STYLES: [(&str, wordcraft_doc::para::Wrap, &str); 7] = {
 /// The Wrap Text menu for the selected picture, shape or text box: the seven styles (the
 /// current one marked), then Move with Text / Fix Position on Page for a floating one. The
 /// canvas context menu shows it; the ribbon's Wrap Text button can share it.
-pub(crate) fn wrap_text_items(ui: &mut Ui, app: &mut WordApp) {
+pub(crate) fn wrap_text_items(ui: &mut Ui, app: &mut WordApp) -> bool {
     use wordcraft_engine::cmd::objects::{moves_with_text, selected};
     let state = selected(&app.session).and_then(|(_, o)| o.frame().map(|(_, _, f)| (f.wrap, moves_with_text(f))));
     let wrap = state.map(|(w, _)| w);
+    let mut ran = false;
     for (label, w, v) in WRAP_STYLES {
-        MenuItem::command(CommandRef::with_params("arrange.wrap", json!({"wrap": v}))).label(tl!(label)).radio_mark(wrap == Some(w)).show(ui);
+        ran |=
+            MenuItem::command(CommandRef::with_params("arrange.wrap", json!({"wrap": v}))).label(tl!(label)).radio_mark(wrap == Some(w)).show(ui).ran;
     }
     Divider::horizontal().show(ui);
     // An inline object is neither: it's part of the text.
     let with_text = state.filter(|(w, _)| *w != wordcraft_doc::para::Wrap::Inline).map(|(_, m)| m);
-    MenuItem::command(CommandRef::with_params("arrange.moveWithText", json!({"value": true})))
+    ran |= MenuItem::command(CommandRef::with_params("arrange.moveWithText", json!({"value": true})))
         .label(tl!("Move with Text"))
         .radio_mark(with_text == Some(true))
-        .show(ui);
-    MenuItem::command(CommandRef::with_params("arrange.moveWithText", json!({"value": false})))
+        .show(ui)
+        .ran;
+    ran |= MenuItem::command(CommandRef::with_params("arrange.moveWithText", json!({"value": false})))
         .label(tl!("Fix Position on Page"))
         .radio_mark(with_text == Some(false))
-        .show(ui);
+        .show(ui)
+        .ran;
+    ran
 }
 
 /// Arrange › Wrap Text: how the selected object sits in the text, and (Square, Tight, Through)
