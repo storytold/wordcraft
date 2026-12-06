@@ -204,7 +204,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-11-08 | trivial | #4 narrowed: a start-aligned, non-floating table nested in a cell of an older-mode document keeps its edge at its cell's text, offset by its indent and half its left border, as in mode 15 (measured in Word for Windows, modes 14 and 15), so its own cell margin insets its text; a floating one placed without horizontal alignment still moves out by its margin (unverified in Word), centre- or end-aligned ones follow their alignment (#5443); gap still open |
+| 2026-11-08 | trivial | #4 narrowed: a start-aligned, non-floating table nested in a cell of an older-mode document keeps its edge at its cell's text, offset by its indent and half its left border, as in mode 15 (measured in Word for Windows, modes 14 and 15), so its own cell margin insets its text; a left-to-right floating one placed without horizontal alignment still moves out by its margin (unverified in Word), centre- or end-aligned ones follow their alignment (#5443); gap still open |
 | 2026-11-18 | trivial | Pagination gap #4: the note on pictures lowered past their height says that with exact spacing, lowering beyond the picture's height doesn't move the baseline further (#5796 review). |
 | 2026-10-30 | trivial | #29: Left and Right step into an equation next to the caret and leave it on the far side (#4138); right-to-left paragraphs stay open in typing-parity's known gaps; readiness estimates unchanged |
 | 2026-11-21 | trivial | Pagination gap #4: strict column balancing measures kept paragraphs again after moving them to account for wrap areas in the new column (#6821). Readiness estimates unchanged |

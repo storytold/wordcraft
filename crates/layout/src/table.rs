@@ -636,8 +636,9 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // How far in from the start margin the table's edge sits when it is start-aligned.
     // Mode 15 puts every table's edge at the margin, and in every mode a table nested in a cell
     // keeps its edge at the cell's text, so its own margin insets its text (Word's PDFs of
-    // documents in mode 12). Only a table outside cells before mode 15 moves out by its margin.
-    let start_offset = if ctx.doc.settings.compat_mode >= 15 || in_cell {
+    // documents in mode 12). Before mode 15 a table outside cells, or floating in one, moves out by
+    // its margin.
+    let start_offset = if ctx.doc.settings.compat_mode >= 15 || (in_cell && t.props.float.is_none()) {
         // The border is centred on the edge, so half of it sits outside: Word moves the table in
         // by that half. Word moves a right-to-left table in by half its first row's last cell's
         // `w:left` border too, drawn between that cell and the one before it (#8949, measured in

@@ -118,6 +118,25 @@ fn a_floating_nested_table_still_moves_out_by_its_margin() {
     assert!(inset.abs() < 0.01, "inner text {inset}pt in");
 }
 
+/// The reading view fits a floating nested table to its cell by the old outdent too: with a 20 pt
+/// indent and a 10.8 pt margin it gives up 9.2 pt of a 300 pt cell, not the whole indent.
+#[test]
+fn the_reading_view_fits_a_floating_nested_table_by_its_old_outdent() {
+    let mut d = Document::new();
+    d.settings.compat_mode = 14;
+    let mut inner = table(300.0, MARGIN, vec![para_block(Paragraph::with_text("Inner", Default::default()))]);
+    inner.props.indent = Some(20.0);
+    inner.props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() });
+    let blocks = vec![Arc::new(Block::Table(inner)), para_block(Paragraph::with_text("", Default::default()))];
+    d.body = vec![Arc::new(Block::Table(table(300.0, 0.0, blocks))), para_block(Paragraph::with_text("Body", Default::default()))];
+    let opts = LayoutOptions { view: crate::ViewMode::Read, web_width: 360.0, read_height: 600.0, ..Default::default() };
+    let l = layout(&d, &mut LayoutCache::new(), &opts);
+    let widths: Vec<f32> =
+        l.pages.iter().flat_map(|p| &p.items).filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(rect.w) } else { None }).collect();
+    let nested = widths.iter().copied().fold(f32::MAX, f32::min);
+    assert!(widths.len() >= 2 && (nested - (300.0 - (20.0 - MARGIN))).abs() < 0.01, "cell widths {widths:?}");
+}
+
 /// Mode 15 never moved a table out, nested or not: each level's margin insets its text.
 #[test]
 fn in_mode_15_a_nested_tables_text_is_inset_by_its_margin() {
