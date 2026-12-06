@@ -353,31 +353,43 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 /// How far left of its offset (`w:tblpX`) a floating table placed by one has its edge. Before
 /// Word 2013 layout the first cell's text is at the offset, moved by the table's indent; from it
 /// the edge is, moved in by half its left border, the indent ignored (measured in Word for
-/// Windows). A right-to-left table (`w:bidiVisual`) is put with its left edge at the offset in
-/// every mode, because Word moves it by neither a cell margin nor the indent nor a border (#8517).
-/// That matches Word before Word 2013 layout. From it Word still puts the table slightly off the
-/// offset: 0.72 pt to the right with no `w:left` border at its start, and 0.36 pt to the left
-/// with a 2 pt `w:left` border on its second cell. No rule for this was found, so it isn't
-/// modelled (#8949).
+/// Windows). A right-to-left table (`w:bidiVisual`) has its left edge at the offset before Word
+/// 2013 layout: Word moves it by neither a cell margin nor the indent nor a border (#8517). From
+/// it Word moves it by the `w:left` borders of its first row's first and last cells, as XML names
+/// them (the first cell's is drawn on the table's right). It moves it out by half the last cell's,
+/// and in by 0.72 pt when the first cell has none (#8949).
 pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
-    if t.props.bidi_visual {
-        return 0.0;
-    }
     let style = table_style(ctx, t);
+    if t.props.bidi_visual {
+        if ctx.doc.settings.compat_mode < 15 {
+            return 0.0;
+        }
+        let borders = table_borders(t, style.as_ref());
+        let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
+        let start = if first_row_left_border(t, &borders, 0) > 0.0 { 0.0 } else { RTL_FLOAT_BARE_START };
+        return first_row_left_border(t, &borders, last) / 2.0 - start;
+    }
     if ctx.doc.settings.compat_mode < 15 {
         first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - t.props.indent.unwrap_or(0.0)
     } else {
-        -half_edge_border(t, &table_borders(t, style.as_ref()))
+        -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0
     }
 }
 
-/// Half the left border of a table's first cell, which Word (from mode 15) moves the table in by:
-/// the cell's own border, else its row's `w:tblPrEx`, else the table's (`borders`, with its style's).
-fn half_edge_border(t: &Table, borders: &Borders) -> f32 {
+/// How far in Word (from mode 15) moves a floating right-to-left table whose first cell has no
+/// `w:left` border, in points (measured in Word for Windows, #8949).
+const RTL_FLOAT_BARE_START: f32 = 0.72;
+
+/// The width of the `w:left` border of cell `cell` in a table's first row: the cell's own border,
+/// else its row's `w:tblPrEx`, else the table's (`borders`, with its style's). The table's is its
+/// left border for the first cell and its inside vertical one for the others. Word (from mode 15)
+/// moves a floating table in by half the first cell's.
+fn first_row_left_border(t: &Table, borders: &Borders, cell: usize) -> f32 {
     let row = t.rows.first();
-    let own = row.and_then(|r| r.cells.first()).and_then(|c| c.props.borders.and_then(|b| b.left));
-    let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(|b| b.left);
-    own.or(exception).or(borders.left).filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0) / 2.0)
+    let table_side = |b: Borders| if cell == 0 { b.left } else { b.inside_v };
+    let own = row.and_then(|r| r.cells.get(cell)).and_then(|c| c.props.borders.and_then(|b| b.left));
+    let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(table_side);
+    own.or(exception).or(table_side(*borders)).filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
 }
 
 fn first_cell_left_margin_in(t: &Table, def: [f32; 4]) -> f32 {
@@ -624,8 +636,12 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
     // How far in from the start margin the table's edge sits when it is start-aligned.
     let start_offset = if ctx.doc.settings.compat_mode >= 15 {
         // The border is centred on the edge, so half of it sits outside: Word moves the table in
-        // by that half.
-        indent + half_edge_border(t, &tborders)
+        // by that half. Word moves a right-to-left table in by half its first row's last cell's
+        // `w:left` border too, drawn between that cell and the one before it (#8949, measured in
+        // Word for Windows).
+        let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
+        let last_half = if rtl { first_row_left_border(t, &tborders, last) / 2.0 } else { 0.0 };
+        indent + first_row_left_border(t, &tborders, 0) / 2.0 + last_half
     } else {
         // A right-to-left table too, though its first cell's left margin is on the cell's far
         // side: with a left margin of 10 pt and a right one of 2 pt its text ends 8 pt past the
