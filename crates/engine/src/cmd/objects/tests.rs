@@ -2603,3 +2603,38 @@ fn size_command_uses_drawn_size_and_clears_share_even_at_own_size() {
     assert!((resized[2] - 100.0).abs() < 0.5, "{resized:?}");
     assert!((resized[3] - page_h / 2.0).abs() < 0.5, "{resized:?}");
 }
+
+/// #9830 review: in Web view a share is of the page as wide as the window, so ungrouping a
+/// share-sized group there works its members' shares out from that page: they keep their sizes.
+#[test]
+fn an_ungrouped_member_in_web_view_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    s.view.mode = wordcraft_layout::ViewMode::Web;
+    s.view.web_width = 1000.0;
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 2_000_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (gpos, _) = selected(&s).unwrap();
+    let group_w = rect_of(&mut s, &gpos)[2];
+    assert!((group_w - wordcraft_doc::para::MAX_SHARE_LEN).abs() < 0.5, "{group_w}");
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let mut widths: Vec<f32> = all_objects(&s).iter().map(|(p, _)| rect_of(&mut s, p)[2]).collect();
+    widths.sort_by(f32::total_cmp);
+    // The group was 260 pt wide: the rectangle 100 of them, the ellipse 60.
+    let want = [group_w * 60.0 / 260.0, group_w * 100.0 / 260.0];
+    assert!(widths.len() == 2 && widths.iter().zip(want).all(|(w, x)| (w - x).abs() < 1.0), "{widths:?}, not {want:?}");
+}

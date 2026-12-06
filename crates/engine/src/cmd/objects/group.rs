@@ -181,24 +181,28 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
         })
         .flatten();
     let (w, h) = drawn.map_or((w, h), |(dw, dh, ..)| (dw, dh));
-    let sections = s.doc.sections();
-    let page = drawn.and_then(|(_, _, si, number)| sections.get(si).map(|(_, sect)| (*sect, number)));
-    let mirror = s.doc.settings.mirror_margins;
+    let page = drawn.map(|(_, _, si, number)| (si, number));
     let group_share = (float.rel_w, float.rel_h);
     let float = Float { rel_w: None, rel_h: None, ..float.clone() };
+    // What the group's share is of on each axis, as the view lays the page out (the continuous
+    // views' page is as wide as the window).
+    let view = s.view_layout_options();
+    let base_of = |share: Option<wordcraft_doc::para::RelSize>, across: bool| {
+        let (r, (si, number)) = (share?, page?);
+        Some(wordcraft_layout::share_base_on(&s.doc, (si, number), &view, r.from, across))
+    };
+    let bases = (base_of(group_share.0, true), base_of(group_share.1, false));
     // A member drawn past the 4000 pt an object's own size stops at keeps the size it showed as a
     // share of what the group's share is of (its drawn length over that length); a smaller one
     // takes its size outright.
     let part = |share: Option<wordcraft_doc::para::RelSize>, member: f32, across: bool| {
         let r = share.filter(|_| member > MAX_OFFSET)?;
-        let (sect, number) = page?;
-        let base = wordcraft_layout::share_base_on(sect, number, mirror, r.from, across);
+        let base = if across { bases.0 } else { bases.1 }?;
         (base > 0.0).then(|| wordcraft_doc::para::RelSize {
             pct: (f64::from(member) / f64::from(base) * 100_000.0).round().clamp(1.0, f64::from(u32::MAX)) as u32,
             ..r
         })
-    };
-    // Each member where the group shows it: the group's turn moves its centre about the group's
+    }; // Each member where the group shows it: the group's turn moves its centre about the group's
     // centre and adds to its own turn.
     let members: Vec<InlineObject> = shown_members(&obj, [0.0, 0.0, w, h])
         .into_iter()

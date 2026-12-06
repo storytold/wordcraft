@@ -147,12 +147,6 @@ pub(crate) fn share_base(f: &PageFrame, from: wordcraft_doc::para::SizeFrom, acr
     if across { wide(from) } else { tall(from) }
 }
 
-/// [`share_base`] on page `number` of a section with `sect`, its even pages mirrored when
-/// `mirror` says: what ungrouping a share-sized group works its members' shares out from (#9830).
-pub fn share_base_on(sect: &wordcraft_doc::SectionProps, number: u32, mirror: bool, from: wordcraft_doc::para::SizeFrom, across: bool) -> f32 {
-    share_base(&PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number, mirror }, from, across)
-}
-
 /// Longest side a share of the page or a margin gives an object ([`wordcraft_doc::para::MAX_SHARE_LEN`]).
 pub(crate) const MAX_SHARE: f32 = wordcraft_doc::para::MAX_SHARE_LEN;
 

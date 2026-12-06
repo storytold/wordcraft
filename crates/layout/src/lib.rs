@@ -78,7 +78,7 @@ use cache::{MAX_PAGE_REF_PASSES, MAX_TOTAL_PASSES, Totals};
 use ctx::picture_outline;
 use ctx::{Ctx, Pass};
 use floats::{EarlyFloats, MAX_REWRAP_PASSES, merge_early};
-pub use floats::{is_floating, shape_figure_alt, share_base_on};
+pub use floats::{is_floating, shape_figure_alt};
 #[cfg(test)]
 use floats::{left_out_objects, wrap_area};
 #[cfg(test)]
@@ -96,6 +96,7 @@ use notes::{NOTE_SEP, note_numbers};
 use page::item_bottom;
 use pass::layout_pass;
 pub use pass::now_ms;
+pub use pass::share_base_on;
 pub use placed::{HfSlot, Placed, turn_point, turn_rect, unturn_point};
 pub use strict::{MAX_PDF_PICTURE_SIDE, MAX_PNG_PICTURE_SIDE, StrictOutput, media_check, undecodable_pictures};
 pub use substituted::MAX_SUBSTITUTED;
