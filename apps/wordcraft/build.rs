@@ -10,7 +10,11 @@
 #[path = "src/build_channel.rs"]
 mod build_channel;
 
+#[path = "../../build-support/wingman.rs"]
+mod wingman_build;
+
 fn main() {
+    wingman_build::main();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=WORDCRAFT_BUILD_CHANNEL");
     println!("cargo:rustc-check-cfg=cfg(wordcraft_nightly_v1)");
