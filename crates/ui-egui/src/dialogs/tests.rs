@@ -1454,7 +1454,7 @@ fn page_setup_stages_a_reduced_gutter_before_resizing() {
         confirm(&mut h, id);
         assert!(is_open(h.state(), "pageSetup"));
         assert!(matches!(h.state().dialog_host.held_state(id), Some(HeldOk::Refused(_))));
-        assert_eq!((section(&h), h.state().session.undo_depth()), (before, depth));
+        assert_eq!((&section(&h), h.state().session.undo_depth()), (&before, depth));
 
         h.state_mut().dialog_host.get_mut_by_id::<PageSetupHost>(id).unwrap().setup.gutter = f64::from(new_gutter);
         h.run_steps(2);
@@ -1465,7 +1465,7 @@ fn page_setup_stages_a_reduced_gutter_before_resizing() {
         assert_eq!((after.margin_top, after.margin_bottom, after.margin_left, after.margin_right), new_margins);
         assert_eq!(h.state().session.undo_depth(), depth + 1);
         h.state_mut().run("edit.undo", json!({})).unwrap();
-        assert_eq!((section(&h), h.state().session.undo_depth()), (before, depth));
+        assert_eq!((&section(&h), h.state().session.undo_depth()), (&before, depth));
     }
 }
 
