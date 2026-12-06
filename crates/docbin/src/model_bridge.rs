@@ -147,7 +147,9 @@ pub fn from_shared_model(source: craft_wordmodel::Document) -> Result<wordcraft_
     document.numbering = Arc::new(convert((*numbering).clone())?);
     document.comments = convert(comments)?;
     document.revisions = convert(revisions)?;
+    let compat_mode = settings.effective_compat_mode();
     document.settings = convert(settings)?;
+    document.settings.compat_mode = compat_mode;
     document.core = convert(core)?;
     document.sources = convert(sources)?;
     document.custom_props = convert(custom_props)?;
