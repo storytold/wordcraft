@@ -15,7 +15,7 @@ use hayro_interpret::{
     interpret_page,
 };
 use hayro_syntax::object::{Dict, Name};
-use hayro_syntax::{LoadPdfError, Pdf};
+use hayro_syntax::{DecodeLimits, LoadPdfError, Pdf};
 use kurbo::{Affine, BezPath, Point, Rect};
 use wordcraft_doc::para::{InlineObject, Run};
 use wordcraft_doc::props::TextColor;
@@ -61,7 +61,10 @@ pub struct ImportSummary {
 /// anything decodes it. A JPEG, JPEG 2000 or JBIG2 stream carries its own dimensions, which can
 /// be far larger than the picture's `/Width` and `/Height`; the decoder allocates for its own, so
 /// the check in [`Collector::draw_image`] would come after the memory is spent. Only the codec
-/// headers are read here. A codec behind another filter is left to the decoder's own limits.
+/// headers are read here, for a codec that is the stream's first filter. A codec behind another
+/// filter (`[/FlateDecode /JPXDecode]`) is bounded while it decodes instead: [`open`] sets the
+/// document's JPEG 2000 and JBIG2 pixel limit to [`MAX_IMAGE_PIXELS`], and a JPEG decodes at no
+/// more than the picture's `/Width` and `/Height`, which `draw_image` checks first.
 fn check_codec_dimensions(pdf: &Pdf) -> Result<(), ImportError> {
     use hayro_syntax::Filter;
     use hayro_syntax::object::dict::keys::{DECODE_PARMS, DP, JBIG2_GLOBALS, SUBTYPE};
@@ -127,6 +130,13 @@ fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Load the PDF with the import's own picture limit: a JPEG 2000 or JBIG2 picture that would
+/// decode to more than [`MAX_IMAGE_PIXELS`] is refused by the decoder, wherever it sits in the
+/// stream's filter chain, before its pixels are allocated.
+fn open(bytes: &[u8], password: &str) -> Result<Pdf, LoadPdfError> {
+    Pdf::new_with_password_and_limits(bytes.to_vec(), password, DecodeLimits::default().with_max_image_pixels(MAX_IMAGE_PIXELS))
+}
+
 /// Identify PDF content even when the filename has no extension or a misleading one.
 pub fn is_pdf(bytes: &[u8]) -> bool {
     // PDF readers commonly accept a header after a short leading wrapper.
@@ -138,7 +148,7 @@ pub fn read(bytes: &[u8], password: Option<&str>) -> Result<(Document, ImportSum
     if bytes.len() > MAX_BYTES {
         return Err(ImportError::Limit("64 MiB input"));
     }
-    let pdf = Pdf::new_with_password(bytes.to_vec(), password.unwrap_or("")).map_err(|e| match e {
+    let pdf = open(bytes, password.unwrap_or("")).map_err(|e| match e {
         LoadPdfError::Decryption(hayro_syntax::DecryptionError::PasswordProtected) => {
             if password.is_some() {
                 ImportError::WrongPassword
@@ -164,6 +174,7 @@ pub fn read(bytes: &[u8], password: Option<&str>) -> Result<(Document, ImportSum
     let mut has_graphics = false;
     let mut missing_unicode = false;
     let mut complex_layout = false;
+    let mut skipped_pictures = false;
     let mut picture_only = false;
     let interpretation_warning = Arc::new(AtomicBool::new(false));
     for (index, page) in pdf.pages().iter().enumerate() {
@@ -209,6 +220,7 @@ pub fn read(bytes: &[u8], password: Option<&str>) -> Result<(Document, ImportSum
         has_graphics |= collector.has_graphics;
         missing_unicode |= collector.missing_unicode;
         complex_layout |= collector.complex_layout;
+        skipped_pictures |= collector.skipped_pictures;
         let paragraphs = reflow(collector, &mut doc)?;
         for (i, mut paragraph) in paragraphs.into_iter().enumerate() {
             if index > 0 && i == 0 {
@@ -236,6 +248,9 @@ pub fn read(bytes: &[u8], password: Option<&str>) -> Result<(Document, ImportSum
         summary.warnings.push(
             "Rotated, right-to-left or unusually positioned content needs review after conversion to horizontal text and inline pictures.".into(),
         );
+    }
+    if skipped_pictures {
+        summary.warnings.push("Some pictures with no area, or too large to place, were left out.".into());
     }
     if interpretation_warning.load(Ordering::Relaxed) {
         summary.warnings.push("The PDF interpreter reported unsupported or unreadable content; inspect the converted document.".into());
@@ -278,6 +293,8 @@ struct Collector {
     has_graphics: bool,
     missing_unicode: bool,
     complex_layout: bool,
+    /// A picture with no area, or one too large to place, was left out.
+    skipped_pictures: bool,
 }
 
 impl Collector {
@@ -285,10 +302,6 @@ impl Collector {
     // Type1/standard-font metadata. Its documented cache key identifies the resource dictionary.
     fn register_type1_fonts(&mut self, fonts: &Dict<'_>) {
         for (name, _) in fonts.entries() {
-            if self.fonts.len() >= MAX_FONTS {
-                self.error = Some(ImportError::Limit("4096 fonts per page"));
-                return;
-            }
             let Some(font) = fonts.get::<Dict<'_>>(name.as_str()) else { continue };
             if !font.get::<Name<'_>>(b"Subtype").is_some_and(|n| matches!(n.as_str(), "Type1" | "MMType1")) {
                 continue;
@@ -302,8 +315,14 @@ impl Collector {
                 .iter()
                 .find_map(|suffix| base.strip_suffix(suffix))
                 .unwrap_or(base);
+            // Only a font this registers counts toward the limit, as in `draw_glyph`.
+            let key = font.cache_key();
+            if !self.fonts.contains_key(&key) && self.fonts.len() >= MAX_FONTS {
+                self.error = Some(ImportError::Limit("4096 fonts per page"));
+                return;
+            }
             self.fonts.insert(
-                font.cache_key(),
+                key,
                 Arc::new(CharProps {
                     font: Some(family.to_string()),
                     bold: Some(weight >= 600 || base.contains("Bold")),
@@ -328,6 +347,7 @@ impl Collector {
             has_graphics: false,
             missing_unicode: false,
             complex_layout: false,
+            skipped_pictures: false,
         }
     }
 }
@@ -415,20 +435,23 @@ impl Device<'_> for Collector {
             return;
         }
         let count = u64::from(image.width()) * u64::from(image.height());
-        if count == 0
-            || count > MAX_IMAGE_PIXELS
-            || self.pixels + count > MAX_TOTAL_PIXELS
-            || self.previous_images + self.pictures.len() >= MAX_IMAGES
-        {
+        if count == 0 {
+            self.skipped_pictures = true;
+            return;
+        }
+        if count > MAX_IMAGE_PIXELS || self.pixels + count > MAX_TOTAL_PIXELS || self.previous_images + self.pictures.len() >= MAX_IMAGES {
             self.error = Some(ImportError::Limit("picture size/count (16 MP each, 64 MP total, 1000 pictures)"));
             return;
         }
-        self.pixels += count;
         let bounds = transform.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(image.width()), f64::from(image.height())));
-        if !bounds.is_finite() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-            self.error = Some(ImportError::Invalid);
+        // A degenerate placement (a zero-scale `cm` for a hidden placeholder) or one too large for
+        // the document's f32 sizes leaves this picture out; the rest of the import carries on.
+        let (width, height) = (bounds.width() as f32, bounds.height() as f32);
+        if !bounds.is_finite() || !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            self.skipped_pictures = true;
             return;
         }
+        self.pixels += count;
         let mut decoded = None;
         match image {
             Image::Raster(image) => image.with_rgba(
@@ -506,13 +529,7 @@ impl Device<'_> for Collector {
             self.error = Some(ImportError::Image(e.to_string()));
             return;
         }
-        self.pictures.push(Picture {
-            x: bounds.x0,
-            y: bounds.y0,
-            width: bounds.width() as f32,
-            height: bounds.height() as f32,
-            bytes: bytes.into_inner(),
-        });
+        self.pictures.push(Picture { x: bounds.x0, y: bounds.y0, width, height, bytes: bytes.into_inner() });
     }
 
     fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'_>, _: &PathDrawMode) {

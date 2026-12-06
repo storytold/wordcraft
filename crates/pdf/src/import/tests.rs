@@ -194,3 +194,52 @@ fn codec_dimensions_beyond_the_limit_are_refused_before_decoding() {
     assert_eq!(jpeg_dimensions(jpeg), Some((20000, 20000)));
     assert!(matches!(read(&bytes, None), Err(ImportError::Limit(_))));
 }
+
+#[test]
+fn degenerate_picture_placements_are_left_out_and_the_rest_imports() {
+    // One picture drawn at zero scale (a hidden placeholder), one scaled past what an f32
+    // size can hold (finite as f64, infinite as f32), and text that must still import.
+    let image =
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 6 >>\nstream\nabcdef\nendstream";
+    let bytes = pdf(
+        &[
+            "BT /F1 12 Tf 72 720 Td (Kept text) Tj ET q 0 0 0 0 72 500 cm /Im Do Q",
+            "BT /F1 12 Tf 72 720 Td (More text) Tj ET q 300000000000000000000000000000000000000 0 0 1 0 0 cm 10 0 0 1 0 0 cm /Im Do Q",
+        ],
+        &[image],
+    );
+    let (doc, summary) = read(&bytes, None).expect("a degenerate picture must not abort the import");
+    let text = doc.plain_text(StoryRef::Body);
+    assert!(text.contains("Kept text") && text.contains("More text"), "{text:?}");
+    assert_eq!(summary.images, 0);
+    assert!(summary.warnings.iter().any(|w| w.contains("left out")), "{:?}", summary.warnings);
+}
+
+#[test]
+fn codec_behind_another_filter_is_bounded_while_it_decodes() {
+    // A JBIG2 page of 5000 x 5000 (25 MP, over the import's 16 MP) behind ASCIIHexDecode, so
+    // the header pre-check does not see it: the decoder must refuse it under the import's
+    // limits, though it decodes under the library's defaults.
+    let mut jbig2 = vec![0, 0, 0, 0, 0x30, 0x00, 0x01, 0, 0, 0, 19];
+    jbig2.extend_from_slice(&5000u32.to_be_bytes());
+    jbig2.extend_from_slice(&5000u32.to_be_bytes());
+    jbig2.extend_from_slice(&[0; 11]);
+    jbig2.extend_from_slice(&[0, 0, 0, 1, 0x31, 0x00, 0x01, 0, 0, 0, 0]);
+    let hex: String = jbig2.iter().map(|b| format!("{b:02X}")).collect::<String>() + ">";
+    let image = format!(
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ImageMask true /Filter [/ASCIIHexDecode /JBIG2Decode] /Length {} >>\nstream\n{hex}\nendstream",
+        hex.len()
+    );
+    let bytes = pdf(&["BT /F1 12 Tf 72 720 Td (Text) Tj ET"], &[&image]);
+    let decoded = |pdf: &Pdf| {
+        pdf.objects()
+            .into_iter()
+            .find_map(|o| match o {
+                hayro_syntax::object::Object::Stream(s) if s.filters().len() == 2 => Some(s.decoded().is_ok()),
+                _ => None,
+            })
+            .expect("the picture stream")
+    };
+    assert!(decoded(&Pdf::new(bytes.clone()).unwrap()), "the library's own limit admits 25 MP");
+    assert!(!decoded(&open(&bytes, "").unwrap()), "the import's limit must refuse it");
+}
