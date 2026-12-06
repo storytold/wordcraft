@@ -2152,56 +2152,87 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
 /// output segment can take that source run's formatting. An object's flattened text (or a broken
 /// marker's placeholder) maps to the marker's own range, which is the nearest formatting the
 /// object has.
-fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
-    fn push(v: &mut Vec<Tok<'_>>, cur: &mut String, start: usize, end: usize, c: char, characters: bool) {
-        cur.push(c);
-        if characters || c == ' ' {
-            v.push(Tok::Text(std::mem::take(cur), start..end));
+///
+/// When `ruby_boundary` is true (i.e. `whiteSpace=false` on a paragraph containing a Ruby object),
+/// whitespace runs immediately touching Ruby objects are normalized directly during tokenization:
+/// - Leading whitespace (including tabs / Unicode spaces) right after a Ruby object accumulates
+///   into a single whitespace token in O(1) per character, and the first non-whitespace character
+///   starts a new token at its own exact source byte offset (preserving per-field formatting even
+///   when flattened objects precede it).
+/// - Contiguous whitespace tokens right before a Ruby object are absorbed into a preceding
+///   whitespace-terminated word token (or coalesced into one whitespace token when standalone).
+fn tokens(p: &Paragraph, characters: bool, ruby_boundary: bool) -> Vec<Tok<'_>> {
+    struct State<'a> {
+        v: Vec<Tok<'a>>,
+        cur: String,
+        cur_start: usize,
+        cur_end: usize,
+        characters: bool,
+        after_ruby: bool,
+    }
+    impl<'a> State<'a> {
+        fn flush(&mut self) {
+            if !self.cur.is_empty() {
+                self.v.push(Tok::Text(std::mem::take(&mut self.cur), self.cur_start..self.cur_end));
+            }
+        }
+
+        fn push_char(&mut self, c: char, start: usize, end: usize) {
+            if self.after_ruby {
+                if c.is_whitespace() {
+                    if self.cur.is_empty() {
+                        self.cur_start = start;
+                    }
+                    self.cur.push(c);
+                    self.cur_end = end;
+                    return;
+                }
+                self.flush();
+                self.after_ruby = false;
+            }
+            if self.cur.is_empty() {
+                self.cur_start = start;
+            }
+            self.cur.push(c);
+            self.cur_end = end;
+            if self.characters || c == ' ' {
+                self.flush();
+            }
         }
     }
-    let mut v = Vec::new();
-    let mut cur = String::new();
-    let mut cur_start = 0usize;
+
+    let mut st = State { v: Vec::new(), cur: String::new(), cur_start: 0, cur_end: 0, characters, after_ruby: false };
     let mut objects = p.objects.iter();
     for (i, c) in p.text.char_indices() {
         let marker = i..i + OBJ.len_utf8();
         if c != OBJ {
-            if cur.is_empty() {
-                cur_start = i;
-            }
-            push(&mut v, &mut cur, cur_start, i + c.len_utf8(), c, characters);
+            st.push_char(c, i, i + c.len_utf8());
             continue;
         }
         match objects.next() {
             Some(o) if o.plain_text().is_empty() || matches!(o, InlineObject::Ruby { .. }) => {
-                if !cur.is_empty() {
-                    v.push(Tok::Text(std::mem::take(&mut cur), cur_start..i));
+                st.flush();
+                if ruby_boundary && matches!(o, InlineObject::Ruby { .. }) {
+                    coalesce_ws_before_ruby(&mut st.v);
+                    st.after_ruby = true;
                 }
-                v.push(Tok::Obj(o, marker));
+                st.v.push(Tok::Obj(o, marker));
             }
             Some(o) => {
                 for c in o.plain_text().chars() {
-                    if cur.is_empty() {
-                        cur_start = i;
-                    }
-                    push(&mut v, &mut cur, cur_start, marker.end, c, characters);
+                    st.push_char(c, marker.start, marker.end);
                 }
             }
             None => {
                 // A marker without its object (a broken paragraph): kept as a visible
                 // placeholder, so the loss shows in the result instead of vanishing.
                 log::warn!("compare: an object marker without its object");
-                if cur.is_empty() {
-                    cur_start = i;
-                }
-                push(&mut v, &mut cur, cur_start, marker.end, char::REPLACEMENT_CHARACTER, characters);
+                st.push_char(char::REPLACEMENT_CHARACTER, marker.start, marker.end);
             }
         }
     }
-    if !cur.is_empty() {
-        v.push(Tok::Text(cur, cur_start..p.text.len()));
-    }
-    v
+    st.flush();
+    st.v
 }
 
 fn is_ruby_tok(t: &Tok<'_>) -> bool {
@@ -2220,25 +2251,6 @@ fn tok_has_non_ws(t: &Tok<'_>) -> bool {
     match t {
         Tok::Text(s, _) => s.chars().any(|c| !c.is_whitespace()),
         Tok::Obj(o, _) => o.plain_text().chars().any(|c| !c.is_whitespace()),
-    }
-}
-
-fn split_text_at(text: String, range: std::ops::Range<usize>, mid: usize) -> ((String, std::ops::Range<usize>), (String, std::ops::Range<usize>)) {
-    let (left_range, right_range) =
-        if range.len() == text.len() { (range.start..range.start + mid, range.start + mid..range.end) } else { (range.clone(), range) };
-    let (left, right) = text.split_at(mid);
-    ((left.to_string(), left_range), (right.to_string(), right_range))
-}
-
-fn push_or_coalesce_ws(out: &mut Vec<Tok<'_>>, ws: String, range: std::ops::Range<usize>) {
-    if let Some(Tok::Text(prev, prev_range)) = out.last_mut()
-        && !prev.is_empty()
-        && prev.chars().all(char::is_whitespace)
-    {
-        prev.push_str(&ws);
-        prev_range.end = prev_range.end.max(range.end);
-    } else {
-        out.push(Tok::Text(ws, range));
     }
 }
 
@@ -2275,51 +2287,6 @@ fn coalesce_ws_before_ruby(out: &mut Vec<Tok<'_>>) {
         target.push_str(&extra);
         target_range.end = target_range.end.max(end);
     }
-}
-
-/// Normalizes whitespace runs immediately touching Ruby objects when `white_space` is ignored:
-/// - Leading whitespace (including tabs / Unicode spaces) right after a Ruby object is split off
-///   and contiguous whitespace tokens after Ruby are coalesced into one whitespace token.
-/// - Contiguous whitespace tokens right before a Ruby object are absorbed into a preceding
-///   whitespace-terminated word token (or coalesced into one whitespace token when standalone).
-///
-/// This makes repeated spaces at a Ruby boundary collapse to a single comparable token while
-/// preserving every original character for Accept/Reject output.
-fn normalize_ruby_boundary_tokens<'a>(toks: Vec<Tok<'a>>) -> Vec<Tok<'a>> {
-    let mut out: Vec<Tok<'a>> = Vec::with_capacity(toks.len());
-    let mut after_ruby = false;
-    for tok in toks {
-        match tok {
-            Tok::Obj(o, range) => {
-                if matches!(o, InlineObject::Ruby { .. }) {
-                    coalesce_ws_before_ruby(&mut out);
-                    after_ruby = true;
-                } else if !o.plain_text().is_empty() {
-                    after_ruby = false;
-                }
-                out.push(Tok::Obj(o, range));
-            }
-            Tok::Text(s, range) if after_ruby => {
-                if s.chars().all(char::is_whitespace) {
-                    push_or_coalesce_ws(&mut out, s, range);
-                } else if let Some(ws_end) = s.char_indices().find(|&(_, c)| !c.is_whitespace()).map(|(i, _)| i)
-                    && ws_end > 0
-                {
-                    let ((ws, ws_range), (rest, rest_range)) = split_text_at(s, range, ws_end);
-                    push_or_coalesce_ws(&mut out, ws, ws_range);
-                    out.push(Tok::Text(rest, rest_range));
-                    after_ruby = false;
-                } else {
-                    out.push(Tok::Text(s, range));
-                    after_ruby = false;
-                }
-            }
-            Tok::Text(s, range) => {
-                out.push(Tok::Text(s, range));
-            }
-        }
-    }
-    out
 }
 
 fn touches_ruby_left(toks: &[Tok<'_>], idx: usize) -> bool {
@@ -2487,10 +2454,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     };
     let plain_revised = ctx.plain_revised;
     let (span_a, span_b) = (ruby_text_span(a, ctx.opts), ruby_text_span(b, ctx.opts));
-    let (ta, tb) = (
-        if span_a.is_some() { normalize_ruby_boundary_tokens(tokens(a, chars)) } else { tokens(a, chars) },
-        if span_b.is_some() { normalize_ruby_boundary_tokens(tokens(b, chars)) } else { tokens(b, chars) },
-    );
+    let (ta, tb) = (tokens(a, chars, span_a.is_some()), tokens(b, chars, span_b.is_some()));
     let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
     let (ka, kb) = (word_diff_keys(&doc.parts, ctx.opts, &ta, span_a), word_diff_keys(&doc.parts, ctx.opts, &tb, span_b));
     let ops = lcs_ops(&ka, &kb, ctx.budget);

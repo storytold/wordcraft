@@ -2160,3 +2160,114 @@ fn compare_character_level_keeps_matched_ruby_out_of_noise_folding() {
         .collect();
     assert_eq!(plain_tracked, vec![("A0D".to_string(), false, true), ("X0Y".to_string(), true, false)]);
 }
+
+/// #8049 CodeRabbit 4817797835: splitting leading whitespace after a Ruby object under
+/// `whiteSpace: false` must use the exact per-character source offsets from tokenization rather
+/// than inferring offsets from `range.len() == text.len()`. Adjacent flattened fields whose
+/// combined result length happens to match their two 3-byte markers (`"\t\t\t\tX"` + `"\t"` = 6
+/// bytes), as well as mixed flattened + plain text (`"\t\t"` + `"X"`), must keep the run
+/// formatting of the source element that actually produced `X`.
+#[test]
+fn compare_ruby_boundary_split_uses_source_offsets_for_flattened_fields() {
+    let field = |result: &str| InlineObject::Field {
+        instr: "MERGEFIELD probe".into(),
+        result: result.into(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let plain = CharProps::default();
+    let ruby = ruby_with_text("漢", "かん", false);
+
+    // 1. Equal-byte-length coincidence: two 3-byte field markers (6 bytes) produce "\t\t\t\tX" + "\t"
+    //    (6 bytes). The first field is bold and owns 'X'; the second field is not bold.
+    let make_equal_len = |prefix: &str| {
+        let mut p = Paragraph::with_text(prefix, plain.clone());
+        let at = p.len();
+        p.insert_object(at, ruby.clone(), &plain).unwrap();
+        let at = p.len();
+        p.insert_object(at, field("\t\t\t\tX"), &bold).unwrap();
+        let at = p.len();
+        p.insert_object(at, field("\t"), &plain).unwrap();
+        p
+    };
+    let (_, doc_eq) = compare_ruby_docs(
+        "ruby-split-equal-len-fields",
+        make_equal_len("old "),
+        make_equal_len("new "),
+        json!({"whiteSpace": false}),
+    );
+    let p_eq = doc_eq.body[0].as_para().unwrap();
+    let x_off = p_eq.text.find('X').expect("'X' must appear in output");
+    assert_eq!(
+        p_eq.props_of_char(x_off).bold,
+        Some(true),
+        "'X' produced by the first bold field must keep bold after Ruby boundary split"
+    );
+
+    // 2. Deleted side preserves the bold field's formatting on 'X' so Reject All restores bold.
+    let mut rev_y = Paragraph::new();
+    rev_y.insert_object(0, ruby.clone(), &plain).unwrap();
+    let at = rev_y.len();
+    rev_y.insert_text(at, " Y", &plain).unwrap();
+    let (_, doc_del) =
+        compare_ruby_docs("ruby-split-deleted-bold-field", make_equal_len(""), rev_y, json!({"whiteSpace": false}));
+    let p_del = doc_del.body[0].as_para().unwrap();
+    let x_del_off = p_del.text.find('X').expect("deleted 'X' must appear in output");
+    assert_eq!(p_del.props_of_char(x_del_off).bold, Some(true), "deleted 'X' must keep bold for Reject All");
+    let mut rej_s = Session::new(doc_del);
+    rej_s.run("review.rejectAll", &json!({})).unwrap();
+    let rej_p = rej_s.doc.body[0].as_para().unwrap();
+    let x_rej_off = rej_p.text.find('X').expect("'X' restored by Reject All");
+    assert_eq!(rej_p.props_of_char(x_rej_off).bold, Some(true), "Reject All must restore bold on 'X'");
+
+    // 3. Unequal-byte-length mixed case: non-bold Field("\t\t") (3-byte marker, 2-byte text)
+    //    followed by bold plain text "X" (1 byte).
+    let make_mixed = |prefix: &str| {
+        let mut p = Paragraph::with_text(prefix, plain.clone());
+        let at = p.len();
+        p.insert_object(at, ruby.clone(), &plain).unwrap();
+        let at = p.len();
+        p.insert_object(at, field("\t\t"), &plain).unwrap();
+        let at = p.len();
+        p.insert_text(at, "X", &bold).unwrap();
+        p
+    };
+    let (_, doc_mix) = compare_ruby_docs(
+        "ruby-split-mixed-field-and-plain",
+        make_mixed("old "),
+        make_mixed("new "),
+        json!({"whiteSpace": false}),
+    );
+    let p_mix = doc_mix.body[0].as_para().unwrap();
+    let x_mix_off = p_mix.text.find('X').expect("'X' must appear in output");
+    assert_eq!(
+        p_mix.props_of_char(x_mix_off).bold,
+        Some(true),
+        "bold plain 'X' after non-bold whitespace field must keep bold"
+    );
+}
+
+/// #8049 CodeRabbit 4817797839: a long run of ASCII spaces after a Ruby object under
+/// `whiteSpace: false` collapses into a single boundary separator token without quadratic rescanning
+/// and keeps exact Accept/Reject endpoints.
+#[test]
+fn compare_ruby_boundary_long_whitespace_run_collapses_after_ruby() {
+    let spaces = " ".repeat(100_000);
+    let ruby = ruby_with_text("A", "read", false);
+    let orig_p = para_with_surrounding_text_and_ruby("old ", ruby.clone(), &format!("{spaces}After"));
+    let rev_p = para_with_surrounding_text_and_ruby("new ", ruby.clone(), " After");
+    let (_, doc) = compare_ruby_docs("ruby-long-ws-after", orig_p, rev_p, json!({"whiteSpace": false}));
+    let p = doc.body[0].as_para().unwrap();
+    assert_eq!(p.objects, vec![ruby], "Ruby stays matched across long whitespace collapse");
+    let tracked: Vec<(String, bool, bool)> = p
+        .run_ranges()
+        .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+        .map(|(rng, c)| (p.text[rng].to_string(), c.ins.is_some(), c.del.is_some()))
+        .collect();
+    assert_eq!(tracked, vec![("old ".to_string(), false, true), ("new ".to_string(), true, false)]);
+    assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), "new A After");
+    assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), "old A After");
+}
