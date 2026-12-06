@@ -736,6 +736,30 @@ fn picture_border_round_dot_is_not_square() {
     assert!(corner < 255, "the corner of the band is not square: {corner}");
     let top: Vec<u8> = (0..img.width()).map(|x| img.get_pixel(x, 0).0[3]).collect();
     assert!(top.iter().any(|a| *a > 0), "the dots are painted");
+    // The dot's soft edge is laid over the picture, not over its pixels: the picture's own
+    // area stays opaque. The band's own thickness is the one a solid border of the same
+    // weight draws, so it is measured on a second picture.
+    let mut solid = Session::new(wordcraft_doc::Document::new());
+    solid.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(20, 10))})).unwrap();
+    solid.run("picture.border", &json!({"color": "FF0000", "weight": 2.0})).unwrap();
+    let (bx, by) = band_px(&solid);
+    let mut picture_area = (by as u32..img.height() - by as u32).flat_map(|y| (bx as u32..img.width() - bx as u32).map(move |x| (x, y)));
+    assert!(picture_area.all(|(x, y)| img.get_pixel(x, y).0[3] == 255), "the picture's own pixels stay opaque under the dots");
+}
+
+/// #9231: a resize that changes the picture's scale by a large factor draws a dotted band
+/// again, even when the ratio between the two axes' scale is small.
+#[test]
+fn picture_border_pixel_dots_are_drawn_again_after_a_large_scale_change() {
+    let data = super::super::insert::base64_encode(&png(400, 400));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 4.0, "height": 4000.0, "lockAspect": false})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "width": 4, "dash": "dot"})).unwrap();
+    let before = picture_bitmap(&s);
+    s.run("picture.size", &json!({"width": 40.0, "height": 4000.0, "lockAspect": false})).unwrap();
+    let after = picture_bitmap(&s);
+    assert_ne!(before.as_raw(), after.as_raw(), "the dotted band is drawn again for the new scale");
 }
 
 /// #9231: a round dot is round on the page, even when the picture is squashed on it: the dot's

@@ -621,7 +621,9 @@ fn resize_border(s: &mut Session) -> CmdResult {
             && let (Some((dw, dh)), Some(before)) = (s.doc.media.get(&media).and_then(|b| wordcraft_render::image_size(b)), look.scale_ratio)
         {
             let now = Scale::of(dw, dh, w, h);
-            if now.y > 0.0 && (now.x / now.y - before).abs() > 0.01 * before.abs().max(1.0) {
+            // The tolerance is relative to the ratio itself, so a change is found whatever
+            // the ratio is: a picture shown 4 pt wide has a ratio far below one.
+            if now.y > 0.0 && before > 0.0 && (now.x / now.y - before).abs() > 0.01 * before {
                 return relook(s, |_, _| {});
             }
         }
@@ -974,7 +976,15 @@ fn dot(out: &mut image::RgbaImage, cx: f32, cy: f32, rx: f32, ry: f32, color: [u
                 continue;
             }
             let p = out.get_pixel_mut(px as u32, py as u32);
-            p.0 = [color[0], color[1], color[2], (color[3] as f32 * k).round() as u8];
+            // The dot is laid over what is there: its soft edge must not paint over the
+            // picture's own pixels (#9231).
+            let sa = (color[3] as f32 * k).clamp(0.0, 255.0) / 255.0;
+            let da = p.0[3] as f32 / 255.0;
+            let out_a = sa + da * (1.0 - sa);
+            let over = |c: u8, d: u8| {
+                if out_a <= 0.0 { 0 } else { (c as f32 * sa + d as f32 * da * (1.0 - sa) / out_a).round() as u8 }
+            };
+            p.0 = [over(color[0], p.0[0]), over(color[1], p.0[1]), over(color[2], p.0[2]), (out_a * 255.0).round().clamp(0.0, 255.0) as u8];
         }
     }
 }
