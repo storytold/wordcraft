@@ -823,18 +823,21 @@ impl DocLayout {
         let lines = page_lines(c.page);
         let here = lines.iter().position(|(path, para, li)| *path == &pos.path && *li == para.line_of(pos.off))?;
         let adjacent;
+        let current = (&pos.path, lines[here].2);
+        // A repeated table heading lays out the same paths and line indexes on the adjacent page.
+        // Look for a line past the current one in reading order, including another line of this paragraph.
         let (path, para, li) = if next {
             if let Some(t) = lines.get(here + 1) {
                 t
             } else {
                 adjacent = if crosses_pages { page_lines(c.page + 1) } else { Vec::new() };
-                adjacent.first()?
+                adjacent.iter().find(|(path, _, li)| (*path, *li) > current)?
             }
         } else if let Some(prev) = here.checked_sub(1).and_then(|i| lines.get(i)) {
             prev
         } else {
             adjacent = if crosses_pages { page_lines(c.page.checked_sub(1)?) } else { Vec::new() };
-            adjacent.last()?
+            adjacent.iter().rfind(|(path, _, li)| (*path, *li) < current)?
         };
         let gx = match goal {
             Some(g) => g,
