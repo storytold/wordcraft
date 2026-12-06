@@ -26,6 +26,7 @@ pub(crate) struct Parked {
     /// The comment panel's selection and the comment and reply text typed in this document and not
     /// yet written to it.
     pub(crate) comments: craft::review::ui::CommentsPanelState,
+    pub(crate) comment_draft_id: Option<u32>,
 }
 
 impl WordApp {
@@ -51,7 +52,6 @@ impl WordApp {
     /// front instead, or a new one opens for it.
     pub(crate) fn sync_document(&mut self) {
         self.reconcile_closing();
-        self.prune_closed_comment_drafts();
         let id = self.session.document_id();
         if self.windows.native() {
             self.prune_windows();
@@ -91,15 +91,7 @@ impl WordApp {
         {
             let _ = self.session.close_document(placeholder);
             self.parked.remove(&placeholder);
-            self.prune_closed_comment_drafts();
         }
-    }
-
-    /// Drop pane comment drafts and new-comment markers for documents that are no longer open.
-    pub(crate) fn prune_closed_comment_drafts(&mut self) {
-        let session = &self.session;
-        self.canvas.comment_drafts.retain(|(d, _), _| session.is_open(*d));
-        self.canvas.new_comments.retain(|(d, _)| session.is_open(*d));
     }
 
     /// The active document is `to` and no longer `from`: `from`'s own state is put aside (or
@@ -119,6 +111,7 @@ impl WordApp {
             autosave_choice: self.autosave_choice.take(),
             read_from: self.read_from.take(),
             comments: std::mem::take(&mut self.canvas.comments),
+            comment_draft_id: self.canvas.comment_draft_id.take(),
         };
         if self.session.is_open(from) {
             self.parked.insert(from, leaving);
@@ -130,9 +123,9 @@ impl WordApp {
         self.autosave_choice = back.autosave_choice;
         self.read_from = back.read_from;
         self.canvas.comments = back.comments;
+        self.canvas.comment_draft_id = back.comment_draft_id;
         let session = &self.session;
         self.parked.retain(|d, _| session.is_open(*d));
-        self.prune_closed_comment_drafts();
         seen
     }
 
@@ -196,7 +189,7 @@ impl WordApp {
         if id == self.session.document_id() {
             return panes::has_comment_drafts(self);
         }
-        self.parked.get(&id).is_some_and(|p| panes::state_has_drafts(&p.comments)) || self.canvas.comment_drafts.keys().any(|(doc, _)| *doc == id)
+        self.parked.get(&id).is_some_and(|p| panes::state_has_drafts(&p.comments))
     }
 
     /// The open documents with work that would be lost on quitting: the shown one first, then

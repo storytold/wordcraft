@@ -196,13 +196,64 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
 mod tests {
     use std::collections::HashSet;
 
+    use egui_kittest::kittest::{By, Queryable};
+    use serde_json::json;
+    use wordcraft_engine::Session;
+
+    use crate::WordApp;
+
+    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
+        for clipped in shapes {
+            match &clipped.shape {
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        out.push(s);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+    }
+
+    fn button_icon_signature(shapes: &[&egui::Shape], rect: egui::Rect) -> Vec<(egui::TextureId, usize, Vec<[i32; 2]>)> {
+        // SvgIcon paints a textured mesh (distinct from text glyphs and flat background rects).
+        // Recording its texture id, vertex count, and bounds-relative vertices distinguishes
+        // every rendered icon even when buttons share the same size or arrangement.
+        let mut sig = Vec::new();
+        for s in shapes {
+            if let egui::Shape::Mesh(mesh) = s {
+                let bounds = mesh.calc_bounds();
+                if rect.expand(1.5).contains_rect(bounds) && !mesh.vertices.is_empty() && mesh.texture_id != egui::TextureId::Managed(0) {
+                    let pts = mesh
+                        .vertices
+                        .iter()
+                        .map(|v| [((v.pos.x - bounds.min.x) * 10.0).round() as i32, ((v.pos.y - bounds.min.y) * 10.0).round() as i32])
+                        .collect();
+                    sig.push((mesh.texture_id, mesh.vertices.len(), pts));
+                }
+            }
+        }
+        sig
+    }
+
     #[test]
     fn picture_format_buttons_have_distinct_registered_icons() {
-        let unique: HashSet<&str> = super::ADJUST_AND_STYLE_ICONS.into_iter().collect();
-        assert_eq!(unique.len(), super::ADJUST_AND_STYLE_ICONS.len(), "buttons must not share icons");
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        a.run("insert.picture", json!({"data": super::super::tests::png_data()})).unwrap();
+        let h = super::super::tests::tab_harness(a, "Picture Format");
 
-        for name in super::ADJUST_AND_STYLE_ICONS.into_iter().chain(["resetGraphic"]) {
-            assert!(crate::icons::WORDCRAFT_ICONS.icons.iter().any(|(n, _)| *n == name), "missing icon `{name}`");
+        let mut shapes = Vec::new();
+        collect_shapes(&h.output().shapes, &mut shapes);
+
+        let mut seen = HashSet::new();
+        for label in ["Corrections", "Color", "Transparency", "Reset", "Styles", "Border"] {
+            let node = h
+                .query_all(By::new().role(egui::accesskit::Role::Button).label(label))
+                .next()
+                .unwrap_or_else(|| panic!("missing Picture Format button `{label}`"));
+            let sig = button_icon_signature(&shapes, node.rect());
+            assert!(!sig.is_empty(), "Picture Format button `{label}` did not paint a registered icon");
+            assert!(seen.insert(sig), "Picture Format button `{label}` shares a rendered icon with another button");
         }
     }
 }

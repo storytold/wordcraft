@@ -7,9 +7,10 @@ use craft::automation::synthetic::input_method;
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
 use craft::ui::runtime::windows::{WindowAction, WindowHost, windowless_root};
 use serde_json::{Value, json};
+use wordcraft_engine::{CmdResult, Session};
 
 use super::screenshots::render_png;
-use crate::WordApp;
+use crate::{WordApp, documents::Parked};
 
 fn ok(v: Value) -> Reply {
     Reply::from_result(Ok(v))
@@ -214,11 +215,7 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
                     return err(e);
                 }
                 return match app.session.close_document(doc) {
-                    Ok(()) => {
-                        app.parked.remove(&doc);
-                        app.prune_closed_comment_drafts();
-                        ok(json!({"closed": true, "id": doc, "documents": app.session.documents()}))
-                    }
+                    Ok(()) => ok(json!({"closed": true, "id": doc, "documents": app.session.documents()})),
                     Err(e) => err(e),
                 };
             }
@@ -236,19 +233,8 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
                     return err(e);
                 }
             }
-            let flush = id == "review.resolveComment";
-            let parked = app.parked.get_mut(&doc).filter(|_| flush);
-            let pane_drafts = &mut app.canvas.comment_drafts;
-            let new_comments = &mut app.canvas.new_comments;
-            let r = app.session.with_document(doc, |s| {
-                if flush {
-                    crate::panes::flush_parked_comment_drafts(s, doc, parked.map(|p| &mut p.comments), pane_drafts, new_comments);
-                }
-                s.run(id, &params)
-            });
-            if id == "file.closeDocument" && r.is_ok() {
-                app.prune_closed_comment_drafts();
-            }
+            let parked = app.parked.get_mut(&doc);
+            let r = app.session.with_document(doc, |s| run_parked_command(s, parked, id, &params));
             // UI requests the command made carry `document`, so the window can tell they aren't
             // about the document it shows. A command that changes nothing opens the dialog it asks for, as in
             // `after_command`.
@@ -261,6 +247,17 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
             reply(r)
         }
     }
+}
+
+/// Apply the same draft identity rules when the addressed document isn't on screen.
+fn run_parked_command(session: &mut Session, parked: Option<&mut Parked>, command: &str, params: &Value) -> CmdResult {
+    let Some(parked) = parked else { return session.run(command, params) };
+    if command == "review.resolveComment" && wordcraft_engine::cmd::review::resolve_comment_target(session, params).is_ok() {
+        crate::panes::flush_parked_comment_drafts(session, &mut parked.comments, &mut parked.comment_draft_id);
+    }
+    let result = session.run(command, params);
+    crate::panes::reconcile_comment_draft(&session.doc, &mut parked.comments, &mut parked.comment_draft_id);
+    result
 }
 
 /// Dispatches one control request: commands and inspection, parity, the library's input and

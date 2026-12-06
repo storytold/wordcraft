@@ -3229,6 +3229,24 @@ fn restoring_a_lowercase_i_preserves_the_deleted_separators_formatting_for_typin
 }
 
 #[test]
+fn moving_the_caret_away_and_back_drops_the_pending_lowercase_i_restore() {
+    let mut s = typed("so i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I ");
+    run(&mut s, "caret.left", json!({}));
+    run(&mut s, "caret.right", json!({}));
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I", "caret move via command clears pronoun restore");
+
+    let mut s = typed("so i ");
+    let after = s.sel.clone();
+    let start = crate::Selection::caret(Pos { off: 0, ..after.focus.clone() });
+    s.set_selection(start);
+    s.set_selection(after);
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "So I", "caret move via set_selection clears pronoun restore");
+}
+
+#[test]
 fn restoring_a_lowercase_i_keeps_its_hyperlink() {
     let mut s = typed("so ");
     run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "ab"}));

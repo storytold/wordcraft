@@ -29,7 +29,6 @@ struct StateKey {
 pub(crate) struct StateCache {
     key: StateKey,
     value: Arc<Value>,
-    named_east_asian: bool,
 }
 
 impl StateCache {
@@ -937,26 +936,19 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
 /// What the ribbon shows: the formatting at the selection (mixed values are null), cached per
 /// document revision, selection, pending caret state, column selection, and font generation.
 pub fn cached_state(s: &Session) -> Arc<Value> {
-    state_with_named_east_asian_font(s).0
-}
-
-/// The cached formatting state and whether its common East Asian family comes from a
-/// named face or a resolved theme slot, rather than solely from Latin fallbacks.
-pub fn state_with_named_east_asian_font(s: &Session) -> (Arc<Value>, bool) {
     let key = state_key(s);
     {
         let cache = s.format_state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cached) = cache.as_ref()
             && cached.key == key
         {
-            return (Arc::clone(&cached.value), cached.named_east_asian);
+            return Arc::clone(&cached.value);
         }
     }
-    let (value, named_east_asian) = compute_state(s);
-    let value = Arc::new(value);
+    let value = Arc::new(compute_state(s));
     let mut cache = s.format_state.lock().unwrap_or_else(PoisonError::into_inner);
-    *cache = Some(StateCache { key, value: Arc::clone(&value), named_east_asian });
-    (value, named_east_asian)
+    *cache = Some(StateCache { key, value: Arc::clone(&value) });
+    value
 }
 
 /// What the ribbon shows: the formatting at the selection (mixed values are null).
@@ -988,7 +980,7 @@ fn selection_east_asian_font<'a>(doc: &'a Document, runs: &'a [ResolvedChar]) ->
     (Some(first), named)
 }
 
-fn compute_state(s: &Session) -> (Value, bool) {
+fn compute_state(s: &Session) -> Value {
     let all = resolved(s);
     let first = all.first().cloned();
     let same = |f: &dyn Fn(&ResolvedChar) -> Value| -> Value {
@@ -1006,10 +998,11 @@ fn compute_state(s: &Session) -> (Value, bool) {
     // in, fallback faces too, and which fonts change the layout.
     let shown_as = font.as_str().and_then(|f| crate::cmd::font::shown_as(&s.doc, f));
     let (font_ea, named_east_asian) = selection_east_asian_font(&s.doc, &all);
-    let state = json!({
+    json!({
         "font": font,
         "fontShownAs": shown_as,
         "fontEastAsia": font_ea,
+        "namedEastAsianFont": named_east_asian,
         "size": same(&|r| json!(r.size)),
         "bold": all.iter().all(shown_bold),
         "italic": all.iter().all(shown_italic),
@@ -1034,8 +1027,7 @@ fn compute_state(s: &Session) -> (Value, bool) {
         // The proofing language (a BCP 47 tag; null when mixed or unset) and "Do not check".
         "lang": same(&|r| json!(r.lang)),
         "noProof": all.iter().all(|r| r.no_proof),
-    });
-    (state, named_east_asian)
+    })
 }
 
 /// The selection's uniform highlight colour (`Some(None)` when uniformly unhighlighted), or `None`

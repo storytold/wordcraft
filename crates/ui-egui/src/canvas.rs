@@ -123,13 +123,11 @@ pub struct CanvasState {
     pub(crate) glide: crate::caret_glide::CaretGlide,
     /// The comment selection and drafts, shared by the Comments pane and the balloons.
     pub(crate) comments: craft::review::ui::CommentsPanelState,
+    /// Document comment ID of the inline draft; the shared editor stores only its current ordinal.
+    pub(crate) comment_draft_id: Option<u32>,
     /// Comment id whose edit field in the Comments pane should receive focus on the next pass (#8254).
     pub(crate) pending_comment_focus: Option<u32>,
-    /// Unsaved comment drafts typed in the Comments pane, keyed by `(document_id, comment_id)` so
-    /// creating or editing another comment preserves earlier unsaved drafts (#8254).
-    pub(crate) comment_drafts: std::collections::BTreeMap<(u64, u32), String>,
-    /// Newly created comments that have not yet been saved/committed, keyed by `(document_id, comment_id)`
-    /// so Cancel deletes only newly created comments (#8254).
+    /// Newly created comments not yet saved, keyed by `(document_id, comment_id)`, so Cancel deletes only those (#8254).
     pub(crate) new_comments: std::collections::BTreeSet<(u64, u32)>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
@@ -318,13 +316,14 @@ impl CanvasState {
             last_font_color: old.last_font_color,
             last_shading: old.last_shading,
             tab_kind: old.tab_kind,
-            comment_drafts: old.comment_drafts,
             new_comments: old.new_comments,
             // The window's page is the same widget, and keeps the keyboard it had: without its id the page would
             // count as unfocused for the pass that shows the new document, and report no editor to the input method.
             // The pages it placed were the old document's.
             shown: ShownPages { pages: Vec::new(), laid: Vec::new(), ..old.shown },
             scroll_to_caret: !seen,
+            comments: old.comments,
+            comment_draft_id: old.comment_draft_id,
             ime_reset,
             ..CanvasState::default()
         };
@@ -442,8 +441,8 @@ impl Default for CanvasState {
             glide: crate::caret_glide::CaretGlide::default(),
             comments: Default::default(),
             pending_comment_focus: None,
-            comment_drafts: std::collections::BTreeMap::new(),
             new_comments: std::collections::BTreeSet::new(),
+            comment_draft_id: None,
             context_request: None,
             ruler_gesture: None,
             control_popup: None,
@@ -657,10 +656,10 @@ pub(crate) fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usi
     // Find's places are the document's, not the preview's.
     if preview_sel(app).is_none() {
         let hint = app.session.page_hint;
-        // Highlight Navigation pane search results across all tabs while the pane is open (#9229).
+        // Highlight Navigation pane search results across all tabs while the pane is open (#9229, #9408).
         let found: Vec<(Pos, Pos)> = if app.session.find.highlight {
             app.session.find_highlights().iter().take(5000).cloned().collect()
-        } else if app.session.view.nav_pane && !app.session.find.results.is_empty() {
+        } else if app.session.view.nav_pane && crate::panes::results_match(app) && !app.session.find.results.is_empty() {
             app.session.find.results.iter().take(5000).cloned().collect()
         } else {
             Vec::new()
