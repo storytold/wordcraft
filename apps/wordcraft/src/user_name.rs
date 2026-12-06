@@ -186,15 +186,32 @@ fn passwd_full_name() -> Option<String> {
     }
 }
 
-/// The full name in the entry of a `passwd` file (`name:password:UID:GID:GECOS:home:shell` lines)
-/// whose uid field reads exactly `uid`, as the system's own lookup reads it. The name is the
-/// GECOS field up to its first comma (the rest is office and phone numbers), with `&` standing for
-/// the entry's name capitalised, a BSD convention. `None` without an entry, with a full name that
-/// has nothing any cleaning could keep (empty, blanks, control characters), or with a *name* that
-/// isn't UTF-8: the office and phone fields behind the first comma are never read, so a Latin-1 in
-/// one of them keeps nothing.
+/// The index of the GECOS field in a `passwd` line, as `getpwuid` reads this platform's file. Linux
+/// and the other System V descendants use seven fields, `name:password:uid:gid:GECOS:home:shell`,
+/// so the name is field 4. The BSDs use ten, `name:password:uid:gid:class:change:expire:GECOS:home:shell`,
+/// where field 4 is the login *class* (`default`, `staff`) and the name is field 7; reading field 4
+/// there would sign comments with the class instead of the person.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_arch = "wasm32"))))]
+const fn gecos_field() -> usize {
+    if cfg!(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")) { 7 } else { 4 }
+}
+
+/// The full name in the entry of a `passwd` file whose uid field reads exactly `uid`, as the
+/// system's own lookup reads it, taking the GECOS field at `gecos` (this platform's, from
+/// [`gecos_field`]). The name is the GECOS field up to its first comma (the rest is office and
+/// phone numbers), with `&` standing for the entry's name capitalised. `None` without an entry,
+/// with a full name that has nothing any cleaning could keep (empty, blanks, control characters),
+/// or with a *name* that isn't UTF-8: the office and phone fields behind the first comma are never
+/// read, so a Latin-1 in one of them keeps nothing.
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_arch = "wasm32"))))]
 fn full_name(passwd: &[u8], uid: &str) -> Option<String> {
+    full_name_at(passwd, uid, gecos_field())
+}
+
+/// [`full_name`] with the GECOS field named explicitly, so both the System V layout (field 4) and
+/// the BSD one (field 7) are tested on every host, not only where that layout is the real one.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_arch = "wasm32"))))]
+fn full_name_at(passwd: &[u8], uid: &str, gecos: usize) -> Option<String> {
     // As `getpwuid` reads the file: a line whose first character that is neither a space nor a tab is
     // `#` is a comment in the file, not an account, so it is skipped rather than matched. A
     // commented-out `#ada:x:1000:...` would otherwise answer for uid 1000 and outrank the live
@@ -211,7 +228,7 @@ fn full_name(passwd: &[u8], uid: &str) -> Option<String> {
     let account = std::str::from_utf8(entry.first()?).ok()?;
     // Only the part of GECOS before the first comma has to be UTF-8. The office and phone fields
     // behind it are never read, and a Latin-1 in one of them must not cost the person their name.
-    let gecos = entry.get(4)?;
+    let gecos = entry.get(gecos)?;
     let name = match gecos.iter().position(|&b| b == b',') {
         Some(comma) => &gecos[..comma],
         None => gecos,
@@ -291,7 +308,20 @@ fn lookup_id_dash_f() -> Option<String> {
         log::debug!("user name: id -F: {}", text.trim());
         return None;
     }
-    Some(text.trim().to_owned()).filter(|n| !n.is_empty())
+    id_full_name(&text)
+}
+
+/// The name `id -F` printed, or `None` when it named no real person. `id -F` prints the login name
+/// when the account has no real name and, when `getpwuid` finds no entry at all for the uid (a
+/// directory-service account the service does not answer for), the bare numeric uid. That number is
+/// not a name - saving it would sign the person's comments with it and, once saved, stop the next
+/// start from asking again - so output that is only ASCII digits is refused and the logon name
+/// takes its turn, as when the lookup fails. Blank output is refused for the same reason.
+#[cfg(any(target_os = "macos", test))]
+fn id_full_name(text: &str) -> Option<String> {
+    let name = text.trim();
+    let numeric_uid = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
+    (!name.is_empty() && !numeric_uid).then(|| name.to_owned())
 }
 
 /// `word` with its first letter upper case (`ada` → `Ada`).
@@ -381,6 +411,39 @@ mod tests {
         }
         assert_eq!(full_name(b"", "1000"), None, "an empty file");
         assert_eq!(full_name(b"ada:x:1000:1000:Ada Lovelace", "1000").as_deref(), Some("Ada Lovelace"), "no shell or home");
+    }
+
+    /// The BSD ten-field layout, where field 4 is the login class and the name is field 7. The
+    /// class must not be mistaken for the name, whatever platform this test happens to run on.
+    const PASSWD_BSD: &[u8] = b"ada:*:1000:1000:default:0:0:Ada Lovelace,Room 1:/home/ada:/bin/sh\n\
+        bob:*:1001:1001:staff:0:0::/home/bob:/bin/sh\n";
+
+    #[test]
+    fn a_bsd_passwd_entry_takes_field_seven_not_the_class_at_four() {
+        // The field index is platform-chosen, but both layouts are checked here: on Linux the
+        // BSD fixture with index 7, and the class at index 4 is not the name.
+        assert_eq!(full_name_at(PASSWD_BSD, "1000", 7).as_deref(), Some("Ada Lovelace"));
+        assert_eq!(full_name_at(PASSWD_BSD, "1000", 4).as_deref(), Some("default"), "field 4 is the login class, never the name");
+        assert_eq!(full_name_at(PASSWD_BSD, "1001", 7), None, "an empty GECOS field at seven is no name");
+        // The real platform picks the field its `getpwuid` uses.
+        let expected = if cfg!(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")) {
+            "Ada Lovelace"
+        } else {
+            "default"
+        };
+        assert_eq!(full_name(PASSWD_BSD, "1000").as_deref(), Some(expected));
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    #[test]
+    fn a_numeric_uid_from_id_is_no_name() {
+        // `id -F` prints the bare uid when `getpwuid` finds no entry; that is not a name.
+        assert_eq!(id_full_name("501"), None, "a numeric uid is not a person's name");
+        assert_eq!(id_full_name(" 501\n"), None);
+        assert_eq!(id_full_name(""), None, "nothing printed");
+        assert_eq!(id_full_name("   "), None);
+        assert_eq!(id_full_name("Jane Roe\n").as_deref(), Some("Jane Roe"), "the real name, trimmed");
+        assert_eq!(id_full_name("jroe").as_deref(), Some("jroe"), "the login name `id -F` prints without a real name");
     }
 
     #[test]
