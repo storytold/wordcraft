@@ -50,16 +50,17 @@ pub(super) struct WordPages {
 /// (`ThumbRequest::side`).
 const SIDE_STEP: u32 = 16;
 
-/// The most pixels a caret-page picture may have and still render in the pass: a Letter or A4 page at 100 % on a
-/// 2x display (about 3.4 Mpx, 13-22 ms at the measured 3-5 ms per 0.9 Mpx), which is no slower than the frame or
-/// more a worker render waits. A larger picture (high zoom on HiDPI) renders on a worker; zoomed past the texture
-/// side, the part in view usually fits and the whole page does not.
+/// The most pixels a caret-page picture may have and still render in the pass: enough for a Letter or A4 page at
+/// 100 % on a 2x display (about 3.5 Mpx; at the measured 3-5 ms per 0.9 Mpx, up to about 20 ms in the pass, no
+/// later than the same picture from a worker). A larger picture (zoom above about 107 % on a 2x display) renders on
+/// a worker; zoomed past the texture side, the part in view usually fits and the whole page does not.
 // lean: fixed pixel budget; time renders and adapt it if machines differ widely.
 const SYNC_PIXELS: f32 = 4.0e6;
 
 impl WordPages {
     /// The source of `layout` for this pass. The page fingerprints move out of the app for the pass; give them back
-    /// with [`WordPages::into_keys`]. `caret_page` (the caret's page in `layout`) is rendered in the pass.
+    /// with [`WordPages::into_keys`]. `caret_page` (the caret's page in `layout`) is rendered in the pass when its
+    /// picture has at most `SYNC_PIXELS` pixels, and on a worker otherwise.
     /// `view_scale` is the view's screen points per document point where its pages are drawn at exactly that scale,
     /// so that their pictures can be rasterised one pixel per device pixel.
     pub(super) fn new(
