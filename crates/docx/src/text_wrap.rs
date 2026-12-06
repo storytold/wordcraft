@@ -267,20 +267,76 @@ impl Drop for MaybeWipe {
     }
 }
 
+/// Seekable in-memory byte sink that zeroizes its buffer on drop (including partial ZIP output
+/// when encrypted package repair aborts or falls back to the original decrypted bytes).
+struct ZeroizingCursor {
+    inner: std::io::Cursor<Vec<u8>>,
+}
+
+impl ZeroizingCursor {
+    fn new() -> Self {
+        Self { inner: std::io::Cursor::new(Vec::new()) }
+    }
+
+    fn wipe(&mut self) {
+        self.inner.get_mut().zeroize();
+    }
+
+    fn into_zeroizing(mut self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(std::mem::take(self.inner.get_mut()))
+    }
+}
+
+impl std::io::Write for ZeroizingCursor {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl std::io::Seek for ZeroizingCursor {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl Drop for ZeroizingCursor {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 /// Normalize a `.docx` ZIP package if any XML story part has WordprocessingML elements nested
 /// inside `<w:t>` or `<w:delText>`. Returns `None` when nothing needed normalization (or if
 /// the archive cannot be safely rewritten), letting `craft-docx` read the original bytes.
 pub(crate) fn normalize_package(bytes: &[u8]) -> Option<Vec<u8>> {
-    normalize_package_with_limits(bytes, false, PackageLimits::DEFAULT)
+    normalize_package_with_limits(bytes, PackageLimits::DEFAULT)
 }
 
 /// Same as [`normalize_package`], wrapping the resulting plaintext package in [`Zeroizing`] and
-/// wiping intermediate decrypted part buffers on drop (including error paths).
+/// wiping intermediate decrypted part buffers and in-progress ZIP output on drop (including error
+/// and budget-exhaustion paths).
 pub(crate) fn normalize_package_encrypted(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    normalize_package_with_limits(bytes, true, PackageLimits::DEFAULT).map(Zeroizing::new)
+    normalize_package_encrypted_with_limits(bytes, PackageLimits::DEFAULT)
 }
 
-fn normalize_package_with_limits(bytes: &[u8], wipe: bool, pkg_limits: PackageLimits) -> Option<Vec<u8>> {
+fn normalize_package_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Option<Vec<u8>> {
+    normalize_package_into(bytes, false, pkg_limits, ZipWriter::new).map(std::io::Cursor::into_inner)
+}
+
+fn normalize_package_encrypted_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Option<Zeroizing<Vec<u8>>> {
+    normalize_package_into(bytes, true, pkg_limits, || ZipWriter::to_writer(ZeroizingCursor::new())).map(ZeroizingCursor::into_zeroizing)
+}
+
+fn normalize_package_into<W: std::io::Write + std::io::Seek>(
+    bytes: &[u8],
+    wipe: bool,
+    pkg_limits: PackageLimits,
+    make_writer: impl FnOnce() -> ZipWriter<W>,
+) -> Option<W> {
     let zip_limits = ZipLimits { max_entries: pkg_limits.max_entries, max_total_bytes: pkg_limits.max_total };
     let mut scan = Archive::open(bytes, zip_limits).ok()?;
     if scan.has_duplicate_names() {
@@ -324,7 +380,7 @@ fn normalize_package_with_limits(bytes: &[u8], wipe: bool, pkg_limits: PackageLi
     // Pass 2: stream entries one at a time with a single package-wide repair budget and exact
     // uncompressed byte accounting against the reader's per-part and total limits.
     let mut src = Archive::open(bytes, zip_limits).ok()?;
-    let mut dst = ZipWriter::new();
+    let mut dst = make_writer();
     let mut budget = Budget::new(pkg_limits.max_added_nodes, pkg_limits.max_added_bytes);
     let mut written_total: u64 = 0;
     let mut any_changed = false;
@@ -373,7 +429,7 @@ fn normalize_package_with_limits(bytes: &[u8], wipe: bool, pkg_limits: PackageLi
     if !any_changed || budget.exhausted {
         return None;
     }
-    dst.finish().ok()
+    dst.finish_into().ok()
 }
 
 fn parse_options_for_limit(max_part: u64, max_attrs_total: usize) -> Options<'static> {
@@ -2600,12 +2656,84 @@ mod tests {
 
         let tight_combined = PackageLimits { max_added_bytes: 32 * 1024, ..PackageLimits::DEFAULT };
         assert!(
-            normalize_package_with_limits(&zip, false, tight_combined).is_none(),
+            normalize_package_with_limits(&zip, tight_combined).is_none(),
             "combined expansion across 3 stories must exceed the shared package budget"
         );
 
         let roomy_combined = PackageLimits { max_added_bytes: 256 * 1024, ..PackageLimits::DEFAULT };
-        assert!(normalize_package_with_limits(&zip, false, roomy_combined).is_some(), "roomy shared budget repairs all three stories");
+        assert!(normalize_package_with_limits(&zip, roomy_combined).is_some(), "roomy shared budget repairs all three stories");
+    }
+
+    #[test]
+    fn encrypted_zip_repair_zeroizes_partial_output_on_budget_fallback() {
+        use std::cell::Cell;
+
+        struct ObservedZeroizingCursor {
+            inner: ZeroizingCursor,
+            sentinel: &'static [u8],
+            saw_sentinel_before_wipe: Rc<Cell<bool>>,
+            wiped_on_drop: Rc<Cell<bool>>,
+        }
+
+        impl std::io::Write for ObservedZeroizingCursor {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.inner.write(buf)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        impl std::io::Seek for ObservedZeroizingCursor {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        impl Drop for ObservedZeroizingCursor {
+            fn drop(&mut self) {
+                let before = self.inner.inner.get_ref();
+                if before.windows(self.sentinel.len()).any(|w| w == self.sentinel) {
+                    self.saw_sentinel_before_wipe.set(true);
+                }
+                self.inner.wipe();
+                if self.inner.inner.get_ref().iter().all(|&b| b == 0) {
+                    self.wiped_on_drop.set(true);
+                }
+            }
+        }
+
+        let sentinel: &'static [u8] = b"ENCRYPTED_STORED_PLAINTEXT_SENTINEL";
+        let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let big_rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "S".repeat(2048));
+        let doc = format!(r#"{DOC_OPEN}<w:p><w:r>{big_rpr}<w:t>{}</w:t></w:r></w:p>{DOC_CLOSE}"#, "x<w:tab/>".repeat(8));
+
+        let mut zw = ZipWriter::new();
+        zw.add("_rels/.rels", root_rels, Compression::Deflated).expect("rels");
+        zw.add("word/media/secret.bin", sentinel, Compression::Stored).expect("stored secret");
+        zw.add("word/document.xml", doc.as_bytes(), Compression::Deflated).expect("doc");
+        let zip = zw.finish().expect("zip");
+
+        let tight = PackageLimits { max_added_bytes: 4 * 1024, ..PackageLimits::DEFAULT };
+        let saw_sentinel = Rc::new(Cell::new(false));
+        let wiped = Rc::new(Cell::new(false));
+        let res = normalize_package_into(&zip, true, tight, || {
+            ZipWriter::to_writer(ObservedZeroizingCursor {
+                inner: ZeroizingCursor::new(),
+                sentinel,
+                saw_sentinel_before_wipe: Rc::clone(&saw_sentinel),
+                wiped_on_drop: Rc::clone(&wiped),
+            })
+        });
+        assert!(res.is_none(), "budget exhaustion must abort ZIP repair");
+        assert!(saw_sentinel.get(), "stored entry plaintext must have been written into the ZIP sink before fallback");
+        assert!(wiped.get(), "dropping the partial encrypted ZIP sink must zeroize its buffer");
+
+        assert!(normalize_package_encrypted_with_limits(&zip, tight).is_none());
+        let ok = normalize_package_encrypted_with_limits(&zip, PackageLimits::DEFAULT).expect("roomy budget succeeds");
+        let mut archive = Archive::open(&ok, ZipLimits { max_entries: 64, max_total_bytes: MAX_TOTAL }).expect("valid zip");
+        assert_eq!(archive.read("word/media/secret.bin", 1024).expect("read secret").as_deref(), Some(sentinel));
     }
 
     #[test]
@@ -2642,24 +2770,24 @@ mod tests {
             // Original package fits max_total, but the repaired package would exceed it -> return None.
             let tight_total = PackageLimits { max_total: orig_total, ..PackageLimits::DEFAULT };
             assert!(
-                normalize_package_with_limits(&zip, false, tight_total).is_none(),
+                normalize_package_with_limits(&zip, tight_total).is_none(),
                 "pad_first={pad_first}: must return None when repair pushes total over max_total"
             );
 
             // Allowing the exact repaired total succeeds.
             let exact_total = PackageLimits { max_total: repaired_total, ..PackageLimits::DEFAULT };
-            assert!(normalize_package_with_limits(&zip, false, exact_total).is_some(), "pad_first={pad_first}: exact repaired total fits");
+            assert!(normalize_package_with_limits(&zip, exact_total).is_some(), "pad_first={pad_first}: exact repaired total fits");
 
             // Every original entry fits max_part, and only the rewritten story exceeds it -> return None.
             let tight_part = PackageLimits { max_part: tight_part_cap, ..PackageLimits::DEFAULT };
             assert!(
-                normalize_package_with_limits(&zip, false, tight_part).is_none(),
+                normalize_package_with_limits(&zip, tight_part).is_none(),
                 "pad_first={pad_first}: must return None when repair pushes story over max_part"
             );
 
             // Allowing the exact rewritten story size succeeds.
             let exact_part = PackageLimits { max_part: fixed_doc.len() as u64, ..PackageLimits::DEFAULT };
-            assert!(normalize_package_with_limits(&zip, false, exact_part).is_some(), "pad_first={pad_first}: exact repaired part fits");
+            assert!(normalize_package_with_limits(&zip, exact_part).is_some(), "pad_first={pad_first}: exact repaired part fits");
         }
     }
 
@@ -2738,8 +2866,8 @@ mod tests {
         zw.add("_rels/.rels", root_rels, Compression::Deflated).expect("rels");
         zw.add("word/document.xml", story.as_bytes(), Compression::Deflated).expect("doc");
         let zip = zw.finish().expect("zip");
-        assert!(normalize_package_with_limits(&zip, false, PackageLimits { max_attrs_total: tight_cap, ..PackageLimits::DEFAULT }).is_none());
-        assert!(normalize_package_with_limits(&zip, false, PackageLimits { max_attrs_total: repaired_attrs, ..PackageLimits::DEFAULT }).is_some());
+        assert!(normalize_package_with_limits(&zip, PackageLimits { max_attrs_total: tight_cap, ..PackageLimits::DEFAULT }).is_none());
+        assert!(normalize_package_with_limits(&zip, PackageLimits { max_attrs_total: repaired_attrs, ..PackageLimits::DEFAULT }).is_some());
 
         // Flat OPC path accounts for outer package xmlns declarations hoisted onto the story root.
         let flat = format!(
