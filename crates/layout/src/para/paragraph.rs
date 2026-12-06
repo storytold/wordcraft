@@ -117,6 +117,13 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
         rp.set_char_unit(doc.styles.resolve_char_in(p.props.style.as_deref(), env.table.map(|t| &t.chr), &p.mark).size);
     }
     list_indents(&mut rp, p, env);
+    // An empty paragraph that ends a section shows no shading and no borders, whether the next
+    // section is continuous or starts a new page; one with text shows both, as does any other
+    // empty paragraph (measured in Word for Windows, #3975).
+    if p.section.is_some() && p.text.is_empty() {
+        rp.shading = None;
+        rp.borders = None;
+    }
     // ODF (XSL's box model): padding takes room whether or not a side has a border.
     if doc.settings.odf.is_some() {
         odf_padding(&mut rp);
