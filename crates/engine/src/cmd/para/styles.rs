@@ -247,10 +247,13 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
         };
         if let Some(stops) = stops.and_then(Value::as_array) {
             for (i, stop) in stops.iter().enumerate() {
-                <wordcraft_doc::wordart::GradStop as serde::Deserialize>::deserialize(StrictDe {
-                    value: stop,
-                    path: format!("{fill_path}.stops[{i}]"),
-                })?;
+                let stop_path = format!("{fill_path}.stops[{i}]");
+                <wordcraft_doc::wordart::GradStop as serde::Deserialize>::deserialize(StrictDe { value: stop, path: stop_path.clone() }).map_err(
+                    |e| {
+                        let msg = e.to_string();
+                        if msg.starts_with(&format!("`{stop_path}")) { e } else { serde::de::Error::custom(format!("`{stop_path}`: {msg}")) }
+                    },
+                )?;
             }
         }
         Ok(())

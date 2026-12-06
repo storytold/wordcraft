@@ -69,6 +69,7 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     if picked.is_some() || q != stored {
         app.ui.nav_tab = "results".into();
+        app.nav_query = q.clone();
         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
         if !q.is_empty() {
             let _ = app.session.run("edit.find", &json!({"text": q}));
