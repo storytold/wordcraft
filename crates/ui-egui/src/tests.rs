@@ -2098,6 +2098,10 @@ fn save_prompt_shows_why_the_save_failed() {
         .query_all_by_role_and_label(egui::accesskit::Role::Button, "Save")
         .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
     assert!(offered, "Save again is offered");
+    let dont_save = h
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Don't Save")
+        .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
+    assert!(dont_save, "the prompt itself is up, not just the title bar's Save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

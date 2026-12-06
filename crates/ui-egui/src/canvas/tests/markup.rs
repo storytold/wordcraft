@@ -543,12 +543,9 @@ fn the_balloon_check_reads_painted_text_not_its_name() {
     });
     h.app_frame();
     let card = card(&h);
-    // Since craft-libs#3504 a scrolled-out control reports no bounds over what is now in view, so the name no longer
-    // leaks there either; what this test guards is that the check reads paint.
-    assert!(
-        !h.query_all_by_label_contains("Original").any(|n| card.contains_rect(n.rect())),
-        "a scrolled-out card reports no name where it no longer shows"
-    );
+    // The card still has its name (since craft-libs#3504 with bounds of no area on the column's edge), so a search
+    // of the window's names would still find the comment's text.
+    assert!(h.query_all_by_label_contains("WordCraft User: Original").next().is_some(), "the scrolled-out card keeps its name");
     assert!(!paints_inside(&h, card, "Original"), "and paints none of the comment's text: the balloon check reads paint, so it fails");
 }
 
