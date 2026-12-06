@@ -3459,6 +3459,21 @@ fn imposed_pdf_keeps_text_sheet_geometry_and_copy_boundaries() {
     }
 }
 
+#[test]
+fn a_booklet_printing_last_sheet_first_keeps_its_front_back_pairs() {
+    let doc = Document::from_text("ONE\u{c}TWO\u{c}THREE\u{c}FOUR\u{c}FIVE");
+    let opts = PdfOptions {
+        imposition: crate::imposition::Imposition::Booklet { reverse: false },
+        reverse_booklet_sheets: true,
+        sheet_copies: 2,
+        sheet_collate: false,
+        ..Default::default()
+    };
+    let bytes = export(&doc, &opts).unwrap();
+    let actual: Vec<_> = extract_text(&bytes).iter().map(|side| side.split_whitespace().collect::<String>()).collect();
+    assert_eq!(actual, ["THREE", "FOURFIVE", "THREE", "FOURFIVE", "ONE", "TWO", "ONE", "TWO"]);
+}
+
 /// Every supported grid preserves chosen page order and stays within the sheet.
 #[test]
 fn imposed_grids_are_bounded_and_invalid_modes_fail() {

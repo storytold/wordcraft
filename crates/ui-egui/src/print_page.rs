@@ -36,6 +36,7 @@ pub struct PrintSettings {
     pub pages: String,
     /// `all`, `odd` or `even`.
     pub parity: String,
+    pub reverse_order: bool,
     pub copies: u32,
     pub collate: bool,
     /// The physical sheet side shown in the planned print job (0-based).
@@ -56,6 +57,7 @@ impl Default for PrintSettings {
             range: "all".into(),
             pages: String::new(),
             parity: "all".into(),
+            reverse_order: false,
             copies: 1,
             collate: true,
             preview: 0,
@@ -72,6 +74,7 @@ impl PrintSettings {
         let mut v = json!({
             "range": self.range,
             "parity": self.parity,
+            "reverseOrder": self.reverse_order,
             "copies": self.copies,
             "collate": self.collate,
             "orientation": self.orientation,
@@ -350,7 +353,11 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
         // Show the first page that will print.
         print.settings.preview = 0;
     }
-    let sheet = &mut print.settings;
+    let order = Checkbox::new(Bind::given(print.settings.reverse_order)).label(tl!("Reverse page order")).id_salt("reverse_print_order").show(ui);
+    if let Some(&value) = order.value() {
+        let _ = app.run("ui.printPage", json!({"reverseOrder": value}));
+    }
+    let sheet = &mut app.print.settings;
     if sheet.pages_per_sheet == "2" || sheet.pages_per_sheet.starts_with("booklet") {
         Field::new(tl!("Orientation")).id_salt("print_orientation").layout(FieldLayout::Above).show(ui, |ui, _| {
             Text::new(tl!("Landscape")).show(ui);
