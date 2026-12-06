@@ -270,8 +270,12 @@ pub(crate) struct SealedPackage {
     /// The archive declared more entries than the entry budget: the examined entry list is a
     /// prefix, so a part absent from `entries` is not proven absent from the archive.
     entries_truncated: bool,
+    /// Canonical seal-time coverage note recorded when `entries_truncated` was set during `seal()`.
+    entries_truncated_note: Option<String>,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     identity_incomplete: bool,
+    /// Canonical seal-time coverage note recorded when `identity_incomplete` was set during `seal()`.
+    identity_incomplete_note: Option<String>,
     /// The raw central directory held more records than the entry budget (or was unavailable),
     /// so duplicate entry checking stopped early and later archive records were not checked.
     directory_truncated: bool,
@@ -303,7 +307,7 @@ impl SealedPackage {
     pub(crate) fn seal(mut raw: RawZip<'_>, acc: &mut Acc) -> Option<Self> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*2,field.entries*1";
+            collections: "field.bytes*2,field.coverage*2,field.entries*3";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -312,7 +316,10 @@ impl SealedPackage {
 
         let limits = acc.limits;
         let unique_count = raw.archive.len();
+        let seal_note_start = acc.coverage.len();
         let (mut entries, entries_truncated, mut unknown_unreadable) = read_zip_entries(&mut raw.archive, limits, acc);
+        let entries_truncated_note = (unique_count > limits.entries)
+            .then(|| format!("the archive declares {unique_count} entries; only the first {} were examined", limits.entries));
         let (cd, directory_disagreement) = reader_checked_directory(raw.bytes, &raw.archive, limits.entries, acc);
 
         unknown_unreadable |= directory_disagreement;
@@ -333,6 +340,16 @@ impl SealedPackage {
         let (collapsed_names, unexplained) =
             run_unconditional_duplicate_check(UnconditionalArchiveFatalProof::DuplicateEntryNames, raw_view, &mut FindingSink::new(acc));
         unknown_unreadable |= unexplained;
+        let identity_incomplete_note = acc
+            .coverage
+            .get(seal_note_start..)
+            .and_then(|notes| {
+                notes.iter().find(|n| {
+                    (n.starts_with("entry ") && n.ends_with(" could not be read from the archive and was not checked") && n.find('(').is_none())
+                        || n.as_str() == "the zip directory record count disagrees with the reader after decoded duplicates; unaccounted records were not examined"
+                })
+            })
+            .cloned();
         if unknown_unreadable {
             acc.set_unknown_unreadable();
         }
@@ -378,7 +395,9 @@ impl SealedPackage {
             reachable,
             xml_parts,
             entries_truncated,
+            entries_truncated_note,
             identity_incomplete: unknown_unreadable,
+            identity_incomplete_note,
             directory_truncated,
         })
     }
@@ -666,6 +685,56 @@ impl SealedPackage {
                     Resolution::Unknown(_) => true,
                     Resolution::Ambiguous(_) => true,
                 }) || self.content_types.incomplete
+            }
+        }
+    }
+
+    /// Canonical seal-time coverage explanation matching `discovery_unavailable(owner)`.
+    /// Returns `None` when discovery for `owner` is complete; otherwise returns the exact note
+    /// text `seal()` emits for that loss condition (or a canonical fallback if mutated in a test).
+    fn seal_loss_note(&self, owner: Option<&str>) -> Option<String> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.content_types*1,field.incomplete*2,field.rels*1,lookup.content_unavailable*1,lookup.entry_by_name*1";
+            scope: "canonical seal-time coverage explanation matching discovery_unavailable(owner)";
+            loss: "archive entry cap, unreadable identity, or incomplete manifest/relationships";
+            fallback: "returns None when discovery is complete; otherwise returns the exact seal-time coverage text";
+            package_loss: "independent";
+        }
+
+        if !self.discovery_unavailable(owner) {
+            return None;
+        }
+        if let Some(note) = &self.entries_truncated_note {
+            return Some(note.clone());
+        }
+        if let Some(note) = &self.identity_incomplete_note {
+            return Some(note.clone());
+        }
+        match owner {
+            Some(owner) => {
+                let want = rels_part_name(owner);
+                if let Resolution::One(entry) = entry_by_name(self, &want)
+                    && entry.decoded.is_none()
+                {
+                    return Some(format!("{} declarations could not be read; dependent absence checks were skipped", entry.name));
+                }
+                if let Some(rp) = self.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case(&want) && rp.incomplete) {
+                    return Some(format!("{} declarations were not fully examined; dependent absence checks were skipped", rp.name));
+                }
+                Some("archive entry discovery was incomplete; dependent absence checks were skipped".to_string())
+            }
+            None => {
+                let manifest_unavailable = match content_unavailable(self, "[Content_Types].xml") {
+                    Resolution::One(unavailable) => unavailable,
+                    Resolution::Absent => false,
+                    Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
+                };
+                if manifest_unavailable || self.content_types.incomplete {
+                    Some("[Content_Types].xml declarations were not fully examined; dependent absence checks were skipped".to_string())
+                } else {
+                    Some("archive entry discovery was incomplete; dependent absence checks were skipped".to_string())
+                }
             }
         }
     }
@@ -1652,10 +1721,19 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         self.acc.set_incomplete();
     }
 
-    /// Mark the run incomplete solely when seal-time package/manifest/relationship discovery loss
-    /// was already established for `owner` (which guaranteed a seal-level coverage note in `seal()`).
+    /// Atomically ensure the canonical seal-loss coverage note for `owner` is present in the
+    /// current accumulator and mark the run incomplete whenever seal-time discovery loss occurred.
+    /// On the production path the identical seal note is already present in `acc`, so no duplicate
+    /// is emitted; on a fresh accumulator passed to `SealedPackage::context`, the canonical
+    /// seal-loss note is emitted atomically alongside `incomplete = true`, making a bare marker
+    /// with no note in the same report impossible.
     pub(crate) fn mark_incomplete_for_seal_loss(&mut self, owner: Option<&str>) {
-        if self.pkg.discovery_unavailable(owner) {
+        let Some(note) = self.pkg.seal_loss_note(owner) else {
+            return;
+        };
+        if !self.acc.has_coverage_note(&note) {
+            self.note_incomplete(note);
+        } else {
             self.acc.set_incomplete();
         }
     }
@@ -3357,6 +3435,63 @@ mod tests {
             ctx.mark_incomplete_for_seal_loss(None);
         }
         assert_eq!(acc.finish().verdict, crate::Verdict::Pass);
+    }
+
+    #[test]
+    fn mark_incomplete_for_seal_loss_emits_canonical_note_into_fresh_accumulator_without_duplicating_seal() {
+        let bytes = build_minimal_transitional_zip(&[(
+            "word/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
+        )]);
+
+        // 1. Entry truncation at seal time: fresh accumulator receives the exact seal-time note,
+        //    while the original seal accumulator does not receive a duplicate.
+        let mut seal_acc = Acc::with_limits(Limits { entries: 1, ..Limits::default() });
+        let truncated_pkg = SealedPackage::open_and_seal(&bytes, &mut seal_acc).unwrap();
+        let notes_before = seal_acc.coverage.len();
+        {
+            let mut same_ctx = truncated_pkg.context(&mut seal_acc);
+            same_ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
+        }
+        assert_eq!(seal_acc.coverage.len(), notes_before, "production accumulator must not duplicate its seal note");
+
+        let mut fresh_acc = Acc::with_limits(Limits::default());
+        {
+            let mut fresh_ctx = truncated_pkg.context(&mut fresh_acc);
+            fresh_ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
+            fresh_ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
+        }
+        let fresh_report = fresh_acc.finish();
+        assert_eq!(fresh_report.verdict, crate::Verdict::Incomplete);
+        assert_eq!(fresh_report.coverage_notes.len(), 1, "expected exactly 1 deduplicated seal note: {:?}", fresh_report.coverage_notes);
+        assert!(fresh_report.coverage_notes[0].contains("only the first 1 were examined"), "{:?}", fresh_report.coverage_notes);
+
+        // 2. Incomplete owner relationships on a fresh accumulator emits canonical rels-loss note.
+        let mut rels_pkg = SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default())).unwrap();
+        rels_pkg.test_mark_rels_incomplete("word/_rels/document.xml.rels");
+        let mut rels_acc = Acc::with_limits(Limits::default());
+        {
+            let mut ctx = rels_pkg.context(&mut rels_acc);
+            ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
+        }
+        let rels_report = rels_acc.finish();
+        assert_eq!(rels_report.verdict, crate::Verdict::Incomplete);
+        assert_eq!(
+            rels_report.coverage_notes,
+            vec!["word/_rels/document.xml.rels declarations were not fully examined; dependent absence checks were skipped"]
+        );
+
+        // 3. Unavailable manifest on a fresh accumulator emits canonical manifest-loss note.
+        let mut ct_pkg = SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default())).unwrap();
+        ct_pkg.test_mark_content_types_unavailable();
+        let mut ct_acc = Acc::with_limits(Limits::default());
+        {
+            let mut ctx = ct_pkg.context(&mut ct_acc);
+            ctx.mark_incomplete_for_seal_loss(None);
+        }
+        let ct_report = ct_acc.finish();
+        assert_eq!(ct_report.verdict, crate::Verdict::Incomplete);
+        assert_eq!(ct_report.coverage_notes, vec!["[Content_Types].xml declarations were not fully examined; dependent absence checks were skipped"]);
     }
 
     #[test]
