@@ -219,3 +219,38 @@ fn closing_an_addressed_document_keeps_unsaved_work_unless_forced() {
     assert!(!a.session.is_open(clean) && a.session.is_open(second));
     assert_eq!(a.session.document_id(), active);
 }
+
+/// #9666: a refused `review.resolveComment` addressed to a parked document must not flush its
+/// pending comment drafts or push undo steps.
+#[test]
+fn refused_resolve_comment_on_parked_document_leaves_drafts_alone() {
+    let mut a = app();
+    let created = exec(&mut a, "review.newComment", json!({"text": "Original."}));
+    assert_eq!(created["ok"], true, "{created}");
+    let id = *a.session.doc.comments.keys().next().expect("comment id");
+    let first = a.session.document_id();
+    assert_eq!(exec(&mut a, "file.new", json!({}))["ok"], true);
+    let _second = a.session.document_id();
+
+    let parked = a.parked.get_mut(&first).expect("first document parked");
+    parked.comments.editing = Some((craft::review::ThreadId(u64::from(id)), 0, "Edited draft.".into()));
+    parked.comment_draft_id = Some(id);
+
+    for params in [json!({"id": "bad"}), json!({"id": 999_999})] {
+        let r = send(&mut a, "engine.execute", json!({"command": "review.resolveComment", "params": params, "doc": first}));
+        assert_eq!(r["ok"], false, "{r}");
+    }
+
+    let parked = &a.parked[&first];
+    assert_eq!(parked.comments.editing.as_ref().map(|(_, _, t)| t.as_str()), Some("Edited draft."));
+    let _ = a
+        .session
+        .with_document(first, |s| {
+            let part = s.doc.comments[&id].part;
+            assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Part(part)), "Original.");
+            assert!(!s.doc.comments[&id].resolved);
+            Ok::<_, String>(json!({}))
+        })
+        .unwrap()
+        .unwrap();
+}
