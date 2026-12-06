@@ -27,7 +27,7 @@ fn app_harness(mut app: WordApp, size: egui::Vec2) -> Harness {
 }
 
 /// A document window on `tab`, wide enough that no tab hides groups behind its scroll arrows.
-fn tab_harness(app: WordApp, tab: &str) -> Harness {
+pub(super) fn tab_harness(app: WordApp, tab: &str) -> Harness {
     let mut app = app;
     app.run("ui.tab", json!({"tab": tab})).unwrap();
     app_harness(app, vec2(2560.0, 900.0))
@@ -113,7 +113,7 @@ fn home_shows_the_paragraph_group_whole_in_a_1440_point_window() {
     assert!(shown("Borders"), "and its Borders button");
 }
 
-fn png_data() -> String {
+pub(super) fn png_data() -> String {
     let img = image::RgbaImage::from_fn(20, 10, |x, y| {
         if x > 2 && x < 17 && y > 2 && y < 7 { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([255, 255, 255, 255]) }
     });
