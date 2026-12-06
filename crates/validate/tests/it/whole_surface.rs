@@ -1,7 +1,7 @@
 //! Whole-surface review controls: owner roots, singleton loss and negative evidence.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use crate::common::{CT_COMMENTS, CT_CUSTOM_PROPS, CT_GLOSSARY, CT_HEADER, Doc, NS, package_rels_xml, rels_xml};
+use crate::common::{CT_COMMENTS, CT_CORE_PROPS, CT_CUSTOM_PROPS, CT_GLOSSARY, CT_HEADER, Doc, NS, REL_CORE_PROPS, package_rels_xml, rels_xml};
 use wordcraft_validate::{Report, Verdict, validate_bytes};
 
 fn rel(kind: &str, target: &str) -> String {
@@ -117,6 +117,97 @@ fn unknown_custom_properties_do_not_claim_duplicate_check_ran() {
         assert!(!r.checks_run.contains(&"PROP-DUP-NAME"), "{r:?}");
         assert!(r.coverage_notes.iter().any(|n| n.contains("PROP-DUP-NAME") && n.contains("unknown")), "{r:?}");
         assert!(!r.findings.iter().any(|f| f.rule == "PROP-DUP-NAME"), "{r:?}");
+        // Core-properties selection uses _rels/.rels (not [Content_Types].xml): absent here, so not claimed.
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(!r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{r:?}");
+    });
+}
+
+fn core_properties_doc(core_xml: &str, competing_rel: bool, unlinked_lookalike: bool) -> Doc {
+    let mut d = Doc::minimal();
+    d.add_with_override("docProps/core.xml", CT_CORE_PROPS, core_xml);
+    let mut root_rels = String::from_utf8(package_rels_xml()).unwrap();
+    let mut extra = format!(r#"<Relationship Id="rCore1" Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/>"#);
+    if competing_rel {
+        d.add_with_override("docProps/core-second.xml", CT_CORE_PROPS, core_xml);
+        extra.push_str(&format!(r#"<Relationship Id="rCore2" Type="{REL_CORE_PROPS}" Target="docProps/core-second.xml"/>"#));
+    }
+    root_rels = root_rels.replace("</Relationships>", &(extra + "</Relationships>"));
+    d.set("_rels/.rels", root_rels);
+    if unlinked_lookalike {
+        let bad = concat!(
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        d.add_with_override("docProps/core-unlinked.xml", CT_CORE_PROPS, bad);
+    }
+    d
+}
+
+#[test]
+fn absent_core_properties_do_not_claim_timestamp_check_ran() {
+    both_orders(Doc::minimal(), |r| {
+        assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
+        assert!(r.coverage_notes.is_empty(), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+    });
+}
+
+#[test]
+fn unlinked_core_properties_lookalike_does_not_suppress_or_fire() {
+    let canonical = concat!(
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+        r#"</cp:coreProperties>"#,
+    );
+    both_orders(core_properties_doc(canonical, false, true), |r| {
+        assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
+        assert!(r.findings.is_empty(), "{r:?}");
+        assert!(r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+    });
+
+    let bad = canonical.replace("2026-12-02T15:04:05Z", "2026-12-02T25:04:05Z");
+    both_orders(core_properties_doc(&bad, false, true), |r| {
+        assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+        let ts: Vec<_> = r.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").collect();
+        assert_eq!(ts.len(), 1, "{r:?}");
+        assert_eq!(ts[0].part.as_deref(), Some("docProps/core.xml"));
+        assert!(r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+    });
+}
+
+#[test]
+fn competing_core_properties_relationships_are_ambiguous_and_unclaimed() {
+    let bad = concat!(
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T25:04:05Z</dcterms:modified>"#,
+        r#"</cp:coreProperties>"#,
+    );
+    both_orders(core_properties_doc(bad, true, false), |r| {
+        assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+        assert!(r.findings.is_empty(), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("ambiguous")), "{r:?}");
+    });
+}
+
+#[test]
+fn malformed_core_properties_or_package_rels_do_not_claim_timestamp_check_ran() {
+    both_orders(core_properties_doc("<cp:coreProperties", false, false), |r| {
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("does not parse")), "{r:?}");
+    });
+
+    let mut bad_rels = Doc::minimal();
+    let rels = String::from_utf8(bad_rels.get("_rels/.rels").to_vec()).unwrap();
+    bad_rels.set("_rels/.rels", rels.replace("</Relationships>", "<"));
+    both_orders(bad_rels, |r| {
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("unknown")), "{r:?}");
     });
 }
 

@@ -11411,4 +11411,93 @@ mod round8_fallback_contributor_tests {
             }
         }
     }
+
+    /// Partial XML/entry budgets for COREPROP-TIMESTAMP retain prefix findings without claiming completion.
+    #[test]
+    fn coreprop_timestamp_budget_loss_retains_prefix_and_withholds_checks_run() {
+        let build_pkg = |core_xml: &str| -> Vec<u8> {
+            use std::io::{Cursor, Write};
+            use zip::write::SimpleFileOptions;
+            let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let files: &[(&str, &str)] = &[
+                (
+                    "[Content_Types].xml",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                        r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                        r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                        r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                        r#"<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#,
+                        r#"</Types>"#,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+                        r#"</Relationships>"#,
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#,
+                ),
+                ("docProps/core.xml", core_xml),
+            ];
+            for &(name, body) in files {
+                w.start_file(name, opts).unwrap();
+                w.write_all(body.as_bytes()).unwrap();
+            }
+            w.finish().unwrap().into_inner()
+        };
+
+        // 1. XML event budget exhausted before any timestamp is read: absent from checks_run, no finding.
+        let filler_first = format!(
+            concat!(
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">{}<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified></cp:coreProperties>"#,
+            ),
+            "<dc:title>x</dc:title>".repeat(20)
+        );
+        let aborted = validate_bytes_limited(&build_pkg(&filler_first), Limits { events: 20, ..Limits::default() });
+        assert_eq!(aborted.verdict, Verdict::Incomplete, "{aborted:?}");
+        assert!(!aborted.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{aborted:?}");
+        assert!(!aborted.checks_run.contains(&"COREPROP-TIMESTAMP"), "{aborted:?}");
+        assert!(aborted.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP was not checked")), "{aborted:?}");
+
+        // 2. XML event budget exhausted AFTER a refused timestamp was read: keep finding, withhold checks_run.
+        let bad_first = format!(
+            concat!(
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" "#,
+                r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>{}</cp:coreProperties>"#,
+            ),
+            "<dc:title>x</dc:title>".repeat(20)
+        );
+        let partial = validate_bytes_limited(&build_pkg(&bad_first), Limits { events: 20, ..Limits::default() });
+        assert_eq!(partial.verdict, Verdict::Fail, "{partial:?}");
+        assert_eq!(partial.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 1, "{partial:?}");
+        assert!(!partial.checks_run.contains(&"COREPROP-TIMESTAMP"), "{partial:?}");
+        assert!(partial.coverage_notes.iter().any(|n| n.contains("later core-property timestamps were not checked")), "{partial:?}");
+
+        // 3. Entry-count cap hit after first refused timestamp: keep finding, withhold checks_run.
+        let two_ts = concat!(
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        let capped = validate_bytes_limited(&build_pkg(two_ts), Limits { facts: 1, ..Limits::default() });
+        assert_eq!(capped.verdict, Verdict::Fail, "{capped:?}");
+        assert_eq!(capped.findings.iter().filter(|f| f.rule == "COREPROP-TIMESTAMP").count(), 1, "{capped:?}");
+        assert!(!capped.checks_run.contains(&"COREPROP-TIMESTAMP"), "{capped:?}");
+        assert!(capped.coverage_notes.iter().any(|n| n.contains("later core-property timestamps were not recorded")), "{capped:?}");
+    }
 }
