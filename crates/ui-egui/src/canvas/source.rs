@@ -124,10 +124,14 @@ fn hidden_for_tile<'a>(doc: &Document, layout: &DocLayout, page: usize, hidden: 
     if *hidden_page != page {
         return None;
     }
-    let object = layout.object(pos, page)?;
-    let page_layout = layout.pages.get(page)?;
-    let source = doc.para_at(pos)?.object_at(pos.off)?;
-    let effects = source.frame()?.2.effect_extent();
+    // If a lookup fails while the object is hidden, invalidate this page's tiles
+    // conservatively. Hashing None here could leave a cached tile without the object
+    // after the hide/restore handoff.
+    let Some(object) = layout.object(pos, page) else { return Some(pos) };
+    let Some(page_layout) = layout.pages.get(page) else { return Some(pos) };
+    let Some(source) = doc.para_at(pos).and_then(|para| para.object_at(pos.off)) else { return Some(pos) };
+    let Some(frame) = source.frame() else { return Some(pos) };
+    let effects = frame.2.effect_extent();
     let stroke = match source {
         InlineObject::Shape { stroke: Some(_), stroke_width, .. } => stroke_width.max(0.0) / 2.0,
         InlineObject::Group { canvas: Some(style), .. } if style.stroke.is_some() => style.stroke_width.max(0.0) / 2.0,
