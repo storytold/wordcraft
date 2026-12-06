@@ -100,47 +100,11 @@ fn title_stem_omits_nul_from_each_title_source() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn non_latin_names_in_the_recover_list_get_a_face() {
-    use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    use craft::host::Wake;
-    use craft::i18n::Han;
-    use craft::ui::fonts::{FontCandidates, SystemCandidates};
+    use craft::ui::fonts::FontCandidates;
 
-    struct RecordingCandidates {
-        scripts: Mutex<Vec<String>>,
-    }
-
-    impl RecordingCandidates {
-        fn new() -> Arc<Self> {
-            Arc::new(Self { scripts: Mutex::new(Vec::new()) })
-        }
-
-        fn scripts(&self) -> Vec<String> {
-            self.scripts.lock().map(|guard| guard.clone()).unwrap_or_default()
-        }
-    }
-
-    impl FontCandidates for RecordingCandidates {
-        fn files(&self, script: &str, han: Option<Han>) -> Vec<PathBuf> {
-            if let Ok(mut scripts) = self.scripts.lock() {
-                scripts.push(script.to_owned());
-            }
-            SystemCandidates.files(script, han)
-        }
-
-        fn covers(&self, data: &[u8], c: char) -> Option<u32> {
-            SystemCandidates.covers(data, c)
-        }
-
-        fn pending(&self) -> bool {
-            SystemCandidates.pending()
-        }
-
-        fn wake_when_ready(&self, wake: Wake) {
-            SystemCandidates.wake_when_ready(wake);
-        }
-    }
+    use crate::test_harness::RecordingCandidates;
 
     let with_copy = |name: &str| {
         let root = std::env::temp_dir().join(format!(
