@@ -4,7 +4,7 @@ use super::{CmdError, CmdResult, Session, Value, json, p};
 /// The field separator: whichever of `,` `;` and tab the first non-blank record (outside quotes) uses most.
 fn csv_separator(text: &str) -> char {
     let mut quoted = false;
-    let mut unquoted = String::new();
+    let mut counts = [0usize; 3];
     // A quoted header may span physical lines; infer from the first complete record.
     for c in text.split_inclusive(['\n', '\r']).skip_while(|line| line.trim().is_empty()).flat_map(str::chars) {
         if c == '"' {
@@ -13,10 +13,14 @@ fn csv_separator(text: &str) -> char {
             if c == '\n' || c == '\r' {
                 break;
             }
-            unquoted.push(c);
+            if let Some(i) = [',', ';', '\t'].iter().position(|candidate| *candidate == c)
+                && let Some(count) = counts.get_mut(i)
+            {
+                *count = count.saturating_add(1);
+            }
         }
     }
-    [',', ';', '\t'].into_iter().max_by_key(|c| unquoted.matches(*c).count()).unwrap_or(',')
+    [',', ';', '\t'].into_iter().zip(counts).max_by_key(|(_, count)| *count).map_or(',', |(c, _)| c)
 }
 
 /// What a CSV may hold while it is read: the parser refuses a list that is over these, so a
@@ -75,9 +79,6 @@ pub fn parse_csv(text: &str, limits: &CsvLimits) -> Result<Vec<Vec<String>>, Cmd
         if text_bytes.saturating_add(cell.len()) > limits.text {
             return Err(CmdError::Failed(format!("the CSV can't have more than {} of text", text_size(limits.text))));
         }
-        if rows.len() > 100_000 {
-            break;
-        }
     }
     // The last cell, when the file doesn't end with a line break.
     end_cell(&mut row, &mut cell, &mut text_bytes, limits)?;
@@ -100,6 +101,11 @@ fn end_cell(row: &mut Vec<String>, cell: &mut String, text_bytes: &mut usize, li
 /// over the limit is refused here, while it is read.
 fn end_row(rows: &mut Vec<Vec<String>>, row: &mut Vec<String>, widest: &mut usize, limits: &CsvLimits) -> Result<(), CmdError> {
     if row.iter().any(|x| !x.is_empty()) {
+        // The list includes its header. Check before admitting each nonempty record,
+        // regardless of whether a line break or EOF finished it.
+        if rows.len() > MAX_RECORDS {
+            return Err(CmdError::Failed("the CSV has too many records".into()));
+        }
         *widest = (*widest).max(row.len());
         rows.push(std::mem::take(row));
     } else {
@@ -131,6 +137,19 @@ pub const MAX_TEXT_BYTES: usize = 64 << 20;
 /// The limits a recipient list keeps.
 pub const RECIPIENT_LIMITS: CsvLimits = CsvLimits { fields: MAX_FIELDS, cells: MAX_CELLS, text: MAX_TEXT_BYTES };
 
+// A sparse list is padded and cloned: charge its normalized shape BEFORE allocating it.
+fn check_shape(records: usize, fields: usize, max_cells: usize) -> Result<(), CmdError> {
+    if records > MAX_RECORDS || fields > MAX_FIELDS || records.checked_mul(fields).is_none_or(|n| n > max_cells) {
+        return Err(CmdError::Failed("the recipient list exceeds its record, field or aggregate cell limit".into()));
+    }
+    Ok(())
+}
+
+fn spend_text(left: &mut usize, n: usize) -> Result<(), CmdError> {
+    *left = left.checked_sub(n).ok_or_else(|| CmdError::Failed("the recipient list exceeds its text budget".into()))?;
+    Ok(())
+}
+
 pub(super) fn cell(x: &Value) -> String {
     match x {
         Value::Null => String::new(),
@@ -139,11 +158,54 @@ pub(super) fn cell(x: &Value) -> String {
     }
 }
 
+// Serialize non-string JSON cells through a bounded sink, not to_string() before charging.
+fn budget_cell(value: &Value, left: &mut usize) -> Result<String, CmdError> {
+    match value {
+        Value::Null => Ok(String::new()),
+        Value::String(text) => {
+            spend_text(left, text.len())?;
+            Ok(text.clone())
+        }
+        _ => {
+            struct Sink {
+                bytes: Vec<u8>,
+                limit: usize,
+            }
+            impl std::io::Write for Sink {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+                        return Err(std::io::Error::other("recipient text budget"));
+                    }
+                    self.bytes.try_reserve(bytes.len()).map_err(std::io::Error::other)?;
+                    self.bytes.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut sink = Sink { bytes: Vec::new(), limit: *left };
+            serde_json::to_writer(&mut sink, value).map_err(|_| CmdError::Failed("the recipient list exceeds its text budget".into()))?;
+            spend_text(left, sink.bytes.len())?;
+            String::from_utf8(sink.bytes).map_err(|_| CmdError::Failed("invalid recipient text".into()))
+        }
+    }
+}
+
 /// A recipient table from `rows` (objects keyed by field, or arrays in `fields` order). Without
 /// `fields`, the columns are the objects' keys.
 fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<String>, Vec<Vec<String>>), CmdError> {
+    let mut left = MAX_TEXT_BYTES;
     let headers: Vec<String> = match fields {
-        Some(f) => f.iter().take(MAX_FIELDS).map(|h| cell(h).trim().to_string()).collect(),
+        Some(f) => {
+            check_shape(0, f.len(), MAX_CELLS)?;
+            let mut headers = Vec::new();
+            for h in f {
+                let text = budget_cell(h, &mut left)?.trim().to_string();
+                headers.push(text);
+            }
+            headers
+        }
         None => {
             if arr.iter().any(Value::is_array) {
                 return Err(CmdError::Params("`fields` is required when `rows` are arrays".into()));
@@ -151,7 +213,9 @@ fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<St
             let mut headers: Vec<String> = Vec::new();
             for o in arr.iter().filter_map(Value::as_object) {
                 for k in o.keys() {
-                    if !headers.contains(k) && headers.len() < MAX_FIELDS {
+                    if !headers.contains(k) {
+                        check_shape(0, headers.len().saturating_add(1), MAX_CELLS)?;
+                        spend_text(&mut left, k.len())?;
                         headers.push(k.clone());
                     }
                 }
@@ -159,15 +223,28 @@ fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<St
             headers
         }
     };
-    let rows = arr
-        .iter()
-        .take(MAX_RECORDS)
-        .filter_map(|r| match r {
-            Value::Array(cells) => Some((0..headers.len()).map(|i| cells.get(i).map(cell).unwrap_or_default()).collect()),
-            Value::Object(o) => Some(headers.iter().map(|h| o.get(h).map(cell).unwrap_or_default()).collect()),
-            _ => None,
-        })
-        .collect();
+    let count = arr.iter().filter(|v| v.is_array() || v.is_object()).count();
+    check_shape(count, headers.len(), MAX_CELLS)?;
+    let mut rows = Vec::new();
+    for value in arr {
+        let mut row = Vec::new();
+        if !value.is_array() && !value.is_object() {
+            continue;
+        }
+        for (i, h) in headers.iter().enumerate() {
+            let v = match value {
+                Value::Array(a) => a.get(i),
+                Value::Object(o) => o.get(h),
+                _ => None,
+            };
+            let text = match v {
+                Some(v) => budget_cell(v, &mut left)?,
+                None => String::new(),
+            };
+            row.push(text);
+        }
+        rows.push(row);
+    }
     Ok((headers, rows))
 }
 
@@ -299,14 +376,89 @@ fn header_split(mut all: Vec<Vec<String>>, headers: bool) -> Result<(Vec<String>
     }
     let fields = if headers {
         let first = all.remove(0);
-        wordcraft_formats::sheet::field_names(&first[..first.len().min(MAX_FIELDS)])
+        check_shape(0, first.len(), MAX_CELLS)?;
+        wordcraft_formats::sheet::field_names(&first)
     } else {
-        let width = all.iter().map(Vec::len).max().unwrap_or(0).min(MAX_FIELDS);
+        let width = all.iter().map(Vec::len).max().unwrap_or(0);
+        check_shape(0, width, MAX_CELLS)?;
         (1..=width).map(|i| format!("Column {i}")).collect()
     };
-    all.truncate(MAX_RECORDS);
+    check_shape(all.len(), fields.len(), MAX_CELLS)?;
+    let mut left = MAX_TEXT_BYTES;
+    for h in &fields {
+        spend_text(&mut left, h.len())?;
+    }
+    for row in &all {
+        for text in row.iter().take(fields.len()) {
+            spend_text(&mut left, text.len())?;
+        }
+    }
     for r in &mut all {
         r.resize(fields.len(), String::new());
     }
     Ok((fields, all))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    #[test]
+    fn sparse_rows_are_charged_at_their_padded_width() {
+        let limits = CsvLimits { fields: 3, cells: 8, text: 100 };
+        assert!(parse_csv("a,b,c\nx\nx\n", &limits).is_err());
+        assert!(check_shape(3, 3, 8).is_err());
+        assert!(check_shape(2, 3, 6).is_ok());
+        assert!(check_shape(usize::MAX, usize::MAX, usize::MAX).is_err());
+    }
+    #[test]
+    fn width_text_and_record_limits_refuse_instead_of_truncating() {
+        let limits = CsvLimits { fields: 2, cells: 20, text: 4 };
+        assert!(parse_csv("a,b,c", &limits).is_err());
+        assert!(parse_csv("abcde", &limits).is_err());
+        assert!(parse_csv("a\nb\n", &limits).is_ok());
+        assert_eq!(parse_csv("a\nb", &limits).unwrap(), parse_csv("a\nb\n", &limits).unwrap());
+        assert!(parse_csv(&"x\n".repeat(MAX_RECORDS + 2), &RECIPIENT_LIMITS).is_err());
+    }
+    #[test]
+    fn completing_a_record_respects_the_list_capacity() {
+        let mut rows = vec![Vec::new(); MAX_RECORDS + 1];
+        let mut row = vec!["Name".to_owned()];
+        let mut widest = 1;
+        assert!(end_row(&mut rows, &mut row, &mut widest, &RECIPIENT_LIMITS).is_err());
+        assert_eq!(rows.len(), MAX_RECORDS + 1);
+        assert_eq!(row, vec!["Name"]);
+    }
+    #[test]
+    fn rejected_csv_and_json_keep_the_existing_list() {
+        let mut session = Session::new(wordcraft_doc::Document::from_text("Hello"));
+        recipients(&mut session, &json!({"csv": "Name\nKeep"})).unwrap();
+        let fields: Vec<String> = (0..MAX_FIELDS).map(|i| format!("F{i}")).collect();
+        let count = MAX_CELLS / MAX_FIELDS + 1;
+        let csv = format!("{}\n{}", fields.join(","), "x\n".repeat(count));
+        assert!(recipients(&mut session, &json!({"csv": csv})).is_err());
+        let rows: Vec<Value> = (0..count).map(|_| json!({})).collect();
+        assert!(recipients(&mut session, &json!({"fields": fields, "rows": rows})).is_err());
+        assert_eq!(session.merge.headers, vec!["Name"]);
+        assert_eq!(session.merge.rows, vec![vec!["Keep"]]);
+        assert_eq!(session.merge.source, session.merge.rows);
+    }
+    #[test]
+    fn complex_json_text_is_bounded_during_serialization() {
+        let value = json!({"nested": ["abcdefgh", {"tail": true}]});
+        let mut left = 5;
+        assert!(budget_cell(&value, &mut left).is_err());
+        let mut left = 100;
+        let text = budget_cell(&value, &mut left).unwrap();
+        assert_eq!(text, value.to_string());
+        assert_eq!(left, 100 - text.len());
+    }
+
+    #[test]
+    fn delimiter_counting_preserves_ties_and_multiline_quotes() {
+        assert_eq!(csv_separator("A,B;C\n1,2;3"), ';');
+        assert_eq!(csv_separator("A;B\tC\n1;2\t3"), '\t');
+        assert_eq!(csv_separator("\n\"A,\nB\";C\nx;y"), ';');
+        let limits = CsvLimits { fields: 2, cells: 8, text: 4 };
+        assert!(parse_csv(&"x".repeat(100_000), &limits).is_err());
+    }
 }
