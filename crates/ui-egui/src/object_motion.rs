@@ -266,11 +266,6 @@ pub fn begin(app: &WordApp, ctx: &egui::Context, layout: &wordcraft_layout::DocL
     if st.live.as_ref().is_some_and(|l| l.tween.done(now)) {
         st.live = None;
     }
-    // A shape deleted while it moves leaves no copies behind.
-    if st.live.as_ref().is_some_and(|l| layout.object(&l.page_hidden.1, l.page_hidden.0).is_none()) {
-        st.live = None;
-    }
-
     if let Some(drag) = crate::objects::motion_drag(app) {
         // Only an object with a picture of its original can be taken off its page.
         // A turn of a box with no pixels of its own to show keeps the solid original in place.
@@ -332,7 +327,13 @@ pub fn begin(app: &WordApp, ctx: &egui::Context, layout: &wordcraft_layout::DocL
             }
             st.seen = Some(Seen { key, rev, pose, bounds, tex: None });
         }
-        (None, _) => {}
+        (None, _) => {
+            // Defer deletion cleanup until after anchor matching: a cross-page move
+            // temporarily leaves the old position empty, but still carries the live tween.
+            if st.live.as_ref().is_some_and(|l| layout.object(&l.page_hidden.1, l.page_hidden.0).is_none()) {
+                st.live = None;
+            }
+        }
     }
     // The faint picture for a resize: the object as it is now.
     if st.live.is_none()
