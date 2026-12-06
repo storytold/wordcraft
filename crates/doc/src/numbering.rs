@@ -270,14 +270,6 @@ pub fn levels_for(kind: ListKind) -> Vec<Level> {
         .collect()
 }
 
-/// Resolve the effective level definition for `level` from a list instance and its abstract definition.
-fn level_for<'a>(num: &'a Num, abs: &'a AbstractNum, level: u8) -> Option<&'a Level> {
-    if let Some((_, l)) = num.level_overrides.iter().find(|(i, _)| *i == level) {
-        return Some(l);
-    }
-    abs.levels.get(level as usize)
-}
-
 /// The starting index for `level` from a list instance and its abstract definition,
 /// honoring any start overrides on `num`.
 fn start_for(num: &Num, abs: &AbstractNum, level: u8) -> u32 {
@@ -285,14 +277,14 @@ fn start_for(num: &Num, abs: &AbstractNum, level: u8) -> u32 {
     if let Some((_, start)) = num.start_overrides.iter().find(|(l, _)| (*l).min(8) == level) {
         return *start;
     }
-    level_for(num, abs, level).map_or(1, |l| l.start)
+    num.level(Some(abs), level).map_or(1, |l| l.start)
 }
 
 /// Compute the previous numbering cache (`w:original`) for `level` of `num` and `abs`
 /// in ECMA-376 Part 1 §17.3.1.19 / Part 4 §14.7.1.2 format.
 fn change_original_def(num: &Num, abs: &AbstractNum, level: u8) -> Option<String> {
     let level = level.min(8);
-    let lvl = level_for(num, abs, level)?;
+    let lvl = num.level(Some(abs), level)?;
     if lvl.text.len() > MAX_CHANGE_ORIGINAL {
         return None;
     }
@@ -311,7 +303,7 @@ fn change_original_def(num: &Num, abs: &AbstractNum, level: u8) -> Option<String
             break;
         };
         // A template naming a level the list doesn't define has no faithful cache.
-        let Some(l) = level_for(num, abs, (k - 1) as u8) else {
+        let Some(l) = num.level(Some(abs), (k - 1) as u8) else {
             complete = false;
             break;
         };

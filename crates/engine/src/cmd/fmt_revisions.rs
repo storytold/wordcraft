@@ -587,18 +587,33 @@ pub fn resolve_para_num(p: &mut ParaProps, accept: bool) {
 }
 
 /// Like [`resolve_para_num`], rebasing `fmt_change.old.numbering` with style inheritance when `styles` is provided.
+///
+/// If a later formatting revision (`fc.rev != ch.rev`) stacked its own list change on top of this
+/// numbering change, rejecting the numbering change keeps the later author's current list and
+/// rebases `fmt_change.old.numbering` to this change's snapshot instead of clobbering the later edit.
 pub fn resolve_para_num_with_styles(p: &mut ParaProps, accept: bool, styles: Option<&StyleSheet>) {
     let Some(ch) = p.num_change.take() else { return };
     let parseable = ch.is_parseable();
-    if !accept && parseable {
+    let cur_eff = effective_num(p, styles);
+    let snap_eff = ch.snapshot.filter(|n| n.num != 0);
+    let stacked_fmt_num = p.fmt_change.as_ref().is_some_and(|fc| {
+        let fc_old_eff = effective_num(&fc.old, styles);
+        fc.rev != ch.rev && fc_old_eff != cur_eff && fc_old_eff != snap_eff
+    });
+    if !accept && parseable && !stacked_fmt_num {
         p.numbering = ch.snapshot;
     }
     if accept || parseable {
+        if accept && stacked_fmt_num && p.fmt_change.as_ref().is_some_and(|fc| effective_num(&fc.old, styles).is_some()) {
+            return;
+        }
+        let target_eff = if !accept && parseable && stacked_fmt_num { snap_eff } else { effective_num(p, styles) };
         let new_old_num = if let Some(st) = styles {
-            let eff = effective_num(p, Some(st));
             let old_style = p.fmt_change.as_ref().and_then(|fc| fc.old.style.as_deref());
             let old_style_num = style_active_num(Some(st), old_style);
-            rebase_numbering_for_style(eff, old_style_num)
+            rebase_numbering_for_style(target_eff, old_style_num)
+        } else if !accept && parseable && stacked_fmt_num {
+            ch.snapshot
         } else {
             p.numbering
         };

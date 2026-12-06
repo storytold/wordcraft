@@ -3637,6 +3637,74 @@ fn numbering_change_independent_resolution_and_coalescing() {
     assert_eq!(reread_para.props.numbering, Some(restored_num), "persisted list assignment roundtrips cleanly");
 }
 
+/// #5836: When author B stacks a tracked list edit (`fmt_change`) on top of author A's pending
+/// `numberingChange` from Compare, rejecting A's `numberingChange` preserves B's list and rebases
+/// B's baseline to A's snapshot; accepting A's `numberingChange` preserves B's pre-edit baseline.
+#[test]
+fn numbering_change_reject_preserves_later_authors_tracked_list_edit() {
+    use wordcraft_doc::numbering::ListKind;
+    use wordcraft_doc::props::NumRef;
+
+    let mut orig = Document::from_text("Item");
+    let list1 = Arc::make_mut(&mut orig.numbering).add_list(ListKind::Numbered);
+    let list2 = Arc::make_mut(&mut orig.numbering).add_list(ListKind::LowerRoman);
+    orig.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num: list1, level: 0 });
+
+    let mut rev = orig.clone();
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num: list2, level: 0 });
+
+    let path = std::env::temp_dir().join(format!("wc-numchange-two-author-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "author": "Author A"})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p0 = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let after_compare_num = p0.props.numbering.expect("compare kept revised list");
+    assert_eq!(after_compare_num.num, list2);
+    assert!(p0.props.num_change.is_some(), "compare emitted numberingChange");
+
+    // Author B stacks a tracked bullet list edit on top of Author A's pending numberingChange.
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("review.trackingOptions", &json!({"trackFormatting": true})).unwrap();
+    s.author = "Author B".into();
+    s.sel = Selection::caret(wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 0 });
+    s.run("para.bullets", &json!({})).unwrap();
+
+    let p1 = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let bullets_num = p1.props.numbering.expect("Author B applied bullets");
+    assert_ne!(bullets_num.num, list1);
+    assert_ne!(bullets_num.num, list2);
+    assert!(p1.props.num_change.is_some(), "Author A's numberingChange remains pending");
+    assert!(p1.props.fmt_change.is_some(), "Author B's list edit is recorded as fmt_change");
+
+    // Branch 1: Reject Author A's numberingChange only -> Author B's bullets stay, baseline becomes list1.
+    let mut s_rej_a = Session::new(s.doc.clone());
+    s_rej_a.sel = Selection::caret(wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 0 });
+    s_rej_a.run("review.reject", &json!({"next": false})).unwrap();
+    let p_after_rej_a = s_rej_a.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p_after_rej_a.props.num_change.is_none());
+    assert_eq!(p_after_rej_a.props.numbering, Some(bullets_num), "rejecting A must not lose B's bullets");
+    assert!(p_after_rej_a.props.fmt_change.is_some(), "B's revision stays pending");
+
+    // Accepting B after rejecting A keeps B's bullets.
+    let mut s_acc_b = Session::new(s_rej_a.doc.clone());
+    s_acc_b.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s_acc_b.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering, Some(bullets_num));
+
+    // Rejecting B after rejecting A restores list1 (A's snapshot).
+    let mut s_rej_b = Session::new(s_rej_a.doc.clone());
+    s_rej_b.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_rej_b.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering, Some(NumRef { num: list1, level: 0 }));
+
+    // Branch 2: Accept Author A's numberingChange only -> rejecting B restores list2.
+    let mut s_acc_a = Session::new(s.doc.clone());
+    s_acc_a.sel = Selection::caret(wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 0 });
+    s_acc_a.run("review.accept", &json!({"next": false})).unwrap();
+    s_acc_a.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_acc_a.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering, Some(NumRef { num: list2, level: 0 }));
+}
+
 #[test]
 fn numbering_change_coalescing_and_opaque_legacy() {
     use wordcraft_doc::props::{NumChange, NumRef};
