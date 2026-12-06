@@ -3647,6 +3647,32 @@ fn navigation_pane_visibility_survives_restart() {
     assert!(!old.session.view.nav_pane, "no saved value: closed");
 }
 
+/// #8812: the Numerals choice (File › Options › Advanced) is the one in use at the next launch, a
+/// new or reopened document keeps it, and settings from before it was saved, or with junk in
+/// it, start at the default.
+#[test]
+fn numerals_choice_survives_restart() {
+    use wordcraft_layout::NumeralMode;
+    let mut first = app();
+    let default = first.session.view.numeral;
+    first.run("view.numeral", json!({"value": "hindi"})).unwrap();
+    assert_ne!(first.session.view.numeral, default);
+    let saved = serde_json::to_vec(&first.prefs()).unwrap();
+
+    let mut second = app();
+    second.apply_prefs(serde_json::from_slice(&saved).unwrap());
+    assert_eq!(second.session.view.numeral, NumeralMode::Hindi, "the choice is back");
+    second.run("file.new", json!({})).unwrap();
+    assert_eq!(second.session.view.numeral, NumeralMode::Hindi, "and a new document keeps it");
+
+    for old in [r#"{"navTab": "headings"}"#, r#"{"numerals": "roman", "navPane": true}"#, r#"{"numerals": 7, "navPane": true}"#] {
+        let mut app = app();
+        app.apply_prefs(serde_json::from_str(old).unwrap());
+        assert_eq!(app.session.view.numeral, default, "{old}");
+        assert_eq!(app.session.view.nav_pane, old.contains("navPane"), "the rest of {old} still loads");
+    }
+}
+
 /// The same across windows: Check spelling as you type turned off in a second window on a document
 /// stays off when the first window's own view of it comes back, in a window on another document,
 /// back in the second window, and in the saved settings (#5740).
