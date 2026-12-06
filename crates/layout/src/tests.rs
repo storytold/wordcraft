@@ -20188,6 +20188,53 @@ fn a_split_merge_continuation_picture_ends_at_the_following_row() {
     }
 }
 
+#[test]
+fn a_split_merge_stretched_continuation_picture_refits_to_the_shortened_clip() {
+    use display::Draw;
+    use wordcraft_doc::props::{CellPicture, LineSpacing, PictureRepeat, VMerge};
+
+    let paragraph = |text: &str| {
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(0.0);
+        wordcraft_doc::para_block(p)
+    };
+    let mut d = pagination_fixture_document("");
+    d.last_section.page_h = 320.0;
+    d.last_section.margin_top = 40.0;
+    d.last_section.margin_bottom = 40.0;
+    let media = d.add_media(vec![0u8; 8], "png");
+    let mut table = Table::new(3, 2, 200.0);
+    let start = &mut table.rows[0].cells[0];
+    start.props.vmerge = VMerge::Restart;
+    start.props.picture = Some(Box::new(CellPicture { media: media.clone(), size: [30.0, 7.0], repeat: PictureRepeat::Stretch, align: [0.0, 0.0] }));
+    start.blocks = vec![paragraph("Merged")];
+    table.rows[0].cells[1].blocks = vec![paragraph("Start")];
+    table.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    table.rows[1].cells[1].blocks = (0..26).map(|_| paragraph("Continued")).collect();
+    table.rows[2].cells[0].blocks = vec![paragraph("Following")];
+    d.body = vec![Arc::new(Block::Table(table)), paragraph("Aftertable")];
+
+    let layout = lay(&d);
+    let parts: Vec<_> = (0..layout.pages.len()).filter_map(|i| cell_rect(&layout, i, 1, 0).map(|rect| (i, rect))).collect();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    let &(last, continuation) = parts.last().unwrap();
+    let draws = display::page_display(&d, &layout.pages[last], &display::DisplayOptions::default());
+    let (clip, image) = draws
+        .iter()
+        .find_map(|draw| match draw {
+            Draw::Clip { rect, items } => items.iter().find_map(|item| match item {
+                Draw::Image { rect: img, media: key, .. } if *key == media => Some((*rect, *img)),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("continued stretched picture");
+    assert!((clip.y - continuation.y).abs() < 0.01 && (clip.h - continuation.h).abs() < 0.01, "{clip:?} vs {continuation:?}");
+    assert!((image.y - clip.y).abs() < 0.01 && (image.h - clip.h).abs() < 0.01, "stretched image {image:?} must match shortened clip {clip:?}");
+}
+
 mod shape_alpha;
 
 /// A row with a background picture split over two pages: each part draws its own piece of the
