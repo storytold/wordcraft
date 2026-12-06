@@ -197,7 +197,8 @@ fn is_mono_name(family: &str) -> bool {
     let is_joined_mono = |run: &[u8]| {
         let lower = run.to_ascii_lowercase();
         let mut stem = std::str::from_utf8(&lower).unwrap_or("");
-        while let Some(prefix) = STYLE_SUFFIXES.iter().find_map(|sfx| stem.strip_suffix(sfx)).filter(|p| !p.is_empty()) {
+        // Shortest remaining stem = longest suffix, so `semibold` is stripped whole, not as `bold` (#9838).
+        while let Some(prefix) = STYLE_SUFFIXES.iter().filter_map(|sfx| stem.strip_suffix(sfx)).min_by_key(|p| p.len()).filter(|p| !p.is_empty()) {
             stem = prefix;
         }
         if (stem.ends_with("mono") && !stem.ends_with("kimono")) || stem.ends_with("monospace") || stem.ends_with("monospaced") {
@@ -1388,6 +1389,15 @@ mod tests {
             "FREE 3 OF 9 BARCODE",
         ] {
             assert!(!uses_generic_serif_or_monospace_fallback(sans), "{sans} should not use MONO");
+        }
+    }
+
+    /// #9838: a joined name ending in `semibold`, `demibold` or `extrabold` loses the whole weight,
+    /// not just its trailing `bold`, so the stem still ends in `mono` or `code`.
+    #[test]
+    fn joined_mono_names_with_compound_bold_weights_use_mono() {
+        for mono in ["jetbrainsmonosemibold", "ubuntumonodemibold", "JETBRAINSMONOEXTRABOLD", "sourcecodeprosemibold"] {
+            assert!(uses_generic_serif_or_monospace_fallback(mono), "{mono} should use MONO");
         }
     }
 }
