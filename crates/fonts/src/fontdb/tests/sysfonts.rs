@@ -1094,7 +1094,9 @@ fn diagram_fallback_skips_stale_cache_publish_when_add_font_arrives_between_sele
 }
 
 /// A bundled font with a synthetic format-0 `name` table holding `(platform, encoding, language,
-/// name_id, value)` records. Platform 1 encodes ASCII/MacRoman bytes; platform 3 encodes UTF-16BE.
+/// name_id, value)` records. Platform 1 stores ASCII/Mac Roman bytes. Platforms 0 and 3 (including
+/// `(3, 10)`) store UTF-16BE, with surrogate pairs outside the BMP, as the OpenType `name` table
+/// requires.
 fn with_name_records(file: &str, records: &[(u16, u16, u16, u16, &str)]) -> Vec<u8> {
     let data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(file)).unwrap();
     let font = skrifa::FontRef::new(&data).unwrap();
@@ -1562,13 +1564,14 @@ fn file_match_win_id1s(path: &Path, targets: &[&str], found: &mut [bool]) {
 
 fn host_has_font_id1s<const N: usize>(targets: [&str; N]) -> [bool; N] {
     let mut found = [false; N];
-    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut visited: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
     let mut stack: Vec<(PathBuf, usize)> = system_font_dirs().into_iter().map(|d| (d, 0)).collect();
     while let Some((dir, depth)) = stack.pop() {
         let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if !visited.insert(canon) {
+        if visited.get(&canon).is_some_and(|&seen| seen <= depth) {
             continue;
         }
+        visited.insert(canon, depth);
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -2079,4 +2082,127 @@ fn stale_alias_synonyms_multirecord_fallback_and_thai_combining_vowels() {
     let (vowel_vs_vowel, _) =
         parse_with_loaded(&[(3, 1, 0x0409, 1, "กิ"), (3, 1, 0x0409, 2, "Regular"), (3, 1, 0x0409, 16, "กี"), (3, 1, 0x0409, 17, "Regular")]);
     assert_eq!(vowel_vs_vowel.family, "กิ");
+}
+
+fn parse_round3_with_loaded(records: &[(u16, u16, u16, u16, &str)]) -> (crate::fontdb::names::Found, FontFace) {
+    let bytes = with_name_records("SourceSans3-Regular.ttf", records);
+    let font = skrifa::FontRef::from_index(&bytes, 0).unwrap();
+    let faces = crate::fontdb::names::font_faces(&font, 0);
+    assert_eq!(faces.len(), 1);
+    let found = faces.into_iter().next().unwrap();
+    let loaded = crate::fontdb::names::make_face(
+        crate::fontdb::face::FontBytes::Owned(Arc::new(bytes)),
+        0,
+        found.family.clone(),
+        found.style.clone(),
+        found.legacy.clone(),
+        Vec::new(),
+    )
+    .unwrap();
+    (found, loaded)
+}
+
+#[test]
+fn round3_hyphen_tail_needs_a_style_abbreviation() {
+    let (fork, _) = parse_round3_with_loaded(&[
+        (3, 1, 0x0409, 1, "NHaasGroteskTXPro-Bolt"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "NHaasGroteskTXPro-Bolt"),
+        (3, 1, 0x0409, 16, "Neue Haas Grotesk Text Pro"),
+        (3, 1, 0x0409, 17, "Bold Italic"),
+    ]);
+    assert_eq!((fork.family.as_str(), fork.style.as_str()), ("NHaasGroteskTXPro-Bolt", "Regular"));
+
+    let (guard, _) = parse_round3_with_loaded(&[
+        (3, 1, 0x0409, 1, "NHaasGroteskTXPro-BdIt"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 16, "Neue Haas Grotesk Text Pro"),
+        (3, 1, 0x0409, 17, "Bold Italic"),
+    ]);
+    assert_eq!((guard.family.as_str(), guard.style.as_str()), ("Neue Haas Grotesk Text Pro", "Bold Italic"));
+}
+
+#[test]
+fn round3_id16_confirmation_ends_at_a_word_boundary() {
+    let (reverse_prefix, _) = parse_round3_with_loaded(&[
+        (3, 1, 0x0409, 1, "Acme"),
+        (3, 1, 0x0409, 2, "Bold"),
+        (3, 1, 0x0409, 4, "Acme Bold"),
+        (3, 1, 0x0409, 16, "Acme B"),
+    ]);
+    assert_eq!((reverse_prefix.family.as_str(), reverse_prefix.style.as_str()), ("Acme", "Bold"));
+
+    let (fork_confirm, _) = parse_round3_with_loaded(&[
+        (3, 1, 0x0409, 1, "Acme Fork"),
+        (3, 1, 0x0409, 2, "Bold"),
+        (3, 1, 0x0409, 4, "Acme Bold"),
+        (3, 1, 0x0409, 16, "Acme B"),
+    ]);
+    assert_eq!(fork_confirm.family, "Acme Fork");
+
+    let (all_caps, _) = parse_round3_with_loaded(&[
+        (3, 1, 0x0409, 1, "ACME"),
+        (3, 1, 0x0409, 2, "Bold"),
+        (3, 1, 0x0409, 4, "ACME BOLD"),
+        (3, 1, 0x0409, 16, "ACME B"),
+    ]);
+    assert_eq!((all_caps.family.as_str(), all_caps.style.as_str()), ("ACME", "Bold"));
+
+    let (guard, _) = parse_round3_with_loaded(&[
+        (3, 1, 0x0409, 1, "Family"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "Family Pro Regular"),
+        (3, 1, 0x0409, 16, "Family Pro"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(guard.family, "Family Pro");
+}
+
+#[test]
+fn round3_rejected_parent_subfamily_aliases_are_stale() {
+    let (found, loaded) = parse_round3_with_loaded(&[
+        (3, 1, 0x0409, 1, "GarudaIT๙"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "Garuda 55 Roman"),
+        (3, 1, 0x0409, 6, "Garuda-55Roman"),
+        (3, 1, 0x0409, 16, "Garuda"),
+        (3, 1, 0x0409, 17, "55 Roman"),
+    ]);
+    assert_eq!((found.family.as_str(), found.style.as_str()), ("GarudaIT๙", "Regular"));
+    assert_eq!(found.full_name, None);
+    assert_eq!(found.postscript, None);
+    assert_eq!(loaded.full_name, None);
+    assert_eq!(loaded.postscript, None);
+
+    let (guard, guard_loaded) = parse_round3_with_loaded(&[
+        (3, 1, 0x0409, 1, "GarudaIT๙"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "Garuda 55 Roman"),
+        (3, 1, 0x0409, 6, "GarudaIT9-55Roman"),
+        (3, 1, 0x0409, 16, "Garuda"),
+        (3, 1, 0x0409, 17, "55 Roman"),
+    ]);
+    assert_eq!(guard.postscript.as_deref(), Some("GarudaIT9-55Roman"));
+    assert_eq!(guard_loaded.postscript.as_deref(), Some("GarudaIT9-55Roman"));
+}
+
+#[test]
+fn round3_unicode_localizations_precede_mac_for_both_ids() {
+    let (found, _) = parse_round3_with_loaded(&[
+        (1, 0, 0, 16, "Example Sans"),
+        (1, 0, 1, 16, "Exemple Mac"),
+        (3, 1, 0x0409, 1, "Example Sans"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 16, "Example Sans"),
+        (3, 1, 0x040C, 1, "Exemple Win"),
+    ]);
+    let fr: Vec<&str> = found.local.iter().filter(|n| n.lang == "fr" || n.lang.starts_with("fr-")).map(|n| n.name.as_str()).collect();
+    assert_eq!(fr, vec!["Exemple Win"]);
+}
+
+#[test]
+fn round3_ucs4_windows_names_are_utf16_with_surrogates() {
+    let (found, loaded) = parse_round3_with_loaded(&[(3, 1, 0x0409, 1, "Win BMP"), (3, 10, 0x0409, 1, "Win Full 𝔄"), (3, 1, 0x0409, 2, "Regular")]);
+    assert_eq!(found.family, "Win Full 𝔄");
+    assert_eq!(loaded.family, "Win Full 𝔄");
 }

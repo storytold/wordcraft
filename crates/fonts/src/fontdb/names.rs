@@ -188,7 +188,7 @@ fn name_for_id(font: &skrifa::FontRef<'_>, id: StringId) -> Option<String> {
 /// out aliases that still name a rejected stale typographic family: Windows Unicode English first,
 /// then other Unicode platforms (0/3), falling back to all platforms only when no non-stale
 /// Unicode record exists.
-fn non_stale_name_for_id(font: &skrifa::FontRef<'_>, id: StringId, rejected: Option<&str>, family: &str, style: &str) -> Option<String> {
+fn non_stale_name_for_id(font: &skrifa::FontRef<'_>, id: StringId, rejected: Option<&Rejected>, family: &str, style: &str) -> Option<String> {
     if rejected.is_none() {
         return name_for_id(font, id);
     }
@@ -276,10 +276,11 @@ fn collect_local_names(
 /// The family's names in other languages: when `use_typographic` is true, localized typographic
 /// family names (name ID 16) stand for `family` and localized legacy family names (name ID 1) for
 /// `id1`; otherwise only localized legacy family names are read (so a stale name ID 16 never
-/// attaches the parent family's localized names to a forked font). Collects Unicode platforms (0/3)
-/// first, then Platform-1 (Mac) records for languages not yet seen when no Unicode record exists
-/// or the Mac English name agrees with `english` (so stale Mac forks cannot leak while Mac-only
-/// localizations are preserved). Bounded: a damaged font can list any number of records.
+/// attaches the parent family's localized names to a forked font). Collects Unicode records of
+/// both IDs first (platforms 0/3), then Mac (platform 1) records for languages not yet seen when
+/// no Unicode record exists or the Mac English name agrees with `english` (so stale Mac forks
+/// cannot leak while Mac-only localizations are preserved). Bounded: a damaged font can list any
+/// number of records.
 fn local_names(f: &skrifa::FontRef<'_>, family: &str, id1: Option<&str>, use_typographic: bool) -> Vec<LocalName> {
     use skrifa::raw::TableProvider;
     const MAX_NAMES: usize = 64;
@@ -289,15 +290,20 @@ fn local_names(f: &skrifa::FontRef<'_>, family: &str, id1: Option<&str>, use_typ
     } else {
         [(StringId::TYPOGRAPHIC_FAMILY_NAME, None), (StringId::FAMILY_NAME, Some(family))]
     };
+    let sources = sources.iter().filter_map(|&(id, english)| Some((id, english?)));
     let mut out: Vec<LocalName> = Vec::new();
-    for (id, english) in sources {
-        let Some(english) = english else { continue };
+    for (id, english) in sources.clone() {
         collect_local_names(&table, id, english, false, &mut out, MAX_NAMES);
-        if out.len() < MAX_NAMES && (!has_unicode_name_record(&table, id) || mac_english_matches(&table, id, english)) {
-            collect_local_names(&table, id, english, true, &mut out, MAX_NAMES);
-        }
         if out.len() >= MAX_NAMES {
             return out;
+        }
+    }
+    for (id, english) in sources {
+        if out.len() >= MAX_NAMES {
+            break;
+        }
+        if !has_unicode_name_record(&table, id) || mac_english_matches(&table, id, english) {
+            collect_local_names(&table, id, english, true, &mut out, MAX_NAMES);
         }
     }
     out
@@ -380,11 +386,22 @@ fn suffix_after_prefix(s: &str, norm_prefix: &str) -> Option<String> {
     None
 }
 
+/// Whether `full` starts with the normalized family `norm_family` ending at a word boundary: the
+/// end, a separator, a lowercase-to-capital step or an ASCII digit/non-digit step. So `Acme B` is
+/// not read inside `Acme Bold`, while `Family Pro` is inside `Family Pro Regular`.
+fn starts_with_family_word(full: &str, norm_family: &str) -> bool {
+    let Some(rest) = suffix_after_prefix(full, norm_family) else { return false };
+    let Some(next) = rest.chars().next() else { return true };
+    if !is_family_char(next) {
+        return true;
+    }
+    let nfc: String = full.nfc().collect();
+    let prev = nfc.strip_suffix(rest.as_str()).and_then(|head| head.chars().next_back());
+    prev.is_some_and(|p| (p.is_lowercase() && next.is_uppercase()) || p.is_ascii_digit() != next.is_ascii_digit())
+}
+
 fn full_name_confirms_typographic(id4: Option<&str>, n16: &str, n1: &str) -> bool {
-    id4.is_some_and(|full| {
-        let nf = family_norm(full);
-        nf.starts_with(n16) && !nf.starts_with(n1)
-    })
+    id4.is_some_and(|full| starts_with_family_word(full, n16) && !family_norm(full).starts_with(n1))
 }
 
 fn suffix_matches_subfamily(suffix: &str, id1: &str, id2: Option<&str>, id17: Option<&str>) -> bool {
@@ -503,7 +520,7 @@ fn hyphen_tail_matches_style(tail: &str, id17: Option<&str>) -> bool {
         let Some(style_rest) = strip_leading_digits(id17_raw, digits) else { return false };
         return matches_abbreviated_style_words(tail_rest, style_rest);
     }
-    matches_abbreviated_style_words(&nt, id17_raw) || (nt.chars().next() == n17.chars().next() && is_subsequence(&nt, &n17))
+    matches_abbreviated_style_words(&nt, id17_raw)
 }
 
 fn legacy_base_abbreviates(id1: &str, id17: Option<&str>, n16: &str) -> bool {
@@ -573,7 +590,7 @@ fn typographic_family_matches(fields: &NameFields<'_>) -> bool {
         // Accept a shortened legacy alias confirmed by `id4`, reject when `id4` explicitly names
         // the legacy `id1` family instead of `id16`, and otherwise accept 30..=31 UTF-16 code-unit
         // Windows GDI truncation of `id1` (when `id4` is absent or non-contradicting).
-        if fields.id4.is_some_and(|full| family_norm(full).starts_with(&n16)) {
+        if fields.id4.is_some_and(|full| starts_with_family_word(full, &n16)) {
             return true;
         }
         if fields.id4.is_some_and(|full| family_norm(full).starts_with(&n1)) {
@@ -667,9 +684,10 @@ fn canonical_style_norm(s: &str) -> String {
 /// aliases that identify the resolved fork itself (e.g. `"GarudaBook-Regular"` or
 /// `"GarudaBook-Oblique"` for fork `"Garuda Book"` with rejected `"Garuda"`, or `"Acme-Light"`
 /// for fork `"Acme-Light"`), as well as ASCII-transliterated fork PostScript names such as
-/// `"GarudaIT9-Regular"`.
-fn is_stale_alias(alias: &str, rejected_id16: Option<&str>, family: &str, style: &str) -> bool {
-    let Some(stale) = rejected_id16 else { return false };
+/// `"GarudaIT9-Regular"`. Drops aliases carrying either the face's own style or the rejected
+/// family's own subfamily (`Garuda-55Roman` for rejected `Garuda` / `55 Roman`).
+fn is_stale_alias(alias: &str, rejected: Option<&Rejected>, family: &str, style: &str) -> bool {
+    let Some(Rejected { family: stale, style: stale_style }) = rejected else { return false };
     let (ns, nf) = (family_norm(stale), family_norm(family));
     if ns.is_empty() || ns == nf {
         return false;
@@ -687,7 +705,16 @@ fn is_stale_alias(alias: &str, rejected_id16: Option<&str>, family: &str, style:
         }
     }
     let Some(rest) = suffix_after_prefix(alias, &ns) else { return false };
-    is_style_suffix(&rest) || (!nstyle.is_empty() && canonical_style_norm(&rest) == cstyle)
+    let crest = canonical_style_norm(&rest);
+    is_style_suffix(&rest)
+        || (!nstyle.is_empty() && crest == cstyle)
+        || stale_style.as_deref().map(canonical_style_norm).is_some_and(|s| !s.is_empty() && crest == s)
+}
+
+/// A stale name ID 16 the face rejected, with its name ID 17.
+pub(crate) struct Rejected {
+    pub(crate) family: String,
+    pub(crate) style: Option<String>,
 }
 
 /// Resolved English names for a face from its OpenType `name` table.
@@ -696,12 +723,12 @@ pub(crate) struct FaceNames {
     pub(crate) style: String,
     pub(crate) id1: Option<String>,
     pub(crate) use_typographic: bool,
-    pub(crate) rejected_id16: Option<String>,
+    pub(crate) rejected: Option<Rejected>,
 }
 
 /// A face's family and style names (the default instance's style for a variable font), its legacy
 /// family name (name ID 1) when it has one, whether name ID 16 was accepted, and any rejected
-/// stale name ID 16.
+/// stale name ID 16 with its name ID 17.
 pub(crate) fn face_names(f: &skrifa::FontRef<'_>) -> Option<FaceNames> {
     let id16 = name(f, &[StringId::TYPOGRAPHIC_FAMILY_NAME]);
     let id1 = name(f, &[StringId::FAMILY_NAME]);
@@ -721,10 +748,10 @@ pub(crate) fn face_names(f: &skrifa::FontRef<'_>) -> Option<FaceNames> {
             })
         })
     });
-    let rejected_id16 = (!use_typographic).then(|| id16.clone()).flatten();
+    let rejected = (!use_typographic).then(|| id16.clone().map(|family| Rejected { family, style: id17.clone() })).flatten();
     let family = if use_typographic { id16? } else { id1.clone().or(id16)? };
-    let style = if rejected_id16.is_some() { id2.or(id17) } else { id17.or(id2) };
-    Some(FaceNames { family, style: style.unwrap_or_else(|| "Regular".into()), id1, use_typographic, rejected_id16 })
+    let style = if rejected.is_some() { id2.or(id17) } else { id17.or(id2) };
+    Some(FaceNames { family, style: style.unwrap_or_else(|| "Regular".into()), id1, use_typographic, rejected })
 }
 
 /// The family name Word uses for a face that has no legacy name (name ID 1) of its own, such as a
@@ -934,7 +961,7 @@ pub(super) struct Found {
 /// The faces of `f` (face `index` of its file): one per named instance of a variable font
 /// (InDesign lists them as styles), otherwise the font itself.
 pub(super) fn font_faces(f: &skrifa::FontRef<'_>, index: u32) -> Vec<Found> {
-    let Some(FaceNames { family, style, id1, use_typographic, rejected_id16 }) = face_names(f) else { return vec![] };
+    let Some(FaceNames { family, style, id1, use_typographic, rejected }) = face_names(f) else { return vec![] };
     let local = local_names(f, &family, id1.as_deref(), use_typographic);
     let east_asian = east_asian_font(f);
     let axes = f.axes();
@@ -956,8 +983,8 @@ pub(super) fn font_faces(f: &skrifa::FontRef<'_>, index: u32) -> Vec<Found> {
         return named;
     }
     let legacy = id1.filter(|n| !n.eq_ignore_ascii_case(&family)).unwrap_or_else(|| legacy_family(&family, &style));
-    let full_name = non_stale_name_for_id(f, StringId::FULL_NAME, rejected_id16.as_deref(), &family, &style);
-    let postscript = non_stale_name_for_id(f, StringId::POSTSCRIPT_NAME, rejected_id16.as_deref(), &family, &style);
+    let full_name = non_stale_name_for_id(f, StringId::FULL_NAME, rejected.as_ref(), &family, &style);
+    let postscript = non_stale_name_for_id(f, StringId::POSTSCRIPT_NAME, rejected.as_ref(), &family, &style);
     vec![Found { index, family, style, legacy, full_name, postscript, local, east_asian, coords: Vec::new() }]
 }
 
@@ -1026,9 +1053,9 @@ pub(super) fn make_face(
         .or(axis(b"slnt").map(|v| v.abs() > 0.1))
         .unwrap_or(!matches!(a.style, skrifa::attribute::Style::Normal) || style_italic(&style));
     let upem = m.units_per_em.max(1) as f64;
-    let rejected = coords.is_empty().then(|| face_names(&f).and_then(|n| n.rejected_id16)).flatten();
-    let full_name = coords.is_empty().then(|| non_stale_name_for_id(&f, StringId::FULL_NAME, rejected.as_deref(), &family, &style)).flatten();
-    let postscript = coords.is_empty().then(|| non_stale_name_for_id(&f, StringId::POSTSCRIPT_NAME, rejected.as_deref(), &family, &style)).flatten();
+    let rejected = coords.is_empty().then(|| face_names(&f).and_then(|n| n.rejected)).flatten();
+    let full_name = coords.is_empty().then(|| non_stale_name_for_id(&f, StringId::FULL_NAME, rejected.as_ref(), &family, &style)).flatten();
+    let postscript = coords.is_empty().then(|| non_stale_name_for_id(&f, StringId::POSTSCRIPT_NAME, rejected.as_ref(), &family, &style)).flatten();
     Some(FontFace {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         family,
