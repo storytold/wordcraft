@@ -471,6 +471,8 @@ pub struct WordApp {
     pub(crate) nav_search_focus: bool,
     /// The query currently shown in the Navigation pane's search box (#9408).
     pub(crate) nav_query: String,
+    /// The `FindState::results_gen` produced by the Navigation pane's last search (#9698).
+    pub(crate) nav_results_gen: Option<u64>,
     /// The display scale (native pixels per point) seen in the last frame, 1.0 before the first;
     /// `ui.interfaceSize` reports the size Auto draws at with it.
     native_scale: f32,
