@@ -238,12 +238,13 @@ impl SealedPackage {
         }
         let directory_truncated = raw_directory.as_ref().is_none_or(|dir| dir.truncated);
         let raw_view = raw_directory.as_ref().map(RawDirectory::view);
-        let (collapsed_names, unexplained) = check_duplicate_entries(raw_view, acc);
+        let (collapsed_names, unexplained) =
+            run_unconditional_duplicate_check(UnconditionalArchiveFatalProof::DuplicateEntryNames, raw_view, &mut FindingSink::new(acc));
         unknown_unreadable |= unexplained;
         if unknown_unreadable {
             acc.set_unknown_unreadable();
         }
-        check_case_collisions(raw_view, &entries, acc);
+        run_unconditional_case_collision_check(UnconditionalArchiveFatalProof::AsciiCaseCollisions, raw_view, &entries, &mut FindingSink::new(acc));
 
         let (content_types, content_types_present) = parse_manifest_from_entries(&entries, entries_truncated, limits, acc);
         let rels = load_rels(&entries, acc);
@@ -667,11 +668,11 @@ impl<'pkg> ContentTypesView<'pkg> {
         self.pkg.content_types.incomplete
     }
 
-    pub(crate) fn dup_defaults(&self) -> impl Iterator<Item = &'pkg str> {
+    pub(crate) fn dup_defaults(&self) -> impl Iterator<Item = &'pkg str> + use<'pkg> {
         self.pkg.content_types.dup_defaults.iter().map(String::as_str)
     }
 
-    pub(crate) fn dup_overrides(&self) -> impl Iterator<Item = &'pkg str> {
+    pub(crate) fn dup_overrides(&self) -> impl Iterator<Item = &'pkg str> + use<'pkg> {
         self.pkg.content_types.dup_overrides.iter().map(String::as_str)
     }
 }
@@ -690,6 +691,8 @@ pub(crate) struct StoryPartView<'pkg> {
     pub(crate) name: &'pkg str,
     pub(crate) decoded: Option<&'pkg str>,
     pub(crate) decode_error: Option<&'pkg crate::scan::DecodeError>,
+    pub(crate) is_main: bool,
+    pub(crate) is_reachable: bool,
 }
 
 /// Structured reasons why a [`CheckCtx`] query withholds execution.
@@ -701,7 +704,7 @@ pub(crate) enum CoverageReason {
     UnknownSupportingPart { kind: &'static str, owner: Option<String>, reason: &'static str },
     CustomPropertiesUnavailable { kind: &'static str, reason: &'static str },
     UnresolvedPart { name: String, reason: &'static str },
-    IncompleteDirectory,
+    IncompleteDirectory { total: Option<u64>, limit: usize },
 }
 
 impl CoverageReason {
@@ -724,8 +727,11 @@ impl CoverageReason {
             Self::UnresolvedPart { name, reason } => {
                 format!("part {name} could not be resolved ({reason}); dependent checks were skipped")
             }
-            Self::IncompleteDirectory => {
-                "the zip central directory was truncated or unavailable; complete-directory record checks were skipped".to_string()
+            Self::IncompleteDirectory { total: Some(total), limit } => format!(
+                "the zip central directory holds {total} records, more than the {limit} examined; duplicate entry checking stopped early and later names were not checked"
+            ),
+            Self::IncompleteDirectory { total: None, .. } => {
+                "the zip central directory could not be parsed; duplicate entry names were not checked".to_string()
             }
         }
     }
@@ -733,7 +739,10 @@ impl CoverageReason {
     fn deduplicate(&self) -> bool {
         matches!(
             self,
-            Self::AmbiguousSupportingPart { .. } | Self::UnknownSupportingPart { .. } | Self::UnresolvedPart { .. } | Self::IncompleteDirectory
+            Self::AmbiguousSupportingPart { .. }
+                | Self::UnknownSupportingPart { .. }
+                | Self::UnresolvedPart { .. }
+                | Self::IncompleteDirectory { .. }
         )
     }
 }
@@ -879,7 +888,11 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     pub(crate) fn complete_archive_records(&mut self) -> Result<&'pkg [RecordMeta], Withheld> {
         match self.pkg.complete_records_sorted() {
             Some(records) => Ok(records),
-            None => Err(self.withhold(CoverageReason::IncompleteDirectory)),
+            None => {
+                let total = self.pkg.raw_directory.as_ref().map(|d| d.total);
+                let limit = self.acc.limits.entries;
+                Err(self.withhold(CoverageReason::IncompleteDirectory { total, limit }))
+            }
         }
     }
 
@@ -891,13 +904,20 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     /// Iterate every resolved XML/story part in legacy archive order, handing only a read-only
     /// [`StoryPartView`] and [`FindingSink`] to the per-story callback.
     pub(crate) fn for_each_resolved_story(&mut self, _scope: TransitionalScope, mut visit: impl FnMut(StoryPartView<'pkg>, &mut FindingSink<'_>)) {
+        let main = match &self.pkg.main {
+            Resolution::One(name) => Some(name.as_str()),
+            Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
+        };
         let mut sink = FindingSink::new(self.acc);
         for part in self.pkg.xml_file_parts() {
+            let name = self.pkg.part_name(part);
             let view = StoryPartView {
                 part,
-                name: self.pkg.part_name(part),
+                name,
                 decoded: self.pkg.part_decoded(part),
                 decode_error: self.pkg.part_decode_error(part),
+                is_main: main.is_some_and(|m| m.eq_ignore_ascii_case(name)),
+                is_reachable: self.pkg.is_reachable(name),
             };
             visit(view, &mut sink);
         }
@@ -932,11 +952,11 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         self.pkg.is_xml_part_name(name)
     }
 
-    pub(crate) fn file_parts(&self) -> impl Iterator<Item = PartRef<'pkg>> {
+    pub(crate) fn file_parts(&self) -> impl Iterator<Item = PartRef<'pkg>> + use<'pkg> {
         self.pkg.file_parts()
     }
 
-    pub(crate) fn xml_file_parts(&self) -> impl Iterator<Item = PartRef<'pkg>> {
+    pub(crate) fn xml_file_parts(&self) -> impl Iterator<Item = PartRef<'pkg>> + use<'pkg> {
         self.pkg.xml_file_parts()
     }
 
@@ -1540,8 +1560,17 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
     b
 }
 
+/// Audited wrapper dispatching the unconditional `PKG-DUP-ENTRY` prefix check.
+fn run_unconditional_duplicate_check(
+    _proof: UnconditionalArchiveFatalProof,
+    dir: Option<RawDirectoryView<'_>>,
+    sink: &mut FindingSink<'_>,
+) -> (HashSet<String>, bool) {
+    check_duplicate_entries(dir, sink)
+}
+
 /// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
-fn check_duplicate_entries(dir: Option<RawDirectoryView<'_>>, acc: &mut Acc) -> (HashSet<String>, bool) {
+fn check_duplicate_entries(dir: Option<RawDirectoryView<'_>>, sink: &mut FindingSink<'_>) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY";
         collections: "field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
@@ -1552,10 +1581,10 @@ fn check_duplicate_entries(dir: Option<RawDirectoryView<'_>>, acc: &mut Acc) -> 
     }
 
     let Some(dir) = dir else {
-        acc.set_incomplete();
+        sink.set_incomplete();
         return (HashSet::new(), false);
     };
-    acc.ran("PKG-DUP-ENTRY");
+    sink.ran("PKG-DUP-ENTRY");
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for rec in dir.records() {
         *counts.entry(rec.decoded_name().trim_start_matches('/')).or_default() += 1;
@@ -1565,24 +1594,24 @@ fn check_duplicate_entries(dir: Option<RawDirectoryView<'_>>, acc: &mut Acc) -> 
     dups.sort_unstable();
     let mut collapsed_names = HashSet::new();
     for n in dups {
-        acc.add("PKG-DUP-ENTRY", None, format!("the entry {n} appears more than once in the archive"));
-        acc.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
+        sink.add("PKG-DUP-ENTRY", None, format!("the entry {n} appears more than once in the archive"));
+        sink.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
         collapsed_names.insert(n.to_string());
     }
     let unexplained = directory_residual(dir.total(), dir.unique_count(), excess, dir.truncated()).is_some_and(|n| n != 0);
     if unexplained {
-        acc.note(
+        sink.note(
             "the zip directory record count disagrees with the reader after decoded duplicates; unaccounted records were not examined".to_string(),
         );
-        acc.set_incomplete();
+        sink.set_incomplete();
     }
     if dir.truncated() {
-        acc.note(format!(
+        sink.note(format!(
             "the zip central directory holds {} records, more than the {} examined; duplicate entry checking stopped early and later names were not checked",
             dir.total(),
-            acc.limits.entries
+            sink.limits().entries
         ));
-        acc.set_incomplete();
+        sink.set_incomplete();
     }
     (collapsed_names, unexplained)
 }
@@ -2077,8 +2106,18 @@ fn find_eocd(bytes: &[u8]) -> Option<EocdSelection> {
     if exact_end { selected } else { None }
 }
 
+/// Audited wrapper dispatching the unconditional `PKG-CASE-COLLISION` prefix check.
+fn run_unconditional_case_collision_check(
+    _proof: UnconditionalArchiveFatalProof,
+    dir: Option<RawDirectoryView<'_>>,
+    entries: &[Entry],
+    sink: &mut FindingSink<'_>,
+) {
+    check_case_collisions(dir, entries, sink);
+}
+
 /// Check for package entries that differ only by ASCII case and report `PKG-CASE-COLLISION` findings.
-fn check_case_collisions(dir: Option<RawDirectoryView<'_>>, entries: &[Entry], acc: &mut Acc) {
+fn check_case_collisions(dir: Option<RawDirectoryView<'_>>, entries: &[Entry], sink: &mut FindingSink<'_>) {
     observation_contract! {
         rules: "PKG-CASE-COLLISION";
         collections: "type.HashMap*4,type.Vec*4";
@@ -2088,7 +2127,7 @@ fn check_case_collisions(dir: Option<RawDirectoryView<'_>>, entries: &[Entry], a
         package_loss: "independent";
     }
 
-    acc.ran("PKG-CASE-COLLISION");
+    sink.ran("PKG-CASE-COLLISION");
     let mut collisions: Vec<Vec<String>> = match dir {
         Some(dir) => {
             let mut groups: HashMap<String, Vec<(&str, &[u8])>> = HashMap::new();
@@ -2125,7 +2164,7 @@ fn check_case_collisions(dir: Option<RawDirectoryView<'_>>, entries: &[Entry], a
     };
     collisions.sort();
     for v in collisions {
-        acc.add("PKG-CASE-COLLISION", None, format!("part names differ only by ASCII case: {}", v.join(", ")));
+        sink.add("PKG-CASE-COLLISION", None, format!("part names differ only by ASCII case: {}", v.join(", ")));
     }
 }
 
@@ -2341,6 +2380,62 @@ pub(crate) fn entry_point_profile(pkg: &SealedPackage) -> Resolution<EntryPointP
         (true, false) => Resolution::One(EntryPointProfile::Transitional),
         (false, true) => Resolution::One(EntryPointProfile::Strict),
         (false, false) => Resolution::discovered(None, complete),
+    }
+}
+
+#[cfg(test)]
+impl SealedPackage {
+    pub(crate) fn test_set_entries_truncated(&mut self, value: bool) {
+        self.entries_truncated = value;
+    }
+
+    pub(crate) fn test_set_identity_incomplete(&mut self, value: bool) {
+        self.identity_incomplete = value;
+    }
+
+    pub(crate) fn test_set_main(&mut self, value: Resolution<String>) {
+        self.main = value;
+    }
+
+    pub(crate) fn test_set_glossary(&mut self, value: Resolution<String>) {
+        self.glossary = value;
+    }
+
+    pub(crate) fn test_remove_entry(&mut self, name_ci: &str) {
+        self.entries.retain(|e| !e.name.eq_ignore_ascii_case(name_ci));
+    }
+
+    pub(crate) fn test_mark_content_types_unavailable(&mut self) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.name == "[Content_Types].xml") {
+            e.content_unavailable = true;
+            e.decoded = None;
+        }
+        self.content_types.incomplete = true;
+    }
+
+    pub(crate) fn test_remove_content_types(&mut self, truncated: bool) {
+        self.entries.retain(|e| e.name != "[Content_Types].xml");
+        self.content_types_present = false;
+        self.entries_truncated = truncated;
+        self.content_types.incomplete = truncated;
+    }
+
+    pub(crate) fn test_mark_rels_incomplete(&mut self, rels_name: &str) {
+        if let Some(r) = self.rels.iter_mut().find(|r| r.name == rels_name) {
+            r.incomplete = true;
+        }
+    }
+
+    pub(crate) fn test_entry_point_profile(&self) -> Resolution<EntryPointProfile> {
+        entry_point_profile(self)
+    }
+
+    pub(crate) fn test_canonical_entry(&self, name: &str) -> Resolution<String> {
+        canonical_entry(self, name)
+    }
+
+    pub(crate) fn test_content_unavailable(&self, name: &str) -> Resolution<bool> {
+        content_unavailable(self, name)
     }
 }
 

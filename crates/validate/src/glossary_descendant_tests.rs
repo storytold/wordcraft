@@ -63,8 +63,8 @@ fn fixture(nested: Option<&str>, main_to_b: bool, direct_header: bool) -> Doc {
     d
 }
 
-fn loaded(d: &Doc) -> Package {
-    package::load(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap()
+fn loaded(d: &Doc) -> SealedPackage {
+    SealedPackage::open_and_seal(&d.build(), &mut Acc::with_limits(Limits::default())).unwrap()
 }
 
 fn assert_pass(d: &Doc) {
@@ -84,7 +84,7 @@ fn selected_glossary_keeps_nested_glossary_header_in_both_zip_orders() {
             assert_pass(&d);
             let mut pkg = loaded(&d);
             for incomplete in [false, true] {
-                pkg.entries_truncated = incomplete;
+                pkg.test_set_entries_truncated(incomplete);
                 let map = owner_index_map(&pkg);
                 assert_eq!(part_owners(&map, "word/g2/document.xml"), &[OwnerId(2)]);
                 assert_eq!(part_owners(&map, HEADER), if direct_header { &[OwnerId(1), OwnerId(2)][..] } else { &[OwnerId(2)][..] });
@@ -103,8 +103,8 @@ fn selected_glossary_traverses_a_second_official_glossary_edge() {
         assert_pass(&d);
         let pkg = loaded(&d);
         assert_eq!(
-            (match &pkg.glossary {
-                Resolution::One(name) => Some(name.as_str()),
+            (match pkg.glossary_name() {
+                Resolution::One(name) => Some(name),
                 Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
             }),
             Some("word/glossary/document.xml")
@@ -130,11 +130,11 @@ fn boundary_only_descendants_never_fallback_to_main_or_no_owner() {
             let mut pkg = loaded(&d);
             for no_owner in [false, true] {
                 if no_owner {
-                    pkg.main = Resolution::Absent;
-                    pkg.glossary = Resolution::Absent;
+                    pkg.test_set_main(Resolution::Absent);
+                    pkg.test_set_glossary(Resolution::Absent);
                 }
                 let map = owner_index_map(&pkg);
-                let b = owner_scopes(&pkg).iter().position(|o| o.root() == Some("word/g2/document.xml")).unwrap();
+                let b = ownership::owner_scopes(&pkg).iter().position(|o| o.root() == Some("word/g2/document.xml")).unwrap();
                 for part in ["word/g2/document.xml", "word/g2/footnotes.xml", "word/g2/comments.xml", HEADER, "word/g2/tail.xml"] {
                     assert_eq!(part_owners(&map, part), &[OwnerId(b)], "{part}: {map:?}");
                 }
@@ -202,8 +202,8 @@ fn no_main_selected_glossary_still_traverses_nested_glossaries_as_owner_zero() {
             d.entries.reverse();
         }
         let mut pkg = loaded(&d);
-        pkg.glossary = Resolution::One("word/glossary/document.xml".to_string());
-        assert!(!matches!(pkg.main, Resolution::One(_)));
+        pkg.test_set_glossary(Resolution::One("word/glossary/document.xml".to_string()));
+        assert!(!matches!(pkg.main_name(), Resolution::One(_)));
         let map = owner_index_map(&pkg);
         assert_eq!(part_owners(&map, "word/g2/document.xml"), &[OwnerId(1)]);
         assert_eq!(part_owners(&map, HEADER), &[OwnerId(1)]);
