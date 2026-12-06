@@ -148,7 +148,15 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
-                    Ok(Box::new(WebShell { app, sender, messages, settings, author }))
+                    Ok(Box::new(WebShell {
+                        app,
+                        sender,
+                        messages,
+                        settings,
+                        author,
+                        pending_dropped: Rc::new(Cell::new(0.0)),
+                        pushed_dropped: Rc::new(Cell::new(0.0)),
+                    }))
                 }),
             )
             .await;
@@ -198,6 +206,13 @@ struct WebShell {
     settings: SharedSettings<Prefs>,
     /// Set when a host page named the user: its name is not kept in the stored preferences.
     author: Option<crate::prefs::HostAuthor>,
+    /// Bytes of the dropped files whose reads are still in flight or that the app has not opened
+    /// yet: admission against [`MAX_PENDING_DROPPED_BYTES`] refuses a drop's read before it
+    /// begins, so a flood of drops cannot outpace the app opening them (#3684).
+    pending_dropped: Rc<Cell<f64>>,
+    /// The [`pending_dropped`](Self::pending_dropped) bytes pushed into the intake, released
+    /// from the budget once the app's `logic` has opened them.
+    pushed_dropped: Rc<Cell<f64>>,
 }
 
 impl eframe::App for WebShell {
@@ -210,6 +225,10 @@ impl eframe::App for WebShell {
             self.app.status(msg);
         }
         self.app.logic(ctx);
+        // The app opened what the last frame's drops queued (its `logic` drains the intake), so
+        // those bytes leave the drop budget again (#3684).
+        let opened = self.pushed_dropped.replace(0.0);
+        self.pending_dropped.set((self.pending_dropped.get() - opened).max(0.0));
         if let Some(author) = &self.author {
             author.keep_own_author(&self.settings);
         }
@@ -218,18 +237,43 @@ impl eframe::App for WebShell {
 
     /// Takes the browser's dropped files once per frame, before any pass, and spawns asynchronous
     /// byte reads into the intake (browsers can't read them synchronously); then hands the runtime's
-    /// output to the app and gives the coming passes the app's input.
+    /// output to the app and gives the coming passes the app's input. A drop needs no dialog, so
+    /// it is capped like a paste: at most [`MAX_DROPPED_FILES`] files, none over
+    /// [`MAX_DROPPED_BYTES`], and none over [`MAX_PENDING_DROPPED_BYTES`] of reads the app has
+    /// not opened yet, so a stray folder landing on the window cannot queue thousands of
+    /// concurrent reads (#3684).
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        for f in std::mem::take(&mut raw.dropped_files) {
+        for f in std::mem::take(&mut raw.dropped_files).into_iter().take(MAX_DROPPED_FILES) {
+            let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
+            // The browser reports the size without reading, so a file over the cap is refused
+            // before its bytes are ever allocated (the paste handler's check).
+            let size = f.web_file().map(|file| file.size()).unwrap_or_default();
+            if size > MAX_DROPPED_BYTES {
+                log::warn!("dropped file {name} is larger than 200 MB; not opened");
+                continue;
+            }
+            if self.pending_dropped.get() + size > MAX_PENDING_DROPPED_BYTES {
+                log::warn!("dropped file {name} not opened: too many dropped bytes are still opening");
+                continue;
+            }
+            self.pending_dropped.set(self.pending_dropped.get() + size);
+            let pending = self.pending_dropped.clone();
+            let pushed = self.pushed_dropped.clone();
             let sender = self.sender.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
                 match f.bytes_async().await {
                     Ok(bytes) => {
+                        // The read is done; the bytes wait in the intake until the app's next
+                        // frame opens them, still counting against the budget.
+                        pending.set(pending.get() - size);
+                        pushed.set(pushed.get() + size);
                         let file = DroppedFile { path: None, name, bytes: Some(Arc::from(bytes)) };
                         sender.dropped(vec![file]);
                     }
-                    Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
+                    Err(e) => {
+                        pending.set(pending.get() - size);
+                        log::error!("couldn't read dropped file {name}: {e}");
+                    }
                 }
             });
         }
@@ -247,6 +291,14 @@ impl eframe::App for WebShell {
 const MAX_PASTED_BYTES: f64 = (200u32 << 20) as f64;
 /// Most pictures one paste inserts.
 const MAX_PASTED_PICTURES: u32 = 20;
+/// Most files one browser drop queues: a drop needs no dialog, so a stray folder landing on the
+/// window cannot queue thousands of concurrent reads (#3684).
+const MAX_DROPPED_FILES: usize = 200;
+/// Largest dropped file read into memory, refused before the read begins (the paste cap).
+const MAX_DROPPED_BYTES: f64 = (200u32 << 20) as f64;
+/// Bytes of the dropped files whose reads are in flight or that the app has not opened yet, the
+/// budget the picked-font queue used (#3684).
+const MAX_PENDING_DROPPED_BYTES: f64 = (256u32 << 20) as f64;
 
 /// Pasting a picture (#45): eframe's paste handler only reads text, so a clipboard holding just
 /// pictures (a screenshot, a browser's Copy Image) is read here and offered to the clipboard as a
