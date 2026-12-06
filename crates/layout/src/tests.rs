@@ -9,7 +9,6 @@ mod bidi;
 mod budget;
 mod cell_floats;
 mod complex;
-mod compress;
 mod float_top;
 mod grid;
 mod ligature;

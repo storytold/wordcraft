@@ -4,17 +4,27 @@
 //! nothing on other mode-15 lines), plus an em (mode 15: half an em) for each mark in the line's
 //! last unit; a closing mark ending a line needs no room for its blank half, which comes out of
 //! the pool (not on unjustified mode-15 lines); a line that fits is left alone. Assertions compare
-//! layouts with compression on and off and are relative to the font size, never font metrics; a
-//! machine without a CJK font draws the marks proportionally, and then nothing is compressed.
+//! layouts with compression on and off and are relative to the font size, never font metrics.
+//!
+//! Its own test binary: the bundled fonts the layout tests are pinned to have no CJK face, so
+//! this one adds `fixtures/wc-cjk-test.ttf` (built by `wc-cjk-test.py`), whose ideographs and
+//! full-width marks advance one em, the fallback for the text's CJK characters.
 
-use crate::*;
-use wordcraft_doc::CharSpacing;
+use std::sync::Arc;
 use wordcraft_doc::props::Align;
 use wordcraft_doc::section::{DocGrid, DocGridType};
+use wordcraft_doc::{Block, CharSpacing, Document};
+use wordcraft_layout::para::ParaLayout;
+use wordcraft_layout::{DocLayout, LayoutCache, LayoutOptions, Placed, layout};
 
 const SIZE: f32 = 16.0;
 
 fn lay(doc: &Document) -> DocLayout {
+    static FONTS: std::sync::Once = std::sync::Once::new();
+    FONTS.call_once(|| {
+        assert!(wordcraft_fonts::FontDb::init_test_fonts(), "fonts were looked up before the test fonts were set");
+        wordcraft_fonts::FontDb::global().add_font(include_bytes!("fixtures/wc-cjk-test.ttf").to_vec());
+    });
     layout(doc, &mut LayoutCache::new(), &LayoutOptions::default())
 }
 
@@ -42,10 +52,11 @@ fn doc(text: &str, mode: CharSpacing, width_em: Option<f32>) -> Document {
     d
 }
 
-/// Whether the machine draws `，` full-width at 16 pt (else compression has nothing to work on).
-fn full_width_marks() -> bool {
+/// The test font draws `，` full-width, so compression has something to work on.
+#[test]
+fn marks_are_full_width() {
     let g = first_para(&lay(&doc("中，中", CharSpacing::DoNotCompress, None)));
-    g.clusters.get(1).is_some_and(|c| c.adv >= 0.9 * SIZE)
+    assert!(g.clusters.iter().all(|c| (c.adv - SIZE).abs() < 0.01), "{:?}", g.clusters.iter().map(|c| c.adv).collect::<Vec<_>>());
 }
 
 fn first_line_chars(text: &str, mode: CharSpacing, width_em: f32) -> (usize, Arc<ParaLayout>) {
@@ -64,9 +75,6 @@ fn a_line_that_fits_is_left_alone() {
 
 #[test]
 fn an_overflowing_line_squeezes_its_marks_by_half_an_em_in_all() {
-    if !full_width_marks() {
-        return;
-    }
     // Ten 中， pairs are 20 em. At 19 em the last ，'s blank half is free (19.5 em) and the other
     // nine marks give up the other half em; without compression the line holds nine pairs.
     let text = "中，".repeat(14);
@@ -86,9 +94,6 @@ fn an_overflowing_line_squeezes_its_marks_by_half_an_em_in_all() {
 
 #[test]
 fn a_line_gives_up_half_an_em_however_many_marks_it_has() {
-    if !full_width_marks() {
-        return;
-    }
     // Ten pairs ending in a ，: its blank half is free and, as the line ends in a closing mark, the
     // other nine may give up a whole em (WPS: 18.5 em fits, 18.45 em doesn't).
     let (on, _) = first_line_chars(&"中，".repeat(14), CharSpacing::CompressPunctuation, 18.5);
@@ -110,9 +115,6 @@ fn a_line_gives_up_half_an_em_however_many_marks_it_has() {
 
 #[test]
 fn closing_marks_meeting_opening_marks_squeeze_more() {
-    if !full_width_marks() {
-        return;
-    }
     // Four places where a closing mark meets an opening one: 1.5 em in all (WPS: 18.5 em fits);
     // one such place: the usual half em. (「」, not “”, which a test document sets in its Latin font.)
     let four = "甲中：「中中中」（中中中、《中中中》「中国国国";
@@ -126,9 +128,6 @@ fn closing_marks_meeting_opening_marks_squeeze_more() {
 
 #[test]
 fn compatibility_mode_15_squeezes_justified_lines_only() {
-    if !full_width_marks() {
-        return;
-    }
     let twenty = |k: usize| {
         let mut units = vec!['中'; 20];
         for j in 0..k {
@@ -168,9 +167,6 @@ fn compatibility_mode_15_squeezes_justified_lines_only() {
 
 #[test]
 fn a_closing_mark_ending_a_line_needs_no_room_for_its_blank_half() {
-    if !full_width_marks() {
-        return;
-    }
     // Nineteen ideographs and a mark are 20 em; at 19.6 em the mark fits when its blank half is
     // free. Not for a closing quote (WPS), and not without compression: kinsoku then takes the
     // last ideograph down with the mark.
@@ -234,9 +230,6 @@ fn compression_applies_on_a_character_grid() {
 
 #[test]
 fn marks_in_the_last_unit_enlarge_the_lines_squeeze() {
-    if !full_width_marks() {
-        return;
-    }
     // WPS: three commas and a last unit 《瑞 (an opening mark can't end a line) squeeze 1.5 em in
     // all, 18.5 em for 20 units; the same marks with 《 in mid-line only half an em; 《瑞 alone,
     // just the 《's own blank half.
@@ -253,9 +246,6 @@ fn marks_in_the_last_unit_enlarge_the_lines_squeeze() {
 
 #[test]
 fn automatic_spaces_beside_digits_share_the_pool_giving_up_half_themselves() {
-    if !full_width_marks() {
-        return;
-    }
     // WPS (mode 14): the quarter-em automatic space on each side of a digit run gives up at most
     // half itself on an overflowing line, in the line's pool with the marks: one run (two spaces)
     // squeezes a quarter em, two runs (four) the pool's half em.
@@ -276,9 +266,6 @@ fn automatic_spaces_beside_digits_share_the_pool_giving_up_half_themselves() {
 
 #[test]
 fn a_last_unit_wider_than_an_em_enlarges_the_pool() {
-    if !full_width_marks() {
-        return;
-    }
     // WPS (mode 14): two commas and a line ending in the digits 120 (in 仿宋 a last unit 1.5 em
     // wide) squeeze a whole em: half an em plus what the unit is wider than an em; with the digits
     // mid-line and an ideograph ending the line, half an em. Measured here from the digits' own
