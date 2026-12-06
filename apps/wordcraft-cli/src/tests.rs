@@ -134,6 +134,14 @@ fn text_keeps_bullet_and_number_labels() {
     assert_eq!(listed_text(&doc).unwrap(), "\u{2022}\talpha\n\u{2022}\tbeta\n1.\tfirst\n2.\tsecond");
 }
 
+/// #9188: a saved .txt holds a manual line break as a vertical tab; `text` prints to a terminal
+/// or a pipe, where that break is a line end.
+#[test]
+fn text_prints_a_manual_line_break_as_a_line_end() {
+    let doc = wordcraft_engine::io::open_bytes("breaks.txt", b"A\x0BB\nC").unwrap();
+    assert_eq!(listed_text(&doc).unwrap(), "A\nB\nC");
+}
+
 #[test]
 fn author_flag_names_the_headless_session() {
     assert!(validate_options("run", &args(&["--author", "Claude (copyedit)", "--cmd", "edit.undo"]), RUN_OPTIONS).is_ok());
