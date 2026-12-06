@@ -3281,6 +3281,8 @@ fn word_pages_renders_the_caret_page_in_the_pass() {
     let caret = super::source::WordPages::new(&mut app, &layout, false, None, None, Some(0));
     assert!(matches!(caret.render(&0, &whole), ThumbRender::Ready(_)), "the caret's page is rendered when asked");
     assert!(matches!(caret.render(&0, &part), ThumbRender::Ready(_)), "so is the part of it in view");
+    let large = ThumbRequest::for_cell(4096.0, 1.0);
+    assert!(matches!(caret.render(&0, &large), ThumbRender::Later(_)), "a picture too large to render in a frame goes to a worker");
     app.canvas.page_keys = caret.into_keys();
 
     let other = super::source::WordPages::new(&mut app, &layout, false, None, None, None);

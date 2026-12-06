@@ -42,13 +42,19 @@ pub(super) struct WordPages {
     smoothing: wordcraft_engine::cmd::view::TextSmoothing,
     screen_text: crate::screen_text::ScreenText,
     /// The page that holds the caret. Its pictures (the whole page and the part in view) are rendered in the pass that
-    /// asks for them, so a typed letter shows in the frame of its key; every other page renders on a worker.
+    /// asks for them, so a typed letter shows in the frame of its key, up to `SYNC_PIXELS`; every other page renders on a worker.
     caret_page: Option<usize>,
 }
 
 /// The page view asks for pictures whose longest side is a multiple of this many pixels
 /// (`ThumbRequest::side`).
 const SIDE_STEP: u32 = 16;
+
+/// The most pixels a caret-page picture may have and still render in the pass: about 10 ms at the measured
+/// 3-5 ms per letter page at 100 % (0.9 Mpx), so a key stays inside a frame. A larger picture (high zoom, HiDPI)
+/// renders on a worker; zoomed past the texture side, the part in view usually fits and the whole page does not.
+// lean: fixed pixel budget; time renders and adapt it if machines differ widely.
+const SYNC_PIXELS: f32 = 2.5e6;
 
 impl WordPages {
     /// The source of `layout` for this pass. The page fingerprints move out of the app for the pass; give them back
@@ -170,8 +176,8 @@ impl ThumbSource<usize> for WordPages {
         let index = *page;
         let Some(RasterPlan { whole, area, scale, pixels, options }) = self.plan(index, request) else { return ThumbRender::Blank };
         let (doc, layout) = (Arc::clone(&self.doc), Arc::clone(&self.layout));
-        // The caret's page renders in the pass that asks for it, so a typed letter shows in the frame of its key;
-        // every other page renders on a worker.
+        // The caret's page renders in the pass that asks for it, so a typed letter shows in the frame of its key,
+        // when it is small enough (`SYNC_PIXELS`); everything else renders on a worker.
         let draw = move || -> Option<egui::ColorImage> {
             let page = layout.pages.get(index)?;
             let img = if let Some((w, h)) = pixels {
@@ -184,7 +190,8 @@ impl ThumbSource<usize> for WordPages {
             // Both are premultiplied RGBA8, so the pixels go across as they are.
             Some(egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels))
         };
-        if self.caret_page == Some(index) {
+        let (w, h) = pixels.map_or((area.w * scale, area.h * scale), |(w, h)| (w as f32, h as f32));
+        if self.caret_page == Some(index) && w * h <= SYNC_PIXELS {
             return draw().map_or(ThumbRender::Blank, ThumbRender::Ready);
         }
         ThumbRender::Later(Box::new(move |_cancel| Ok(draw().map_or(LoadedPicture::Blank, LoadedPicture::Image))))
