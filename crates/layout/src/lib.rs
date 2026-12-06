@@ -51,7 +51,7 @@ pub use fields::FieldCtx;
 pub use hit::VisualStep;
 pub use missing::{MetafileTextLayout, layout_metafile_text};
 pub use para::{LineEnd, ParaLayout};
-pub use table::{autofit_widths, cell_margins, measure_table_columns};
+pub use table::{CellBorders, autofit_widths, cell_borders, cell_margins, measure_table_columns};
 
 mod boxes;
 mod cache;
@@ -96,6 +96,7 @@ use notes::{NOTE_SEP, note_numbers};
 use page::item_bottom;
 use pass::layout_pass;
 pub use pass::now_ms;
+pub use pass::share_base_on;
 pub use placed::{HfSlot, Placed, turn_point, turn_rect, unturn_point};
 pub use strict::{MAX_PDF_PICTURE_SIDE, MAX_PNG_PICTURE_SIDE, StrictOutput, media_check, undecodable_pictures};
 pub use substituted::MAX_SUBSTITUTED;
@@ -328,6 +329,10 @@ pub struct Page {
     /// The top-level body tables placed on this page as floating tables (`w:tblpPr`): a click
     /// outside one doesn't land in its cells ([`DocLayout::hit`]).
     pub float_tables: Vec<Path>,
+    /// The section frames floating objects on this page were placed with, top down: its own
+    /// section's, then that of each continuous section starting on it, as laid out in the view
+    /// (reflowed in the continuous views, unturned in a turned section) ([`share_base_on`]).
+    pub sect_frames: Vec<(usize, Arc<SectionProps>)>,
 }
 
 /// The whole layout.
@@ -363,9 +368,13 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
     let page_refs = opts.output_page_refs && headers::flow_refers_to_pages(doc);
     let mut marks: Option<Arc<fields::BookmarkPages>> = None;
     let mut mark_passes = 0;
+    // Linked boxes sized as a share of the page or a margin split their text at their size on the
+    // page the pass before drew them on: odd until a pass finds them on an even page (bounded).
+    let mut chain_even = Arc::new(std::collections::BTreeSet::new());
+    let mut chain_passes = 0;
     let mut l = loop {
-        match layout_pass(doc, cache, opts, (&note_pages, marks.as_ref()), &totals, passes < MAX_TOTAL_PASSES, (&early, rewraps < MAX_REWRAP_PASSES))
-        {
+        let found = (&note_pages, marks.as_ref(), &chain_even);
+        match layout_pass(doc, cache, opts, found, &totals, passes < MAX_TOTAL_PASSES, (&early, rewraps < MAX_REWRAP_PASSES)) {
             Pass::Again(t) => {
                 totals = t;
                 passes += 1;
@@ -391,6 +400,17 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
                         mark_passes += 1;
                         // The page numbers shown can move text to other pages: the page totals and
                         // footnotes numbered per page get their passes to settle again.
+                        passes = 0;
+                        note_passes = 1;
+                        continue;
+                    }
+                }
+                if chain_passes < textbox::MAX_CHAIN_PASSES {
+                    let even = textbox::chain_pages(doc, &l.pages);
+                    if even != *chain_even {
+                        chain_even = Arc::new(even);
+                        chain_passes += 1;
+                        // The text split anew can move text to other pages, as page numbers can.
                         passes = 0;
                         note_passes = 1;
                         continue;

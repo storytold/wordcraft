@@ -210,10 +210,57 @@ impl NoteBox {
         cuts
     }
 
-    /// The least of the note that must stay with its reference: its first line (all of it if it
-    /// can't be split).
+    /// Where the note may be split with its paragraphs' widow/orphan control kept, ascending.
+    pub(crate) fn kept_cuts(&self) -> Vec<f32> {
+        let mut cuts = self.cuts();
+        if cuts.is_empty() {
+            return cuts;
+        }
+        // Collect the first and penultimate line bottoms that would leave an orphan or
+        // widow. A continued fragment can still have the paragraph's last line.
+        let mut forbidden = Vec::new();
+        for it in self.items.iter().filter(|it| self.splittable(it)) {
+            let Placed::Lines { para, l0, l1, y, .. } = it else { continue };
+            let n = para.lines.len();
+            if !para.rp.widow_control || n < 2 {
+                continue;
+            }
+            let Some(first) = para.lines.get(*l0) else { continue };
+            let line_bottom = |k: usize| para.lines.get(k).map(|l| y + l.top - first.top + l.height);
+            if *l0 == 0 && *l1 >= 2 {
+                forbidden.extend(line_bottom(0));
+            }
+            if *l1 == n {
+                forbidden.extend(line_bottom(n - 2));
+            }
+        }
+        // Non-finite bottoms cannot be within the cut tolerance.
+        forbidden.retain(|end| end.is_finite());
+        if forbidden.is_empty() {
+            return cuts;
+        }
+        forbidden.sort_by(f32::total_cmp);
+        let mut next = 0;
+        cuts.retain(|&cut| {
+            while let Some(&end) = forbidden.get(next) {
+                if (end - cut).abs() < 0.01 {
+                    return false;
+                }
+                if end >= cut {
+                    break;
+                }
+                next += 1;
+            }
+            true
+        });
+        cuts
+    }
+
+    /// The least of the note that must stay with its reference: its first line, or more under
+    /// widow/orphan control (all of it if it can't be split).
     pub(crate) fn first_piece(&self) -> f32 {
-        self.cuts().first().copied().unwrap_or(self.h).min(self.h)
+        // Widow/orphan control may keep more lines together (two, or a short paragraph whole).
+        self.kept_cuts().first().copied().unwrap_or(self.h).min(self.h)
     }
 
     /// Split the note at line bottom `cut`: the part above (`cut` tall) and the rest, moved up to
@@ -355,15 +402,17 @@ pub(crate) fn place_endnotes(ctx: &mut Ctx, pb: &mut PageBuilder, ids: Vec<u32>,
 /// lets it, see [`PageBuilder::hang_room`]): the line fits when its text does (Word). Not with
 /// a footnote (`noted`: the notes need the whole line), nor under shading or side borders,
 /// which run down the line's whole box, nor on a last line with a bottom border, which has to
-/// be on the page (also when it closes its group at the page end).
+/// be on the page (also when it closes its group at the page end). Only multiple spacing above
+/// single leaves leading below the text ([`para::Line::leading`]).
 pub(crate) fn line_hang(pl: &ParaLayout, k: usize, noted: bool, room: f32) -> f32 {
     let Some(l) = pl.lines.get(k) else { return 0.0 };
+    let multiple = matches!(pl.rp.line_spacing, wordcraft_doc::props::LineSpacing::Multiple(m) if m > 1.0);
     let b = pl.rp.borders.unwrap_or_default();
     let shown = |e: Option<Border>| e.is_some_and(|e| e.is_visible());
-    if noted || pl.rp.shading.is_some() || shown(b.left) || shown(b.right) || (k + 1 >= pl.lines.len() && shown(b.bottom)) {
+    if !multiple || noted || pl.rp.shading.is_some() || shown(b.left) || shown(b.right) || (k + 1 >= pl.lines.len() && shown(b.bottom)) {
         return 0.0;
     }
-    l.hang.min(room).max(0.0)
+    l.leading.min(room).max(0.0)
 }
 
 /// Whether `notes` ([`para_notes`]) reference a footnote before cluster `c1`: the line loop lets

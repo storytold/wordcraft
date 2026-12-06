@@ -2,7 +2,7 @@ use craft::behavior::{EditEvent, IconId, Selection};
 use craft::review::ThreadId;
 use craft::review::ui::CommentsPanelState;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props, Show, ShowContainer};
+use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::primitives::IconSpec;
@@ -11,7 +11,8 @@ use craft::ui::sections::GroupBox;
 use craft::ui::text::TextField;
 use egui::Ui;
 use serde_json::{Value, json};
-use wordcraft_doc::StoryRef;
+use wordcraft_doc::{Document, StoryRef};
+use wordcraft_engine::Session;
 
 use super::WordApp;
 
@@ -25,17 +26,18 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
     let list = app.session.run("review.comments", &json!({})).unwrap_or_default();
     // Comment ids are the document's own; another window's document has the same ones.
     let document = app.session.document_id();
+    let kept_draft = resolved_comment_draft(app);
     Stack::new().fill_width().show(ui, |ui, _| {
         for c in list.as_array().cloned().unwrap_or_default() {
             let id = c.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
             let author = c.get("author").and_then(Value::as_str).unwrap_or("").to_owned();
-            GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c));
+            GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c, kept_draft));
         }
     });
 }
 
 /// One comment's card: its time and state, its text, and its actions.
-fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, c: &Value) {
+fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, c: &Value, kept_draft: Option<u32>) {
     let when = app.session.doc.comments.get(&id).map(crate::local_time::comment_time).unwrap_or_default();
     let resolved = c.get("resolved").and_then(Value::as_bool).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -44,8 +46,10 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
             Text::new(tl!("Resolved").to_owned()).show(ui);
         }
     });
-    // Editable comment text (one undo step per edit, like the balloons).
-    comment_field(app, ui, document, id);
+    if kept_draft == Some(id) {
+        Text::new(tl!("Reopen this comment to recover its draft.").to_owned()).show(ui);
+    }
+    comment_field(app, ui, document, id, resolved, kept_draft.is_some());
     let open_key = egui::Id::unique(("comment_reply_open", document, id));
     let mut replying = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -80,37 +84,96 @@ fn drafts(app: &mut WordApp) -> &mut CommentsPanelState {
 
 /// The comment thread a message of `id` belongs to, as the panel state names it.
 fn thread_of(app: &WordApp, id: u32) -> ThreadId {
-    ThreadId(u64::from(thread_root(app, id)))
+    ThreadId(u64::from(thread_root(&app.session.doc, id)))
 }
 
 /// The place of comment `id` in its thread: 0 for the comment, then its replies in id order.
-fn message_index(app: &WordApp, id: u32) -> usize {
-    let root = thread_root(app, id);
+fn message_index(doc: &Document, id: u32) -> usize {
+    let root = thread_root(doc, id);
     if root == id {
         return 0;
     }
-    replies(app, root).iter().position(|r| *r == id).map_or(0, |at| at + 1)
+    replies(doc, root).iter().position(|r| *r == id).map_or(0, |at| at + 1)
 }
 
 /// The comment at message `index` of the thread rooted at `root`.
-fn message_id(app: &WordApp, root: u32, index: usize) -> Option<u32> {
+fn message_id(doc: &Document, root: u32, index: usize) -> Option<u32> {
     match index {
-        0 => Some(root),
-        _ => replies(app, root).get(index - 1).copied(),
+        0 => doc.comments.contains_key(&root).then_some(root),
+        _ => replies(doc, root).get(index - 1).copied(),
     }
 }
 
 /// The ids of the replies to `root`, in id order.
-fn replies(app: &WordApp, root: u32) -> Vec<u32> {
-    let mut replies: Vec<u32> = app.session.doc.comments.iter().filter(|(_, c)| c.parent == Some(root)).map(|(id, _)| *id).collect();
+fn replies(doc: &Document, root: u32) -> Vec<u32> {
+    let mut replies: Vec<u32> = doc.comments.iter().filter(|(_, c)| c.parent == Some(root)).map(|(id, _)| *id).collect();
     replies.sort_unstable();
     replies
 }
 
 /// The pending draft of comment `id`'s text in the open document, if any.
 fn draft_of(app: &WordApp, id: u32) -> Option<String> {
-    let key = (thread_of(app, id).0, message_index(app, id));
-    app.canvas.comments.editing.as_ref().filter(|(t, i, _)| (t.0, *i) == key).map(|(_, _, text)| text.clone())
+    app.canvas.comments.editing.as_ref().filter(|_| app.canvas.comment_draft_id == Some(id)).map(|(_, _, text)| text.clone())
+}
+
+/// Start or update a draft from the document comment actually addressed by the editor.
+pub(crate) fn set_comment_draft(app: &mut WordApp, id: u32, text: String) {
+    let thread = thread_of(app, id);
+    let index = message_index(&app.session.doc, id);
+    drafts(app).edit(thread, index, text);
+    app.canvas.comment_draft_id = Some(id);
+}
+
+/// The shared balloons can start an edit by ordinal. Bind it against the document just shown.
+pub(crate) fn bind_balloon_comment_draft(app: &mut WordApp) {
+    app.canvas.comment_draft_id =
+        app.canvas.comments.editing.as_ref().and_then(|(thread, index, _)| message_id(&app.session.doc, u32::try_from(thread.0).ok()?, *index));
+}
+
+fn clear_comment_draft(app: &mut WordApp) {
+    drafts(app).editing = None;
+    app.canvas.comment_draft_id = None;
+}
+
+/// Refresh the UI ordinal from the bound ID. A missing ID cannot be reused for this draft.
+pub(crate) fn reconcile_comment_draft(doc: &Document, state: &mut CommentsPanelState, id: &mut Option<u32>) -> bool {
+    let Some((thread, index, _)) = state.editing.as_mut() else {
+        *id = None;
+        return false;
+    };
+    let Some(comment) = *id else { return false };
+    if !doc.comments.contains_key(&comment) {
+        state.editing = None;
+        *id = None;
+        return true;
+    }
+    *thread = ThreadId(u64::from(thread_root(doc, comment)));
+    *index = message_index(doc, comment);
+    false
+}
+
+pub(crate) fn reconcile_active_comment_draft(app: &mut WordApp) {
+    if reconcile_comment_draft(&app.session.doc, &mut app.canvas.comments, &mut app.canvas.comment_draft_id) {
+        app.status(tl!("The comment was removed. Its draft could not be saved.").to_owned());
+    }
+}
+
+/// History can restore a resolved comment. Keep the refused draft and explain how to recover it.
+pub(crate) fn after_comment_command(app: &mut WordApp, command: &str, succeeded: bool) {
+    if !succeeded {
+        return;
+    }
+    reconcile_active_comment_draft(app);
+    if matches!(command, "edit.undo" | "edit.undoTo" | "edit.redo")
+        && let Some(comment) = resolved_comment_draft(app)
+    {
+        let _ = commit_comment(app, comment);
+    }
+}
+
+/// The pending edit that cannot be written until its comment is reopened.
+pub(crate) fn resolved_comment_draft(app: &WordApp) -> Option<u32> {
+    app.canvas.comment_draft_id.filter(|id| app.canvas.comments.editing.is_some() && app.session.doc.comments.get(id).is_some_and(|c| c.resolved))
 }
 
 /// Whether the open document has a comment or reply draft not yet written to it (typed, or
@@ -128,33 +191,44 @@ pub(crate) fn state_has_drafts(state: &CommentsPanelState) -> bool {
 /// is cut off in a balloon that isn't selected (#3382).
 pub(crate) const COMMENT_ROWS: usize = 10;
 
-/// A comment's text, editable in place. Typing stays in a draft until the field's value lands (focus leaves it);
+/// The lines a comment or reply field in the pane shows at least. A field of one line is a single-line field, which
+/// doesn't wrap (#7906); from two lines it wraps its text and grows with it up to [`COMMENT_ROWS`]. The fields take
+/// the card's width, as they did before the port: a field measures its lines at the width it is offered, so one drawn
+/// at its own, narrower length would come out lines short of its text.
+const FIELD_LINES: usize = 2;
+
+/// An open comment's text is editable in place. Typing stays in a draft until the field's value lands (focus leaves it);
 /// then [`commit_comment`] writes it back with one `review.editComment`, so each editing session is one undo step.
 /// Escape gives back the text from before, so the draft goes.
-fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) {
+fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolved: bool, draft_blocked: bool) {
     let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part) else { return };
-    let (thread, index) = (thread_of(app, id), message_index(app, id));
-    let shown = draft_of(app, id).unwrap_or_else(|| app.session.doc.plain_text(StoryRef::Part(part)));
-    // Read-only where comments can't change (a protected document), so nothing is typed in vain.
-    let editable = crate::app::command_board::command_enabled(app, "review.editComment");
+    let draft = if resolved { None } else { draft_of(app, id) };
+    let shown = draft.unwrap_or_else(|| app.session.doc.plain_text(StoryRef::Part(part)));
+    // Resolved text stays visible, but the card cannot start or commit an edit until reopened.
+    // There is room for one edit draft. A new field must not replace one waiting for Reopen.
+    let editable = !resolved && !draft_blocked && crate::app::command_board::command_enabled(app, "review.editComment");
     let field = ui.make_persistent_id(("comment_edit", document, id));
     let out = TextField::new(tl!("Comment").to_owned(), Bind::given(shown))
         .id(field)
-        .lines(1)
+        .lines(FIELD_LINES)
         .max_lines(COMMENT_ROWS)
+        .sizing(Sizing::FillWidth)
         .placeholder(tl!("Add a comment").to_owned())
         .enabled(editable)
         .show(ui);
+    if resolved || draft_blocked {
+        return;
+    }
     for event in out.events.iter() {
         match event {
-            EditEvent::Update { value, .. } => drafts(app).editing = Some((thread, index, value.clone())),
+            EditEvent::Update { value, .. } => set_comment_draft(app, id, value.clone()),
             EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => {
-                drafts(app).editing = Some((thread, index, after.clone()));
+                set_comment_draft(app, id, after.clone());
                 // A refusal is on the status line, and the draft stays.
                 let _ = commit_comment(app, id);
             }
             EditEvent::Cancel { .. } if draft_of(app, id).is_some() => {
-                drafts(app).editing = None;
+                clear_comment_draft(app);
             }
             _ => {}
         }
@@ -165,19 +239,37 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) {
 /// is dropped once written (or when there is nothing to write); a refused edit keeps it.
 pub(crate) fn commit_comment(app: &mut WordApp, id: u32) -> Result<(), String> {
     let Some(text) = draft_of(app, id) else { return Ok(()) };
-    if let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part)
-        && text != app.session.doc.plain_text(StoryRef::Part(part))
-    {
-        app.run("review.editComment", json!({"id": id, "text": text}))?;
+    if let Some(params) = edit_params(&app.session.doc, id, &text).inspect_err(|e| app.status(e.clone()))? {
+        app.run("review.editComment", params)?;
     }
-    drafts(app).editing = None;
+    clear_comment_draft(app);
     Ok(())
 }
 
+/// Write an editable draft before Resolve. A draft already waiting for Reopen must not
+/// block Reopen itself or a different thread's Resolve.
+pub(crate) fn commit_open_comment_edit(app: &mut WordApp) -> Result<(), String> {
+    if resolved_comment_draft(app).is_some() {
+        return Ok(());
+    }
+    flush_edit_draft(app)
+}
+
+fn edit_params(doc: &Document, id: u32, text: &str) -> Result<Option<Value>, String> {
+    let Some(comment) = doc.comments.get(&id) else { return Ok(None) };
+    if text == doc.plain_text(StoryRef::Part(comment.part)) {
+        return Ok(None);
+    }
+    if comment.resolved {
+        return Err(tl!("This comment is resolved. Reopen it to save the draft.").to_owned());
+    }
+    Ok(Some(json!({"id": id, "text": text})))
+}
+
 /// The comment a reply to `id` answers: replies to a reply join its thread.
-fn thread_root(app: &WordApp, id: u32) -> u32 {
-    match app.session.doc.comments.get(&id).and_then(|c| c.parent) {
-        Some(p) if app.session.doc.comments.contains_key(&p) => p,
+fn thread_root(doc: &Document, id: u32) -> u32 {
+    match doc.comments.get(&id).and_then(|c| c.parent) {
+        Some(p) if doc.comments.contains_key(&p) => p,
         _ => id,
     }
 }
@@ -198,8 +290,9 @@ fn reply_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) -> bool {
     let field = reply_id(document, id);
     let out = TextField::new(tl!("Reply").to_owned(), Bind::given(shown))
         .id(field)
-        .lines(1)
+        .lines(FIELD_LINES)
         .max_lines(COMMENT_ROWS)
+        .sizing(Sizing::FillWidth)
         .placeholder(tl!("Write a reply").to_owned())
         .enabled(editable)
         .show(ui);
@@ -234,44 +327,55 @@ fn reply_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) -> bool {
 /// draft is dropped once posted; a refused reply keeps it.
 pub(crate) fn commit_reply(app: &mut WordApp, id: u32) -> Result<(), String> {
     let thread = thread_of(app, id);
-    let d = drafts(app);
+    let d = &app.canvas.comments;
     if !d.selected.lead.as_ref().is_some_and(|t| t.0 == thread.0) {
         return Ok(());
     }
-    let text = d.reply.clone();
-    if !text.trim().is_empty() && app.session.doc.comments.contains_key(&id) {
-        let root = thread_root(app, id);
-        app.run("review.reply", json!({"id": root, "text": text.trim_end()}))?;
+    if let Some(params) = reply_params(&app.session.doc, id, &d.reply) {
+        app.run("review.reply", params)?;
     }
     drafts(app).reply.clear();
     Ok(())
+}
+
+fn reply_params(doc: &Document, id: u32, text: &str) -> Option<Value> {
+    (!text.trim().is_empty() && doc.comments.contains_key(&id)).then(|| json!({"id": thread_root(doc, id), "text": text.trim_end()}))
 }
 
 /// Write every pending comment and reply draft to the document, so a save has them and a close,
 /// New or Open sees them as unsaved changes (#1348). Every draft is tried; the first refusal is
 /// returned (and is on the status line), and refused drafts stay.
 pub(crate) fn flush_comment_drafts(app: &mut WordApp) -> Result<(), String> {
-    let mut first = Ok(());
-    if let Some((thread, index, _)) = drafts(app).editing.clone() {
-        let id = u32::try_from(thread.0).ok().and_then(|root| message_id(app, root, index));
-        let r = match id {
-            Some(id) => commit_comment(app, id),
-            // The comment is gone: its draft has nowhere to go.
-            None => {
-                drafts(app).editing = None;
-                Ok(())
-            }
-        };
-        if first.is_ok() {
-            first = r;
-        }
-    }
+    let edit = flush_edit_draft(app);
+    let reply = flush_reply_draft(app);
+    edit.and(reply)
+}
+
+fn flush_edit_draft(app: &mut WordApp) -> Result<(), String> {
+    reconcile_active_comment_draft(app);
+    app.canvas.comment_draft_id.map_or(Ok(()), |id| commit_comment(app, id))
+}
+
+pub(crate) fn flush_reply_draft(app: &mut WordApp) -> Result<(), String> {
     let selected = drafts(app).selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok());
-    if let Some(id) = selected {
-        let r = commit_reply(app, id);
-        if first.is_ok() {
-            first = r;
+    selected.map_or(Ok(()), |id| commit_reply(app, id))
+}
+
+/// Write a parked document's drafts while its session is temporarily addressed by the control
+/// channel. Like a resolve in the window, try both drafts and keep any the document refuses.
+pub(crate) fn flush_parked_comment_drafts(session: &mut Session, state: &mut CommentsPanelState, draft_id: &mut Option<u32>) {
+    reconcile_comment_draft(&session.doc, state, draft_id);
+    if let (Some(id), Some((_, _, text))) = (*draft_id, &state.editing) {
+        let params = edit_params(&session.doc, id, text);
+        if params.is_ok_and(|params| params.is_none_or(|params| session.run("review.editComment", &params).is_ok())) {
+            state.editing = None;
+            *draft_id = None;
         }
     }
-    first
+    if let Some(id) = state.selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok()) {
+        let params = reply_params(&session.doc, id, &state.reply);
+        if params.is_none_or(|params| session.run("review.reply", &params).is_ok()) {
+            state.reply.clear();
+        }
+    }
 }

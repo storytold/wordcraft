@@ -273,6 +273,320 @@ fn a_long_comment_card_keeps_its_buttons_and_the_next_card_in_view() {
     assert!(go_to[1].min.y > go_to[0].max.y, "the second card sits below the first: {go_to:?}");
 }
 
+/// #7906: the Comments pane's comment and reply fields wrap their text, so a long comment or reply shows on as many
+/// lines as it needs, up to the ten-line cap (#3382), and Enter starts a new line in them.
+#[cfg(not(target_arch = "wasm32"))]
+mod comment_wrapping {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    type H = egui_kittest::Harness<'static, crate::WordApp>;
+
+    /// A sentence of comment text, longer than one line of the pane.
+    const SENTENCE: &str = "This comment is long enough to need more than one line of the Comments pane. ";
+
+    /// A window whose paragraphs carry one comment each, with `texts`, and the Comments pane open. Each frame hands the
+    /// runtime the app's input first, as the app's driver does. The window is tall enough to show every card.
+    fn pane(texts: &[String]) -> H {
+        let words = ["Alpha", "Beta", "Gamma", "Delta"];
+        let body = words.iter().map(|w| format!("{w} paragraph.")).collect::<Vec<_>>().join("\n\n");
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(&body)), crate::Services::default());
+        for (word, text) in words.iter().zip(texts) {
+            app.run("select.text", serde_json::json!({"text": word})).unwrap();
+            app.run("review.newComment", serde_json::json!({"text": text})).unwrap();
+        }
+        app.run("view.commentsPane", serde_json::json!({"value": true})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 1600.0)).build_ui_state(
+            |ui, app: &mut crate::WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        crate::test_harness::frames(&mut h, 6);
+        h
+    }
+
+    /// The rects of the pane's fields named `label`, top to bottom.
+    fn fields(h: &H, label: &str) -> Vec<egui::Rect> {
+        let mut rects: Vec<egui::Rect> = [Role::TextInput, Role::MultilineTextInput]
+            .into_iter()
+            .flat_map(|role| h.query_all_by_role_and_label(role, label).map(|n| n.rect()).collect::<Vec<_>>())
+            .collect();
+        rects.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        rects
+    }
+
+    /// A primary click at `at`: press and release a frame apart, then frames to settle.
+    fn click_at(h: &mut H, at: egui::Pos2) {
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            crate::test_harness::frame(h);
+        }
+        crate::test_harness::frames(h, 3);
+    }
+
+    /// A press and release of `key`, then frames to settle.
+    fn press_key(h: &mut H, key: egui::Key) {
+        for pressed in [true, false] {
+            h.event(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+        }
+        crate::test_harness::frames(h, 4);
+    }
+
+    /// Types `text` into the field that has the keyboard.
+    fn type_text(h: &mut H, text: &str) {
+        h.event(egui::Event::Text(text.into()));
+        crate::test_harness::frames(h, 4);
+    }
+
+    /// The box of the pane's field named `label` that holds `text`, and the boxes of the lines (`TextRun`s) its text is
+    /// laid out in. A line outside the field's box is out of sight until the field scrolls to it.
+    fn field_lines(h: &H, label: &str, text: &str) -> (egui::Rect, Vec<egui::Rect>) {
+        let field = [Role::TextInput, Role::MultilineTextInput]
+            .into_iter()
+            .find_map(|role| h.query_all_by_role_and_label(role, label).find(|n| n.value().as_deref() == Some(text)))
+            .unwrap_or_else(|| panic!("no {label} field holds {text:?}"));
+        let lines = field.query_all_by_role(Role::TextRun).map(|line| line.rect()).collect();
+        (field.rect(), lines)
+    }
+
+    /// Whether `line` lies inside the field's box `field`.
+    fn in_sight(field: egui::Rect, line: egui::Rect) -> bool {
+        line.top() >= field.top() - 0.5 && line.bottom() <= field.bottom() + 0.5
+    }
+
+    /// A long comment shows every line in its field, which grows past a short comment's to hold them; a longer one
+    /// shows ten lines, and the rest of its text scrolls inside the field.
+    #[test]
+    fn a_long_comment_shows_every_line_up_to_the_cap() {
+        let (short, long, capped) = ("Short note.".to_owned(), SENTENCE.repeat(3), SENTENCE.repeat(30));
+        let h = pane(&[short.clone(), long.clone(), capped.clone()]);
+        let (short_field, _) = field_lines(&h, "Comment", &short);
+        let (field, lines) = field_lines(&h, "Comment", &long);
+        assert!(lines.len() > 2, "a long comment wraps onto several lines: {lines:?}");
+        assert!(lines.iter().all(|line| in_sight(field, *line)), "every line of it is in sight: {field:?} {lines:?}");
+        assert!(field.height() > short_field.height(), "its field is taller than a short comment's: {short_field:?} {field:?}");
+        let (field, lines) = field_lines(&h, "Comment", &capped);
+        let shown = lines.iter().filter(|line| in_sight(field, **line)).count();
+        assert_eq!(shown, crate::panes::comments::COMMENT_ROWS, "a longer comment shows ten lines: {field:?}");
+        assert!(lines.len() > shown, "and the rest of it scrolls inside the field");
+    }
+
+    /// A long reply shows every line in its field as it is typed: the field grows with the text.
+    #[test]
+    fn a_long_reply_shows_every_line_as_it_is_typed() {
+        let mut h = pane(&["Short note.".to_owned()]);
+        let reply = h.get_by_role_and_label(Role::Button, "Reply").rect().center();
+        click_at(&mut h, reply);
+        let typed = SENTENCE.repeat(3);
+        type_text(&mut h, &typed);
+        let (field, lines) = field_lines(&h, "Reply", &typed);
+        assert!(lines.len() > 2, "the reply wraps onto several lines: {lines:?}");
+        assert!(lines.iter().all(|line| in_sight(field, *line)), "every line of it is in sight: {field:?} {lines:?}");
+    }
+
+    /// Enter starts a new line in a comment's field and writes nothing; leaving the field writes the edit, both lines,
+    /// as one undo step.
+    #[test]
+    fn enter_starts_a_new_line_in_a_comment_and_leaving_writes_it_once() {
+        let mut h = pane(&["Parent comment.".to_owned()]);
+        let depth = h.state().session.undo_depth();
+        let field = fields(&h, "Comment").first().map(|r| r.center()).expect("the comment's field");
+        click_at(&mut h, field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Edited.");
+        press_key(&mut h, egui::Key::Enter);
+        type_text(&mut h, "Second line.");
+        assert_eq!(h.state().session.undo_depth(), depth, "nothing is written while the comment is typed, Enter included");
+        let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+        click_at(&mut h, page);
+        let doc = &h.state().session.doc;
+        let text = doc.comments.values().next().map(|c| doc.plain_text(wordcraft_doc::StoryRef::Part(c.part))).unwrap_or_default();
+        assert_eq!(text, "Parent comment. Edited.\nSecond line.", "leaving the field wrote both lines");
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "as one undo step");
+    }
+
+    #[test]
+    fn a_resolved_comment_card_stays_read_only_until_reopened() {
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        const FIRST: &str = "First comment.";
+        const SECOND: &str = "Second comment.";
+        let mut h = pane(&[FIRST.to_owned(), SECOND.to_owned()]);
+        let ids: Vec<u32> = h.state().session.doc.comments.keys().copied().collect();
+        let read = |h: &H, id| {
+            let doc = &h.state().session.doc;
+            doc.plain_text(StoryRef::Part(doc.comments[&id].part))
+        };
+        let attempt_edit = |h: &mut H, text, editable| {
+            let field = field_lines(h, "Comment", text).0.center();
+            click_at(h, field);
+            let focused = [Role::TextInput, Role::MultilineTextInput]
+                .into_iter()
+                .any(|role| h.query_all_by_role_and_label(role, "Comment").any(|node| node.value().as_deref() == Some(text) && node.is_focused()));
+            assert_eq!(focused, editable, "focus for {text:?}");
+            press_key(h, egui::Key::End);
+            type_text(h, " Edited.");
+            let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+            click_at(h, page);
+        };
+        let resolve =
+            h.query_all_by_role_and_label(Role::Button, "Resolve").map(|node| node.rect().center()).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        click_at(&mut h, resolve);
+        assert!(h.state().session.doc.comments[&ids[0]].resolved);
+
+        attempt_edit(&mut h, FIRST, false);
+        assert_eq!(read(&h, ids[0]), FIRST);
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+        attempt_edit(&mut h, SECOND, true);
+        assert_eq!(read(&h, ids[1]), "Second comment. Edited.");
+
+        let own_author = h.state().session.doc.comments[&ids[0]].author.clone();
+        h.state_mut().run("file.setAuthor", json!({"name": "Different Author"})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        assert_ne!(h.state().session.author, own_author);
+        attempt_edit(&mut h, FIRST, false);
+        assert_eq!(read(&h, ids[0]), FIRST);
+        h.state_mut().run("file.setAuthor", json!({"name": own_author})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        let reopen = h.get_by_role_and_label(Role::Button, "Reopen").rect().center();
+        click_at(&mut h, reopen);
+        assert!(!h.state().session.doc.comments[&ids[0]].resolved);
+        attempt_edit(&mut h, FIRST, true);
+        assert_eq!(read(&h, ids[0]), "First comment. Edited.");
+
+        h.state_mut().run("review.restrict", json!({"mode": "readOnly"})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        attempt_edit(&mut h, "First comment. Edited.", false);
+        assert_eq!(read(&h, ids[0]), "First comment. Edited.");
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+    }
+
+    /// #9196: resolving a comment while its pane field still holds an uncommitted draft commits
+    /// that draft first rather than hiding and dropping it.
+    #[test]
+    fn resolving_a_comment_while_editing_it_commits_the_pending_draft() {
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        const FIRST: &str = "First comment.";
+        const SECOND: &str = "Second comment.";
+        let mut h = pane(&[FIRST.to_owned(), SECOND.to_owned()]);
+        let ids: Vec<u32> = h.state().session.doc.comments.keys().copied().collect();
+        let read = |h: &H, id| {
+            let doc = &h.state().session.doc;
+            doc.plain_text(StoryRef::Part(doc.comments[&id].part))
+        };
+
+        let field = field_lines(&h, "Comment", FIRST).0.center();
+        click_at(&mut h, field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Typed.");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        h.state_mut().run("review.resolveComment", json!({"id": ids[0]})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        assert!(h.state().session.doc.comments[&ids[0]].resolved);
+        assert_eq!(read(&h, ids[0]), "First comment. Typed.");
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+
+        let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+        click_at(&mut h, page);
+        let second = field_lines(&h, "Comment", SECOND).0.center();
+        click_at(&mut h, second);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Edited.");
+        click_at(&mut h, page);
+        assert_eq!(read(&h, ids[0]), "First comment. Typed.");
+        assert_eq!(read(&h, ids[1]), "Second comment. Edited.");
+    }
+
+    /// #9196: Resolve takes the whole thread, so text typed into a reply is written too, also when a script resolves
+    /// the comment at the caret without naming an id.
+    #[test]
+    fn resolving_a_thread_without_an_id_commits_a_reply_draft() {
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        let mut h = pane(&["First comment.".to_owned()]);
+        let root = *h.state().session.doc.comments.keys().next().expect("a comment");
+        h.state_mut().run("review.reply", json!({"id": root, "text": "A reply."})).unwrap();
+        h.state_mut().run("select.text", json!({"text": "Alpha"})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        let field = field_lines(&h, "Comment", "A reply.").0.center();
+        click_at(&mut h, field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Typed.");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        h.state_mut().execute("review.resolveComment", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        let doc = &h.state().session.doc;
+        assert!(doc.comments[&root].resolved);
+        let reply = doc.comments.values().find(|c| c.parent == Some(root)).expect("the reply");
+        assert_eq!(doc.plain_text(StoryRef::Part(reply.part)), "A reply. Typed.");
+        assert!(!crate::panes::has_comment_drafts(h.state()));
+    }
+
+    /// #9389: a refused `review.resolveComment` (missing comment at caret, bad id, or unknown id)
+    /// must not commit pending comment drafts or push undo steps.
+    #[test]
+    fn refused_resolve_comment_leaves_drafts_and_undo_alone() {
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        let mut h = pane(&["First comment.".to_owned()]);
+        let id = *h.state().session.doc.comments.keys().next().expect("a comment");
+        h.state_mut().run("review.reply", json!({"id": id, "text": "A reply."})).unwrap();
+        // Move the caret into the second paragraph (`Beta`), which has no comment, so `resolveComment` without an id fails.
+        h.state_mut().run("select.text", json!({"text": "Beta"})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        // 1. Comment draft stays uncommitted and undo depth unchanged across all three refusal paths.
+        let field = field_lines(&h, "Comment", "First comment.").0.center();
+        click_at(&mut h, field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Draft.");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        let undo_before = h.state().session.undo_depth();
+        assert!(h.state_mut().execute("review.resolveComment", json!({})).is_err());
+        assert!(h.state_mut().execute("review.resolveComment", json!({"id": "bad"})).is_err());
+        assert!(h.state_mut().execute("review.resolveComment", json!({"id": 999_999})).is_err());
+
+        let doc = &h.state().session.doc;
+        assert_eq!(doc.plain_text(StoryRef::Part(doc.comments[&id].part)), "First comment.");
+        assert!(!doc.comments[&id].resolved);
+        assert_eq!(h.state().session.undo_depth(), undo_before);
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        // 2. Reply draft also stays uncommitted and undo depth unchanged on refused resolve.
+        let reply_field = field_lines(&h, "Comment", "A reply.").0.center();
+        click_at(&mut h, reply_field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Reply draft.");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        let undo_before_reply = h.state().session.undo_depth();
+        assert!(h.state_mut().execute("review.resolveComment", json!({})).is_err());
+        assert!(h.state_mut().execute("review.resolveComment", json!({"id": "bad"})).is_err());
+        assert!(h.state_mut().execute("review.resolveComment", json!({"id": 999_999})).is_err());
+
+        let doc = &h.state().session.doc;
+        let reply = doc.comments.values().find(|c| c.parent == Some(id)).expect("the reply");
+        assert_eq!(doc.plain_text(StoryRef::Part(reply.part)), "A reply.");
+        assert!(!doc.comments[&id].resolved);
+        assert_eq!(h.state().session.undo_depth(), undo_before_reply);
+        assert!(crate::panes::has_comment_drafts(h.state()));
+    }
+}
+
 /// Numbered headings are listed with the number they show, and numbered body paragraphs in
 /// the same list still count (#3418).
 #[test]
