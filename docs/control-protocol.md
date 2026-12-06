@@ -67,7 +67,7 @@ Launcher › Settings › AI agents › *Let AI agents use Craft apps* decides i
 through plain `wordcraft-cli mcp` ([MCP server](mcp.md#in-the-open-window)); nothing else needs
 setting up. File › Options › Agents shows where it stands; its Control Port is 0 (any free port)
 unless set there. Allow Agent Control off refuses it, as it refuses `--control`. A settings file
-without `connectAgents` whose Control Port is 1 to 65535 reads as on; a saved `connectAgents` wins.
+without `connectAgents` reads as off, whatever its Control Port: only the person turns it on.
 Only the person changes these settings: no command writes them, and on the Agents page a click or
 key an automation client sends (over the agent link or `--control`) changes nothing and the page
 says so. Its token stays in

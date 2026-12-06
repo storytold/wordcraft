@@ -165,7 +165,7 @@ impl WordApp {
 pub(crate) fn page(app: &mut WordApp, ui: &mut egui::Ui) -> bool {
     let status = app.agents.as_ref().map(|agents| agents.link.status().clone()).unwrap_or_default();
     let mcp_flag = app.agents.as_ref().is_some_and(|agents| agents.switch.mcp_flag());
-    let refused_id = egui::Id::new("wordcraft-agents-page-refused");
+    let refused_id = egui::Id::unique("wordcraft-agents-page-refused");
     if ui.ctx().data(|d| d.get_temp::<bool>(refused_id)).unwrap_or(false) {
         Notice::new(Tone::Bad, Label::from(tl!("Only you can change these settings: a click or key an automation client sends doesn't count.")))
             .layout(NoticeLayout::Inline)

@@ -48,31 +48,13 @@ struct AgentPrefs {
 /// File › Options › Agents as the app saves it (`wordcraft_ui_egui::prefs::Integrations`): the
 /// framework's agent settings flat in the `integrations` section, and the person's own consent.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", from = "SavedIntegrations")]
+#[serde(default, rename_all = "camelCase")]
 pub struct Integrations {
     #[serde(flatten)]
     pub agents: AgentSettings,
     /// Without the suite's `AI-MCP` flag, the person lets agents use the open window
     /// (`connectAgents`, File › Options › Agents › Let AI agents use this window).
     pub connect_agents: bool,
-}
-
-/// [`Integrations`] as saved. A file without `connectAgents` whose Control Port is a usable port
-/// (1 to 65535, saved since the agent link came in) reads as on, as PhotoCraft reads it; a saved
-/// `connectAgents` wins.
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct SavedIntegrations {
-    #[serde(flatten)]
-    agents: AgentSettings,
-    connect_agents: Option<bool>,
-}
-
-impl From<SavedIntegrations> for Integrations {
-    fn from(saved: SavedIntegrations) -> Self {
-        let connect_agents = saved.connect_agents.unwrap_or_else(|| (1..=65535).contains(&saved.agents.control_port));
-        Self { agents: saved.agents, connect_agents }
-    }
 }
 
 impl Settings for AgentPrefs {

@@ -183,21 +183,20 @@ fn a_closed_app_works_without_a_window_in_the_agent_folder() {
     assert!(!outside.exists());
 }
 
-/// The person's consent reads as PhotoCraft's does: off when nothing is saved; a file without
-/// `connectAgents` whose Control Port is a usable port reads as on; a saved `connectAgents` wins.
+/// The person's consent is off until they turn it on: a saved Control Port is no consent, and only
+/// a saved `connectAgents = true` lets agents in.
 #[test]
-fn a_saved_control_port_without_consent_reads_as_on() {
-    let dir = Folder::new("consent-migration");
+fn a_saved_control_port_is_no_consent() {
+    let dir = Folder::new("consent-saved");
     let settings = dir.sub("settings");
     let read = |toml: &str| {
         std::fs::write(settings.join("config.toml"), format!("schema_version = 1\n[integrations]\n{toml}\n")).unwrap();
         read_integrations(&settings).connect_agents
     };
     assert!(!read_integrations(&settings).connect_agents, "nothing saved: off");
-    assert!(!read("controlPort = 0"), "any free port is no consent");
-    assert!(read("controlPort = 7878"), "a port chosen before consent was its own setting");
-    assert!(!read("controlPort = 7878\nconnectAgents = false"), "a saved choice wins");
-    assert!(read("connectAgents = true"));
+    assert!(!read("controlPort = 7878"), "a chosen port alone lets no agent in");
+    assert!(!read("controlPort = 7878\nconnectAgents = false"));
+    assert!(read("controlPort = 7878\nconnectAgents = true"), "only the person's own choice lets agents in");
 }
 
 /// The agent settings come from the app's `config.toml` as its store reads them: a value that

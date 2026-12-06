@@ -179,7 +179,7 @@ pub struct Prefs {
 /// own consent (`connectAgents`), as PhotoCraft saves them. `wordcraft-cli mcp` reads the same keys
 /// (`wordcraft_mcp::live`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", from = "SavedIntegrations")]
+#[serde(default, rename_all = "camelCase")]
 pub struct Integrations {
     #[serde(flatten)]
     pub agents: craft::automation::agents::AgentSettings,
@@ -188,24 +188,6 @@ pub struct Integrations {
     /// default; File › Options › Agents turns it on. With the flag the ArtCraft Launcher's switch
     /// decides instead.
     pub connect_agents: bool,
-}
-
-/// [`Integrations`] as saved. A file without `connectAgents` whose Control Port is a usable port
-/// (1 to 65535, saved since the agent link came in) reads as on, as PhotoCraft reads it; a saved
-/// `connectAgents` wins.
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct SavedIntegrations {
-    #[serde(flatten)]
-    agents: craft::automation::agents::AgentSettings,
-    connect_agents: Option<bool>,
-}
-
-impl From<SavedIntegrations> for Integrations {
-    fn from(saved: SavedIntegrations) -> Self {
-        let connect_agents = saved.connect_agents.unwrap_or_else(|| (1..=65535).contains(&saved.agents.control_port));
-        Self { agents: saved.agents, connect_agents }
-    }
 }
 
 impl Default for Prefs {

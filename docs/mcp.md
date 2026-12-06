@@ -50,7 +50,9 @@ While agents may use the window:
   save, and the keys and clicks they send: an agent's Ctrl+S on a document saved elsewhere is
   refused, the person's own is not. The `agent_folders` tool tells an agent where they are. Agents
   can't change these settings.
-- While WordCraft is closed, a tool call starts it and waits up to 45 s for it (`whenAppClosed` in
+- While WordCraft is closed, a tool call starts the `wordcraft` app beside `wordcraft-cli` (build
+  both, `cargo build --release -p wordcraft -p wordcraft-cli`, or keep WordCraft open: the CLI
+  alone can't start it) and waits up to 45 s for it (`whenAppClosed` in
   the settings file: `launch`, the default; `headless`, a session without a window in the agent
   folders; or `error`, the call fails and asks to open WordCraft). `--when-closed
   launch|headless|error` overrides it for one server. A session that went headless stays headless,

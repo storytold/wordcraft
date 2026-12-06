@@ -677,7 +677,7 @@ fn agents_page_lets_the_person_turn_on_agents_without_the_flag() {
 fn an_injected_click_never_lets_agents_in() {
     use craft::ui::runtime::windows::WindowHost;
     use egui::accesskit::Role;
-    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::kittest::Queryable;
     let mut a = app();
     a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
     let mut h = crate::test_harness::builder().build_ui_state(
