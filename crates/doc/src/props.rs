@@ -23,7 +23,8 @@ mod para_props;
 mod table_props;
 
 pub use char_props::{
-    CharProps, CombineBrackets, DEFAULT_FONT_SIZE, EastAsianLayout, EmphasisMark, Highlight, Ligatures, NumChange, PropChange, Underline, VertAlign,
+    CharProps, CombineBrackets, DEFAULT_FONT_SIZE, EastAsianLayout, EmphasisMark, Highlight, Ligatures, NumChange, PropChange, ThemeFont, Underline,
+    VertAlign,
 };
 pub use color::{Rgb, TextColor};
 pub use para_props::{
@@ -199,5 +200,27 @@ mod tests {
         let changed = p.clone().overlaid(&CharProps { font: Some("Times New Roman".into()), ..Default::default() });
         assert_eq!(changed.sym_font.as_deref(), Some("Wingdings"));
         assert_eq!(p.cleared().sym_font.as_deref(), Some("Wingdings"));
+    }
+
+    #[test]
+    fn named_east_asian_font_replaces_theme_slot_and_minus_round_trips() {
+        let mut base = CharProps { font_ea: Some("Times New Roman".into()), font_ea_theme: Some(ThemeFont::MinorEastAsia), ..Default::default() };
+        let named = CharProps { font_ea: Some("SimSun".into()), ..Default::default() };
+        base.overlay(&named);
+        assert_eq!(base.font_ea.as_deref(), Some("SimSun"));
+        assert_eq!(base.font_ea_theme, None);
+
+        // Changing only `font_ea` while keeping `font_ea_theme` preserves the slot across minus/overlay.
+        let themed_base = CharProps { font_ea: Some("SimSun".into()), font_ea_theme: Some(ThemeFont::MinorEastAsia), ..Default::default() };
+        let run = CharProps { font_ea: Some("MS Mincho".into()), ..themed_base.clone() };
+        let mut back = themed_base.clone();
+        back.overlay(&run.clone().minus(&themed_base));
+        assert_eq!(back, run);
+
+        // Clearing `font_ea_theme` while keeping the same `font_ea` preserves `font_ea` in the patch.
+        let cleared_slot = CharProps { font_ea_theme: None, ..themed_base.clone() };
+        let mut back_cleared = themed_base.clone();
+        back_cleared.overlay(&cleared_slot.clone().minus(&themed_base));
+        assert_eq!(back_cleared, cleared_slot);
     }
 }
