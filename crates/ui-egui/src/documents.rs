@@ -76,7 +76,6 @@ impl WordApp {
         self.change_picture_target = None;
         self.recipient_list_pending = false;
         self.nav_search_focus = false;
-        self.nav_query.clear();
         self.smart_art_item = None;
         self.read_aloud_at = None;
         self.info_editing = None;
