@@ -245,7 +245,7 @@ fn new_page_builder<'p>(
         page_valign: wordcraft_doc::section::PageVAlign::Top,
         seps: NoteSeps::default(),
         para_end: None,
-        group_close: Vec::new(),
+        group_close: (Vec::new(), 0.0),
         behind: Vec::new(),
         front: Vec::new(),
         max_y: 0.0,

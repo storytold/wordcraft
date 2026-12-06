@@ -60,12 +60,14 @@ pub(crate) struct PageBuilder<'a> {
     pub(crate) page_valign: wordcraft_doc::section::PageVAlign,
     /// The document's own footnote separators, laid out for the section's text width.
     pub(crate) seps: NoteSeps,
-    /// Where the last paragraph's lines ended: page count, column and y.
+    /// Where the last paragraph's lines ended: page count, column and y (none after one that drew
+    /// no box, all on a line it shares: the next member of its border group doesn't join it).
     pub(crate) para_end: Option<(usize, usize, f32)>,
     /// The end of a border group whose member placed last ends this page or column so far
     /// ([`group_end`]): put on the page as it is left, the next member then starting the next
-    /// page or column with a top border of its own (Word ends a group there).
-    pub(crate) group_close: Vec<Placed>,
+    /// page or column with a top border of its own (Word ends a group there); and how far down it
+    /// reaches.
+    pub(crate) group_close: (Vec<Placed>, f32),
     /// Per page: how many items were inserted at the front of its list (behind the text), so a
     /// [`Snap`] can take them out again.
     pub(crate) behind: Vec<usize>,
@@ -569,7 +571,12 @@ impl PageBuilder<'_> {
     }
     /// Ends a border group left open on the page or column being left (see `group_close`).
     pub(crate) fn close_group(&mut self) {
-        let close = std::mem::take(&mut self.group_close);
+        let (close, reach) = std::mem::take(&mut self.group_close);
+        if !close.is_empty() {
+            // The column ends below the closing band: vertical alignment and the next section's
+            // start count it.
+            self.y = self.y.max(reach);
+        }
         let behind = self.behind.last().copied().unwrap_or(0);
         let Some(pg) = self.pages.last_mut() else { return };
         let (end, n) = (pg.items.len().saturating_sub(behind), close.len());

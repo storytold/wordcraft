@@ -7998,6 +7998,30 @@ fn an_at_least_spaced_picture_only_line_keeps_no_descent() {
     assert_eq!(line.leading, 0.0);
 }
 
+/// A list label moved past an opening page break is on the picture line after it: that line
+/// keeps the font's descent under at-least spacing, as a labelled first line does.
+#[test]
+fn an_at_least_spaced_picture_line_with_a_label_after_a_page_break_keeps_its_descent() {
+    use wordcraft_doc::props::LineSpacing;
+    let mut d = Document::from_text("");
+    let id = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.line_spacing = Some(LineSpacing::AtLeast(12.0));
+    p.props.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 });
+    p.insert_text(0, &wordcraft_doc::para::PAGE_BREAK.to_string(), &Default::default()).unwrap();
+    p.insert_object(1, picture(35.0, 35.0, Default::default()), &Default::default()).unwrap();
+    let l = lay(&d);
+    let para = l
+        .pages
+        .iter()
+        .flat_map(|pg| &pg.items)
+        .find_map(|i| if let Placed::Lines { para, l1, .. } = i { (*l1 == para.lines.len()).then_some(para) } else { None })
+        .unwrap();
+    assert_eq!(para.label_line(), 1);
+    let line = para.lines.last().unwrap();
+    assert!(line.height > 35.0 + 0.01, "the labelled picture line keeps a descent: {line:?}");
+}
+
 /// Picture lines under at-least spacing above the picture's height and under exact spacing
 /// (Word 365 probes on #1172): at least 160pt puts a 100pt picture on the line's bottom edge;
 /// exactly 160pt puts its baseline four fifths down the line, text beside it or not. Neither
@@ -19894,6 +19918,108 @@ fn a_member_on_a_shared_line_leaves_no_group_end_before_a_page_break() {
     assert_eq!(l.pages.len(), 2);
     let rules = horizontal_rules(&l);
     assert!(rules.iter().all(|r| r.0 == 1), "no rules on the shared line's page: {rules:?}");
+}
+
+/// Keep with next merges the kept paragraph's space after with the next one's space before as
+/// placement does, an ODF top padding included in that space before: 40pt after and 30pt of
+/// padding are 40pt apart, so a heading with room for that and the next line stays.
+#[test]
+fn keep_with_next_merges_the_space_after_with_an_odf_top_padding() {
+    use wordcraft_doc::para_block;
+    let doc = |before: f32| {
+        let mut filler = ruled_para("Filler", None);
+        filler.props.space_before = Some(before);
+        let mut heading = ruled_para("Heading", None);
+        (heading.props.keep_next, heading.props.space_after) = (Some(true), Some(40.0));
+        let pad = Some(Border { style: BorderStyle::None, width: 0.0, color: None, space: 30.0 });
+        let next = ruled_para("Next", Some(Borders { top: pad, ..Default::default() }));
+        let mut d = Document::from_text("");
+        d.settings.odf = Some(wordcraft_doc::OdfLayout::default());
+        d.body = vec![para_block(filler), para_block(heading), para_block(next)];
+        d
+    };
+    let tops = line_tops(&lay(&doc(0.0)));
+    let h = tops[1] - tops[0];
+    assert!((tops[2] - tops[1] - h - 40.0).abs() < 0.01, "40pt apart: {tops:?}");
+    // The next line would end 5pt above the margin.
+    let l = lay(&doc(720.0 - 5.0 - tops[2] - h));
+    assert_eq!(pieces_of(&l, 1).first().map(|p| p.0), Some(0), "the heading stays on the first page");
+    assert_eq!(pieces_of(&l, 2).first().map(|p| p.0), Some(0));
+}
+
+/// A border group closed at the foot of a bottom-aligned page has its bottom rule moved down
+/// with the text, not past the body: the closing band counts in the page's height.
+#[test]
+fn a_bottom_aligned_page_keeps_a_group_end_on_it() {
+    use wordcraft_doc::para_block;
+    let rule = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 12.0 });
+    let ruled = Some(Borders { top: rule, bottom: rule, ..Default::default() });
+    let doc = |before: f32| {
+        let mut filler = ruled_para("Text", None);
+        filler.props.space_before = Some(before);
+        let mut d = Document::from_text("");
+        d.body = vec![para_block(filler), para_block(ruled_para("one", ruled)), para_block(ruled_para("two", ruled))];
+        d
+    };
+    // Measured top-aligned.
+    let tops = line_tops(&lay(&doc(0.0)));
+    let h = tops[2] - tops[1];
+    // "one" ends 13pt above the margin, its 12.5pt rule room fitting, "two" (a line) not.
+    assert!(h > 13.0, "{h}");
+    let mut d = doc(720.0 - 13.0 - tops[2]);
+    d.last_section.valign = wordcraft_doc::section::PageVAlign::Bottom;
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2);
+    let rules = horizontal_rules(&l);
+    assert!(rules.iter().any(|r| r.0 == 0), "{rules:?}");
+    for &(page, y) in &rules {
+        let bottom = l.pages[page].body.y + l.pages[page].body.h;
+        assert!(y <= bottom + 0.01, "a rule at {y} on page {page}, below the body at {bottom}: {rules:?}");
+    }
+}
+
+/// A border group closed at the foot of a column counts its bottom rule in that column's height:
+/// a continuous section after the columns starts below the rule.
+#[test]
+fn a_continuous_section_starts_below_a_group_end_in_a_column() {
+    use wordcraft_doc::para_block;
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let rule = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 12.0 });
+    let ruled = Some(Borders { top: rule, bottom: rule, ..Default::default() });
+    let mut two = ruled_para("two", ruled);
+    let mut s = SectionProps::default();
+    s.columns.count = 2;
+    two.section = Some(Box::new(s));
+    let mut d = Document::from_text("");
+    d.body = vec![para_block(ruled_para("Text", None)), para_block(ruled_para("one", ruled)), para_block(two), para_block(ruled_para("After", None))];
+    d.last_section.start = SectionStart::Continuous;
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 1);
+    let pieces = |block: usize| pieces_of(&l, block);
+    assert!(pieces(1)[0].1 < pieces(2)[0].1, "\"one\" and \"two\" in different columns: {:?} {:?}", pieces(1), pieces(2));
+    let after = pieces(3)[0].2;
+    let rules = horizontal_rules(&l);
+    assert!(rules.iter().all(|r| r.1 < after), "\"After\" at {after} starts above a rule: {rules:?}");
+}
+
+/// A member after one all on a shared line (#3986), which drew no box, starts its own box with
+/// its top border, not the group's between border.
+#[test]
+fn a_member_after_one_on_a_shared_line_draws_its_top_border() {
+    use wordcraft_doc::para_block;
+    let rule = |width: f32| Some(Border { style: BorderStyle::Single, width, color: None, space: 1.0 });
+    let ruled = Some(Borders { top: rule(0.5), bottom: rule(0.5), between: rule(3.0), ..Default::default() });
+    let mut alpha = ruled_para("Alpha", None);
+    alpha.mark.hidden = Some(true);
+    let mut d = Document::from_text("");
+    d.body = vec![para_block(alpha), para_block(ruled_para("Omega", ruled)), para_block(ruled_para("Three", ruled))];
+    let l = lay(&d);
+    let widths: Vec<f32> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|i| if let Placed::Rule { y0, y1, border, .. } = i { (y0 == y1).then_some(border.width) } else { None })
+        .collect();
+    assert_eq!(widths, vec![0.5, 0.5], "Three's own top and bottom rules, no between rule");
 }
 
 /// A three-line paragraph at the top of a page with room for two keeps them there (the third

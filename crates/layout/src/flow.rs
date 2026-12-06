@@ -897,10 +897,11 @@ impl<'a> Flow<'a> {
             edges.up = (y - edges.top - end).max(0.0);
         }
         let end = push_para(&mut items, (StoryRef::Body, &[self.block as u32]), &self.pl, (l0, l1), (x, y), self.width, edges);
-        pb.para_end = Some((pb.pages.len(), pb.col, end));
-        // A paragraph all on the line it shares (#3986) drew no box (`push_para`): nothing to close.
+        // A paragraph all on the line it shares (#3986) drew no box (`push_para`): nothing to close,
+        // and nothing for the next member to join (it draws its own top border).
         let boxed = !(l0 == 0 && l1 <= 1 && self.pl.shares_line());
-        pb.group_close = if l1 >= n && rooms.below && boxed { group_end(&self.pl, x, self.width, end) } else { Vec::new() };
+        pb.para_end = boxed.then_some((pb.pages.len(), pb.col, end));
+        pb.group_close = if l1 >= n && rooms.below && boxed { group_end(&self.pl, x, self.width, end) } else { (Vec::new(), end) };
         // Late floats whose anchor line came here after all are placed with these lines.
         self.late.piece = (pb.pages.len(), pb.col);
         if !pb.web && !self.late.placed.is_empty() {
@@ -1411,7 +1412,9 @@ fn gap_after(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara,
     // The next paragraph's contextual spacing, and automatic spacing between two list items,
     // drop its own space before.
     let dropped = (nrp.style == rp.style && nrp.contextual_spacing) || (listed && nrp.before_auto && ctx.has_label(next));
-    let before = if dropped { 0.0 } else { nrp.space_before.max(0.0) };
+    // ODF's top padding is part of its space before, as the paragraph is laid out (`odf_padding`).
+    let pad = if ctx.doc.settings.odf.is_some() { nrp.padding[0] } else { 0.0 };
+    let before = if dropped { 0.0 } else { (nrp.space_before + pad).max(0.0) };
     if ctx.doc.settings.sum_paragraph_spacing { after } else { (after - before).max(0.0) }
 }
 

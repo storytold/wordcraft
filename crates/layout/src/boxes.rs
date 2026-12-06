@@ -804,10 +804,11 @@ fn shading_x(pl: &ParaLayout, x: f32, width: f32) -> (f32, f32) {
 
 /// The end of a border group below member `pl` (its text ending at `end`), should the next
 /// member start another page or column: the bottom rule, the sides (and the shading) reaching
-/// down to it. The member's last line took the rule's room along on the page (`fit_lines`).
-pub(crate) fn group_end(pl: &ParaLayout, x: f32, width: f32, end: f32) -> Vec<Placed> {
-    let Some(b) = pl.rp.borders else { return Vec::new() };
-    let Some(t) = b.bottom.filter(Border::is_visible) else { return Vec::new() };
+/// down to it, and how far down they reach. The member's last line took the rule's room along on
+/// the page (`fit_lines`).
+pub(crate) fn group_end(pl: &ParaLayout, x: f32, width: f32, end: f32) -> (Vec<Placed>, f32) {
+    let Some(b) = pl.rp.borders else { return (Vec::new(), end) };
+    let Some(t) = b.bottom.filter(Border::is_visible) else { return (Vec::new(), end) };
     let (cl, cr) = side_centres(pl, &b, x, width);
     let (space, w) = border_parts(&t);
     let mut close = Vec::new();
@@ -817,7 +818,7 @@ pub(crate) fn group_end(pl: &ParaLayout, x: f32, width: f32, end: f32) -> Vec<Pl
     }
     // The sides go on from the member above, closing at the corners as in `push_para`.
     box_rules(&mut close, (cl, end, cr, end + space + w / 2.0), [None, Some(t), b.left, b.right], [true, false]);
-    close
+    (close, end + space + w)
 }
 
 /// Where a paragraph whose mark is hidden ends (#3986). Word shows it on one line with the next

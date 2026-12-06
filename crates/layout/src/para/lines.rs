@@ -566,7 +566,9 @@ impl<'e> Breaker<'e> {
         // At-least spacing below the pictures' height keeps no descent under a paragraph's last
         // line of only pictures either (Word 365 probes on #1172: at least 12pt under 100–140pt
         // pictures adds nothing); a list label is text there. Exact spacing has its own baseline (below).
-        let labelled = self.first && pl.label.is_some();
+        // The label is on the first line, or on the next after an opening page break (`label_line`).
+        let label_here = self.first || (self.lines.len() == 1 && self.lines.first().is_some_and(|l| pl.only_page_break(l)));
+        let labelled = label_here && pl.label.is_some();
         let at_least_alone = matches!(rp.line_spacing, LineSpacing::AtLeast(_)) && !text && !labelled && end == LineEnd::Para;
         let text_pictures = if pictures_alone || (at_least_alone && obj_asc > asc) {
             obj_asc + obj_desc

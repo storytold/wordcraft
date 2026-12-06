@@ -168,12 +168,12 @@ impl ParaLayout {
     /// The line the list label is drawn on: the first, unless the paragraph opens with a page
     /// break, when Word draws it with the text on the next page.
     pub fn label_line(&self) -> usize {
-        let opens_with_break = self.lines.len() > 1
-            && self.lines.first().is_some_and(|l| {
-                l.end == LineEnd::PageBreak
-                    && self.clusters.get(l.c0..l.c1).is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::Marker)))
-            });
-        usize::from(opens_with_break)
+        usize::from(self.lines.len() > 1 && self.lines.first().is_some_and(|l| self.only_page_break(l)))
+    }
+    /// Whether line `l` holds nothing but a page break (and markers).
+    pub(crate) fn only_page_break(&self, l: &Line) -> bool {
+        l.end == LineEnd::PageBreak
+            && self.clusters.get(l.c0..l.c1).is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::Marker)))
     }
     /// x of byte offset `off` within line `li` (clamped to the line).
     pub fn x_of(&self, li: usize, off: usize) -> Option<f32> {
