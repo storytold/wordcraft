@@ -4534,3 +4534,71 @@ fn note_reference_marks_link_to_their_notes() {
     let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, links: false, ..Default::default() }).unwrap()).into_owned();
     assert!(!raw.contains("/Subtype /Link") && !raw.contains("/Subtype/Link"));
 }
+
+/// #9837 review: a note that starts with a table, and a mark in a cell whose text runs down, still
+/// get their links: the target is the note's first paragraph placed, in a cell if need be, and a
+/// turned mark's box spans its line's thickness.
+#[test]
+fn note_links_reach_a_table_and_come_from_turned_text() {
+    use wordcraft_doc::para::{InlineObject, NoteKind};
+    let note_ref = |id| InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() };
+    // A footnote whose story starts with a table.
+    let mut d = Document::from_text("Body text here.");
+    let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("In a cell", CharProps::default()))];
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), para_block(Paragraph::new())]);
+    d.insert_object(&wordcraft_doc::Pos::body(0, 4), note_ref(id), &CharProps::default()).unwrap();
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap()).into_owned();
+    assert_eq!(raw.matches("/Subtype /Link").count() + raw.matches("/Subtype/Link").count(), 1, "a note starting with a table");
+    // A mark in a cell whose text runs top to bottom.
+    let mut d = Document::from_text("After");
+    let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
+    t.rows[0].cells[0].props.text_direction = wordcraft_doc::props::TextDirection::Down;
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Mark", CharProps::default()))];
+    d.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(t)));
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    let at = wordcraft_doc::Pos { story: wordcraft_doc::StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 0, 0]), off: 4 };
+    d.insert_object(&at, note_ref(id), &CharProps::default()).unwrap();
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap()).into_owned();
+    assert_eq!(raw.matches("/Subtype /Link").count() + raw.matches("/Subtype/Link").count(), 1, "a mark in turned text");
+}
+
+/// #9837 review: a note link is read where its mark's line is, not after the rest of the page.
+#[test]
+fn a_note_link_is_read_at_its_mark() {
+    use wordcraft_doc::para::{InlineObject, NoteKind};
+    let mut d = Document::from_text("First paragraph.\nSecond, with the mark.\nThird paragraph.");
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("The note.", CharProps::default()))]);
+    d.insert_object(
+        &wordcraft_doc::Pos::body(1, 6),
+        InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() },
+        &CharProps::default(),
+    )
+    .unwrap();
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let outlined = HashSet::new();
+    let mut ex = Exporter {
+        doc: &d,
+        lay: &lay,
+        opts: &PdfOptions::default(),
+        out_index: [(0, (0, Fit::of(&lay.pages[0], None)))].into_iter().collect(),
+        fonts: HashMap::new(),
+        font_error: None,
+        outlined: &outlined,
+        cmaps: HashMap::new(),
+        images: HashMap::new(),
+        vectors: HashMap::new(),
+        tags: Vec::new(),
+        tag_index: HashMap::new(),
+        objects: crate::exporter::ObjectLookup::new(&d),
+        at: (1, usize::MAX),
+        links: Vec::new(),
+        last_link: None,
+        bookmarks: std::cell::OnceCell::new(),
+    };
+    ex.note_links(0);
+    let page = &lay.pages[0];
+    let i = page.items.iter().position(|it| matches!(it, Placed::Lines { path, .. } if *path == wordcraft_doc::Path::top(1))).unwrap();
+    let read = page.reading.get(i).copied().unwrap_or(i) + 1;
+    assert_eq!(ex.links.iter().map(|l| l.at).collect::<Vec<_>>(), [(1, read)]);
+}

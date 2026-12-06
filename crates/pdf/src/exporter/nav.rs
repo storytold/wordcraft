@@ -77,8 +77,13 @@ impl Exporter<'_> {
     pub(super) fn link_target(&self, target: &str) -> Option<Target> {
         if let Some(id) = target.strip_prefix(NOTE_TARGET) {
             let id: u32 = id.parse().ok()?;
+            // The note's first paragraph placed, which is in a cell when the note starts with a table.
+            let story = StoryRef::Part(id);
             return self
-                .locate(StoryRef::Part(id), &DocPath::top(0))
+                .doc
+                .para_paths(story)
+                .iter()
+                .find_map(|path| self.locate(story, path))
                 .map(|(page, x, y)| Target::Destination(XyzDestination::new(page, Point::from_xy(x, y)).into()));
         }
         if let Some(name) = target.strip_prefix('#') {
@@ -115,8 +120,10 @@ impl Exporter<'_> {
     pub(crate) fn note_links(&mut self, pi: usize) {
         let Some(page) = self.lay.pages.get(pi) else { return };
         let mut found = Vec::new();
-        for it in &page.items {
+        for (i, it) in page.items.iter().enumerate() {
             let Placed::Lines { story, path, para, l0, l1, .. } = it else { continue };
+            // Read where its line is, as the page's items are ([`Exporter::page`]).
+            let read = (self.at.0, page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1));
             let (Some(first), Some(last)) = (para.lines.get(*l0), l1.checked_sub(1).and_then(|l| para.lines.get(l))) else { continue };
             for &(ci, id) in &para.notes {
                 // Marks on this piece's lines, in another story than the note's own.
@@ -126,12 +133,16 @@ impl Exporter<'_> {
                 let Some(c) = para.clusters.get(ci) else { continue };
                 let at = |off| self.lay.caret_on(&wordcraft_doc::Pos { story: *story, path: path.clone(), off }, pi).filter(|c| c.page == pi);
                 let (Some(a), Some(b)) = (at(c.start), at(c.end)) else { continue };
-                found.push((a.x.min(b.x), a.top, a.x.max(b.x), a.top + a.height, id));
+                // The box both carets span: across a line of upright text, down one of turned
+                // text (a caret there is as wide as the line and has no height).
+                let (x0, y0) = (a.x.min(b.x), a.top.min(b.top));
+                let (x1, y1) = ((a.x + a.width).max(b.x + b.width), (a.top + a.height).max(b.top + b.height));
+                found.push((x0, y0, x1, y1, id, read));
             }
         }
-        for (x0, y0, x1, y1, id) in found {
+        for (x0, y0, x1, y1, id, at) in found {
             if x1 > x0 && y1 > y0 && self.links.len() < 10_000 {
-                self.links.push(super::LinkRect { x0, y0, x1, y1, target: format!("{NOTE_TARGET}{id}"), tag: None, at: self.at });
+                self.links.push(super::LinkRect { x0, y0, x1, y1, target: format!("{NOTE_TARGET}{id}"), tag: None, at });
             }
         }
     }
