@@ -4,9 +4,10 @@ use serde_json::{Value, json};
 
 use crate::backend::Backend;
 
-/// An image tool result from a reply carrying base64 PNG in `png`.
+/// An image tool result from a reply carrying base64 PNG in `png` (the engine's renders) or
+/// `base64` (the window's `ui.screenshot`, the framework's capture reply).
 fn png_result(v: &Value, info: &Value) -> ToolResult {
-    match v.get("png").and_then(Value::as_str) {
+    match v.get("png").or_else(|| v.get("base64")).and_then(Value::as_str) {
         Some(png) if !png.is_empty() => ToolResult::image(png.to_string(), info),
         _ => ToolResult::error("the reply carried no picture"),
     }
@@ -64,6 +65,21 @@ fn tool(name: &str, title: &str, desc: &str, schema: Value, ro: bool) -> Value {
 
 /// Every MCP tool with its title, description, input schema and annotations (`tools/list`).
 pub fn tool_definitions() -> Value {
+    #[cfg(target_arch = "wasm32")]
+    return listed_tools();
+    // Where agents put and find files: the suite's tool, the same in every Craft app.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use craft::control::agents::{FOLDERS_TOOL, FOLDERS_TOOL_DESCRIPTION};
+        let mut tools = listed_tools();
+        if let Some(list) = tools.as_array_mut() {
+            list.push(tool(FOLDERS_TOOL, "Agent folders", FOLDERS_TOOL_DESCRIPTION, obj(json!({}), &[]), true));
+        }
+        tools
+    }
+}
+
+fn listed_tools() -> Value {
     json!([
         tool(
             "list_commands",
@@ -349,6 +365,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
         "click" => wrap(b.call("ui.click", a.clone())),
         "key" => wrap(b.call("ui.key", a.clone())),
         "ui_inspect" => wrap(b.call("ui.inspect", json!({}))),
+        "agent_folders" => wrap(b.agent_folders()),
         other => ToolResult::error(format!("unknown tool `{other}`")),
     }
 }
@@ -414,6 +431,27 @@ mod tests {
         assert_eq!(b.seen.take().expect("called").1["doc"], json!(7));
         call_tool(&mut b, "execute", &json!({"command": "text.insert", "params": {"text": "x"}}));
         assert!(b.seen.take().expect("called").1.get("doc").is_none());
+    }
+
+    /// The window's screenshot reply carries the picture as `base64`; the tool returns it as an image.
+    #[test]
+    fn a_window_screenshot_reply_is_an_image() {
+        struct Window;
+        impl Backend for Window {
+            fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+                Ok(json!({"base64": "iVBORw0KGgo=", "mime": "image/png", "width": 2, "height": 1}))
+            }
+            fn has_ui(&self) -> bool {
+                true
+            }
+            fn describe(&self) -> String {
+                "window".into()
+            }
+        }
+        let r = call_tool(&mut Window, "screenshot", &json!({}));
+        assert!(!r.is_error, "{r:?}");
+        assert_eq!(r.content[0]["type"], "image");
+        assert_eq!(r.content[0]["data"], "iVBORw0KGgo=");
     }
 
     /// The password has to be in the schema, or a client has no way to know it can be sent.

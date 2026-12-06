@@ -49,10 +49,12 @@ fn clip_text(s: &Session, v: &Value) -> Option<String> {
     }
 }
 
+/// Whether the string starts with an RTF file header.
 fn looks_like_rtf(t: &str) -> bool {
     t.trim_start().starts_with("{\\rtf")
 }
 
+/// Whether the string looks like an HTML fragment.
 fn looks_like_html(t: &str) -> bool {
     let t = t.trim_start();
     t.starts_with('<') && (t.contains("</") || t.contains("/>"))
@@ -65,18 +67,53 @@ fn owns_clipboard(v: &Value) -> bool {
     p::bool(v, "privateClipboard").unwrap_or(true)
 }
 
+/// Accommodate macOS arboard wrapping: `<html><head>...</head><body>...</body></html>`.
+fn extract_body(html: &str) -> Option<&str> {
+    let lower = html.to_ascii_lowercase();
+    let body_start = lower.find("<body")?;
+    let after_body = html.get(body_start..)?;
+    let tag_end_rel = after_body.find('>')?;
+    let tag_end = body_start.checked_add(tag_end_rel)?.checked_add(1)?;
+    let end = lower.rfind("</body>")?;
+    if tag_end <= end { html.get(tag_end..end) } else { None }
+}
+
+/// Whether the supplied HTML string matches WordCraft's session clipboard HTML,
+/// accounting for macOS arboard wrapping.
+fn html_matches_clipboard(h: &str, clip: &str) -> bool {
+    if h == clip {
+        return true;
+    }
+    if clip.is_empty() {
+        return false;
+    }
+    extract_body(h).is_some_and(|body| body == clip || body.trim() == clip.trim())
+}
+
+/// Whether the clipboard payload matches WordCraft's session clipboard copy, so the session's
+/// formatted fragment can be used.
+pub(crate) fn matches_session_clipboard(s: &Session, v: &Value) -> bool {
+    let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
+    let html = p::str(v, "html");
+    let rtf = p::str(v, "rtf");
+    let has_rich = html.is_some_and(|h| !h.is_empty()) || rtf.is_some_and(|r| !r.is_empty());
+    let html_matches = html.is_none_or(|h| html_matches_clipboard(h, &s.clipboard_html));
+    let rtf_matches = rtf.is_none_or(|r| r == s.clipboard_rtf);
+
+    owns_clipboard(v)
+        && s.clipboard.as_ref().is_some_and(|f| {
+            text.as_ref().is_none_or(|t| f.clipboard_text() == *t || (t.is_empty() && has_rich))
+                && html_matches
+                && rtf_matches
+                && (text.is_some() || has_rich || (html.is_none() && rtf.is_none()))
+        })
+}
+
 /// The source for a format, if the clipboard has it.
 fn source(s: &Session, v: &Value, fmt: &str) -> Option<String> {
     let non_empty = |t: String| if t.is_empty() { None } else { Some(t) };
     match fmt {
-        "formatted" if owns_clipboard(v) => {
-            let f = s.clipboard.as_ref()?;
-            // System clipboard text that isn't our own copy means someone else copied since.
-            match p::str(v, "text") {
-                Some(t) if f.clipboard_text() != t.replace("\r\n", "\n") => None,
-                _ => Some(String::new()),
-            }
-        }
+        "formatted" if matches_session_clipboard(s, v) => Some(String::new()),
         "formatted" => None,
         "rtf" => p::str(v, "rtf").map(str::to_string).or_else(|| clip_text(s, v).filter(|t| looks_like_rtf(t))).and_then(non_empty),
         "html" => p::str(v, "html").map(str::to_string).or_else(|| clip_text(s, v).filter(|t| looks_like_html(t))).and_then(non_empty),
@@ -151,13 +188,13 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         }
         "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
         "html" => {
-            let doc = import_html(&src);
-            super::check_inserted_paragraphs(doc.paragraph_count())?;
+            let doc = import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?;
+            super::check_inserted_paragraphs(document_paragraphs(&doc))?;
             adopt(s, doc)
         }
         _ => {
             let doc = wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?;
-            super::check_inserted_paragraphs(doc.paragraph_count())?;
+            super::check_inserted_paragraphs(document_paragraphs(&doc))?;
             adopt(s, doc)
         }
     };
@@ -175,8 +212,8 @@ const BLOCKQUOTE_INDENT: f32 = 36.0;
 /// (#1270): it pastes as a Normal paragraph indented by the page's `blockquote` margins, else half
 /// an inch each side, rather than in the (centred, italic) Quote style. Opening an .html file keeps
 /// `<blockquote>` as Quote, so HTML round-trips.
-fn import_html(html: &str) -> Document {
-    let mut doc = wordcraft_formats::html::import(html_fragment(html));
+fn import_html(html: &str) -> Result<Document, String> {
+    let mut doc = wordcraft_formats::html::import(html_fragment(html))?;
     let (left, right) = blockquote_margins(html);
     for b in &mut doc.body {
         each_para(Arc::make_mut(b), 0, &mut |p| {
@@ -188,7 +225,7 @@ fn import_html(html: &str) -> Document {
             }
         });
     }
-    doc
+    Ok(doc)
 }
 
 /// The left and right margins (points) the payload's `<style>` sheets give `blockquote` — LibreOffice
@@ -263,18 +300,17 @@ fn has_content(d: &Document) -> bool {
 /// Another program's formatted copy, from the system clipboard's HTML, else its RTF (#687), as a
 /// fragment of this document. `None` when neither is given, either is larger than
 /// [`MAX_PASTE_BYTES`], or it holds nothing to paste (the caller pastes the text then).
-///
-/// The paragraphs the payload carries are counted before it is adopted, so a payload of nothing
-/// but paragraph marks is refused like any other text over the limit.
-pub fn rich_fragment(s: &mut Session, v: &Value) -> Result<Option<Fragment>, CmdError> {
+pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").map(import_html).filter(has_content).or_else(|| {
-        let rtf = fits("rtf").filter(|t| looks_like_rtf(t))?;
-        wordcraft_formats::rtf::import(rtf.as_bytes()).ok().filter(has_content)
-    });
-    let Some(doc) = doc else { return Ok(None) };
-    super::check_inserted_paragraphs(doc.paragraph_count())?;
-    Ok(Some(adopt(s, doc)))
+    let doc = fits("html").and_then(|html| import_html(html).ok());
+    let doc = match doc.filter(has_content) {
+        Some(d) => d,
+        None => {
+            let rtf = fits("rtf").filter(|t| looks_like_rtf(t))?;
+            wordcraft_formats::rtf::import(rtf.as_bytes()).ok().filter(has_content)?
+        }
+    };
+    Some(adopt(s, doc))
 }
 
 /// What a Paste brings in.
@@ -298,20 +334,18 @@ pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
 }
 
 fn clipboard_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
-    let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
-    if owns_clipboard(v)
+    if matches_session_clipboard(s, v)
         && let Some(f) = &s.clipboard
-        && text.as_ref().is_none_or(|t| f.clipboard_text() == *t)
-        && (text.is_some() || (p::str(v, "html").is_none() && p::str(v, "rtf").is_none()))
     {
         return Ok(Pasted::Fragment(f.clone()));
     }
-    if let Some(f) = rich_fragment(s, v)? {
+    if let Some(f) = rich_fragment(s, v) {
         return Ok(Pasted::Fragment(f));
     }
+    let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
     match text {
         Some(t) if !t.is_empty() => Ok(Pasted::Text(t)),
-        _ => Err(CmdError::Failed("the clipboard is empty".into())),
+        _ => Err(CmdError::ClipboardEmpty),
     }
 }
 
@@ -352,21 +386,22 @@ pub fn merge_formatting(s: &Session, frag: &mut Fragment) {
             p.props = para.clone();
             for run in &mut p.runs {
                 let src = std::mem::replace(&mut run.props, base.clone());
-                // Emphasis in either script is kept for both, as the Bold and Italic buttons set
-                // it: text pasted into a run marked `w:cs` (Thai from a WPS or Word file) is drawn
-                // with the complex-script bold and italic.
-                if src.bold == Some(true) || src.bold_cs == Some(true) {
+                let e = emphasis_of(s, &src);
+                // Emphasis the source shows in either script is kept for both, as the Bold and
+                // Italic buttons set it: text pasted into a run marked `w:cs` (Thai from a WPS or
+                // Word file) is drawn with the complex-script bold and italic.
+                if shown(e.bold, e.bold_cs, &e) {
                     run.props.bold = Some(true);
                     run.props.bold_cs = Some(true);
                 }
-                if src.italic == Some(true) || src.italic_cs == Some(true) {
+                if shown(e.italic, e.italic_cs, &e) {
                     run.props.italic = Some(true);
                     run.props.italic_cs = Some(true);
                 }
-                if src.underline.is_some_and(|u| u != wordcraft_doc::props::Underline::None) {
-                    run.props.underline = src.underline;
+                if e.underline.is_some_and(|u| u != wordcraft_doc::props::Underline::None) {
+                    run.props.underline = e.underline;
                 }
-                if src.strike == Some(true) {
+                if e.strike == Some(true) {
                     run.props.strike = Some(true);
                 }
                 run.props.link = src.link;
@@ -379,51 +414,67 @@ pub fn merge_formatting(s: &Session, frag: &mut Fragment) {
     }
 }
 
-/// The paragraphs a fragment holds: its blocks, the cells of its tables, and the stories of the
-/// text boxes it carries. What a paste of it would put into the document.
-fn fragment_paragraphs(frag: &Fragment) -> usize {
-    fn count(blocks: &[Block], depth: usize) -> usize {
-        let mut n = 0;
-        for b in blocks {
-            match b {
-                Block::Para(_) => n += 1,
-                Block::Table(t) => {
-                    for row in &t.rows {
-                        for cell in &row.cells {
-                            n += count_boxes(&cell.blocks, depth + 1);
-                        }
-                    }
-                }
-            }
-        }
-        n
-    }
-    fn count_boxes(blocks: &[Arc<Block>], depth: usize) -> usize {
-        if depth > MAX_DEPTH {
-            return 0;
-        }
-        let mut n = 0;
-        for b in blocks {
-            match &**b {
-                Block::Para(_) => n += 1,
-                Block::Table(t) => {
-                    for row in &t.rows {
-                        for cell in &row.cells {
-                            n += count_boxes(&cell.blocks, depth + 1);
-                        }
-                    }
-                }
-            }
-        }
-        n
-    }
-    let body = count(&frag.blocks, 0);
-    let boxes: usize = frag.parts.values().map(|p| count_boxes(&p.blocks, 1)).sum();
+/// The paragraphs a fragment holds: the paragraphs of its blocks and of the text boxes it
+/// carries, with a table counted as one. The limit is on the text one insertion may add: what a
+/// table's cells add is bounded by the table's own row and column limits, and pasting a table is
+/// not the case the limit is for.
+pub(super) fn fragment_paragraphs(frag: &Fragment) -> usize {
+    let body = frag.blocks.iter().filter(|b| matches!(b, Block::Para(_) | Block::Table(_))).count();
+    let boxes: usize = frag.parts.values().map(|p| p.blocks.iter().filter(|b| matches!(b.as_ref(), Block::Para(_) | Block::Table(_))).count()).sum();
     body + boxes
 }
 
+/// The paragraphs a document holds for the paragraph limit: its paragraphs, with a table counted
+/// as one (as in [`fragment_paragraphs`]).
+fn document_paragraphs(doc: &Document) -> usize {
+    doc.body.iter().filter(|b| matches!(b.as_ref(), Block::Para(_) | Block::Table(_))).count()
+}
+
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes.
-pub fn insert(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
+/// The formatting a pasted run's emphasis is judged by: its own, over its character style
+/// chain's. Word keeps the bold, italic, underline and strikethrough a character style gives the
+/// source, as direct formatting, but not a paragraph style's (measured in Word for Windows), so
+/// the paragraph style isn't consulted.
+fn emphasis_of(s: &Session, src: &wordcraft_doc::CharProps) -> wordcraft_doc::CharProps {
+    use wordcraft_doc::styles::StyleKind;
+    let mut e = wordcraft_doc::CharProps::default();
+    if let Some(id) = src.style.as_deref() {
+        for st in s.doc.styles.chain(id) {
+            if st.kind == StyleKind::Character || st.kind == StyleKind::Paragraph {
+                e.overlay(&st.chr);
+            }
+        }
+    }
+    e.overlay(&wordcraft_doc::CharProps { style: None, ..src.clone() });
+    e
+}
+
+/// Whether a run with these Latin and complex-script values of a toggle (bold or italic) shows
+/// it anywhere, as the resolved formatting draws it: a run marked `w:cs` or `w:rtl` draws all
+/// its text with the complex-script value, which borrows the Latin one unless the run is marked
+/// `w:cs`; other runs draw their Latin text with the Latin value.
+fn shown(latin: Option<bool>, complex: Option<bool>, run: &wordcraft_doc::CharProps) -> bool {
+    let complex_shown = complex.or(latin.filter(|_| run.cs != Some(true))) == Some(true);
+    let all_complex = run.cs == Some(true) || run.rtl == Some(true);
+    complex_shown || (!all_complex && latin == Some(true))
+}
+
+/// Paste `frag` at the selection. A copied table pasted with the caret in a table cell goes the way
+/// Word's Paste does it (rows inserted or cells overwritten, #6739; see [`super::paste_cells`]);
+/// anything else is [`insert_as_is`].
+pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    // A fragment carries its paragraphs, so it is held to the same limit as the text routes:
+    // refused before the selection is deleted and before anything is put into the document.
+    super::check_inserted_paragraphs(fragment_paragraphs(&frag))?;
+    if super::paste_cells::paste_cells(s, &frag)? {
+        return Ok(());
+    }
+    insert_as_is(s, frag)
+}
+
+/// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
+/// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
+pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
     // A fragment carries its paragraphs, so it is held to the same limit as the text routes:
     // refused before the selection is deleted and before anything is put into the document.
     super::check_inserted_paragraphs(fragment_paragraphs(&frag))?;
@@ -452,7 +503,11 @@ pub fn insert(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
             });
         }
     }
+    let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
     let end = s.doc.insert_fragment(&at, &frag)?;
+    if track && let Some(before) = before_props {
+        crate::cmd::fmt_revisions::record_para_props(s, at.story, &at.path, &before)?;
+    }
     // The paragraph marks the paste added are inserted too, so rejecting it joins the
     // paragraphs again. The last paragraph ends with the original mark and keeps it.
     if let Some(r) = rid
@@ -509,10 +564,23 @@ pub(crate) fn unlink_sections(blocks: &mut [Block]) {
 /// lists and styles it refers to (renumbered so they can't collide with ours).
 fn adopt(s: &mut Session, src: Document) -> Fragment {
     let mut frag = s.doc.adopt(src);
-    // Pasted pictures fit our text width, like Insert › Pictures (layout keeps their size).
-    let max_w = crate::io::text_width(&s.doc);
+    // Pasted pictures fit the room where they go, like Insert › Pictures: the table cell, the
+    // column, its own section (#5428; layout keeps their size). Measured (a layout) only when
+    // the fragment holds an inline picture.
+    let mut has_picture = false;
     for b in &mut frag.blocks {
-        crate::io::fit_block_pictures(b, max_w);
+        each_para(b, 0, &mut |p| {
+            has_picture |= p
+                .objects
+                .iter()
+                .any(|o| matches!(o, wordcraft_doc::InlineObject::Image { float, .. } if float.wrap == wordcraft_doc::para::Wrap::Inline));
+        });
+    }
+    if has_picture {
+        let max_w = s.room_at(&s.sel.ordered().0);
+        for b in &mut frag.blocks {
+            crate::io::fit_block_pictures(b, max_w);
+        }
     }
     unlink_sections(&mut frag.blocks);
     frag
