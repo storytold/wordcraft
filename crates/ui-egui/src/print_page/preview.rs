@@ -10,7 +10,7 @@ use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{PreviewPane, PreviewState, PreviewZoom};
 use craft::ui::primitives::textures::{Priority, Revision, TextureState, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
-use egui::{Color32, ColorImage, Ui};
+use egui::{Color32, ColorImage, Painter, Rect, Stroke, StrokeKind, Ui, Vec2};
 use wordcraft_layout::DocLayout;
 
 use super::{PrintPage, layout_key, preview_options};
@@ -54,13 +54,11 @@ impl ThumbSource<usize> for SheetSource<'_> {
 
     fn render(&self, key: &usize, request: &ThumbRequest) -> ThumbRender {
         let Some(sheet) = self.sheets.get(*key) else { return ThumbRender::Blank };
-        // The 2 px border below is added on top of `side`, so the bordered image stays within the requested side.
-        let side = (request.side as usize).saturating_sub(2).max(1);
+        let side = (request.side as usize).max(1);
         let scale = side as f32 / sheet.width.max(sheet.height).max(1.0);
         let w = ((sheet.width * scale).round() as usize).clamp(1, side);
         let h = ((sheet.height * scale).round() as usize).clamp(1, side);
-        // Reserve a 1 px border around the sheet so `outline_sheet` sits outside the printed content (#9189).
-        let mut image = ColorImage::filled([w + 2, h + 2], Color32::WHITE);
+        let mut image = ColorImage::filled([w, h], Color32::WHITE);
         for slot in &sheet.slots {
             let Some(pg) = self.lay.pages.get(slot.page) else { continue };
             let k = (slot.width / pg.w).min(slot.height / pg.h);
@@ -72,16 +70,15 @@ impl ThumbSource<usize> for SheetSource<'_> {
             let y0 = ((slot.y + (slot.height - pg.h * k) / 2.0) * scale).round() as i64;
             let page = wordcraft_render::render_page(&self.app.session.doc, pg, page_scale, &preview_options(self.app));
             let straight = page.to_straight();
-            composite_page(&mut image, &straight, (page.width as usize).max(1), x0, y0, w, h);
+            composite_page(&mut image, &straight, (page.width as usize).max(1), x0, y0);
         }
-        outline_sheet(&mut image);
         ThumbRender::Ready(image)
     }
 }
 
-/// Composite straight RGBA page pixels into a `sheet_w` × `sheet_h` sheet with a 1 px outer border.
-fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i64, y0: i64, sheet_w: usize, sheet_h: usize) {
-    let stride = image.size[0];
+/// Composite straight RGBA page pixels over the paper, clipped to the physical sheet.
+fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i64, y0: i64) {
+    let [sheet_w, sheet_h] = image.size;
     let row_len = page_w * 4;
     for (row, line) in straight.chunks_exact(row_len).enumerate() {
         let y = y0 + row as i64;
@@ -93,7 +90,7 @@ fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i6
             if x < 0 || x >= sheet_w as i64 {
                 continue;
             }
-            let Some(dst) = image.pixels.get_mut((y as usize + 1) * stride + (x as usize + 1)) else { continue };
+            let Some(dst) = image.pixels.get_mut(y as usize * sheet_w + x as usize) else { continue };
             let a = u32::from(px[3]);
             let mix = |src: u8, under: u8| ((u32::from(src) * a + u32::from(under) * (255 - a) + 127) / 255) as u8;
             *dst = Color32::from_rgb(mix(px[0], dst.r()), mix(px[1], dst.g()), mix(px[2], dst.b()));
@@ -101,24 +98,15 @@ fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i6
     }
 }
 
-/// A one-pixel grey edge on the sheet. The pane's well is as white as the paper, so without it the sheet's
-/// own shape is invisible and a portrait page looks like a landscape sheet with the page off to one side (#9111).
+/// Paper stays white in every theme. This neutral outline has 3:1 contrast against it.
 const SHEET_EDGE: Color32 = Color32::from_gray(145);
+const EDGE_WIDTH: f32 = 1.0;
+/// Fit inside the plot frame with room for the stroke and its antialiasing.
+const FIT_INSET: f32 = 5.0;
 
-fn outline_sheet(image: &mut ColorImage) {
-    // lean: fixed grey, not a theme token: the sheet is paper, white in every theme; a token needs a craft-libs pane overlay.
-    let [w, h] = image.size;
-    if w == 0 || h == 0 {
-        return;
-    }
-    for x in 0..w {
-        image.pixels[x] = SHEET_EDGE;
-        image.pixels[(h - 1) * w + x] = SHEET_EDGE;
-    }
-    for y in 0..h {
-        image.pixels[y * w] = SHEET_EDGE;
-        image.pixels[y * w + w - 1] = SHEET_EDGE;
-    }
+fn paint_sheet_edge(painter: &Painter, picture: Rect) {
+    let gap = 1.0 / painter.ctx().pixels_per_point();
+    painter.rect_stroke(picture.expand(gap), 0, Stroke::new(EDGE_WIDTH, SHEET_EDGE), StrokeKind::Outside);
 }
 
 /// The preview (#1156): the sheet fills the pane, a bar below pages through the sheets and zooms; zoomed in,
@@ -149,15 +137,44 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     // The pane takes the room the settings column leaves, the bar under it (production: the sheet at the page's
     // height, the bar at its foot).
     Stack::new().fill().show(ui, |ui, _| {
+        let well_id = ui.scope_id().with("sheet-well");
+        let well = ctx.data(|data| data.get_temp::<Vec2>(well_id));
+        let mut pane_view = view.clone();
         let shown = match state.shown() {
-            Some(texture) => PreviewState::Ready(texture.sized()),
+            Some(texture) => {
+                let texture = texture.sized();
+                if view.fit
+                    && let Some(well) = well
+                {
+                    let inside = (well - Vec2::splat(2.0 * FIT_INSET)).max(Vec2::ZERO);
+                    pane_view.transform = PreviewPane::fit_view(texture.size, inside, &view.range);
+                    pane_view.fit = false;
+                }
+                PreviewState::Ready(texture)
+            }
             None => match state {
                 TextureState::Failed { .. } => PreviewState::Failed(tl!("The preview could not be drawn").into()),
                 _ => PreviewState::Pending(None),
             },
         };
-        let pane = PreviewPane::state(label.clone(), shown, &view).sizing(Sizing::Fill).show(ui);
-        view = pane.view.unwrap_or(pane.shown);
+        let ready = matches!(shown, PreviewState::Ready(_));
+        let pane = PreviewPane::state(label.clone(), shown, &pane_view)
+            .sizing(Sizing::Fill)
+            .overlay(|draw, _, picture| paint_sheet_edge(&draw.painter, picture))
+            .show(ui);
+        // Stack gives the well its final height after accounting for the bar below it.
+        let measured = pane.response.rect.size();
+        if well != Some(measured) {
+            ctx.data_mut(|data| data.insert_temp(well_id, measured));
+            if ready && view.fit {
+                ctx.request_discard("print preview well size changed");
+            }
+        }
+        if let Some(changed) = pane.view {
+            view = changed;
+        } else {
+            view.transform = pane.shown.transform;
+        }
         Row::new().show(ui, |ui, _| {
             // Production's sheet count between a back and a forward chevron, each named for the sheet it goes to.
             let previous = IconButton::new(IconId::new("chevronLeft"))
@@ -197,24 +214,126 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn sheet_edge_sits_outside_printed_content() {
-        let (w, h) = (4, 4);
-        let mut image = ColorImage::filled([w + 2, h + 2], Color32::WHITE);
-        let red = [200u8, 10, 20, 255];
-        let straight = red.repeat(w * h);
-        composite_page(&mut image, &straight, w, 0, 0, w, h);
-        outline_sheet(&mut image);
+    use serde_json::json;
+    use wordcraft_doc::{Document, Paragraph, Rgb, para_block};
+    use wordcraft_engine::Session;
 
-        let expected_red = Color32::from_rgb(200, 10, 20);
-        for y in 0..h {
-            for x in 0..w {
-                assert_eq!(image.pixels[(y + 1) * (w + 2) + (x + 1)], expected_red, "content pixel ({x}, {y}) overwritten");
+    const PAPER: Rgb = Rgb(200, 10, 20);
+
+    fn preview_document(paper: Option<Rgb>) -> Document {
+        let mut doc = Document::new();
+        doc.settings.page_color = paper;
+        doc.last_section.page_w = 72.0;
+        doc.last_section.page_h = 96.0;
+        doc.last_section.margin_left = 8.0;
+        doc.last_section.margin_right = 8.0;
+        doc.last_section.margin_top = 8.0;
+        doc.last_section.margin_bottom = 8.0;
+        doc
+    }
+
+    fn render_first_sheet(app: &WordApp, request: &ThumbRequest) -> ColorImage {
+        let lay = app.session.print_layout(app.session.prefs.print_markup);
+        let settings = app.print.settings.params();
+        let sheets = wordcraft_engine::print::sheets(&settings, &lay, app.session.current_pages(&lay)).unwrap();
+        let ThumbRender::Ready(image) = SheetSource::new(app, &lay, &sheets).render(&0, request) else {
+            panic!("the sheet must render immediately");
+        };
+        image
+    }
+
+    #[test]
+    fn print_preview_sheet_texture_keeps_all_four_content_edges() {
+        let request = ThumbRequest::for_cell(192.0, 1.0);
+        for (paper, expected) in [(Some(PAPER), Color32::from_rgb(200, 10, 20)), (None, Color32::WHITE)] {
+            let app = WordApp::new(Session::new(preview_document(paper)), crate::Services::default());
+            let image = render_first_sheet(&app, &request);
+            assert_eq!(image.size, [144, 192], "only the physical sheet is in the texture");
+            assert!(image.pixels.iter().all(|&pixel| pixel == expected), "paper reaches all four edges");
+        }
+    }
+
+    #[test]
+    fn print_preview_sheet_texture_keeps_white_gutters_for_two_up_landscape() {
+        let mut doc = preview_document(Some(PAPER));
+        let mut second = Paragraph::new();
+        second.props.page_break_before = Some(true);
+        doc.body = vec![para_block(Paragraph::new()), para_block(second)];
+        let mut app = WordApp::new(Session::new(doc), crate::Services::default());
+        app.print.settings.pages_per_sheet = "2".into();
+        app.print.settings.orientation = "landscape".into();
+        let request = ThumbRequest::for_cell(192.0, 1.0);
+        let image = render_first_sheet(&app, &request);
+        let [w, h] = image.size;
+        assert_eq!([w, h], [192, 144]);
+        for y in [0, h - 1] {
+            assert!(image.pixels[y * w..(y + 1) * w].iter().all(|&pixel| pixel == Color32::WHITE));
+        }
+        assert!(image.pixels[h / 2 * w..(h / 2 + 1) * w].iter().all(|&pixel| pixel == Color32::from_rgb(200, 10, 20)));
+    }
+
+    fn sheet_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], found: &mut Vec<(&'a egui::Shape, Rect)>) {
+        fn collect<'a>(shape: &'a egui::Shape, clip: Rect, found: &mut Vec<(&'a egui::Shape, Rect)>) {
+            if let egui::Shape::Vec(children) = shape {
+                for child in children {
+                    collect(child, clip, found);
+                }
+            } else {
+                found.push((shape, clip));
             }
         }
-        for x in 0..w + 2 {
-            assert_ne!(image.pixels[x], expected_red);
-            assert_ne!(image.pixels[(h + 1) * (w + 2) + x], expected_red);
+        for clipped in shapes {
+            collect(&clipped.shape, clipped.clip_rect, found);
+        }
+    }
+
+    #[test]
+    fn print_preview_paints_an_outside_outline_around_the_actual_picture() {
+        let app = WordApp::new(Session::new(preview_document(Some(PAPER))), crate::Services::default());
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.state_mut().run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
+        h.run_steps(6);
+        let fit_scale = h.state().print.view.transform.scale;
+        assert!(h.state().print.view.fit);
+
+        for (factor, fits) in [(1.0, true), (0.65, true), (1.25, false)] {
+            if factor != 1.0 {
+                h.state_mut().print.view = h.state().print.view.zoomed_to(fit_scale * factor);
+                h.run_steps(2);
+            }
+            let mut shapes = Vec::new();
+            sheet_shapes(&h.output().shapes, &mut shapes);
+            let (outline, clip) = shapes
+                .iter()
+                .find_map(|&(shape, clip)| match shape {
+                    egui::Shape::Rect(rect) if rect.stroke.color == SHEET_EDGE => Some((rect, clip)),
+                    _ => None,
+                })
+                .expect("the actual preview emits its outline");
+            assert_eq!(outline.stroke_kind, StrokeKind::Outside);
+            assert_eq!(outline.fill, Color32::TRANSPARENT);
+            let picture = outline.rect.shrink(1.0 / h.ctx.pixels_per_point());
+            let visible = if fits { picture } else { picture.intersect(clip) };
+            let draws_picture = shapes.iter().any(|&(shape, _)| match shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                    let bounds = mesh.calc_bounds();
+                    (bounds.center() - visible.center()).length() < 2.0 && (bounds.size() - visible.size()).abs().max_elem() < 4.0
+                }
+                _ => false,
+            });
+            assert!(draws_picture, "the outline follows the page texture at zoom factor {factor}");
+            if fits {
+                assert!(clip.contains_rect(outline.rect.expand(outline.stroke.width)), "all four outline sides fit");
+            } else {
+                assert!(!clip.contains_rect(picture), "the actual page extends past the clip when zoomed in");
+            }
         }
     }
 
