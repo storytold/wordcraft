@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use craft::behavior::kurbo::Size;
 use craft::pages::ui::PageSource;
-use craft::ui::primitives::textures::{LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource};
+use craft::ui::primitives::textures::{LoadedPicture, MAX_TEXTURE, Revision, ThumbRender, ThumbRequest, ThumbSource};
 use wordcraft_doc::{Document, Pos};
 use wordcraft_layout::DocLayout;
 
 use super::WordApp;
-use super::pages::{PageKeys, page_render_options, page_shows, view_key};
+use super::pages::{PageKeys, lcd_for, page_render_options, page_shows, picture_pixels, raster_scale, view_key};
 
 /// A page dimension (points) safe to lay out: finite, at least 1 pt, at most `cap`.
 fn dim(v: f32, cap: f32) -> f64 {
@@ -30,16 +30,48 @@ pub(super) struct WordPages {
     options: wordcraft_render::RenderOptions,
     /// The page a drag took an object off, and the object: rendered without it.
     hidden: Option<(usize, Pos)>,
+    /// Screen points per document point in the view these pages show in, when it is one whose pages are drawn at
+    /// that scale (the page view); `None` where the view sizes its pages itself (Read Mode's columns). With the
+    /// screen's density it gives the scale at which a picture is the screen's own ([`raster_scale`]).
+    view_scale: Option<f32>,
+    /// Where the page view put each page (page, its place in screen points) the last time the view was at rest;
+    /// empty for a view that sizes its pages itself. A picture is made exactly as many pixels each way as its
+    /// place is ([`picture_pixels`]).
+    placed: Vec<(usize, egui::Rect)>,
+    /// File › Options › General › Screen text smoothing, and what the system says of the screen's text.
+    smoothing: wordcraft_engine::cmd::view::TextSmoothing,
+    screen_text: crate::screen_text::ScreenText,
     /// The page that holds the caret. Its pictures (the whole page and the part in view) are rendered in the pass that
     /// asks for them, so a typed letter shows in the frame of its key; every other page renders on a worker.
     caret_page: Option<usize>,
 }
 
+/// The page view asks for pictures whose longest side is a multiple of this many pixels
+/// (`ThumbRequest::side`).
+const SIDE_STEP: u32 = 16;
+
 impl WordPages {
-    /// The source of `layout` for this pass, with `caret_page` (the caret's page in `layout`) rendered in the pass. The
-    /// page fingerprints move out of the app for the pass; give them back with [`WordPages::into_keys`].
-    pub(super) fn new(app: &mut WordApp, layout: &Arc<DocLayout>, dim_body: bool, hidden: Option<(usize, Pos)>, caret_page: Option<usize>) -> Self {
-        let view = view_key(app, dim_body, hidden.as_ref().map(|(_, p)| p));
+    /// The source of `layout` for this pass. The page fingerprints move out of the app for the pass; give them back
+    /// with [`WordPages::into_keys`]. `caret_page` (the caret's page in `layout`) is rendered in the pass.
+    /// `view_scale` is the view's screen points per document point where its pages are drawn at exactly that scale,
+    /// so that their pictures can be rasterised one pixel per device pixel.
+    pub(super) fn new(
+        app: &mut WordApp,
+        layout: &Arc<DocLayout>,
+        dim_body: bool,
+        hidden: Option<(usize, Pos)>,
+        view_scale: Option<f32>,
+        caret_page: Option<usize>,
+    ) -> Self {
+        let view_scale = view_scale.filter(|scale| scale.is_finite() && *scale > 0.0);
+        let placed = if view_scale.is_some() { app.canvas.settled_pages.clone() } else { Vec::new() };
+        let view = {
+            // A picture rasterised for another zoom is not this zoom's, even where the side asked for is the same.
+            let mut h = DefaultHasher::new();
+            (view_key(app, dim_body, hidden.as_ref().map(|(_, p)| p)), view_scale.map(f32::to_bits)).hash(&mut h);
+            h.finish()
+        };
+        let (smoothing, screen_text) = (app.session.prefs.text_smoothing, crate::screen_text::current());
         let options = page_render_options(app, dim_body);
         let doc = if let Some((_, preview, _, _)) = &app.canvas.table_preview_layout {
             Arc::new(preview.clone())
@@ -54,7 +86,8 @@ impl WordPages {
                 }
             }
         };
-        WordPages { doc, layout: layout.clone(), keys: RefCell::new(std::mem::take(&mut app.canvas.page_keys)), view, options, hidden, caret_page }
+        let keys = RefCell::new(std::mem::take(&mut app.canvas.page_keys));
+        WordPages { doc, layout: layout.clone(), keys, view, options, hidden, view_scale, placed, smoothing, screen_text, caret_page }
     }
 
     /// The pass's document snapshot, shared with the accessibility describer so the pass holds one copy.
@@ -68,17 +101,28 @@ impl WordPages {
     }
 }
 
-impl ThumbSource<usize> for WordPages {
-    fn revision(&self, page: &usize, _request: &ThumbRequest) -> Revision {
-        let mut h = DefaultHasher::new();
-        page_shows(&mut self.keys.borrow_mut(), &self.layout, *page, self.view).hash(&mut h);
-        Revision::new(h.finish())
-    }
+/// What a request for a page's picture is rasterised as.
+pub(super) struct RasterPlan {
+    /// The whole page, or only `area` of it.
+    pub(super) whole: bool,
+    /// The part of the page to rasterise, in document points.
+    pub(super) area: wordcraft_geom::Rect,
+    /// Pixels per document point.
+    pub(super) scale: f32,
+    /// The picture's size in pixels where it is made to fill its place on screen exactly; `None` for one made at
+    /// `scale`, a whole pixel up each way.
+    pub(super) pixels: Option<(u32, u32)>,
+    pub(super) options: wordcraft_render::RenderOptions,
+}
 
-    fn render(&self, page: &usize, request: &ThumbRequest) -> ThumbRender {
-        let index = *page;
-        let Some(p) = self.layout.pages.get(index) else { return ThumbRender::Blank };
+impl WordPages {
+    /// What of page `index` a picture for `request` shows and how large it is made: whether it is the whole page,
+    /// the area in document points, the pixels per point, whether that is the screen's own scale, and the picture's
+    /// size in pixels where it is made to fill its place exactly. `None` for a page the layout doesn't have.
+    fn geometry(&self, index: usize, request: &ThumbRequest) -> Option<(bool, wordcraft_geom::Rect, f32, bool, Option<(u32, u32)>)> {
+        let p = self.layout.pages.get(index)?;
         let (pw, ph) = (dim(p.w, 1e5) as f32, dim(p.h, 1e6) as f32);
+        let whole = request.region.is_none();
         let (x0, y0, x1, y1) = match request.region {
             Some(r) => (r.min.x.clamp(0.0, 1.0), r.min.y.clamp(0.0, 1.0), r.max.x.clamp(0.0, 1.0), r.max.y.clamp(0.0, 1.0)),
             None => (0.0, 0.0, 1.0, 1.0),
@@ -86,46 +130,64 @@ impl ThumbSource<usize> for WordPages {
         let area = wordcraft_geom::Rect::new(x0 * pw, y0 * ph, ((x1 - x0) * pw).max(0.01), ((y1 - y0) * ph).max(0.01));
         let longest = area.w.max(area.h);
         let cap = wordcraft_render::MAX_SIDE as f32 / longest;
-        let scale = request.side as f32 / longest;
+        // At the screen's own scale where the view's zoom accounts for the side asked for, so no glyph is resampled
+        // on its way to the screen; else at the side asked for.
+        let (scale, own) = raster_scale(request.side, SIDE_STEP, longest, self.view_scale.map(|s| s * request.pixels_per_point));
+        let own = own && scale <= cap;
         let scale = if scale.is_finite() { scale.clamp(0.01, cap.max(0.01)) } else { 1.0 };
+        // Exactly as many pixels each way as the picture's place on screen has, where that is known and is this
+        // scale's: a pixel more and the page view scales the picture into its place.
+        let place = self.placed.iter().find(|(page, _)| *page == index).map(|(_, rect)| *rect);
+        let pixels = place
+            .filter(|_| own)
+            .and_then(|place| picture_pixels(place, request.region, request.pixels_per_point, (area.w * scale, area.h * scale)))
+            // A place can round to a pixel more than the largest texture, and a larger picture is halved.
+            .filter(|(w, h)| *w.max(h) <= MAX_TEXTURE);
+        Some((whole, area, scale, own, pixels))
+    }
+
+    /// How page `index` is rasterised for `request`; `None` for a page the layout doesn't have.
+    pub(super) fn plan(&self, index: usize, request: &ThumbRequest) -> Option<RasterPlan> {
+        let (whole, area, scale, own, pixels) = self.geometry(index, request)?;
         let mut options = self.options.clone();
         options.display.hide_object = self.hidden.as_ref().filter(|(hidden, _)| *hidden == index).map(|(_, pos)| pos.clone());
-        let picture = PagePicture {
-            doc: Arc::clone(&self.doc),
-            layout: Arc::clone(&self.layout),
-            index,
-            area: request.region.is_some().then_some(area),
-            scale,
-            options,
-        };
-        if self.caret_page == Some(index) {
-            return picture.render().map_or(ThumbRender::Blank, ThumbRender::Ready);
-        }
-        ThumbRender::Later(Box::new(move |_cancel| Ok(picture.render().map_or(LoadedPicture::Blank, LoadedPicture::Image))))
+        // Subpixel text only on a picture that is the screen's own: scaled, each colour's edge would miss its stripe.
+        options.lcd = lcd_for(self.smoothing, self.screen_text.subpixel, self.screen_text.stripes, request.pixels_per_point).filter(|_| own);
+        Some(RasterPlan { whole, area, scale, pixels, options })
     }
 }
 
-/// One picture of a page: the whole page, or `area` of it (points), at `scale`. It owns what it reads, so it renders
-/// in the pass or on a worker alike.
-struct PagePicture {
-    doc: Arc<Document>,
-    layout: Arc<DocLayout>,
-    index: usize,
-    area: Option<wordcraft_geom::Rect>,
-    scale: f32,
-    options: wordcraft_render::RenderOptions,
-}
+impl ThumbSource<usize> for WordPages {
+    fn revision(&self, page: &usize, request: &ThumbRequest) -> Revision {
+        let mut h = DefaultHasher::new();
+        page_shows(&mut self.keys.borrow_mut(), &self.layout, *page, self.view).hash(&mut h);
+        // A picture made for another place's pixel size is not this place's.
+        self.geometry(*page, request).and_then(|(.., pixels)| pixels).hash(&mut h);
+        Revision::new(h.finish())
+    }
 
-impl PagePicture {
-    /// The pixels, or `None` when the layout has no such page.
-    fn render(&self) -> Option<egui::ColorImage> {
-        let page = self.layout.pages.get(self.index)?;
-        let img = match self.area {
-            None => wordcraft_render::render_page(&self.doc, page, self.scale, &self.options),
-            Some(area) => wordcraft_render::render_area(&self.doc, page, area, self.scale, &self.options),
+    fn render(&self, page: &usize, request: &ThumbRequest) -> ThumbRender {
+        let index = *page;
+        let Some(RasterPlan { whole, area, scale, pixels, options }) = self.plan(index, request) else { return ThumbRender::Blank };
+        let (doc, layout) = (Arc::clone(&self.doc), Arc::clone(&self.layout));
+        // The caret's page renders in the pass that asks for it, so a typed letter shows in the frame of its key;
+        // every other page renders on a worker.
+        let draw = move || -> Option<egui::ColorImage> {
+            let page = layout.pages.get(index)?;
+            let img = if let Some((w, h)) = pixels {
+                wordcraft_render::render_area_to(&doc, page, area, w, h, &options)
+            } else if whole {
+                wordcraft_render::render_page(&doc, page, scale, &options)
+            } else {
+                wordcraft_render::render_area(&doc, page, area, scale, &options)
+            };
+            // Both are premultiplied RGBA8, so the pixels go across as they are.
+            Some(egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels))
         };
-        // Both are premultiplied RGBA8, so the pixels go across as they are.
-        Some(egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels))
+        if self.caret_page == Some(index) {
+            return draw().map_or(ThumbRender::Blank, ThumbRender::Ready);
+        }
+        ThumbRender::Later(Box::new(move |_cancel| Ok(draw().map_or(LoadedPicture::Blank, LoadedPicture::Image))))
     }
 }
 

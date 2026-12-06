@@ -68,6 +68,7 @@ pub mod read_aloud;
 mod restrict_pane;
 pub mod ribbon;
 mod save_types;
+pub mod screen_text;
 pub mod scroll;
 pub use scroll::ScrollSpeed;
 pub mod desktop_theme; // owed by ribbon batch 2 (S-L348)
@@ -468,6 +469,8 @@ pub struct WordApp {
     pub(crate) capture_token: u64,
     /// The Navigation pane's search box takes the keyboard on its next frame (Ctrl+F, #712).
     pub(crate) nav_search_focus: bool,
+    /// The query currently shown in the Navigation pane's search box (#9408).
+    pub(crate) nav_query: String,
     /// The display scale (native pixels per point) seen in the last frame, 1.0 before the first;
     /// `ui.interfaceSize` reports the size Auto draws at with it.
     native_scale: f32,
