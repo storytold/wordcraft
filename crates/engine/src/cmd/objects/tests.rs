@@ -555,6 +555,59 @@ fn picture_border_survives_an_edit_that_derives_a_new_bitmap() {
     assert_ne!(corner(&s), [0, 0, 0, 255], "No Outline takes the border away after the compression");
 }
 
+/// #9231: No Outline after Compress Pictures leaves the picture on the compressed bitmap, and
+/// that bitmap still chains onto the original: Reset Picture and the original size find it.
+#[test]
+fn picture_border_removal_after_compression_keeps_the_original_size() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 6})).unwrap();
+    s.run("picture.compress", &json!({"maxPixels": 32})).unwrap();
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    let original = super::picture::original_media(&s).unwrap();
+    let bytes = s.doc.media.get(&original).cloned().expect("the original bitmap is still in the document");
+    let img = wordcraft_geom::picture::decode_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (100, 50), "the original bitmap, not the compressed one");
+}
+
+/// #9231: Compress Pictures brings what the picture shows within the limit, border included:
+/// the border is drawn again on the result, so it stays a border.
+#[test]
+fn picture_compress_keeps_the_border_within_the_limit() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 6})).unwrap();
+    s.run("picture.compress", &json!({"maxPixels": 32})).unwrap();
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8();
+    assert!(img.width().max(img.height()) <= 32, "the picture shows {}x{} pixels", img.width(), img.height());
+    assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 255], "the border is drawn again on the compressed picture");
+    assert_eq!(s.picture_looks.get(&media).and_then(|l| l.border), Some((Rgb::BLACK, 6)), "and can still be taken away");
+}
+
+/// #9231: a limit the border alone does not fit in is refused, and the picture is left as it was,
+/// rather than a compression that comes back over the limit.
+#[test]
+fn picture_compress_refuses_a_limit_the_border_does_not_fit_in() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 20})).unwrap();
+    let shown = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap();
+        (media, img.width(), img.height())
+    };
+    let before = shown(&s);
+    let e = s.run("picture.compress", &json!({"maxPixels": 32})).unwrap_err().to_string();
+    assert!(e.contains("border"), "{e}");
+    assert_eq!(shown(&s), before, "the picture is as it was");
+}
+
 /// #9231: a width that is not a number is refused, and a width out of range is clamped: the
 /// picture keeps its border colour either way.
 #[test]

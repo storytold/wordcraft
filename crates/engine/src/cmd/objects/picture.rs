@@ -245,12 +245,7 @@ pub(super) fn adjust_media(
     // the picture's current bitmap bakes them into its result, and the border could not be
     // taken away afterwards. Such an edit starts from the bitmap the look was drawn on, and
     // the look is drawn again on the result, so the border is still a border (#9231).
-    let carried = s
-        .picture_looks
-        .get(base)
-        .filter(|l| s.doc.media.get(base).is_some_and(|c| std::sync::Arc::ptr_eq(c, &l.drawn)))
-        .filter(|l| l.effect.is_some() || l.style.is_some() || l.border.is_some())
-        .cloned();
+    let carried = carried_look(s, base);
     let start = carried.as_ref().map(|l| l.base.clone()).unwrap_or_else(|| base.to_string());
     let bytes = s.doc.media.get(&start).cloned().ok_or_else(|| CmdError::Failed("picture data missing".into()))?;
     // Within the budget pictures are drawn within, checked from the header first (#3644, #3647).
@@ -279,7 +274,7 @@ pub(super) fn adjust_media(
     if let Some(l) = &carried
         && let Some(drawn_bytes) = s.doc.media.get(&key).cloned()
     {
-        s.picture_looks.insert(key.clone(), PictureLook { base: raw_key, drawn: drawn_bytes, ..l.clone() });
+        s.picture_looks.insert(key.clone(), PictureLook { base: raw_key.clone(), drawn: drawn_bytes, ..l.clone() });
     }
     // Chain onto the ultimate original (the base's, or the current picture's when the base
     // is itself derived), so Reset Picture always finds it.
@@ -293,13 +288,69 @@ pub(super) fn adjust_media(
         .cloned()
         .or_else(|| cur.as_ref().and_then(|m| s.originals.get(m).cloned()))
         .unwrap_or_else(|| cur.clone().unwrap_or_else(|| key.clone()));
-    s.originals.entry(key.clone()).or_insert(orig);
+    s.originals.entry(key.clone()).or_insert_with(|| orig.clone());
+    // The bitmap the look is drawn on is what the picture shows once the last of the look is
+    // taken away, so it chains onto the original too (#9231).
+    if carried.is_some() {
+        s.originals.entry(raw_key).or_insert(orig);
+    }
     with_obj(s, |o| {
         if let InlineObject::Image { media, fx: pic_fx, .. } = o {
             *media = key.clone();
             fx(pic_fx);
         }
     })
+}
+
+/// The look an edit that starts from `media` draws again on its result: the one that drew the
+/// bitmap the picture shows now, when it drew something (#9231).
+fn carried_look(s: &Session, media: &str) -> Option<PictureLook> {
+    s.picture_looks
+        .get(media)
+        .filter(|l| s.doc.media.get(media).is_some_and(|c| std::sync::Arc::ptr_eq(c, &l.drawn)))
+        .filter(|l| l.effect.is_some() || l.style.is_some() || l.border.is_some())
+        .cloned()
+}
+
+/// Compress Pictures: brings the largest side of what the picture shows down to `max` pixels,
+/// its style and border included. The look is drawn again on the result, so the border stays a
+/// border (#9231) and the limit holds for the bitmap the picture shows; a limit the border alone
+/// does not fit in is refused rather than answered with a picture over the limit.
+pub(super) fn compress(s: &mut Session, max: u32) -> CmdResult {
+    let target = compress_target(s, max)?;
+    adjust(s, move |img| {
+        Ok(if img.width().max(img.height()) > target { img.resize(target, target, image::imageops::FilterType::Lanczos3) } else { img })
+    })
+}
+
+/// The largest side, in pixels, the bitmap under the picture's look is resized to so that what
+/// the picture shows fits within `max`: `max` itself when no look is drawn again on the result.
+fn compress_target(s: &Session, max: u32) -> Result<u32, CmdError> {
+    let Some((_, InlineObject::Image { media, .. })) = selected(s) else { return Ok(max) };
+    let Some(look) = carried_look(s, &media) else { return Ok(max) };
+    let bytes = s.doc.media.get(&look.base).cloned().ok_or_else(|| CmdError::Failed("picture data missing".into()))?;
+    let img = wordcraft_geom::picture::decode(&bytes, wordcraft_geom::MAX_DECODED_BYTES).map_err(|e| match e {
+        wordcraft_geom::picture::Refusal::TooLarge { .. } => too_large(),
+        e => CmdError::Failed(format!("can't decode the picture: {e}")),
+    })?;
+    let side = img.width().max(img.height());
+    let mut target = side.min(max);
+    // The style and the border add pixels of their own, so the bitmap under them is shrunk
+    // until what the picture shows fits; the border's band does not shrink with it.
+    while target > 0 {
+        let small = if side > target { img.resize(target, target, image::imageops::FilterType::Lanczos3) } else { img.clone() };
+        let shown = draw_look(small, &look)?;
+        let longest = shown.width().max(shown.height());
+        if longest <= max {
+            return Ok(target);
+        }
+        let next = (u64::from(target) * u64::from(max) / u64::from(longest)).saturating_sub(1) as u32;
+        if next >= target {
+            break;
+        }
+        target = next;
+    }
+    Err(CmdError::Failed("the picture's border and style do not fit in that many pixels".into()))
 }
 
 fn too_large() -> CmdError {
