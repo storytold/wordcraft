@@ -198,6 +198,25 @@ fn build_same_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &Dif
     let ra: Vec<_> = pa.run_ranges().collect();
     let rb: Vec<_> = pb.run_ranges().collect();
     let mut out_runs: Vec<wordcraft_doc::para::Run> = Vec::with_capacity(ra.len().max(rb.len()));
+    let push_run = |out: &mut Vec<wordcraft_doc::para::Run>, len: usize, props: CharProps| {
+        if len == 0 {
+            return;
+        }
+        match out.last_mut() {
+            Some(last) if last.props == props => last.len += len,
+            _ => out.push(wordcraft_doc::para::Run { len, props }),
+        }
+    };
+    let gap_props = |props_b: &CharProps, props_a: Option<&CharProps>| -> CharProps {
+        if !track_fmt && let Some(pa_props) = props_a {
+            return pa_props.clone();
+        }
+        let mut pr = props_b.clone();
+        pr.ins = props_a.and_then(|p| p.ins);
+        pr.del = props_a.and_then(|p| p.del);
+        pr.fmt_change = props_a.and_then(|p| p.fmt_change.clone());
+        pr
+    };
     let (mut ia, mut ib) = (0usize, 0usize);
     let mut cur = 0usize;
     while let (Some((r_a, props_a)), Some((r_b, props_b))) = (ra.get(ia), rb.get(ib)) {
@@ -206,6 +225,13 @@ fn build_same_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &Dif
             None => (r_a.start, r_a.end),
         };
         let from = a_start.max(r_b.start).max(cur);
+        // Fill any unmapped gap in `pb` (for example leading whitespace ignored when
+        // `whiteSpace: false`) before `from` so run lengths stay aligned with `pb.text`.
+        let gap_end = from.min(r_b.end);
+        if cur < gap_end {
+            push_run(&mut out_runs, gap_end - cur, gap_props(props_b, Some(props_a)));
+            cur = gap_end;
+        }
         let to = a_end.min(r_b.end);
         if from < to {
             let props = if !track_fmt {
@@ -224,11 +250,7 @@ fn build_same_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &Dif
                 }
                 pr
             };
-            let len = to - from;
-            match out_runs.last_mut() {
-                Some(last) if last.props == props => last.len += len,
-                _ => out_runs.push(wordcraft_doc::para::Run { len, props }),
-            }
+            push_run(&mut out_runs, to - from, props);
             cur = to;
         }
         if a_end <= r_b.end {
@@ -237,6 +259,15 @@ fn build_same_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &Dif
         if r_b.end <= a_end {
             ib += 1;
         }
+    }
+    let tail_a = ra.last().map(|(_, p)| *p);
+    while let Some((r_b, props_b)) = rb.get(ib) {
+        let gap_from = r_b.start.max(cur);
+        if gap_from < r_b.end {
+            push_run(&mut out_runs, r_b.end - gap_from, gap_props(props_b, tail_a));
+            cur = r_b.end;
+        }
+        ib += 1;
     }
     p.runs = out_runs;
     p.normalize();
@@ -575,7 +606,15 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 if let (Some(Block::Para(pa)), Some(Block::Para(pb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
                     if section_incompatible(pa, pb, ctx.opts, ctx.plain_revised) {
                         if let Some(x) = a {
-                            out.push(Arc::new(mark_block(x, &|c| c.del = Some(ctx.del), &|_| {})));
+                            out.push(Arc::new(mark_block(
+                                x,
+                                &|c| {
+                                    // An existing deletion is another author's: keep their revision
+                                    // stamp instead of re-attributing the paragraph to this compare.
+                                    c.del.get_or_insert(ctx.del);
+                                },
+                                &|_| {},
+                            )));
                             ctx.changes = ctx.changes.saturating_add(1);
                         }
                         if let Some(x) = b {
@@ -2045,9 +2084,10 @@ fn positional_fallback(
 /// - Single-pair run (`n == 1 && m == 1`): If both are section-compatible paragraphs, they are
 ///   directly paired as `RunPair::Diff(0, 0)` without running alignment; non-paragraph or
 ///   section-incompatible blocks emit `Del(0)` and `Ins(0)`.
-/// - Oversize run (`n * m > MAX_RUN_ALIGN_CELLS`) or exhausted work budget: Falls back to 1-to-1
-///   positional pairing via [`positional_fallback`], bounding CPU time on untrusted input at the
-///   cost of reintroducing mispairing risk for very large edit runs.
+/// - Oversize run (`n * m > MAX_RUN_ALIGN_CELLS`): Falls back to 1-to-1 positional pairing via
+///   [`positional_fallback`], bounding CPU time on untrusted input.
+/// - Exhausted work budget: Falls back to [`cheap_bounded_align`] (sorted token-bag overlap up to
+///   `MAX_CHEAP_ALIGN_CELLS`, then [`positional_fallback`]).
 /// - Zero-similarity equal-count run (`dp == 0 && n == m`): When no paragraph pair meets
 ///   [`SIMILARITY_THRESHOLD`] and both sides have equal block counts, compatible paragraph blocks are
 ///   paired positionally so that whole-run rewrites preserve paragraph slots and accept/reject cleanly.
@@ -2234,7 +2274,7 @@ fn cheap_bounded_align(old_blocks: &[Arc<Block>], new_blocks: &[Arc<Block>], opt
 /// is exhausted early.
 ///
 /// Returns `None` if the total similarity computation exceeds the available `budget`,
-/// signaling that alignment should fall back to 1-to-1 positional pairing.
+/// signaling that alignment should fall back to [`cheap_bounded_align`].
 /// Runs in worst-case `O(n * m)` time and space.
 fn compute_align_scores(
     old_blocks: &[Arc<Block>],

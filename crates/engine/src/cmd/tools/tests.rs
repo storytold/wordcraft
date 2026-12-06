@@ -4598,6 +4598,83 @@ fn compare_many_separated_edit_runs_bound_total_sim_work_and_still_pair_late_cjk
     assert!(paired_p.runs.iter().any(|r| r.props.ins.is_some()));
 }
 
+/// #5861: Verifies that leading whitespace added in the revised paragraph when `whiteSpace: false`
+/// does not shift subsequent run boundaries left across `build_same_para` (both with formatting
+/// comparison on and off).
+#[test]
+fn compare_same_para_leading_whitespace_preserves_run_boundaries() {
+    for formatting in [true, false] {
+        let mut orig = Document::from_text("Hello world");
+        if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+            let _ = p.format(6, 11, &|c| c.bold = Some(true));
+        }
+
+        let mut rev = Document::from_text("\tHello world");
+        if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+            let _ = p.format(7, 12, &|c| c.bold = Some(true));
+        }
+
+        let mut s = Session::new(orig);
+        let path = std::env::temp_dir().join(format!("wc-compare-leading-ws-{formatting}-{}.docx", std::process::id()));
+        crate::io::save_path(&path, &rev).unwrap();
+        s.run("review.compare", &json!({"path": path.to_string_lossy(), "whiteSpace": false, "formatting": formatting})).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let check_runs = |p: &wordcraft_doc::Paragraph, phase: &str| {
+            let bold_text: String = p.run_ranges().filter(|(_, props)| props.bold == Some(true)).map(|(r, _)| &p.text[r]).collect();
+            assert_eq!(bold_text, "world", "formatting={formatting} {phase}: only 'world' must be bold, got runs={:?}", p.runs);
+        };
+
+        check_runs(s.doc.body[0].as_para().unwrap(), "after compare");
+
+        let mut s_acc = Session::new(s.doc.clone());
+        s_acc.run("review.acceptAll", &json!({})).unwrap();
+        check_runs(s_acc.doc.body[0].as_para().unwrap(), "after acceptAll");
+
+        let mut s_rej = Session::new(s.doc.clone());
+        s_rej.run("review.rejectAll", &json!({})).unwrap();
+        check_runs(s_rej.doc.body[0].as_para().unwrap(), "after rejectAll");
+    }
+}
+
+/// #5861: Verifies that when the Same path takes the `section_incompatible` whole-block replacement
+/// branch, a pre-existing deletion by another author inside the original paragraph keeps its
+/// original revision stamp instead of being re-attributed to the compare author.
+#[test]
+fn compare_same_para_section_incompatible_preserves_existing_deletion_author() {
+    let mut orig = Document::from_text("keep gone");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(5, 9, &|c| c.del = Some(0)); // "gone" deleted by Alice
+    }
+
+    let mut rev = orig.clone();
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        p.section = Some(Box::new(wordcraft_doc::SectionProps::default()));
+    }
+
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-same-sec-del-author-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "formatting": true, "author": "Reviewer"})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let del_para = s.doc.body[0].as_para().unwrap();
+    let gone_run = del_para.run_ranges().find(|(r, _)| del_para.text[r.clone()].contains("gone")).unwrap();
+    let gone_rev_id = gone_run.1.del.expect("'gone' must remain deleted");
+    assert_eq!(s.doc.revisions[gone_rev_id as usize].author, "Alice", "pre-existing deletion author must be preserved");
+
+    let keep_run = del_para.run_ranges().find(|(r, _)| del_para.text[r.clone()].contains("keep")).unwrap();
+    let keep_rev_id = keep_run.1.del.expect("'keep ' must be marked deleted by compare");
+    assert_eq!(s.doc.revisions[keep_rev_id as usize].author, "Reviewer", "newly deleted run must be attributed to compare author");
+}
+
 /// #3518: every run and paragraph mark of a story, as (story, path, lang, noProof) rows.
 fn proofing_rows(s: &Session) -> Vec<(StoryRef, Option<String>, Option<bool>)> {
     let stories = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k)));
