@@ -14,6 +14,7 @@ mod complex;
 mod float_top;
 mod grid;
 mod header_legacy_float;
+mod header_repeat_fit;
 mod joined;
 mod keep_next_section;
 mod ligature;
@@ -24,6 +25,7 @@ mod nbsp;
 mod nested_cant_split;
 mod numeral;
 mod pages;
+mod para_float_clamp;
 mod styleref;
 mod table_contact;
 mod table_first_line;
@@ -9049,8 +9051,9 @@ fn top_and_bottom_float_in_space_before_not_laid_out_takes_no_room() {
     check(8.0, 12.0, false, false, 0, -2.0, 6.0, "line under a rule with part of the space before applied");
     // Contextual spacing removes paragraph 1's space before; paragraph 0's after remains.
     check(12.0, 12.0, true, false, 0, 6.0, 0.0, "contextual space before");
-    // At the top of a page (a page break before) the space before is suppressed.
-    check(0.0, 12.0, false, true, 1, 6.0, 0.0, "space before at a page top");
+    // An explicit page break suppresses the space before. Modern layout clamps the rule to
+    // the top of the body, so it pushes the first line by its own height and no extra gap.
+    check(0.0, 12.0, false, true, 1, 6.0, RULE_H, "space before at a page top");
     assert!(failures.is_empty(), "{}", failures.join("; "));
 }
 
@@ -20449,6 +20452,8 @@ fn turned_cell_float_keeps_its_along_text_offset() {
 fn negative_offset_floats_in_a_paragraph_pushed_down_by_a_wrapping_float_stay_on_the_page() {
     use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
     let mut doc = Document::from_text("");
+    // This fixture relies on the wrapping frame extending into the top margin.
+    doc.settings.compat_mode = wordcraft_doc::LEGACY_COMPAT_MODE;
     doc.last_section.page_w = 595.3;
     doc.last_section.page_h = 841.9;
     let mut para = Paragraph::new();
