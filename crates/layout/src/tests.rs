@@ -21739,3 +21739,45 @@ fn body_text_wraps_around_a_page_anchored_frames_floats() {
     let body = l.caret(&Pos::body(1, 0)).unwrap();
     assert!(body.x >= 222.0, "the body text starts right of the logo: {body:?}");
 }
+
+/// #9835 review: a page-anchored framed paragraph's own text goes around its floating objects as
+/// their wrapping says, as the flow's does.
+#[test]
+fn a_page_anchored_frames_text_wraps_around_its_floats() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Framed text that runs over a few lines of the frame beside its picture.\nBody");
+    let frame = TextFrame {
+        x: 300.0,
+        y: 20.0,
+        w: Some(200.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, ..page_float(300.0, 20.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(80.0, 60.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let first = l.caret(&Pos::body(0, 1)).unwrap();
+    assert!(first.x >= 380.0, "the frame's first line starts right of its picture: {first:?}");
+}
+
+/// #9835 review: a page-anchored framed paragraph's object in front of the text is raised over
+/// the text laid out after it, as the flow's floating objects are.
+#[test]
+fn a_page_anchored_frames_front_object_is_drawn_over_later_text() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Logo\nBody text under the logo.");
+    let frame =
+        TextFrame { x: 300.0, y: 20.0, w: Some(100.0), h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    d.insert_object(&Pos::body(0, 0), rect_shape(150.0, 100.0, page_float(72.0, 72.0)), &Default::default()).unwrap();
+    let l = lay(&d);
+    let items = &l.pages[0].items;
+    let shape = items.iter().position(|it| matches!(it, Placed::Shape { .. })).unwrap();
+    let body = items.iter().position(|it| matches!(it, Placed::Lines { path, .. } if *path == Path::top(1))).unwrap();
+    assert!(shape > body, "the shape ({shape}) comes after the body text ({body})");
+}
