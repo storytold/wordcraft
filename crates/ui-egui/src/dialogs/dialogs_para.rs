@@ -56,7 +56,9 @@ pub(super) fn color_row(
     palette: &Palette,
     asks: &mut Vec<Asks>,
 ) {
-    if color_field(ui, label, value, empty, palette).more_colors {
+    // In a Field, as the drop-downs are, so the label shows and the picker lines up with them.
+    let more = Field::new(label.clone()).id_salt(key).show(ui, |ui, _| color_field(ui, label, value, empty, palette).more_colors).inner;
+    if more == Some(true) {
         asks.push(Asks::Color { field: key, current: Rgb::parse(value), tab: ColorPickerTab::Standard });
     }
 }
@@ -74,7 +76,10 @@ fn captioned_color_row(
 ) {
     Row::new().show(ui, |ui, _| {
         Text::new(label.clone()).show(ui);
-        color_row(ui, key, &label, value, empty, palette, asks);
+        // The caption is drawn here, so the picker goes in bare, not in color_row's captioned Field.
+        if color_field(ui, &label, value, empty, palette).more_colors {
+            asks.push(Asks::Color { field: key, current: Rgb::parse(value), tab: ColorPickerTab::Standard });
+        }
     });
 }
 
