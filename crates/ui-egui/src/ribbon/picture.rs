@@ -19,6 +19,7 @@ use crate::undo_marks::apply_edits;
 
 /// Fills the Picture Format tab's Adjust, Picture Styles, Accessibility (Alt Text), Arrange and Size groups.
 pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+    let primary_picture = super::has_picture_selected(&app.session);
     row.group(RibbonGroup::new("picture.adjust", tl!("Adjust"), IconId::new("wordcraft.more").into()), |ui| {
         let stacked = |label: &'static str, tip: &'static str| {
             Button::new(tl!(label)).icon(IconId::new("picture")).tooltip(tl!(tip)).arrangement(Arrangement::Stacked)
@@ -67,11 +68,13 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             });
         });
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            Button::command(CommandRef::new("ui.changePicture"))
-                .label(tl!("Change"))
-                .icon(IconId::new("picture"))
-                .tooltip(tl!("Change Picture"))
-                .show(ui);
+            if primary_picture {
+                Button::command(CommandRef::new("ui.changePicture"))
+                    .label(tl!("Change"))
+                    .icon(IconId::new("picture"))
+                    .tooltip(tl!("Change Picture"))
+                    .show(ui);
+            }
             Button::command(CommandRef::new("picture.reset")).label(tl!("Reset")).icon(IconId::new("picture")).tooltip(tl!("Reset Picture")).show(ui);
         });
     });
@@ -95,6 +98,11 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             }
         });
     });
+    if !primary_picture {
+        // The primary shape has its own Shape Format tab. Only the existing multi-picture
+        // commands are offered under Picture Format in this case.
+        return;
+    }
     alt_text_group(row);
     row.group(RibbonGroup::new("picture.arrange", tl!("Arrange"), IconId::new("wordcraft.more").into()), |ui| {
         Button::command(CommandRef::new("arrange.position")).icon(IconId::new("position")).arrangement(Arrangement::Stacked).show(ui);

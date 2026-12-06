@@ -203,11 +203,11 @@ fn the_table_grid_previews_the_hovered_table_until_the_click() {
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Table").click();
     h.run_steps(3);
     // The row 3, column 4 square: the smallest node that names a 3-row, 4-column table. The framework's picker names
-    // its squares "<rows> × <columns>".
+    // its squares "<columns>x<rows> Table".
     let at = h
-        .query_all(egui_kittest::kittest::By::new().label_contains("3 × 4"))
+        .query_all(egui_kittest::kittest::By::new().label_contains("4x3 Table"))
         .min_by(|a, b| (a.rect().width() * a.rect().height()).total_cmp(&(b.rect().width() * b.rect().height())))
-        .expect("the grid's 3 × 4 square")
+        .expect("the grid's 4x3 square")
         .rect()
         .center();
     h.event(egui::Event::PointerMoved(at));
@@ -218,7 +218,7 @@ fn the_table_grid_previews_the_hovered_table_until_the_click() {
         crate::canvas::page_doc(h.state()).body.iter().find_map(|b| b.as_table()).map(|t| (t.rows.len(), t.cols()))
     };
     assert_eq!(previewed(&h), Some((3, 4)), "three rows of four columns");
-    assert!(h.query_all(egui_kittest::kittest::By::new().label_contains("3 × 4")).next().is_some(), "the label reads rows × columns");
+    assert!(h.query_all(egui_kittest::kittest::By::new().label_contains("4x3 Table")).next().is_some(), "the label reads columns x rows");
     assert!(h.state().session.doc.body.iter().all(|b| b.as_table().is_none()) && !h.state().session.can_undo());
     h.event(egui::Event::PointerMoved(egui::pos2(1400.0, 880.0)));
     h.run_steps(3);
@@ -764,6 +764,39 @@ fn paragraph_dialog_changes_direction() {
 // ---------------------------------------------------------------- Font
 
 #[test]
+fn font_dialog_shows_the_east_asian_theme_face_and_only_replaces_it_when_edited() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::ThemeFont;
+    use wordcraft_doc::{Path, StoryRef};
+
+    let mut app = app_with("Example");
+    let doc = &mut app.session.doc;
+    Arc::make_mut(&mut doc.styles).default_chr.font_ea = Some("Times New Roman".into());
+    doc.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(b"minor\tface\tea\tExample CJK Face\n".to_vec()));
+    let para = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    para.format(0, para.len(), &|props| props.font_ea_theme = Some(ThemeFont::MinorEastAsia)).unwrap();
+    app.session.touch();
+    app.run("select.all", json!({})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+
+    apply_font(&mut h, |form| {
+        assert!(form.asian);
+        assert_eq!(form.font_ea, "Example CJK Face");
+    });
+    let props = char_props_at_start(h.state());
+    assert_eq!(props.font_ea_theme, Some(ThemeFont::MinorEastAsia), "unchanged OK keeps the theme slot");
+    assert!(props.font_ea.is_none(), "the inherited name stays inherited");
+
+    apply_font(&mut h, |form| {
+        form.font_ea = "Times New Roman".into();
+    });
+    let props = char_props_at_start(h.state());
+    assert_eq!(props.font_ea.as_deref(), Some("Times New Roman"));
+    assert!(props.font_ea_theme.is_none(), "choosing the inherited name makes it an explicit replacement");
+}
+
+#[test]
 fn font_dialog_sets_the_asian_and_latin_fonts_separately() {
     // #505: the Asian text font box and the Latin text font box each set their own font, and
     // OK leaves the one not changed as it was.
@@ -910,6 +943,112 @@ fn font_dialog_formats_a_bullet_and_hands_it_back() {
     for button in ["Cancel", "Close"] {
         let (f, _) = back(button, true);
         assert_eq!((f.font.as_str(), f.size.as_str(), f.bold), ("Arial", "", false), "{button} keeps the form");
+    }
+}
+
+/// The Font dialog's missing-font notes update when the font in either box changes.
+#[test]
+fn font_dialog_missing_font_note_updates_when_font_changes() {
+    use egui::accesskit::Role;
+
+    // `FontPicker` stays disabled while `Catalog::global()` scans in a fresh nextest process.
+    let catalog = craft::font_manager::Catalog::global();
+    catalog.scan_in_background();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !catalog.is_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(catalog.is_ready(), "font catalog finished scanning");
+
+    let mut app = app_with("Hello 你好");
+    let _ = app.run("select.all", json!({}));
+    let _ = app.run("format.set", json!({"props": {"font": "JetBrains Mono", "fontEa": "JetBrains Mono"}}));
+    let mut h = app_harness(app);
+    h.run_steps(2);
+
+    let id = open_named(&mut h, "font", json!({}));
+    h.run_steps(2);
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as(), None, "installed Latin font starts with no note");
+        assert_eq!(form.shown_as_ea(), None, "installed Asian font starts with no note");
+    }
+
+    let commit_box = |h: &mut egui_kittest::Harness<'_, WordApp>, label: &str, value: &str| {
+        h.get_by_role_and_label(Role::ComboBox, label).click();
+        h.step();
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.event(egui::Event::Text(value.into()));
+        h.step();
+        h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+    };
+
+    commit_box(&mut h, "Latin text font:", "Wordcraft Dialog Gone");
+    let want_latin = h.state_mut().font_dialog_warning("Wordcraft Dialog Gone");
+    assert!(want_latin.is_some(), "missing Latin font has a substitute");
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as(), want_latin.as_deref(), "Latin missing-font note updates when the font changes");
+    }
+
+    commit_box(&mut h, "Asian text font:", "Wordcraft Mincho Gone");
+    let want_ea = h.state_mut().east_asian_font_box_warning("Wordcraft Mincho Gone", "Wordcraft Dialog Gone");
+    assert!(want_ea.is_some(), "missing Asian font has a substitute");
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as_ea(), want_ea.as_deref(), "Asian missing-font note updates when the font changes");
+    }
+
+    commit_box(&mut h, "Latin text font:", " JetBrains Mono ");
+    {
+        let form = h.state().dialog_host.get_by_id::<FontHost>(id).expect("font dialog open").form();
+        assert_eq!(form.shown_as(), None, "restoring an installed Latin font clears its note");
+    }
+}
+
+/// A font added or removed while the Font dialog is open (Add Font…, the control channel, another window) leaves
+/// the font the user left alone: OK sent the name the box shows (宋体 for SimSun) once the font list changed under it.
+#[test]
+fn font_dialog_ok_keeps_the_font_when_fonts_change_while_it_is_open() {
+    // A font named as the box shows the selection's font, so the box's name now goes to a font of its own.
+    const SHOWN: &str = "Wcsong Shown 4";
+    let mut font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/JetBrainsMono-Regular.ttf")).unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [(utf16("JetBrains Mono"), utf16(SHOWN)), (b"JetBrains Mono".to_vec(), SHOWN.as_bytes().to_vec())] {
+        let mut i = 0;
+        while let Some(at) = font[i..].windows(from.len()).position(|w| w == from) {
+            font[i + at..i + at + to.len()].copy_from_slice(&to);
+            i += at + to.len();
+        }
+    }
+    let data = wordcraft_engine::cmd::insert::base64_encode(&font);
+    let mut app = app_with("Hello");
+    let _ = app.run("select.all", json!({}));
+    let _ = app.run("format.set", json!({"props": {"font": "SimSun", "fontCs": "SimSun"}}));
+    let fonts = |app: &WordApp| {
+        let c = char_props_at_start(app);
+        (c.font, c.font_cs)
+    };
+    let before = fonts(&app);
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let listed = |h: &mut egui_kittest::Harness<'_, WordApp>| h.state_mut().previews.families().iter().any(|f| f == SHOWN);
+    assert!(!listed(&mut h), "{SHOWN} is not installed yet");
+
+    // Added while the dialog is open, then removed while it is open again: OK sends no font either time.
+    for (change, params) in [("font.add", json!({"data": data, "name": "WcsongShown4-Regular.ttf"})), ("font.remove", json!({"family": SHOWN}))] {
+        let id = open_named(&mut h, "font", json!({}));
+        h.state_mut().dialog_host.get_mut_by_id::<FontHost>(id).expect("font dialog open").form_mut().open_on_localized(SHOWN, "SimSun");
+        h.run_steps(2);
+        h.state_mut().run(change, params).unwrap_or_else(|e| panic!("{change}: {e}"));
+        h.run_steps(2);
+        assert_eq!(listed(&mut h), change == "font.add", "{change} changed the font list while the dialog is open");
+        confirm(&mut h, id);
+        assert!(!is_open(h.state(), "font"), "OK closes the dialog");
+        assert_eq!(fonts(h.state()), before, "OK after {change} keeps the font the user left alone");
     }
 }
 
@@ -1138,6 +1277,48 @@ fn page_setup_refuses_margins_that_dont_fit_and_applies_smaller_ones_first() {
     assert!(!is_open(h.state(), "pageSetup"));
     let s = wordcraft_engine::cmd::page::sect(&h.state().session);
     assert_eq!((s.page_w.round(), s.page_h.round(), s.margin_left.round(), s.margin_top.round()), (100.0, 500.0, 18.0, 18.0));
+}
+
+/// #7108: an exact (negative) top or bottom margin Page Setup's OK didn't change stays exact
+/// when another side changes, as with the ruler and `layout.margins`; one changed in the
+/// dialog takes the value shown.
+#[test]
+fn page_setup_keeps_an_exact_margin_it_didnt_change() {
+    let mut h = app_harness(app_with("Page"));
+    h.run_steps(2);
+    let sect = |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::page::sect(&h.state().session);
+    {
+        let x = &mut h.state_mut().session.doc.last_section;
+        (x.margin_top, x.margin_bottom) = (-60.0, -40.0);
+    }
+    page_setup(&mut h, |f| f.margins.left = 80.0);
+    assert!(!is_open(h.state(), "pageSetup"));
+    let x = sect(&h);
+    assert_eq!((x.margin_top, x.margin_bottom, x.margin_left), (-60.0, -40.0, 80.0), "the exact margins kept");
+    page_setup(&mut h, |f| f.margins.top = 50.0);
+    let x = sect(&h);
+    assert_eq!((x.margin_top, x.margin_bottom, x.margin_left), (50.0, -40.0, 80.0), "the changed one set, the other kept");
+}
+
+#[test]
+fn page_setup_turning_page_keeps_exact_margin_size_on_new_side() {
+    let mut h = app_harness(app_with("Page"));
+    h.run_steps(2);
+    let sect = |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::page::sect(&h.state().session);
+    {
+        let x = &mut h.state_mut().session.doc.last_section;
+        (x.margin_top, x.margin_bottom, x.margin_left, x.margin_right) = (-60.0, -40.0, 72.0, 54.0);
+    }
+    // Turning portrait -> landscape in the dialog rotates the shown margins (top -> right, bottom -> left).
+    page_setup(&mut h, |f| {
+        set_landscape(f, true);
+        let (t, b, l, r) = (f.margins.top, f.margins.bottom, f.margins.left, f.margins.right);
+        (f.margins.top, f.margins.bottom, f.margins.left, f.margins.right) = (l, r, b, t);
+    });
+    assert!(!is_open(h.state(), "pageSetup"));
+    let x = sect(&h);
+    assert!(x.landscape);
+    assert_eq!((x.margin_top, x.margin_bottom, x.margin_left, x.margin_right), (72.0, 54.0, 40.0, 60.0));
 }
 
 /// #1433: one OK in Page Setup is one undo step, whichever order its commands run in (the
@@ -1892,6 +2073,81 @@ fn word_count_shows_label_and_count_on_a_line_over_close_and_cancel() {
     assert!(!is_open(h.state(), "wordCount"), "Cancel closes Word Count");
 }
 
+/// Reopening Word Count preserves the "Count words in text boxes and notes" setting.
+#[test]
+fn word_count_keeps_include_text_boxes_setting_across_reopens() {
+    use egui::accesskit::{Role, Toggled};
+    let mut app = app_with("one two three ");
+    let _ = app.run("insert.textBox", json!({"text": "four five six seven"}));
+    let mut h = app_harness(app);
+    h.run_steps(2);
+
+    let box_label = "Count words in text boxes and notes";
+    let box_toggled = |h: &egui_kittest::Harness<'_, WordApp>| h.get_by_role_and_label(Role::CheckBox, box_label).accesskit_node().toggled();
+    let word_count_is = |h: &egui_kittest::Harness<'_, WordApp>, expected: &str| {
+        let words_rect = h.get_by_label("Words").rect();
+        h.query_all_by_label(expected).any(|n| (n.rect().center().y - words_rect.center().y).abs() < 1.0)
+    };
+
+    super::open(h.state_mut(), "wordCount", &json!({})).expect("word count opens");
+    h.run_steps(3);
+    assert_eq!(box_toggled(&h), Some(Toggled::True));
+    assert!(word_count_is(&h, "7"), "counts text boxes on first open");
+
+    h.get_by_role_and_label(Role::CheckBox, box_label).click();
+    h.run_steps(3);
+    assert_eq!(box_toggled(&h), Some(Toggled::False));
+    assert!(!h.state().session.prefs.count_notes);
+    assert!(word_count_is(&h, "3"), "excludes text boxes after unticking");
+
+    h.get_by_role_and_label(Role::Button, "Cancel").click();
+    h.run_steps(3);
+    assert!(!is_open(h.state(), "wordCount"));
+    assert!(!h.state().session.prefs.count_notes);
+
+    super::open(h.state_mut(), "wordCount", &json!({})).expect("word count reopens");
+    h.run_steps(3);
+    assert!(!h.state().session.prefs.count_notes, "reopening must not turn count_notes back on");
+    assert_eq!(box_toggled(&h), Some(Toggled::False), "checkbox stays unticked across reopens");
+    assert!(word_count_is(&h, "3"), "reopened count still excludes text boxes");
+}
+
+/// #8139: while Word Count is open, automation changes to `includeTextBoxes` stay in effect
+/// and update the dialog instead of being overwritten by the dialog's own checkbox copy.
+#[test]
+fn word_count_dialog_follows_automation_and_user_toggles() {
+    use egui::accesskit::{Role, Toggled};
+    let mut app = app_with("one two three ");
+    let _ = app.run("insert.textBox", json!({"text": "four five six seven"}));
+    let mut h = app_harness(app);
+    h.run_steps(2);
+
+    let box_label = "Count words in text boxes and notes";
+    let box_toggled = |h: &egui_kittest::Harness<'_, WordApp>| h.get_by_role_and_label(Role::CheckBox, box_label).accesskit_node().toggled();
+    let word_count_is = |h: &egui_kittest::Harness<'_, WordApp>, expected: &str| {
+        let words_rect = h.get_by_label("Words").rect();
+        h.query_all_by_label(expected).any(|n| (n.rect().center().y - words_rect.center().y).abs() < 1.0)
+    };
+
+    super::open(h.state_mut(), "wordCount", &json!({})).expect("word count opens");
+    h.run_steps(3);
+    assert!(h.state().session.prefs.count_notes);
+    assert_eq!(box_toggled(&h), Some(Toggled::True));
+    assert!(word_count_is(&h, "7"));
+
+    h.state_mut().run("review.wordCount", json!({"includeTextBoxes": false})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().session.prefs.count_notes, "open dialog must not overwrite automation change");
+    assert_eq!(box_toggled(&h), Some(Toggled::False), "checkbox clears to reflect automation change");
+    assert!(word_count_is(&h, "3"), "count updates to exclude text boxes");
+
+    h.get_by_role_and_label(Role::CheckBox, box_label).click();
+    h.run_steps(3);
+    assert!(h.state().session.prefs.count_notes, "user toggle updates preference");
+    assert_eq!(box_toggled(&h), Some(Toggled::True));
+    assert!(word_count_is(&h, "7"), "count updates to include text boxes");
+}
+
 /// #1885: the close control is at the title bar's right end; a click in the close box
 /// closes the dialog; one just under the title bar leaves it open; a drag that starts on the box
 /// doesn't move the dialog.
@@ -2282,4 +2538,267 @@ fn modal_dialog_with_open_popup_does_not_shake_on_inside_click_but_shakes_on_out
     h.run_steps(2);
     let key2 = chrome::nudge_id(&h.ctx, id2);
     assert!(h.ctx.data(|d| d.get_temp::<f64>(key2)).is_none(), "reopened dialog starts still");
+}
+
+/// #7976: a text box, number box, drop-down or radio group has an accessible name but draws no caption of its own;
+/// the dialog must draw one beside or above it, or the field reads as a bare box.
+#[test]
+fn bare_fields_and_groups_draw_their_captions() {
+    use egui::accesskit::Role;
+    for (dialog, captions) in [
+        ("envelopes", &["Delivery address", "Return address", "Envelope size"][..]),
+        ("dropCap", &["Position", "Lines to drop"][..]),
+        ("mergeRecords", &["To:"][..]),
+        ("printRecords", &["To:"][..]),
+    ] {
+        let mut h = app_harness(app_with("Lanterns"));
+        h.state_mut().run("ui.dialog", json!({"name": dialog})).unwrap();
+        h.run_steps(6);
+        for caption in captions {
+            let drawn = h.query_all(egui_kittest::kittest::By::new().role(Role::Label).label_contains(caption)).count();
+            assert!(drawn > 0, "{dialog} draws no caption \"{caption}\"");
+        }
+    }
+}
+
+/// #7976: a caption is drawn once. A group inside a titled section, or a box after a radio that says the same
+/// words, must not repeat them as a second caption.
+#[test]
+fn captions_are_not_drawn_twice() {
+    use egui::accesskit::Role;
+    for (dialog, caption) in
+        [("trackChangesOptions", "Balloons"), ("trackChangesOptions", "Comments"), ("pageNumbers", "Start at"), ("tableSort", "My list has")]
+    {
+        let mut app = app_with("Lanterns");
+        if dialog == "tableSort" {
+            app.run("insert.table", json!({"rows": 3, "cols": 3})).unwrap();
+        }
+        let mut h = app_harness(app);
+        h.state_mut().run("ui.dialog", json!({"name": dialog})).unwrap();
+        h.run_steps(6);
+        let drawn = h.query_all(egui_kittest::kittest::By::new().role(Role::Label).label_contains(caption)).count();
+        assert!(drawn <= 1, "{dialog} draws \"{caption}\" {drawn} times");
+    }
+}
+
+/// #7977: a preview picture is drawn at a sample size, not at the icon side it takes by default.
+#[test]
+fn dialog_previews_are_drawn_larger_than_a_control() {
+    use egui::accesskit::Role;
+    for dialog in ["enclose", "defineBullet"] {
+        let mut h = app_harness(app_with("Lanterns"));
+        h.state_mut().run("ui.dialog", json!({"name": dialog})).unwrap();
+        h.run_steps(6);
+        let preview = h.get_by_role_and_label(Role::Image, "Preview").rect();
+        let button = h.get_by_role_and_label(Role::Button, "Cancel").rect();
+        assert!(
+            preview.height() > 2.0 * button.height(),
+            "{dialog}: the preview is {}pt high beside a {}pt button",
+            preview.height(),
+            button.height()
+        );
+    }
+}
+/// #7977: Borders and Shading draws its edge preview at sample size, not as a thumbnail.
+#[test]
+fn borders_preview_is_larger_than_a_thumbnail() {
+    use egui::accesskit::Role;
+    let mut h = app_harness(app_with("Lanterns"));
+    h.state_mut().run("ui.dialog", json!({"name": "borders"})).unwrap();
+    h.run_steps(6);
+    let preview = h.get_by_role_and_label(Role::Group, "Preview").rect();
+    let button = h.get_by_role_and_label(Role::Button, "Cancel").rect();
+    assert!(preview.height() > 2.0 * button.height(), "the preview is {}pt high beside a {}pt button", preview.height(), button.height());
+}
+
+/// #7982: Custom Properties' hint wraps inside the dialog instead of running under the Cancel button.
+#[test]
+fn custom_properties_hint_does_not_run_under_the_buttons() {
+    use egui::accesskit::Role;
+    let mut h = app_harness(app_with("Lanterns"));
+    h.state_mut().run("ui.dialog", json!({"name": "customProperties"})).unwrap();
+    h.run_steps(6);
+    let hint = h.get_by_label_contains("Text properties only").rect();
+    let cancel = h.get_by_role_and_label(Role::Button, "Cancel").rect();
+    let value = h.get_by_role_and_label(Role::TextInput, "Value:").rect();
+    assert!(!hint.intersects(cancel) && !value.intersects(cancel), "the hint {hint:?} or Value {value:?} overlaps Cancel {cancel:?}");
+}
+
+/// #7970: Cell Margins shows the table's points in the interface unit (0.19 cm, not 5.4 cm), and OK without
+/// an edit leaves the table's margins as they were.
+#[test]
+fn cell_margins_dialog_shows_points_in_the_interface_unit_and_ok_changes_nothing() {
+    let mut app = app_with("");
+    let _ = app.run("insert.table", json!({"rows": 1, "cols": 1}));
+    app.session.prefs.units = Some(wordcraft_geom::Unit::Centimeters);
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let (tp, _, _) = h.state().session.sel.focus.path.cell().unwrap();
+    let margins =
+        |h: &egui_kittest::Harness<'_, WordApp>| h.state().session.doc.table(h.state().session.sel.focus.story, &tp).unwrap().props.cell_margins;
+    let before = margins(&h);
+    let _ = h.state_mut().run("ui.dialog", json!({"name": "tableCellMargins"}));
+    h.run_steps(3);
+    let left = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Left").value().unwrap_or_default();
+    let shown: f64 = left.trim_end_matches(|c: char| !c.is_ascii_digit()).replace(',', ".").parse().unwrap_or(f64::NAN);
+    assert!(shown < 1.0, "5.4 pt is about 0.19 cm, not the point count: {left:?}");
+    let id = id_of(h.state(), "tableCellMargins");
+    let ctx = h.ctx.clone();
+    let _ = h.state_mut().dialog_host.confirm_by_id(&ctx, id);
+    h.run_steps(4);
+    assert_eq!(margins(&h), before, "OK without an edit writes no margins");
+}
+
+/// #7970: a width typed into Cell Margins in the interface unit reaches the table in points (1 cm is about 28 pt).
+#[test]
+fn cell_margins_dialog_converts_a_typed_length_back_to_points() {
+    let mut app = app_with("");
+    let _ = app.run("insert.table", json!({"rows": 1, "cols": 1}));
+    app.session.prefs.units = Some(wordcraft_geom::Unit::Centimeters);
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let (tp, _, _) = h.state().session.sel.focus.path.cell().unwrap();
+    let _ = h.state_mut().run("ui.dialog", json!({"name": "tableCellMargins"}));
+    h.run_steps(3);
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Left").click();
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Paste("1".into()));
+    h.run_steps(3);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(3);
+    let id = id_of(h.state(), "tableCellMargins");
+    let ctx = h.ctx.clone();
+    let _ = h.state_mut().dialog_host.confirm_by_id(&ctx, id);
+    h.run_steps(4);
+    let left = h.state().session.doc.table(h.state().session.sel.focus.story, &tp).unwrap().props.cell_margins.map(|m| m[1]);
+    assert!(left.is_some_and(|l| (l - 28.35).abs() < 0.5), "1 cm is about 28.35 pt: {left:?}");
+}
+
+/// #7980: the Organizer shows this document's styles and the other file's side by side, with Copy, Delete and
+/// Rename between them and the template chooser under the list it controls.
+#[test]
+fn organizer_shows_both_lists_and_its_buttons() {
+    use egui::accesskit::Role;
+    let mut h = app_harness(app_with(""));
+    h.run_steps(2);
+    let _ = h.state_mut().run("ui.dialog", json!({"name": "organizer"}));
+    h.run_steps(4);
+    let rect = |h: &egui_kittest::Harness<'_, WordApp>, role, name: &str| h.get_by_role_and_label(role, name).rect();
+    let mine = rect(&h, Role::List, "Document");
+    let other = rect(&h, Role::List, "Template");
+    assert!(mine.is_positive() && other.is_positive() && mine.right() <= other.left(), "the lists stand side by side: {mine:?} {other:?}");
+    // Each list is wider than the button column between them, empty (no other file) or not.
+    let rename = rect(&h, Role::Button, "Rename…");
+    assert!(mine.width() > rename.width() && other.width() > rename.width(), "the lists are wider than the buttons: {mine:?} {other:?} {rename:?}");
+    // The ribbon has its own Copy: the one that counts stands between the lists.
+    for name in ["Copy", "Delete", "Rename…"] {
+        let between = h
+            .query_all(egui_kittest::kittest::By::new().role(Role::Button).label(name))
+            .any(|b| b.rect().left() >= mine.right() - 1.0 && b.rect().right() <= other.left() + 1.0);
+        assert!(between, "{name} stands between the lists {mine:?} {other:?}");
+    }
+    let heading = rect(&h, Role::Label, "Template");
+    let path = rect(&h, Role::TextInput, "Template");
+    let browse = rect(&h, Role::Button, "Browse…");
+    assert!(heading.bottom() <= other.top(), "the empty template pane has a visible heading");
+    assert!(path.left() >= other.left() - 1.0 && path.top() >= other.bottom(), "the path is below the template list: {path:?} {other:?}");
+    assert!(
+        browse.left() >= path.right() && browse.center().y >= path.top() && browse.center().y <= path.bottom(),
+        "Browse sits beside the template path: {browse:?} {path:?}"
+    );
+}
+
+/// Part of #7980: the Organizer's two lists have a visible frame, as before the port; without it an empty list is a
+/// blank patch.
+#[test]
+fn the_organizer_lists_are_framed() {
+    use egui::accesskit::Role;
+    fn rects<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::RectShape>) {
+        match shape {
+            egui::Shape::Vec(inner) => inner.iter().for_each(|s| rects(s, out)),
+            egui::Shape::Rect(r) => out.push(r),
+            _ => {}
+        }
+    }
+    let mut h = app_harness(app_with(""));
+    h.run_steps(2);
+    let _ = h.state_mut().run("ui.dialog", json!({"name": "organizer"}));
+    h.run_steps(4);
+    let mut seen = Vec::new();
+    h.output().shapes.iter().for_each(|c| rects(&c.shape, &mut seen));
+    for label in ["Document", "Template"] {
+        let list = h.get_by_role_and_label(Role::List, label).rect();
+        assert!(
+            seen.iter().any(|r| r.stroke.width > 0.0
+                && r.stroke.color.a() > 0
+                && r.rect.contains_rect(list.shrink(2.0))
+                && list.expand(2.0).contains_rect(r.rect)),
+            "the list {label:?} {list:?} has a border"
+        );
+    }
+}
+
+/// Part of #7981 and #7980: the lists of Customize Ribbon and its Quick Access Toolbar page have a visible
+/// frame, as before the port; without it an empty list is a blank patch.
+#[test]
+fn the_ribbon_customizer_lists_are_framed() {
+    use egui::accesskit::Role;
+    fn rects<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::RectShape>) {
+        match shape {
+            egui::Shape::Vec(inner) => inner.iter().for_each(|s| rects(s, out)),
+            egui::Shape::Rect(r) => out.push(r),
+            _ => {}
+        }
+    }
+    fn assert_framed(h: &egui_kittest::Harness<'_, WordApp>, label: &str) {
+        let list = h.get_by_role_and_label(Role::List, label).rect();
+        let mut seen = Vec::new();
+        h.output().shapes.iter().for_each(|c| rects(&c.shape, &mut seen));
+        assert!(
+            seen.iter().any(|r| r.stroke.width > 0.0
+                && r.stroke.color.a() > 0
+                && r.rect.contains_rect(list.shrink(2.0))
+                && list.expand(2.0).contains_rect(r.rect)),
+            "the list {label:?} {list:?} has a border"
+        );
+    }
+    let mut h = app_harness(app_with(""));
+    open_named(&mut h, "customizeRibbon", json!({}));
+    assert_framed(&h, "Categories:");
+    assert_framed(&h, "Commands:");
+    assert_framed(&h, "Ribbon tabs");
+    h.get_by_role_and_label(Role::Tab, "Quick Access Toolbar").click();
+    h.run_steps(3);
+    assert_framed(&h, "Quick Access Toolbar");
+}
+
+// ---------------------------------------------------------------- Manage Styles
+
+/// Manage Styles opens on the paragraph style at the caret when no explicit `style` parameter is given,
+/// and honors an explicit `params["style"]` when provided.
+#[test]
+fn manage_styles_opens_on_caret_style() {
+    let mut app = app_with("Title line\nBody line");
+    app.run("para.style", json!({"style": "Heading2"})).unwrap();
+    let list = wordcraft_engine::cmd::para::manage_list(&app.session, false);
+    let first_id = list.as_array().and_then(|a| a.first()).and_then(|v| v.get("id")).and_then(Json::as_str).unwrap_or_default();
+    assert_ne!(first_id, "Heading2", "Heading2 must not be the first style so the test checks caret selection");
+
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let _ = h.state_mut().run("styles.manage", json!({}));
+    h.run_steps(3);
+    assert!(is_open(h.state(), "manageStyles"), "styles.manage opens Manage Styles");
+    assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading2", "Manage Styles starts on the caret's style");
+    assert!(!h.get_by_label("New Style…").accesskit_node().is_disabled());
+    assert!(
+        h.query_all(egui_kittest::kittest::By::new()).any(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Based on: Normal"))),
+        "the dialog body renders the selected Heading 2 style's description"
+    );
+    let manage_id = id_of(h.state(), "manageStyles");
+    cancel(&mut h, manage_id);
+
+    open_named(&mut h, "manageStyles", json!({"style": "Heading1"}));
+    assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }

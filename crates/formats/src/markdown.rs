@@ -4,23 +4,19 @@ use wordcraft_doc::{Block, Document, SectionProps};
 
 pub use craft_markdown::{Refs, escape, parse, parse_inlines};
 
-fn shared_section(page: &SectionProps) -> craft_wordmodel::SectionProps {
-    let mut d = Document::new();
-    d.last_section = page.clone();
-    wordcraft_docx::to_shared_model(&d).map(|s| s.last_section).unwrap_or_default()
+use crate::{from_shared, shared_section, to_shared};
+
+pub fn import(text: &str) -> Result<Document, String> {
+    from_shared(craft_markdown::import(text))
 }
 
-pub fn import(text: &str) -> Document {
-    wordcraft_docx::from_shared_model(craft_markdown::import(text)).unwrap_or_default()
-}
-
-pub fn import_on(text: &str, page: &SectionProps) -> Document {
-    wordcraft_docx::from_shared_model(craft_markdown::import_on(text, &shared_section(page))).unwrap_or_default()
+pub fn import_on(text: &str, page: &SectionProps) -> Result<Document, String> {
+    from_shared(craft_markdown::import_on(text, &shared_section(page)?))
 }
 
 /// [`import_on`] returning the document and the 0-based starting line of each top-level block.
-pub fn import_on_with_lines(text: &str, page: &SectionProps) -> (Document, Vec<usize>) {
-    let doc = import_on(text, page);
+pub fn import_on_with_lines(text: &str, page: &SectionProps) -> Result<(Document, Vec<usize>), String> {
+    let doc = import_on(text, page)?;
     let src_lines: Vec<&str> = text.strip_prefix('\u{FEFF}').unwrap_or(text).lines().collect();
     let mut out = Vec::with_capacity(doc.body.len());
     let mut cursor = 0usize;
@@ -57,12 +53,9 @@ pub fn import_on_with_lines(text: &str, page: &SectionProps) -> (Document, Vec<u
         }
         out.push(found.min(src_lines.len()));
     }
-    (doc, out)
+    Ok((doc, out))
 }
 
-pub fn export(doc: &Document) -> String {
-    match wordcraft_docx::to_shared_model(doc) {
-        Ok(shared) => craft_markdown::export(&shared),
-        Err(_) => String::new(),
-    }
+pub fn export(doc: &Document) -> Result<String, String> {
+    Ok(craft_markdown::export(&to_shared(doc)?))
 }
