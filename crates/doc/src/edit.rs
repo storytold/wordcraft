@@ -278,6 +278,17 @@ impl BoxBudget {
         }
     }
 
+    fn merge_pending(&mut self, pending: crate::document::PendingBoxAlloc) {
+        self.alloc_failed = self.alloc_failed.saturating_add(pending.failed);
+        if self.alloc_error.is_none() {
+            self.alloc_error = pending.error;
+        }
+    }
+
+    fn into_pending(self) -> crate::document::PendingBoxAlloc {
+        crate::document::PendingBoxAlloc { failed: self.alloc_failed, error: self.alloc_error }
+    }
+
     fn warn_alloc_failed(&self) {
         if self.alloc_failed > 0 {
             let reason = self.alloc_error.as_deref().unwrap_or("no free part id");
@@ -1229,12 +1240,27 @@ impl Document {
     /// `w:matchSrc`): a style whose id we already have comes along under a new id, and its
     /// document defaults go into its base styles, which its unstyled paragraphs then use.
     pub fn adopt_with(&mut self, src: Document, keep_styles: bool) -> Fragment {
-        self.adopt_in(src, keep_styles, &mut 0)
+        self.adopt_with_allocator(src, keep_styles, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    fn adopt_with_allocator<F>(&mut self, src: Document, keep_styles: bool, add_part: &mut F) -> Fragment
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
+        let mut budget = BoxBudget::new();
+        let frag = self.adopt_in_with(src, keep_styles, &mut 0, &mut budget, add_part);
+        // Carry note/comment allocation failures into the matching insert_fragment / adopt_fragment
+        // so one cross-document paste emits a single summary warning (#9918).
+        self.pending_box_alloc.merge(budget.into_pending());
+        frag
     }
 
     /// [`Self::adopt_with`], its permission range ids from at least `perms` on (and past ours);
     /// `perms` moves past them.
-    fn adopt_in(&mut self, mut src: Document, keep_styles: bool, perms: &mut u32) -> Fragment {
+    fn adopt_in_with<F>(&mut self, mut src: Document, keep_styles: bool, perms: &mut u32, budget: &mut BoxBudget, add_part: &mut F) -> Fragment
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let mut renamed = BTreeMap::new();
         let mut default_style = None;
         if keep_styles {
@@ -1364,17 +1390,15 @@ impl Document {
             part.blocks.iter_mut().for_each(|b| link.block(Arc::make_mut(b)));
         }
         // A note's or comment's text boxes get stories here now; the body's go with the fragment.
-        let mut budget = BoxBudget::new();
         for (old, new) in &notes {
             let Some(part) = src.parts.get(old) else { continue };
             let mut blocks: Vec<Block> = part.blocks.iter().map(|b| (**b).clone()).collect();
             blocks.iter_mut().for_each(|b| link.block(b));
-            self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+            self.adopt_text_boxes_with(&mut blocks, &parts, 0, budget, add_part);
             if let Some(p) = self.parts.get_mut(new) {
                 p.blocks = blocks.into_iter().map(Arc::new).collect();
             }
         }
-        budget.warn_alloc_failed();
         for (id, c) in &src.comments {
             if let (Some(new), Some(part)) = (comments.get(id), notes.get(&c.part)) {
                 let parent = c.parent.and_then(|p| comments.get(&p).copied());
@@ -1392,9 +1416,17 @@ impl Document {
     /// id the reader hasn't given out (ranges it holds aren't in this document yet); it moves past
     /// the adopted ones.
     pub fn adopt_blocks(&mut self, src: Document, keep_styles: bool, perms: &mut u32) -> Vec<Block> {
-        let Fragment { mut blocks, parts, .. } = self.adopt_in(src, keep_styles, perms);
+        self.adopt_blocks_with(src, keep_styles, perms, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    fn adopt_blocks_with<F>(&mut self, src: Document, keep_styles: bool, perms: &mut u32, add_part: &mut F) -> Vec<Block>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let mut budget = BoxBudget::new();
-        self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+        budget.merge_pending(std::mem::take(&mut self.pending_box_alloc));
+        let Fragment { mut blocks, parts, .. } = self.adopt_in_with(src, keep_styles, perms, &mut budget, add_part);
+        self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
         budget.warn_alloc_failed();
         blocks
     }
@@ -1603,6 +1635,7 @@ impl Document {
     /// Give every text box in `blocks` a new story of its own, copied from `parts` (or, for a
     /// fragment without them, from this document's text box of that id). A box whose story can't
     /// be found keeps no story rather than showing an unrelated one.
+    #[cfg(test)]
     fn adopt_text_boxes(&mut self, blocks: &mut [Block], parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget) {
         self.adopt_text_boxes_with(blocks, parts, depth, budget, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks));
     }
@@ -1724,6 +1757,13 @@ impl Document {
     /// fragment's parts (as a paste does), to place them in this document; a box the fragment
     /// has no story for keeps none.
     pub fn adopt_fragment(&mut self, frag: &Fragment) -> Vec<Block> {
+        self.adopt_fragment_with(frag, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    fn adopt_fragment_with<F>(&mut self, frag: &Fragment, add_part: &mut F) -> Vec<Block>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let media_remap = self.adopt_media(&frag.media);
         let mut blocks = frag.blocks.clone();
         let mut remapped_parts;
@@ -1735,7 +1775,8 @@ impl Document {
             &remapped_parts
         };
         let mut budget = BoxBudget { local: false, ..BoxBudget::new() };
-        self.adopt_text_boxes(&mut blocks, parts, 0, &mut budget);
+        budget.merge_pending(std::mem::take(&mut self.pending_box_alloc));
+        self.adopt_text_boxes_with(&mut blocks, parts, 0, &mut budget, add_part);
         if budget.skipped > 0 {
             log::warn!(
                 "{} text boxes are left empty; their stories are past what one copy brings ({MAX_PASTED_BOXES} stories, {MAX_PASTED_BOX_BYTES} bytes)",
@@ -1748,6 +1789,13 @@ impl Document {
 
     /// Insert a fragment at `pos`; returns the position after the pasted content.
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
+        self.insert_fragment_with(pos, frag, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    fn insert_fragment_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let media_remap = self.adopt_media(&frag.media);
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
@@ -1756,6 +1804,9 @@ impl Document {
             fit_tables(b, room, &mut blocks);
         }
         if blocks.is_empty() {
+            let mut budget = BoxBudget::new();
+            budget.merge_pending(std::mem::take(&mut self.pending_box_alloc));
+            budget.warn_alloc_failed();
             return Ok(pos.clone());
         }
         let Some(dest_para) = self.para_at(pos) else {
@@ -1768,7 +1819,8 @@ impl Document {
         remap_media_in(&mut blocks, &mut parts, &media_remap);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
         let mut budget = BoxBudget::new();
-        self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+        budget.merge_pending(std::mem::take(&mut self.pending_box_alloc));
+        self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
             log::warn!(

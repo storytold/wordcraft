@@ -613,6 +613,63 @@ fn part_allocation_failure_warns_once_per_paste_with_adopt_text_box_label() {
 }
 
 #[test]
+fn cross_document_paste_combines_note_and_body_alloc_warnings_into_one() {
+    let make_src = || {
+        let mut src = Document::new();
+        let tb1 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("note box", CharProps::default()))]);
+        let tb2 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("body box 1", CharProps::default()))]);
+        let tb3 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("body box 2", CharProps::default()))]);
+        let mut note_para = Paragraph::with_text("fn", CharProps::default());
+        note_para.insert_object(2, box_shape(Some(tb1)), &CharProps::default()).unwrap();
+        let fn_id = src.add_part(PartKind::Footnote, vec![para_block(note_para)]);
+        let mut body_para = Paragraph::with_text("hi", CharProps::default());
+        body_para
+            .insert_object(
+                2,
+                InlineObject::NoteRef { kind: crate::para::NoteKind::Footnote, id: fn_id, custom: String::new() },
+                &CharProps::default(),
+            )
+            .unwrap();
+        body_para.insert_object(0, box_shape(Some(tb2)), &CharProps::default()).unwrap();
+        body_para.insert_object(0, box_shape(Some(tb3)), &CharProps::default()).unwrap();
+        src.body = vec![para_block(body_para)];
+        src
+    };
+
+    // adopt_blocks: note + body failures combine into one summary warning.
+    let mut d = doc(&["x"]);
+    let mut perms = 1;
+    let (_, warned) = crate::test_log::warnings(|| {
+        d.adopt_blocks_with(make_src(), false, &mut perms, &mut |_, _| Err(DocError::Invalid("no free part id".into())))
+    });
+    assert_eq!(warned.len(), 1, "adopt_blocks must log once across notes and body: {warned:?}");
+    assert!(warned[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{warned:?}");
+
+    // adopt_with + insert_fragment: zero warnings during adopt_with, one combined warning on insert_fragment.
+    let mut d = doc(&["x"]);
+    let (frag, during_adopt) =
+        crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert!(during_adopt.is_empty(), "adopt_with must defer note alloc warnings to paste: {during_adopt:?}");
+    let (_, during_insert) = crate::test_log::warnings(|| {
+        d.insert_fragment_with(&Pos::body(0, 1), &frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))).unwrap()
+    });
+    assert_eq!(during_insert.len(), 1, "insert_fragment must log one combined warning: {during_insert:?}");
+    assert!(during_insert[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{during_insert:?}");
+
+    // adopt_with + adopt_fragment: one combined warning, and pending count is drained.
+    let mut d = doc(&["x"]);
+    let (frag, during_adopt) =
+        crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert!(during_adopt.is_empty(), "{during_adopt:?}");
+    let (_, during_frag) = crate::test_log::warnings(|| d.adopt_fragment_with(&frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert_eq!(during_frag.len(), 1, "adopt_fragment must log one combined warning: {during_frag:?}");
+    assert!(during_frag[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{during_frag:?}");
+    // A subsequent paste with no failures must not re-log the drained note failures.
+    let (_, after) = crate::test_log::warnings(|| d.adopt_fragment(&Fragment::from_text("ok")));
+    assert!(after.is_empty(), "{after:?}");
+}
+
+#[test]
 fn many_boxes_sharing_one_story_paste_with_their_text() {
     // Review of #3874: a document converted from PDF has thousands of boxes showing story
     // data they share. 64 boxes x a 1 MiB block is 64 MiB counted per box (over the 32 MiB
