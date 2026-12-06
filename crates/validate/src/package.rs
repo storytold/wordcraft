@@ -68,6 +68,8 @@ pub(crate) const XML_CONTENT_TYPE: &str = "application/xml";
 pub(crate) const CUSTOM_XML_PROPS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
 /// The custom document-properties part's content type (docProps/custom.xml).
 pub(crate) const CUSTOM_PROPERTIES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+/// The OPC package-level core-properties relationship type (ECMA-376 Part 2 §11.1).
+pub(crate) const CORE_PROPERTIES_REL_TYPE: &str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
 
 /// One zip entry, held once for every check.
 pub(crate) struct Entry {
@@ -653,27 +655,28 @@ pub(crate) fn is_text_part(name: &str) -> bool {
 
 /// Relationship kinds whose target is an XML part, for the single XML-part classification (J4).
 fn is_xml_relationship_kind(kind: &str) -> bool {
-    relationship_kind(kind).is_some_and(|kind| {
-        matches!(
-            kind,
-            "officeDocument"
-                | "styles"
-                | "numbering"
-                | "settings"
-                | "comments"
-                | "commentsExtended"
-                | "commentsIds"
-                | "footnotes"
-                | "endnotes"
-                | "header"
-                | "footer"
-                | "glossaryDocument"
-                | "theme"
-                | "fontTable"
-                | "customXml"
-                | "customXmlProps"
-        )
-    })
+    is_core_properties_relationship(kind)
+        || relationship_kind(kind).is_some_and(|kind| {
+            matches!(
+                kind,
+                "officeDocument"
+                    | "styles"
+                    | "numbering"
+                    | "settings"
+                    | "comments"
+                    | "commentsExtended"
+                    | "commentsIds"
+                    | "footnotes"
+                    | "endnotes"
+                    | "header"
+                    | "footer"
+                    | "glossaryDocument"
+                    | "theme"
+                    | "fontTable"
+                    | "customXml"
+                    | "customXmlProps"
+            )
+        })
 }
 
 /// The single classification of XML parts (J4), used by loading, decoding and `check_xml`: a part
@@ -1720,6 +1723,51 @@ fn is_office_document_relationship(kind: &str) -> bool {
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
             | "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument"
     )
+}
+
+/// Whether `kind` is the official OPC package-level core-properties relationship type.
+pub(crate) fn is_core_properties_relationship(kind: &str) -> bool {
+    kind == CORE_PROPERTIES_REL_TYPE
+}
+
+/// Select the package's core-properties part strictly through the package-level
+/// `core-properties` relationship in `_rels/.rels` (never by content type).
+pub(crate) fn core_properties_entry(pkg: &Package) -> Resolution<&Entry> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*2,field.incomplete*1,field.rels*2,lookup.content_unavailable*1,lookup.entry_by_name*1";
+        scope: "package-level core-properties relationship selection from _rels/.rels only";
+        loss: "duplicate or unreadable _rels/.rels; incomplete package relationships; competing targets; duplicated or unexamined archive entries";
+        fallback: "Ambiguous on competing targets; Unknown on duplicate, unavailable, or incomplete _rels/.rels or target entry; Absent when no internal core-properties relationship or target is absent after complete discovery";
+        package_loss: "independent";
+    }
+
+    if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels")) {
+        return Resolution::Unknown("_rels/.rels is duplicated");
+    }
+    let package_rels = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
+    if competing_targets(package_rels, is_core_properties_relationship) {
+        return Resolution::Ambiguous("distinct core-properties targets compete");
+    }
+    let rels_unavailable = match content_unavailable(pkg, "_rels/.rels") {
+        Resolution::One(unavailable) => unavailable,
+        Resolution::Absent => false,
+        Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
+    };
+    if rels_unavailable || package_rels.is_some_and(|rp| rp.incomplete) {
+        return Resolution::Unknown("package relationships were not fully examined");
+    }
+    let Some(target) = package_rels
+        .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_core_properties_relationship(&r.kind)))
+        .and_then(|r| r.target_abs.as_deref())
+    else {
+        return Resolution::Absent;
+    };
+    let clean = target.trim_start_matches('/');
+    if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(clean)) {
+        return Resolution::Unknown("core-properties part is duplicated in the archive");
+    }
+    entry_by_name(pkg, target)
 }
 
 /// Whether an owner's relationship declarations are unavailable or only partially examined.

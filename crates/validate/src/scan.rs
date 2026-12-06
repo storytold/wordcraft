@@ -4992,6 +4992,270 @@ pub(crate) fn parse_custom_prop_names(text: &str, cap: usize, guard: &mut ParseG
 
 /// The custom-properties namespace (docProps/custom.xml).
 const NS_CUSTOM_PROPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+/// The core-properties namespace (docProps/core.xml).
+const NS_CORE_PROPS: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
+/// The Dublin Core Terms namespace (`dcterms:created`, `dcterms:modified`, `dcterms:W3CDTF`).
+const NS_DCTERMS: &str = "http://purl.org/dc/terms/";
+/// The XML Schema Instance namespace (`xsi:type`).
+const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+/// Byte cap for a single captured core-property timestamp text value.
+const CORE_TIMESTAMP_VALUE_CAP: usize = 256;
+
+/// Which `dcterms:W3CDTF`-typed timestamp element in a core-properties part was observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoreTimestampKind {
+    Created,
+    Modified,
+}
+
+impl CoreTimestampKind {
+    /// Display element name for diagnostics.
+    pub(crate) fn elem_name(self) -> &'static str {
+        match self {
+            Self::Created => "dcterms:created",
+            Self::Modified => "dcterms:modified",
+        }
+    }
+
+    /// Machine-readable path segment (`coreprops/{segment}/{reason}`).
+    pub(crate) fn path_segment(self) -> &'static str {
+        match self {
+            Self::Created => "dcterms-created",
+            Self::Modified => "dcterms-modified",
+        }
+    }
+}
+
+/// One `dcterms:created` or `dcterms:modified` element typed `dcterms:W3CDTF` extracted from a
+/// core-properties part. Raw text content is captured verbatim without trimming or normalization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CoreTimestamp {
+    pub kind: CoreTimestampKind,
+    /// Captured raw UTF-8 text content (prefix up to [`CORE_TIMESTAMP_VALUE_CAP`] bytes).
+    pub value: String,
+    /// True if the element's text content exceeded [`CORE_TIMESTAMP_VALUE_CAP`] bytes.
+    pub truncated: bool,
+    /// True if the element contained an unresolvable entity reference or nested child element,
+    /// placing it outside the measured carrier surface.
+    pub unresolved: bool,
+}
+
+/// Streaming state for [`parse_coreprops_timestamps`].
+struct CorePropsWalk {
+    depth: usize,
+    in_root: bool,
+    active: Option<CoreTimestamp>,
+    active_child_depth: usize,
+}
+
+impl CorePropsWalk {
+    fn on_start(&mut self, e: &BytesStart<'_>, res: &NamespaceResolver, guard: &mut ParseGuard, alt: &mut AltSuppress) -> Option<bool> {
+        self.depth += 1;
+        if let Some(ts) = self.active.as_mut() {
+            if !guard.enter() {
+                return Some(false);
+            }
+            ts.unresolved = true;
+            self.active_child_depth += 1;
+            return Some(true);
+        }
+        match aux_open(guard, alt, res, e, false)? {
+            AuxOpen::Stop => return Some(false),
+            AuxOpen::Skip => {}
+            AuxOpen::Process(id, attrs) => {
+                if self.depth == 1 {
+                    self.in_root = id.ns == Some(NS_CORE_PROPS.as_bytes()) && id.local == "coreProperties";
+                } else if self.depth == 2
+                    && self.in_root
+                    && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
+                {
+                    self.active = Some(CoreTimestamp { kind, value: String::new(), truncated: false, unresolved: false });
+                }
+            }
+        }
+        Some(true)
+    }
+
+    fn on_empty(
+        &mut self,
+        e: &BytesStart<'_>,
+        res: &NamespaceResolver,
+        guard: &mut ParseGuard,
+        alt: &mut AltSuppress,
+    ) -> Option<(bool, Option<CoreTimestamp>)> {
+        if let Some(ts) = self.active.as_mut() {
+            ts.unresolved = true;
+            return Some((true, None));
+        }
+        match aux_open(guard, alt, res, e, true)? {
+            AuxOpen::Stop => return Some((false, None)),
+            AuxOpen::Skip => {}
+            AuxOpen::Process(id, attrs) => {
+                if self.depth == 1
+                    && self.in_root
+                    && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
+                {
+                    return Some((true, Some(CoreTimestamp { kind, value: String::new(), truncated: false, unresolved: false })));
+                }
+            }
+        }
+        Some((true, None))
+    }
+
+    fn on_end(&mut self, local: &[u8], guard: &mut ParseGuard, alt: &mut AltSuppress) -> Option<CoreTimestamp> {
+        let finished = if self.active.is_some() {
+            if self.active_child_depth > 0 {
+                self.active_child_depth -= 1;
+                None
+            } else {
+                self.active.take()
+            }
+        } else {
+            None
+        };
+        alt.close(local);
+        guard.leave();
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 {
+            self.in_root = false;
+        }
+        finished
+    }
+}
+
+/// Extract `dcterms:created` and `dcterms:modified` elements typed `dcterms:W3CDTF` under
+/// `cp:coreProperties` (capped). Raw text is preserved verbatim without trimming.
+/// Returns `None` if the XML does not parse.
+pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut ParseGuard) -> Option<(Vec<CoreTimestamp>, bool)> {
+    observation_contract! {
+        rules: "COREPROP-TIMESTAMP";
+        collections: "parser.parse_coreprops_timestamps*1,type.Vec*5";
+        scope: "source-local bounded extraction of raw dcterms:W3CDTF element text; no trimming";
+        loss: "source unavailable or malformed; XML event/depth budget; element count cap; per-value capture cap";
+        fallback: "retain completed prefix elements on budget loss; abstain on truncated captures per Incomplete contract";
+        package_loss: "independent";
+    }
+
+    let mut reader = XmlReader::new(text);
+    let mut buf = Vec::new();
+    let mut out: Vec<CoreTimestamp> = Vec::new();
+    let mut capped = false;
+    let mut alt = AltSuppress::new();
+    let mut walk = CorePropsWalk { depth: 0, in_root: false, active: None, active_child_depth: 0 };
+
+    loop {
+        if !guard.tick() {
+            break;
+        }
+        match reader.read_event_into(&mut buf) {
+            Err(_) => return None,
+            Ok(Event::Eof) => return (walk.depth == 0).then_some((out, capped)),
+            Ok(Event::Start(e)) => {
+                if !walk.on_start(&e, reader.resolver(), guard, &mut alt)? {
+                    break;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let (keep_going, item) = walk.on_empty(&e, reader.resolver(), guard, &mut alt)?;
+                if let Some(ts) = item {
+                    push_capped_timestamp(&mut out, &mut capped, cap, ts);
+                }
+                if !keep_going {
+                    break;
+                }
+            }
+            Ok(Event::Text(e)) | Ok(Event::CData(e)) => append_core_timestamp_bytes(&mut walk.active, walk.active_child_depth, e.as_ref())?,
+            Ok(Event::GeneralRef(e)) => append_core_timestamp_ref(&mut walk.active, walk.active_child_depth, &e)?,
+            Ok(Event::End(e)) => {
+                if let Some(ts) = walk.on_end(e.name().local_name().as_ref(), guard, &mut alt) {
+                    push_capped_timestamp(&mut out, &mut capped, cap, ts);
+                }
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    Some((out, capped))
+}
+
+fn push_capped_timestamp(out: &mut Vec<CoreTimestamp>, capped: &mut bool, cap: usize, item: CoreTimestamp) {
+    if out.len() >= cap {
+        *capped = true;
+    } else {
+        out.push(item);
+    }
+}
+
+/// Append raw UTF-8 text or CDATA bytes to an active core-property timestamp element.
+fn append_core_timestamp_bytes(active: &mut Option<CoreTimestamp>, child_depth: usize, raw: &[u8]) -> Option<()> {
+    if let Some(ts) = active.as_mut()
+        && child_depth == 0
+    {
+        let chunk = std::str::from_utf8(raw).ok()?;
+        append_bounded_str(&mut ts.value, &mut ts.truncated, chunk, CORE_TIMESTAMP_VALUE_CAP);
+    }
+    Some(())
+}
+
+/// Resolve and append a character or predefined XML entity reference inside an active core-property timestamp.
+fn append_core_timestamp_ref(active: &mut Option<CoreTimestamp>, child_depth: usize, e: &quick_xml::events::BytesRef<'_>) -> Option<()> {
+    let Some(ts) = active.as_mut().filter(|_| child_depth == 0) else {
+        return Some(());
+    };
+    match e.resolve_char_ref() {
+        Ok(Some(ch)) => {
+            let mut tmp = [0u8; 4];
+            append_bounded_str(&mut ts.value, &mut ts.truncated, ch.encode_utf8(&mut tmp), CORE_TIMESTAMP_VALUE_CAP);
+        }
+        Ok(None) => match e.as_ref() {
+            b"lt" => append_bounded_str(&mut ts.value, &mut ts.truncated, "<", CORE_TIMESTAMP_VALUE_CAP),
+            b"gt" => append_bounded_str(&mut ts.value, &mut ts.truncated, ">", CORE_TIMESTAMP_VALUE_CAP),
+            b"amp" => append_bounded_str(&mut ts.value, &mut ts.truncated, "&", CORE_TIMESTAMP_VALUE_CAP),
+            b"quot" => append_bounded_str(&mut ts.value, &mut ts.truncated, "\"", CORE_TIMESTAMP_VALUE_CAP),
+            b"apos" => append_bounded_str(&mut ts.value, &mut ts.truncated, "'", CORE_TIMESTAMP_VALUE_CAP),
+            _ => ts.unresolved = true,
+        },
+        Err(_) => return None,
+    }
+    Some(())
+}
+
+/// Match `dcterms:created` or `dcterms:modified` carrying `xsi:type` resolved to `{NS_DCTERMS}W3CDTF`.
+fn core_timestamp_kind(id: &ElemId<'_>, attrs: &[Attribute<'_>], res: &NamespaceResolver) -> Option<CoreTimestampKind> {
+    if id.ns != Some(NS_DCTERMS.as_bytes()) {
+        return None;
+    }
+    let kind = match id.local.as_str() {
+        "created" => CoreTimestampKind::Created,
+        "modified" => CoreTimestampKind::Modified,
+        _ => return None,
+    };
+    let xsi_type = attr_ns(attrs, res, NS_XSI, b"type")?;
+    let qname = xsi_type.trim();
+    if qname.is_empty() {
+        return None;
+    }
+    let (ns, local) = crate::xml::resolve_element(res, QName(qname.as_bytes()));
+    if ns_matches(ns, NS_DCTERMS) && local.as_ref() == b"W3CDTF" { Some(kind) } else { None }
+}
+
+/// Append `chunk` into `dst` without exceeding `cap` bytes or splitting a UTF-8 code point.
+fn append_bounded_str(dst: &mut String, truncated: &mut bool, chunk: &str, cap: usize) {
+    if *truncated {
+        return;
+    }
+    if dst.len().saturating_add(chunk.len()) <= cap {
+        dst.push_str(chunk);
+        return;
+    }
+    *truncated = true;
+    for ch in chunk.chars() {
+        if dst.len().saturating_add(ch.len_utf8()) > cap {
+            break;
+        }
+        dst.push(ch);
+    }
+}
 
 /// Shared walker for the two name-list parts: collect the name
 /// attribute of every `elem` element in namespace `ns` — as a
