@@ -94,9 +94,9 @@ fn title_stem_omits_nul_from_each_title_source() {
     }
 }
 
-/// File › Recover draws the recovered documents' names with the interface faces: a Chinese
-/// name there was a row of boxes because nothing asked for the CJK UI font. (The Recent list
-/// has its own, `ensure_recent_fonts`.)
+/// File › Recover draws the recovered documents' names with the interface faces: painting a
+/// recovered row asks the interface font stack for a Han face so a Chinese name does not render
+/// as a row of boxes.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn non_latin_names_in_the_recover_list_get_a_face() {
