@@ -188,18 +188,16 @@ fn reflow_sect(first: &SectionProps, opts: &LayoutOptions) -> SectionProps {
     s
 }
 
-/// What a share of the page or a margin is of ([`crate::floats::share_base`]) on page `number` of
-/// section `si` of `doc` laid out with `opts`: in the continuous views, the page they lay out on.
-/// Ungrouping a share-sized group works its members' shares out from it (#9830).
-pub fn share_base_on(doc: &Document, (si, number): (usize, u32), opts: &LayoutOptions, from: wordcraft_doc::para::SizeFrom, across: bool) -> f32 {
-    let sections = doc.sections();
-    let default = SectionProps::default();
-    let first = sections.first().map_or(&default, |(_, s)| *s);
-    let mode = Mode::of(opts.view);
-    let reflowed = mode.reflow.then(|| reflow_sect(first, opts));
-    let sect = reflowed.as_ref().unwrap_or_else(|| sections.get(si).map_or(first, |(_, s)| *s));
-    let mirror = doc.settings.mirror_margins && !mode.reflow;
-    crate::floats::share_base(&crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number, mirror }, from, across)
+/// What a share of `from` is a share of, across or down, for a floating object drawn on `page` and
+/// anchored in section `si` (`None`: the page's own, as for a header's or footer's), in a layout
+/// made with `opts`: as layout sized it, on the page frame it placed that section's objects with
+/// there ([`Page::sect_frames`]: as wide as the window in the continuous views, on its side in a
+/// turned section). Ungrouping a share-sized group works its members' shares out from it (#9830).
+pub fn share_base_on(doc: &Document, page: &Page, si: Option<usize>, opts: &LayoutOptions, from: wordcraft_doc::para::SizeFrom, across: bool) -> f32 {
+    let si = si.unwrap_or(page.section);
+    let Some((_, sect)) = page.sect_frames.iter().rev().find(|(s, _)| *s <= si).or_else(|| page.sect_frames.first()) else { return 0.0 };
+    let mirror = doc.settings.mirror_margins && !Mode::of(opts.view).reflow;
+    crate::floats::share_base(&crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number: page.number, mirror }, from, across)
 }
 fn new_page_builder<'p>(
     sect: &'p SectionProps,
@@ -380,6 +378,11 @@ fn start_section_page<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLinks<
 
 /// Continuous: new column layout below the current text (its tallest column).
 fn continue_page(pb: &mut PageBuilder, sect: &SectionProps, block: usize) {
+    // Its objects are placed with its own section frame from here down.
+    let frame = (pb.sect_idx, Arc::new(sect.clone()));
+    if let Some(page) = pb.pages.last_mut() {
+        page.sect_frames.push(frame);
+    }
     pb.close_column_lines();
     pb.cols = sect.column_boxes();
     pb.col = 0;

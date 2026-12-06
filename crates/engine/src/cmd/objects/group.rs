@@ -172,24 +172,24 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
     let shared = !was_inline && (float.rel_w.is_some() || float.rel_h.is_some());
     // Where the group is drawn: its size there, and the page whose width, height or margin its
     // share is a share of.
-    let drawn = shared
-        .then(|| {
-            let lay = s.layout();
-            let hit = lay.object(&pos, s.page_hint)?;
-            let page = lay.pages.get(hit.page)?;
-            Some((hit.rect.w, hit.rect.h, page.section, page.number))
-        })
-        .flatten();
-    let (w, h) = drawn.map_or((w, h), |(dw, dh, ..)| (dw, dh));
-    let page = drawn.map(|(_, _, si, number)| (si, number));
+    let lay = shared.then(|| s.layout());
+    let drawn = lay.as_ref().and_then(|lay| {
+        let hit = lay.object(&pos, s.page_hint)?;
+        Some((hit.rect.w, hit.rect.h, lay.pages.get(hit.page)?))
+    });
+    let (w, h) = drawn.map_or((w, h), |(dw, dh, _)| (dw, dh));
     let group_share = (float.rel_w, float.rel_h);
     let float = Float { rel_w: None, rel_h: None, ..float.clone() };
-    // What the group's share is of on each axis, as the view lays the page out (the continuous
-    // views' page is as wide as the window).
+    // What the group's share is of on each axis, as layout placed it on that page: in the
+    // section its anchor is in (a header's or footer's goes with the page's), on the page that
+    // section is laid out on in the view (as wide as the window in the continuous views, on its
+    // side in a turned section).
+    let anchor_block = (pos.story == wordcraft_doc::StoryRef::Body).then(|| pos.path.0.first().copied()).flatten();
+    let si = anchor_block.and_then(|b| s.doc.sections().iter().position(|(end, _)| b as usize <= *end));
     let view = s.view_layout_options();
     let base_of = |share: Option<wordcraft_doc::para::RelSize>, across: bool| {
-        let (r, (si, number)) = (share?, page?);
-        Some(wordcraft_layout::share_base_on(&s.doc, (si, number), &view, r.from, across))
+        let (r, (_, _, page)) = (share?, drawn?);
+        Some(wordcraft_layout::share_base_on(&s.doc, page, si, &view, r.from, across))
     };
     let bases = (base_of(group_share.0, true), base_of(group_share.1, false));
     // A member drawn past the 4000 pt an object's own size stops at keeps the size it showed as a

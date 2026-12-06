@@ -329,6 +329,10 @@ pub struct Page {
     /// The top-level body tables placed on this page as floating tables (`w:tblpPr`): a click
     /// outside one doesn't land in its cells ([`DocLayout::hit`]).
     pub float_tables: Vec<Path>,
+    /// The section frames floating objects on this page were placed with, top down: its own
+    /// section's, then that of each continuous section starting on it, as laid out in the view
+    /// (reflowed in the continuous views, unturned in a turned section) ([`share_base_on`]).
+    pub sect_frames: Vec<(usize, Arc<SectionProps>)>,
 }
 
 /// The whole layout.

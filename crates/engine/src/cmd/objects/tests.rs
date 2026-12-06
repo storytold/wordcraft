@@ -2638,3 +2638,75 @@ fn an_ungrouped_member_in_web_view_keeps_its_size() {
     let want = [group_w * 60.0 / 260.0, group_w * 100.0 / 260.0];
     assert!(widths.len() == 2 && widths.iter().zip(want).all(|(w, x)| (w - x).abs() < 1.0), "{widths:?}, not {want:?}");
 }
+
+/// A session whose body is "one" then "two", the second paragraph in its own section (a
+/// continuous one with a wider left margin when `continuous`), with a rectangle and an ellipse
+/// in it grouped and selected on the page that section starts on: 260 pt wide, 90 pt tall.
+fn grouped_in_second_section(continuous: bool) -> Session {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut d = wordcraft_doc::Document::from_text("one\ntwo");
+    let first = SectionProps { margin_left: 72.0, margin_right: 72.0, ..d.last_section.clone() };
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(first));
+    if continuous {
+        d.last_section.start = SectionStart::Continuous;
+        (d.last_section.margin_left, d.last_section.margin_right) = (172.0, 72.0);
+    }
+    let mut s = Session::new(d);
+    s.sel = Selection::caret(Pos::body(1, 0));
+    // On the page the section starts on: its own when it starts a new one.
+    let page = if continuous { 0 } else { 1 };
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": page, "x": 100, "y": 300})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": page, "x": 300, "y": 350})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    s
+}
+
+/// Ungroups the selected group after giving it a width share `share`, and checks that it was
+/// drawn `group_w` wide and that its members keep the widths they were drawn at.
+fn ungroups_keeping_widths(s: &mut Session, share: wordcraft_doc::para::RelSize, group_w: f32) {
+    super::select::with_obj(s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = Some(share);
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (gpos, _) = selected(s).unwrap();
+    assert_eq!(gpos.path.0.first(), Some(&1), "the group is anchored in the second section");
+    let drawn = rect_of(s, &gpos)[2];
+    assert!((drawn - group_w).abs() < 0.5, "{drawn}, not {group_w}");
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let mut widths: Vec<f32> = all_objects(s).iter().map(|(p, _)| rect_of(s, p)[2]).collect();
+    widths.sort_by(f32::total_cmp);
+    // The group was 260 pt wide: the rectangle 100 of them, the ellipse 60.
+    let want = [drawn * 60.0 / 260.0, drawn * 100.0 / 260.0];
+    assert!(widths.len() == 2 && widths.iter().zip(want).all(|(w, x)| (w - x).abs() < 1.0), "{widths:?}, not {want:?}");
+}
+
+/// #9830 review: a group in a continuous section that starts partway down a page is sized from
+/// that section's margins, not the page's first section's, and so are its members' shares.
+#[test]
+fn an_ungrouped_member_in_a_continuous_section_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = grouped_in_second_section(true);
+    let text_w = s.doc.last_section.text_width();
+    ungroups_keeping_widths(&mut s, RelSize { from: SizeFrom::Margin, pct: 3_000_000 }, (text_w * 30.0).min(wordcraft_doc::para::MAX_SHARE_LEN));
+}
+
+/// #9830 review: in Read Mode a section whose text runs down is laid out on its page turned on
+/// its side, not on the reflowed page, and its members' shares are worked out from that page.
+#[test]
+fn an_ungrouped_member_in_a_turned_section_in_read_mode_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = grouped_in_second_section(false);
+    s.doc.last_section.text_direction = wordcraft_doc::props::TextDirection::Down;
+    s.touch();
+    s.view.read_mode = true;
+    s.view.read_width = 500.0;
+    let page_h = s.doc.last_section.page_h;
+    ungroups_keeping_widths(&mut s, RelSize { from: SizeFrom::Page, pct: 2_000_000 }, (page_h * 20.0).min(wordcraft_doc::para::MAX_SHARE_LEN));
+}
