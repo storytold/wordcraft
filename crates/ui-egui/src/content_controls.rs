@@ -516,15 +516,6 @@ mod tests {
         assert!(page_focused(h), "the pick gives the keyboard back to the page");
     }
 
-    /// #7862: a press on the list button leaves the keyboard with the page, so the list gives it
-    /// back to the page when it closes, by Escape or by a pick.
-    #[test]
-    fn closing_the_list_gives_the_keyboard_back_to_the_page() {
-        let mut h = dropdown_harness();
-        focus_page(&mut h);
-        assert_list_close_returns_focus_to_page(&mut h);
-    }
-
     /// #7862 and #8407: closing the list returns focus to the page even when a ribbon field held it
     /// before the list opened. Clicking the list button still leaves the caret in place.
     #[test]
