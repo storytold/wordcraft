@@ -144,6 +144,10 @@ pub struct Document {
     /// saved, ignored by `==`, kept by copies).
     #[serde(skip)]
     pub embedded_fonts: EmbeddedFontsOwner,
+    /// Text-box part allocation failures from note/comment adoption carried into the matching
+    /// fragment paste so one cross-document paste logs once (#9918); never saved, ignored by `==`.
+    #[serde(skip)]
+    pub(crate) pending_box_alloc: document::PendingBoxAlloc,
     /// Markup kept from the file it was opened from, for writing back what isn't edited (see
     /// [`kept`]); never saved, ignored by `==`.
     #[serde(skip)]

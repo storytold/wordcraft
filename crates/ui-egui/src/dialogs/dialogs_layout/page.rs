@@ -48,25 +48,39 @@ pub struct SizeForm {
     /// The user's length unit, which only the app knows; read with the form.
     #[serde(skip)]
     lengths: Option<LengthUnits>,
+    /// Sides changed in this dialog, so OK sends only edited sides and leaves unchanged shares alone (#9845).
+    #[serde(skip)]
+    dirty_w: bool,
+    #[serde(skip)]
+    dirty_h: bool,
 }
 
-/// An object's picture, crop and size, bit for bit: what [`SizeForm::follow`] compares.
+/// An object's picture, crop and shown size, bit for bit: what [`SizeForm::follow`] compares.
 type Seen = (String, [u32; 4], [u32; 2]);
 
-fn seen(o: &wordcraft_doc::para::InlineObject) -> Seen {
-    let (w, h) = o.frame().map_or((0.0, 0.0), |(w, h, _)| (w, h));
+fn seen(o: &wordcraft_doc::para::InlineObject, (w, h): (f32, f32)) -> Seen {
     match o {
         wordcraft_doc::para::InlineObject::Image { media, crop, .. } => (media.clone(), crop.map(f32::to_bits), [w.to_bits(), h.to_bits()]),
         _ => (String::new(), [0; 4], [w.to_bits(), h.to_bits()]),
     }
 }
 
+/// The object's shown size: its drawn layout rect when a relative page/margin share applies, else its own frame size.
+fn shown_size(app: &mut WordApp, at: &wordcraft_doc::Pos, o: &wordcraft_doc::para::InlineObject) -> Option<(f32, f32)> {
+    let (w, h, float) = o.frame()?;
+    if float.rel_w.is_some() || float.rel_h.is_some() {
+        Some(app.session.layout().object(at, app.session.page_hint).map_or((w, h), |r| (r.rect.w, r.rect.h)))
+    } else {
+        Some((w, h))
+    }
+}
+
 impl SizeForm {
     /// The selected picture's or shape's size; None when nothing that has one is selected.
-    pub fn read(app: &WordApp) -> Option<SizeForm> {
+    pub fn read(app: &mut WordApp) -> Option<SizeForm> {
         use wordcraft_doc::para::InlineObject;
         let (at, o) = wordcraft_engine::cmd::objects::selected(&app.session)?;
-        let (w, h, _) = o.frame()?;
+        let (w, h) = shown_size(app, &at, &o)?;
         let full = match &o {
             InlineObject::Image { media, .. } => wordcraft_engine::cmd::objects::original_size(&app.session, media),
             _ => None,
@@ -82,8 +96,10 @@ impl SizeForm {
             original,
             uncropped: full.map(|f| (f.w, f.h)),
             pixels: full.and_then(|f| f.pixels),
-            seen: seen(&o),
+            seen: seen(&o, (w, h)),
             lengths: Some(crate::options::lengths(app.session.units())),
+            dirty_w: false,
+            dirty_h: false,
         })
     }
 
@@ -91,10 +107,12 @@ impl SizeForm {
     /// and the ribbon or the handles may crop, change or resize this one. The form then starts over
     /// on what is selected, or there is nothing to size (false: close the dialog). OK and Reset
     /// never work from numbers read from another object or an older state of this one.
-    pub fn follow(&mut self, app: &WordApp) -> bool {
+    pub fn follow(&mut self, app: &mut WordApp) -> bool {
         match wordcraft_engine::cmd::objects::selected(&app.session) {
-            Some((at, o)) if at == self.at && seen(&o) == self.seen => true,
-            Some(_) => SizeForm::read(app).map(|f| *self = f).is_some(),
+            Some((at, o)) => match shown_size(app, &at, &o) {
+                Some(drawn) if at == self.at && seen(&o, drawn) == self.seen => true,
+                _ => SizeForm::read(app).map(|f| *self = f).is_some(),
+            },
             None => false,
         }
     }
@@ -118,8 +136,11 @@ impl SizeForm {
     pub fn set_width(&mut self, w: f32) {
         if self.lock && self.width > 0.0 {
             (self.width, self.height) = fit_size(w, self.height * w / self.width, true);
+            self.dirty_w = true;
+            self.dirty_h = true;
         } else {
             self.width = fit_size(w, self.height, false).0;
+            self.dirty_w = true;
         }
     }
 
@@ -127,8 +148,11 @@ impl SizeForm {
     pub fn set_height(&mut self, h: f32) {
         if self.lock && self.height > 0.0 {
             (self.width, self.height) = fit_size(self.width * h / self.height, h, true);
+            self.dirty_w = true;
+            self.dirty_h = true;
         } else {
             self.height = fit_size(self.width, h, false).1;
+            self.dirty_h = true;
         }
     }
 
@@ -147,12 +171,22 @@ impl SizeForm {
     pub fn reset(&mut self) {
         if let Some((w, h)) = self.original {
             (self.width, self.height) = fit_size(w, h, true);
+            self.dirty_w = true;
+            self.dirty_h = true;
         }
     }
 
-    /// `picture.size` parameters: both sides, as set here.
+    /// `picture.size` parameters: only the sides changed here.
     pub fn params(&self) -> Value {
-        json!({"width": self.width, "height": self.height, "lockAspect": false})
+        let mut map = serde_json::Map::new();
+        if self.dirty_w {
+            map.insert("width".into(), json!(self.width));
+        }
+        if self.dirty_h {
+            map.insert("height".into(), json!(self.height));
+        }
+        map.insert("lockAspect".into(), json!(false));
+        Value::Object(map)
     }
 }
 
@@ -208,13 +242,16 @@ impl WordForm for SizeForm {
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
+        if !self.dirty_w && !self.dirty_h {
+            return Vec::new();
+        }
         vec![("picture.size".to_string(), self.params())]
     }
 }
 
 /// Runs `follow` on the form of the open dialog `id`, writing it back only when it changed, so what the user is
 /// typing survives a pass that follows nothing. False when the dialog has no form or `follow` says to close.
-fn follow_form<F: WordForm>(app: &mut WordApp, id: DialogId, follow: impl FnOnce(&mut F, &WordApp) -> bool) -> bool {
+fn follow_form<F: WordForm>(app: &mut WordApp, id: DialogId, follow: impl FnOnce(&mut F, &mut WordApp) -> bool) -> bool {
     let Some(mut form) = app.dialog_host.get_by_id::<FormHost<F>>(id).map(|h| h.form().clone()) else {
         return false;
     };

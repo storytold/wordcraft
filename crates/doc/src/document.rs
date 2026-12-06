@@ -61,6 +61,35 @@ impl std::fmt::Debug for MediaIndex {
     }
 }
 
+/// Failed text-box part allocations recorded while adopting notes/comments, waiting to be merged
+/// into the body adoption summary of the same paste (#9918).
+#[derive(Clone, Default)]
+pub(crate) struct PendingBoxAlloc {
+    pub(crate) failed: usize,
+    pub(crate) error: Option<String>,
+}
+
+impl PendingBoxAlloc {
+    pub(crate) fn merge(&mut self, other: PendingBoxAlloc) {
+        self.failed = self.failed.saturating_add(other.failed);
+        if self.error.is_none() {
+            self.error = other.error;
+        }
+    }
+}
+
+impl PartialEq for PendingBoxAlloc {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for PendingBoxAlloc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingBoxAlloc")
+    }
+}
+
 impl Default for Document {
     fn default() -> Self {
         Document::new()
@@ -89,6 +118,7 @@ impl Document {
             glossary: Vec::new(),
             media_index: MediaIndex::default(),
             embedded_fonts: EmbeddedFontsOwner::default(),
+            pending_box_alloc: PendingBoxAlloc::default(),
             kept: Default::default(),
             missing_pictures: Default::default(),
             fit_state: None,
@@ -169,6 +199,7 @@ impl Document {
             glossary,
             media_index: _,
             embedded_fonts: _,
+            pending_box_alloc: _,
             kept: _,
             missing_pictures: _,
             fit_state: _,
@@ -192,6 +223,7 @@ impl Document {
             glossary: other_glossary,
             media_index: _,
             embedded_fonts: _,
+            pending_box_alloc: _,
             kept: _,
             missing_pictures: _,
             fit_state: _,

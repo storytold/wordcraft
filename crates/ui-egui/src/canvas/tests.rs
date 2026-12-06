@@ -3222,28 +3222,37 @@ fn non_animating_caret_does_not_request_fade_frames_on_blink() {
     let blink = Duration::from_millis(530);
     let fade_frame = Duration::from_millis(16);
     let next_frame = |h: &H| h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |viewport| viewport.repaint_delay);
+    let settle = |h: &mut H| {
+        for _ in 0..8 {
+            h.app_frame();
+            if next_frame(h) > Duration::ZERO {
+                break;
+            }
+        }
+    };
     let delay_during_blink_fade = |h: &mut H| {
         h.state_mut().canvas.glide.restart(craft::platform::clock::monotonic_ms() - 535.0);
         h.app_frame();
         next_frame(h)
     };
 
+    settle(&mut h);
     let delay = delay_during_blink_fade(&mut h);
     assert!(delay <= fade_frame, "with animations on, a blink fade asks for 16 ms frames: {delay:?}");
 
     h.state_mut().set_software_drawing(true);
-    h.app_frame();
+    settle(&mut h);
     let delay = delay_during_blink_fade(&mut h);
     assert!(delay > fade_frame && delay <= blink, "software drawing under System skips 16 ms fade frames and waits for the 530 ms blink: {delay:?}");
 
     h.state_mut().ui.animations = crate::theme::Animations::On;
-    h.app_frame();
+    settle(&mut h);
     let delay = delay_during_blink_fade(&mut h);
     assert!(delay <= fade_frame, "explicit Animations::On still fades in software: {delay:?}");
 
     h.state_mut().set_software_drawing(false);
     h.state_mut().ui.caret_animation = false;
-    h.app_frame();
+    settle(&mut h);
     let delay = delay_during_blink_fade(&mut h);
     assert!(delay > fade_frame && delay <= blink, "caret_animation off skips 16 ms fade frames and waits for the 530 ms blink: {delay:?}");
 }
