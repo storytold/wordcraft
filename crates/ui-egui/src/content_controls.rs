@@ -595,10 +595,18 @@ mod tests {
         assert!(popup_open(h.state()), "the calendar is open");
         assert_eq!(h.state().session.doc.plain_text(story), "2000-01-15tail text", "the date starts at the fixture value");
         let today_button = h.get_by_label("Today").rect().center();
-        let (year, month, day) = today();
+        let text_for_today = || {
+            let (year, month, day) = today();
+            format!("{year:04}-{month:02}-{day:02}tail text")
+        };
+        // The button uses the date of its click frame, which can cross local midnight.
+        let before_click = text_for_today();
         click_at(&mut h, today_button);
+        let after_click = text_for_today();
         assert!(!popup_open(h.state()), "picking Today closes the calendar");
-        assert_eq!(h.state().session.doc.plain_text(story), format!("{year:04}-{month:02}-{day:02}tail text"), "the pick changes the date");
+        let text = h.state().session.doc.plain_text(story);
+        assert_ne!(text, "2000-01-15tail text", "the pick changes the date");
+        assert!(text == before_click || text == after_click, "Today picked {text:?}; expected {before_click:?} or {after_click:?}");
         end_key_reaches_page(&mut h);
     }
 
