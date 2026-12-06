@@ -297,8 +297,11 @@ impl<'ast> Visit<'ast> for Audit {
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
         // Attribute macros/cfg_attr may replace bodies and are outside this grammar.
         let name = tokens(attr.path());
-        if !matches!(name.as_str(), "doc" | "derive" | "default" | "allow" | "deny" | "forbid" | "cfg" | "inline" | "cold") {
+        if !matches!(name.as_str(), "doc" | "derive" | "default" | "allow" | "deny" | "forbid" | "cfg" | "inline" | "cold" | "must_use") {
             self.fail(bad("attribute", attr));
+        }
+        if name == "must_use" && !matches!(attr.meta, Meta::Path(_)) {
+            self.fail(bad("must_use attribute", attr));
         }
         if name == "inline" {
             let valid = match &attr.meta {

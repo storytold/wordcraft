@@ -694,6 +694,15 @@ impl Acc {
 
     /// Whether `message` is already present in recorded coverage notes.
     pub(crate) fn has_coverage_note(&self, message: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.coverage*1";
+            scope: "coverage note deduplication inside CheckCtx::issue_withheld";
+            loss: "coverage note cap";
+            fallback: "retains bounded coverage notes";
+            package_loss: "independent";
+        }
+
         self.coverage.iter().any(|note| note == message)
     }
 
@@ -1104,11 +1113,8 @@ fn check_doctypes(ctx: &mut CheckCtx<'_, '_>, opc: OpcScope) -> CheckResult {
             let is_measured_adverse = match (form, rels_owner.as_deref()) {
                 (Other, _) => false,
                 (_, _) if name.eq_ignore_ascii_case("_rels/.rels") => true,
-                (_, Some(owner)) if ctx.has_unique_rels_owner(owner) => {
-                    let content_type = match ctx.lookup_part_legacy(owner) {
-                        Resolution::One(owner_part) => ct.lookup_part(owner_part),
-                        Resolution::Absent | Resolution::Unknown(_) | Resolution::Ambiguous(_) => ct.lookup_target_legacy(owner),
-                    };
+                (_, Some(owner)) if ctx.rels_owner_unique(owner) => {
+                    let content_type = ct.lookup_target_legacy(owner);
                     (form != InternalAttlist && is_main_document(owner, content_type))
                         || content_type == Some(package::CHART_CONTENT_TYPE)
                         || custom_xml_targets.get_or_insert_with(|| relationship_targets(ctx, "customXml")).contains(owner)
@@ -1229,7 +1235,7 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
 fn check_content_types(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> CheckResult {
     observation_contract! {
         rules: "CT-DUP-DEFAULT,CT-DUP-MAIN,CT-DUP-OVERRIDE,CT-MAIN-TYPE,CT-UNDECLARED";
-        collections: "access.missing*1";
+        collections: "access.missing*1,field.content_types*1,field.dup_defaults*1,field.dup_overrides*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1315,7 +1321,7 @@ fn complete_internal_targets(ctx: &CheckCtx<'_, '_>) -> Option<CompleteSet<Strin
         package_loss: "independent";
     }
 
-    if !ctx.ownership_discovery_complete() || ctx.has_collapsed_names() || ctx.all_rels_legacy().iter().any(|rp| !rp.inventory_complete) {
+    if !ctx.all_ownership_discovery_complete() || ctx.has_collapsed_names() || ctx.all_rels_legacy().iter().any(|rp| !rp.inventory_complete) {
         return None;
     }
     let targets = ctx.all_rels_legacy().iter().flat_map(|rp| &rp.rels).filter_map(|rel| rel.target_abs.as_deref().map(str::to_ascii_lowercase));
@@ -1334,7 +1340,7 @@ fn is_main_typed_part(ct: ContentTypesView<'_>, part: PartRef<'_>) -> bool {
 fn check_dup_main(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) {
     observation_contract! {
         rules: "CT-DUP-MAIN";
-        collections: "access.missing*1,type.Vec*1";
+        collections: "access.missing*1,field.content_types*1,type.Vec*1";
         scope: "main-typed OPC parts; inert classification requires a selected ordinary main and complete internal target discovery";
         loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
         fallback: "retain proven cardinality findings when inertness cannot be established";
@@ -1603,7 +1609,7 @@ fn report_decode_error(story: StoryPartView<'_>, err: &DecodeError, sink: &mut F
 fn check_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.content_types*1,field.dml_coordinate_warnings*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2045,7 +2051,7 @@ fn retain_native_ink_refs(all_rels: &[RelsPart], ct: ContentTypesView<'_>, owner
 fn check_note_pr(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
     observation_contract! {
         rules: "NOTE-PR-DANGLING,NOTE-PR-LISTING";
-        collections: "field.endnote_defs*1,field.footnote_defs*1,field.note_listings*1,field.special_notes*1";
+        collections: "field.content_types*1,field.endnote_defs*1,field.footnote_defs*1,field.note_listings*1,field.special_notes*1";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -2068,7 +2074,7 @@ fn check_note_pr(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &Xml
             ctx.supporting_part(owner.root(), "footnotes", package::FOOTNOTES_CONTENT_TYPE),
             ctx.supporting_part(owner.root(), "endnotes", package::ENDNOTES_CONTENT_TYPE),
         ];
-        let discovered = !ctx.discovery_unavailable(owner.root());
+        let discovered = !ctx.owner_discovery_unavailable(owner.root());
         let complete =
             |source: Option<PartRef<'_>>| source.is_none_or(|part| xml_source_complete(ctx, xml, part) && xml.notes_complete(ctx.part_name(part)));
         let (forward_ok, reverse_ok) = if owner.root().is_some() {
@@ -2256,7 +2262,7 @@ fn check_content_part_types_ctx(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalS
 fn check_content_part_types(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, content_parts: &[(String, Vec<RelId>)]) -> CheckResult {
     observation_contract! {
         rules: "CONTENTPART-TYPE";
-        collections: "type.HashSet*2,type.Vec*1";
+        collections: "field.content_types*1,type.HashSet*2,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2346,7 +2352,7 @@ fn story_roles(ctx: &CheckCtx<'_, '_>, ct: ContentTypesView<'_>) -> HashMap<Stri
 
 /// Do not silently skip candidate stories when their relationship paths may be unread.
 fn report_unknown_story_reachability(ctx: &mut CheckCtx<'_, '_>, ct: ContentTypesView<'_>) {
-    if ctx.ownership_discovery_complete() {
+    if ctx.all_ownership_discovery_complete() {
         return;
     }
     for part in ctx.file_parts() {
@@ -2508,7 +2514,7 @@ fn check_part_refs(ctx: &mut CheckCtx<'_, '_>, xml: &XmlScan) -> JoinCompletion 
 fn check_typed_image_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, refs: &[(String, Vec<RefFact>)]) -> CheckResult {
     observation_contract! {
         rules: "REL-TYPED";
-        collections: "type.HashSet*2,type.Vec*1";
+        collections: "field.content_types*1,type.HashSet*2,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2591,7 +2597,7 @@ fn part_rel_ids_from(rels: Option<&RelsPart>) -> HashSet<RelId> {
 fn check_typed_targets(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> CheckResult {
     observation_contract! {
         rules: "REL-TYPED";
-        collections: "field.rels*1";
+        collections: "field.content_types*1,field.rels*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2736,7 +2742,7 @@ fn content_consumption(ctx: &CheckCtx<'_, '_>, ct_view: ContentTypesView<'_>, xm
 fn check_typed_content(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) {
     observation_contract! {
         rules: "CT-MISMATCH";
-        collections: "access.into_complete_set*1,access.missing*1,field.rels*1,type.HashSet*2,type.Observed*1";
+        collections: "access.into_complete_set*1,access.missing*1,field.content_types*1,field.rels*1,type.HashSet*2,type.Observed*1";
         scope: "per owning XML part consumption; first-bound contentPart relationship only; skipped text/xml and native InkML exemptions separate";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "suppress customXml pairing when consumption unavailable; keep other relationships and independent contentPart presence/type findings";
@@ -3074,7 +3080,7 @@ fn check_owned_ids(
 ) -> JoinCompletion {
     observation_contract! {
         rules: "ID-COMMENT-REF,REF-NOTE";
-        collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
+        collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.content_types*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -3107,7 +3113,7 @@ fn check_owned_ids(
         let observed = match source {
             Ok(Some(part_ref)) => {
                 let name = ctx.part_name(part_ref);
-                if ctx.is_collapsed(name) || ctx.discovery_unavailable(owner.root()) {
+                if ctx.is_collapsed(name) || ctx.owner_discovery_unavailable(owner.root()) {
                     completion.skipped = true;
                     continue;
                 }
@@ -3160,7 +3166,7 @@ fn check_owned_ids(
 fn report_unreferenced_comments(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
     observation_contract! {
         rules: "ID-COMMENT-REF";
-        collections: "access.into_complete_set*1,access.missing*1,access.prefix*2,field.comment_defs*1,field.comment_refs*2,field.contexts*3,type.HashMap*1,type.HashSet*3,type.Observed*1";
+        collections: "access.into_complete_set*1,access.missing*1,access.prefix*2,field.comment_defs*1,field.comment_refs*2,field.content_types*1,field.contexts*3,type.HashMap*1,type.HashSet*3,type.Observed*1";
         scope: "DECLARED EXCEPTION: PackageRegistryContext for established-unowned own declarations; reached declarations keep their selected registry; never grants story ownership";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; ownership discovery loss; graph traversal/fanout budget";
         fallback: "unknown membership or registry source suppresses dependent absence; informational coverage retains the package-registry policy";
@@ -3235,7 +3241,7 @@ fn report_unreferenced_comments(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalS
 fn check_header_footer_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, facts: &scan::StoryFacts) -> CheckResult {
     observation_contract! {
         rules: "REF-HEADER";
-        collections: "access.prefix*4,field.footer_refs*2,field.header_refs*2,type.HashSet*2";
+        collections: "access.prefix*4,field.content_types*1,field.footer_refs*2,field.header_refs*2,type.HashSet*2";
         scope: "main-only header/footer reference category, enforced at extraction; first XML declaration binds duplicate relationship IDs";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -3330,7 +3336,7 @@ fn descendant_discovery_incomplete(ctx: &CheckCtx<'_, '_>, graph: &PartGraph, ow
     }
 
     if ctx.owner_scopes() == [OwnerContext::Fallback] {
-        return !ctx.ownership_discovery_complete();
+        return !ctx.all_ownership_discovery_complete();
     }
     graph.parts(owner).any(|part| ctx.relationships_incomplete(part))
 }
@@ -3398,7 +3404,7 @@ fn check_style_refs(ctx: &mut CheckCtx<'_, '_>, _scope: TransitionalScope, xml: 
                 per_owner.push(
                     Observed::with_status(
                         ids,
-                        if c || ctx.discovery_unavailable(owner.root()) {
+                        if c || ctx.owner_discovery_unavailable(owner.root()) {
                             Completeness::Incomplete("style source or definition budget")
                         } else {
                             Completeness::Complete
@@ -3691,14 +3697,14 @@ fn check_numbering(ctx: &mut CheckCtx<'_, '_>, _scope: TransitionalScope, xml: &
                 // owner has none (an empty set, exactly as before). When the discovery source
                 // itself could not be read, the owner's numbering is unknown, not absent: its
                 // references must not be reported against an empty set (H8).
-                if selection.is_err() || ctx.discovery_unavailable(owner.root()) {
+                if selection.is_err() || ctx.owner_discovery_unavailable(owner.root()) {
                     None
                 } else {
                     Observed::complete(HashSet::new()).into_complete_set()
                 }
             }
         };
-        let num_set = if ctx.discovery_unavailable(owner.root()) { None } else { num_set };
+        let num_set = if ctx.owner_discovery_unavailable(owner.root()) { None } else { num_set };
         // Each owner's styles are checked against that owner's own numbering set, and only when it
         // could actually be examined.
         if let Ok(Some(part)) = ctx.supporting_part(owner.root(), "styles", package::STYLES_CONTENT_TYPE)
@@ -3894,7 +3900,7 @@ fn report_dups_values(sink: &mut FindingSink<'_>, values: &[DecimalId], part: &s
 fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
     observation_contract! {
         rules: "COMMENTEX-LINK";
-        collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,type.HashSet*3,type.Observed*3,type.Vec*1";
+        collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,field.content_types*1,field.entries*3,type.HashSet*3,type.Observed*3,type.Vec*1";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -3932,8 +3938,9 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
         let contributes = |part: &str| {
             if selected { comments_name.is_some_and(|name| name.eq_ignore_ascii_case(part)) } else { part_owners(owner_map, part).contains(&i) }
         };
-        let mut comments_complete =
-            comments_source.is_ok() && !ctx.discovery_unavailable(owner.root()) && (selected || !descendant_discovery_incomplete(ctx, owner_map, i));
+        let mut comments_complete = comments_source.is_ok()
+            && !ctx.owner_discovery_unavailable(owner.root())
+            && (selected || !descendant_discovery_incomplete(ctx, owner_map, i));
         for part in ctx.file_parts() {
             let name = ctx.part_name(part);
             let included = if selected {
@@ -4019,14 +4026,14 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
         let Some((cid_name, cid_ids, cid_complete)) = &cid else { continue };
         let cid_set = Observed::with_status(
             cid_ids.iter().cloned().collect::<HashSet<_>>(),
-            if *cid_complete && !ctx.discovery_unavailable(owner.root()) {
+            if *cid_complete && !ctx.owner_discovery_unavailable(owner.root()) {
                 Completeness::Complete
             } else {
                 Completeness::Incomplete("commentsIds budget")
             },
         )
         .into_complete_set();
-        let counterpart_ext = if ctx.discovery_unavailable(owner.root()) { None } else { ex_para.as_ref() };
+        let counterpart_ext = if ctx.owner_discovery_unavailable(owner.root()) { None } else { ex_para.as_ref() };
         for id in cid_ids {
             if counterpart_ext.as_ref().is_some_and(|set| set.missing(id)) {
                 ctx.add("COMMENTEX-LINK", Some(cid_name.clone()), format!("commentsIds paraId {id} has no commentEx counterpart"));
@@ -4125,7 +4132,7 @@ fn read_comments_ids(ctx: &mut CheckCtx<'_, '_>, part: PartRef<'_>, xml: &XmlSca
 fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
     observation_contract! {
         rules: "CUSTOMXML-SCHEMA";
-        collections: "access.into_complete_set*2,access.missing*1,field.contexts*2,parser.parse_attached_schemas*1,parser.parse_custom_xml_schemas*1,type.CompleteSet*1,type.HashSet*3,type.Observed*2,type.Vec*3";
+        collections: "access.into_complete_set*2,access.missing*1,field.content_types*1,field.contexts*2,parser.parse_attached_schemas*1,parser.parse_custom_xml_schemas*1,type.CompleteSet*1,type.HashSet*3,type.Observed*2,type.Vec*3";
         scope: "DECLARED EXCEPTION: PackageRegistryContext for established-unowned own declarations; reached declarations keep their selected registry; never grants story ownership";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "unknown membership or registry source suppresses dependent absence; informational coverage retains the package-registry policy";
@@ -4169,7 +4176,7 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
         // reference as unattached. Applying the same predicate in both scopes keeps established
         // absence (a readable source that reaches no settings) a genuine empty set. (The run is
         // already INCOMPLETE from loading the unreadable source.)
-        if ctx.discovery_unavailable(owner.root()) {
+        if ctx.owner_discovery_unavailable(owner.root()) {
             if custom_xml_owners.contains(&i)
                 || (match ctx.content_unavailable_legacy("[Content_Types].xml") {
                     Resolution::One(unavailable) => unavailable,
@@ -4353,7 +4360,7 @@ fn report_missing_note(sink: &mut FindingSink<'_>, refs: &[(DecimalId, String)],
 fn check_media(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
     observation_contract! {
         rules: "MEDIA-MAGIC";
-        collections: "access.missing*1,type.Vec*6";
+        collections: "access.missing*1,field.content_types*1,type.Vec*6";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
         fallback: "retain the signature Error when neither basis for a Warning is established and explain decoder budget loss, incomplete TIFF directories, or skipped assessment of a recognized encoding";
@@ -4538,7 +4545,7 @@ fn possible_drawing_targets(ctx: &CheckCtx<'_, '_>, xml: &XmlScan) -> Option<Com
         package_loss: "independent";
     }
 
-    if !ctx.ownership_discovery_complete() || ctx.has_collapsed_names() {
+    if !ctx.all_ownership_discovery_complete() || ctx.has_collapsed_names() {
         return None;
     }
     let mut sources: HashMap<String, Option<&PartFacts>> = HashMap::new();

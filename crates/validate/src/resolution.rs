@@ -26,3 +26,15 @@ impl<T> Resolution<T> {
         }
     }
 }
+
+impl Resolution<String> {
+    /// Borrow a string resolution without re-constructing its absence state.
+    pub(crate) fn as_deref(&self) -> Resolution<&str> {
+        match self {
+            Self::One(value) => Resolution::One(value.as_str()),
+            Self::Absent => Resolution::Absent,
+            Self::Ambiguous(reason) => Resolution::Ambiguous(reason),
+            Self::Unknown(reason) => Resolution::Unknown(reason),
+        }
+    }
+}

@@ -12,11 +12,6 @@ use quick_xml::name::{NamespaceResolver, PrefixDeclaration, ResolveResult};
 use crate::resolution::Resolution;
 use crate::scan::ParseGuard;
 
-pub(crate) type Package = authority::SealedPackage;
-pub(crate) use authority::{
-    Entry, canonical_entry, content_unavailable, entry_by_name, entry_point_profile, is_xml_part, load, relationships_incomplete,
-};
-
 /// The main document part's content type (ECMA-376 Part 1 §11.3.10).
 pub(crate) const MAIN_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 /// The template main-document content type (ECMA-376 Part 1 §11.3.10).

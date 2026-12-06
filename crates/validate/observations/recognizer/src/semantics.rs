@@ -92,7 +92,7 @@ fn accessor(name: &str) -> bool {
 }
 fn raw_type(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|w| matches!(w, "Package" | "Entry" | "ContentTypes" | "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet"))
+        .any(|w| matches!(w, "Package" | "SealedPackage" | "Entry" | "SealedEntry" | "ContentTypes" | "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet"))
 }
 #[derive(Clone, Default)]
 struct Origin {
@@ -281,6 +281,7 @@ impl Flow {
                 let origin = self.origin(&m.receiver);
                 match ident(&m.method).as_str() {
                     "prefix" => Origin { prefix: true, ..Origin::default() },
+                    "lookup_part_legacy" | "canonical_entry_legacy" | "content_unavailable_legacy" => Origin { outcome: true, ..Origin::default() },
                     "into_complete_set" | "is_complete" | "missing" => Origin::default(),
                     "contains" | "contains_key" | "any" | "all" | "get" | "find" | "is_none" | "is_some" | "is_some_and" => {
                         Origin { membership: origin.prefix || origin.raw, ..origin }
@@ -461,7 +462,8 @@ impl<'ast> Visit<'ast> for Flow {
                     } else if accessor(&name) {
                         self.accessors.push(name);
                     } else if name == "canonical"
-                        && !(self.file == "package.rs" && matches!(self.function.as_str(), "load" | "glossary_part" | "canonical_entry"))
+                        && !(self.file == "package/authority.rs"
+                            && matches!(self.function.as_str(), "resolve_roots" | "glossary_part" | "canonical_entry"))
                     {
                         self.issue("canonical is an internal presence-only helper; calls outside the contracted package lookup/assembly implementations are forbidden");
                     }
@@ -469,14 +471,16 @@ impl<'ast> Visit<'ast> for Flow {
                 if let Expr::Path(p) = c.func.as_ref()
                     && last(&self.path(p)) == "discovered"
                 {
-                    if (self.file != "package.rs" || self.function != "load")
+                    if (self.file != "package/authority.rs" || self.function != "seal")
                         && matches!(c.args.iter().nth(1), Some(Expr::Lit(ExprLit {lit: Lit::Bool(b), ..})) if b.value)
                     {
                         self.issue("literal true is not package completeness evidence");
                     }
-                    if self.file == "package.rs" && lookup(&self.function) {
+                    if self.file == "package/authority.rs" && (lookup(&self.function) || self.function == "part_ref_by_name_legacy") {
                         let complete = c.args.iter().nth(1).map(tokens).unwrap_or_default();
-                        if complete != "! pkg . entries_truncated && ! pkg . identity_incomplete" {
+                        if complete != "! pkg . entries_truncated && ! pkg . identity_incomplete"
+                            && complete != "! self . entries_truncated && ! self . identity_incomplete"
+                        {
                             self.issue("lookup discovered completeness must consult both package entry-loss states");
                         }
                     }
@@ -517,7 +521,7 @@ impl<'ast> Visit<'ast> for Flow {
                     && origin.raw
                     && ((self.negative && matches!(method.as_str(), "any" | "contains" | "contains_key"))
                         || matches!(method.as_str(), "is_none" | "all"))
-                    && !(self.file == "package.rs" && self.function == "canonical")
+                    && !(self.file == "package/authority.rs" && self.function == "canonical")
                     && !(self.file == "lib.rs"
                         && self.function == "note_sources_complete"
                         && !self.negative
@@ -526,6 +530,7 @@ impl<'ast> Visit<'ast> for Flow {
                     && !matches!(
                         tokens(m).as_str(),
                         "pkg . rels . iter () . any (| rp | rp . incomplete)"
+                            | "self . rels . iter () . any (| rp | rp . incomplete)"
                             | "pkg . rels . iter () . any (| rp | rp . name . eq_ignore_ascii_case (\"_rels/.rels\") && rp . incomplete)"
                             | "entries . iter () . any (| e | e . name . eq_ignore_ascii_case (\"[Content_Types].xml\") && e . content_unavailable)"
                             | "entries . iter () . any (| e | e . name . eq_ignore_ascii_case (& want) && e . content_unavailable)"
