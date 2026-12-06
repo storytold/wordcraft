@@ -258,8 +258,19 @@ impl InlineObject {
             _ => None,
         }
     }
-    /// Resize a drawing (a group's members scale with it; a canvas's keep their size and place).
+    /// Resize a drawing (a group's members scale with it; a canvas's keep their size and place). A
+    /// side whose size changes loses a share of the page or a margin it had (`Float::rel_w`,
+    /// `Float::rel_h`), which would otherwise size it instead.
     pub fn set_size(&mut self, nw: f32, nh: f32) {
+        let old = self.frame().map(|(w, h, _)| (w, h));
+        if let (Some((ow, oh)), Some(f)) = (old, self.float_mut()) {
+            if ow != nw {
+                f.rel_w = None;
+            }
+            if oh != nh {
+                f.rel_h = None;
+            }
+        }
         if let InlineObject::Image { w, h, .. }
         | InlineObject::Graphic { w, h, .. }
         | InlineObject::Shape { w, h, .. }

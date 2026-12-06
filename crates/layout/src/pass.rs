@@ -14,7 +14,7 @@ use super::placed::Placed;
 use super::table_flow::place_table;
 use super::{
     Arc, Block, Counters, DocLayout, Document, FieldCtx, HashMap, InlineObject, LayoutOptions, Page, Paragraph, Path, SectionProps, SectionStart,
-    StoryRef, TextDirection, ViewMode, balloons, para, vertical,
+    StoryRef, TextDirection, ViewMode, balloons, para, textbox, vertical,
 };
 use wordcraft_doc::legacy_form::LegacyForm;
 
@@ -291,7 +291,7 @@ fn section_tops(ctx: &mut Ctx, hf: &HfLinks, (si, sect): (usize, &SectionProps),
     let (heads, feet) = (hf.heads.set(si), hf.feet.set(si));
     let hb = |i: Option<u32>| hf.defining_width(false, si, i);
     let fb = |i: Option<u32>| hf.defining_width(true, si, i);
-    let body = if fixed { sect.margin_top } else { with_pct_base(ctx, hb(heads.default), |c| body_top_for(c, sect, heads.default)) };
+    let body = if fixed { sect.margin_top.abs() } else { with_pct_base(ctx, hb(heads.default), |c| body_top_for(c, sect, heads.default)) };
     let first = if fixed || !sect.title_page { body } else { with_pct_base(ctx, hb(heads.first), |c| body_top_for(c, sect, heads.first)) };
     let foot = if fixed { f32::MAX } else { with_pct_base(ctx, fb(feet.default), |c| foot_top_for(c, sect, feet.default)) };
     let first_foot = if fixed || !sect.title_page { foot } else { with_pct_base(ctx, fb(feet.first), |c| foot_top_for(c, sect, feet.first)) };
@@ -401,6 +401,17 @@ fn place_block(ctx: &mut Ctx, pb: &mut PageBuilder, outline: &Option<OutlinePass
         (Block::Table(_), Some(o)) if o.hidden.get(block).copied().unwrap_or(false) => {}
         (Block::Para(p), None) => place_para(ctx, pb, p, block, body_top),
         (Block::Table(t), _) => place_table(ctx, pb, t, block, body_top),
+    }
+    after_block(ctx, block);
+}
+
+/// After body block `block` is placed: where it ends a section, the lists that start over after
+/// a section break do (#7382). Every pass that places blocks in order calls it.
+fn after_block(ctx: &mut Ctx, block: usize) {
+    if let Some(Block::Para(p)) = ctx.doc.body.get(block).map(|b| &**b)
+        && p.section.is_some()
+    {
+        ctx.counters.section_break(&ctx.doc.numbering);
     }
 }
 
@@ -553,21 +564,23 @@ fn index_lines(pages: &[Page]) -> HashMap<(StoryRef, Path), Vec<(usize, usize)>>
 }
 
 /// One layout pass, numbering footnotes restarted on each page by `note_pages` ([`note_info`]),
-/// with `totals` assumed for the page totals in the body and `marks` for the pages its `PAGEREF`s
-/// show. With `may_repeat`, a pass whose body shows totals that turn out different asks to be
+/// with `totals` assumed for the page totals in the body, `marks` for the pages its `PAGEREF`s
+/// show and `chain_even` for the share-sized linked boxes on even pages
+/// ([`textbox::chain_pages`]). With `may_repeat`, a pass whose body shows totals that turn out different asks to be
 /// done again. Pages start with the wrap areas of the `early` floats; with `may_rewrap`, a pass
 /// that finds others asks to be done again.
 pub(crate) fn layout_pass(
     doc: &Document,
     cache: &mut LayoutCache,
     opts: &LayoutOptions,
-    (note_pages, marks): (&HashMap<u32, usize>, Option<&Arc<BookmarkPages>>),
+    (note_pages, marks, chain_even): (&HashMap<u32, usize>, Option<&Arc<BookmarkPages>>, &Arc<std::collections::BTreeSet<u32>>),
     totals: &Totals,
     may_repeat: bool,
     (early, may_rewrap): (&EarlyFloats, bool),
 ) -> Pass {
     reset_cache(doc, cache, opts);
     let mut ctx = new_ctx(doc, cache, opts, (note_pages, marks, totals));
+    ctx.chains = textbox::Chains::with_even(Arc::clone(chain_even));
     let hf = Arc::clone(&ctx.hf);
     let sections = &hf.sections;
     let mode = Mode::of(opts.view);
@@ -625,7 +638,7 @@ pub(crate) fn layout_pass(
         section_endnotes(&mut ctx, &mut pb, &mut endnotes, (sect, si, block));
     }
     if pb.pages.is_empty() {
-        pb.new_page(0, sect_ref.margin_top);
+        pb.new_page(0, sect_ref.margin_top.abs());
     }
     // The rest of the endnotes after the last paragraph.
     let rest: Vec<u32> = endnotes.into_iter().map(|(id, _)| id).collect();
@@ -738,6 +751,7 @@ fn balance_pass<'a>(
             Some(Block::Table(t)) => place_table(ctx, pb, t, block, body_top),
             None => break,
         }
+        after_block(ctx, block);
         // Spilled onto another page: too short (and no need to lay out the rest).
         if pb.pages.len() > page + 1 {
             break;

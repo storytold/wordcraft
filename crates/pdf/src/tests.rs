@@ -124,34 +124,92 @@ fn sample() -> Document {
     d
 }
 
+/// Extraction mode for reading text back from exported PDF pages in tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextExtractionMode {
+    /// Full extraction respecting `/ActualText` marked-content sequences.
+    Full,
+    /// Raw ToUnicode CMap extraction ignoring `/ActualText` replacements.
+    RawToUnicode,
+}
+
 /// Text of every page through hayro's interpreter (glyph → Unicode via ToUnicode / ActualText).
 fn extract_text(bytes: &[u8]) -> Vec<String> {
+    extract_text_mode(bytes, TextExtractionMode::Full)
+}
+
+/// Raw ToUnicode text of every page through hayro's interpreter, ignoring `/ActualText` spans.
+fn extract_raw_tounicode_text(bytes: &[u8]) -> Vec<String> {
+    extract_text_mode(bytes, TextExtractionMode::RawToUnicode)
+}
+
+/// Extracts text from PDF bytes under the given extraction mode.
+fn extract_text_mode(bytes: &[u8], mode: TextExtractionMode) -> Vec<String> {
     use hayro_interpret::font::Glyph;
     use hayro_interpret::{
         BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
         interpret_page,
     };
     use hayro_syntax::Pdf;
-    struct Ex(String);
+    struct Ex {
+        text: String,
+        actual: Vec<Option<String>>,
+        begun: usize,
+        open: Vec<Option<String>>,
+        mode: TextExtractionMode,
+    }
     impl Device<'_> for Ex {
+        /// Ignores soft mask state changes during text extraction.
         fn set_soft_mask(&mut self, _: Option<SoftMask<'_>>) {}
+        /// Ignores blend mode updates during text extraction.
         fn set_blend_mode(&mut self, _: BlendMode) {}
+        /// Ignores vector path drawing during text extraction.
         fn draw_path(&mut self, _: &kurbo::BezPath, _: kurbo::Affine, _: &Paint<'_>, _: &PathDrawMode) {}
+        /// Ignores clip path additions during text extraction.
         fn push_clip_path(&mut self, _: &ClipPath) {}
+        /// Ignores transparency group entry during text extraction.
         fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
+        /// Tracks opening of marked-content sequences for `/ActualText` resolution in full extraction mode.
+        fn begin_marked_content(&mut self, _: &[u8], _: Option<i32>) {
+            if self.mode == TextExtractionMode::Full {
+                self.open.push(self.actual.get(self.begun).cloned().flatten());
+                self.begun += 1;
+            }
+        }
+        /// Closes marked-content sequences when exiting `/ActualText` scope.
+        fn end_marked_content(&mut self) {
+            if self.mode == TextExtractionMode::Full {
+                self.open.pop();
+            }
+        }
+        /// Consumes `/ActualText` if an active span is open, or appends the glyph's Unicode mapping.
         fn draw_glyph(&mut self, g: &Glyph<'_>, _: kurbo::Affine, _: kurbo::Affine, _: &Paint<'_>, mode: &GlyphDrawMode) {
-            // Synthetic bold fills and then strokes each glyph: one character, two draws.
             if matches!(mode, GlyphDrawMode::Stroke(_)) {
                 return;
             }
+            if self.mode == TextExtractionMode::Full
+                && let Some(slot) = self.open.iter_mut().find_map(Option::as_mut)
+            {
+                if !slot.is_empty() {
+                    self.text.push_str(&std::mem::take(slot));
+                }
+                return;
+            }
             match g.as_unicode() {
-                Some(hayro_cmap::BfString::Char(c)) => self.0.push(c),
-                Some(hayro_cmap::BfString::String(s)) => self.0.push_str(&s),
-                None => self.0.push('\u{FFFD}'),
+                Some(hayro_cmap::BfString::Char(c)) => self.text.push(c),
+                Some(hayro_cmap::BfString::String(s)) => self.text.push_str(&s),
+                None => {
+                    if self.mode == TextExtractionMode::Full {
+                        self.text.push('\u{FFFD}');
+                    }
+                }
             }
         }
+        /// Ignores embedded image rendering during text extraction.
         fn draw_image(&mut self, _: Image<'_, '_>, _: kurbo::Affine) {}
+        /// Ignores clip path popping during text extraction.
         fn pop_clip_path(&mut self) {}
+        /// Ignores transparency group exit during text extraction.
         fn pop_transparency_group(&mut self) {}
     }
     let pdf = Pdf::new(bytes.to_vec()).expect("parse");
@@ -161,9 +219,10 @@ fn extract_text(bytes: &[u8]) -> Vec<String> {
         .map(|page| {
             let mut ctx =
                 Context::new(kurbo::Affine::IDENTITY, kurbo::Rect::new(0.0, 0.0, 1.0, 1.0), &cache, pdf.xref(), InterpreterSettings::default());
-            let mut ex = Ex(String::new());
+            let actual = if mode == TextExtractionMode::Full { actual_texts(page) } else { Vec::new() };
+            let mut ex = Ex { text: String::new(), actual, begun: 0, open: Vec::new(), mode };
             interpret_page(page, &mut ctx, &mut ex);
-            ex.0
+            ex.text
         })
         .collect()
 }
@@ -227,6 +286,7 @@ fn extract_colored_text(bytes: &[u8]) -> Vec<(String, [u8; 3])> {
     ex.0
 }
 
+/// Collapses repeated whitespace runs into single space characters for string assertions.
 fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1946,6 +2006,7 @@ fn bookmark_destination_is_the_page_of_its_start() {
         objects: crate::exporter::ObjectLookup::new(&d),
         at: (0, 0),
         links: Vec::new(),
+        last_link: None,
         bookmarks: std::cell::OnceCell::new(),
     };
     let (page, x, y) = ex.bookmark("target").unwrap();
@@ -2047,6 +2108,41 @@ fn ref_fields_export_cached_links() {
 }
 
 #[test]
+fn outline_keeps_numbered_heading_labels() {
+    use hayro_syntax::object::{Dict, String as PdfString};
+    use wordcraft_doc::numbering::Level;
+
+    let mut d = Document::new();
+    let numbering = Arc::make_mut(&mut d.numbering);
+    let sections = numbering
+        .try_add_levels(None, vec![Level { text: "%1".into(), ..Default::default() }, Level { text: "%1.%2".into(), ..Default::default() }])
+        .unwrap();
+    let bullets = numbering.add_list(ListKind::Bullet);
+    let mut overview = Paragraph::with_text("Overview", CharProps::default()).styled("Heading1");
+    overview.props.numbering = Some(NumRef { num: sections, level: 0 });
+    Arc::make_mut(&mut d.styles).get_mut("Heading2").unwrap().para.numbering = Some(NumRef { num: sections, level: 1 });
+    let details = Paragraph::with_text("Details", CharProps::default()).styled("Heading2");
+    let blank = Paragraph::new().styled("Heading2");
+    let summary = Paragraph::with_text("Summary", CharProps::default()).styled("Heading1");
+    let mut notes = Paragraph::with_text("Notes", CharProps::default()).styled("Heading1");
+    notes.props.numbering = Some(NumRef { num: bullets, level: 0 });
+    d.body = [overview, details, blank, summary, notes].into_iter().map(para_block).collect();
+
+    let pdf = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+    let outline = catalog.get::<Dict<'_>>(b"Outlines").unwrap();
+    let title = |node: &Dict<'_>| pdf_text_string(node.get::<PdfString<'_>>(b"Title").unwrap().as_bytes());
+    let overview = outline.get::<Dict<'_>>(b"First").unwrap();
+    let details = overview.get::<Dict<'_>>(b"First").unwrap();
+    assert_eq!(title(&overview), "1 Overview");
+    assert_eq!(title(&details), "1.1 Details");
+    assert!(details.get::<Dict<'_>>(b"Next").is_none(), "blank headings keep no outline entry");
+    let summary = overview.get::<Dict<'_>>(b"Next").unwrap();
+    assert_eq!(title(&summary), "Summary");
+    assert_eq!(title(&summary.get::<Dict<'_>>(b"Next").unwrap()), "Notes");
+}
+
+#[test]
 fn outline_after_leading_breaks() {
     use hayro_syntax::object::{Array, Dict};
 
@@ -2069,8 +2165,9 @@ fn outline_after_leading_breaks() {
         assert!(target > 0, "the heading follows a page break");
         for pages in [None, Some(vec![target]), Some(vec![target, 0]), Some(vec![0])] {
             let expected = pages.as_ref().map_or(Some(target), |p| p.iter().position(|i| *i == target));
-            let bytes = export(&d, &PdfOptions { pages, ..Default::default() }).unwrap();
+            let bytes = export(&d, &PdfOptions { pages, tagged: true, ..Default::default() }).unwrap();
             let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+            assert_eq!(heading_one_tags(&pdf), usize::from(expected.is_some()), "heading tags follow the visible heading past leading breaks");
             let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
             let outlines = catalog.get::<Dict<'_>>(b"Outlines");
             let Some(expected) = expected else {
@@ -2083,6 +2180,37 @@ fn outline_after_leading_breaks() {
             assert!(first.get::<Dict<'_>>(b"Next").is_none(), "one outline entry per heading");
         }
     }
+}
+
+#[test]
+fn numbered_heading_after_column_break_keeps_heading_tag() {
+    let mut d = Document::from_text("");
+    d.last_section.columns = wordcraft_doc::section::Columns { count: 2, space: 36.0, separator: false, widths: Vec::new() };
+    let list = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    let mut heading = Paragraph::with_text("\u{e}Second column heading", CharProps::default()).styled("Heading1");
+    heading.props.numbering = Some(NumRef { num: list, level: 0 });
+    d.body = vec![para_block(Paragraph::with_text("First column", CharProps::default())), para_block(heading)];
+    let bytes = export(&d, &PdfOptions { tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(heading_one_tags(&pdf), 1, "the heading is tagged where its text starts, though its number is drawn before the column break");
+}
+
+fn heading_one_tags(pdf: &hayro_syntax::Pdf) -> usize {
+    use hayro_syntax::object::{Dict, Name, Object};
+
+    fn count(node: Object<'_>) -> usize {
+        match node {
+            Object::Array(array) => array.iter::<Object>().map(count).sum(),
+            Object::Dict(dict) => {
+                let heading = dict.get::<Name>(b"S").is_some_and(|role| role.as_ref() == b"H1");
+                usize::from(heading) + dict.get::<Object>(b"K").map_or(0, count)
+            }
+            _ => 0,
+        }
+    }
+
+    let catalog = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    catalog.get::<Dict>(b"StructTreeRoot").and_then(|tree| tree.get::<Object>(b"K")).map_or(0, count)
 }
 
 #[test]
@@ -2588,10 +2716,75 @@ fn right_to_left_clusters_are_written_whole_left_to_right() {
     let ranges = [0..4, 0..4, 4..8, 4..8, 8..12, 12..14];
     let rev: std::collections::HashMap<u32, char> = [(1, 'ש'), (2, '\u{5B8}'), (6, 'ם')].into_iter().collect();
     assert!(!left_to_right(&glyphs));
-    let parts = split_clusters(text, &glyphs, &ranges, &rev);
+    let (_, parts) = split_clusters(text, &glyphs, &ranges, &rev);
     assert_eq!(parts, [2..4, 0..2, 4..8, 4..8, 8..12, 12..14]);
     // Glyph by glyph by x this would be [5, 4, 3, 2, 0, 1]: the lam-alef's glyphs swapped.
     assert_eq!(visual_order(text, &glyphs, &ranges, &parts), [5, 4, 2, 3, 0, 1]);
+}
+
+/// A Devanagari pre-base vowel sharing a range with its consonant keeps that shared range when
+/// the same run also has a Thai composite vowel that does need splitting (#5883).
+#[test]
+fn thai_cluster_splitting_leaves_other_scripts_alone() {
+    // "कि น้ำ": the Devanagari cluster is glyphs 1 (ि) and 2 (क) at 0..6; the Thai cluster is
+    // glyphs 3 (น), 4 (nikhahit), 5 (tone) and 6 (sara aa) at 7..16, in shaping order.
+    let text = "कि น้ำ";
+    let glyphs = [(1, 10.0, 0.0), (2, 0.0, 0.0), (3, 20.0, 0.0), (4, 20.0, 0.0), (5, 20.0, 0.0), (6, 25.0, 0.0)];
+    let ranges = [0..6, 0..6, 7..16, 7..16, 7..16, 7..16];
+    let rev: std::collections::HashMap<u32, char> =
+        [(1, '\u{93F}'), (2, 'क'), (3, 'น'), (4, '\u{0E4D}'), (5, '\u{0E49}'), (6, '\u{0E32}')].into_iter().collect();
+    let (split_text, parts) = split_clusters(text, &glyphs, &ranges, &rev);
+    assert_eq!(parts[..2], [0..6, 0..6], "Devanagari keeps its shared logical range");
+    assert_eq!(parts[2..], [7..10, 13..16, 10..13, 16..19], "the Thai base, tone mark, nikhahit and sara aa split into unique ranges");
+    assert_eq!(&split_text[13..16], "\u{0E4D}", "nikhahit has its own range");
+    assert_eq!(&split_text[16..19], "\u{0E32}", "sara aa has its own range");
+}
+
+/// A font that draws SARA AM as one precomposed glyph gets the base and vowel ranges (#5883).
+#[test]
+fn precomposed_sara_am_takes_its_own_range() {
+    let text = "นำ";
+    let glyphs = [(1, 0.0, 0.0), (2, 10.0, 0.0)];
+    let ranges = [0..6, 0..6];
+    let rev: std::collections::HashMap<u32, char> = [(1, 'น'), (2, '\u{0E33}')].into_iter().collect();
+    let (_, parts) = split_clusters(text, &glyphs, &ranges, &rev);
+    assert_eq!(parts, [0..3, 3..6]);
+}
+
+/// A font that shapes SARA AM into NIKHAHIT and SARA AA splits the cluster into
+/// base, nikhahit and sara aa ranges (#5883).
+#[test]
+fn decomposed_sara_am_splits_into_base_nikhahit_and_sara_aa() {
+    let text = "นำ";
+    let glyphs = [(1, 0.0, 0.0), (2, 5.0, 0.0), (3, 10.0, 0.0)];
+    let ranges = [0..6, 0..6, 0..6];
+    let rev: std::collections::HashMap<u32, char> = [(1, 'น'), (2, '\u{0E4D}'), (3, '\u{0E32}')].into_iter().collect();
+    let (split_text, parts, actual) = split_clusters_with_actual(text, &glyphs, &ranges, &rev, true);
+    assert_eq!(split_text, "น\u{0E4D}\u{0E32}");
+    assert_eq!(parts, [0..3, 3..6, 6..9]);
+    assert_eq!(actual, [(3..9, "\u{0E33}")]);
+
+    let lao_text = "ນ້ຳ";
+    let lao_glyphs = [(1, 0.0, 0.0), (2, 4.0, 0.0), (3, 4.0, 0.0), (4, 8.0, 0.0)];
+    let lao_ranges = [0..9, 0..9, 0..9, 0..9];
+    let lao_rev: std::collections::HashMap<u32, char> = [(1, 'ນ'), (2, '\u{0ECD}'), (3, '\u{0EC9}'), (4, '\u{0EB2}')].into_iter().collect();
+    let (lao_split, lao_parts, lao_actual) = split_clusters_with_actual(lao_text, &lao_glyphs, &lao_ranges, &lao_rev, true);
+    assert_eq!(lao_split, "ນ\u{0EC9}\u{0ECD}\u{0EB2}");
+    assert_eq!(lao_parts, [0..3, 6..9, 3..6, 9..12]);
+    assert_eq!(lao_actual, [(6..12, "\u{0EB3}")]);
+}
+
+/// Glyphs that don't match the NIKHAHIT/SARA AA structure keep the shared mark range, so
+/// `/ActualText` still carries the original text (#5883).
+#[test]
+fn unexpected_thai_glyph_order_keeps_the_shared_range() {
+    let text = "น้ำ";
+    // The glyph after the base is the tone mark, not NIKHAHIT.
+    let glyphs = [(1, 0.0, 0.0), (2, 10.0, 0.0), (3, 11.0, 0.0), (4, 12.0, 0.0)];
+    let ranges = [0..9, 0..9, 0..9, 0..9];
+    let rev: std::collections::HashMap<u32, char> = [(1, 'น'), (2, '\u{0E49}'), (3, '\u{0E4D}'), (4, '\u{0E32}')].into_iter().collect();
+    let (_, parts) = split_clusters(text, &glyphs, &ranges, &rev);
+    assert_eq!(parts, [0..3, 3..9, 3..9, 3..9]);
 }
 
 /// The image XObjects in a PDF: (width, height, filters, decoded samples per pixel).
@@ -3589,21 +3782,31 @@ fn figure_tags_keep_story_paths_and_reordered_pages() {
 /// as Word's export does, where the document stores "9" for both.
 #[test]
 fn exported_page_references_show_the_page_or_words_error() {
+    use hayro_syntax::object::{Array, Dict};
+
     let field =
         |instr: &str| InlineObject::Field { instr: instr.into(), result: "9".into(), locked: false, dirty: false, code: false, form: String::new() };
-    let mut d = Document::from_text("See \nMissing \nTarget");
-    for (i, instr) in [(0, "PAGEREF Target"), (1, "PAGEREF NoSuchMark")] {
+    let mut d = Document::from_text("See \nUnlinked \nMissing \nTarget");
+    for (i, instr) in [(0, r"PAGEREF Target \h"), (1, "PAGEREF Target"), (2, r"PAGEREF NoSuchMark \h")] {
         let p = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
         let n = p.len();
         p.insert_object(n, field(instr), &CharProps::default()).unwrap();
     }
-    let target = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(2)).unwrap();
+    let target = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(3)).unwrap();
     target.props.page_break_before = Some(true);
     target.insert_object(0, InlineObject::BookmarkStart { name: "Target".into() }, &CharProps::default()).unwrap();
-    let text = extract_text(&export(&d, &PdfOptions::default()).unwrap());
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    let text = extract_text(&bytes);
     let first = squash(&text[0]);
     assert!(first.contains("See 2"), "{first}");
+    assert!(first.contains("Unlinked 2"), "{first}");
     assert!(first.contains("Missing Error! Bookmark not defined."), "{first}");
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("the linked page reference produces an annotation");
+    let destinations: Vec<_> = annotations.iter::<Dict>().filter_map(|a| a.get::<Array>(b"Dest")).collect();
+    assert_eq!(destinations.len(), 1, "only the linked, existing bookmark has a destination");
+    let linked_page = destinations[0].raw_iter().next().unwrap().as_obj_ref().map(Into::into);
+    assert_eq!(linked_page, pdf.pages()[1].raw().obj_id());
 }
 
 #[test]
@@ -3730,6 +3933,31 @@ fn tables_are_tagged_with_table_tr_th_and_td() {
     assert!(raw.contains("/Scope/Column") || raw.contains("/Scope /Column"), "missing /Scope /Column on TH");
 }
 
+/// Only the run of header rows at the top of the table are headers, as layout counts them: a
+/// header-flagged row further down is a body row, so its cells are TD and not TH.
+#[test]
+fn a_header_row_below_the_top_of_the_table_is_tagged_td() {
+    use wordcraft_doc::{Cell, Row, Table, props::RowProps};
+    let mut d = Document::from_text("A table.");
+    let header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("Head"), Cell::with_text("Col2")],
+        ..Default::default()
+    };
+    let body = Row { cells: vec![Cell::with_text("Cell10"), Cell::with_text("Cell11")], ..Default::default() };
+    let later_header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("Mid"), Cell::with_text("Mid2")],
+        ..Default::default()
+    };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![header, body, later_header], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
+    assert_eq!(count("TH"), 2, "only the top header row's cells are TH");
+    assert_eq!(count("TD"), 4, "the body row and the later header row are TD");
+}
+
 /// A blank cell still gets its TD or TH, so a filled cell after it keeps its column.
 #[test]
 fn blank_table_cells_keep_their_td_and_th() {
@@ -3762,4 +3990,526 @@ fn an_all_blank_row_keeps_its_cells() {
     let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
     assert_eq!(count("TR"), 2, "both rows, including the all-blank one");
     assert_eq!(count("TD"), 4, "every body cell");
+}
+
+#[test]
+fn link_annotations_are_tagged_with_link_and_objr() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let mut p = Paragraph::with_text("Visit ", CharProps::default());
+    let link_props = CharProps { link: Some("https://example.com".into()), ..Default::default() };
+    p.insert_text(p.len(), "Example", &link_props).unwrap();
+    p.insert_text(p.len(), " now", &CharProps::default()).unwrap();
+    let mut d = Document::new();
+    d.core.title = "Link test".into();
+    d.body = vec![para_block(p)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let page = &pdf.pages()[0];
+    let annots = page.raw().get::<Array>(b"Annots").expect("page Annots");
+    let annot = annots.iter::<Dict>().next().expect("link annotation");
+    assert!(annot.get::<i32>(b"StructParent").is_some(), "link annotation missing /StructParent");
+    let annot_id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
+
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn find_links(dict: &Dict, out: &mut Vec<(bool, Option<String>)>) {
+        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+            let mut has_mcid = false;
+            let mut objr = None;
+            if let Some(k) = dict.get::<Array>(b"K") {
+                for item in k.iter::<Object>() {
+                    match item {
+                        Object::Number(_) => has_mcid = true,
+                        Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                            objr = d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out.push((has_mcid, objr));
+        }
+        if let Some(k) = dict.get::<Array>(b"K") {
+            for item in k.iter::<Object>() {
+                if let Object::Dict(child) = item {
+                    find_links(&child, out);
+                }
+            }
+        } else if let Some(child) = dict.get::<Dict>(b"K") {
+            find_links(&child, out);
+        }
+    }
+
+    let mut links = Vec::new();
+    find_links(&struct_tree, &mut links);
+    assert!(!links.is_empty(), "StructTreeRoot has no /Link structure element (annot {annot_id})");
+    assert!(
+        links.iter().any(|(mcid, objr)| *mcid && objr.as_deref() == Some(&annot_id)),
+        "Link element missing MCID or OBJR for {annot_id}: {links:?}"
+    );
+}
+
+/// Linked text split by unlinked text keeps reading order: two Link elements, not one that
+/// swallows the later run ahead of the text between.
+#[test]
+fn separated_link_runs_are_separate_link_elements() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let link_props = CharProps { link: Some("https://example.com".into()), ..Default::default() };
+    let mut p = Paragraph::with_text("A", link_props.clone());
+    p.insert_text(p.len(), ".", &CharProps::default()).unwrap();
+    p.insert_text(p.len(), "B", &link_props).unwrap();
+    let mut d = Document::new();
+    d.body = vec![para_block(p)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn count(dict: &Dict) -> usize {
+        let mut n = usize::from(dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link"));
+        if let Some(k) = dict.get::<Array>(b"K") {
+            for item in k.iter::<Object>() {
+                if let Object::Dict(c) = item {
+                    n += count(&c);
+                }
+            }
+        } else if let Some(c) = dict.get::<Dict>(b"K") {
+            n += count(&c);
+        }
+        n
+    }
+    assert_eq!(count(&tree), 2, "each separated link run needs its own Link element");
+}
+
+#[test]
+fn header_and_footer_link_annotations_are_tagged_on_every_page() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let header_props = CharProps { link: Some("https://header.example.com".into()), ..Default::default() };
+    let footer_props = CharProps { link: Some("https://footer.example.com".into()), ..Default::default() };
+    let body_props = CharProps { link: Some("https://body.example.com".into()), ..Default::default() };
+
+    let mut d = Document::new();
+    d.core.title = "Header and footer links".into();
+    let header_id = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Header site", header_props))]);
+    let footer_id = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(Paragraph::with_text("Footer site", footer_props))]);
+    d.last_section.headers.default = Some(header_id);
+    d.last_section.footers.default = Some(footer_id);
+
+    let mut p1 = Paragraph::with_text("Visit ", CharProps::default());
+    p1.insert_text(p1.len(), "Body", &body_props).unwrap();
+    let mut p2 = Paragraph::with_text("Second page", CharProps::default());
+    p2.props.page_break_before = Some(true);
+    d.body = vec![para_block(p1), para_block(p2)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2, "expected two pages");
+
+    // Collect every link annotation across both pages and check /StructParent on each.
+    let mut expected_annots: Vec<(usize, String, i32)> = Vec::new();
+    for (page_idx, page) in pdf.pages().iter().enumerate() {
+        let annots = page.raw().get::<Array>(b"Annots").expect("page Annots");
+        for annot in annots.iter::<Dict>() {
+            let sp = annot.get::<i32>(b"StructParent").expect("link annotation missing /StructParent");
+            let id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
+            expected_annots.push((page_idx, id, sp));
+        }
+    }
+    assert_eq!(expected_annots.len(), 5, "page 1 has header+body+footer links, page 2 has header+footer links");
+
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn find_links(dict: &Dict, out: &mut Vec<(bool, Option<String>)>) {
+        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+            let mut has_mcid = false;
+            let mut objr = None;
+            if let Some(k) = dict.get::<Array>(b"K") {
+                for item in k.iter::<Object>() {
+                    match item {
+                        Object::Number(_) => has_mcid = true,
+                        Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                            objr = d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out.push((has_mcid, objr));
+        }
+        if let Some(k) = dict.get::<Array>(b"K") {
+            for item in k.iter::<Object>() {
+                if let Object::Dict(child) = item {
+                    find_links(&child, out);
+                }
+            }
+        } else if let Some(child) = dict.get::<Dict>(b"K") {
+            find_links(&child, out);
+        }
+    }
+
+    let mut links = Vec::new();
+    find_links(&struct_tree, &mut links);
+    assert_eq!(links.len(), expected_annots.len(), "every link annotation needs a /Link structure element: {links:?}");
+    for (page_idx, annot_id, _) in &expected_annots {
+        assert!(
+            links.iter().any(|(_, objr)| objr.as_deref() == Some(annot_id.as_str())),
+            "page {page_idx} annotation {annot_id} has no /Link OBJR in StructTreeRoot: {links:?}"
+        );
+    }
+    // The 4 header/footer links stay outside artifact content (OBJR only); the body link also holds its MCID.
+    assert_eq!(links.iter().filter(|(mcid, _)| !*mcid).count(), 4, "header/footer links hold only OBJR: {links:?}");
+    assert_eq!(links.iter().filter(|(mcid, _)| *mcid).count(), 1, "body link holds MCID and OBJR: {links:?}");
+
+    // Verify /ParentTree maps every annotation's /StructParent to a /Link structure element.
+    let parent_tree = struct_tree.get::<Dict>(b"ParentTree").expect("ParentTree");
+    let nums = parent_tree.get::<Array>(b"Nums").expect("ParentTree Nums");
+    let num_items: Vec<Object> = nums.iter::<Object>().collect();
+    for (page_idx, annot_id, sp) in &expected_annots {
+        let mut parent_role = None;
+        for pair in num_items.as_chunks::<2>().0 {
+            if let [Object::Number(k), Object::Dict(elem)] = pair
+                && k.as_i64() == i64::from(*sp)
+            {
+                parent_role = elem.get::<Name>(b"S").map(|s| s.as_str().to_string());
+                break;
+            }
+        }
+        assert_eq!(
+            parent_role.as_deref(),
+            Some("Link"),
+            "page {page_idx} annotation {annot_id} /StructParent {sp} must point to /Link in /ParentTree"
+        );
+    }
+
+    // Verify reading order under Document: page 1 header link -> body P -> page 1 footer link -> page 2 header link -> body P -> page 2 footer link.
+    let mut tops: Vec<Dict> = match struct_tree.get::<Object>(b"K") {
+        Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+        Some(Object::Dict(d)) => vec![d],
+        _ => Vec::new(),
+    };
+    while let [only] = tops.as_slice()
+        && only.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document")
+    {
+        tops = match only.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        };
+    }
+    let top_roles: Vec<String> = tops.iter().map(|d| d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()).collect();
+    assert_eq!(top_roles, vec!["Div", "P", "Div", "Div", "P", "Div"], "header link before body, footer link after body");
+}
+
+/// Neighbouring table cells carrying the same link URL keep separate Link elements, MCIDs, and
+/// OBJRs inside their own TD cells (both in RTL tables and when a right-aligned first cell puts
+/// the two runs within one em of each other).
+#[test]
+fn table_cell_links_with_same_target_stay_in_their_own_cells() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+    use wordcraft_doc::props::{Align, TableProps};
+    use wordcraft_doc::{Cell, Row, Table};
+
+    let link_props = CharProps { link: Some("https://example.com".into()), ..Default::default() };
+    let make_cell = |text: &str, align: Option<Align>| {
+        let mut p = Paragraph::with_text(text, link_props.clone());
+        p.props.align = align;
+        Cell { blocks: vec![para_block(p)], ..Cell::empty() }
+    };
+
+    for (name, bidi_visual, first_align) in [("rtl", true, None), ("ltr-right-aligned", false, Some(Align::Right))] {
+        let row = Row { cells: vec![make_cell("First", first_align), make_cell("Second", None)], ..Default::default() };
+        let table = Table {
+            props: TableProps { bidi_visual, cell_margins: Some([0.0, 5.4, 0.0, 5.4]), ..Default::default() },
+            grid: vec![120.0, 120.0],
+            rows: vec![row],
+            ..Default::default()
+        };
+        let mut d = Document::new();
+        d.body = vec![Arc::new(Block::Table(table))];
+
+        let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+        let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+        let annots = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("page Annots");
+        let annot_ids: Vec<String> = annots.iter::<Dict>().map(|a| format!("{:?}", a.obj_id().expect("indirect annot"))).collect();
+        assert_eq!(annot_ids.len(), 2, "{name}: expected two link annotations, got {annot_ids:?}");
+
+        let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+        let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+        fn children<'a>(dict: &Dict<'a>) -> Vec<Object<'a>> {
+            match dict.get::<Object>(b"K") {
+                Some(Object::Array(a)) => a.iter::<Object>().collect(),
+                Some(other) => vec![other],
+                None => Vec::new(),
+            }
+        }
+        fn collect_links(d: &Dict, out: &mut Vec<(bool, Option<String>)>) {
+            if d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+                let mut has_mcid = false;
+                let mut objr = None;
+                for item in children(d) {
+                    match item {
+                        Object::Number(_) => has_mcid = true,
+                        Object::Dict(o) if o.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                            objr = o.get::<Dict>(b"Obj").and_then(|obj| obj.obj_id()).map(|id| format!("{id:?}"));
+                        }
+                        _ => {}
+                    }
+                }
+                out.push((has_mcid, objr));
+            }
+            for item in children(d) {
+                if let Object::Dict(c) = item {
+                    collect_links(&c, out);
+                }
+            }
+        }
+        fn collect_tds(dict: &Dict, out: &mut Vec<Vec<(bool, Option<String>)>>) {
+            if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"TD") {
+                let mut cell_links = Vec::new();
+                collect_links(dict, &mut cell_links);
+                out.push(cell_links);
+                return;
+            }
+            for item in children(dict) {
+                if let Object::Dict(c) = item {
+                    collect_tds(&c, out);
+                }
+            }
+        }
+
+        let mut tds = Vec::new();
+        collect_tds(&struct_tree, &mut tds);
+        assert_eq!(tds.len(), 2, "{name}: expected 2 TD cells, got {tds:?}");
+        assert_eq!(tds[0].len(), 1, "{name}: first TD should hold 1 Link: {tds:?}");
+        assert_eq!(tds[1].len(), 1, "{name}: second TD should hold 1 Link: {tds:?}");
+        assert!(tds[0][0].0 && tds[1][0].0, "{name}: both cell Links must hold an MCID: {tds:?}");
+        let objr0 = tds[0][0].1.as_deref().expect("first TD Link OBJR");
+        let objr1 = tds[1][0].1.as_deref().expect("second TD Link OBJR");
+        assert_ne!(objr0, objr1, "{name}: cells must reference distinct OBJR annotations: {tds:?}");
+        assert!(annot_ids.iter().any(|id| id == objr0) && annot_ids.iter().any(|id| id == objr1), "{name}: OBJRs must match page Annots");
+    }
+}
+
+/// A split heading has one heading tag, with its continuation read after the intervening footer and header.
+#[test]
+fn spanning_heading_has_one_heading_tag_and_keeps_link_order() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let mut d = Document::new();
+    let linked = |text: &str, target: &str| {
+        Paragraph::with_text(text, CharProps { link: Some(format!("https://{target}.example.com")), ..Default::default() })
+    };
+    let header = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(linked("Header", "header"))]);
+    let footer = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(linked("Footer", "footer"))]);
+    d.last_section.headers.default = Some(header);
+    d.last_section.footers.default = Some(footer);
+    let mut heading = linked("First page\u{c}Second page", "body");
+    heading.props.outline_level = Some(0);
+    d.body = vec![para_block(heading)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2);
+    let mut expected = Vec::new();
+    for page in pdf.pages().iter() {
+        let annots: Vec<Dict> = page.raw().get::<Array>(b"Annots").unwrap().iter::<Dict>().collect();
+        assert_eq!(annots.len(), 3, "each page has header, body and footer links");
+        // Header and footer are drawn before the body, but read around it.
+        for i in [0, 2, 1] {
+            expected.push(format!("{:?}", annots[i].obj_id().unwrap()));
+        }
+    }
+    fn collect(o: Object<'_>, links: &mut Vec<String>) {
+        match o {
+            Object::Array(a) => a.iter::<Object>().for_each(|o| collect(o, links)),
+            Object::Dict(d) => {
+                if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") {
+                    links.push(format!("{:?}", d.get::<Dict>(b"Obj").unwrap().obj_id().unwrap()));
+                } else if let Some(k) = d.get::<Object>(b"K") {
+                    collect(k, links);
+                }
+            }
+            _ => {}
+        }
+    }
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let tree = root.get::<Dict>(b"StructTreeRoot").unwrap();
+    let mut actual = Vec::new();
+    collect(tree.get::<Object>(b"K").unwrap(), &mut actual);
+    assert_eq!(heading_one_tags(&pdf), 1, "the second page continues the heading text without a duplicate heading tag");
+    assert_eq!(actual, expected, "links must follow page reading order across a split paragraph");
+}
+
+/// Verifies that Thai text with stacked marks and composite vowels extracts cleanly
+/// without control characters or cross-cluster word corruption (#5883).
+#[test]
+fn thai_text_extracts_correctly() {
+    let original = "ห้อง ก๋วยเตี๋ยว น้ำ ที่นี่";
+    let d = Document::from_text(original);
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+
+    // 1. Full extraction preserves the original source spelling (`U+0E33`) via `/ActualText`:
+    let text = extract_text(&bytes).concat();
+    // No control characters or replacement characters in the extracted text (#5883).
+    assert!(!text.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{text:?}");
+    // Each word decodes to its own text, and specifically 'นี่' does not decode as 'น้ำ'.
+    assert!(text.contains("ห้อง"), "{text:?}");
+    assert!(text.contains("ก๋วยเตี๋ยว"), "{text:?}");
+    assert!(text.contains("น้ำ"), "{text:?}");
+    assert!(text.contains("ที่นี่"), "{text:?}");
+    assert!(!text.contains("ที่น้ำ"), "{text:?}");
+    assert_eq!(text.trim(), original);
+
+    // 2. Raw ToUnicode extraction without `/ActualText` yields decomposed NIKHAHIT + SARA AA:
+    let raw = extract_raw_tounicode_text(&bytes).concat();
+    let raw_expected = "ห้อง ก๋วยเตี๋ยว น\u{0E49}\u{0E4D}\u{0E32} ที่นี่";
+    // No control characters or replacement characters in raw ToUnicode (#5883).
+    assert!(!raw.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{raw:?}");
+    assert!(raw.contains("ห้อง"), "{raw:?}");
+    assert!(raw.contains("ก๋วยเตี๋ยว"), "{raw:?}");
+    assert!(raw.contains("ที่"), "{raw:?}");
+    assert!(raw.contains("นี่"), "{raw:?}");
+    assert!(!raw.contains("ที่น้ำ"), "{raw:?}");
+    assert!(raw.contains("น\u{0E49}\u{0E4D}\u{0E32}"), "{raw:?}");
+    assert_eq!(raw.trim(), raw_expected);
+    // Tone marks and vowels are present in ToUnicode CMap:
+    assert!(raw.contains('\u{0E49}'), "ToUnicode missing MAI THO: {raw:?}");
+    assert!(raw.contains('\u{0E48}'), "ToUnicode missing MAI EK: {raw:?}");
+    assert!(raw.contains('\u{0E4B}'), "ToUnicode missing MAI CHATTAWA: {raw:?}");
+    assert!(raw.contains('\u{0E35}'), "ToUnicode missing SARA II: {raw:?}");
+}
+
+/// #5883: Thai SARA AM in untagged paths (footers via `draw()`, and `tagged: false` exports)
+/// still emits `/ActualText` so viewers extract the original `U+0E33` spelling.
+#[test]
+fn thai_sara_am_in_footer_and_untagged_export_preserves_actual_text() {
+    let body_phrase = "บริษัท จำกัด";
+    let footer_phrase = "น้ำดื่ม";
+    let mut d = Document::from_text(body_phrase);
+    let footer_para = Paragraph::with_text(footer_phrase, Default::default());
+    let footer_id = d.add_part(wordcraft_doc::PartKind::Footer, vec![Arc::new(Block::Para(footer_para))]);
+    d.last_section.footers.default = Some(footer_id);
+
+    let tagged_bytes = export(&d, &PdfOptions::default()).unwrap();
+    let tagged_text = extract_text(&tagged_bytes).concat();
+    assert!(tagged_text.contains(body_phrase), "tagged export must preserve body SARA AM: {tagged_text:?}");
+    assert!(tagged_text.contains(footer_phrase), "tagged export must preserve footer SARA AM: {tagged_text:?}");
+
+    let untagged_bytes = export(&d, &PdfOptions { tagged: false, ..PdfOptions::default() }).unwrap();
+    let untagged_text = extract_text(&untagged_bytes).concat();
+    assert!(untagged_text.contains(body_phrase), "untagged export must preserve body SARA AM: {untagged_text:?}");
+    assert!(untagged_text.contains(footer_phrase), "untagged export must preserve footer SARA AM: {untagged_text:?}");
+}
+
+/// Verifies that Lao text with composite vowels (`\u{0EB3}`) extracts cleanly
+/// without control characters or cluster corruption (#5883).
+#[test]
+fn lao_text_extracts_correctly() {
+    let original = "ສະບາຍດີ ນ້ຳດື່ມ";
+    let d = Document::from_text(original);
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+
+    let text = extract_text(&bytes).concat();
+    assert!(!text.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{text:?}");
+    assert!(text.contains("ສະບາຍດີ"), "{text:?}");
+    assert!(text.contains("ນ້ຳດື່ມ"), "{text:?}");
+    assert_eq!(text.trim(), original);
+
+    let raw = extract_raw_tounicode_text(&bytes).concat();
+    let raw_expected = "ສະບາຍດີ ນ\u{0EC9}\u{0ECD}\u{0EB2}ດື່ມ";
+    assert!(!raw.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{raw:?}");
+    assert!(raw.contains("ສະບາຍດີ"), "{raw:?}");
+    assert!(raw.contains("ນ\u{0EC9}\u{0ECD}\u{0EB2}ດື່ມ"), "{raw:?}");
+    assert!(!raw.contains("ນ້ຳາດື່ມ"), "SARA AA must not be duplicated: {raw:?}");
+    assert_eq!(raw.trim(), raw_expected);
+}
+
+/// A font glyph shared by `นำ` and `น้ำ` preserves the original spelling in Full extraction
+/// and extracts cleanly through raw ToUnicode without `/ActualText` (#5883).
+#[test]
+fn thai_repeated_sara_am_raw_tounicode_is_exact() {
+    let original = "นำ น้ำ";
+    let d = Document::from_text(original);
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    assert_eq!(extract_text(&bytes).concat().trim(), original);
+    let raw = extract_raw_tounicode_text(&bytes).concat();
+    let expected = "น\u{0E4D}\u{0E32} น\u{0E49}\u{0E4D}\u{0E32}";
+    assert_eq!(raw.trim(), expected, "{raw:?}");
+}
+
+/// A document containing both `ນຳ` and `ນ້ຳ` preserves the original spelling in Full extraction
+/// and extracts cleanly through raw ToUnicode without duplicating Lao NIKHAHIT (`\u{0ECD}`) (#5883).
+#[test]
+fn lao_repeated_sara_am_raw_tounicode_has_no_extra_nikhahit() {
+    let original = "ນຳ ນ້ຳ";
+    let d = Document::from_text(original);
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    assert_eq!(extract_text(&bytes).concat().trim(), original);
+    let raw = extract_raw_tounicode_text(&bytes).concat();
+    assert!(!raw.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{raw:?}");
+    for word in raw.split_whitespace() {
+        assert!(word.chars().filter(|&c| c == '\u{0ECD}').count() <= 1, "extra U+0ECD in {word:?} ({raw:?})");
+    }
+    assert!(raw.contains("ນ\u{0EC9}\u{0ECD}\u{0EB2}"), "{raw:?}");
+}
+
+/// A document containing both SARA AM (`ำ`) and standalone SARA AA (`า`) (such as `ทำงาน` and `น้ำตา`)
+/// keeps original spelling in Full extraction without duplicating SARA AA in ToUnicode extractors (#5883).
+#[test]
+fn thai_sara_am_and_standalone_sara_aa_extract_cleanly() {
+    let original = "ทำงาน น้ำตา";
+    let d = Document::from_text(original);
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    assert_eq!(extract_text(&bytes).concat().trim(), original);
+    let raw = extract_raw_tounicode_text(&bytes).concat();
+    assert!(!raw.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{raw:?}");
+    assert!(raw.contains("ท\u{0E4D}างาน"), "{raw:?}");
+    assert!(!raw.contains("ทำางาน"), "SARA AA must not be duplicated: {raw:?}");
+    assert!(raw.contains("น\u{0E49}\u{0E4D}\u{0E32}ตา"), "{raw:?}");
+    assert!(!raw.contains("น้ำาตา"), "SARA AA must not be duplicated: {raw:?}");
+    let expected = "ท\u{0E4D}างาน น\u{0E49}\u{0E4D}\u{0E32}ตา";
+    assert_eq!(raw.trim(), expected);
+}
+
+/// Verifies that mixed RTL and LTR text preserves correct visual and extraction ordering
+/// across cluster and direction boundaries (#5883).
+#[test]
+fn mixed_rtl_ltr_text_extracts_correctly() {
+    let mut p = Paragraph::with_text("Hello ", CharProps::default());
+    p.props.bidi = Some(true);
+    p.insert_text(p.len(), "עברית", &CharProps::default()).unwrap();
+    p.insert_text(p.len(), " World ", &CharProps::default()).unwrap();
+    p.insert_text(p.len(), "שלום", &CharProps::default()).unwrap();
+    p.insert_text(p.len(), " 123", &CharProps::default()).unwrap();
+    let mut d = Document::new();
+    d.body = vec![para_block(p)];
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    let words = viewer_words(&bytes);
+    for w in ["Hello", "עברית", "World", "שלום", "123"] {
+        assert!(words.iter().any(|x| x == w), "{w:?} not extracted intact from {words:?}");
+    }
+    assert_eq!(words, ["123", "שלום", "World", "עברית", "Hello"]);
+}
+
+/// Verifies that Devanagari text with pre-base vowel signs (such as 'ि' U+093F)
+/// preserves logical character order and ActualText spans during PDF export (#5883).
+#[test]
+fn devanagari_prebase_vowels_extract_in_logical_order() {
+    let d = Document::from_text("किताब दिन हिंदी नमस्ते");
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    let text = extract_text(&bytes).concat();
+    assert!(!text.chars().any(|c| (c as u32) < 0x20 || c == '\u{FFFD}'), "{text:?}");
+    assert!(text.contains("किताब"), "{text:?}");
+    assert!(text.contains("दिन"), "{text:?}");
+    assert!(text.contains("हिंदी"), "{text:?}");
+    assert!(text.contains("नमस्ते"), "{text:?}");
+    assert_eq!(text.trim(), "किताब दिन हिंदी नमस्ते");
 }
