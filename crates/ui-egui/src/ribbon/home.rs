@@ -22,66 +22,118 @@ use serde_json::Value;
 use super::{Ui, WordApp, json};
 use crate::colors::{Remember, Target};
 
-/// A wheel run in the Font box, kept between passes until the picker commits or cancels it.
+/// A wheel run in a ribbon combo box, kept between passes until the picker commits or cancels it.
 #[derive(Clone)]
-struct FontWheelRun {
-    /// The selection's font while the run goes on; another one ends what is kept.
+struct WheelRun {
+    /// The selection's current value while the run goes on; another value ends what is kept.
     from: String,
-    /// The family the run proposes, which the box must go on showing or the picker cancels the run.
+    /// The value the run proposes, which the box must go on showing or the picker cancels the run.
     to: String,
     /// The pass that kept it, so a box that was not drawn since does not take it up again.
     pass: u64,
 }
 
 /// Whether `edit` is a step in the box rather than an Enter commit or a list pick: the commit that ends a wheel run
-/// (`wheel_commit`), or a `Set` by Up or Down on the focused box.
+/// (`wheel_commit`), or a `Set` by Up, Down, or a hovered wheel on the box.
 fn stepped_in_box(ctx: &egui::Context, edit: &craft::ui::contract::EditResponse<String>, wheel_commit: bool) -> bool {
-    let arrow_set =
-        matches!(edit.events.iter().rev().find(|e| matches!(e, EditEvent::Set { .. } | EditEvent::Commit { .. })), Some(EditEvent::Set { .. }))
-            && craft::ui::runtime::focus::has(ctx, edit.response.id)
-            && ctx.input(|i| {
-                i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, pressed: true, .. }))
-            });
-    wheel_commit || arrow_set
+    let is_set =
+        matches!(edit.events.iter().rev().find(|e| matches!(e, EditEvent::Set { .. } | EditEvent::Commit { .. })), Some(EditEvent::Set { .. }));
+    let wheel_set = is_set && edit.response.hovered() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })));
+    let arrow_set = is_set
+        && craft::ui::runtime::focus::has(ctx, edit.response.id)
+        && ctx
+            .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, pressed: true, .. })));
+    wheel_commit || wheel_set || arrow_set
 }
 
-/// The Home tab's Font box over `current`, the selection's font.
-fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
-    let key = egui::Id::unique("home.font.wheelRun");
+fn wheel_run_box<R>(
+    ui: &mut Ui,
+    key: egui::Id,
+    current: &str,
+    show: impl FnOnce(&mut Ui, &mut String) -> (craft::ui::contract::EditResponse<String>, R),
+) -> (craft::ui::contract::EditResponse<String>, R, bool) {
     let pass = ui.ctx().cumulative_pass_nr();
-    let run = ui.data(|d| d.get_temp::<FontWheelRun>(key)).filter(|run| run.from == current && pass <= run.pass.saturating_add(1));
-    let mut family = run.as_ref().map_or(current, |run| run.to.as_str()).to_string();
-    let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), &mut family);
-    painted_ibeam_over(ui, &out.edit.response);
+    let run = ui.data(|d| d.get_temp::<WheelRun>(key)).filter(|run| run.from == current && pass <= run.pass.saturating_add(1));
+    let mut value = run.as_ref().map_or(current, |run| run.to.as_str()).to_string();
+    let (edit, extra) = show(ui, &mut value);
+    painted_ibeam_over(ui, &edit.response);
     // The wheel proposes with a gesture, which commits in a later pass, usually one with no wheel input.
-    let wheeled = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })));
+    let (wheeled, enter) = ui.input(|i| {
+        let mut wheeled = false;
+        let mut enter = false;
+        for e in &i.events {
+            match e {
+                egui::Event::MouseWheel { .. } => wheeled = true,
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, .. } => enter = true,
+                _ => {}
+            }
+        }
+        (wheeled, enter)
+    });
     let mut running = run.is_some();
     let mut wheel_commit = false;
-    for event in out.edit.events.iter() {
+    for event in edit.events.iter() {
         match event {
-            EditEvent::Begin { .. } | EditEvent::Update { .. } => running |= wheeled,
+            EditEvent::Begin { .. } => running |= wheeled && !enter,
+            EditEvent::Update { value: v, .. } => {
+                value = v.clone();
+                running |= wheeled && !enter;
+            }
             EditEvent::Commit { .. } => {
-                wheel_commit |= running;
+                wheel_commit |= running && !enter;
                 running = false;
             }
             _ => running = false,
         }
     }
-    if let Some(f) = &out.picked {
+    if running {
+        ui.data_mut(|d| d.insert_temp(key, WheelRun { from: current.to_string(), to: value, pass }));
+    } else {
+        ui.data_mut(|d| d.remove::<WheelRun>(key));
+    }
+    (edit, extra, wheel_commit)
+}
+
+/// The Home tab's Font box over `current`, the selection's font.
+fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
+    let key = egui::Id::unique("home.font.wheelRun");
+    let (edit, picked, wheel_commit) = wheel_run_box(ui, key, current, |ui, family| {
+        let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), family);
+        (out.edit, out.picked)
+    });
+    if let Some(f) = &picked {
         let _ = app.run("format.font", json!({"name": f}));
         // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
         // Up, Down and the wheel step the font while keeping focus in the box (#9247).
         let held = ui.ctx().memory(|m| m.focused());
-        if !stepped_in_box(ui.ctx(), &out.edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), out.edit.response.id)) {
+        if !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
             app.canvas.focus_page(ui.ctx());
         }
     }
-    if running {
-        let st = wordcraft_engine::cmd::format::cached_state(&app.session);
-        let from = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
-        ui.data_mut(|d| d.insert_temp(key, FontWheelRun { from, to: family, pass }));
-    } else {
-        ui.data_mut(|d| d.remove::<FontWheelRun>(key));
+}
+
+/// The Home tab's Font Size box over `current`, the selection's formatted font size.
+fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
+    let key = egui::Id::unique("home.fontSize.wheelRun");
+    let (edit, _, wheel_commit) = wheel_run_box(ui, key, current, |ui, size| {
+        let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
+            .tooltip(tl!("Font Size").to_string())
+            .show(ui);
+        (out.edit, ())
+    });
+    if let Some(v) = edit.events.committed()
+        && let Ok(x) = v.trim().parse::<f64>()
+    {
+        let _ = app.run("format.size", json!({"size": x}));
+    }
+    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
+    // Up, Down and the wheel step the size while keeping focus in the box (#9351).
+    let held = ui.ctx().memory(|m| m.focused());
+    if edit.events.committed().is_some()
+        && !stepped_in_box(ui.ctx(), &edit, wheel_commit)
+        && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id))
+    {
+        app.canvas.focus_page(ui.ctx());
     }
 }
 
@@ -264,47 +316,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     font_family_box(ui, app, st.get("font").and_then(Value::as_str).unwrap_or(""));
                     // Given, not bound: a bound local rebuilt from the engine each frame cancels the typed draft (#8921).
                     let size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
-                    let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size), font_size_entries())
-                        .tooltip(tl!("Font Size").to_string())
-                        .show(ui);
-                    painted_ibeam_over(ui, &out.edit.response);
-                    if let Some(v) = out.edit.events.committed()
-                        && let Ok(x) = v.trim().parse::<f64>()
-                    {
-                        let _ = app.run("format.size", json!({"size": x}));
-                    }
-                    // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233). A commit
-                    // by clicking another control leaves focus on that control. Up, Down and the wheel step the size with a
-                    // `Set` too; the box keeps focus then, so repeated steps go on. Only a `Set` from a wheel over the box
-                    // or Up/Down on the focused box counts as a step, so a stray wheel event in the same frame as Enter
-                    // still returns focus to the document (#9248).
-                    let held = ui.ctx().memory(|m| m.focused());
-                    let is_set = out
-                        .edit
-                        .events
-                        .iter()
-                        .rev()
-                        .find_map(|e| match e {
-                            EditEvent::Set { .. } => Some(true),
-                            EditEvent::Commit { .. } => Some(false),
-                            _ => None,
-                        })
-                        .unwrap_or(false);
-                    let stepped = is_set
-                        && ((out.edit.response.hovered()
-                            && ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. }))))
-                            || (craft::ui::runtime::focus::has(ui.ctx(), out.edit.response.id)
-                                && ui.ctx().input(|i| {
-                                    i.events
-                                        .iter()
-                                        .any(|e| matches!(e, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, pressed: true, .. }))
-                                })));
-                    if out.edit.events.committed().is_some()
-                        && !stepped
-                        && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), out.edit.response.id))
-                    {
-                        app.canvas.focus_page(ui.ctx());
-                    }
+                    font_size_box(ui, app, &size);
                     for (icon, tip, id) in [("grow", "Increase Font Size", "format.growFont"), ("shrink", "Decrease Font Size", "format.shrinkFont")]
                     {
                         IconButton::command(crate::icons::spec(icon), CommandRef::new(id))
