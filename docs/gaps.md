@@ -184,6 +184,8 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
+Options > Advanced > Display offers a default document zoom (#2080): 10–500%, One Page, Page Width or Text Width. New and opened documents use the preference; saved document zoom wins unless the explicit override is enabled. Use document zoom restores the existing behavior. Editing the preference does not change the current view or dirty a document. Closing the last document applies the preference to its blank replacement; independent open views retain their own zoom. Translations are proposed separately in craft-i18n#38. Keyboard shortcuts are outside this PR (#1237).
+
 ## Revision history
 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.
@@ -276,6 +278,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-03 | trivial | #4: a hyphen before a slash and a letter is a line break opportunity, a hyphen before a slash and a digit stays whole (#3408) |
 | 2026-11-03 | trivial | #8: language-packs-2 published and pinned, 75 packs; Danish, German, Dutch, Swedish, Norwegian, Hungarian, Estonian, Croatian, Persian and Esperanto available as Language packs |
 | 2026-11-03 | trivial | #19 narrowed: an ODT saved without edits keeps what WordCraft doesn't model (unedited paragraphs, tables, named sections, indexes, forms, style definitions, page layouts, document properties written back as read). Over the 133-file corpus 95 files round-trip pixel-identical, and the element kinds a save loses fall from 77 to 19 |
+| 2026-11-02 | trivial | Default document zoom (#2080): preferences, saved-zoom precedence and independent views; readiness unchanged. |
 | 2026-11-02 | trivial | Picture hyperlinks show on hover, follow on Ctrl/⌘+click and round-trip as Word stores them (#5267); no ranked gap changed; readiness estimates unchanged |
 | 2026-11-02 | trivial | #26 narrowed: MHT opens and `w:altChunk` content is brought in on open; saving MHT remains |
 | 2026-11-02 | trivial | In Print Layout the horizontal ruler shades the spaces between the caret section's text columns, and their edges drag the spacing (#5197); no ranked gap changed; readiness estimates unchanged |
