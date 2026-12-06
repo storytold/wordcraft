@@ -543,8 +543,13 @@ fn the_balloon_check_reads_painted_text_not_its_name() {
     });
     h.app_frame();
     let card = card(&h);
-    assert!(h.query_all_by_label_contains("Original").any(|n| card.contains_rect(n.rect())), "the card's name still holds the comment's text");
-    assert!(!paints_inside(&h, card, "Original"), "though the card paints none of it: the balloon check reads paint, so it fails");
+    // Since craft-libs#3504 a scrolled-out control reports no bounds over what is now in view, so the name no longer
+    // leaks there either; what this test guards is that the check reads paint.
+    assert!(
+        !h.query_all_by_label_contains("Original").any(|n| card.contains_rect(n.rect())),
+        "a scrolled-out card reports no name where it no longer shows"
+    );
+    assert!(!paints_inside(&h, card, "Original"), "and paints none of the comment's text: the balloon check reads paint, so it fails");
 }
 
 /// #3268: clicking a balloon's Reply button, typing a reply and clicking away posts it as a
