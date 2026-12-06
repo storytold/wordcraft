@@ -93,6 +93,7 @@ impl App {
         if let Some(mtm) = objc2::MainThreadMarker::new() {
             panels::tie(mtm);
         }
+        #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
             native_menu::update(menu, &mut self.app, ctx);
         }
