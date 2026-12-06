@@ -428,7 +428,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
             // A table formula reads the cells around its own cell again.
             if instr.trim_start().starts_with('=') {
                 if let Some((tp, r, c)) = path.cell()
-                    && let Some(t) = s.doc.table(StoryRef::Body, &tp)
+                    && let Some(t) = s.doc.table(story, &tp)
                 {
                     let default_lang = crate::cmd::default_lang(s);
                     let text = match crate::cmd::table_formula::evaluate_field_with(t, Some(&s.doc), default_lang.as_deref(), r, c, instr) {
@@ -576,6 +576,9 @@ fn update_generated(s: &mut Session, in_body: bool, stories: &[StoryRef]) -> Res
 fn update_page_fields(s: &mut Session, stories: &[StoryRef]) -> Result<(), CmdError> {
     use wordcraft_layout::fields::{field_name, field_number, format_switch};
     let formats = page_formats(s);
+    // The results written above can move text to another page, and the layout read for the bookmarks is kept for
+    // the session's revision: lay out again.
+    s.touch();
     let l = s.layout();
     let total = u32::try_from(l.pages.len()).unwrap_or(u32::MAX);
     for &story in stories {
