@@ -11,11 +11,6 @@ description = "WordCraft desktop app"
 workspace = true
 
 [dependencies]
-# The Paragraph dialog's utility-panel window, tied to its document window with NSWindow's
-# addChildWindow:ordered: (unsafe; AGENTS.md names apps/wordcraft/src/panels.rs as the exception).
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSApplicationScripting"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 wordcraft-doc = { workspace = true }
 wordcraft-engine = { workspace = true }
 wordcraft-proof = { workspace = true }
@@ -62,6 +57,11 @@ craft = { workspace = true, features = ["ui-testing"] }
 winresource = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# The Paragraph dialog's utility-panel window, tied to its document window with NSWindow's
+# addChildWindow:ordered: (unsafe; AGENTS.md names apps/wordcraft/src/panels.rs as the exception).
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSApplicationScripting"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 # Finder double-click, Open With, Dock drops and `open -a WordCraft letter.docx` arrive as a
 # kAEOpenDocuments Apple event, which winit doesn't handle (#27).
 craft = { workspace = true, features = ["platform-apple-events", "menu"] }
