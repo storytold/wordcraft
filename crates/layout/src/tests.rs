@@ -2307,6 +2307,57 @@ fn a_list_number_is_never_kerned() {
     assert!((width(1.0) - width(0.0)).abs() < 0.01, "kerned {} vs unkerned {}", width(1.0), width(0.0));
 }
 
+/// #7382: a list flagged to start over after a section break (`w15:restartNumberingAfterBreak`)
+/// does, as in Word for Windows; without the flag it goes on.
+#[test]
+fn a_list_flagged_to_restart_after_a_section_break_starts_over_there() {
+    crate::test_fonts();
+    use wordcraft_doc::section::SectionProps;
+    for (flag, want) in [(true, ["1.", "2.", "1.", "2."]), (false, ["1.", "2.", "3.", "4."])] {
+        let mut d = Document::from_text("a1\na2\nb1\nb2");
+        let numbering = Arc::make_mut(&mut d.numbering);
+        let id = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let abs = numbering.num(id).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|a| a.id == abs).unwrap().restart_after_section_break = flag;
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(3, 2), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 })).unwrap();
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = Some(Box::new(SectionProps::default()));
+        let l = lay(&d);
+        let labels: Vec<String> = l
+            .pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|it| if let Placed::Lines { para, .. } = it { para.label.as_ref().map(|x| x.text.clone()) } else { None })
+            .collect();
+        assert_eq!(labels, want, "flag {flag}");
+    }
+}
+
+/// #7382: the list starts over too when the section it ends has balanced columns, which are laid
+/// out again before the next section (a continuous break).
+#[test]
+fn a_list_flagged_to_restart_starts_over_after_balanced_columns() {
+    crate::test_fonts();
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut d = Document::from_text("a1\na2\na3\nb1\nb2");
+    let numbering = Arc::make_mut(&mut d.numbering);
+    let id = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+    let abs = numbering.num(id).unwrap().abstract_id;
+    numbering.abstracts.iter_mut().find(|a| a.id == abs).unwrap().restart_after_section_break = true;
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(4, 2), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 })).unwrap();
+    let mut s = SectionProps::default();
+    s.columns.count = 2;
+    d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().section = Some(Box::new(s));
+    d.last_section.start = SectionStart::Continuous;
+    let l = lay(&d);
+    let labels: Vec<String> = l
+        .pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .filter_map(|it| if let Placed::Lines { para, .. } = it { para.label.as_ref().map(|x| x.text.clone()) } else { None })
+        .collect();
+    assert_eq!(labels, ["1.", "2.", "3.", "1.", "2."]);
+}
+
 #[test]
 fn break_only_list_has_no_label() {
     crate::test_fonts();
