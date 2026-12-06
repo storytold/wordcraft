@@ -107,7 +107,7 @@ fn resolve_cell(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, ac
         let row = t.rows.get(r);
         t.props.fmt_change.is_some()
             || row.is_some_and(|x| x.props.fmt_change.is_some())
-            || row.and_then(|x| x.cells.get(c)).is_some_and(|x| x.props.fmt_change.is_some())
+            || row.and_then(|x| x.cells.get(c)).is_some_and(|x| x.props.fmt_change.is_some() || x.props.merge_change.is_some())
     });
     if !has {
         return Ok(false);
@@ -518,6 +518,9 @@ fn remap_row_props(mut r: &mut wordcraft_doc::props::RowProps, remap: &[Option<u
 }
 
 fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMut(u32) -> bool) {
+    if let Some(m) = c.merge_change {
+        f(m.rev);
+    }
     while let Some(ch) = c.fmt_change.as_deref() {
         if !f(ch.rev) {
             break;
@@ -528,6 +531,13 @@ fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMu
 
 fn remap_cell_props(mut c: &mut wordcraft_doc::props::CellProps, remap: &[Option<u32>]) -> bool {
     let mut changed = false;
+    if let Some(m) = c.merge_change {
+        let next = lookup_rev(m.rev, remap).map(|rev| wordcraft_doc::props::CellMergeChange { rev, ..m });
+        if next != c.merge_change {
+            c.merge_change = next;
+            changed = true;
+        }
+    }
     while let Some(old) = step_prop_change(&mut c.fmt_change, remap, &mut changed) {
         c = old;
     }
@@ -1054,6 +1064,12 @@ fn changes(s: &Session) -> Vec<Change> {
             for (rev, props) in found.into_iter().flatten() {
                 out.push(Change::format(mk(&path, 0), mk(&path, 0), rev, props));
             }
+            // A tracked merge or split of the cell: merged cells when the cell is in a merge after
+            // it, else split cells (Word for Windows).
+            if let Some(m) = cell.and_then(|x| x.props.merge_change) {
+                let kind = if m.v_merge.is_some() { "cellMerge" } else { "cellSplit" };
+                out.push(Change { a: mk(&path, 0), b: mk(&path, 0), kind, rev: Some(m.rev), props: Vec::new(), style: None });
+            }
         }
         if let Some(ch) = &p.props.fmt_change {
             out.push(Change::format(mk(&path, 0), mk(&path, p.len()), ch.rev, fmt_revisions::para_diff(&p.props)));
@@ -1254,6 +1270,11 @@ pub(super) fn list_changes(s: &mut Session, _: &Value) -> CmdResult {
                 if c.kind == "format" {
                     v["description"] = json!(fmt_revisions::describe(&c.props));
                     v["props"] = json!(c.props);
+                }
+                match c.kind {
+                    "cellMerge" => v["description"] = json!("Merged cells"),
+                    "cellSplit" => v["description"] = json!("Split cells"),
+                    _ => {}
                 }
                 // One end of a move: its name links it with the other end.
                 if let Some(name) = rev.and_then(|r| r.move_name.as_deref()).filter(|_| c.kind.starts_with("move")) {
