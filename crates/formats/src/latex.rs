@@ -4,23 +4,22 @@ use wordcraft_doc::{Document, SectionProps};
 
 pub use craft_latex::{escape_text, latex_to_linear, linear_to_latex};
 
-pub fn import(bytes: &[u8]) -> Document {
-    wordcraft_docx::from_shared_model(craft_latex::import(bytes)).unwrap_or_default()
+use crate::{from_shared, to_shared};
+
+pub fn import(bytes: &[u8]) -> Result<Document, String> {
+    from_shared(craft_latex::import(bytes))
 }
 
-pub fn import_on(bytes: &[u8], page: &SectionProps) -> Document {
-    let mut d = import(bytes);
+pub fn import_on(bytes: &[u8], page: &SectionProps) -> Result<Document, String> {
+    let mut d = import(bytes)?;
     d.last_section = page.clone();
-    d
+    Ok(d)
 }
 
 pub fn parse(text: &str) -> craft_flow::Flow {
     craft_latex::parse(text)
 }
 
-pub fn export(doc: &Document) -> String {
-    match wordcraft_docx::to_shared_model(doc) {
-        Ok(shared) => craft_latex::export(&shared),
-        Err(_) => String::new(),
-    }
+pub fn export(doc: &Document) -> Result<String, String> {
+    Ok(craft_latex::export(&to_shared(doc)?))
 }
