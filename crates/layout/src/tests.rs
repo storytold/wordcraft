@@ -11279,11 +11279,14 @@ fn smart_art_diagram_cjk_labels_maintain_consistent_fallback_font() {
     let db = wordcraft_fonts::FontDb::global();
     const TEST_FONTS: &[&str] = &["DiagBothMincho", "DiagBothGothic", "DiagOnlySymbol"];
     let _cleanup = CleanupDocumentFonts(db, TEST_FONTS);
-    db.add_document_fonts(vec![
-        diagram_test_font("DiagBothMincho", 0x3FF21, 0x3FF22),
-        diagram_test_font("DiagBothGothic", 0x3FF21, 0x3FF22),
-        diagram_test_font("DiagOnlySymbol", 0xF0129, 0xF0129),
-    ]);
+    db.add_document_fonts(
+        vec![
+            diagram_test_font("DiagBothMincho", 0x3FF21, 0x3FF22),
+            diagram_test_font("DiagBothGothic", 0x3FF21, 0x3FF22),
+            diagram_test_font("DiagOnlySymbol", 0xF0129, 0xF0129),
+        ],
+        0,
+    );
 
     // 1. Sans-serif diagram: prefers DiagBothGothic over DiagBothMincho.
     let sans_items = ["\u{3FF21} \u{F0129}", "\u{3FF22}", "\u{F0129}"]
@@ -11416,11 +11419,14 @@ fn mixed_font_diagram_uses_covering_fallback_for_later_missing_characters() {
     let db = wordcraft_fonts::FontDb::global();
     const TEST_FONTS: &[&str] = &["DiagPartAGothic", "DiagPartBGothic", "DiagWholeGothic"];
     let _cleanup = CleanupDocumentFonts(db, TEST_FONTS);
-    db.add_document_fonts(vec![
-        diagram_test_font("DiagPartAGothic", 0x3FF11, 0x3FF11),
-        diagram_test_font("DiagPartBGothic", 0x3FF12, 0x3FF12),
-        diagram_test_font("DiagWholeGothic", 0x3FF11, 0x3FF12),
-    ]);
+    db.add_document_fonts(
+        vec![
+            diagram_test_font("DiagPartAGothic", 0x3FF11, 0x3FF11),
+            diagram_test_font("DiagPartBGothic", 0x3FF12, 0x3FF12),
+            diagram_test_font("DiagWholeGothic", 0x3FF11, 0x3FF12),
+        ],
+        0,
+    );
     let items = [
         ("\u{3FF11}", Some("DiagWholeGothic".to_string())),
         ("\u{3FF11}", Some("Source Sans 3".to_string())),
