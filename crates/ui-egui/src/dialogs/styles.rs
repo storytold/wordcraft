@@ -18,6 +18,7 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use egui::{ColorImage, Context, Ui, Vec2, vec2};
 use serde_json::{Value, json};
 
+use super::StyleFilter;
 use super::host::{DialogHooks, Settle, open_with};
 use crate::WordApp;
 
@@ -65,12 +66,16 @@ enum Request {
     Modify(String),
     /// New Style, based on the style of this name.
     New(String),
+    /// Word's Import/Export…: open the Organizer over this dialog, then come back here.
+    ImportExport,
 }
 
 /// Manage Styles on the dialog stack.
 pub(crate) struct ManageStylesDialog {
     id: DialogId,
     alphabetical: bool,
+    /// Which styles the dialog lists, shared with the Styles pane; `params["filter"]` restores it.
+    filter: StyleFilter,
     /// The selected style's id.
     selected: String,
     /// The `styles.manage` list in the dialog's order, refreshed by `prepare`.
@@ -105,6 +110,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
         });
     let dialog = ManageStylesDialog {
         id: dialog_id(KEY),
+        filter: params.get("filter").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
         alphabetical: false,
         selected,
         styles: Vec::new(),
@@ -128,6 +134,17 @@ impl ManageStylesDialog {
     }
 
     fn body(&mut self, ui: &mut Ui) {
+        let filters = [StyleFilter::InUse, StyleFilter::All, StyleFilter::Custom]
+            .into_iter()
+            .map(|f| Entry::new(f, label(tl!(f.label()))))
+            .collect::<Vec<_>>();
+        let picked_filter = Field::new(label(tl!("Show:")))
+            .show(ui, |ui, _| Select::new(label(tl!("Show:")), Bind::given(self.filter), &filters).show(ui).value().copied())
+            .inner
+            .flatten();
+        if let Some(filter) = picked_filter {
+            self.filter = filter;
+        }
         let sort = [Entry::new(false, label(tl!("As Recommended"))), Entry::new(true, label(tl!("Alphabetical")))];
         let picked = Field::new(label(tl!("Sort order:")))
             .show(ui, |ui, _| Select::new(label(tl!("Sort order:")), Bind::given(self.alphabetical), &sort).show(ui).value().copied())
@@ -179,6 +196,9 @@ impl ManageStylesDialog {
                 _ => {}
             }
         }
+        if self.styles.is_empty() {
+            Text::new(label(tl!("No styles match this filter."))).shade(Shade::Muted).show(ui);
+        }
         let Some(cur) = self.current().cloned() else { return };
         let ty = text_of(&cur, "type");
         let lines = if ty == "table" { 3.0 } else { 2.0 };
@@ -205,6 +225,9 @@ impl ManageStylesDialog {
         }
         let builtin = flag(&cur, "builtIn", true);
         let table = ty == "table";
+        if action(ui, "import_export", label(tl!("Import/Export…")), true, None) {
+            self.requests.push(Request::ImportExport);
+        }
         if action(ui, "modify", label(tl!("Modify…")), !table, Some(label(tl!("Table styles are edited from Table Design.")))) {
             self.requests.push(Request::Modify(style.clone()));
         }
@@ -235,15 +258,15 @@ impl StackDialog for ManageStylesDialog {
     }
 
     fn json_fields(&self) -> Option<Value> {
-        Some(json!({"alphabetical": self.alphabetical, "selected": self.selected}))
+        Some(json!({"alphabetical": self.alphabetical, "filter": self.filter, "selected": self.selected}))
     }
 }
 
 /// Reads the list in the dialog's order from the session (`styles.manage` would reopen the dialog) and keeps the selection on a style that exists.
 fn prepare(app: &mut WordApp, id: DialogId) {
-    let Some(alphabetical) = app.dialog_host.get_by_id::<ManageStylesDialog>(id).map(|d| d.alphabetical) else { return };
+    let Some((alphabetical, filter)) = app.dialog_host.get_by_id::<ManageStylesDialog>(id).map(|d| (d.alphabetical, d.filter)) else { return };
     let list = wordcraft_engine::cmd::para::manage_list(&app.session, alphabetical);
-    let styles = list.as_array().cloned().unwrap_or_default();
+    let styles: Vec<Value> = list.as_array().cloned().unwrap_or_default().into_iter().filter(|st| filter.keep(st)).collect();
     if let Some(d) = app.dialog_host.get_mut_by_id::<ManageStylesDialog>(id) {
         if !styles.iter().any(|x| text_of(x, "id") == d.selected) {
             d.selected = styles.first().map(|x| text_of(x, "id")).unwrap_or_default();
@@ -282,6 +305,9 @@ fn settle(app: &mut WordApp, ctx: &Context, id: DialogId) -> Settle {
             }
             Request::New(based_on) => {
                 super::style_forms::open_new_child(app, &based_on, id);
+            }
+            Request::ImportExport => {
+                super::dialogs_templates::open_organizer(app, "", Some(id));
             }
         }
     }

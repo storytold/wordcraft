@@ -4,6 +4,40 @@ use craft::ui::patterns::dock::{PanePlace, PaneRequest};
 use craft::ui::runtime::env::PaneEdge;
 use egui::vec2;
 
+/// The Navigation pane's tabs switch views: a click on Headings while Results is shown must
+/// bring the outline back. The panel strip reports the click as a selection event, not as the
+/// overflow menu's pick.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_tabs_switch_the_shown_view() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = crate::WordApp::new(
+        wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Chapter\n\nBody")),
+        crate::Services::default(),
+    );
+    app.run("view.navigationPane", serde_json::json!({"value": true})).unwrap();
+    app.ui.nav_tab = "results".into();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app);
+    h.run_steps(4);
+    assert_eq!(h.state().ui.nav_tab, "results");
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, "Headings").click();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.nav_tab, "headings", "clicking the Headings tab switches the pane");
+}
+
+/// The Styles pane's row menu still shows the old "Used in N places" hint. It must be a menu
+/// heading: the declarative menu renders headings, but drops descriptions on enabled entries.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn style_row_menu_shows_the_use_count() {
+    let entries = super::side::style_row_entries(3, true);
+    assert!(entries.first().is_some_and(|e| e.is_heading()), "the count is a visible heading");
+    assert!(entries.first().is_some_and(|e| e.label().as_str().contains('3')), "the count is included");
+    assert!(entries.get(1).is_some_and(|e| e.is_separator()));
+    assert_eq!(entries.get(2).map(|e| e.label().as_str()), Some("Select All Instances"));
+}
+
 /// #1902: Clipboard Delete returns focus to the document like paste does.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
@@ -207,6 +241,9 @@ fn built_in_styles_grey_out_delete_in_the_styles_pane() {
     fn delete_is_disabled(style: &str) -> bool {
         let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
         app.run("styles.create", serde_json::json!({"name": "Callout"})).unwrap();
+        // The Nav port keeps the Styles pane on "Styles in use" by default; this #3032 case
+        // needs the built-in row too, so show every style as the old pane did.
+        app.ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
         // Fonts take effect the frame after they are set, so the first frame only installs them.
         let mut fonts = false;
         let mut h = crate::test_harness::builder().with_size(egui::vec2(400.0, 1200.0)).build_ui_state(
@@ -620,7 +657,8 @@ fn headings_show_their_list_numbers() {
 fn right_clicking_a_style_in_styles_pane_opens_its_menu_without_applying_it() {
     use egui_kittest::kittest::Queryable;
 
-    let app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+    app.ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
     let mut fonts = false;
     let mut h = crate::test_harness::builder().with_size(egui::vec2(400.0, 1200.0)).build_ui_state(
         |ui, app: &mut crate::WordApp| {

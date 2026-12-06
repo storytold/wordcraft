@@ -23,6 +23,10 @@ pub struct Fragment {
     /// Media items referenced by objects in this fragment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::byte_store")]
     pub media: BTreeMap<String, Arc<Vec<u8>>>,
+    /// Whether the copy ended at a paragraph mark. A heading copied with its paragraph mark is a
+    /// section; a partial heading-text selection without one must paste inline.
+    #[serde(default)]
+    pub includes_paragraph_boundary: bool,
 }
 
 impl Fragment {
@@ -1124,7 +1128,13 @@ impl Document {
         crate::control::balance_blocks(&mut blocks);
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        // `off == len` is the end of the text. It only carries the paragraph mark when the copy
+        // started at the paragraph's beginning; a mid-paragraph selection ("Beta" from
+        // "Alpha Beta") ends there too but must stay inline when pasted.
+        let ends_at_paragraph_mark = self.para(b.story, &b.path).is_some_and(|p| b.off >= p.len());
+        let includes_paragraph_boundary =
+            ends_at_paragraph_mark && (a.path != b.path || (a.off == 0 && a.path == b.path));
+        Fragment { blocks, parts, media, includes_paragraph_boundary }
     }
 
     /// A copy of the block at `path` (a whole table, say) as a fragment, with its text boxes.
@@ -1147,7 +1157,7 @@ impl Document {
         crate::control::balance_blocks(&mut blocks);
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        Fragment { blocks, parts, media, includes_paragraph_boundary: false }
     }
 
     /// The table whose whole text `a..b` covers when the range runs across its cells: from the
@@ -1190,7 +1200,7 @@ impl Document {
         let blocks: Vec<Block> = self.body.iter().map(|b| (**b).clone()).collect();
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        Fragment { blocks, parts, media, includes_paragraph_boundary: false }
     }
 
     /// Another document's body as a fragment of this one, to insert: the media, lists, styles,
@@ -1359,7 +1369,7 @@ impl Document {
         }
         let mut blocks: Vec<Block> = src.body.iter().map(|b| (**b).clone()).collect();
         blocks.iter_mut().for_each(|b| link.block(b));
-        Fragment { blocks, parts, media: self.media.clone() }
+        Fragment { blocks, parts, media: self.media.clone(), includes_paragraph_boundary: false }
     }
 
     /// [`Self::adopt_with`] as blocks to place in a story directly (a reader building one): its
@@ -1730,6 +1740,13 @@ impl Document {
                 budget.skipped
             );
         }
+        // A heading is a structural boundary: pasting it into another paragraph must not adopt
+        // that paragraph's style. Keep heading-bearing fragments as whole paragraphs, splitting
+        // the destination in the middle so both halves keep their own style (#1199). Ordinary
+        // inline text, pictures and text boxes keep the existing merge behaviour.
+        if frag.includes_paragraph_boundary && fragment_has_heading(self, &blocks) {
+            return self.insert_heading_fragment(pos, blocks);
+        }
         // Single paragraph: inline insert keeping runs.
         if blocks.len() == 1
             && let Some(Block::Para(src)) = blocks.first()
@@ -1815,6 +1832,45 @@ impl Document {
         }
     }
 
+    /// Insert a heading-bearing fragment as standalone blocks. At a paragraph boundary they go
+    /// before or after the destination; in the middle the destination is split and the blocks go
+    /// between its two halves. Each half keeps the destination's paragraph style; each pasted
+    /// block keeps the source style and outline level.
+    fn insert_heading_fragment(&mut self, pos: &Pos, blocks: Vec<Block>) -> Result<Pos> {
+        let story = pos.story;
+        let target_len = self.para(story, &pos.path).map_or(0, Paragraph::len);
+        let at_start = pos.off == 0;
+        let at_end = pos.off >= target_len;
+        let mut idx = if at_start {
+            pos.path.last()
+        } else if at_end {
+            pos.path.last() + 1
+        } else {
+            self.split_paragraph(pos)?;
+            pos.path.last() + 1
+        };
+        let mut last_was_table = false;
+        for block in blocks {
+            let path = pos.path.with_last(idx);
+            last_was_table = matches!(block, Block::Table(_));
+            self.insert_block(story, &path, block)?;
+            idx += 1;
+        }
+        // A table is not a caret position. A structural paste ending in a table returns the
+        // start of the paragraph after it, the same as the ordinary multi-block paste.
+        if last_was_table {
+            let after = pos.path.with_last(idx);
+            if self.para(story, &after).is_none() {
+                self.insert_block(story, &after, Block::Para(Paragraph::new()))?;
+            }
+            Ok(Pos { story, path: after, off: 0 })
+        } else {
+            let path = pos.path.with_last(idx.saturating_sub(1));
+            let off = self.para(story, &path).map_or(0, Paragraph::len);
+            Ok(Pos { story, path, off })
+        }
+    }
+
     /// Replace every block of a story.
     pub fn set_story(&mut self, story: crate::StoryRef, blocks: Blocks) -> Result<()> {
         let s = self.story_mut(story)?;
@@ -1831,6 +1887,28 @@ fn table_style_para(doc: &Document, pos: &Pos) -> Option<ParaProps> {
     let (tp, _, _) = pos.path.cell()?;
     let id = doc.table(pos.story, &tp)?.props.style.as_deref()?;
     Some(doc.styles.table_style(id)?.para.clone())
+}
+
+/// Whether a copied fragment carries a heading paragraph. Only these pastes need structural
+/// insertion; keeping this narrow preserves Word's ordinary inline paste for text and objects.
+fn fragment_has_heading(doc: &Document, blocks: &[Block]) -> bool {
+    let mut found = false;
+    for b in blocks {
+        each_para(b, 0, &mut |p| {
+            if found {
+                return;
+            }
+            let resolved = doc.styles.resolve_para(&p.props);
+            let style = resolved.style.to_ascii_lowercase();
+            if !style.starts_with("toc") && resolved.outline_level.is_some_and(|l| l < 9) {
+                found = true;
+            }
+        });
+        if found {
+            break;
+        }
+    }
+    found
 }
 
 /// Take the drop cap (and its options) off a paragraph's properties.

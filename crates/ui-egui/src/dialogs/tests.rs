@@ -3070,6 +3070,6 @@ fn manage_styles_opens_on_caret_style() {
     let manage_id = id_of(h.state(), "manageStyles");
     cancel(&mut h, manage_id);
 
-    open_named(&mut h, "manageStyles", json!({"style": "Heading1"}));
+    open_named(&mut h, "manageStyles", json!({"style": "Heading1", "filter": "All"}));
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
