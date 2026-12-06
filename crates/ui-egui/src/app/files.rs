@@ -83,6 +83,13 @@ impl WordApp {
                         self.cancel_closing();
                         return Err(e);
                     }
+                    if let Some(comment) = panes::resolved_comment_draft(self)
+                        && let Err(error) = panes::commit_comment(self, comment)
+                    {
+                        // Save cannot write the draft. Leave the window open so the comment can be reopened.
+                        self.cancel_closing();
+                        return Err(error);
+                    }
                     // A new document or an import-only Word file: ask where through Save As. The
                     // guard goes on once that has saved, on a later frame (#94).
                     if (self.session.path.is_none() || self.legacy_word_path()) && !self.browser_saves() {
