@@ -16819,3 +16819,110 @@ fn opening_open_document_files_reports_section_conversion_errors_without_replaci
         assert_eq!(text(&s), "Incoming document", "{name}");
     }
 }
+
+/// #7069: AutoSave's save (`ifUnchanged`) leaves the document's own file alone once another
+/// program has changed or removed it since the document was opened or saved here. A save the user
+/// asks for still writes it, and AutoSave goes on from there.
+#[test]
+fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("wordcraft-7069-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shared.docx");
+    let p = path.to_string_lossy().to_string();
+    let theirs = crate::io::save_bytes("shared.docx", &wordcraft_doc::Document::from_text("Theirs, newer")).unwrap();
+    // Another program writes the file, each time later than any stamp before (whatever the clock
+    // or file system resolution).
+    let ahead = std::cell::Cell::new(10u64);
+    let write_theirs = || {
+        std::fs::write(&path, &theirs).unwrap();
+        ahead.set(ahead.get() + 10);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(ahead.get());
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    };
+    let mut s = crate::Session::new(wordcraft_doc::Document::from_text("Mine"));
+    s.run("file.save", &json!({"path": p})).unwrap();
+    s.run("text.insert", &json!({"text": "more "})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("the file is as we saved it");
+    assert!(!s.dirty);
+
+    write_theirs();
+    s.run("text.insert", &json!({"text": "again "})).unwrap();
+    let err = s.run("file.save", &json!({"ifUnchanged": true})).unwrap_err().to_string();
+    assert!(err.contains("shared.docx") && err.contains("another program"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "their version stays");
+    assert!(s.dirty);
+    // Removed by another program: not written back either.
+    std::fs::remove_file(&path).unwrap();
+    assert!(s.run("file.save", &json!({"ifUnchanged": true})).is_err());
+    assert!(!path.exists());
+
+    // The user's own Save writes it, and AutoSave goes on from there.
+    write_theirs();
+    s.run("file.save", &json!({})).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), theirs);
+    s.run("text.insert", &json!({"text": "on "})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("saved here last");
+    // A copy written over the file is the file now: AutoSave goes on from it.
+    s.run("file.save", &json!({"path": p, "copy": true})).unwrap();
+    s.run("text.insert", &json!({"text": "copied "})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("the copy is the file now");
+    // Without a record of how the file looked, no conditional write; the user's own save writes.
+    s.disk_stamp = None;
+    s.run("text.insert", &json!({"text": "unknown "})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(s.run("file.save", &json!({"ifUnchanged": true})).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    s.run("file.save", &json!({})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("saved here again");
+
+    // A document opened from the file: the stamp is the one it was read with.
+    let mut o = crate::Session::new(wordcraft_doc::Document::new());
+    o.run("file.open", &json!({"path": p})).unwrap();
+    write_theirs();
+    o.run("text.insert", &json!({"text": "edit "})).unwrap();
+    assert!(o.run("file.save", &json!({"ifUnchanged": true})).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    // Renamed after another program changed it: still changed (a rename keeps the file as it is).
+    let mut r = crate::Session::new(wordcraft_doc::Document::new());
+    r.run("file.open", &json!({"path": p})).unwrap();
+    write_theirs();
+    r.run("file.rename", &json!({"name": "renamed"})).unwrap();
+    r.run("text.insert", &json!({"text": "edit "})).unwrap();
+    assert!(r.run("file.save", &json!({"ifUnchanged": true})).is_err());
+    assert_eq!(std::fs::read(dir.join("renamed.docx")).unwrap(), theirs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #7069 review: the check a save that may write only over an unchanged file makes once its new
+/// bytes are ready, just before they replace the file; the stamp it returns is the written file's.
+#[test]
+fn a_checked_save_writes_only_over_the_file_it_expects() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-7069-checked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shared.docx");
+    let theirs = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    };
+    std::fs::write(&path, b"first").unwrap();
+    let first = crate::io::file_stamp(&path).unwrap();
+    theirs(b"theirs, newer");
+    let doc = wordcraft_doc::Document::from_text("Mine");
+    let opts = crate::io::ExportOptions::default();
+    let err = crate::io::save_path_checked(&path, &doc, None, &opts, Some(first)).unwrap_err();
+    assert!(err.contains("shared.docx") && err.contains("another program"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"theirs, newer");
+    let err = crate::io::save_text_path_checked(&path, "mine", Some(first)).unwrap_err();
+    assert!(err.contains("another program"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"theirs, newer");
+
+    let now = crate::io::file_stamp(&path).unwrap();
+    let stamp = crate::io::save_path_checked(&path, &doc, None, &opts, Some(now)).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), b"theirs, newer");
+    assert_eq!(crate::io::file_stamp(&path), Some(stamp), "the stamp of the file written");
+    let stamp = crate::io::save_text_path_checked(&path, "mine", Some(stamp)).unwrap();
+    assert_eq!(crate::io::file_stamp(&path), Some(stamp));
+    let _ = std::fs::remove_dir_all(&dir);
+}
