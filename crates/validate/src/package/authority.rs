@@ -755,7 +755,7 @@ impl SealedPackage {
     }
 
     /// Resolve a role without recording coverage, including the explicit no-owner fallback.
-    pub(crate) fn owner_rel_selection_legacy(&self, owner: Option<&str>, kind: &str, ct: &str) -> Resolution<PartRef<'_>> {
+    fn owner_rel_selection_legacy(&self, owner: Option<&str>, kind: &str, ct: &str) -> Resolution<PartRef<'_>> {
         match owner {
             Some(owner) => self.owner_rel_part_legacy(owner, kind),
             None => self.find_by_type_legacy(ct),
@@ -906,6 +906,99 @@ impl<'pkg> ContentTypesView<'pkg> {
     }
 }
 
+/// Authority-sealed document owner scope bound to one [`SealedPackage`].
+/// Constructed only by [`CheckCtx::owner_scopes`]; callers cannot forge an arbitrary owner path
+/// or request fallback content-type selection when established owners exist.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct OwnerScope {
+    pkg_id: PackageId,
+    context: OwnerContext,
+}
+
+impl OwnerScope {
+    pub(crate) fn root(&self) -> Option<&str> {
+        self.context.root()
+    }
+
+    pub(crate) fn is_fallback(&self) -> bool {
+        matches!(self.context, OwnerContext::Fallback)
+    }
+
+    fn matches_pkg(&self, pkg: &SealedPackage) -> bool {
+        self.pkg_id == pkg.id
+    }
+}
+
+/// Supporting-part roles whose decoded XML text is consumed by validator checks.
+/// Authority maps each variant internally to its fixed relationship kind and fallback content
+/// type; callers cannot request arbitrary relationship kinds or content types.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SupportingTextRole {
+    Styles,
+    FontTable,
+    Numbering,
+    Settings,
+    CommentsExtended,
+    CommentsIds,
+}
+
+impl SupportingTextRole {
+    fn as_part_role(self) -> SupportingRole {
+        match self {
+            Self::Styles => SupportingRole::Styles,
+            Self::FontTable => SupportingRole::FontTable,
+            Self::Numbering => SupportingRole::Numbering,
+            Self::Settings => SupportingRole::Settings,
+            Self::CommentsExtended => SupportingRole::CommentsExtended,
+            Self::CommentsIds => SupportingRole::CommentsIds,
+        }
+    }
+}
+
+/// Supporting-part roles resolved as opaque [`PartRef`] handles (never returning decoded text).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SupportingRole {
+    Styles,
+    FontTable,
+    Numbering,
+    Settings,
+    Comments,
+    CommentsExtended,
+    CommentsIds,
+    Footnotes,
+    Endnotes,
+}
+
+impl SupportingRole {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Styles => "styles",
+            Self::FontTable => "fontTable",
+            Self::Numbering => "numbering",
+            Self::Settings => "settings",
+            Self::Comments => "comments",
+            Self::CommentsExtended => "commentsExtended",
+            Self::CommentsIds => "commentsIds",
+            Self::Footnotes => "footnotes",
+            Self::Endnotes => "endnotes",
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Styles => crate::package::STYLES_CONTENT_TYPE,
+            Self::FontTable => crate::package::FONT_TABLE_CONTENT_TYPE,
+            Self::Numbering => crate::package::NUMBERING_CONTENT_TYPE,
+            Self::Settings => crate::package::SETTINGS_CONTENT_TYPE,
+            Self::Comments => crate::package::COMMENTS_CONTENT_TYPE,
+            Self::CommentsExtended => crate::package::COMMENTS_EXTENDED_CONTENT_TYPE,
+            Self::CommentsIds => crate::package::COMMENTS_IDS_CONTENT_TYPE,
+            Self::Footnotes => crate::package::FOOTNOTES_CONTENT_TYPE,
+            Self::Endnotes => crate::package::ENDNOTES_CONTENT_TYPE,
+        }
+    }
+}
+
 /// Pure single-part text IR handed to categorized supporting-part and custom-XML extractors.
 #[derive(Clone, Copy)]
 pub(crate) struct ResolvedTextPart<'pkg> {
@@ -914,13 +1007,47 @@ pub(crate) struct ResolvedTextPart<'pkg> {
     pub(crate) decoded: Option<&'pkg str>,
 }
 
-/// Typed media-part payload view handed only to `check_media` for `word/media/*` and
-/// `image`-relationship targets.
-#[derive(Clone, Copy)]
-pub(crate) struct MediaCandidate<'pkg> {
+/// Alternate-raster assessment evidence for a verified magic-mismatched media part.
+/// Unrecognized payloads (including XML or arbitrary binary parts) and unsupported codecs never
+/// expose raw payload bytes outside `package::authority`.
+pub(crate) enum MediaAlternate<'pkg> {
+    /// Bytes do not match any recognized image codec; raw bytes are withheld.
+    Unrecognized,
+    /// Bytes match a recognized image format whose decoder is unavailable; raw bytes are withheld.
+    UnsupportedFormat(craft_image_codecs::Format),
+    /// Bytes match a recognized readable raster codec and are scoped strictly for bounded alternate decoding.
+    ReadableRaster(craft_image_codecs::Format, &'pkg [u8]),
+}
+
+/// Authority-filtered magic-mismatched media candidate handed exclusively to `check_media`.
+/// Constructed only inside `package::authority` for `word/media/*` entries and `image`
+/// relationship targets whose expected format is a checked media kind and whose leading bytes
+/// fail that kind's magic signature.
+pub(crate) struct MediaMismatch<'pkg> {
     pub(crate) name: &'pkg str,
-    pub(crate) bytes: &'pkg [u8],
-    pub(crate) content_type: Option<&'pkg str>,
+    pub(crate) kind: &'static str,
+    bytes: &'pkg [u8],
+}
+
+impl<'pkg> MediaMismatch<'pkg> {
+    /// Classify the candidate's alternate raster encoding inside `package::authority`, exposing
+    /// bytes only when `craft_image_codecs::detect` recognizes a readable raster format.
+    pub(crate) fn alternate_raster(&self) -> MediaAlternate<'pkg> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.bytes*2";
+            scope: "authority-internal alternate raster codec detection for verified magic-mismatched media";
+            loss: "none; raw bytes are exposed only for recognized readable raster formats";
+            fallback: "unrecognized payloads and unreadable formats never expose raw bytes";
+            package_loss: "independent";
+        }
+
+        match craft_image_codecs::detect(self.bytes) {
+            None => MediaAlternate::Unrecognized,
+            Some(format) if !format.caps().read => MediaAlternate::UnsupportedFormat(format),
+            Some(format) => MediaAlternate::ReadableRaster(format, self.bytes),
+        }
+    }
 }
 
 /// Per-XML-part view handed to dynamic XML scan callbacks via `for_each_resolved_story`.
@@ -1115,52 +1242,61 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         content_unavailable(self.pkg, name)
     }
 
-    /// Resolve an owner's supporting part, atomically withholding with coverage note on ambiguity/unknown.
-    pub(crate) fn supporting_part(&mut self, owner: Option<&str>, kind: &'static str, ct: &str) -> Result<Option<PartRef<'pkg>>, Withheld> {
-        match self.pkg.owner_rel_selection_legacy(owner, kind, ct) {
+    /// Resolve an authority-sealed owner's supporting part for a fixed role, atomically withholding
+    /// with a coverage note on ambiguity/unknown or foreign owner scope.
+    pub(crate) fn supporting_part(&mut self, owner: &OwnerScope, role: SupportingRole) -> Result<Option<PartRef<'pkg>>, Withheld> {
+        if !owner.matches_pkg(self.pkg) {
+            return Err(self.withhold(CoverageReason::MismatchedScope));
+        }
+        let kind = role.kind();
+        let ct = role.content_type();
+        match self.pkg.owner_rel_selection_legacy(owner.root(), kind, ct) {
             Resolution::One(part) => Ok(Some(part)),
             Resolution::Absent => Ok(None),
-            Resolution::Ambiguous(reason) => Err(self.withhold(CoverageReason::AmbiguousSupportingPart(kind, owner.map(str::to_string), reason))),
-            Resolution::Unknown(reason) => Err(self.withhold(CoverageReason::UnknownSupportingPart(kind, owner.map(str::to_string), reason))),
+            Resolution::Ambiguous(reason) => {
+                Err(self.withhold(CoverageReason::AmbiguousSupportingPart(kind, owner.root().map(str::to_string), reason)))
+            }
+            Resolution::Unknown(reason) => Err(self.withhold(CoverageReason::UnknownSupportingPart(kind, owner.root().map(str::to_string), reason))),
         }
     }
 
     /// Non-withholding probe for supporting part presence (used when checking whether a rule is active).
-    pub(crate) fn supporting_part_probe(&self, owner: Option<&str>, kind: &str, ct: &str) -> Resolution<PartRef<'pkg>> {
-        self.pkg.owner_rel_selection_legacy(owner, kind, ct)
+    pub(crate) fn supporting_part_probe(&self, owner: &OwnerScope, role: SupportingRole) -> Resolution<PartRef<'pkg>> {
+        if !owner.matches_pkg(self.pkg) {
+            return Resolution::Unknown("foreign owner scope");
+        }
+        self.pkg.owner_rel_selection_legacy(owner.root(), role.kind(), role.content_type())
     }
 
-    /// Resolve an owner's supporting part and return its decoded text view, atomically withholding
-    /// with a coverage note on ambiguity/unknown.
+    /// Resolve an authority-sealed owner's supporting part for a closed text-consuming role and
+    /// return its decoded text view, atomically withholding with a coverage note on mismatch/ambiguity/unknown.
     pub(crate) fn supporting_part_text(
         &mut self,
         scope: TransitionalScope,
-        owner: Option<&str>,
-        kind: &'static str,
-        ct: &str,
+        owner: &OwnerScope,
+        role: SupportingTextRole,
     ) -> Result<Option<ResolvedTextPart<'pkg>>, Withheld> {
-        if !scope.matches(self) {
+        if !scope.matches(self) || !owner.matches_pkg(self.pkg) {
             return Err(self.withhold(CoverageReason::MismatchedScope));
         }
-        let Some(part) = self.supporting_part(owner, kind, ct)? else {
+        let Some(part) = self.supporting_part(owner, role.as_part_role())? else {
             return Ok(None);
         };
         Ok(Some(ResolvedTextPart { part, name: self.pkg.part_name(part), decoded: self.pkg.part_decoded(part) }))
     }
 
     /// Legacy supporting-part resolver that preserves base's secondary name re-lookup (used by
-    /// numbering and style-numbering checks) without exposing general `PartRef -> &str` access.
+    /// numbering and style-numbering checks) for a closed text-consuming role and sealed owner scope.
     pub(crate) fn supporting_part_relookup_text_legacy(
         &mut self,
         scope: TransitionalScope,
-        owner: Option<&str>,
-        kind: &'static str,
-        ct: &str,
+        owner: &OwnerScope,
+        role: SupportingTextRole,
     ) -> Result<Option<(&'pkg str, ResolvedTextPart<'pkg>)>, Withheld> {
-        if !scope.matches(self) {
+        if !scope.matches(self) || !owner.matches_pkg(self.pkg) {
             return Err(self.withhold(CoverageReason::MismatchedScope));
         }
-        let Some(part) = self.supporting_part(owner, kind, ct)? else {
+        let Some(part) = self.supporting_part(owner, role.as_part_role())? else {
             return Ok(None);
         };
         let selected_name = self.pkg.part_name(part);
@@ -1238,15 +1374,16 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         is_tombstone_name(&entry.name) && self.pkg.part_bytes(part).is_some_and(|bytes| bytes.starts_with(&[0xff; 4]))
     }
 
-    /// Typed media payload extractor restricted to `word/media/*` entries and `image` relationship
-    /// targets whose decompressed bytes were retained.
-    pub(crate) fn media_candidates(&self, scope: TransitionalScope) -> Vec<MediaCandidate<'pkg>> {
+    /// Authority-filtered extractor yielding only `word/media/*` entries and `image` relationship
+    /// targets whose expected format is a checked media kind and whose leading bytes fail magic
+    /// matching. Valid media parts and non-checked formats never leave `package::authority`.
+    pub(crate) fn media_mismatches(&self, scope: TransitionalScope) -> Vec<MediaMismatch<'pkg>> {
         observation_contract! {
             rules: "-";
             collections: "field.bytes*1,field.content_types*1,field.entries*1,field.rels*2,type.HashSet*2,type.Vec*2";
-            scope: "typed media byte extraction restricted to word/media/* and image relationship targets";
+            scope: "authority-filtered media mismatch extraction restricted to word/media/* and image relationship targets";
             loss: "archive entry cap, relationship discovery, or decompression budget";
-            fallback: "yields only retained media candidates with available bytes";
+            fallback: "yields only retained checked-kind media parts whose leading bytes fail expected magic";
             package_loss: "independent";
         }
 
@@ -1273,7 +1410,11 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
                     return None;
                 }
                 let bytes = e.bytes.as_deref()?;
-                Some(MediaCandidate { name: &e.name, bytes, content_type: self.pkg.content_types.of(&e.name) })
+                let kind = media_kind(&e.name, self.pkg.content_types.of(&e.name))?;
+                if magic_matches(kind, bytes) {
+                    return None;
+                }
+                Some(MediaMismatch { name: &e.name, kind, bytes })
             })
             .collect()
     }
@@ -1410,17 +1551,17 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         relationships_incomplete(self.pkg, part)
     }
 
-    pub(crate) fn owner_scopes(&self) -> Vec<OwnerContext> {
+    pub(crate) fn owner_scopes(&self) -> Vec<OwnerScope> {
         observation_contract! {
             rules: "-";
             collections: "type.Vec*1";
-            scope: "established main/glossary owner scopes or explicit no-owner fallback";
+            scope: "established main/glossary owner scopes or explicit no-owner fallback, sealed to this package";
             loss: "archive entry or manifest discovery loss";
             fallback: "delegates to ownership::owner_scopes";
             package_loss: "independent";
         }
 
-        owner_scopes(self.pkg)
+        owner_scopes(self.pkg).into_iter().map(|context| OwnerScope { pkg_id: self.pkg.id, context }).collect()
     }
 
     pub(crate) fn build_part_graph(&self) -> PartGraph {
@@ -1507,6 +1648,38 @@ fn is_tombstone_name(name: &str) -> bool {
     name.strip_prefix("[trash]/")
         .and_then(|name| name.strip_suffix(".dat"))
         .is_some_and(|digits| digits.len() == 4 && digits.as_bytes().iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Determine the expected media format kind from file extension or content type.
+fn media_kind(name: &str, ct: Option<&str>) -> Option<&'static str> {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => Some("png"),
+        Some("jpg" | "jpeg") => Some("jpeg"),
+        Some("gif") => Some("gif"),
+        Some("bmp") => Some("bmp"),
+        Some("tif" | "tiff") => Some("tiff"),
+        _ => ct.and_then(|c| match c {
+            "image/png" => Some("png"),
+            "image/jpeg" => Some("jpeg"),
+            "image/gif" => Some("gif"),
+            "image/bmp" => Some("bmp"),
+            "image/tiff" => Some("tiff"),
+            _ => None,
+        }),
+    }
+}
+
+/// Check if the beginning bytes match the expected magic signature for `kind`.
+fn magic_matches(kind: &str, bytes: &[u8]) -> bool {
+    match kind {
+        "png" => bytes.starts_with(b"\x89PNG"),
+        "jpeg" => bytes.starts_with(b"\xFF\xD8\xFF"),
+        "gif" => bytes.starts_with(b"GIF8"),
+        "bmp" => bytes.starts_with(b"BM"),
+        "tiff" => bytes.starts_with(b"\x49\x49\x2A\x00") || bytes.starts_with(b"\x4D\x4D\x00\x2A"),
+        _ => true,
+    }
 }
 
 /// Collect coverage notes for every established owner root that the Transitional scanner cannot interpret.
@@ -3032,7 +3205,7 @@ mod tests {
             assert!(ct_from_wrong_pkg.is_incomplete());
             assert_eq!(ct_from_wrong_pkg.lookup_target_legacy("word/document.xml"), None);
             assert!(ctx_b.content_types_opc(opc_a).is_incomplete());
-            assert!(ctx_b.media_candidates(trans_a).is_empty());
+            assert!(ctx_b.media_mismatches(trans_a).is_empty());
             assert!(ctx_b.audit_complete_archive_records(trans_a).is_err());
         }
         let report_b = acc_b.finish();
@@ -3043,7 +3216,7 @@ mod tests {
         {
             let mut ctx_a2 = pkg_a.context(&mut acc_a2);
             assert!(ctx_a2.content_types(trans_a).is_incomplete());
-            assert!(ctx_a2.media_candidates(trans_a).is_empty());
+            assert!(ctx_a2.media_mismatches(trans_a).is_empty());
             let mut visited = 0usize;
             ctx_a2.for_each_resolved_story(trans_a, |_, _| visited += 1);
             assert_eq!(visited, 0);
@@ -3150,5 +3323,69 @@ mod tests {
 
         pkg.test_remove_content_types(false);
         assert!(matches!(pkg.test_content_unavailable("[Content_Types].xml"), Resolution::Absent));
+    }
+
+    #[test]
+    fn foreign_owner_scope_cannot_select_supporting_part() {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        )
+        .unwrap();
+        let ownerless_bytes = w.finish().unwrap().into_inner();
+        let ownerless_pkg = SealedPackage::open_and_seal(&ownerless_bytes, &mut Acc::with_limits(Limits::default())).unwrap();
+        let mut ownerless_acc = Acc::with_limits(Limits::default());
+        let fallback_owner = {
+            let ctx = ownerless_pkg.context(&mut ownerless_acc);
+            let owners = ctx.owner_scopes();
+            assert_eq!(owners.len(), 1);
+            assert!(owners[0].is_fallback());
+            owners.into_iter().next().unwrap()
+        };
+
+        let target_bytes = build_minimal_transitional_zip(&[(
+            "word/styles.xml",
+            br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#,
+        )]);
+        let target_pkg = SealedPackage::open_and_seal(&target_bytes, &mut Acc::with_limits(Limits::default())).unwrap();
+        let mut target_acc = Acc::with_limits(Limits::default());
+        {
+            let mut ctx = target_pkg.context(&mut target_acc);
+            let scope = ctx.transitional_scope().ok().unwrap();
+            assert!(ctx.supporting_part_text(scope, &fallback_owner, SupportingTextRole::Styles).is_err());
+            assert!(ctx.supporting_part_relookup_text_legacy(scope, &fallback_owner, SupportingTextRole::Styles).is_err());
+            assert!(ctx.supporting_part(&fallback_owner, SupportingRole::Styles).is_err());
+            assert!(matches!(ctx.supporting_part_probe(&fallback_owner, SupportingRole::Styles), Resolution::Unknown(_)));
+        }
+        let report = target_acc.finish();
+        assert_eq!(report.verdict, crate::Verdict::Incomplete);
+        assert!(report.coverage_notes.iter().any(|n| n.contains("different package or validation context")));
+    }
+
+    #[test]
+    fn media_mismatches_withholds_non_media_matching_and_unrecognized_bytes() {
+        let bytes = build_minimal_transitional_zip(&[
+            (
+                "word/_rels/document.xml.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rImgXml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="secret.xml"/></Relationships>"#,
+            ),
+            ("word/secret.xml", br#"<secret>not-an-image</secret>"#),
+            ("word/media/ok.png", b"\x89PNG\r\n\x1a\nrest"),
+            ("word/media/xml_in_png.png", br#"<w:document/>"#),
+            ("word/media/jpeg_in_png.png", b"\xFF\xD8\xFF\xE0\x00\x10JFIF"),
+            ("word/media/vector.svg", b"<svg/>"),
+        ]);
+        let pkg = SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default())).unwrap();
+        let mut acc = Acc::with_limits(Limits::default());
+        let mut ctx = pkg.context(&mut acc);
+        let scope = ctx.transitional_scope().ok().unwrap();
+        let mismatches = ctx.media_mismatches(scope);
+        let names: Vec<_> = mismatches.iter().map(|m| m.name).collect();
+        assert_eq!(names, vec!["word/media/xml_in_png.png", "word/media/jpeg_in_png.png"]);
+        assert!(matches!(mismatches[0].alternate_raster(), MediaAlternate::Unrecognized));
+        assert!(matches!(mismatches[1].alternate_raster(), MediaAlternate::ReadableRaster(craft_image_codecs::Format::Jpeg, _)));
     }
 }

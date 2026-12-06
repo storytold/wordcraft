@@ -39,7 +39,9 @@ mod observed;
 mod ownership;
 mod package;
 use observed::{CompleteSet, Completeness, Observed};
-use ownership::{OwnerContext, OwnerId, PartGraph, PartId};
+#[cfg(test)]
+use ownership::OwnerContext;
+use ownership::{OwnerId, PartGraph, PartId};
 mod reserved;
 mod resolution;
 #[cfg(test)]
@@ -63,7 +65,8 @@ use craft_image_codecs::{self as codecs, CodecError, DecodeOptions, DecodeWarnin
 use serde::Serialize;
 
 use package::authority::{
-    CheckCtx, CheckResult, ContentTypesView, FindingSink, OpcScope, PartRef, ResolvedTextPart, SealedPackage, StoryPartView, TransitionalScope,
+    CheckCtx, CheckResult, ContentTypesView, FindingSink, MediaAlternate, OpcScope, OwnerScope, PartRef, ResolvedTextPart, SealedPackage,
+    StoryPartView, SupportingRole, SupportingTextRole, TransitionalScope,
 };
 #[cfg(test)]
 use package::relationship_kind;
@@ -879,8 +882,8 @@ pub fn validate_bytes(bytes: &[u8]) -> Report {
 /// [`ResolvedTextPart`] + [`FindingSink`] to a pure vocabulary check.
 #[derive(Clone, Copy)]
 enum PartIrKind<'a> {
-    OwnerStyles(Option<&'a str>),
-    OwnerFontTable(Option<&'a str>),
+    OwnerStyles(&'a OwnerScope),
+    OwnerFontTable(&'a OwnerScope),
     CustomProperties,
 }
 
@@ -953,13 +956,13 @@ fn run_pure_part_ir(
     let cap = ctx.limits().facts;
     match kind {
         PartIrKind::OwnerStyles(owner) => {
-            if let Some(view) = ctx.supporting_part_text(scope, owner, "styles", package::STYLES_CONTENT_TYPE)? {
+            if let Some(view) = ctx.supporting_part_text(scope, owner, SupportingTextRole::Styles)? {
                 check(view, cap, &mut ctx.sink());
             }
             Ok(())
         }
         PartIrKind::OwnerFontTable(owner) => {
-            if let Some(view) = ctx.supporting_part_text(scope, owner, "fontTable", package::FONT_TABLE_CONTENT_TYPE)? {
+            if let Some(view) = ctx.supporting_part_text(scope, owner, SupportingTextRole::FontTable)? {
                 check(view, cap, &mut ctx.sink());
             }
             Ok(())
@@ -2068,9 +2071,9 @@ fn check_note_pr(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &Xml
     for (index, owner) in owners.iter().enumerate() {
         let index = OwnerId(index);
         let selected = [
-            ctx.supporting_part(owner.root(), "settings", package::SETTINGS_CONTENT_TYPE),
-            ctx.supporting_part(owner.root(), "footnotes", package::FOOTNOTES_CONTENT_TYPE),
-            ctx.supporting_part(owner.root(), "endnotes", package::ENDNOTES_CONTENT_TYPE),
+            ctx.supporting_part(owner, SupportingRole::Settings),
+            ctx.supporting_part(owner, SupportingRole::Footnotes),
+            ctx.supporting_part(owner, SupportingRole::Endnotes),
         ];
         let discovered = !ctx.owner_discovery_unavailable(owner.root());
         let complete =
@@ -2127,7 +2130,7 @@ fn check_note_pr(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &Xml
         let fwd_ready = [forward_ok[0] && selected[1].is_ok(), forward_ok[1] && selected[2].is_ok()];
         check_owner_note_pr(xml, owner_map, index, selected_names, fwd_ready, reverse_ok, &mut ctx.sink());
     }
-    if owners == [OwnerContext::Fallback]
+    if matches!(owners.as_slice(), [o] if o.is_fallback())
         && (special_notes.iter().any(|(part, ..)| part_owners(owner_map, part).is_empty())
             || note_listings.0.iter().chain(&note_listings.1).any(|(_, part)| part_owners(owner_map, part).is_empty()))
     {
@@ -2901,7 +2904,7 @@ fn check_comment_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml:
         package_loss: "independent";
     }
 
-    if check_owned_ids(ctx, scope, xml, "comments", package::COMMENTS_CONTENT_TYPE, |f| &f.comment_defs, |f| &f.comment_refs).ran() {
+    if check_owned_ids(ctx, scope, xml, SupportingRole::Comments, |f| &f.comment_defs, |f| &f.comment_refs).ran() {
         ctx.ran("ID-COMMENT-REF");
     }
     Ok(())
@@ -2948,8 +2951,8 @@ fn check_note_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
         package_loss: "independent";
     }
 
-    let footnotes = check_owned_ids(ctx, scope, xml, "footnotes", package::FOOTNOTES_CONTENT_TYPE, |f| &f.footnote_defs, |f| &f.footnote_refs);
-    let endnotes = check_owned_ids(ctx, scope, xml, "endnotes", package::ENDNOTES_CONTENT_TYPE, |f| &f.endnote_defs, |f| &f.endnote_refs);
+    let footnotes = check_owned_ids(ctx, scope, xml, SupportingRole::Footnotes, |f| &f.footnote_defs, |f| &f.footnote_refs);
+    let endnotes = check_owned_ids(ctx, scope, xml, SupportingRole::Endnotes, |f| &f.endnote_defs, |f| &f.endnote_refs);
     if footnotes.merge(endnotes).ran() {
         ctx.ran("REF-NOTE");
     }
@@ -3043,7 +3046,7 @@ impl JoinCompletion {
 
 /// Only a selected document root carries this owner-wide skipped reference obligation.
 /// Never-loaded supporting stories retain amendment 4's independent-category policy.
-fn owner_document_unreadable(ctx: &CheckCtx<'_, '_>, owner: &OwnerContext) -> bool {
+fn owner_document_unreadable(ctx: &CheckCtx<'_, '_>, owner: &OwnerScope) -> bool {
     observation_contract! {
         rules: "-";
         collections: "-";
@@ -3068,8 +3071,7 @@ fn check_owned_ids(
     ctx: &mut CheckCtx<'_, '_>,
     scope: TransitionalScope,
     xml: &XmlScan,
-    kind: &'static str,
-    ct: &str,
+    role: SupportingRole,
     definitions: fn(&scan::StoryFacts) -> &Observed<Vec<(DecimalId, String)>>,
     references: fn(&scan::StoryFacts) -> &Observed<Vec<(DecimalId, String)>>,
 ) -> JoinCompletion {
@@ -3091,7 +3093,7 @@ fn check_owned_ids(
         // An unknown main can leave a typed or conventional document root outside
         // the fallback scope. Its references were never joined, so vacuous success
         // would overclaim coverage even when its content type is absent.
-        let unselected_root = matches!(owner, OwnerContext::Fallback)
+        let unselected_root = owner.is_fallback()
             && matches!(ctx.main_name(), Resolution::Unknown(_))
             && ctx.file_parts().any(|part| {
                 let name = ctx.part_name(part);
@@ -3104,7 +3106,7 @@ fn check_owned_ids(
             completion.skipped = true;
             continue;
         }
-        let source = ctx.supporting_part(owner.root(), kind, ct);
+        let source = ctx.supporting_part(owner, role);
         let observed = match source {
             Ok(Some(part_ref)) => {
                 let name = ctx.part_name(part_ref);
@@ -3147,10 +3149,10 @@ fn check_owned_ids(
         let refs = refs.prefix();
         completion.active |= matches!(source, Ok(Some(_))) || !refs.is_empty();
         let mut sink = ctx.sink();
-        match kind {
-            "comments" => report_missing(&mut sink, "ID-COMMENT-REF", refs, &defs, "w:commentReference id"),
-            "footnotes" => report_missing_note(&mut sink, refs, &defs, "footnote"),
-            "endnotes" => report_missing_note(&mut sink, refs, &defs, "endnote"),
+        match role {
+            SupportingRole::Comments => report_missing(&mut sink, "ID-COMMENT-REF", refs, &defs, "w:commentReference id"),
+            SupportingRole::Footnotes => report_missing_note(&mut sink, refs, &defs, "footnote"),
+            SupportingRole::Endnotes => report_missing_note(&mut sink, refs, &defs, "endnote"),
             _ => {}
         }
     }
@@ -3193,7 +3195,7 @@ fn report_unreferenced_comments(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalS
     let owners = ctx.owner_scopes();
     for (index, owner) in owners.iter().enumerate() {
         let index = OwnerId(index);
-        if ctx.supporting_part(owner.root(), "comments", package::COMMENTS_CONTENT_TYPE).is_err() {
+        if ctx.supporting_part(owner, SupportingRole::Comments).is_err() {
             // Neither candidate's use as the owner's comments source is established.
             incomplete_owners.insert(index);
         }
@@ -3330,7 +3332,7 @@ fn descendant_discovery_incomplete(ctx: &CheckCtx<'_, '_>, graph: &PartGraph, ow
         package_loss: "independent";
     }
 
-    if ctx.owner_scopes() == [OwnerContext::Fallback] {
+    if matches!(ctx.owner_scopes().as_slice(), [o] if o.is_fallback()) {
         return !ctx.all_ownership_discovery_complete();
     }
     graph.parts(owner).any(|part| ctx.relationships_incomplete(part))
@@ -3358,7 +3360,7 @@ fn check_style_refs(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
     let mut parsed_any = false;
     let mut selection_ambiguous = false;
     for owner in &owners {
-        let selection = ctx.supporting_part_text(scope, owner.root(), "styles", package::STYLES_CONTENT_TYPE);
+        let selection = ctx.supporting_part_text(scope, owner, SupportingTextRole::Styles);
         selection_ambiguous |= selection.is_err();
         let style_part = match selection {
             Ok(Some(view)) => view,
@@ -3454,9 +3456,9 @@ fn check_vocabulary(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> Che
 
     let owners = ctx.owner_scopes();
     for owner in &owners {
-        let res = run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::OwnerStyles(owner.root()), check_styles_vocabulary), ctx, scope);
+        let res = run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::OwnerStyles(owner), check_styles_vocabulary), ctx, scope);
         ctx.consume_result(res);
-        let res = run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::OwnerFontTable(owner.root()), check_font_table_vocabulary), ctx, scope);
+        let res = run_pre_xml_check(&PreXmlCheckEntry::PurePartIr(PartIrKind::OwnerFontTable(owner), check_font_table_vocabulary), ctx, scope);
         ctx.consume_result(res);
     }
     let custom_properties_res =
@@ -3665,7 +3667,7 @@ fn check_numbering(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
     let mut num_sets: Vec<Option<CompleteSet<DecimalId>>> = Vec::with_capacity(owners.len());
     let mut style_checks: Vec<(String, ResolvedTextPart<'_>, CompleteSet<DecimalId>)> = Vec::new();
     for owner in &owners {
-        let selection = ctx.supporting_part_relookup_text_legacy(scope, owner.root(), "numbering", package::NUMBERING_CONTENT_TYPE);
+        let selection = ctx.supporting_part_relookup_text_legacy(scope, owner, SupportingTextRole::Numbering);
         let num_part = match selection {
             Ok(Some((selected_name, relooked))) => Some((selected_name.to_string(), relooked)),
             Ok(None) | Err(_) => None,
@@ -3695,8 +3697,7 @@ fn check_numbering(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
         let num_set = if ctx.owner_discovery_unavailable(owner.root()) { None } else { num_set };
         // Each owner's styles are checked against that owner's own numbering set, and only when it
         // could actually be examined.
-        if let Ok(Some((selected_name, relooked))) =
-            ctx.supporting_part_relookup_text_legacy(scope, owner.root(), "styles", package::STYLES_CONTENT_TYPE)
+        if let Ok(Some((selected_name, relooked))) = ctx.supporting_part_relookup_text_legacy(scope, owner, SupportingTextRole::Styles)
             && let Some(set) = &num_set
         {
             style_checks.push((selected_name.to_string(), relooked, set.clone()));
@@ -3904,8 +3905,8 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
     let active_owners: Vec<bool> = owners
         .iter()
         .map(|owner| {
-            !matches!(ctx.supporting_part_probe(owner.root(), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE), Resolution::Absent)
-                || !matches!(ctx.supporting_part_probe(owner.root(), "commentsIds", package::COMMENTS_IDS_CONTENT_TYPE), Resolution::Absent)
+            !matches!(ctx.supporting_part_probe(owner, SupportingRole::CommentsExtended), Resolution::Absent)
+                || !matches!(ctx.supporting_part_probe(owner, SupportingRole::CommentsIds), Resolution::Absent)
         })
         .collect();
     if !active_owners.iter().any(|&active| active) {
@@ -3917,7 +3918,7 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
             continue;
         }
         let i = OwnerId(i);
-        let comments_source = ctx.supporting_part(owner.root(), "comments", package::COMMENTS_CONTENT_TYPE);
+        let comments_source = ctx.supporting_part(owner, SupportingRole::Comments);
         let comments_name = match comments_source {
             Ok(Some(part)) => Some(ctx.part_name(part)),
             Ok(None) | Err(_) => None,
@@ -3969,7 +3970,7 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
             if comments_complete { Completeness::Complete } else { Completeness::Incomplete("comments paragraphs unavailable") },
         )
         .into_complete_set();
-        let ext_source = ctx.supporting_part_text(scope, owner.root(), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE);
+        let ext_source = ctx.supporting_part_text(scope, owner, SupportingTextRole::CommentsExtended);
         let ext = match ext_source {
             Ok(Some(view)) => {
                 let name = view.name.to_string();
@@ -4006,7 +4007,7 @@ fn check_commentex(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &X
         }
         // commentsIds ids keep their own part name, so an unmatched id is reported at the part it
         // came from, never at another owner's (H9).
-        let cid = match ctx.supporting_part_text(scope, owner.root(), "commentsIds", package::COMMENTS_IDS_CONTENT_TYPE) {
+        let cid = match ctx.supporting_part_text(scope, owner, SupportingTextRole::CommentsIds) {
             Ok(Some(view)) => read_comments_ids(ctx, view, xml, cap),
             Ok(None) | Err(_) => None,
         };
@@ -4176,7 +4177,7 @@ fn check_custom_xml(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &
             per_owner.push(None);
             continue;
         }
-        let selection = ctx.supporting_part_text(scope, owner.root(), "settings", package::SETTINGS_CONTENT_TYPE);
+        let selection = ctx.supporting_part_text(scope, owner, SupportingTextRole::Settings);
         let settings_view = match selection {
             Ok(Some(view)) => view,
             Err(_) => {
@@ -4333,7 +4334,7 @@ fn report_missing_note(sink: &mut FindingSink<'_>, refs: &[(DecimalId, String)],
 fn check_media(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlScan) -> CheckResult {
     observation_contract! {
         rules: "MEDIA-MAGIC";
-        collections: "access.missing*1,field.bytes*1,type.Vec*6";
+        collections: "access.missing*1,type.Vec*6";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
         fallback: "retain the signature Error when neither basis for a Warning is established and explain decoder budget loss, incomplete TIFF directories, or skipped assessment of a recognized encoding";
@@ -4349,67 +4350,66 @@ fn check_media(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: &XmlSc
     let mut tiff_directory_bound = Vec::new();
     let mut deferred_tiffs: Vec<(&str, &str, DeferredTiff<'_>)> = Vec::new();
     let mut warnings = Vec::new();
-    for candidate in ctx.media_candidates(scope) {
+    for candidate in ctx.media_mismatches(scope) {
         let name = candidate.name;
+        let kind = candidate.kind;
         let l = name.to_ascii_lowercase();
-        let bytes = candidate.bytes;
-        let Some(kind) = media_kind(name, candidate.content_type) else { continue };
-        if magic_matches(kind, bytes) {
-            continue;
-        }
         let unused = drawing_targets.get_or_insert_with(|| possible_drawing_targets(ctx, xml)).as_ref().is_some_and(|targets| targets.missing(&l));
         let warn = unused
-            || match codecs::detect(bytes) {
-                Some(format) if !format.caps().read => {
+            || match candidate.alternate_raster() {
+                MediaAlternate::UnsupportedFormat(format) => {
                     ctx.note(format!("MEDIA-MAGIC: {} encoding in {name} was not assessed because its decoder is unavailable", format.name()));
                     false
                 }
-                Some(format) => match decode_alternate_image_step(format, bytes, ctx.limits().part_bytes, &mut decode_bytes, true) {
-                    Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
-                    Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
-                    Ok(AlternateStep::Done(AlternateAssessment::Unassessed)) => {
-                        ctx.note(format!("MEDIA-MAGIC: {} encoding in {name} was not assessed by the validator", format.name()));
-                        false
-                    }
-                    Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound))) => {
-                        tiff_directory_incomplete.push(name);
-                        if let Some(reason) = bound {
-                            tiff_directory_bound.push((name, reason));
+                MediaAlternate::ReadableRaster(format, bytes) => {
+                    match decode_alternate_image_step(format, bytes, ctx.limits().part_bytes, &mut decode_bytes, true) {
+                        Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
+                        Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
+                        Ok(AlternateStep::Done(AlternateAssessment::Unassessed)) => {
+                            ctx.note(format!("MEDIA-MAGIC: {} encoding in {name} was not assessed by the validator", format.name()));
+                            false
                         }
-                        false
-                    }
-                    Ok(AlternateStep::DeferredTiff(deferred)) => {
-                        deferred_tiffs.push((name, kind, deferred));
-                        continue;
-                    }
-                    // A budget stop is a lost assessment, never evidence the pixels failed to decode: no verdict
-                    // is made from it in either direction (neither the Error nor the Warning grade).
-                    Err(CodecError::LimitExceeded(reason)) => {
-                        if format == Format::Tiff {
-                            tiff_decode_limited.push((name, reason));
-                        } else {
-                            decode_limited_at.get_or_insert((name, reason));
+                        Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound))) => {
+                            tiff_directory_incomplete.push(name);
+                            if let Some(reason) = bound {
+                                tiff_directory_bound.push((name, reason));
+                            }
+                            false
                         }
-                        continue;
-                    }
-                    // Compare variants without binding the external enum's named fields.
-                    // The observation recognizer only admits patterns that keep those fields opaque.
-                    Err(error)
-                        if std::mem::discriminant(&error) == std::mem::discriminant(&CodecError::Unsupported { format, reason: String::new() }) =>
-                    {
-                        ctx.note(format!("MEDIA-MAGIC: pixels in {name} were not assessed because the codec declined the layout ({error})"));
-                        false
-                    }
-                    Err(_) => {
-                        // An adapter can report a refusal as plain malformed data. Name the layouts
-                        // that the header alone shows the codec declines by construction.
-                        if let Some(reason) = media_boundary::declined_layout(format, media_boundary::coded_image(format, bytes)) {
-                            ctx.note(format!("MEDIA-MAGIC: pixels in {name} were not assessed because the codec declined the layout ({reason})"));
+                        Ok(AlternateStep::DeferredTiff(deferred)) => {
+                            deferred_tiffs.push((name, kind, deferred));
+                            continue;
                         }
-                        false
+                        // A budget stop is a lost assessment, never evidence the pixels failed to decode: no verdict
+                        // is made from it in either direction (neither the Error nor the Warning grade).
+                        Err(CodecError::LimitExceeded(reason)) => {
+                            if format == Format::Tiff {
+                                tiff_decode_limited.push((name, reason));
+                            } else {
+                                decode_limited_at.get_or_insert((name, reason));
+                            }
+                            continue;
+                        }
+                        // Compare variants without binding the external enum's named fields.
+                        // The observation recognizer only admits patterns that keep those fields opaque.
+                        Err(error)
+                            if std::mem::discriminant(&error)
+                                == std::mem::discriminant(&CodecError::Unsupported { format, reason: String::new() }) =>
+                        {
+                            ctx.note(format!("MEDIA-MAGIC: pixels in {name} were not assessed because the codec declined the layout ({error})"));
+                            false
+                        }
+                        Err(_) => {
+                            // An adapter can report a refusal as plain malformed data. Name the layouts
+                            // that the header alone shows the codec declines by construction.
+                            if let Some(reason) = media_boundary::declined_layout(format, media_boundary::coded_image(format, bytes)) {
+                                ctx.note(format!("MEDIA-MAGIC: pixels in {name} were not assessed because the codec declined the layout ({reason})"));
+                            }
+                            false
+                        }
                     }
-                },
-                None => false,
+                }
+                MediaAlternate::Unrecognized => false,
             };
         if warn {
             // Save one extra Warning to exercise the existing overflow path. Emit Errors first
@@ -4783,38 +4783,6 @@ fn relationship_targets(ctx: &CheckCtx<'_, '_>, kind: &str) -> HashSet<String> {
         }
     }
     set
-}
-
-/// Determine the expected media format kind from file extension or content type.
-fn media_kind(name: &str, ct: Option<&str>) -> Option<&'static str> {
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("png") => Some("png"),
-        Some("jpg" | "jpeg") => Some("jpeg"),
-        Some("gif") => Some("gif"),
-        Some("bmp") => Some("bmp"),
-        Some("tif" | "tiff") => Some("tiff"),
-        _ => ct.and_then(|c| match c {
-            "image/png" => Some("png"),
-            "image/jpeg" => Some("jpeg"),
-            "image/gif" => Some("gif"),
-            "image/bmp" => Some("bmp"),
-            "image/tiff" => Some("tiff"),
-            _ => None,
-        }),
-    }
-}
-
-/// Check if the beginning bytes match the expected magic signature for `kind`.
-fn magic_matches(kind: &str, bytes: &[u8]) -> bool {
-    match kind {
-        "png" => bytes.starts_with(b"\x89PNG"),
-        "jpeg" => bytes.starts_with(b"\xFF\xD8\xFF"),
-        "gif" => bytes.starts_with(b"GIF8"),
-        "bmp" => bytes.starts_with(b"BM"),
-        "tiff" => bytes.starts_with(b"\x49\x49\x2A\x00") || bytes.starts_with(b"\x4D\x4D\x00\x2A"),
-        _ => true,
-    }
 }
 
 #[cfg(test)]
