@@ -141,7 +141,7 @@ fn toc_skips_a_heading_deleted_as_a_whole() {
         s.run("select.text", &json!({"text": t})).unwrap();
         s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
     }
-    let num = s.doc.numbering.add_list(wordcraft_doc::ListKind::Numbered);
+    let num = std::sync::Arc::make_mut(&mut s.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
     for b in s.doc.body.iter_mut() {
         if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b)
             && p.props.style.as_deref() == Some("Heading1")
