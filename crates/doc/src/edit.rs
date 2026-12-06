@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::para::{InlineObject, OBJ, Run};
-use crate::props::{CharProps, ParaProps};
+use crate::props::{CharProps, ParaProps, VMerge};
 use crate::{Block, Blocks, DocError, Document, Paragraph, Part, PartKind, Path, Pos, Result, para_block};
 use crate::{Table, table::MAX_TABLE_DEPTH};
 
@@ -810,9 +810,53 @@ impl Document {
         n
     }
 
+    /// Where text typed at `pos` goes when `pos` is in a cell that a merged cell above covers: the
+    /// start of the merged cell, since a covered cell shows nothing and a file has no place for
+    /// what it holds. `Ok(None)` when no cell on the way to `pos` is covered (a continuation with no
+    /// merged cell above it is not), an error when the merged cell has no paragraph to start with.
+    fn covered_target(&self, pos: &Pos) -> Result<Option<Pos>> {
+        let Some(mut blocks) = self.story(pos.story) else { return Ok(None) };
+        let path: &[u32] = &pos.path.0;
+        for (depth, step) in pos.path.parent().chunks(3).enumerate() {
+            let [block, row, cell] = step else { return Ok(None) };
+            let Some(Block::Table(t)) = blocks.get(*block as usize).map(|b| &**b) else { return Ok(None) };
+            let (row, cell) = (*row as usize, *cell as usize);
+            let Some(here) = t.rows.get(row).and_then(|r| r.cells.get(cell)) else { return Ok(None) };
+            if here.props.vmerge == VMerge::Continue
+                && let Some((top, _)) = t.vertical_extent(row, cell)
+                && let Some(merged) = t.cell_at_grid(top, t.grid_col(row, cell))
+                // Continuations with no merged cell above them have no cell to send text to.
+                && t.rows.get(top).and_then(|r| r.cells.get(merged)).is_some_and(|c| c.props.vmerge == VMerge::Restart)
+            {
+                let mut target: Vec<u32> = path[..depth * 3].to_vec();
+                target.extend([*block, top as u32, merged as u32, 0]);
+                let starts_with_para =
+                    t.rows.get(top).and_then(|r| r.cells.get(merged)).and_then(|c| c.blocks.first()).is_some_and(|b| matches!(**b, Block::Para(_)));
+                if !starts_with_para {
+                    return Err(DocError::Invalid("this cell is under a merged cell that does not start with a paragraph".into()));
+                }
+                return Ok(Some(Pos { story: pos.story, path: Path(target), off: 0 }));
+            }
+            blocks = &here.blocks;
+        }
+        Ok(None)
+    }
+
+    /// An object or a paragraph break can't be put in a covered cell, and isn't moved: an error.
+    fn refuse_covered(&self, pos: &Pos) -> Result<()> {
+        match self.covered_target(pos)? {
+            Some(_) => Err(DocError::Invalid("this cell is under a merged cell, which holds paragraph breaks and objects".into())),
+            None => Ok(()),
+        }
+    }
+
     /// Insert plain text at `pos` (`\n` inside `s` is a manual line break; use
     /// [`Document::split_paragraph`] for paragraph breaks). Returns the position after it.
     pub fn insert_text(&mut self, pos: &Pos, s: &str, props: &CharProps) -> Result<Pos> {
+        // The target is in a cell no merged cell covers, so this does not loop.
+        if let Some(target) = self.covered_target(pos)? {
+            return self.insert_text(&target, s, props);
+        }
         let p = self.para_mut(pos.story, &pos.path)?;
         let n = p.insert_text(pos.off, s, props)?;
         Ok(Pos { off: pos.off + n, ..pos.clone() })
@@ -820,6 +864,7 @@ impl Document {
 
     /// Insert an inline object at `pos`; returns the position after it.
     pub fn insert_object(&mut self, pos: &Pos, obj: InlineObject, props: &CharProps) -> Result<Pos> {
+        self.refuse_covered(pos)?;
         let p = self.para_mut(pos.story, &pos.path)?;
         p.insert_object(pos.off, obj, props)?;
         Ok(Pos { off: pos.off + crate::para::OBJ.len_utf8(), ..pos.clone() })
@@ -831,6 +876,7 @@ impl Document {
     /// one is plain (Word: Enter makes a normal paragraph). A split at offset 0 is unchanged.
     /// A drop cap that comes from a paragraph style, not the paragraph, is not cleared.
     pub fn split_paragraph(&mut self, pos: &Pos) -> Result<Pos> {
+        self.refuse_covered(pos)?;
         let i = pos.path.last();
         let mut tail = self.para_mut(pos.story, &pos.path)?.split_off(pos.off)?;
         if pos.off > 0 {
