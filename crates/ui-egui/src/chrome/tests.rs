@@ -76,16 +76,43 @@ fn new_app() -> WordApp {
     WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default())
 }
 
-/// A saved .docx (so AutoSave can cover it) in the harness.
-fn autosave_harness() -> (egui_kittest::Harness<'static, WordApp>, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("wordcraft-ui-autosave-label-{}", std::process::id()));
+/// How [`autosave_harness`] has the saved file in its window.
+#[derive(Debug, PartialEq)]
+enum Reopen {
+    /// The window that saved it.
+    No,
+    /// Opened in a fresh window, read from disk.
+    FromDisk,
+    /// Opened in a fresh window from its bytes, which only names the file.
+    FromBytes,
+}
+
+/// A saved .docx (so AutoSave can cover it), or the same file opened in a fresh window as
+/// `reopen` says, with the title bar drawn over it. `files` answers a later Save As pick.
+fn autosave_harness(
+    reopen: Reopen,
+    files: &std::sync::Arc<craft::host::ScriptedFiles>,
+) -> (egui_kittest::Harness<'static, WordApp>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("wordcraft-ui-autosave-label-{}-{reopen:?}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("draft.docx");
-    let mut a = new_app();
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default())
+        .with_host(std::sync::Arc::new(craft::host::Host::builder(crate::APP).files(files.clone()).build()));
     a.run("text.insert", json!({"text": "Hello"})).unwrap();
     a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
     assert!(a.autosaves(), "a saved .docx is covered by AutoSave");
+    if reopen != Reopen::No {
+        a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default())
+            .with_host(std::sync::Arc::new(craft::host::Host::builder(crate::APP).files(files.clone()).build()));
+        if reopen == Reopen::FromBytes {
+            let data = wordcraft_engine::cmd::insert::base64_encode(&std::fs::read(&path).unwrap());
+            a.execute("file.open", json!({"path": path.to_string_lossy(), "data": data})).unwrap();
+        } else {
+            a.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+        }
+        assert!(!a.autosaves(), "an opened file waits for the user's go-ahead");
+    }
     let h = harness(a);
     (h, dir)
 }
@@ -93,7 +120,8 @@ fn autosave_harness() -> (egui_kittest::Harness<'static, WordApp>, std::path::Pa
 /// #3370: clicking the AutoSave switch label toggles AutoSave on and off.
 #[test]
 fn clicking_the_autosave_label_toggles_autosave() {
-    let (mut h, dir) = autosave_harness();
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::new());
+    let (mut h, dir) = autosave_harness(Reopen::No, &files);
     assert!(h.state().autosaves());
     h.get_by_label("AutoSave").click();
     crate::test_harness::frames(&mut h, 2);
@@ -101,6 +129,35 @@ fn clicking_the_autosave_label_toggles_autosave() {
     h.get_by_label("AutoSave").click();
     crate::test_harness::frames(&mut h, 2);
     assert!(h.state().autosaves(), "and clicking it again turns it back on");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3307: a file opened, not saved, in this window had the switch greyed out, and clicking it
+/// asked for Save As. Clicking it now turns AutoSave on for that file.
+#[test]
+fn clicking_autosave_on_an_opened_file_turns_it_on() {
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::new());
+    let (mut h, dir) = autosave_harness(Reopen::FromDisk, &files);
+    h.get_by_label("AutoSave").click();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.state().autosaves(), "the switch turned AutoSave on");
+    assert!(h.state().dialog_host.is_empty() && h.state().file_dialog.is_none(), "without Save As");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A document opened from bytes only names its file, so the switch can't hand that file to
+/// AutoSave: it shows the block and clicking it asks for Save As, after which AutoSave is on.
+#[test]
+fn clicking_autosave_on_a_document_opened_from_bytes_asks_for_save_as() {
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::new());
+    let (mut h, dir) = autosave_harness(Reopen::FromBytes, &files);
+    assert_eq!(h.state().autosave_switch_block(), Some(crate::AutoSaveBlock::NotSavedHere));
+    let copy = dir.join("copy.docx");
+    files.queue(craft::host::Picked::Paths(vec![copy.clone()]));
+    h.get_by_label("AutoSave").click();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(copy.is_file(), "Save As saved a copy");
+    assert!(h.state().autosaves(), "AutoSave covers the copy");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -581,15 +638,24 @@ fn status_fit_settles_and_resizes_without_discard_loops() {
 /// #5886: status bar controls fit is per-window and settles without repaint or discard loops across wide and narrow windows.
 #[test]
 fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use craft::host::{Host, InlineJobs};
+    use craft::ui::InstallSpec;
+    use craft::ui::testing::windows::FakeSystem;
     use craft_ui_test_kit::windows::Windows as Kit;
     use egui::{Pos2, Rect, ViewportId, ViewportInfo, vec2};
 
     // 1. Multi-window rendering (`Kit`): both wide (800 pt root) and narrow (400 pt child) windows
     // render together on the same egui context each frame without overwriting each other's `status_fit`.
-    let kit = Kit::new();
-    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+    // Run background texture renders inline so a page-picture wake from `TextureLoader` cannot race
+    // the verification pass's `delay > Duration::ZERO` assertion.
+    let jobs = Arc::new(InlineJobs);
+    let kit = Kit::with(InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(FakeSystem::new())).jobs(jobs.clone()));
+    let host = Host::builder(crate::APP).i18n(crate::i18n::catalogs()).lang(craft::i18n::Lang::EN).jobs(jobs).build();
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default())
+        .with_host(Arc::new(host));
 
     let win1 = a.windows.shown();
     a.new_window();
@@ -667,13 +733,19 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
             full.drop_without_applying_deltas();
             (passes, delay)
         };
-        for _ in 0..4 {
+        // The canvas requests one repaint when its page places settle, and the next pass renders the page picture
+        // inline (`InlineJobs`) and requests one more repaint to upload it; wait for two consecutive calm passes
+        // so both the status bar and the page view are at rest before asserting the single-pass steady state.
+        let mut calm = 0;
+        for _ in 0..8 {
             let (_, delay) = run_pass(app);
             let step_ok = if expect_compact { app.chrome.status_fit.step() >= 1 } else { app.chrome.status_fit.step() == 0 };
-            if delay > Duration::ZERO && step_ok {
+            calm = if delay > Duration::ZERO && step_ok { calm + 1 } else { 0 };
+            if calm >= 2 {
                 break;
             }
         }
+        assert!(calm >= 2, "width {width}: failed to reach steady state within 8 passes");
         let settled = app.chrome.status_fit.clone();
         if expect_compact {
             assert!(settled.step() >= 1, "width {width}: settled at compact step: {settled:?}");
@@ -744,8 +816,11 @@ fn the_autosave_knob_sits_right_when_on_and_mirrors_right_to_left() {
     a.ui.language = "en".into();
     // Mark the document as saved here without touching disk (`session.dirty` stays false).
     let path = std::path::PathBuf::from("draft.docx");
+    // A save to the document's own file records both (`note_file_on_disk`): the file is read
+    // from disk, so the switch can be turned on again after it has been turned off.
     a.session.path = Some(path.clone());
-    a.autosave_path = Some(path);
+    a.autosave_path = Some(path.clone());
+    a.read_from = Some(path);
 
     let mut h = harness(a);
     // Arabic UI labels draw even when built without `CRAFT_FONTS_DIR` (embedded Arabic faces).
