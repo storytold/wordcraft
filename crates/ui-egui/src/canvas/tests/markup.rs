@@ -408,6 +408,19 @@ fn paints_inside(h: &H, rect: Rect, text: &str) -> bool {
     })
 }
 
+/// Whether `text` is painted in full: one text shape holds all of it (a message cut short ends in an
+/// ellipsis and no longer holds it) and sits within its clip, give or take the half pixel glyph edges overhang.
+fn paints_whole(h: &H, text: &str) -> bool {
+    fn walk(shape: &egui::Shape, clip: Rect, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text() == text && clip.expand(1.0).contains_rect(shape.visual_bounding_rect()),
+            egui::Shape::Vec(children) => children.iter().any(|child| walk(child, clip, text)),
+            _ => false,
+        }
+    }
+    h.output().shapes.iter().any(|clipped| walk(&clipped.shape, clipped.clip_rect, text))
+}
+
 /// #1348: a comment edit typed, then refused (the document became read-only).
 fn refused_draft() -> (H, u32) {
     let (mut h, id) = comment_harness();
@@ -1200,7 +1213,7 @@ fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
     steps(&mut h, 2);
     assert!(h.state().status_message().is_none(), "the temporary status has expired");
     assert!(h.query_all_by_label(KEPT_DRAFT_STATUS).next().is_some(), "the lasting reason is accessible with the pane closed");
-    assert!(paints_inside(&h, Rect::EVERYTHING, "Comment edits paused."), "the reason is still visible");
+    assert!(paints_whole(&h, KEPT_DRAFT_STATUS), "the whole reason is painted in the status bar, not shortened");
 
     h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
     steps(&mut h, 3);
