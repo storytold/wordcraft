@@ -576,24 +576,29 @@ fn update_generated(s: &mut Session, in_body: bool, stories: &[StoryRef]) -> Res
 fn update_page_fields(s: &mut Session, stories: &[StoryRef]) -> Result<(), CmdError> {
     use wordcraft_layout::fields::{field_name, field_number, format_switch};
     let formats = page_formats(s);
-    // Measure the freshly updated document in print layout regardless of the active view.
-    let markup = s.view.show_markup;
-    let l = s.output_layout_of(&s.doc, markup, !markup);
-    let total = u32::try_from(l.pages.len()).unwrap_or(u32::MAX);
+    // Measure the freshly updated document in print layout, only when a field needs it.
+    let mut layout = None;
     for &story in stories {
         for path in s.doc.para_paths(story) {
             let Some(p) = s.doc.para(story, &path) else { continue };
             let mut updates: Vec<(usize, String)> = Vec::new();
             for (k, (off, o)) in p.objects_with_offsets().enumerate() {
                 let InlineObject::Field { instr, result, locked: false, dirty, .. } = o else { continue };
-                let text = match field_name(instr).as_str() {
-                    "NUMPAGES" => field_number(instr, format_switch(instr).unwrap_or(NumFormat::Decimal), total),
-                    "PAGE" => {
-                        let Some((_, n, fmt)) = page_at(&l, &formats, &Pos { story, path: path.clone(), off }) else { continue };
-                        field_number(instr, format_switch(instr).unwrap_or(fmt), n)
-                    }
-                    _ => continue,
+                let name = field_name(instr);
+                if !matches!(name.as_str(), "PAGE" | "NUMPAGES") {
+                    continue;
+                }
+                let l = layout.get_or_insert_with(|| {
+                    let markup = s.view.show_markup;
+                    s.output_layout_of(&s.doc, markup, !markup)
+                });
+                let (number, format) = if name == "PAGE" {
+                    let Some((_, number, format)) = page_at(l, &formats, &Pos { story, path: path.clone(), off }) else { continue };
+                    (number, format)
+                } else {
+                    (u32::try_from(l.pages.len()).unwrap_or(u32::MAX), NumFormat::Decimal)
                 };
+                let text = field_number(instr, format_switch(instr).unwrap_or(format), number);
                 if *result != text || *dirty {
                     updates.push((k, text));
                 }
