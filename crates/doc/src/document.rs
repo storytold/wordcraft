@@ -440,7 +440,10 @@ impl Document {
     /// Allocate a new part id and insert the part. Part ids run out only past `u32::MAX` parts, more
     /// than memory holds; then nothing is added and the id is 0, which [`free_id`] never gives a part.
     pub fn add_part(&mut self, kind: PartKind, blocks: Blocks) -> u32 {
-        self.try_add_part(kind, blocks).unwrap_or(0)
+        self.try_add_part(kind, blocks).unwrap_or_else(|e| {
+            log::error!("add_part: {e}");
+            0
+        })
     }
 
     /// [`Document::add_part`], or an error, adding nothing, when every part id is taken.

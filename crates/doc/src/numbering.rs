@@ -292,7 +292,10 @@ impl Numbering {
     /// Create a new list of `kind`; returns the `num` id. List ids run out only past `u32::MAX`
     /// lists, more than memory holds; then nothing is added and the id is 0, "no list".
     pub fn add_list(&mut self, kind: ListKind) -> u32 {
-        self.try_add_list(kind).unwrap_or(0)
+        self.try_add_list(kind).unwrap_or_else(|e| {
+            log::error!("add_list: {e}");
+            0
+        })
     }
     /// [`Numbering::add_list`], or an error, adding nothing, when list ids are all taken.
     pub fn try_add_list(&mut self, kind: ListKind) -> crate::Result<u32> {
