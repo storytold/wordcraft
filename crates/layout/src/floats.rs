@@ -104,15 +104,17 @@ pub(crate) fn float_rect(frame: Option<PageFrame>, col: (f32, f32), y0: f32, w: 
 /// The size of an object `w` by `h` on the page `f`: a width or height given as a share of the page
 /// or a margin (`wp14:sizeRelH`, `wp14:sizeRelV`) is that share of it, any other its own. As
 /// measured in Word for Windows (#6770): the page's width or height, the text area's (the page less
-/// the margins), or the margin's own width; on an odd page the inside margin across is the right
-/// one and the outside the left, swapped on an even page, and down both are the top margin on an
-/// odd page and the bottom one on an even page. A share of 0 leaves the object its own size, and a
+/// the margins), or the margin's own width, the left and right ones as they are on the page (swapped
+/// on an even page with mirror margins); on an odd page the inside margin across is the right one
+/// and the outside the left, swapped on an even page, and down both are the top margin on an odd
+/// page and the bottom one on an even page. A share of 0 leaves the object its own size, and a
 /// share past 100 % reaches past the page.
 pub(crate) fn relative_size(f: &PageFrame, float: &Float, w: f32, h: f32) -> (f32, f32) {
     use wordcraft_doc::para::SizeFrom;
     let s = f.sect;
     let even = f.even();
-    let (left, right) = (s.margin_left + s.gutter, s.margin_right);
+    // The margins as they are on this page: swapped on an even page with mirror margins.
+    let (left, right, _) = f.sides();
     let (top, bottom) = (s.margin_top.abs(), s.margin_bottom.abs());
     let across = |from: SizeFrom| match from {
         SizeFrom::Page => s.page_w,
@@ -483,7 +485,7 @@ pub(crate) fn place_late(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, oi:
     let h = ctx.float_height(o, w, h);
     let frame = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let rect = float_rect(Some(frame), (pb.col_x(), pb.col_w()), top, w, h, float);
-    let outline = ctx.wrap_outline(o);
+    let outline = ctx.wrap_outline(o, (rect.w, rect.h));
     let area = wrap_area(rect, float, outline.as_deref().map(Vec::as_slice)).map(|a| {
         let bounds = a.0;
         pb.excl.push(a);
@@ -573,7 +575,7 @@ fn anchor_floats_but(
             let h = ctx.float_height(o, w, h);
             // Positions relative to the paragraph start above its space before (Word for Windows).
             let mut r = float_rect(Some(frame), (col_x, width), y0 - before, w, h, float);
-            let outline = ctx.wrap_outline(o);
+            let outline = ctx.wrap_outline(o, (r.w, r.h));
             let outline = outline.as_deref().map(Vec::as_slice);
             let mut area = wrap_area(r, float, outline);
             if pb.settle && text_before {

@@ -7584,6 +7584,13 @@ fn a_floats_relative_size_is_a_share_of_the_page_or_a_margin() {
         (true, rel(SizeFrom::OutsideMargin, 100_000), rel(SizeFrom::TopMargin, 100_000), (54.0, 60.0)),
         (false, rel(SizeFrom::Page, 0), rel(SizeFrom::Page, 0), (50.0, 50.0)),
     ] {
+        let resized = {
+            // A size set outright replaces the share of the side it changes.
+            let mut o = rect_shape(50.0, 50.0, wordcraft_doc::para::Float { rel_w, rel_h, ..page_float(0.0, 0.0) });
+            o.set_size(50.0, 70.0);
+            o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h))
+        };
+        assert_eq!(resized, Some((rel_w, None)), "{rel_w:?} {rel_h:?}: resized");
         let mut d = probe.clone();
         d.body = Document::from_text("One\nTwo").body;
         d.last_section = s.clone();
@@ -7597,8 +7604,41 @@ fn a_floats_relative_size_is_a_share_of_the_page_or_a_margin() {
         let r = shapes(&l.pages[block].items)[0];
         assert!((r.w - want.0).abs() < 0.01 && (r.h - want.1).abs() < 0.01, "{rel_w:?} {rel_h:?} (even {even}): {r:?}, not {want:?}");
     }
+    // With mirror margins the left and right ones swap on an even page, and the inside and outside
+    // follow them (Word for Windows: on page 2, left 54, right 90, inside 54, outside 90).
+    for (from, want) in [(SizeFrom::LeftMargin, 54.0), (SizeFrom::RightMargin, 90.0), (SizeFrom::InsideMargin, 54.0), (SizeFrom::OutsideMargin, 90.0)]
+    {
+        let mut d = probe.clone();
+        d.body = Document::from_text("One\nTwo").body;
+        d.last_section = s.clone();
+        d.settings.mirror_margins = true;
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+        let float = wordcraft_doc::para::Float { rel_w: rel(from, 100_000), ..page_float(0.0, 0.0) };
+        d.insert_object(&Pos::body(1, 3), rect_shape(50.0, 50.0, float), &Default::default()).unwrap();
+        let r = shapes(&lay(&d).pages[1].items)[0];
+        assert!((r.w - want).abs() < 0.01, "mirrored {from:?}: {r:?}, not {want}");
+    }
 }
 
+/// #6770: Tight and Through wrapping follow a shape's geometry as it is drawn, at the size a share
+/// of the page or a margin gives it: a rounded rectangle's corners are worked out at that size,
+/// not at the shape's own.
+#[test]
+fn a_tight_outline_is_worked_out_at_the_size_the_object_is_drawn() {
+    use wordcraft_doc::para::{ShapeKind, Wrap};
+    let shape = |w: f32, h: f32| {
+        let mut o = rect_shape(w, h, wordcraft_doc::para::Float { wrap: Wrap::Tight, ..page_float(0.0, 0.0) });
+        if let InlineObject::Shape { kind, .. } = &mut o {
+            *kind = ShapeKind::RoundedRectangle;
+        }
+        o
+    };
+    let outline = |o: &InlineObject, size| crate::contour::wrap_outline(o, size, |_: &str, _| None);
+    let drawn = outline(&shape(50.0, 100.0), (300.0, 100.0));
+    assert!(drawn.is_some());
+    assert_eq!(drawn, outline(&shape(300.0, 100.0), (300.0, 100.0)), "the outline of the shape at the size it is drawn");
+    assert_ne!(drawn, outline(&shape(50.0, 100.0), (50.0, 100.0)), "not at its own size");
+}
 #[test]
 fn text_boxes_show_in_headers_footers_cells_and_notes() {
     crate::test_fonts();

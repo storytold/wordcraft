@@ -190,6 +190,29 @@ fn extent(items: &[Placed]) -> f32 {
     bottom
 }
 
+/// The sizes a chain's boxes `ids` split its text at: their shapes', or for a box in the body sized
+/// as a share of the page or a margin (#6770), that share of the page of its anchor's section, as
+/// it is drawn there ([`crate::floats::relative_size`]). The text is split before the boxes are
+/// placed, so such a box is taken to be on an odd page, which only a share of the inside or outside
+/// margin tells apart.
+fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32, (f32, f32)> {
+    let mut sizes = ctx.doc.text_box_sizes(ids);
+    let sections = ctx.doc.sections();
+    for (bi, b) in ctx.doc.body.iter().enumerate() {
+        let Block::Para(p) = &**b else { continue };
+        for o in &p.objects {
+            let (wordcraft_doc::para::InlineObject::Shape { story: Some(id), .. }, Some((w, h, float))) = (o, o.frame()) else { continue };
+            if !ids.contains(id) || (float.rel_w.is_none() && float.rel_h.is_none()) {
+                continue;
+            }
+            let sect = sections.iter().find(|(end, _)| *end >= bi).map_or(&ctx.doc.last_section, |(_, s)| *s);
+            let page = crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number: 1, mirror: ctx.mirror };
+            sizes.insert(*id, crate::floats::relative_size(&page, float, w, h));
+        }
+    }
+    sizes
+}
+
 /// Box `id`'s share of its chain's text (items in its unturned frame), if it is linked.
 fn chain_share(ctx: &mut Ctx, id: u32, depth: usize) -> Option<Vec<Placed>> {
     ctx.chains.build(ctx.doc);
@@ -283,7 +306,7 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
         return vec![Vec::new(); chain.len()];
     }
     let ids: BTreeSet<u32> = chain.iter().copied().collect();
-    let sizes = ctx.doc.text_box_sizes(&ids);
+    let sizes = chain_sizes(ctx, &ids);
     let blocks = ctx.doc.parts.get(&head).map(|p| p.blocks.clone()).unwrap_or_default();
     // Each box lays the whole story out at its own line length (the same list numbers every
     // time), sharing a layout with the boxes before it of the same length.
