@@ -76,13 +76,33 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
 /// Before Word 2013 layout (compatibility mode 15) the header rows may stay alone at the foot of a
 /// page, so the paragraph keeps with them only.
 pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> f32 {
+    let headers = t.rows.iter().take_while(|r| r.props.header).count();
+    let legacy_headers_only = headers > 0 && ctx.doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT;
+    let prefix = if legacy_headers_only {
+        headers
+    } else if let Some(row) = t.rows.get(headers) {
+        let unsplittable = row.props.cant_split || (row.props.height_rule == HeightRule::Exact && row.props.height.is_some_and(|h| h > 0.0));
+        let extra = if unsplittable { 0 } else { table::merge_rows_after(t, headers) };
+        headers + 1 + extra
+    } else {
+        headers
+    };
     // A look ahead: list and equation numbers in the cells don't count yet.
     let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
-    let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
+    let tl = table::layout_table_prefix(ctx, StoryRef::Body, t, &[block as u32], width, 1, prefix);
     (ctx.counters, ctx.eq_count) = (counters, eq_count);
-    let headers = t.rows.iter().take_while(|r| r.props.header).count();
+    start_need_from_layout(ctx.doc, t, &tl, headers, legacy_headers_only)
+}
+
+fn start_need_from_layout(
+    doc: &wordcraft_doc::Document,
+    t: &wordcraft_doc::Table,
+    tl: &table::TableLayout,
+    headers: usize,
+    legacy_headers_only: bool,
+) -> f32 {
     let head: f32 = tl.rows.iter().take(headers).map(|r| r.height).sum();
-    if headers > 0 && ctx.doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT {
+    if legacy_headers_only {
         // With the border below the last of them, as `place_table` places them.
         return head + tl.rows.get(headers - 1).map_or(0.0, |r| r.edge);
     }
@@ -91,7 +111,7 @@ pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: u
     let (mut lo, mut hi) = (0.0f32, laid.height + laid.edge);
     for _ in 0..12 {
         let mid = (lo + hi) / 2.0;
-        if row_can_start(ctx.doc, row, laid, mid, f32::MAX) {
+        if row_can_start(doc, row, laid, mid, f32::MAX) {
             hi = mid;
         } else {
             lo = mid;
@@ -576,4 +596,109 @@ pub(crate) fn below(excl: &[WrapArea], mut y: f32, x0: f32, x1: f32) -> f32 {
         y = bottom;
     }
     y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Document, Paragraph, work};
+    use wordcraft_doc::Table;
+    use wordcraft_doc::props::{Border, BorderStyle, Borders, VAlign, VMerge};
+
+    fn full_table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> f32 {
+        let headers = t.rows.iter().take_while(|r| r.props.header).count();
+        let legacy_headers_only = headers > 0 && ctx.doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT;
+        let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
+        let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
+        (ctx.counters, ctx.eq_count) = (counters, eq_count);
+        start_need_from_layout(ctx.doc, t, &tl, headers, legacy_headers_only)
+    }
+
+    fn make_long_table(rows: usize, headers: usize, fixed: bool) -> Table {
+        let mut t = Table::new(rows, 1, 468.0);
+        t.props.fixed = fixed;
+        let b = Some(Border { style: BorderStyle::Single, width: 1.0, color: None, space: 0.0 });
+        t.props.borders = Some(Borders { top: b, bottom: b, left: b, right: b, between: b, inside_v: b });
+        for (ri, row) in t.rows.iter_mut().enumerate() {
+            row.props.header = ri < headers;
+            let text = if ri < headers { format!("Header {ri}") } else { format!("Row {ri} {}", "word ".repeat(30)) };
+            row.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&text, Default::default()))];
+        }
+        t
+    }
+
+    /// `table_start_need` lays out only the rows it inspects instead of assembling every row of
+    /// a long table (#8304).
+    #[test]
+    fn table_start_need_lays_out_only_needed_rows() {
+        crate::test_fonts();
+        for fixed in [true, false] {
+            let mut doc = Document::new();
+            let t = make_long_table(200, 1, fixed);
+            doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Heading", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
+            let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
+
+            let (mut need, mut need_steps, mut cached_paras) = (0.0, 0, 0);
+            crate::pass::with_flow_page(&doc, |ctx, _| {
+                need_steps = work::count(|| need = table_start_need(ctx, t, 1, 468.0));
+                cached_paras = ctx.cache.paras.len();
+            });
+            assert_eq!(cached_paras, 2, "fixed={fixed}: expected only header + first body row laid out, cached {cached_paras} paras");
+
+            let (mut full, mut full_steps) = (0.0, 0);
+            crate::pass::with_flow_page(&doc, |ctx, _| {
+                full_steps = work::count(|| full = full_table_start_need(ctx, t, 1, 468.0));
+            });
+            assert!((need - full).abs() < 0.01, "fixed={fixed}: need={need}, full={full}");
+            assert!(need_steps * 5 < full_steps, "fixed={fixed}: prefix look-ahead took {need_steps} steps vs full {full_steps}");
+        }
+    }
+
+    /// Prefix table layout matches full-table layout across header counts, compatibility modes,
+    /// bottom borders, and vertical merges spanning past the first body row.
+    #[test]
+    fn table_start_need_matches_full_layout_on_edge_cases() {
+        crate::test_fonts();
+        let cases: Vec<(u32, Table)> = vec![
+            (wordcraft_doc::COMPAT_MODE_CURRENT, make_long_table(0, 0, true)),
+            (wordcraft_doc::COMPAT_MODE_CURRENT, make_long_table(2, 2, true)),
+            (wordcraft_doc::COMPAT_MODE_CURRENT, make_long_table(6, 0, false)),
+            (wordcraft_doc::COMPAT_MODE_CURRENT, make_long_table(6, 2, false)),
+            (wordcraft_doc::LEGACY_COMPAT_MODE, make_long_table(6, 2, true)),
+            (wordcraft_doc::LEGACY_COMPAT_MODE, make_long_table(6, 0, true)),
+            {
+                // Tall vertical merge starting in a header row and ending past the prefix: must
+                // not inflate the prefix's last row.
+                let mut t = make_long_table(5, 1, true);
+                t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+                t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&"line\n".repeat(12), Default::default()))];
+                t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+                t.rows[2].cells[0].props.vmerge = VMerge::Continue;
+                (wordcraft_doc::COMPAT_MODE_CURRENT, t)
+            },
+            {
+                // First body row starts a bottom-aligned vertical merge across later rows.
+                let mut t = make_long_table(5, 1, true);
+                t.rows[1].cells[0].props.vmerge = VMerge::Restart;
+                t.rows[1].cells[0].props.valign = Some(VAlign::Bottom);
+                t.rows[1].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&"word ".repeat(50), Default::default()))];
+                t.rows[2].cells[0].props.vmerge = VMerge::Continue;
+                t.rows[3].cells[0].props.vmerge = VMerge::Continue;
+                (wordcraft_doc::COMPAT_MODE_CURRENT, t)
+            },
+        ];
+
+        for (i, (compat, t)) in cases.into_iter().enumerate() {
+            let mut doc = Document::new();
+            doc.settings.compat_mode = compat;
+            doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Heading", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
+            let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
+
+            let mut got = 0.0;
+            crate::pass::with_flow_page(&doc, |ctx, _| got = table_start_need(ctx, t, 1, 468.0));
+            let mut want = 0.0;
+            crate::pass::with_flow_page(&doc, |ctx, _| want = full_table_start_need(ctx, t, 1, 468.0));
+            assert!((got - want).abs() < 0.001, "case {i}: got={got}, want={want}");
+        }
+    }
 }

@@ -110,7 +110,7 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
         caret = (f.off + rep.len()).saturating_sub(end - from);
         s.sel = Selection::caret(Pos { off: caret, ..f.clone() });
         if english && word == "i" && rep == "I" {
-            AutoCap::record_pronoun(&mut s.autocap, f.story, f.path.clone(), start);
+            AutoCap::record_pronoun(&mut s.autocap, f.story, f.path.clone(), start, caret);
         }
     }
     let end = caret.saturating_sub(trigger);
