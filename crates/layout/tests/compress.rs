@@ -293,3 +293,31 @@ fn a_last_unit_wider_than_an_em_enlarges_the_pool() {
         }
     }
 }
+
+#[test]
+fn a_line_with_a_tab_squeezes_the_marks_after_it() {
+    // WPS breaks a line led by a tab where it breaks the same text after a first-line indent to
+    // the tab's place (modes 14 and 15, overflow swept 0-12 pt), so the marks after the tab give
+    // up room and the line ends at the margin.
+    let after = "中，".repeat(14);
+    let probe = first_para(&lay(&doc(&format!("\t{after}"), CharSpacing::CompressPunctuation, None)));
+    let tab_w = probe.lines[0].xs[1] - probe.lines[0].xs[0];
+    let width = 19.0 + tab_w / SIZE;
+    let (tabbed, g) = first_line_chars(&format!("\t{after}"), CharSpacing::CompressPunctuation, width);
+    let mut d = doc(&after, CharSpacing::CompressPunctuation, Some(width));
+    if let Some(Block::Para(p)) = d.body.first_mut().map(Arc::make_mut) {
+        p.props.indent_first = Some(tab_w);
+    }
+    let indented = first_para(&lay(&d));
+    assert_eq!((tabbed, indented.lines[0].c1 - indented.lines[0].c0), (21, 20));
+    let line = &g.lines[0];
+    let end = line.xs.last().copied().unwrap_or_default();
+    assert!((end - SIZE / 2.0 - line.right).abs() < 0.05, "line ends at {end}, right {}", line.right);
+    // Marks before the tab can't make room: it reaches its stop all the same. Twenty ideographs
+    // after it don't fit 19.7 em, however many commas come before.
+    let text = format!("，，，，\t{}", "中".repeat(24));
+    let probe = first_para(&lay(&doc(&text, CharSpacing::CompressPunctuation, None)));
+    let start = probe.lines[0].xs[5] - probe.lines[0].left;
+    let (n, _) = first_line_chars(&text, CharSpacing::CompressPunctuation, start / SIZE + 19.7);
+    assert_eq!(n, 5 + 19);
+}

@@ -204,10 +204,12 @@ impl ParaLayout {
         }
         self.squeeze.get(from..to).unwrap_or_default()
     }
-    /// How much the clusters `c0..c1` may squeeze in all: each mark at most its blank half
+    /// How much the line of clusters `c0..c1` may squeeze in all, giving up room in its marks
+    /// from cluster `from` on (after the line's last tab: room given up before a tab only moves
+    /// the tab's start, WPS squeezes the text after it): each mark at most its blank half
     /// ([`Squeeze::room`]), the line at most what its [`SqueezeRule`] allows.
-    fn squeeze_room(&self, c0: usize, c1: usize) -> f32 {
-        let marks = self.squeeze_marks(c0, c1);
+    fn squeeze_room(&self, c0: usize, from: usize, c1: usize) -> f32 {
+        let marks = self.squeeze_marks(from.max(c0), c1);
         if marks.is_empty() {
             return 0.0;
         }
@@ -228,7 +230,9 @@ impl ParaLayout {
             }
         };
         let unit_w: f32 = self.clusters.get(unit..c1).unwrap_or_default().iter().map(|c| c.adv).sum();
-        // Less the automatic space after its last character, which the line doesn't take.
+        // Less the automatic space after its last character, which the line doesn't take. A
+        // closing mark has none (`kinsoku::auto_space` spaces ideographs, kana and bopomofo, not
+        // their punctuation), and its free blank half comes out below.
         let last_space = if c1 > 0 && !self.ends_in_free_mark(c0, c1) { self.auto_space_after(c1 - 1) } else { 0.0 };
         let wider = if unit_w.is_finite() && em > 0.0 { ((unit_w - last_space) / em - 1.0).clamp(0.0, 100.0) } else { 0.0 };
         // A closing mark ending the line takes its blank half out of the pool.
