@@ -1628,6 +1628,286 @@ fn preexisting_table_with_redlined_cell_content_preserves_table_shell() {
     }
 }
 
+/// #6276 finding 2: plain `review.acceptAll` (without Compare) must never strip a surviving
+/// section's explicit header/footer override merely because its text and paragraph mark carry a
+/// tracked deletion; accepting the deletion must leave the surviving section with its own explicit
+/// empty story instead of falling back to inherit the preceding section's header.
+#[test]
+fn accept_all_preserves_surviving_section_explicit_header_with_tracked_deletion() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-review-6276-tracked-hf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", ""));
+    let h_a = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("A header", CharProps::default())))]);
+    let del_props = CharProps { del: Some(0), ..Default::default() };
+    let mut tracked_p = Paragraph::with_text("tracked", del_props.clone());
+    tracked_p.mark = del_props;
+    let h_b = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(tracked_p))]);
+
+    let mut brk = Paragraph::new();
+    brk.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..SectionProps::default() }));
+    doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Body A", CharProps::default()))),
+        Arc::new(Block::Para(brk)),
+        Arc::new(Block::Para(Paragraph::with_text("Body B", CharProps::default()))),
+    ];
+    doc.last_section.headers.default = Some(h_b);
+
+    let path = dir.join("tracked-original.docx");
+    crate::io::save_path(&path, &doc).unwrap();
+    let reopened = crate::io::open_path(&path).unwrap();
+
+    for (label, input) in [("in-memory", doc), ("reopened", reopened)] {
+        let mut s = Session::new(input);
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(s.doc.sections().len(), 2, "{label}: both sections survive");
+        let s0_hdr = s.doc.sections()[0].1.headers.default.expect("section A keeps its header");
+        let s1_hdr = s.doc.last_section.headers.default.expect("section B must keep its explicit header override");
+        assert_ne!(s0_hdr, s1_hdr, "{label}: section B must not inherit section A's header");
+        assert_eq!(s.doc.parts.get(&s0_hdr).unwrap().blocks[0].as_para().unwrap().plain_text(), "A header", "{label}: section A header text");
+        let b_para = s.doc.parts.get(&s1_hdr).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(b_para.plain_text(), "", "{label}: section B explicit header is now empty");
+        assert!(b_para.mark.del.is_none(), "{label}: section B header mark revision resolved");
+    }
+}
+
+/// #6276 finding 2 residual: when two sections in a trailing merge group explicitly share one
+/// header part whose deletion matches the first section's deleted break, direct `review.acceptAll`
+/// must keep the shared part on the surviving final section as an explicit empty header instead of
+/// stripping it. When revision keys mismatch across a deleted break and header, direct
+/// `review.acceptAll` also keeps the header (safe failure mode on ambiguous evidence).
+#[test]
+fn accept_all_preserves_shared_header_in_trailing_merge_group_and_on_mismatched_key() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-review-6276-shared-final-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    // Case A (`shared-final/`): both sections explicitly reference the same wholly-deleted header
+    // whose author/date match section 0's deleted break.
+    let mut shared_doc = Document::new();
+    shared_doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2020-01-01T00:00:00Z"));
+    let del_props = CharProps { del: Some(0), ..Default::default() };
+    let mut tracked_p = Paragraph::with_text("tracked", del_props.clone());
+    tracked_p.mark = del_props.clone();
+    let h_shared = shared_doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(tracked_p))]);
+    let mut brk = Paragraph::new();
+    brk.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_shared), ..Default::default() }, ..SectionProps::default() }));
+    brk.mark = del_props;
+    shared_doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Body A", CharProps::default()))),
+        Arc::new(Block::Para(brk)),
+        Arc::new(Block::Para(Paragraph::with_text("Body B", CharProps::default()))),
+    ];
+    shared_doc.last_section.headers.default = Some(h_shared);
+
+    let shared_path = dir.join("shared-final.docx");
+    crate::io::save_path(&shared_path, &shared_doc).unwrap();
+    let shared_reopened = crate::io::open_path(&shared_path).unwrap();
+
+    for (label, input) in [("shared-final-mem", shared_doc), ("shared-final-rt", shared_reopened)] {
+        let mut s = Session::new(input);
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(s.doc.sections().len(), 1, "{label}: sections merge into one final section");
+        assert_eq!(s.doc.body.len(), 2, "{label}: both body paragraphs survive");
+        let hdr_id = s.doc.last_section.headers.default.expect("final survivor must keep explicit header reference");
+        let p = s.doc.parts.get(&hdr_id).expect("header part exists").blocks[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), "", "{label}: surviving shared header is now empty");
+        assert!(p.mark.del.is_none(), "{label}: header deletion revision resolved");
+        let hf_count = s.doc.parts.values().filter(|p| matches!(p.kind, PartKind::Header | PartKind::Footer)).count();
+        assert_eq!(hf_count, 1, "{label}: zero orphaned header/footer parts");
+    }
+
+    // Case B (mismatched key on trailing group): deleted break carries a different date than the
+    // wholly-deleted header -> safe failure mode keeps the explicit empty header.
+    let mut mm_doc = Document::new();
+    mm_doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2020-01-01T00:00:00Z"));
+    mm_doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2021-01-01T00:00:00Z"));
+    let hdr_del = CharProps { del: Some(0), ..Default::default() };
+    let mut mm_p = Paragraph::with_text("tracked", hdr_del.clone());
+    mm_p.mark = hdr_del;
+    let h_mm = mm_doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(mm_p))]);
+    let mut mm_brk = Paragraph::new();
+    mm_brk.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_mm), ..Default::default() }, ..SectionProps::default() }));
+    mm_brk.mark.del = Some(1);
+    mm_doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Body A", CharProps::default()))),
+        Arc::new(Block::Para(mm_brk)),
+        Arc::new(Block::Para(Paragraph::with_text("Body B", CharProps::default()))),
+    ];
+
+    let mm_path = dir.join("mismatch-final.docx");
+    crate::io::save_path(&mm_path, &mm_doc).unwrap();
+    let mm_reopened = crate::io::open_path(&mm_path).unwrap();
+
+    for (label, input) in [("mismatch-final-mem", mm_doc), ("mismatch-final-rt", mm_reopened)] {
+        let mut s = Session::new(input);
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(s.doc.sections().len(), 1, "{label}: sections merge into one final section");
+        let hdr_id = s.doc.last_section.headers.default.expect("mismatched key must not strip header");
+        let p = s.doc.parts.get(&hdr_id).expect("header part exists").blocks[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), "", "{label}: preserved header resolves to empty");
+        assert!(p.mark.del.is_none());
+    }
+}
+
+/// #6276 CR4 finding 1: direct `review.acceptAll` on a tracked document with sections A (live
+/// header), B (inherits, deleted break), and Final (explicit header whose content is deleted with
+/// the same revision as B's break) must NOT strip the final section's explicit header override;
+/// otherwise merging B into Final would make Final inherit A's header instead of keeping its own
+/// explicit empty override.
+#[test]
+fn accept_all_preserves_final_explicit_header_when_only_preceding_break_and_content_deleted() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-review-6276-final-override-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2026-11-29T00:00:00Z"));
+    let h_a = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("A header", CharProps::default())))]);
+    let del_props = CharProps { del: Some(0), ..Default::default() };
+    let mut final_p = Paragraph::with_text("Final override", del_props.clone());
+    final_p.mark = del_props.clone();
+    let h_final = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(final_p))]);
+
+    let mut brk_a = Paragraph::new();
+    brk_a.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..SectionProps::default() }));
+    let mut brk_b = Paragraph::new();
+    brk_b.section = Some(Box::new(SectionProps::default()));
+    brk_b.mark = del_props;
+
+    doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Body A", CharProps::default()))),
+        Arc::new(Block::Para(brk_a)),
+        Arc::new(Block::Para(Paragraph::with_text("Body B", CharProps::default()))),
+        Arc::new(Block::Para(brk_b)),
+        Arc::new(Block::Para(Paragraph::with_text("Body Final", CharProps::default()))),
+    ];
+    doc.last_section.headers.default = Some(h_final);
+
+    let path = dir.join("final-override.docx");
+    crate::io::save_path(&path, &doc).unwrap();
+    let reopened = crate::io::open_path(&path).unwrap();
+
+    for (label, input) in [("in-memory", doc), ("reopened", reopened)] {
+        let mut s = Session::new(input);
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(s.doc.sections().len(), 2, "{label}: sections B and Final merge while A survives");
+        let s0_hdr = s.doc.sections()[0].1.headers.default.expect("section A keeps its live header");
+        let s1_hdr = s.doc.last_section.headers.default.expect("final section must keep its explicit header override");
+        assert_ne!(s0_hdr, s1_hdr, "{label}: final section must not inherit section A's header");
+        assert_eq!(s.doc.parts.get(&s0_hdr).unwrap().blocks[0].as_para().unwrap().plain_text(), "A header", "{label}: section A header text");
+        let f_para = s.doc.parts.get(&s1_hdr).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(f_para.plain_text(), "", "{label}: final explicit header resolves to empty");
+        assert!(f_para.mark.del.is_none(), "{label}: final header mark deletion resolved");
+        let hf_count = s.doc.parts.values().filter(|p| matches!(p.kind, PartKind::Header | PartKind::Footer)).count();
+        assert_eq!(hf_count, 2, "{label}: zero orphaned header/footer parts");
+    }
+}
+
+/// #6276 CR4 finding 4: merge-group revision-key sets must be stored once per merge group (with
+/// group indices per candidate part), not cloned per candidate header/footer reference; also
+/// verifies multi-group intersection semantics when one part is referenced across two merge groups.
+#[test]
+fn deleted_section_hf_parts_stores_revision_sets_once_per_merge_group() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    // One large merge group of 200 deleted breaks with distinct author/date pairs and 200
+    // distinct candidate headers: quadratic per-part cloning retains 40,000 entries; storing once
+    // per merge group retains only 200 entries.
+    const N: usize = 200;
+    let mut doc = Document::new();
+    doc.body.clear();
+    let mut expected_ids = Vec::with_capacity(N);
+    for i in 0..N {
+        doc.revisions.push(Revision::new(RevisionKind::Delete, format!("Author{i}"), format!("2026-11-29T00:{:02}:{:02}Z", i / 60, i % 60)));
+        let del = CharProps { del: Some(i as u32), ..Default::default() };
+        let mut hp = Paragraph::with_text(&format!("Hdr {i}"), del.clone());
+        hp.mark = del.clone();
+        let hid = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(hp))]);
+        expected_ids.push(hid);
+
+        let mut brk = Paragraph::new();
+        brk.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(hid), ..Default::default() }, ..SectionProps::default() }));
+        brk.mark = del;
+        doc.body.push(Arc::new(Block::Para(brk)));
+    }
+    doc.body.push(Arc::new(Block::Para(Paragraph::with_text("Final body", CharProps::default()))));
+
+    let (strip_ids, retained_rev_keys) = super::changes::deleted_section_hf_parts_with_stats(&doc);
+    assert_eq!(strip_ids, expected_ids, "all wholly deleted candidate headers in the merge group are eligible");
+    assert_eq!(retained_rev_keys, N, "revision keys must be stored once per merge group, not cloned per part");
+
+    // Multi-group intersection control: a part referenced in two separate merge groups is only
+    // stripped if its deletion revision appears in BOTH groups' revision sets.
+    let mut multi = Document::new();
+    multi.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T01:00:00Z"));
+    multi.revisions.push(Revision::new(RevisionKind::Delete, "Bob", "2026-11-29T02:00:00Z"));
+    let del_a = CharProps { del: Some(0), ..Default::default() };
+    let del_b = CharProps { del: Some(1), ..Default::default() };
+    let mut hp_shared = Paragraph::with_text("Shared", del_a.clone());
+    hp_shared.mark = del_a.clone();
+    let h_shared = multi.add_part(PartKind::Header, vec![Arc::new(Block::Para(hp_shared))]);
+    let mut hp_only_a = Paragraph::with_text("OnlyA", del_a.clone());
+    hp_only_a.mark = del_a.clone();
+    let h_only_a = multi.add_part(PartKind::Header, vec![Arc::new(Block::Para(hp_only_a))]);
+
+    let mut brk0 = Paragraph::new();
+    brk0.section = Some(Box::new(SectionProps {
+        headers: HeaderSet { default: Some(h_shared), first: Some(h_only_a), ..Default::default() },
+        ..SectionProps::default()
+    }));
+    brk0.mark = del_a;
+    let mut live_brk = Paragraph::new();
+    live_brk.section = Some(Box::new(SectionProps::default()));
+    let mut brk2 = Paragraph::new();
+    brk2.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_shared), ..Default::default() }, ..SectionProps::default() }));
+    brk2.mark = del_b;
+    multi.body = vec![
+        Arc::new(Block::Para(brk0)),
+        Arc::new(Block::Para(live_brk)),
+        Arc::new(Block::Para(brk2)),
+        Arc::new(Block::Para(Paragraph::with_text("End", CharProps::default()))),
+    ];
+
+    let (multi_ids, multi_keys) = super::changes::deleted_section_hf_parts_with_stats(&multi);
+    assert_eq!(multi_ids, vec![h_only_a], "shared part spanning groups with disjoint revisions must not be stripped");
+    assert_eq!(multi_keys, 2, "one revision key per merge group");
+}
+
 /// Collect every revision reference `(location, idx, expected_kind)` surviving anywhere in `doc`
 /// and assert that each resolves to an existing entry in `doc.revisions` of the expected kind.
 fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {
