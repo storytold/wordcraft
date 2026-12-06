@@ -878,21 +878,21 @@ pub fn validate_bytes(bytes: &[u8]) -> Report {
 /// Single-part IR role extracted by the typed runner before handing a read-only
 /// [`ResolvedTextPart`] + [`FindingSink`] to a pure vocabulary check.
 #[derive(Clone, Copy)]
-enum PartIrKind {
-    OwnerStyles(usize),
-    OwnerFontTable(usize),
+enum PartIrKind<'a> {
+    OwnerStyles(Option<&'a str>),
+    OwnerFontTable(Option<&'a str>),
     CustomProperties,
 }
 
 /// Exhaustive check registration category: every check stage declares its exact capability
 /// requirement and receives only the input its category permits.
-enum CheckEntry {
+enum CheckEntry<'a> {
     /// Authority-internal complete central-directory audit (withholds when truncated, never exposes raw names).
     CompleteArchiveAudit,
     /// Pure XML/story IR checks with zero visibility into package state.
     PureIr(fn(&XmlScan, &mut FindingSink<'_>)),
     /// Single-part text IR checks extracted per resolved supporting part with zero package visibility.
-    PurePartIr(PartIrKind, fn(ResolvedTextPart<'_>, usize, &mut FindingSink<'_>)),
+    PurePartIr(PartIrKind<'a>, fn(ResolvedTextPart<'_>, usize, &mut FindingSink<'_>)),
     /// Per-story checks executed once per resolved XML/story part via `for_each_resolved_story`.
     PerStory(fn(StoryPartView<'_>, &mut FindingSink<'_>)),
     /// Cross-part OPC-level checks running before the Transitional profile gate.
@@ -904,7 +904,7 @@ enum CheckEntry {
 }
 
 /// Dispatch one typed [`CheckEntry`] with only the capability its variant authorizes.
-fn run_check_entry(entry: &CheckEntry, ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: Option<&XmlScan>) -> CheckResult {
+fn run_check_entry(entry: &CheckEntry<'_>, ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope, xml: Option<&XmlScan>) -> CheckResult {
     match entry {
         CheckEntry::CompleteArchiveAudit => ctx.audit_complete_archive_records(scope),
         CheckEntry::PureIr(check) => {
@@ -932,27 +932,21 @@ fn run_check_entry(entry: &CheckEntry, ctx: &mut CheckCtx<'_, '_>, scope: Transi
 
 /// Extract the resolved text part for a `PurePartIr` check and invoke it with zero package access.
 fn run_pure_part_ir(
-    kind: PartIrKind,
+    kind: PartIrKind<'_>,
     check: fn(ResolvedTextPart<'_>, usize, &mut FindingSink<'_>),
     ctx: &mut CheckCtx<'_, '_>,
     scope: TransitionalScope,
 ) -> CheckResult {
     let cap = ctx.limits().facts;
     match kind {
-        PartIrKind::OwnerStyles(index) => {
-            let owners = ctx.owner_scopes();
-            if let Some(owner) = owners.get(index)
-                && let Some(view) = ctx.supporting_part_text(scope, owner.root(), "styles", package::STYLES_CONTENT_TYPE)?
-            {
+        PartIrKind::OwnerStyles(owner) => {
+            if let Some(view) = ctx.supporting_part_text(scope, owner, "styles", package::STYLES_CONTENT_TYPE)? {
                 check(view, cap, &mut ctx.sink());
             }
             Ok(())
         }
-        PartIrKind::OwnerFontTable(index) => {
-            let owners = ctx.owner_scopes();
-            if let Some(owner) = owners.get(index)
-                && let Some(view) = ctx.supporting_part_text(scope, owner.root(), "fontTable", package::FONT_TABLE_CONTENT_TYPE)?
-            {
+        PartIrKind::OwnerFontTable(owner) => {
+            if let Some(view) = ctx.supporting_part_text(scope, owner, "fontTable", package::FONT_TABLE_CONTENT_TYPE)? {
                 check(view, cap, &mut ctx.sink());
             }
             Ok(())
@@ -970,13 +964,13 @@ fn run_pure_part_ir(
 fn verify_per_story_hook(_story: StoryPartView<'_>, _sink: &mut FindingSink<'_>) {}
 
 /// Pre-Transitional OPC-level checks.
-const OPC_CHECKS: &[CheckEntry] = &[CheckEntry::DynamicOpcCtx(check_doctypes)];
+const OPC_CHECKS: &[CheckEntry<'static>] = &[CheckEntry::DynamicOpcCtx(check_doctypes)];
 
 /// Authority-internal complete-directory audit stage (unconditional prefix checks execute at seal).
-const RAW_RECORD_AUDIT_CHECKS: &[CheckEntry] = &[CheckEntry::CompleteArchiveAudit];
+const RAW_RECORD_AUDIT_CHECKS: &[CheckEntry<'static>] = &[CheckEntry::CompleteArchiveAudit];
 
 /// Story-level checks executed in exact base order when `!ctx.roots_ambiguous()`.
-const STORY_CHECKS: &[CheckEntry] = &[
+const STORY_CHECKS: &[CheckEntry<'static>] = &[
     CheckEntry::PureIr(check_story_counts),
     CheckEntry::PureIr(check_comment_dups),
     CheckEntry::DynamicXmlCtx(check_comment_refs),
@@ -3423,10 +3417,10 @@ fn check_vocabulary(ctx: &mut CheckCtx<'_, '_>, scope: TransitionalScope) -> Che
         package_loss: "independent";
     }
 
-    let owner_count = ctx.owner_scopes().len();
-    for index in 0..owner_count {
-        let _ = run_check_entry(&CheckEntry::PurePartIr(PartIrKind::OwnerStyles(index), check_styles_vocabulary), ctx, scope, None);
-        let _ = run_check_entry(&CheckEntry::PurePartIr(PartIrKind::OwnerFontTable(index), check_font_table_vocabulary), ctx, scope, None);
+    let owners = ctx.owner_scopes();
+    for owner in &owners {
+        let _ = run_check_entry(&CheckEntry::PurePartIr(PartIrKind::OwnerStyles(owner.root()), check_styles_vocabulary), ctx, scope, None);
+        let _ = run_check_entry(&CheckEntry::PurePartIr(PartIrKind::OwnerFontTable(owner.root()), check_font_table_vocabulary), ctx, scope, None);
     }
     let custom_properties_checked =
         run_check_entry(&CheckEntry::PurePartIr(PartIrKind::CustomProperties, check_custom_props_vocabulary), ctx, scope, None).is_ok();
