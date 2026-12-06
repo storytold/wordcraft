@@ -1176,23 +1176,61 @@ fn assert_no_kept_draft_guidance(h: &H) {
     assert!(h.query_all_by_label(KEPT_DRAFT_STATUS).next().is_none());
 }
 
+/// With the Comments pane open, an ordinarily resolved comment is read-only and blocks no other comment.
+fn assert_ordinary_resolved_comment_is_read_only(h: &mut H) {
+    use egui_kittest::kittest::NodeT;
+
+    h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
+    steps(h, 3);
+    assert_no_kept_draft_guidance(h);
+    assert!(pane_comment_field(h, "Original").accesskit_node().is_disabled(), "an ordinary resolved comment is read-only");
+    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "an ordinary resolved comment does not block edits elsewhere");
+    h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
+}
+
+/// With the Comments pane open, only the card holding the kept draft carries the recovery note; its Reopen
+/// button restores the draft editor, and Undo returns the draft to waiting.
+fn reopen_kept_draft_from_the_pane(h: &mut H, id: u32, unrelated: u32, draft: &str) {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+
+    h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
+    steps(h, 3);
+    let owner = pane_comment_field(h, "Original");
+    let note = h.get_by_label(KEPT_DRAFT_CARD_NOTE).rect();
+    assert!(note.bottom() <= owner.rect().top() && owner.rect().top() - note.bottom() < owner.rect().height(), "only the draft's card has the note");
+    assert_eq!(h.query_all_by_label(KEPT_DRAFT_CARD_NOTE).count(), 1);
+    assert!(paints_inside(h, Rect::EVERYTHING, KEPT_DRAFT_CARD_NOTE));
+    assert!(owner.accesskit_node().is_disabled());
+    assert!(pane_comment_field(h, "Unrelated").accesskit_node().is_disabled(), "the unrelated field is still blocked");
+    assert!(!h.state().session.doc.comments[&unrelated].resolved);
+    let owner = pane_comment_field(h, "Original").rect();
+    let reopen = h
+        .query_all_by_role_and_label(Role::Button, "Reopen")
+        .map(|node| node.rect().center())
+        .find(|p| p.x >= owner.left() && p.x <= owner.right() && p.y >= owner.bottom())
+        .expect("the draft card's Reopen button");
+    click_at(h, reopen);
+    steps(h, 2);
+    assert!(!h.state().session.doc.comments[&id].resolved);
+    assert_no_kept_draft_guidance(h);
+    assert!(!pane_comment_field(h, draft).accesskit_node().is_disabled(), "Reopen restores the original draft editor");
+    assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled());
+    assert_eq!(comment_text(h.state(), unrelated), "Unrelated");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().session.doc.comments[&id].resolved, "Undo still returns the draft to its waiting state");
+    h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
+}
+
 /// Undoing Reopen locks the comment again without leaving its draft in an editable field
 /// or writing the draft into the resolved comment.
 #[test]
 fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
-    use egui::accesskit::Role;
-    use egui_kittest::kittest::NodeT;
-
     let (mut h, id) = comment_harness();
     h.state_mut().run("select.text", json!({"text": "here"})).unwrap();
     let unrelated = h.state_mut().run("review.newComment", json!({"text": "Unrelated"})).unwrap()["id"].as_u64().unwrap() as u32;
     h.state_mut().run("review.resolveComment", json!({"id": id, "value": true})).unwrap();
-    h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
-    steps(&mut h, 3);
-    assert_no_kept_draft_guidance(&h);
-    assert!(pane_comment_field(&h, "Original").accesskit_node().is_disabled(), "an ordinary resolved comment is read-only");
-    assert!(!pane_comment_field(&h, "Unrelated").accesskit_node().is_disabled(), "an ordinary resolved comment does not block edits elsewhere");
-    h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
+    assert_ordinary_resolved_comment_is_read_only(&mut h);
     h.state_mut().run("review.resolveComment", json!({"id": id, "value": false})).unwrap();
     steps(&mut h, 3);
     click_balloon(&mut h, id);
@@ -1215,32 +1253,7 @@ fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
     assert!(h.query_all_by_label(KEPT_DRAFT_STATUS).next().is_some(), "the lasting reason is accessible with the pane closed");
     assert!(paints_whole(&h, KEPT_DRAFT_STATUS), "the whole reason is painted in the status bar, not shortened");
 
-    h.state_mut().run("view.commentsPane", json!({"value": true})).unwrap();
-    steps(&mut h, 3);
-    let owner = pane_comment_field(&h, "Original");
-    let note = h.get_by_label(KEPT_DRAFT_CARD_NOTE).rect();
-    assert!(note.bottom() <= owner.rect().top() && owner.rect().top() - note.bottom() < owner.rect().height(), "only the draft's card has the note");
-    assert_eq!(h.query_all_by_label(KEPT_DRAFT_CARD_NOTE).count(), 1);
-    assert!(paints_inside(&h, Rect::EVERYTHING, KEPT_DRAFT_CARD_NOTE));
-    assert!(owner.accesskit_node().is_disabled());
-    assert!(pane_comment_field(&h, "Unrelated").accesskit_node().is_disabled(), "the unrelated field is still blocked");
-    assert!(!h.state().session.doc.comments[&unrelated].resolved);
-    let owner = pane_comment_field(&h, "Original").rect();
-    let reopen = h
-        .query_all_by_role_and_label(Role::Button, "Reopen")
-        .map(|node| node.rect().center())
-        .find(|p| p.x >= owner.left() && p.x <= owner.right() && p.y >= owner.bottom())
-        .expect("the draft card's Reopen button");
-    click_at(&mut h, reopen);
-    steps(&mut h, 2);
-    assert!(!h.state().session.doc.comments[&id].resolved);
-    assert_no_kept_draft_guidance(&h);
-    assert!(!pane_comment_field(&h, &draft).accesskit_node().is_disabled(), "Reopen restores the original draft editor");
-    assert!(!pane_comment_field(&h, "Unrelated").accesskit_node().is_disabled());
-    assert_eq!(comment_text(h.state(), unrelated), "Unrelated");
-    h.state_mut().run("edit.undo", json!({})).unwrap();
-    assert!(h.state().session.doc.comments[&id].resolved, "Undo still returns the draft to its waiting state");
-    h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
+    reopen_kept_draft_from_the_pane(&mut h, id, unrelated, &draft);
 
     h.state_mut().run("edit.redo", json!({})).unwrap();
     assert!(!h.state().session.doc.comments[&id].resolved, "Redo reopens the same comment");
