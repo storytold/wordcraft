@@ -72,7 +72,14 @@ pub(super) fn page_layout_commands(
     } else if margins_fit(turned(landscape, (cur.page_w, cur.page_h)), m, gutter) {
         vec![orientation, margins, size]
     } else {
-        vec![orientation, set_margins((0.0, 0.0, 0.0, 0.0)), size, margins]
+        let mut temporary = set_margins((0.0, 0.0, 0.0, 0.0));
+        // When OK reduces the gutter, neither the saved nor the submitted gutter is sure to
+        // fit both intermediate paper sizes (orientation can already have turned the old one).
+        // Apply restores the submitted gutter with the final margins.
+        if cur.gutter - gutter > f32::EPSILON {
+            temporary.1["gutter"] = json!(0.0);
+        }
+        vec![orientation, temporary, size, margins]
     })
 }
 

@@ -1424,6 +1424,51 @@ fn page_setup_leaves_the_gutter_unchanged_until_the_final_margins() {
     assert_eq!(wordcraft_engine::cmd::page::sect(&h.state().session), before);
 }
 
+/// #9579: a reduced gutter must clear the sizing command in the temporary-margins path.
+#[test]
+fn page_setup_stages_a_reduced_gutter_before_resizing() {
+    let section = |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::page::sect(&h.state().session);
+    for (old_size, old_margins, old_gutter, new_size, new_margins, new_gutter) in [
+        // The reported portrait edit, where neither direct order fits.
+        ((600.0, 900.0), (400.0, 400.0, 20.0, 20.0), 500.0, (500.0, 1000.0), (450.0, 450.0, 20.0, 20.0), 20.0),
+        // The same fallback while keeping an unchanged exact top margin.
+        ((600.0, 900.0), (-400.0, 400.0, 20.0, 20.0), 500.0, (500.0, 1000.0), (-400.0, 500.0, 20.0, 20.0), 20.0),
+        // Even the reduced gutter cannot fit the turned old width of 600 pt.
+        ((900.0, 600.0), (20.0, 20.0, 20.0, 20.0), 800.0, (650.0, 800.0), (30.0, 30.0, 10.0, 10.0), 590.0),
+    ] {
+        let mut app = app_with("Page");
+        let s = &mut app.session.doc.last_section;
+        (s.page_w, s.page_h, s.landscape) = (old_size.0, old_size.1, old_size.0 > old_size.1);
+        (s.margin_top, s.margin_bottom, s.margin_left, s.margin_right) = old_margins;
+        s.gutter = old_gutter;
+        let mut h = app_harness(app);
+        let (before, depth) = (section(&h), h.state().session.undo_depth());
+
+        let id = open_named(&mut h, "pageSetup", json!({}));
+        let setup = &mut h.state_mut().dialog_host.get_mut_by_id::<PageSetupHost>(id).unwrap().setup;
+        set_paper(setup, new_size);
+        set_landscape(setup, new_size.0 > new_size.1);
+        set_margins(setup, new_margins);
+        setup.gutter = f64::from(new_size.0);
+        h.run_steps(2);
+        confirm(&mut h, id);
+        assert!(is_open(h.state(), "pageSetup"));
+        assert!(matches!(h.state().dialog_host.held_state(id), Some(HeldOk::Refused(_))));
+        assert_eq!((section(&h), h.state().session.undo_depth()), (before, depth));
+
+        h.state_mut().dialog_host.get_mut_by_id::<PageSetupHost>(id).unwrap().setup.gutter = f64::from(new_gutter);
+        h.run_steps(2);
+        confirm(&mut h, id);
+        assert!(!is_open(h.state(), "pageSetup"), "the submitted page and gutter fit: {new_size:?}, {new_gutter}");
+        let after = section(&h);
+        assert_eq!((after.page_w, after.page_h, after.landscape, after.gutter), (new_size.0, new_size.1, false, new_gutter));
+        assert_eq!((after.margin_top, after.margin_bottom, after.margin_left, after.margin_right), new_margins);
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!((section(&h), h.state().session.undo_depth()), (before, depth));
+    }
+}
+
 /// #7108: an exact (negative) top or bottom margin Page Setup's OK didn't change stays exact
 /// when another side changes, as with the ruler and `layout.margins`; one changed in the
 /// dialog takes the value shown.
