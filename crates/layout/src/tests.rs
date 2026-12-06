@@ -21676,3 +21676,27 @@ fn top_and_bottom_float_in_cell_keeps_cache_hits_on_shift() {
     assert!(y_after > y_before + 10.0, "cell paragraphs below shifted down ({y_before} -> {y_after})");
     assert_eq!(c.misses, misses + 1, "only the edited cell paragraph should miss the cache");
 }
+
+/// #9791: removing a section break from an empty shaded paragraph must invalidate its cached
+/// layout and bump its revision so its shading is drawn on the next pass.
+#[test]
+fn removing_section_break_invalidates_cached_empty_para_layout() {
+    crate::test_fonts();
+    let mut d = Document::new();
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.shading = Some(wordcraft_doc::props::Rgb(220, 230, 240));
+    p.section = Some(Box::default());
+    let rev_before = p.rev;
+
+    let mut c = LayoutCache::new();
+    let before = layout(&d, &mut c, &LayoutOptions::default());
+    let fill_count = |l: &DocLayout| l.pages[0].items.iter().filter(|it| matches!(it, Placed::Fill { .. })).count();
+    assert_eq!(fill_count(&before), 0, "empty section-ending paragraph hides its shading");
+    let misses = c.misses;
+
+    assert!(d.remove_section_break(0));
+    assert_ne!(d.para(StoryRef::Body, &Path::top(0)).unwrap().rev, rev_before, "remove_section_break bumps rev");
+    let after = layout(&d, &mut c, &LayoutOptions::default());
+    assert!(c.misses > misses, "removing the section break must miss the layout cache");
+    assert_eq!(fill_count(&after), 1, "shading appears once the section break is removed");
+}
