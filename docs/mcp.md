@@ -13,14 +13,15 @@ Build the CLI:
 cargo build --release -p wordcraft-cli   # the binary is target/release/wordcraft-cli (.exe on Windows)
 ```
 
-Register it with your agent tool as a stdio MCP server, with a folder the agent may read from and
-one it may write to (the same folder may be both):
+Register it with your agent tool as a stdio MCP server by the binary's absolute path (the build
+doesn't put it on `PATH`), with a folder the agent may read from and one it may write to (the same
+folder may be both):
 
 ```sh
-wordcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
+/abs/path/target/release/wordcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
-In an MCP client configuration file, with the binary's absolute path:
+In an MCP client configuration file:
 
 ```json
 {"mcpServers": {"wordcraft": {"command": "/abs/path/target/release/wordcraft-cli",

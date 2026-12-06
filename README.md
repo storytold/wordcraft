@@ -206,11 +206,11 @@ Web: `cd apps/wordcraft-web && trunk serve`, then open <http://127.0.0.1:8771/?s
 WordCraft was designed to be driven by people *and* by AI agents.
 
 Build the CLI (`cargo build --release -p wordcraft-cli`) and register it with your agent tool as a
-stdio MCP server:
+stdio MCP server, by the absolute path of the binary (the build doesn't put it on `PATH`):
 
 ```sh
 # headless documents; the agent reads only inside the first folder and writes only inside the second
-wordcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
+/abs/path/target/release/wordcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
 ```
 
 The server needs both roots and refuses to start without them.
