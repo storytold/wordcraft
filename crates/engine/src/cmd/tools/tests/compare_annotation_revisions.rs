@@ -1189,6 +1189,73 @@ fn compare_treats_control_run_props_emptied_by_stripping_as_absent() {
         panic!("expected Table");
     };
     assert!(out_t.controls.open[0].run_props.is_none());
+
+    // Direction 4 (CodeRabbit nitpick a17721525d488c872d0255c0): same-text table pair whose cell
+    // images differ and whose original side carries a revision-only wrapper bag must pass
+    // `same_control_wrap` (taking the cell-by-cell diff path instead of a `"tables"` fallback),
+    // track the replaced image, and yield the revised image on Accept All (and original on Reject All).
+    let base_png = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let rev_png = vec![0x89, b'P', b'N', b'G', 5, 6, 7, 8];
+    let make_media_table_doc = |bytes: Vec<u8>, run_props: Option<CharProps>, revs: usize| -> Document {
+        let mut d = Document::new();
+        if revs > 0 {
+            d.revisions = source_revisions(revs);
+        }
+        let k = d.add_media(bytes, "png");
+        let mut p = Paragraph::with_text("Logo", CharProps::default());
+        let at = p.len();
+        p.insert_object(
+            at,
+            InlineObject::Image {
+                media: k,
+                w: 80.0,
+                h: 40.0,
+                alt: "logo".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        let mut t = Table::new(1, 1, 100.0);
+        t.controls = ControlWrap { open: vec![make_ctl(run_props)], close: 1 };
+        t.rows[0].cells[0].blocks = vec![para_block(p)];
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::with_text("End", CharProps::default()))];
+        d
+    };
+    let orig_media_doc = make_media_table_doc(
+        base_png.clone(),
+        Some(CharProps { fmt_change: PropChange::boxed(0, CharProps::default()), ..CharProps::default() }),
+        1,
+    );
+    let rev_media_doc = make_media_table_doc(rev_png.clone(), None, 0);
+    let rev_media_path = save_temp_json("item4-table-wrap-media-diff", &rev_media_doc);
+    let mut s4 = Session::new(orig_media_doc);
+    let r4 = s4.run("review.compare", &json!({"path": rev_media_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&rev_media_path);
+    assert_eq!(r4["changes"], 1, "cell image replacement must be tracked cell-by-cell: {r4}");
+    assert!(
+        !r4["notHonoured"].as_array().is_some_and(|a| a.iter().any(|v| v == "tables")),
+        "revision-only wrapper bag must not trigger a tables fallback: {r4}"
+    );
+    assert_all_revision_indices_valid(&s4.doc);
+    let out_t4 = s4.doc.body[0].as_table().expect("expected Table");
+    assert!(out_t4.controls.open[0].run_props.is_none());
+    assert_eq!(out_t4.rows[0].cells[0].blocks[0].as_para().unwrap().objects.len(), 2, "cell tracks old (del) + new (ins) images");
+
+    for (cmd, expected_bytes) in [("review.acceptAll", &rev_png), ("review.rejectAll", &base_png)] {
+        let mut end = Session::new(s4.doc.clone());
+        end.run(cmd, &json!({})).unwrap();
+        assert_all_revision_indices_valid(&end.doc);
+        let p_end = end.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap();
+        assert_eq!(p_end.objects.len(), 1, "{cmd}: cell must hold one image");
+        let InlineObject::Image { media, .. } = &p_end.objects[0] else {
+            panic!("{cmd}: expected Image");
+        };
+        assert_eq!(end.doc.media.get(media).map(|b| &**b), Some(expected_bytes), "{cmd}: image bytes mismatch");
+    }
 }
 
 /// #8049 fix round 2: `clean_control_xml` must match revision elements by WordprocessingML
