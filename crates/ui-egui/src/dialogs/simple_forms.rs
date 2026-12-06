@@ -1,4 +1,5 @@
-//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code and Cell Margins.
+//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code, Cell Margins and
+//! Save as Quick Part.
 //! Each is a hosted parameter dialog with a held OK: OK files the values, `settle` runs the command and answers the
 //! refusal (shown under the rows) or acceptance.
 
@@ -29,6 +30,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
             Some(open_field_code(app, &ctx, parent, Some(field.instr.clone())))
         }
         "tableCellMargins" => open_cell_margins(app, &ctx, parent),
+        "saveQuickPart" => open_save_quick_part(app, &ctx, parent),
         _ => None,
     }
 }
@@ -124,6 +126,57 @@ fn settle_watermark(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
         let text = result.fields.text("text").unwrap_or_default().to_string();
         let diagonal = result.fields.text("layout") != Some("horizontal");
         app.run("design.watermark", json!({"text": text, "diagonal": diagonal})).map(|_| ())
+    })
+}
+
+/// The name a new Quick Part is offered: the selection's first few words, as Word offers.
+fn quick_part_name(selected: &str) -> String {
+    let line = selected.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    line.split_whitespace().take(5).collect::<Vec<_>>().join(" ").chars().take(50).collect()
+}
+
+/// Insert › Quick Parts › Save Selection as a Quick Part: a name, the gallery (Quick Parts or AutoText) and where it is
+/// kept, the document's file or this session only (gone when WordCraft closes; no template keeps it). Nothing opens
+/// without a selection, since there is nothing to save.
+fn open_save_quick_part(app: &mut WordApp, ctx: &Context, parent: Option<DialogId>) -> Option<DialogId> {
+    if app.session.sel.is_collapsed() {
+        return None;
+    }
+    let name = quick_part_name(&app.session.selected_text());
+    let fields = DialogFields::from_pairs([("name", name.as_str()), ("gallery", "quickParts"), ("in", "document")]);
+    let dialog = HostedParamDialog::new(ctx, "saveQuickPart", fields, |fields| {
+        let ready = fields.text("name").is_some_and(|n| !n.trim().is_empty());
+        let galleries = vec![
+            ("quickParts".to_string(), Label::from(tl!("Quick Parts").to_string())),
+            ("autoText".to_string(), Label::from(tl!("AutoText").to_string())),
+        ];
+        let places = vec![
+            ("document".to_string(), Label::from(tl!("This document (kept in its file)").to_string())),
+            ("session".to_string(), Label::from(tl!("This session only (gone when WordCraft closes)").to_string())),
+        ];
+        let params = vec![
+            Param::new("name", tl!("Name").to_string(), ParamKind::text("")).max_chars(200).field_chars(38),
+            Param::new("gallery", tl!("Gallery").to_string(), ParamKind::radio(galleries, Some("quickParts".into()))),
+            Param::new("in", tl!("Save in").to_string(), ParamKind::radio(places, Some("document".into()))),
+        ];
+        ParamDialog::command("saveQuickPart", tl!("Save as Quick Part").to_string(), params)
+            .ok_label(Label::from(tl!("Save")))
+            .ok_enabled(ready)
+            .values(Bind::bound(fields))
+            .alt_resets(false)
+    });
+    Some(open_hosted(app, parent, dialog, settle_save_quick_part))
+}
+
+fn settle_save_quick_part(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
+    settle_with(app, id, |app, result| {
+        let name = result.fields.text("name").unwrap_or_default().trim().to_string();
+        if name.is_empty() {
+            return Err(tl!("A Quick Part needs a name.").to_string());
+        }
+        let command = if result.fields.text("gallery") == Some("autoText") { "insert.autoText" } else { "insert.quickParts" };
+        let params = if result.fields.text("in") == Some("session") { json!({"save": name}) } else { json!({"save": name, "in": "document"}) };
+        app.run(command, params).map(|_| ())
     })
 }
 

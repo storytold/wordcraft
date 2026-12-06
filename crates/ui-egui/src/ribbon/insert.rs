@@ -242,6 +242,11 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         MenuItem::command(CommandRef::with_params("insert.quickParts", json!({"insert": name}))).label(name).show(ui);
                     }
                     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "field"}))).label(crate::tl!("Field…")).show(ui);
+                    // Saving needs something selected to save.
+                    MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "saveQuickPart"})))
+                        .label(crate::tl!("Save Selection as a Quick Part…"))
+                        .enabled(!app.session.sel.is_collapsed())
+                        .show(ui);
                 },
             );
             menu_button(
