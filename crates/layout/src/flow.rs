@@ -114,15 +114,34 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     let height = |text: f32| fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
     let mut pl = ctx.para_labelled(p, width, None, &[], 0.0, label.clone());
     let mut rect = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
+    let plain_top = pl.lines.first().map_or(0.0, |l| l.top);
     // Its floating objects, placed from the frame: its own text goes around them as their
     // wrapping says, as the body text after it does.
+    // A frame placed from its height (aligned to the bottom or the middle) moves when its text
+    // does, and its floats with it: laid out again until it stays put (a few times at most).
     let mut own = frame_float_areas(ctx, p, page, rect, width);
-    if !own.is_empty() {
+    let mut settled = own.is_empty();
+    for _ in 0..MAX_FRAME_RELAYOUTS {
+        if settled {
+            break;
+        }
         let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
-        pl = ctx.para_labelled(p, width, None, &excl, 0.0, label);
-        rect = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
+        pl = ctx.para_labelled(p, width, None, &excl, 0.0, label.clone());
+        let moved = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
+        settled = (moved.y - rect.y).abs() < 0.01 && (moved.x - rect.x).abs() < 0.01;
+        rect = moved;
         own = frame_float_areas(ctx, p, page, rect, width);
     }
+    // Still moving (its text going back and forth around a float): the frame stays where it
+    // ended up, and its text goes around the floats there.
+    if !settled {
+        let excl = rel_exclusions(&own, rect.x, rect.y, 0.0);
+        pl = ctx.para_labelled(p, width, None, &excl, 0.0, label);
+    }
+    // A float above the first line (wrapped top and bottom) moves the text down in the frame, as
+    // the flow's lead does: the lines start that much further below the frame's top.
+    let lead = pl.lines.first().map_or(0.0, |l| (l.top - plain_top).max(0.0));
+    let origin = (rect.x, rect.y + lead);
     let notes = para_notes(ctx.doc, p, &pl);
     let mut new_notes = Vec::new();
     for line in &pl.lines {
@@ -141,7 +160,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
             p,
             pl: &pl,
             lines: (0, pl.lines.len()),
-            origin: (rect.x, rect.y),
+            origin,
             at: &at,
             floats: &HashMap::new(),
             depth: 0,
@@ -150,7 +169,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // As the flow adds a piece: behind the text at the front, the rest after it, its floating
     // objects raised over the text of the page laid out later.
     let mut items = Vec::new();
-    push_para(&mut items, (StoryRef::Body, &path), &pl, (0, pl.lines.len()), (rect.x, rect.y), width, Edges::own(&pl, 0, pl.lines.len()));
+    push_para(&mut items, (StoryRef::Body, &path), &pl, (0, pl.lines.len()), origin, width, Edges::own(&pl, 0, pl.lines.len()));
     let raised = items.len()..items.len() + front.len();
     items.extend(front);
     add_items(pb, behind, items, raised);
@@ -165,6 +184,10 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     pb.excl.extend(own);
     true
 }
+
+/// Most times a page-anchored framed paragraph is laid out again for its own floats' wrap areas:
+/// a frame placed from its height can move each time its text does.
+const MAX_FRAME_RELAYOUTS: usize = 4;
 
 /// The wrap areas of the floating objects of `p`, a paragraph framed at `rect` (`width` wide) on
 /// `page`: each placed as [`place_objects`] places it from the frame.
