@@ -234,12 +234,14 @@ fn same_entry(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Only accept `canonicalize` (for on-disk case) when `canon` stays in `resolved_folder` under
-/// the same name and, on Unix, matches `entry_meta`'s device and inode, so a symlink swapped in
-/// after `symlink_metadata` cannot redirect outside -> inside (#9292, #9396).
+/// Only accept `canonicalize` (for on-disk case/normalization) when `canon` stays in
+/// `resolved_folder` and refers to the same entry (#9292, #9368, #9396). On Unix, file identity
+/// (`(dev, ino)`) covers non-ASCII case folding and Unicode normalization; elsewhere, compare
+/// Unicode-lowercased names.
 fn accept_canonical_entry(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path) -> bool {
+    let name_ok = cfg!(unix) || canon.file_name().is_some_and(|c| c.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase());
     canon.parent() == Some(resolved_folder)
-        && canon.file_name().is_some_and(|c| c.to_string_lossy().eq_ignore_ascii_case(&name.to_string_lossy()))
+        && name_ok
         && std::fs::symlink_metadata(canon).is_ok_and(|canon_meta| !canon_meta.file_type().is_symlink() && same_entry(entry_meta, &canon_meta))
 }
 
@@ -540,6 +542,22 @@ mod tests {
         let same_entry = canon_outside.join("Doc.txt");
         let resolved_same = super::resolve_entry_with(&outside_str, |_| Ok(same_entry.clone())).unwrap();
         assert_eq!(resolved_same, same_entry);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// #9368: on Unix, `accept_canonical_entry` accepts non-ASCII case and NFC/NFD differences
+    /// when `canon` is the same filesystem entry (`(dev, ino)`).
+    #[cfg(unix)]
+    #[test]
+    fn accept_canonical_entry_allows_non_ascii_and_unicode_normalization_for_same_entry() {
+        let (base, _roots) = folders("unicode-case");
+        let dir = base.join("über");
+        std::fs::create_dir(&dir).unwrap();
+        let entry_meta = std::fs::symlink_metadata(&dir).unwrap();
+        let resolved_folder = std::fs::canonicalize(&base).unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        assert!(accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("ÜBER"), &entry_meta, &canon));
+        assert!(accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("u\u{0308}ber"), &entry_meta, &canon));
         let _ = std::fs::remove_dir_all(base);
     }
 
