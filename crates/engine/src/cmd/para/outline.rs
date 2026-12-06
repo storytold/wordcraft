@@ -133,6 +133,8 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
                 if level != n.level {
                     let para = s.doc.para_mut(a.story, &path)?;
                     para.props.numbering = Some(NumRef { num: n.num, level });
+                    // As Tab / Shift+Tab: the item takes the new level's indents (#8905).
+                    super::format::drop_direct_indents(&mut para.props);
                     para.touch();
                     changed = true;
                 }
