@@ -1408,3 +1408,56 @@ fn copy_range_from_cell_into_para_after_table() {
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
+
+/// A heading fragment copied from the middle of its text keeps the run's heading style but not
+/// the paragraph mark; pasting it inline must not create a new heading paragraph.
+#[test]
+fn partial_heading_text_pastes_inline_without_a_paragraph_mark() {
+    let mut src = doc(&["Alpha Beta"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 6), &Pos::body(0, 10));
+    assert!(!frag.includes_paragraph_boundary, "selecting Beta ends at the text end, not the paragraph mark");
+
+    let mut d = doc(&["left|right"]);
+    d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "leftBetaright");
+    assert_eq!(
+        d.para(StoryRef::Body, &Path::top(0)).unwrap().props.style.as_deref(),
+        None,
+        "the destination paragraph keeps its own style"
+    );
+}
+
+/// A heading copied from its start through the paragraph mark remains a structural paste.
+#[test]
+fn whole_heading_copy_still_pastes_as_a_heading_paragraph() {
+    let mut src = doc(&["Alpha Beta"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 10));
+    assert!(frag.includes_paragraph_boundary);
+
+    let mut d = doc(&["left|right"]);
+    d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "left\nAlpha Beta\nright");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.as_deref(), Some("Heading2"));
+}
+
+/// A structural paste that ends in a table returns the paragraph after it, not a table path.
+#[test]
+fn heading_fragment_ending_in_a_table_returns_a_paragraph_position() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = Fragment {
+        blocks: vec![
+            Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()),
+            Block::Table(Table::new(1, 1, 100.0)),
+        ],
+        includes_paragraph_boundary: true,
+        ..Default::default()
+    };
+
+    let mut d = doc(&["left|right"]);
+    let end = d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert!(d.para(end.story, &end.path).is_some(), "the returned caret must be in a paragraph");
+    assert_ne!(end.path.last(), 0, "the caret must not point at the pasted table");
+}

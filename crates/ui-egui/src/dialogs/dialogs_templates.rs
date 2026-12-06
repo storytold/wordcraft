@@ -154,6 +154,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
 enum Request {
     Load(String),
     Copy,
+    Export,
     Delete(String),
     Rename { style: String, name: String },
 }
@@ -242,6 +243,11 @@ impl OrganizerDialog {
         ("styles.copyFrom", json!({"path": self.file, "styles": [self.right]}))
     }
 
+    /// The command Export runs: the selected style of this document into the other file.
+    fn export_command(&self) -> (&'static str, Value) {
+        ("styles.copyTo", json!({"path": self.file, "styles": [self.left]}))
+    }
+
     fn left_builtin(&self) -> bool {
         self.mine.iter().find(|x| text_of(x, "id") == self.left).is_none_or(|x| x.get("builtIn").and_then(Value::as_bool).unwrap_or(true))
     }
@@ -288,6 +294,9 @@ impl OrganizerDialog {
             Stack::new().show(ui, |ui, _| {
                 if action(ui, "copy", label(tl!("Copy")), !self.right.is_empty(), None) {
                     self.requests.push(Request::Copy);
+                }
+                if action(ui, "export", label(tl!("Export")), !self.left.is_empty() && !self.file.is_empty(), None) {
+                    self.requests.push(Request::Export);
                 }
                 if action(ui, "delete", label(tl!("Delete")), !self.left_builtin(), None) {
                     self.requests.push(Request::Delete(self.left.clone()));
@@ -396,6 +405,19 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
             Request::Copy => {
                 let (command, params) = d.copy_command();
                 let r = app.run(command, params);
+                set_message(app, id, r);
+            }
+            Request::Export => {
+                let (command, params) = d.export_command();
+                let path = d.file.clone();
+                let selected = d.right.clone();
+                let r = app.run(command, params);
+                // Read the file before taking the dialog's mutable borrow: `load` needs `app` too.
+                let loaded = OrganizerDialog::read_other(app, &path);
+                if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
+                    d.apply_loaded(&path, loaded);
+                    d.right = selected;
+                }
                 set_message(app, id, r);
             }
             Request::Delete(style) => {
