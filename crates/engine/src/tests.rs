@@ -16831,10 +16831,13 @@ fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     let path = dir.join("shared.docx");
     let p = path.to_string_lossy().to_string();
     let theirs = crate::io::save_bytes("shared.docx", &wordcraft_doc::Document::from_text("Theirs, newer")).unwrap();
-    // Another program writes the file, a little later than our save (a stamp a clock tick apart).
+    // Another program writes the file, each time later than any stamp before (whatever the clock
+    // or file system resolution).
+    let ahead = std::cell::Cell::new(10u64);
     let write_theirs = || {
         std::fs::write(&path, &theirs).unwrap();
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        ahead.set(ahead.get() + 10);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(ahead.get());
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
     };
     let mut s = crate::Session::new(wordcraft_doc::Document::from_text("Mine"));
@@ -16860,6 +16863,18 @@ fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     assert_ne!(std::fs::read(&path).unwrap(), theirs);
     s.run("text.insert", &json!({"text": "on "})).unwrap();
     s.run("file.save", &json!({"ifUnchanged": true})).expect("saved here last");
+    // A copy written over the file is the file now: AutoSave goes on from it.
+    s.run("file.save", &json!({"path": p, "copy": true})).unwrap();
+    s.run("text.insert", &json!({"text": "copied "})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("the copy is the file now");
+    // Without a record of how the file looked, no conditional write; the user's own save writes.
+    s.disk_stamp = None;
+    s.run("text.insert", &json!({"text": "unknown "})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(s.run("file.save", &json!({"ifUnchanged": true})).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    s.run("file.save", &json!({})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("saved here again");
 
     // A document opened from the file: the stamp is the one it was read with.
     let mut o = crate::Session::new(wordcraft_doc::Document::new());

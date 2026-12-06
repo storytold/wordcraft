@@ -120,9 +120,7 @@ fn replace_with(
     };
     prepare(temp.file()?)?;
     check()?;
-    let meta = temp.file()?.metadata()?;
-    temp.commit(path)?;
-    Ok(meta)
+    temp.commit(path)
 }
 
 /// No temporary file may be created beside `path` (`refused` says why). A file that doesn't exist
@@ -142,8 +140,12 @@ fn create_directly(path: &Path, refused: io::Error, prepare: impl FnOnce(&mut Fi
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(guided(e, "WordCraft can't create files in this folder.")),
         Err(e) => return Err(e),
     };
-    let failed = match prepare(&mut file).and_then(|()| file.metadata()) {
-        Ok(meta) => return Ok(meta),
+    // Closed before its metadata is read: Windows settles a file's last-write time only then.
+    let failed = match prepare(&mut file) {
+        Ok(()) => {
+            drop(file);
+            return fs::metadata(path);
+        }
         Err(failed) => failed,
     };
     drop(file);
@@ -230,12 +232,15 @@ impl Temporary {
         self.file.as_mut().ok_or_else(|| io::Error::other("save temporary file is closed"))
     }
 
-    fn commit(mut self, destination: &Path) -> io::Result<()> {
-        // Close before replacement, including on Windows.
+    /// Put the file in place of `destination`; returns its metadata as it went in. It is closed
+    /// first, before replacement and before the metadata is read: Windows settles a file's
+    /// last-write time only once its writing handles close, and a rename keeps it.
+    fn commit(mut self, destination: &Path) -> io::Result<fs::Metadata> {
         drop(self.file.take());
+        let meta = fs::metadata(&self.path)?;
         fs::rename(&self.path, destination)?;
         self.committed = true;
-        Ok(())
+        Ok(meta)
     }
 }
 

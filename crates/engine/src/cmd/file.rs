@@ -422,12 +422,18 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // would be lost without a word (#7069). Checked again just before the new bytes replace the
     // file (`unchanged`); first here, so a changed file costs no serializing. A save the user asks
     // for writes as before.
-    let unchanged = if p::bool(v, "ifUnchanged") == Some(true) && s.path.as_deref() == Some(path.as_path()) { s.disk_stamp } else { None };
+    let own_conditional = p::bool(v, "ifUnchanged") == Some(true) && s.path.as_deref() == Some(path.as_path());
+    let unchanged = if own_conditional { s.disk_stamp } else { None };
+    let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
+    // Without a record of how the file looked (it was missing a moment when it was read, say),
+    // nothing says another program left it alone: no conditional write over it.
+    if own_conditional && unchanged.is_none() {
+        return Err(CmdError::Failed(format!("{} could not be checked against the file as it was opened or saved here", name())));
+    }
     if let Some(stamp) = unchanged
         && crate::io::file_stamp(&path) != Some(stamp)
     {
-        let name = path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
-        return Err(CmdError::Failed(format!("{name} was changed or removed by another program after it was opened or saved here")));
+        return Err(CmdError::Failed(format!("{} was changed or removed by another program after it was opened or saved here", name())));
     }
     if as_copy && v.get("password").is_some_and(|pw| !pw.is_null()) {
         return Err(CmdError::Params("`password` changes the document's own saves, so it can't come with `copy` (use file.encrypt)".into()));
@@ -480,6 +486,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     }
     let stamp = written.map_err(CmdError::Failed)?;
     if as_copy {
+        // A copy over the document's own file is the file now: what AutoSave checks against.
+        if s.path.as_deref() == Some(path.as_path()) {
+            s.disk_stamp = Some(stamp);
+        }
         return Ok(json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted, "copy": true}));
     }
     // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
