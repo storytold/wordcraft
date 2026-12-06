@@ -589,3 +589,94 @@ schema type's bounds (`ST_PositiveCoordinate`: `0..=27273042316900`,
 path dimensions) are graded `Warning`
 with `MsDocumented` evidence and do not fail a package. In-range integers, guide names,
 and unit-qualified coordinate measures are preserved.
+
+## ZIP entry version needed to extract (#8233)
+
+All probes kept every part's payload bytes fixed on private corpus document
+`ef8618d18c2b28212d341b7954c17d925b38219fb3866c6aea3429286fb89be0`
+(false-negative census, signature 8), which carries `0x0314` on 29 of 31
+entries. The integration tests generate their own minimal packages in memory
+and never derive from the private corpus.
+
+**Provenance on record for `Evidence::Observed` (`0x0314`):** issue `#8233`
+records that corpus document
+`ef8618d18c2b28212d341b7954c17d925b38219fb3866c6aea3429286fb89be0`
+(false-negative census, signature 8; `0x0314` on 29 of 31 entries) failed the
+Windows census leg and was refused by Word for Mac `16.114.4` in the recovery
+class (unreadable-content, No/Yes). Issue `#8233` further records the
+fixed-payload control outcomes below: normalizing the field to the plain
+version (`20/10`) in both local and central headers opens the document, fixing
+only one header copy still refuses, a single entry (`[Content_Types].xml`
+alone) carrying `0x0314` suffices to refuse, and uniform version `45`
+(`0x002d`) opens. Campaign artefacts date the census leg to 2026-11-23 and the
+Mac oracle capture of this document to 2026-11-30 (recovery-prompt class
+recorded in the table). No number in this section was measured from Word's
+output or UI: `0x0314` and the control values are byte values read from the
+package files themselves; Word contributed only open/refuse outcomes. Details
+not recorded in `#8233` or the campaign artefacts (exact Word for Windows build
+number, and per-probe dates/open-path detail for the follow-up control probes)
+remain explicitly marked **unrecorded** below rather than invented.
+
+| Probe (same package, fixed part bytes) | Consumer & open path | Build | Date | Outcome |
+|---|---|---|---|---|
+| Raw `0x0314` in both local and central header copies (29 of 31 entries) | Desktop Word on Windows (false-negative census leg, signature 8) | Unrecorded | 2026-11-23 (census artefacts) | Failed |
+| Raw `0x0314` in both local and central header copies (29 of 31 entries) | Desktop Word for Mac — recovery prompt (unreadable-content class, No/Yes; oracle capture, 2026-11-30) | `16.114.4` | 2026-11-30 | Refused, recovery class (unreadable-content, No/Yes) |
+| Single affected entry (`[Content_Types].xml` alone) carrying `0x0314` | Desktop Word (per-probe open-path/platform detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Refused to open |
+| Normalized only the central copy to plain version (`20/10`; local copy left at `0x0314`) | Desktop Word (per-probe open-path/platform detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Still refused |
+| Normalized only the local copy to plain version (`20/10`; central copy left at `0x0314`) | Desktop Word (per-probe open-path/platform detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Still refused |
+| Normalized both local and central header copies to plain version (`20/10`) | Desktop Word (per-probe open-path/platform detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Opened |
+| Uniform `0x002d` (45) control | Desktop Word (per-probe open-path/platform detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Opened |
+
+**Grading:**
+
+- **Error / Observed**: raw version-needed-to-extract value equal to `0x0314`,
+  in either the local or the central header copy, on any entry. Nothing else is
+  graded `Error`.
+- **Warning / MsDocumented (EXPEDIENT INTERIM — measurement owed)**: any other
+  raw version-needed-to-extract value above `0x003f` in either header copy
+  (PKWARE `APPNOTE.TXT` §4.4.3 defines the version-needed-to-extract values,
+  and 63 / `0x003f`, ZIP 6.3, is the highest value APPNOTE defines; values
+  above it are undefined by the specification). No value in `0x0040`–`0xFFFF`
+  other than `0x0314` has been consumer-measured yet.
+- **No finding**: raw values `<= 0x003f`.
+
+**Unrecorded provenance metadata for the completed `#8233` `0x0314` probes (not in `#8233` or repository artefacts; not invented):**
+
+- Per-probe execution dates for the follow-up control probes (single-entry
+  and normalization controls).
+- Exact Word for Windows build number (Windows census leg).
+- Per-probe open-path detail (and per-platform/build detail for the follow-up
+  controls) beyond what `#8233` states.
+
+**Unmeasured scope (consumer measurement owed):**
+
+- Word for the web outcomes for `0x0314` and all control probes.
+- Consumer outcomes for unmeasured raw values `> 0x003f` other than `0x0314`
+  (covering the EXPEDIENT INTERIM warning band).
+- Consumer outcomes for ambiguous local-header geometry (multi-disk archives,
+  duplicate ZIP64 extra blocks, unresolved or disagreeing ZIP64 sentinels, and
+  malformed central extra fields), which are withheld by design below.
+
+**Withheld local-header attribution and unreadable local headers:**
+
+- Local-header probing validates the 30-byte fixed prefix, signature, and
+  declared filename + extra-field lengths against the bytes available before
+  the central directory. If the local header is truncated or its variable
+  fields cross into the central directory, no finding is emitted from the local
+  copy; the report records a coverage note and marks `Incomplete`.
+- Local-header attribution runs only when the archive footer disk is `0`, at
+  most one ZIP64 (`0x0001`) central extra block is present (with well-formed
+  extra headers), the entry's starting disk is known to be `0` (explicit fixed
+  `0`, or fixed `0xFFFF` resolved to `0` by that single ZIP64 block), and any
+  `0xFFFFFFFF` local-offset sentinel resolves unambiguously from that same
+  single ZIP64 block (and any full ZIP64 block agrees with the fixed offset).
+  On any other disk, duplicate/unresolved/disagreeing ZIP64 geometry, or
+  malformed central extra fields, local attribution is withheld while the
+  central copy is still checked on its own. Local/central filename mismatch is
+  not consulted: entries are paired by the central record's resolved offset,
+  and a shipped negative control (`round20` `h6`) requires a name-mismatched
+  archive to `Pass`. Following `wordcraft-validate`'s existing convention for
+  withheld checks ("suppression without report-level incompleteness would
+  manufacture PASS"), a withheld local attribution always records a coverage
+  note and marks `Incomplete` (overridden to `Fail` if the central copy or
+  another check produces an `Error`/`Corrupt` finding).
