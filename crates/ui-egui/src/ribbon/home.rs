@@ -51,6 +51,7 @@ fn wheel_run_box<R>(
     key: egui::Id,
     current: &str,
     show: impl FnOnce(&mut Ui, &mut String) -> (craft::ui::contract::EditResponse<String>, R),
+    applied: fn(&R) -> Option<String>,
 ) -> (craft::ui::contract::EditResponse<String>, R, bool) {
     let pass = ui.ctx().cumulative_pass_nr();
     let run = ui.data(|d| d.get_temp::<WheelRun>(key)).filter(|run| run.from == current && pass <= run.pass.saturating_add(1));
@@ -87,7 +88,10 @@ fn wheel_run_box<R>(
         }
     }
     if running {
-        ui.data_mut(|d| d.insert_temp(key, WheelRun { from: current.to_string(), to: value, pass }));
+        // A commit that ended an earlier gesture in this pass is applied by the host, so the selection holds it
+        // next pass, and that is the value the run goes on from.
+        let from = applied(&extra).unwrap_or_else(|| current.to_string());
+        ui.data_mut(|d| d.insert_temp(key, WheelRun { from, to: value, pass }));
     } else {
         ui.data_mut(|d| d.remove::<WheelRun>(key));
     }
@@ -97,10 +101,16 @@ fn wheel_run_box<R>(
 /// The Home tab's Font box over `current`, the selection's font.
 fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     let key = egui::Id::unique("home.font.wheelRun");
-    let (edit, picked, wheel_commit) = wheel_run_box(ui, key, current, |ui, family| {
-        let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), family);
-        (out.edit, out.picked)
-    });
+    let (edit, picked, wheel_commit) = wheel_run_box(
+        ui,
+        key,
+        current,
+        |ui, family| {
+            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), family);
+            (out.edit, out.picked)
+        },
+        |picked: &Option<String>| picked.clone(),
+    );
     if let Some(f) = &picked {
         let _ = app.run("format.font", json!({"name": f}));
         // Enter or a pick from the list hands the keyboard back to the document, as Word does (#9233).
@@ -115,12 +125,18 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
 /// The Home tab's Font Size box over `current`, the selection's formatted font size.
 fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     let key = egui::Id::unique("home.fontSize.wheelRun");
-    let (edit, _, wheel_commit) = wheel_run_box(ui, key, current, |ui, size| {
-        let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
-            .tooltip(tl!("Font Size").to_string())
-            .show(ui);
-        (out.edit, ())
-    });
+    let (edit, _, wheel_commit) = wheel_run_box(
+        ui,
+        key,
+        current,
+        |ui, size| {
+            let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
+                .tooltip(tl!("Font Size").to_string())
+                .show(ui);
+            (out.edit, ())
+        },
+        |_: &()| None,
+    );
     if let Some(v) = edit.events.committed()
         && let Ok(x) = v.trim().parse::<f64>()
     {
