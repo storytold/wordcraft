@@ -502,6 +502,31 @@ fn nav_pane_tabs_switch_on_click() {
     }
 }
 
+/// #9407: clearing Reading Highlight must not reclassify its matches as pane highlights.
+#[test]
+fn clear_reading_highlighting_removes_marks_with_the_navigation_pane_open() {
+    let mut h = nav_pane_inline_harness();
+    h.state_mut().run("document.setText", json!({"text": "Kilns fire clay. Kilns cool."})).unwrap();
+    h.state_mut().session.view.nav_pane = true;
+    crate::test_harness::frames(&mut h, 2);
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.event(egui::Event::Text("Kilns".into()));
+    crate::test_harness::frames(&mut h, 2);
+    let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+        let lay = h.state_mut().session.layout();
+        crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+    };
+    assert_eq!(found_count(&mut h), 2, "the pane's own search marks both matches");
+    h.state_mut().run("edit.advancedFind", json!({"text": "Kilns", "highlight": true})).unwrap();
+    assert_eq!(found_count(&mut h), 2, "Reading Highlight marks both matches");
+    h.state_mut().run("edit.advancedFind", json!({"text": "Kilns", "highlight": false})).unwrap();
+    assert!(h.state().session.view.nav_pane);
+    assert_eq!(found_count(&mut h), 0, "clearing Reading Highlight removes the marks");
+    h.state_mut().run("edit.find", json!({"text": "Kilns"})).unwrap();
+    assert_eq!(found_count(&mut h), 2, "a fresh Navigation search restores its marks");
+}
+
 /// #9229: switching Navigation pane tabs keeps the active search highlights in the document.
 #[test]
 fn nav_pane_switching_tabs_keeps_search_highlights() {

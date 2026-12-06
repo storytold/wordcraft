@@ -652,7 +652,8 @@ pub(crate) fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usi
         // Highlight Navigation pane search results across all tabs while the pane is open (#9229, #9408).
         let found: Vec<(Pos, Pos)> = if app.session.find.highlight {
             app.session.find_highlights().iter().take(5000).cloned().collect()
-        } else if app.session.view.nav_pane
+        } else if app.session.find.results_from_navigation
+            && app.session.view.nav_pane
             && !app.nav_query.is_empty()
             && app.nav_query == app.session.find.query
             && !app.session.find.results.is_empty()
