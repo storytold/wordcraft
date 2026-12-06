@@ -248,6 +248,10 @@ fn accept_canonical_entry(resolved_folder: &Path, name: &std::ffi::OsStr, entry_
 /// replacing or removing the file changes. What exists and isn't a link gets its real case, which
 /// is how the root is spelled when another spelling of the root is named.
 fn resolve_entry(path: &str) -> Result<PathBuf, String> {
+    resolve_entry_with(path, |p| std::fs::canonicalize(p))
+}
+
+fn resolve_entry_with(path: &str, canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>) -> Result<PathBuf, String> {
     let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: cannot resolve {path}: {e}"))?;
     let (Some(folder), Some(name)) = (absolute.parent(), absolute.file_name()) else {
         return Err(format!("automation path rejected: not a file name: {path}"));
@@ -256,7 +260,7 @@ fn resolve_entry(path: &str) -> Result<PathBuf, String> {
     let entry = resolved_folder.join(name);
     if let Ok(entry_meta) = std::fs::symlink_metadata(&entry)
         && !entry_meta.file_type().is_symlink()
-        && let Ok(canon) = std::fs::canonicalize(&entry)
+        && let Ok(canon) = canonicalize(&entry)
         && accept_canonical_entry(resolved_folder.as_path(), name, &entry_meta, &canon)
     {
         return Ok(canon);
@@ -514,15 +518,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    /// A symlink beside the write root that leads into it is not inside the root: writing would replace the link.
-    #[cfg(unix)]
+    /// If a symlink is swapped in between `symlink_metadata` and `canonicalize`, `resolve_entry`
+    /// ignores any canonical path that leaves the entry's folder or changes its name (#9292, #9397).
     #[test]
-    fn a_sibling_symlink_into_the_write_root_is_rejected() {
-        let (base, roots) = folders("sibling-link");
-        let link = base.join("evil");
-        std::os::unix::fs::symlink(base.join("out"), &link).unwrap();
-        let e = roots.check(&s(link), Access::Write).unwrap_err();
-        assert!(e.contains("outside the write root"), "{e}");
+    fn canonicalize_leaving_the_folder_is_not_accepted_by_resolve_entry() {
+        let (base, roots) = folders("canonicalize-race");
+        let outside_file = base.join("outside/Doc.txt");
+        std::fs::write(&outside_file, "x").unwrap();
+        let canon_outside = std::fs::canonicalize(base.join("outside")).unwrap();
+        let canon_out = std::fs::canonicalize(base.join("out")).unwrap();
+
+        let outside_str = s(outside_file);
+        // Simulate canonicalize following a newly swapped symlink into `out/`: must still resolve to `outside/Doc.txt`.
+        let swapped_into_out = canon_out.join("Doc.txt");
+        let resolved = super::resolve_entry_with(&outside_str, |_| Ok(swapped_into_out.clone())).unwrap();
+        assert_eq!(resolved, canon_outside.join("Doc.txt"));
+        assert!(!super::inside(&resolved, &canon_out));
+        assert!(roots.check(&outside_str, Access::Write).is_err());
+
+        // Same folder, same file identity: `resolve_entry` accepts the canonical path.
+        let same_entry = canon_outside.join("Doc.txt");
+        let resolved_same = super::resolve_entry_with(&outside_str, |_| Ok(same_entry.clone())).unwrap();
+        assert_eq!(resolved_same, same_entry);
         let _ = std::fs::remove_dir_all(base);
     }
 
