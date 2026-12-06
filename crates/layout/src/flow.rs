@@ -160,6 +160,8 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         pb.framed.push(area.0);
         pb.excl.push(area);
     }
+    // They obstruct the page's top as the frame does: a page they reach into is not fresh.
+    pb.framed.extend(own.iter().map(|a| a.0));
     pb.excl.extend(own);
     true
 }
