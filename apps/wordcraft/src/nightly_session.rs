@@ -50,10 +50,10 @@ fn write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
         return Err(error);
     }
-    if let Ok(directory) = File::open(directory)
-        && let Err(e) = directory.sync_all()
+    if let Ok(dir) = File::open(directory)
+        && let Err(e) = dir.sync_all()
     {
-        log::warn!("couldn't sync {}: {e}", path.display());
+        log::warn!("couldn't sync {}: {e}", directory.display());
     }
     Ok(())
 }
