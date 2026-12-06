@@ -3490,6 +3490,15 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         basis: pending_attestation(&[], Isolation::OneFactor, Some("MS-OI29500 Part 1 §17.14.16(a)")),
     },
     ProvenanceEntry {
+        rule: "DML-COORDINATE",
+        variant: "default",
+        basis: Basis::Measured {
+            probes: &["28-dml-fractional-win", "28-dml-fractional-mac"],
+            isolation: Isolation::OneFactor,
+            spec: Some("ECMA-376 Part 1 §20.1.10.16, §20.1.10.42 (ST_AdjCoordinate/ST_PositiveCoordinate)"),
+        },
+    },
+    ProvenanceEntry {
         rule: "CONTENTPART-TYPE",
         variant: "default",
         basis: pending_attestation(&[], Isolation::OneFactor, Some("MS-OI29500 Part 1 §17.3.3.2(a)")),
@@ -3689,6 +3698,23 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         rule: "MATH-PLACEMENT",
         variant: "stray-warn",
         basis: Basis::Spec { citation: "MS-OI29500 Part 1 §22.1.2.77 (stray math outside m:oMath)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "DML-COORDINATE",
+        variant: "observed-context",
+        basis: Basis::Measured {
+            probes: &["29-dml-fallback-fractional-win", "29-dml-fallback-fractional-mac"],
+            isolation: Isolation::OneFactor,
+            spec: Some("ECMA-376 Part 1 §20.1.10.16, §20.1.10.42; Part 3 MCE"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "DML-COORDINATE",
+        variant: "unmeasured",
+        basis: Basis::Spec {
+            citation: "ECMA-376 Part 1 §20.1.10.16, §20.1.10.42, §20.1.10.2 (ST_AdjCoordinate, ST_PositiveCoordinate, ST_AdjAngle)",
+            tolerated_probes: &[],
+        },
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",

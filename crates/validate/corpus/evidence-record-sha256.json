@@ -24,5 +24,9 @@
   "23-tc-no-p": "eae3d0f01afe4dcb1f0ec1b616484257c97085a7fefde5e088b02d2720cf9b6b",
   "24-deltext": "78dd0bb0ed73c079bf5cf94b9c03e5fbfd1757e1729bc48cf6bb55f8fb45d0ce",
   "25-move-unpaired": "607bfe4b8156c085cd4274b0a98ecc4ff070b3f3b6297f47d883685d8a64f50b",
-  "26-media-magic": "ef3369cb9dcb22c835500ab0f61494dd154f7d182df2b74854fadcd27bf42a3d"
+  "26-media-magic": "ef3369cb9dcb22c835500ab0f61494dd154f7d182df2b74854fadcd27bf42a3d",
+  "28-dml-fractional-win": "c343f72676872b8c6a6ad9c8d61cb4cf514fca3d87ec851db2e639b2b1b1390a",
+  "28-dml-fractional-mac": "329e1adf651cc5436052c0d279f72c626ef2f4d39745dd5a7a7b3fd6755e5151",
+  "29-dml-fallback-fractional-win": "368132daf63d652c0a5069c665d026d498bf1ac9d5abc74117049490908046c8",
+  "29-dml-fallback-fractional-mac": "6f69cb27aee74d273b9624a4ca7e23805a1ba031189106348141bfa1c562431b"
 }
