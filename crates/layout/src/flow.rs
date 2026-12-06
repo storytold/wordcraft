@@ -1339,6 +1339,9 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             // The paragraph closing the section, when the next section starts a new page, keeps
             // with nothing on this page (Word ignores its Keep with next).
             if pl.rp.keep_next && depth < 8 && !(new_page && p.section.is_some()) {
+                if p.section.is_some() {
+                    counters.section_break(&ctx.doc.numbering);
+                }
                 let bottom = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
                 space_before + top + pl.height + bottom + pl.rp.space_after + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters)
             } else {

@@ -402,6 +402,12 @@ fn place_block(ctx: &mut Ctx, pb: &mut PageBuilder, outline: &Option<OutlinePass
         (Block::Para(p), None) => place_para(ctx, pb, p, block, body_top),
         (Block::Table(t), _) => place_table(ctx, pb, t, block, body_top),
     }
+    // The lists that start over after a section break do (#7382).
+    if let Block::Para(p) = &**b
+        && p.section.is_some()
+    {
+        ctx.counters.section_break(&ctx.doc.numbering);
+    }
 }
 
 /// Place the blocks from `block` to `last`, balancing the columns of the last page if asked.
