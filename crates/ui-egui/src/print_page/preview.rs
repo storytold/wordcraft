@@ -334,17 +334,30 @@ mod tests {
             }
             let mut shapes = Vec::new();
             sheet_shapes(&h.output().shapes, &mut shapes);
-            let (outline, clip) = shapes
+            let (outline_idx, outline, clip) = shapes
                 .iter()
-                .find_map(|&(shape, clip)| match shape {
-                    egui::Shape::Rect(rect) if rect.stroke.color == SHEET_EDGE => Some((rect, clip)),
+                .enumerate()
+                .find_map(|(i, &(shape, clip))| match shape {
+                    egui::Shape::Rect(rect)
+                        if rect.stroke_kind == StrokeKind::Outside && rect.fill == Color32::TRANSPARENT && rect.stroke.width > 0.0 =>
+                    {
+                        Some((i, rect, clip))
+                    }
                     _ => None,
                 })
                 .expect("the actual preview emits its outline");
             assert_eq!(outline.stroke_kind, StrokeKind::Outside);
             assert_eq!(outline.fill, Color32::TRANSPARENT);
-            let contrast = contrast_against_white(outline.stroke.color);
-            assert!(contrast >= 3.0, "rendered sheet edge contrast {contrast:.2}:1 is below 3:1");
+            let bg = shapes[..outline_idx]
+                .iter()
+                .rev()
+                .find_map(|&(shape, _)| match shape {
+                    egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT && r.rect.contains_rect(clip) => Some(r.fill),
+                    _ => None,
+                })
+                .unwrap_or_else(|| h.ctx.style_of(h.ctx.theme()).visuals.panel_fill);
+            let contrast = contrast_ratio(outline.stroke.color, bg);
+            assert!(contrast >= 3.0, "rendered sheet edge contrast against {bg:?} ({contrast:.2}:1) is below 3:1");
             let picture = outline.rect.shrink(1.0 / h.ctx.pixels_per_point());
             let visible = if fits { picture } else { picture.intersect(clip) };
             let draws_picture = shapes.iter().any(|&(shape, _)| match shape {
@@ -513,12 +526,16 @@ mod tests {
         assert!(contrast >= 3.0, "sheet edge contrast {contrast:.2}:1 is below 3:1");
     }
 
-    fn contrast_against_white(c: Color32) -> f64 {
-        let lin = |u: u8| {
-            let srgb = f64::from(u) / 255.0;
-            if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let luminance = |c: Color32| {
+            let lin = |u: u8| {
+                let srgb = f64::from(u) / 255.0;
+                if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
         };
-        let lum = 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
-        1.05 / (lum + 0.05)
+        let (la, lb) = (luminance(a), luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
     }
 }
