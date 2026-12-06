@@ -221,8 +221,8 @@ impl FontForm {
             dark: app.session.view.dark_mode,
             ..FontForm::default()
         };
-        form.sync_notes(app);
         form.opened();
+        form.sync_notes(app);
         form
     }
 
@@ -263,8 +263,8 @@ impl FontForm {
                 }
             }
         }
-        let stored_font = app.previews.font_stored(self.font.trim());
-        let stored_ea = app.previews.font_stored(self.font_ea.trim());
+        let stored_font = self.box_stored(0, self.font.trim());
+        let stored_ea = self.box_stored(1, self.font_ea.trim());
         self.shown_as = app.font_dialog_warning(&stored_font);
         self.shown_as_ea = app.east_asian_font_box_warning(&stored_ea, &stored_font);
         self.notes_for = Some((self.font.clone(), self.font_ea.clone(), font_gen));
@@ -597,5 +597,27 @@ mod tests {
         form.sync_notes(&mut app);
         assert_eq!(form.stored(&installed), installed, "stale mapping for an installed identity family must be removed");
         assert_eq!(form.stored("宋体"), "SimSun", "uninstalled localized mapping must still be retained");
+    }
+
+    #[test]
+    fn sync_notes_and_props_use_box_stored_for_unedited_localized_font() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        let installed = app
+            .previews
+            .families()
+            .into_iter()
+            .find(|f| app.previews.font_stored(f) == *f && app.font_dialog_warning(f).is_none())
+            .expect("at least one installed identity-mapped family");
+        let missing_stored = "MissingLocalizedTargetFont";
+        assert!(app.font_dialog_warning(missing_stored).is_some(), "missing font must produce a warning");
+
+        let mut form = FontForm::read(&mut app);
+        form.open_on_localized(&installed, missing_stored);
+        form.notes_for = Some((form.font.clone(), form.font_ea.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
+
+        form.sync_notes(&mut app);
+
+        assert_eq!(form.box_stored(0, form.font.trim()), missing_stored);
+        assert_eq!(form.shown_as(), app.font_dialog_warning(missing_stored).as_deref());
     }
 }
