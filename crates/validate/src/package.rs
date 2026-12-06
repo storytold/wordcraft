@@ -2646,4 +2646,55 @@ mod tests {
         assert!(dup_truncated, "missing group in unexamined duplicates must mark reachability truncated");
         assert!(dup_keys <= rels.len());
     }
+
+    /// PR #8303 review 6210005610 finding 3: a suffix owner part whose name differs only in case
+    /// from a loaded `.rels` owner (and neither collides with a loaded part nor ends in `.rels`)
+    /// must be indexed in `name_index` with `entry_index: None`.
+    #[test]
+    fn cr8303_r3_finding3_suffix_owner_differing_in_case_from_loaded_rels_is_indexed() {
+        use std::io::Write;
+        use zip::CompressionMethod;
+        use zip::write::SimpleFileOptions;
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let zip_names = [
+            // Prefix entries (0..4): no owner parts loaded, only mixed/lower/upper `.rels` parts.
+            "[Content_Types].xml",
+            "Word/_RELS/MixedOwner.XML.rels",
+            "_RELS/RootOwner.XML.RELS",
+            "word/_rels/lowerowner.xml.rels",
+            // Suffix entries (4..8): owners in different case + one unrelated control.
+            "word/mixedowner.xml",
+            "rootowner.xml",
+            "WORD/LOWEROWNER.XML",
+            "word/unrelated.xml",
+        ];
+        for name in zip_names {
+            writer.start_file(name, opts).expect("start file");
+            writer.write_all(b"<r/>").expect("write file");
+        }
+        let bytes = writer.finish().expect("finish zip").into_inner();
+        let zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).expect("open zip");
+
+        let limit = 4;
+        let entries: Vec<Entry> = zip_names[..limit].iter().enumerate().map(|(i, name)| blank_entry((*name).to_string(), i, false)).collect();
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let index = build_name_index(&entries, &zip, limit, &mut acc);
+
+        for (key, expected_name, expected_offset) in [
+            ("word/mixedowner.xml", "word/mixedowner.xml", 4usize),
+            ("rootowner.xml", "rootowner.xml", 5usize),
+            ("word/lowerowner.xml", "WORD/LOWEROWNER.XML", 6usize),
+        ] {
+            let variants = index.get(key).unwrap_or_else(|| panic!("expected suffix owner {key} in name_index"));
+            assert_eq!(variants.len(), 1, "{key}: expected single suffix variant");
+            assert_eq!(variants[0].name, expected_name);
+            assert_eq!(variants[0].offset, expected_offset);
+            assert_eq!(variants[0].entry_index, None);
+        }
+
+        // Control: an unreferenced non-.rels suffix part that collides with nothing is not indexed.
+        assert!(!index.contains_key("word/unrelated.xml"), "unrelated suffix part should not be indexed");
+    }
 }
