@@ -478,6 +478,8 @@ impl Relink<'_> {
                         self.shift_change(&mut row.props.fmt_change);
                         for cell in row.cells.iter_mut() {
                             self.shift_change(&mut cell.props.fmt_change);
+                            let merge = cell.props.merge_change.take();
+                            cell.props.merge_change = merge.and_then(|m| Some(crate::props::CellMergeChange { rev: self.rev_id(m.rev)?, ..m }));
                             todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                         }
                     }
