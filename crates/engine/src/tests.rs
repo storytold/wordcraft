@@ -9826,6 +9826,76 @@ fn inserted_chart_is_saved_and_reopened_with_its_data() {
 }
 
 #[test]
+fn html_and_rtf_exports_keep_a_docx_charts_appearance_in_place() {
+    use wordcraft_doc::para::InlineObject;
+
+    let mut chart = s();
+    run(
+        &mut chart,
+        "insert.chart",
+        json!({
+            "type": "column", "title": "Quarterly units", "width": 216, "height": 144, "legend": "none",
+            "data": {"categories": ["A", "B", "C"], "series": [{"name": "Units", "values": [2, 7, 4]}]}
+        }),
+    );
+    let mut source = wordcraft_doc::Document::from_text("Before chart\n\nAfter chart\nPicture control");
+    let mut object = chart.doc.para_at(&Pos::body(0, 0)).unwrap().objects[0].clone();
+    let InlineObject::Graphic { alt, .. } = &mut object else { panic!("expected a chart") };
+    *alt = "Quarterly units chart".into();
+    source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().insert_object(0, object, &Default::default()).unwrap();
+
+    let media = source.add_media(tiny_png(), "png");
+    let picture = InlineObject::Image {
+        media,
+        w: 48.0,
+        h: 24.0,
+        alt: "Picture control".into(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let last = source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(3)).unwrap();
+    last.insert_object(last.len(), picture, &Default::default()).unwrap();
+
+    let bytes = wordcraft_docx::write(&source).unwrap();
+    let opened = crate::io::open_bytes("chart.docx", &bytes).unwrap();
+    for name in ["chart.html", "chart.xhtml", "chart.rtf"] {
+        let copy = crate::io::save_bytes(name, &opened).unwrap();
+        if !name.ends_with(".rtf") {
+            assert!(String::from_utf8_lossy(&copy).contains(r#"alt="Quarterly units chart""#));
+        }
+        let back = crate::io::open_bytes(name, &copy).unwrap();
+        let paragraphs: Vec<_> = back.body.iter().filter_map(|b| b.as_para()).collect();
+        let before = paragraphs.iter().position(|p| p.plain_text() == "Before chart").unwrap();
+        let after = paragraphs.iter().position(|p| p.plain_text() == "After chart").unwrap();
+        let pictures: Vec<_> = paragraphs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| {
+                p.objects.iter().filter_map(move |o| {
+                    let InlineObject::Image { media, w, h, .. } = o else { return None };
+                    Some((i, media, *w, *h))
+                })
+            })
+            .collect();
+        let [(chart_para, chart_media, chart_w, chart_h), (picture_para, picture_media, picture_w, picture_h)] = pictures.as_slice() else {
+            panic!("{name}: expected a chart appearance and the ordinary picture: {pictures:?}");
+        };
+        assert!(before < *chart_para && chart_para < &after && &after < picture_para, "{name}: {pictures:?}");
+        assert_eq!((*chart_w, *chart_h, *picture_w, *picture_h), (216.0, 144.0, 48.0, 24.0), "{name}");
+        let chart_pixels = image::load_from_memory(&back.media[*chart_media]).unwrap().to_rgba8();
+        assert!(chart_pixels.pixels().any(|p| p[3] > 0 && p[0].abs_diff(p[2]) > 25), "{name}: colored chart bars are painted");
+        let original = image::load_from_memory(&tiny_png()).unwrap().to_rgba8();
+        assert_eq!(image::load_from_memory(&back.media[*picture_media]).unwrap().to_rgba8(), original, "{name}");
+    }
+
+    let saved = crate::io::save_bytes("chart.docx", &opened).unwrap();
+    let back = wordcraft_docx::read(&saved).unwrap();
+    assert!(matches!(&back.body[1].as_para().unwrap().objects[0], InlineObject::Graphic { graphic, .. } if graphic.chart.is_some()));
+}
+
+#[test]
 fn redrawing_a_chart_keeps_the_chart_as_read() {
     // A chart read from a file keeps its original (`source`) through drawing it again (when it
     // opens or is resized): saving writes that back while the chart is unchanged.
