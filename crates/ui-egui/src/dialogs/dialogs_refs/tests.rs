@@ -527,6 +527,8 @@ fn table_of_figures_dialog_picks_the_caption_label() {
     h.get_by_role_and_label(Role::CheckBox, "Include page numbers").click();
     h.run_steps(2);
     assert!(!margin(&h));
+    let link_cb = h.get_by_role_and_label(Role::CheckBox, "Link entries to their captions");
+    assert_eq!(link_cb.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     h.get_all_by_role_and_label(Role::Button, "OK").last().expect("the dialog's OK button").click();
     h.run_steps(3);
     assert!(!is_open::<FiguresForm>(h.state()), "OK closes the dialog");

@@ -322,29 +322,35 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             .and_then(|p| p.props.tabs.as_ref()?.last().map(|t| t.leader))
             .or(saved_leader)
             .unwrap_or(TabLeader::Dot);
-        while s.doc.body.get(i + 1).and_then(|b| b.as_para()).is_some_and(is_list_entry) {
+        let old_count = s.doc.body[i + 1..].iter().take_while(|b| b.as_para().is_some_and(is_list_entry)).count();
+        let saved_anchor = save_entry_pos(&s.sel.anchor, i, old_count);
+        let saved_focus = save_entry_pos(&s.sel.focus, i, old_count);
+        for _ in 0..old_count {
             s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
             shift_sel_body_block(s, i + 1, -1);
         }
-        if figures_label(&kind).is_some() {
-            rebuild_figures(s, i, leader, &kind)?;
-            i += 1;
-            continue;
-        }
-        let lines = entries_for(s, &kind);
-        let width = crate::cmd::page::sect(s).text_width();
-        for (k, (text, hanging)) in lines.into_iter().enumerate() {
-            let mut para = Paragraph::with_text(&text, CharProps::default()).styled(ENTRY_STYLE);
-            if hanging {
-                para.props.indent_left = Some(36.0);
-                para.props.indent_first = Some(-36.0);
+        let new_count = if figures_label(&kind).is_some() {
+            rebuild_figures(s, i, leader, &kind)?
+        } else {
+            let lines = entries_for(s, &kind);
+            let count = lines.len();
+            let width = crate::cmd::page::sect(s).text_width();
+            for (k, (text, hanging)) in lines.into_iter().enumerate() {
+                let mut para = Paragraph::with_text(&text, CharProps::default()).styled(ENTRY_STYLE);
+                if hanging {
+                    para.props.indent_left = Some(36.0);
+                    para.props.indent_first = Some(-36.0);
+                }
+                if text.contains('\t') {
+                    para.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader }]);
+                }
+                s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
+                shift_sel_body_block(s, i + 1 + k, 1);
             }
-            if text.contains('\t') {
-                para.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader }]);
-            }
-            s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
-            shift_sel_body_block(s, i + 1 + k, 1);
-        }
+            count
+        };
+        restore_entry_pos(&s.doc, &mut s.sel.anchor, saved_anchor, i, new_count);
+        restore_entry_pos(&s.doc, &mut s.sel.focus, saved_focus, i, new_count);
         s.touch();
         i += 1;
     }
@@ -393,11 +399,35 @@ fn shift_sel_body_block(s: &mut Session, at: usize, delta: isize) {
     shift(&mut s.sel.focus);
 }
 
+/// If `pos` is inside the contiguous list entries starting at `list_block + 1` (of length
+/// `old_count`), returns `(entry_index, off)` so it can be restored after the rebuild.
+fn save_entry_pos(pos: &Pos, list_block: usize, old_count: usize) -> Option<(usize, usize)> {
+    if pos.story == StoryRef::Body
+        && let Some(&top) = pos.path.0.first()
+    {
+        let idx = top as usize;
+        if idx > list_block && idx <= list_block + old_count {
+            return Some((idx - (list_block + 1), pos.off));
+        }
+    }
+    None
+}
+
+/// Restores a selection endpoint saved by `save_entry_pos` into the rebuilt list entries
+/// (or the list field paragraph if `new_count == 0`), clamping both entry index and offset.
+fn restore_entry_pos(doc: &wordcraft_doc::Document, pos: &mut Pos, saved: Option<(usize, usize)>, list_block: usize, new_count: usize) {
+    let Some((entry_idx, off)) = saved else { return };
+    let target_idx = if new_count > 0 { list_block + 1 + entry_idx.min(new_count - 1) } else { list_block };
+    let path = Path::top(target_idx);
+    let clamped_off = doc.para(StoryRef::Body, &path).map_or(0, |p| p.text.floor_char_boundary(off.min(p.len())));
+    *pos = Pos { story: StoryRef::Body, path, off: clamped_off };
+}
+
 /// Rebuilds a table of figures (`TOC \c` or `TOC \a`) at body block `list_block`.
 /// When `\h` is set, bookmarks each caption with `_Toc…`, links the entry text to it, and writes
 /// a `PAGEREF … \h` page-number field using two layout passes so entries below update accurately.
-fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: &str) -> Result<(), CmdError> {
-    let Some(ident) = figures_label(kind) else { return Ok(()) };
+fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: &str) -> Result<usize, CmdError> {
+    let Some(ident) = figures_label(kind) else { return Ok(0) };
     let f = FieldCode::parse(kind);
     let bare = f.has('a');
     let label_text = ident.replace('_', " ");
@@ -411,7 +441,7 @@ fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: 
         }
     }
     if entries.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let bookmarks: Vec<Option<String>> = if f.has('h') {
         let mut out = Vec::with_capacity(entries.len());
@@ -459,7 +489,7 @@ fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: 
         }
     }
     s.touch();
-    Ok(())
+    Ok(entries.len())
 }
 
 /// Entry lines (text, hanging indent) for a generated list.

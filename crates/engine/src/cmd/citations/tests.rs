@@ -1158,3 +1158,43 @@ fn update_figures_preserves_caret_in_caption_below_list() {
     s.run("references.updateFigures", &json!({})).unwrap();
     assert_eq!(s.sel.focus, Pos { story: StoryRef::Body, path: Path::top(cap2_after), off: off_after });
 }
+
+#[test]
+fn update_figures_preserves_caret_inside_entry_with_clamped_offset() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("List\nOne\nTwo\n"));
+    s.run("select.text", &json!({"text": "One"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "First"})).unwrap();
+    s.run("select.text", &json!({"text": "Two"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Second caption"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+
+    let entry2_idx = s
+        .doc
+        .body
+        .iter()
+        .position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some(ENTRY_STYLE) && p.plain_text().contains("Second")))
+        .unwrap();
+    let mid_off = 5;
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(entry2_idx), off: mid_off });
+    s.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, Pos { story: StoryRef::Body, path: Path::top(entry2_idx), off: mid_off });
+
+    // Place the caret near the end of the entry, shorten the caption, and confirm clamping.
+    let end_off = s.doc.para(StoryRef::Body, &Path::top(entry2_idx)).unwrap().len();
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(entry2_idx), off: end_off });
+    let cap2_idx = s
+        .doc
+        .body
+        .iter()
+        .position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Caption") && p.plain_text().contains("Second")))
+        .unwrap();
+    let cap2 = s.doc.para_mut(StoryRef::Body, &Path::top(cap2_idx)).unwrap();
+    let tail = cap2.text.find(" caption").unwrap();
+    cap2.delete(tail, tail + " caption".len()).unwrap();
+
+    s.run("references.updateFigures", &json!({})).unwrap();
+    let rebuilt_len = s.doc.para(StoryRef::Body, &Path::top(entry2_idx)).unwrap().len();
+    assert!(rebuilt_len < end_off);
+    assert_eq!(s.sel.focus, Pos { story: StoryRef::Body, path: Path::top(entry2_idx), off: rebuilt_len });
+}
