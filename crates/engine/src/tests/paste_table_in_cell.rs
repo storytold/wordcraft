@@ -31,7 +31,7 @@ fn dest(row: usize, col: usize) -> Session {
 }
 
 fn copy(s: &mut Session, t: Table) {
-    s.clipboard = Some(Fragment { blocks: vec![Block::Table(t)], ..Default::default() });
+    s.clipboard = Some(Fragment::new(vec![Block::Table(t)], Default::default(), Default::default()));
 }
 
 fn paste(s: &mut Session) {
@@ -338,10 +338,11 @@ fn hostile_shapes_never_panic() {
 #[test]
 fn a_copied_table_with_empty_paragraphs_around_it_is_laid_over_the_cells_too() {
     let mut s = dest(1, 0);
-    s.clipboard = Some(Fragment {
-        blocks: vec![Block::Para(Paragraph::new()), Block::Table(table("s", 1, 3)), Block::Para(Paragraph::new())],
-        ..Default::default()
-    });
+    s.clipboard = Some(Fragment::new(
+        vec![Block::Para(Paragraph::new()), Block::Table(table("s", 1, 3)), Block::Para(Paragraph::new())],
+        Default::default(),
+        Default::default(),
+    ));
     paste(&mut s);
     assert_eq!(grid(t0(&s)), rows(&["d11,d12,d13", "s11,s12,s13", "d21,d22,d23", "d31,d32,d33"]));
 }

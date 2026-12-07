@@ -188,18 +188,21 @@ impl StyleIndex {
                 && let Some((l, def)) = counters.next_label_indexed(&numbering, n.num, n.level)
                 && def.format != NumFormat::Bullet
             {
-                let vals = counters.values_indexed(&numbering, n.num).unwrap_or_default();
+                let vals = counters.counted_values_indexed(&numbering, n.num);
                 for (k, v) in vals.iter().enumerate().take(usize::from(n.level.min(8)) + 1) {
                     let Some(lv) = numbering.level(n.num, k as u8) else { continue };
                     if matches!(lv.format, NumFormat::None | NumFormat::Bullet) {
                         continue;
                     }
-                    let v = if *v == 0 { lv.start } else { *v };
+                    let v = v.unwrap_or(lv.start);
                     let fmt = if def.legal && lv.format != NumFormat::DecimalZero { NumFormat::Decimal } else { lv.format };
                     levels.push((k as u8, fmt.format(v), def.text.contains(&format!("%{}", k + 1))));
                 }
                 label = Some(l);
                 level = n.level.min(8);
+            }
+            if p.section.is_some() {
+                counters.section_break(&doc.numbering);
             }
             let mut runs: Vec<(String, String)> = Vec::new();
             let mut off = 0usize;
