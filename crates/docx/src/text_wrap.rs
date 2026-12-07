@@ -706,12 +706,216 @@ pub(crate) fn normalize_flat_opc(bytes: &[u8]) -> Option<Vec<u8>> {
     normalize_flat_opc_with_limits(bytes, PackageLimits::DEFAULT)
 }
 
+struct FlatPartAccounting {
+    range: std::ops::Range<usize>,
+    raw_len: u64,
+    unpacked_len: u64,
+}
+
+struct FlatOpcReplacement {
+    range: std::ops::Range<usize>,
+    bytes: Vec<u8>,
+    raw_len: u64,
+    unpacked_len: u64,
+}
+
 struct FlatOpcScan {
     pkg_ns: NsFrame,
     seen: HashSet<String>,
     ct_stories: Vec<String>,
     rels_map: HashMap<String, Vec<RelEntry>>,
     part_spans: Vec<FlatOpcCandidate>,
+    part_accounting: Vec<FlatPartAccounting>,
+}
+
+/// Offset of the `<` of the first element in `frag` (after ASCII whitespace, comments, and
+/// processing instructions), matching `craft_docx::flat::root_tag_start`.
+fn flat_root_tag_start(frag: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    loop {
+        while frag.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let rest = frag.get(i..)?;
+        if rest.starts_with(b"<!--") {
+            let end = find_slice(frag, i + 4, b"-->")?;
+            i = end + 3;
+        } else if rest.starts_with(b"<?") {
+            let end = find_slice(frag, i + 2, b"?>")?;
+            i = end + 2;
+        } else if rest.first() == Some(&b'<') {
+            return Some(i);
+        } else {
+            return None;
+        }
+    }
+}
+
+/// Collect `xmlns` / `xmlns:*` prefixes already declared on the root start tag at `rest`.
+fn root_tag_declared_ns_prefixes(rest: &[u8]) -> HashSet<&str> {
+    let mut declared = HashSet::new();
+    if rest.first() != Some(&b'<') {
+        return declared;
+    }
+    let mut i = 1usize;
+    while let Some(&b) = rest.get(i) {
+        if b.is_ascii_whitespace() || b == b'>' || b == b'/' {
+            break;
+        }
+        i += 1;
+    }
+    while let Some(&b) = rest.get(i) {
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'>' || b == b'/' {
+            break;
+        }
+        let name_start = i;
+        while let Some(&c) = rest.get(i) {
+            if c.is_ascii_whitespace() || matches!(c, b'=' | b'>' | b'/') {
+                break;
+            }
+            i += 1;
+        }
+        let attr_name = rest.get(name_start..i).unwrap_or_default();
+        while rest.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if rest.get(i) == Some(&b'=') {
+            i += 1;
+            while rest.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            if let Some(&q) = rest.get(i).filter(|&&c| c == b'"' || c == b'\'') {
+                i += 1;
+                while let Some(&c) = rest.get(i) {
+                    i += 1;
+                    if c == q {
+                        break;
+                    }
+                }
+            } else {
+                while let Some(&c) = rest.get(i) {
+                    if c.is_ascii_whitespace() || c == b'>' || c == b'/' {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        if attr_name == b"xmlns" {
+            declared.insert("");
+        } else if let Some(prefix) = attr_name.strip_prefix(b"xmlns:").and_then(|p| std::str::from_utf8(p).ok()) {
+            declared.insert(prefix);
+        }
+    }
+    declared
+}
+
+/// Unpacked byte length of an inline `<pkg:xmlData>` fragment after `craft_docx::flat::with_scope`
+/// strips leading prolog/whitespace and hoists inherited `xmlns` declarations onto the root tag.
+fn flat_xml_unpacked_len(frag: &[u8], outer_frames: &[NsFrame]) -> u64 {
+    let Some(open) = flat_root_tag_start(frag) else {
+        return frag.len() as u64;
+    };
+    let rest = frag.get(open..).unwrap_or_default();
+    let declared = root_tag_declared_ns_prefixes(rest);
+    let hoisted = outer_hoisted_ns_bytes_with(|prefix| declared.contains(prefix), outer_frames);
+    (rest.len() as u64).saturating_add(hoisted as u64)
+}
+
+/// Decoded byte length of `<pkg:binaryData>` without allocating the payload, matching
+/// `craft_docx::flat::{add_base64, finish_part}` on valid base64 (including comments, processing
+/// instructions, CDATA sections, and numeric character references).
+fn flat_binary_decoded_len(raw: &[u8]) -> u64 {
+    let mut total_chars = 0u64;
+    let mut trailing_eq = 0u64;
+    let mut push_slice = |slice: &[u8]| {
+        for &b in slice {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            total_chars = total_chars.saturating_add(1);
+            if b == b'=' {
+                trailing_eq = trailing_eq.saturating_add(1);
+            } else {
+                trailing_eq = 0;
+            }
+        }
+    };
+    let mut i = 0usize;
+    while let Some(&b) = raw.get(i) {
+        if b == b'<' {
+            let rest = raw.get(i..).unwrap_or_default();
+            if rest.starts_with(b"<!--")
+                && let Some(end) = find_slice(raw, i + 4, b"-->")
+            {
+                i = end + 3;
+                continue;
+            }
+            if rest.starts_with(b"<?")
+                && let Some(end) = find_slice(raw, i + 2, b"?>")
+            {
+                i = end + 2;
+                continue;
+            }
+            if rest.starts_with(b"<![CDATA[")
+                && let Some(end) = find_slice(raw, i + 9, b"]]>")
+            {
+                if let Some(body) = raw.get(i + 9..end) {
+                    push_slice(body);
+                }
+                i = end + 3;
+                continue;
+            }
+            break;
+        } else if b == b'&'
+            && let Some(semi) = find_byte(raw, i + 1, b';')
+            && let Some(ent) = raw.get(i + 1..semi).and_then(|s| std::str::from_utf8(s).ok())
+        {
+            let code = if let Some(hex) = ent.strip_prefix("#x") {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                ent.strip_prefix('#').and_then(|dec| dec.parse::<u32>().ok())
+            };
+            if let Some(ch) = code.and_then(char::from_u32) {
+                let mut buf = [0u8; 4];
+                push_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            i = semi + 1;
+        } else {
+            push_slice(&[b]);
+            i += 1;
+        }
+    }
+    let effective = total_chars.saturating_sub(trailing_eq);
+    (effective / 4).saturating_mul(3).saturating_add((effective % 4).saturating_sub(1))
+}
+
+fn record_flat_part_accounting(
+    p: &FlatPartState,
+    src: &[u8],
+    end_pos: usize,
+    outer_frames: &[NsFrame],
+    part_accounting: &mut Vec<FlatPartAccounting>,
+) {
+    if let Some(start) = p.xml_data_start
+        && start <= end_pos
+        && let Some(frag) = src.get(start..end_pos)
+    {
+        part_accounting.push(FlatPartAccounting {
+            range: start..end_pos,
+            raw_len: frag.len() as u64,
+            unpacked_len: flat_xml_unpacked_len(frag, outer_frames),
+        });
+    } else if let Some(start) = p.binary_data_start
+        && start <= end_pos
+        && let Some(frag) = src.get(start..end_pos)
+    {
+        part_accounting.push(FlatPartAccounting { range: start..end_pos, raw_len: 0, unpacked_len: flat_binary_decoded_len(frag) });
+    }
 }
 
 fn finish_flat_data_end(
@@ -724,6 +928,7 @@ fn finish_flat_data_end(
     rels_map: &mut HashMap<String, Vec<RelEntry>>,
 ) {
     if let Some(start) = p.xml_data_start.take()
+        && p.keep
         && start <= end_pos
         && let Some(frag) = src.get(start..end_pos)
     {
@@ -735,6 +940,7 @@ fn finish_flat_data_end(
             p.pending_span = Some(PendingFlatSpan::Xml { range: start..end_pos, xml_data_ns: popped_ns, preserve_space });
         }
     } else if let Some(start) = p.binary_data_start.take()
+        && p.keep
         && start <= end_pos
         && let Some(frag) = src.get(start..end_pos)
     {
@@ -760,6 +966,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
     let mut ct_stories: Vec<String> = Vec::new();
     let mut rels_map: HashMap<String, Vec<RelEntry>> = HashMap::new();
     let mut part_spans: Vec<FlatOpcCandidate> = Vec::new();
+    let mut part_accounting: Vec<FlatPartAccounting> = Vec::new();
     let mut cur_part: Option<FlatPartState> = None;
 
     while let Some(ev) = events.next().ok()? {
@@ -781,22 +988,25 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
                         if part_entries > pkg_limits.max_entries {
                             return None;
                         }
-                        if is_pkg_name(&ns, &name, "part")
-                            && let Some(norm) = attrs_local(&attrs, "name").map(normalize_opc_path).filter(|n| !n.is_empty())
-                        {
-                            let key = norm.to_ascii_lowercase();
-                            // First part with a given name wins, matching `craft_docx::flat::store`.
-                            let keep = seen.insert(key.clone());
-                            if keep && attrs_local(&attrs, "contentType").is_some_and(is_story_content_type) {
-                                ct_stories.push(norm);
-                            }
+                        if is_pkg_name(&ns, &name, "part") {
+                            let (key, keep) = match attrs_local(&attrs, "name").map(normalize_opc_path).filter(|n| !n.is_empty()) {
+                                Some(norm) => {
+                                    let key = norm.to_ascii_lowercase();
+                                    // First part with a given name wins, matching `craft_docx::flat::store`.
+                                    let keep = seen.insert(key.clone());
+                                    if keep && attrs_local(&attrs, "contentType").is_some_and(is_story_content_type) {
+                                        ct_stories.push(norm);
+                                    }
+                                    (key, keep)
+                                }
+                                None => (String::new(), false),
+                            };
                             cur_part =
                                 Some(FlatPartState { key, keep, xml_data_start: None, binary_data_start: None, got_data: false, pending_span: None });
                         }
                     }
                     3 => {
                         if let Some(p) = cur_part.as_mut()
-                            && p.keep
                             && !p.got_data
                         {
                             if is_pkg_name(&ns, &name, "xmlData") {
@@ -814,6 +1024,11 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
             craft_xml::Event::End { .. } => {
                 let span = events.span();
                 let preserve_space = ns.preserve_space();
+                if depth == 3
+                    && let Some(p) = cur_part.as_ref()
+                {
+                    record_flat_part_accounting(p, src, span.start, &ns.frames, &mut part_accounting);
+                }
                 let popped_ns = if depth <= 3 { ns.pop_frame().unwrap_or_default() } else { NsFrame::default() };
                 if depth == 3
                     && let Some(p) = cur_part.as_mut()
@@ -850,7 +1065,7 @@ fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
         }
     }
 
-    Some(FlatOpcScan { pkg_ns, seen, ct_stories, rels_map, part_spans })
+    Some(FlatOpcScan { pkg_ns, seen, ct_stories, rels_map, part_spans, part_accounting })
 }
 
 fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Option<Vec<u8>> {
@@ -871,7 +1086,7 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
     );
 
     let mut budget = Budget::new(pkg_limits.max_added_nodes, pkg_limits.max_added_bytes);
-    let mut replacements: Vec<(std::ops::Range<usize>, Vec<u8>)> = Vec::new();
+    let mut replacements: Vec<FlatOpcReplacement> = Vec::new();
     for candidate in scan.part_spans {
         if budget.exhausted {
             return None;
@@ -908,7 +1123,8 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
                 if unpacked_len > pkg_limits.max_part {
                     continue;
                 }
-                replacements.push((part_span.range, fixed));
+                let raw_len = fixed.len() as u64;
+                replacements.push(FlatOpcReplacement { range: part_span.range, bytes: fixed, raw_len, unpacked_len });
             }
             FlatOpcCandidate::Binary { key, range } => {
                 if !story_parts.contains(&key) {
@@ -926,8 +1142,9 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
                     }
                     continue;
                 };
+                let unpacked_len = fixed.len() as u64;
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&fixed).into_bytes();
-                replacements.push((range, encoded));
+                replacements.push(FlatOpcReplacement { range, bytes: encoded, raw_len: 0, unpacked_len });
             }
         }
     }
@@ -936,9 +1153,35 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
         return None;
     }
 
+    // Mirror `craft_docx::flat::unpack` sequential unpacked accounting across every part
+    // (including unchanged, duplicate-name, hoisted XML, and decoded binary parts).
+    let mut unpacked_total: u64 = 0;
+    let mut rep_idx = 0usize;
+    for part in &scan.part_accounting {
+        let (raw_len, unpacked_len) = if let Some(rep) = replacements.get(rep_idx)
+            && rep.range == part.range
+        {
+            rep_idx += 1;
+            (rep.raw_len, rep.unpacked_len)
+        } else {
+            (part.raw_len, part.unpacked_len)
+        };
+        let room = pkg_limits.max_part.min(pkg_limits.max_total.saturating_sub(unpacked_total));
+        if raw_len > room || unpacked_len > room {
+            return None;
+        }
+        unpacked_total = unpacked_total.checked_add(unpacked_len)?;
+        if unpacked_total > pkg_limits.max_total {
+            return None;
+        }
+    }
+    if rep_idx != replacements.len() {
+        return None;
+    }
+
     let mut total_len = src.len();
-    for (range, fixed) in &replacements {
-        total_len = total_len.checked_sub(range.end - range.start)?.checked_add(fixed.len())?;
+    for rep in &replacements {
+        total_len = total_len.checked_sub(rep.range.end - rep.range.start)?.checked_add(rep.bytes.len())?;
     }
     if total_len > crate::MAX_XML_FILE {
         return None;
@@ -946,10 +1189,10 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
 
     let mut out = Vec::with_capacity(total_len);
     let mut cursor = 0usize;
-    for (range, fixed) in replacements {
-        out.extend_from_slice(src.get(cursor..range.start)?);
-        out.extend_from_slice(&fixed);
-        cursor = range.end;
+    for rep in replacements {
+        out.extend_from_slice(src.get(cursor..rep.range.start)?);
+        out.extend_from_slice(&rep.bytes);
+        cursor = rep.range.end;
     }
     out.extend_from_slice(src.get(cursor..)?);
     Some(out)
@@ -1685,10 +1928,23 @@ fn outer_hoisted_ns_count(root: &El, outer_frames: &[NsFrame]) -> usize {
     extra
 }
 
-/// Compute the byte overhead that Flat OPC unpacking (`craft_docx::flat::with_scope`) adds when
-/// hoisting inherited `xmlns` declarations (excluding `xmlns:pkg`, capped at 256 per outer
-/// element) onto `root`.
+/// Compute the byte overhead that Flat OPC unpacking (`craft_docx::flat::ns_decls` + `with_scope`)
+/// adds when hoisting inherited `xmlns` declarations (capped at the first 256 `xmlns*` attributes
+/// per outer element, including `xmlns:pkg`, then excluding `xmlns:pkg`) onto `root`.
 fn outer_hoisted_ns_bytes(root: &El, outer_frames: &[NsFrame]) -> usize {
+    outer_hoisted_ns_bytes_with(
+        |prefix| {
+            if prefix.is_empty() {
+                root.attrs.iter().any(|(k, _)| k == "xmlns")
+            } else {
+                root.attrs.iter().any(|(k, _)| k.strip_prefix("xmlns:") == Some(prefix))
+            }
+        },
+        outer_frames,
+    )
+}
+
+fn outer_hoisted_ns_bytes_with(is_declared: impl Fn(&str) -> bool, outer_frames: &[NsFrame]) -> usize {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut extra = 0usize;
     for frame in outer_frames.iter().rev() {
@@ -1696,12 +1952,7 @@ fn outer_hoisted_ns_bytes(root: &El, outer_frames: &[NsFrame]) -> usize {
             if prefix == "pkg" || uri.contains('"') || !seen.insert(prefix.as_str()) {
                 continue;
             }
-            let declared = if prefix.is_empty() {
-                root.attrs.iter().any(|(k, _)| k == "xmlns")
-            } else {
-                root.attrs.iter().any(|(k, _)| k.strip_prefix("xmlns:") == Some(prefix.as_str()))
-            };
-            if !declared {
+            if !is_declared(prefix) {
                 let key_len = if prefix.is_empty() { "xmlns".len() } else { "xmlns:".len().saturating_add(prefix.len()) };
                 let val_len: usize = uri
                     .bytes()
@@ -3451,6 +3702,89 @@ mod tests {
         assert!(
             plain_str.contains("<mc:AlternateContent") && plain_str.contains("</mc:AlternateContent>"),
             "direct-text run-child MC must keep wrapper: {plain_str}"
+        );
+    }
+
+    #[test]
+    fn flat_opc_aborts_when_unpacked_total_exceeds_max_total() {
+        // Shared package-level xmlns declarations (~8 KiB) hoisted onto each unchanged inline XML part,
+        // plus a duplicate-name part (which craft_docx::flat::store still charges against MAX_TOTAL),
+        // and a binaryData main story whose repair grows decoded bytes past max_total while keeping the
+        // serialized Flat OPC envelope far below MAX_XML_FILE and the story far below max_part.
+        let mut pkg_ns_decls = String::new();
+        for i in 0..160 {
+            pkg_ns_decls.push_str(&format!(r#" xmlns:ns{i:03}="urn:example:padding:{i:03}:0123456789abcdef""#));
+        }
+        let hoisted_per_xml_part = format!(r#" xmlns:w="{W_NS}""#).len() + pkg_ns_decls.len();
+
+        let rels_xml = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let unchanged_xml = "<item/>";
+        let unchanged_count = 4usize;
+
+        let rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "R".repeat(256));
+        let story = format!(r#"{DOC_OPEN}<w:p><w:r>{rpr}<w:t>{}</w:t></w:r></w:p>{DOC_CLOSE}"#, "x<w:tab/>".repeat(6));
+        let fixed_story = normalize_xml(story.as_bytes()).expect("story normalizes");
+        assert!(fixed_story.len() > story.len(), "repair must grow decoded story bytes");
+        let story_b64 = base64::engine::general_purpose::STANDARD.encode(story.as_bytes());
+
+        let mut extra_parts = String::new();
+        for i in 0..unchanged_count {
+            extra_parts.push_str(&format!(
+                r#"<pkg:part pkg:name="/customXml/item{i}.xml" pkg:contentType="application/xml"><pkg:xmlData>{unchanged_xml}</pkg:xmlData></pkg:part>"#
+            ));
+        }
+        // Duplicate-name part: craft_docx::flat::store still counts its unpacked bytes in total.
+        extra_parts.push_str(&format!(
+            r#"<pkg:part pkg:name="/customXml/item0.xml" pkg:contentType="application/xml"><pkg:xmlData>{unchanged_xml}</pkg:xmlData></pkg:part>"#
+        ));
+
+        let flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}"{pkg_ns_decls}><pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData>{rels_xml}</pkg:xmlData></pkg:part>{extra_parts}<pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:binaryData>{story_b64}</pkg:binaryData></pkg:part></pkg:package>"#
+        );
+
+        let xml_parts_unpacked = (rels_xml.len() + hoisted_per_xml_part) + (unchanged_count + 1) * (unchanged_xml.len() + hoisted_per_xml_part);
+        let orig_unpacked_total = (xml_parts_unpacked + story.len()) as u64;
+        let repaired_unpacked_total = (xml_parts_unpacked + fixed_story.len()) as u64;
+        assert!(flat.len() < orig_unpacked_total as usize, "serialized envelope must be much smaller than unpacked total");
+        assert!(repaired_unpacked_total > orig_unpacked_total);
+
+        // Original fits max_total, repaired pushes unpacked total over max_total -> must keep original.
+        let tight_total = PackageLimits { max_total: orig_unpacked_total, ..PackageLimits::DEFAULT };
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), tight_total).is_none(),
+            "must refuse to publish Flat OPC repair when unpacked total exceeds max_total"
+        );
+
+        // Exact repaired unpacked total succeeds.
+        let exact_total = PackageLimits { max_total: repaired_unpacked_total, ..PackageLimits::DEFAULT };
+        assert!(normalize_flat_opc_with_limits(flat.as_bytes(), exact_total).is_some(), "exact repaired unpacked total must publish");
+
+        // Inline XML main story + unchanged binaryData part pushing unpacked total over max_total.
+        let blob = vec![b'B'; 4096];
+        let blob_b64 = base64::engine::general_purpose::STANDARD.encode(&blob);
+        let inline_story = format!(r#"<w:document><w:body><w:p><w:r>{rpr}<w:t>{}</w:t></w:r></w:p></w:body></w:document>"#, "x<w:tab/>".repeat(6));
+        let inline_flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}"{pkg_ns_decls}><pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData>{rels_xml}</pkg:xmlData></pkg:part><pkg:part pkg:name="/word/media/blob.bin" pkg:contentType="application/octet-stream"><pkg:binaryData>{blob_b64}</pkg:binaryData></pkg:part><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>{inline_story}</pkg:xmlData></pkg:part></pkg:package>"#
+        );
+        let full_inline = normalize_flat_opc(inline_flat.as_bytes()).expect("default limits repair inline story");
+        let full_inline_str = String::from_utf8(full_inline).expect("utf-8");
+        let doc_tag = r#"pkg:name="/word/document.xml""#;
+        let doc_pos = full_inline_str.find(doc_tag).expect("doc part");
+        let xd_start = full_inline_str[doc_pos..].find("<pkg:xmlData>").expect("xmlData") + doc_pos + "<pkg:xmlData>".len();
+        let xd_end = full_inline_str[xd_start..].find("</pkg:xmlData>").expect("xmlData end") + xd_start;
+        let fixed_inline_story = &full_inline_str[xd_start..xd_end];
+        let inline_orig_total = ((rels_xml.len() + hoisted_per_xml_part) + blob.len() + (inline_story.len() + hoisted_per_xml_part)) as u64;
+        let inline_repaired_total = ((rels_xml.len() + hoisted_per_xml_part) + blob.len() + (fixed_inline_story.len() + hoisted_per_xml_part)) as u64;
+        assert!(inline_repaired_total > inline_orig_total);
+        assert!(
+            normalize_flat_opc_with_limits(inline_flat.as_bytes(), PackageLimits { max_total: inline_orig_total, ..PackageLimits::DEFAULT })
+                .is_none(),
+            "inline story growth pushing unpacked total over max_total must keep original"
+        );
+        assert!(
+            normalize_flat_opc_with_limits(inline_flat.as_bytes(), PackageLimits { max_total: inline_repaired_total, ..PackageLimits::DEFAULT })
+                .is_some(),
+            "exact inline unpacked total must publish"
         );
     }
 }
