@@ -116,9 +116,9 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         }
         std::mem::take(&mut revised.body)
     };
-    s.doc.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Insert, author: author.clone(), date: date.clone(), move_name: None });
+    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
     let ins = (s.doc.revisions.len() - 1) as u32;
-    s.doc.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Delete, author: author.clone(), date: date.clone(), move_name: None });
+    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
     let del = (s.doc.revisions.len() - 1) as u32;
     let mut char_fallbacks = 0usize;
     let mut table_fallbacks = 0usize;
@@ -260,12 +260,12 @@ fn diff_notes(
     }
     for &new_id in &notes.inserted {
         if let Some(part) = doc.parts.get_mut(&new_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins)))).collect();
+            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins), &|_| {}))).collect();
         }
     }
     for &orig_id in &notes.deleted {
         if let Some(part) = doc.parts.get_mut(&orig_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del)))).collect();
+            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del), &|_| {}))).collect();
         }
     }
 }
@@ -311,6 +311,7 @@ fn strip_block_revisions(b: &mut Block) {
                     }
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
+                        cell.props.merge_change = None;
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }
@@ -386,7 +387,7 @@ fn adopt_revised_blocks(
     if parts.is_empty() {
         return frag_blocks.into_iter().map(Arc::new).collect();
     }
-    let frag = wordcraft_doc::edit::Fragment { parts, media: BTreeMap::new(), blocks: frag_blocks };
+    let frag = wordcraft_doc::edit::Fragment::new(frag_blocks, parts, BTreeMap::new());
     doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
 }
 
@@ -443,10 +444,18 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
                         _ => {
                             if let Some(x) = a {
-                                out.push(Arc::new(mark_block(x, &|c| c.del = Some(ctx.del))));
+                                out.push(Arc::new(mark_block(
+                                    x,
+                                    &|c| {
+                                        // An existing deletion is another author's: keep their revision
+                                        // stamp instead of re-attributing the paragraph to this compare.
+                                        c.del.get_or_insert(ctx.del);
+                                    },
+                                    &|_| {},
+                                )));
                             }
                             if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins))));
+                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins), &|c| c.del = None)));
                             }
                         }
                     }
@@ -1437,10 +1446,10 @@ fn diff_table(
 
 /// Find or create the formatting revision entry for `author` and `date`.
 fn format_revision(doc: &mut Document, author: &str, date: &str) -> u32 {
-    if let Some(i) = doc.revisions.iter().rposition(|r| r.kind == RevisionKind::Format && r.author == author && r.date == date) {
+    if let Some(i) = doc.revisions.iter().rposition(|r| r.kind == RevisionKind::Format && r.author == author && r.instant() == date) {
         return u32::try_from(i).unwrap_or(u32::MAX);
     }
-    doc.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Format, author: author.to_string(), date: date.to_string(), move_name: None });
+    doc.revisions.push(crate::cmd::made_revision(RevisionKind::Format, author.to_string(), date.to_string()));
     u32::try_from(doc.revisions.len().saturating_sub(1)).unwrap_or(u32::MAX)
 }
 
@@ -1613,9 +1622,23 @@ fn block_text(b: &Block, depth: usize) -> String {
     }
 }
 
-/// Returns a copy of `b` with all text runs and paragraph marks across all nested table cells
-/// updated by `f` iteratively, without recursion or depth truncation.
-fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
+/// A copy of the block with every run (in tables, every cell's) changed by `f`, and a paragraph's
+/// mark along with them, so a whole inserted or deleted paragraph carries the revision even when
+/// the paragraph is empty (`format` returns early for a length-0 range). Walks nested tables
+/// iteratively, without recursion or depth truncation.
+///
+/// A whole-paragraph revision on the last paragraph of a story or cell is removed together with
+/// the paragraph on Accept/Reject All (see `remove_trailing_para` in `review::changes`), except
+/// where the paragraph carries a section break or is the container's only paragraph. A
+/// non-terminal section-carrying paragraph is removed whole too: `resolve_para` removes the
+/// section break first (#5734, issue #5667), so the following paragraph keeps its own properties.
+///
+/// `mark` additionally updates each paragraph mark. A whole inserted block keeps only the
+/// compare's insertion on its mark: a `del` the revised document's mark already carried (a pending
+/// deletion by another author) must not survive next to the compare's `ins` — on accept the
+/// deletion branch would resolve the inserted paragraph away (#6899). Run-level revisions of the
+/// source block are left alone.
+fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps), mark: &dyn Fn(&mut CharProps)) -> Block {
     let mut out = b.clone();
     let mut todo = vec![&mut out];
     while let Some(blk) = todo.pop() {
@@ -1624,6 +1647,7 @@ fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
                 let len = p.len();
                 let _ = p.format(0, len, f);
                 f(&mut p.mark);
+                mark(&mut p.mark);
                 p.touch();
             }
             Block::Table(t) => {

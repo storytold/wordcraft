@@ -147,6 +147,13 @@ pub struct Cluster {
     pub obj_d: f32,
     /// The cluster is a decimal separator (decimal tabs align on it).
     pub dot: bool,
+    /// The kerning between this cluster and the next (part of `adv`, usually negative): a line
+    /// that ends between them lays the cluster out without it.
+    pub kern: f32,
+    /// Index into the paragraph’s core-font notice table (zero means none).
+    pub(crate) metric_notice: u32,
+    /// Bitmask into `ParaLayout::substituted` for missing fonts used by this cluster (#9533).
+    pub(crate) substituted_mask: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +177,9 @@ pub struct Line {
     /// The text's own ascent and descent on this line, without line-spacing leading (the caret's extent).
     pub text_asc: f32,
     pub text_desc: f32,
+    /// Room at the bottom of the line below its text or picture: multiple spacing's extra
+    /// leading, which Word lets a page's last line run into the bottom margin.
+    pub leading: f32,
     /// Cluster index range.
     pub c0: usize,
     pub c1: usize,
@@ -303,6 +313,8 @@ impl Line {
 /// The list label drawn on the first text line (after an opening page break, if any).
 #[derive(Clone, Debug)]
 pub struct Label {
+    pub(crate) metric_notice: u32,
+    pub(crate) substituted_mask: u64,
     pub text: String,
     /// Maximum line ascent of every shaped font in the label, including its leading.
     pub ascent: f32,
@@ -388,8 +400,14 @@ pub struct ParaEnv<'a> {
     /// How digits look on screen (an unresolved `System` shows Western digits).
     pub numeral: NumeralMode,
     /// Areas text must flow around (floating objects), relative to the paragraph: x from the
-    /// column's left edge, y from the top of the first line.
+    /// column's left edge, y from the top of the first line (its top with the space before
+    /// applied, which is where [`ParaEnv::space_before`] reaches up to).
     pub exclusions: &'a [Exclusion],
+    /// The space before the paragraph that the flow above it actually laid out: its declared
+    /// space before less what collapsing against the previous paragraph's space after, contextual
+    /// spacing or a page top took away (and the negative space applied at a page top). A
+    /// Top-and-Bottom object reaching into it is laid out again below it (#7143).
+    pub space_before: f32,
     /// Automatic equation numbers used before this paragraph.
     pub eq_number: u32,
     pub read_line_spacing: Option<f32>,
