@@ -2970,3 +2970,144 @@ fn cr8303_r5_finding1_complete_slash_variant_roots_scope_doctype_withholding_to_
         assert_withheld(&report, "capped-exact-dup-suffix", "word/_rels/secondary.xml.rels");
     }
 }
+
+/// PR #8303 round-3 review (Astra finding 2): with two fully examined root case variants where the
+/// second names `word/alt.xml` in an unprefixed `<Relationship>` with no explicit `TargetMode`
+/// under `<!ATTLIST Relationship TargetMode CDATA "External">`, the effective mode is external, so
+/// `word/alt.xml` must not enter `duplicate_root_main_candidates` and must warn across all three
+/// ordinary DOCTYPE forms plus its sidecar's internal-entity form. Explicit `TargetMode="Internal"`
+/// (and prefixed `<r:Relationship>`, which does not match `<!ATTLIST Relationship ...>`) remain
+/// candidates and withhold; explicit `TargetMode="External"` warns; unrelated `word/secondary.xml`
+/// keeps warning throughout.
+#[test]
+fn cr8303_r5_finding2_dtd_defaulted_external_relationship_not_main_candidate() {
+    let ct = common::content_types_xml(&[], &[("/word/alt.xml", common::CT_MAIN), ("/word/secondary.xml", common::CT_MAIN)]);
+    let root_doc = common::package_rels_xml();
+    let dtd_double = r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]>"#;
+    let dtd_single = "<!DOCTYPE Relationships\n[\t<!ATTLIST\r\nRelationship\tTargetMode  CDATA\n'External' >\n]>";
+
+    let ordinary_forms = [
+        ("InternalEntity", r#"<!DOCTYPE w:document [<!ENTITY greeting "hello">]>"#),
+        ("InternalAttlist", r#"<!DOCTYPE w:document [<!ATTLIST w:document probe CDATA "x">]>"#),
+        ("ExternalOnly", r#"<!DOCTYPE w:document SYSTEM "http://example.invalid/doc.dtd">"#),
+    ];
+    let make_doc = |dtd: &str| {
+        format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{dtd}<w:document {NS}><w:body><w:p/></w:body></w:document>"#).into_bytes()
+    };
+    let rels_entity =
+        br#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+            .to_vec();
+    let make_root_with_dtd = |dtd: &str, body: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{dtd}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#
+        )
+        .into_bytes()
+    };
+
+    let assert_warns = |report: &wordcraft_validate::Report, label: &str, part: &str| {
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE Warning on {part}: {report:?}"));
+        assert_eq!(
+            (finding.severity, finding.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "{label}: {part} must warn by construction: {finding:?}"
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
+            "{label}: unexpected XML-DOCTYPE withholding note for {part}: {:?}",
+            report.coverage_notes
+        );
+    };
+    let assert_withheld = |report: &wordcraft_validate::Report, label: &str, part: &str| {
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
+            "{label}: {part} must withhold XML-DOCTYPE: {:?}",
+            report.findings
+        );
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
+            "{label}: expected XML-DOCTYPE withholding note for {part}: {:?}",
+            report.coverage_notes
+        );
+    };
+
+    let run = |second_root: Vec<u8>, ord_dtd: &str| {
+        let doc_bytes = make_doc(ord_dtd);
+        validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), root_doc.clone()),
+            ("_RELS/.RELS".to_string(), second_root),
+            ("word/document.xml".to_string(), doc_bytes.clone()),
+            ("word/_rels/document.xml.rels".to_string(), rels_entity.clone()),
+            ("word/alt.xml".to_string(), doc_bytes.clone()),
+            ("word/_rels/alt.xml.rels".to_string(), rels_entity.clone()),
+            ("word/secondary.xml".to_string(), doc_bytes),
+            ("word/_rels/secondary.xml.rels".to_string(), rels_entity.clone()),
+        ]))
+    };
+
+    let omitted_mode_rel = format!(r#"<Relationship Id="rId1" Type="{R_NS}/officeDocument" Target="word/alt.xml"/>"#);
+    let explicit_ext_rel = format!(r#"<Relationship Id="rId1" Type="{R_NS}/officeDocument" Target="word/alt.xml" TargetMode="External"/>"#);
+    let explicit_int_rel = format!(r#"<Relationship Id="rId1" Type="{R_NS}/officeDocument" Target="word/alt.xml" TargetMode="Internal"/>"#);
+    let prefixed_root = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{dtd_double}<r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships"><r:Relationship Id="rId1" Type="{R_NS}/officeDocument" Target="word/alt.xml"/></r:Relationships>"#
+    )
+    .into_bytes();
+
+    // 1. Finding-2 construction (double-quoted and single-quoted DTD defaults): `word/alt.xml` is
+    //    effectively external and warns across all three ordinary forms + sidecar internal-entity.
+    for (dtd_label, dtd) in [("dtd-default-double", dtd_double), ("dtd-default-single", dtd_single)] {
+        let second_root = make_root_with_dtd(dtd, &omitted_mode_rel);
+        for (ord_label, ord_dtd) in ordinary_forms {
+            let label = format!("{dtd_label}/{ord_label}");
+            let report = run(second_root.clone(), ord_dtd);
+            assert_withheld(&report, &label, "word/document.xml");
+            assert_withheld(&report, &label, "word/_rels/document.xml.rels");
+            assert_warns(&report, &label, "word/alt.xml");
+            assert_warns(&report, &label, "word/_rels/alt.xml.rels");
+            assert_warns(&report, &label, "word/secondary.xml");
+            assert_warns(&report, &label, "word/_rels/secondary.xml.rels");
+        }
+    }
+
+    // 2. Explicit TargetMode="External" control (under the same DTD): warns in all four cases.
+    let explicit_ext_root = make_root_with_dtd(dtd_double, &explicit_ext_rel);
+    for (ord_label, ord_dtd) in ordinary_forms {
+        let label = format!("explicit-external/{ord_label}");
+        let report = run(explicit_ext_root.clone(), ord_dtd);
+        assert_withheld(&report, &label, "word/document.xml");
+        assert_withheld(&report, &label, "word/_rels/document.xml.rels");
+        assert_warns(&report, &label, "word/alt.xml");
+        assert_warns(&report, &label, "word/_rels/alt.xml.rels");
+        assert_warns(&report, &label, "word/secondary.xml");
+    }
+
+    // 3. Explicit TargetMode="Internal" control (under the same DTD): overrides default -> stays a candidate.
+    let explicit_int_root = make_root_with_dtd(dtd_double, &explicit_int_rel);
+    for (ord_label, ord_dtd) in ordinary_forms {
+        let label = format!("explicit-internal/{ord_label}");
+        let report = run(explicit_int_root.clone(), ord_dtd);
+        assert_withheld(&report, &label, "word/document.xml");
+        assert_withheld(&report, &label, "word/_rels/document.xml.rels");
+        assert_withheld(&report, &label, "word/alt.xml");
+        assert_withheld(&report, &label, "word/_rels/alt.xml.rels");
+        assert_warns(&report, &label, "word/secondary.xml");
+        assert_warns(&report, &label, "word/_rels/secondary.xml.rels");
+    }
+
+    // 4. Prefixed `<r:Relationship>` control (under the same DTD, no explicit TargetMode):
+    //    `<!ATTLIST Relationship ...>` matches only unprefixed `Relationship`, so `<r:Relationship>`
+    //    stays internal (candidate) and withholds, while unrelated `word/secondary.xml` warns.
+    for (ord_label, ord_dtd) in ordinary_forms {
+        let label = format!("prefixed-relationship/{ord_label}");
+        let report = run(prefixed_root.clone(), ord_dtd);
+        assert_withheld(&report, &label, "word/document.xml");
+        assert_withheld(&report, &label, "word/alt.xml");
+        assert_withheld(&report, &label, "word/_rels/alt.xml.rels");
+        assert_warns(&report, &label, "word/secondary.xml");
+        assert_warns(&report, &label, "word/_rels/secondary.xml.rels");
+    }
+}

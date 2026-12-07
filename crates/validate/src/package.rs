@@ -305,6 +305,17 @@ pub(crate) struct Rel {
     /// `None` for external targets. Matched against stored entry names, which are never decoded.
     pub target_spelled: Option<String>,
     pub external: bool,
+    /// True when the relationships part established a recognized
+    /// `<!ATTLIST Relationship TargetMode CDATA "External">` default applying to this
+    /// unprefixed `<Relationship>` element with no explicit `TargetMode` attribute.
+    pub dtd_defaulted_external: bool,
+}
+
+impl Rel {
+    /// Whether this relationship is external either explicitly or via a recognized DTD default.
+    pub(crate) fn is_effective_external(&self) -> bool {
+        self.external || self.dtd_defaulted_external
+    }
 }
 
 /// Bind lexical relationship IDs consistently: the first declaration in XML order wins.
@@ -943,7 +954,7 @@ fn duplicate_root_main_candidates(rels: &[RelsPart], collect: bool) -> HashSet<S
     rels.iter()
         .filter(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels"))
         .flat_map(|rp| rp.rels.iter())
-        .filter(|r| !r.external && is_office_document_relationship(&r.kind))
+        .filter(|r| !r.is_effective_external() && is_office_document_relationship(&r.kind))
         .filter_map(|r| r.target_abs.as_deref())
         .map(|t| t.trim_start_matches('/').to_ascii_lowercase())
         .collect()
@@ -2573,7 +2584,9 @@ fn reachability(
             truncated = true;
         }
         for rel in &rp.rels {
-            if let Some(target) = &rel.target_abs {
+            if !rel.is_effective_external()
+                && let Some(target) = &rel.target_abs
+            {
                 let key = target.to_ascii_lowercase();
                 if rel.role.kind() == Some("customXml") {
                     custom_xml.insert(key.clone());
@@ -3005,7 +3018,7 @@ fn parse_opc_children(
     container: &[u8],
     namespace: &[u8],
     guard: &mut ParseGuard,
-    mut visit: impl FnMut(&BytesStart) -> bool,
+    mut visit: impl FnMut(&BytesStart, bool) -> bool,
 ) -> (bool, bool, bool) {
     observation_contract! {
         rules: "-";
@@ -3071,7 +3084,8 @@ fn parse_opc_children(
                         if container == b"Relationships" && local.as_ref() == b"Relationship" {
                             saw_depth1_relationship = true;
                         }
-                        let ok = visit(&e);
+                        let default_targetmode_external = container == b"Relationships" && doctypes == 1 && only_cdata_targetmode_external_defaults;
+                        let ok = visit(&e, default_targetmode_external);
                         inventory_complete &= ok;
                         dtd_edge_risk |= !ok;
                     } else if container == b"Relationships" && local.as_ref() == b"Relationship" {
@@ -3534,14 +3548,19 @@ fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec
     let mut rels = Vec::new();
     let mut capped = false;
     let (complete, edges_complete, inventory_complete) =
-        parse_opc_children(text, b"Relationships", b"http://schemas.openxmlformats.org/package/2006/relationships", guard, |e| {
-            push_rel(dir, e, &mut rels, cap, &mut capped)
+        parse_opc_children(text, b"Relationships", b"http://schemas.openxmlformats.org/package/2006/relationships", guard, |e, default_external| {
+            push_rel(dir, e, default_external, &mut rels, cap, &mut capped)
         });
+    if !edges_complete {
+        for rel in &mut rels {
+            rel.dtd_defaulted_external = false;
+        }
+    }
     (rels, capped, complete && !capped, edges_complete && !capped, inventory_complete)
 }
 
 /// Record one `<Relationship>` element, returning false when a declaration is lost or partial.
-fn push_rel(dir: &str, e: &BytesStart, rels: &mut Vec<Rel>, cap: usize, capped: &mut bool) -> bool {
+fn push_rel(dir: &str, e: &BytesStart, default_targetmode_external: bool, rels: &mut Vec<Rel>, cap: usize, capped: &mut bool) -> bool {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_rel*1,type.Vec*1";
@@ -3554,7 +3573,7 @@ fn push_rel(dir: &str, e: &BytesStart, rels: &mut Vec<Rel>, cap: usize, capped: 
     if e.local_name().as_ref() != b"Relationship" {
         return true;
     }
-    let Some((rel, complete)) = parse_rel(dir, e) else { return false };
+    let Some((rel, complete)) = parse_rel(dir, e, default_targetmode_external) else { return false };
     if rels.len() >= cap {
         *capped = true;
         return false;
@@ -3564,7 +3583,7 @@ fn push_rel(dir: &str, e: &BytesStart, rels: &mut Vec<Rel>, cap: usize, capped: 
 }
 
 /// Parse attributes of a `<Relationship>` element into a [`Rel`] struct, resolving internal targets.
-fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
+fn parse_rel(dir: &str, e: &BytesStart, default_targetmode_external: bool) -> Option<(Rel, bool)> {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_rel*1";
@@ -3586,12 +3605,15 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
         return None;
     }
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let external = attr_plain(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let explicit_mode = attr_plain(e, b"TargetMode");
+    let external = explicit_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let has_explicit_target_mode_or_err = e.attributes().any(|a| a.is_err() || a.is_ok_and(|a| a.key.as_ref() == b"TargetMode"));
+    let dtd_defaulted_external = default_targetmode_external && !has_explicit_target_mode_or_err && e.name().as_ref() == b"Relationship";
     let (target_abs, target_spelled) = match (!external).then(|| resolve(dir, &target)) {
         Some((abs, spelled)) => (Some(abs), Some(spelled)),
         None => (None, None),
     };
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external }, complete))
+    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external, dtd_defaulted_external }, complete))
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.
@@ -3935,6 +3957,7 @@ mod tests {
             target_abs: Some(target.to_string()),
             target_spelled: None,
             external: false,
+            dtd_defaulted_external: false,
         };
         let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
         let custom_xml = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml";
@@ -4022,6 +4045,7 @@ mod tests {
                 kind: image.to_string(),
                 target_abs: Some(format!("word/media/leaf{i}.png")),
                 external: false,
+                dtd_defaulted_external: false,
             })
             .collect();
         let rels = vec![RelsPart {
