@@ -13,6 +13,8 @@ impl Session {
         if let Some(at) = self.order.iter_mut().find(|d| **d == replaced) {
             *at = self.document_id;
         }
+        // Add-in settings belong to the document that saved them, not the one taking its place.
+        crate::cmd::office::forget_document(replaced);
         self.note_body_replaced();
         self.bib_style = doc_bib_style(&doc);
         self.doc = doc;

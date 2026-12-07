@@ -457,6 +457,7 @@ impl Session {
         let d = self.others.swap_remove(at);
         self.order.retain(|d| *d != id);
         self.forget_recovery_copy(&d);
+        crate::cmd::office::forget_document(id);
         true
     }
 
@@ -618,6 +619,8 @@ impl Session {
                 let mut fresh = DocState::new(doc, self.untitled_count, view);
                 self.order = vec![fresh.document_id];
                 self.swap_doc(&mut fresh);
+                // `fresh` now holds the closed document; its add-ins' settings are done with it.
+                crate::cmd::office::forget_document(fresh.document_id);
                 self.forget_recovery_copy(&fresh);
             }
         }

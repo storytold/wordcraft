@@ -897,6 +897,10 @@ async fn settings_requirements_and_the_globals() {
     let info = JsFuture::from(call_js(&office, "onReady", &[]).dyn_into::<Promise>().unwrap()).await.unwrap();
     assert_eq!(g(&info, "host").as_string().as_deref(), Some("Word"));
     assert_eq!(path(&office, &["HostType", "Word"]).as_string().as_deref(), Some("Word"));
+    assert_eq!(path(&office, &["StartupBehavior", "none"]).as_string().as_deref(), Some("none"), "Office.js's values are lowercase");
+    assert_eq!(path(&office, &["StartupBehavior", "load"]).as_string().as_deref(), Some("load"));
+    assert_eq!(path(&office, &["VisibilityMode", "hidden"]).as_string().as_deref(), Some("hidden"));
+    assert_eq!(path(&office, &["VisibilityMode", "taskpane"]).as_string().as_deref(), Some("taskpane"));
     assert_eq!(path(&office, &["context", "host"]).as_string().as_deref(), Some("Word"));
     let settings = path(&office, &["context", "document", "settings"]);
     call_js(&settings, "set", &[s("theme"), s("dark")]);

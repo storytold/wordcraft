@@ -312,3 +312,19 @@ fn breaks_go_before_or_after() {
     let e = sync(&mut s, &a, json!([{"op": "call", "path": body(), "method": "insertBreak", "args": ["Page", "Before"]}])).unwrap_err();
     assert_eq!(e["code"], "InvalidArgument");
 }
+
+#[test]
+fn document_save_writes_the_document_to_its_file() {
+    let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000014", "ReadWriteDocument");
+    let mut s = session("Saved by an add-in");
+    let path = std::env::temp_dir().join(format!("wordcraft-office-save-{}.docx", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    s.path = Some(path.clone());
+    let undo = s.undo_depth();
+    assert_eq!(ok(&mut s, &a, json!([{"op": "call", "path": [{"p": "document"}], "method": "save"}]))[0], Value::Null);
+    let bytes = std::fs::read(&path).expect("document.save wrote the document's file");
+    assert!(!bytes.is_empty());
+    assert!(!s.document_dirty(s.document_id()), "a save leaves the document clean");
+    assert_eq!(s.undo_depth(), undo, "saving is not an undo step");
+    let _ = std::fs::remove_file(&path);
+}

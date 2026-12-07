@@ -99,7 +99,7 @@ fn id_since_focus(resp: &Response) -> Option<f32> {
     let key = resp.id.with("hint_focus_since");
     let now = resp.ctx.input(|i| i.time);
     if !resp.has_focus() {
-        resp.ctx.data_mut(|d| d.remove::<f64>(key));
+        resp.ctx.data_mut(|d| d.remove_temp::<f64>(key));
         return None;
     }
     let since = resp.ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(key, || now));

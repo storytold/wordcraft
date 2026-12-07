@@ -532,14 +532,17 @@ impl Replica {
             let mut txn = ydoc.transact_mut_with(LOCAL);
             write_doc(&mut txn, Some(&base), cur);
         }));
+        if r.is_err() {
+            // Nothing was written to the shared document: the model still matches `base`, so the
+            // next commit sends the same change again instead of treating it as shared.
+            self.base = Some(base);
+            return Err(CollabError::Other("a change couldn't be shared".into()));
+        }
         let mut next = cur.clone();
         self.note_ids(&next);
         next.set_id_space(self.id_space());
         self.base = Some(next);
         self.index_body();
-        if r.is_err() {
-            return Err(CollabError::Other("a change couldn't be shared".into()));
-        }
         self.take_outbox()
     }
 

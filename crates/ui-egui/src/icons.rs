@@ -8,7 +8,7 @@ mod glyphs;
 
 use craft::ui::primitives::{AppIcons, Glyph, IconSpec, paint_icon, register_app_icons};
 use craft::ui::runtime::env::Env;
-use craft::ui::style::UiTokens;
+use craft::ui::style::{StyleColor, UiTokens};
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 
 /// One row per file in `crates/ui-egui/icons/`, in sorted order: the icon's name and its document.
@@ -417,6 +417,12 @@ pub fn spec(name: &'static str) -> IconSpec<'static> {
     }
 }
 
+/// [`spec`] for a name known only at run time (an add-in's manifest icon, a document's saved
+/// `imageMso`).
+pub fn spec_owned(name: &str) -> IconSpec<'static> {
+    spec_for(name)
+}
+
 /// The icon a command's button shows outside its own ribbon group (custom groups, the Quick
 /// Access Toolbar): the one its ribbon button uses, which is usually named after the id's last
 /// part. A name the set doesn't have draws the framework's fallback tile.
@@ -495,12 +501,15 @@ impl Glyph for LibraryGlyph {
     }
 }
 
-/// Paints the icon `name` into `r`, in the interface's own inks: the app's set where it has one,
-/// the framework's catalog elsewhere (a name neither has draws the framework's fallback tile).
-/// `c` and `a` are the theme's icon and accent inks, which the tokens resolve to here.
-pub fn paint(p: &Painter, r: Rect, name: &str, _c: Color32, _a: Color32) {
+/// Paints the icon `name` into `r`: the app's set where it has one, the framework's catalog
+/// elsewhere (a name neither has draws the framework's fallback tile).
+/// `c` is the ink the caller wants (a disabled label's, a drop-down marker's), which replaces the
+/// root tokens' icon ink; `a` is that caller's accent, which the framework's SVG painting resolves
+/// from the tokens itself (there is no public `IconSpec` accent override).
+pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32, a: Color32) {
+    let _ = a;
     let env = Env::of_root(p.ctx());
-    paint_icon(p, &env.tokens, env.direction, r, &spec_for(name));
+    paint_icon(p, &env.tokens, env.direction, r, &spec_for(name).color(StyleColor(c)));
 }
 
 /// [`paint`], but a name the sets don't have gets icon `fallback` instead of the tile: the items

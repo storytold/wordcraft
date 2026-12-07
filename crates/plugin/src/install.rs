@@ -136,7 +136,7 @@ pub fn pick_asset(names: &[String], os: &str, arch: &str) -> Option<usize> {
     for (i, name) in names.iter().enumerate() {
         let lower = name.to_ascii_lowercase();
         let Some(stem) = lower.strip_suffix(".zip") else { continue };
-        let tokens: Vec<&str> = stem.split(['-', '.', ' ', '+']).collect();
+        let tokens: Vec<&str> = stem.split(['-', '.', ' ', '+', '_']).collect();
         let has = |words: &[&str]| words.iter().any(|w| tokens.contains(w) || (w.contains(['_', '-']) && stem.contains(w)));
         let names_os = ALL_OS.iter().any(|o| has(os_tokens(o)));
         let names_arch = ALL_ARCH.iter().any(|a| has(arch_tokens(a)));

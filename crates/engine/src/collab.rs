@@ -374,6 +374,11 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
         // Encryption needs random nonces: refuse now rather than at the first edit.
         wordcraft_collab::random_bytes(&mut [0u8; 4]).map_err(|e| CmdError::Failed(e.to_string()))?;
     }
+    // Start the transport first: blanking or opening the document before it runs would leave
+    // the user without the document they had when the join fails.
+    if !in_memory && let Some(plugin) = wordcraft_plugin::get(&plugin_id) {
+        plugin.ensure_running().map_err(|e| CmdError::Failed(format!("can't start {plugin_id}: {e}")))?;
+    }
     // The document: the open one (or `path`) to share; a new one (or `path`) to join.
     match (&path, mode) {
         (Some(path), _) => {
@@ -389,9 +394,6 @@ fn join_with(s: &mut Session, prm: &Json, in_memory: bool) -> CmdResult {
             s.dirty = false;
         }
         (None, _) => {}
-    }
-    if !in_memory && let Some(plugin) = wordcraft_plugin::get(&plugin_id) {
-        plugin.ensure_running().map_err(|e| CmdError::Failed(format!("can't start {plugin_id}: {e}")))?;
     }
 
     let client_id = wordcraft_collab::new_client_id();
@@ -477,15 +479,23 @@ fn seal(r: &Room, method: &str, bytes: &[u8]) -> Result<String, CollabError> {
 fn unseal(r: &mut Room, method: &str, text: &str) -> Result<Vec<u8>, CollabError> {
     let data = wordcraft_collab::b64_decode(text)?;
     match &r.key {
-        Some(k) => crypto::decrypt(k, &r.room, method, &data).inspect_err(|_| {
-            r.decrypt_failures += 1;
-            if r.decrypt_failures >= WRONG_KEY_AFTER {
-                r.message = Some("Wrong room key?".into());
-                if r.decrypt_failures == WRONG_KEY_AFTER {
-                    r.notices.push("Wrong room key?".into());
-                }
+        Some(k) => match crypto::decrypt(k, &r.room, method, &data) {
+            Ok(bytes) => {
+                // A run of bad messages, then the right key: the room is working again.
+                r.decrypt_failures = 0;
+                Ok(bytes)
             }
-        }),
+            Err(e) => {
+                r.decrypt_failures += 1;
+                if r.decrypt_failures >= WRONG_KEY_AFTER {
+                    r.message = Some("Wrong room key?".into());
+                    if r.decrypt_failures == WRONG_KEY_AFTER {
+                        r.notices.push("Wrong room key?".into());
+                    }
+                }
+                Err(e)
+            }
+        },
         None => Ok(data),
     }
 }

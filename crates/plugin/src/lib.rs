@@ -574,7 +574,10 @@ impl Plugin {
 
     /// Starts the process and sends `initialize`. A failure counts.
     fn start(&self, failures: &mut u32) -> Result<Connection, String> {
-        let mut conn = Connection::start(&self.manifest, &self.dir)?;
+        let mut conn = Connection::start(&self.manifest, &self.dir).map_err(|e| {
+            *failures += 1;
+            e
+        })?;
         let mut host_info =
             json!({"id": HOST_ID, "name": HOST_NAME, "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL, "features": FEATURES});
         if let Some(lang) = host_language() {

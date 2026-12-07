@@ -140,13 +140,15 @@ pub fn buttons_dialog(app: &mut WordApp, macro_name: Option<&str>) -> DevDialog 
 /// The document's ribbon tabs (WordCraft tab name, groups) and whether WordCraft may change them.
 fn book(app: &WordApp) -> (Vec<(String, Vec<RibbonGroup>)>, bool) {
     thread_local! {
-        // A richer ribbon kept from the file, parsed once: (its bytes' address and length, buttons).
-        static KEPT: std::cell::RefCell<Option<((usize, usize), Rc<Ribbon>)>> = const { std::cell::RefCell::new(None) };
+        // A richer ribbon kept from the file, parsed once: (the document, its bytes' address and
+        // length, buttons). The document id keeps a freed document's bytes from hitting the cache
+        // when another allocation lands at the same address and length.
+        static KEPT: std::cell::RefCell<Option<((u64, usize, usize), Rc<Ribbon>)>> = const { std::cell::RefCell::new(None) };
     }
     let doc = &app.session.doc;
     let (r, editable): (Rc<Ribbon>, bool) = match wordcraft_docx::custom_ui::kept_part(doc) {
         Some(data) => {
-            let key = (data.as_ptr() as usize, data.len());
+            let key = (app.session.document_id(), data.as_ptr() as usize, data.len());
             let r = KEPT.with_borrow_mut(|k| match k {
                 Some((at, r)) if *at == key => r.clone(),
                 _ => {
@@ -202,7 +204,7 @@ const PICTURES: &[(&str, &str)] = &[
     ("Redo", "redo"),
 ];
 
-fn picture(name: Option<&str>) -> &'static str {
+pub(crate) fn picture(name: Option<&str>) -> &'static str {
     name.and_then(|n| PICTURES.iter().find(|(k, _)| k.eq_ignore_ascii_case(n))).map(|(_, i)| *i).unwrap_or("macros")
 }
 
@@ -479,8 +481,10 @@ fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<S
         let valid =
             !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') && !name.chars().next().is_some_and(|c| c.is_ascii_digit());
         let exists = f.list.iter().any(|m| m.get("procedure").and_then(Value::as_str) == Some(name.as_str()));
-        if ui.add_enabled(valid && !exists, egui::Button::new(tl!("Create"))).clicked() {
-            edit = Some(create_macro(app, &name, &mut f.error));
+        if ui.add_enabled(valid && !exists, egui::Button::new(tl!("Create"))).clicked()
+            && let Some(module) = create_macro(app, &name, &mut f.error)
+        {
+            edit = Some(module);
         }
         if ui.button(tl!("Close")).clicked() {
             close = true;
@@ -490,8 +494,9 @@ fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<S
     (close, edit, to_ribbon)
 }
 
-/// Adds `Sub name()` to Module1 (made when missing); the module's name.
-fn create_macro(app: &mut WordApp, name: &str, err: &mut Option<String>) -> String {
+/// Adds `Sub name()` to Module1 (made when missing); the module's name, or `None` when reading
+/// or saving failed (the error is already in `err`, and the form stays visible).
+fn create_macro(app: &mut WordApp, name: &str, err: &mut Option<String>) -> Option<String> {
     let module = "Module1".to_string();
     // A failed read is not "no Module1": saving on it would replace the module's procedures with
     // only this one (#8297).
@@ -499,7 +504,7 @@ fn create_macro(app: &mut WordApp, name: &str, err: &mut Option<String>) -> Stri
         Ok(r) => r,
         Err(e) => {
             *err = Some(e.to_string());
-            return module;
+            return None;
         }
     };
     let existing = read
@@ -513,8 +518,9 @@ fn create_macro(app: &mut WordApp, name: &str, err: &mut Option<String>) -> Stri
     let source = format!("{existing}Sub {name}()\r\n\r\nEnd Sub\r\n");
     if let Err(e) = app.run("developer.saveModule", json!({"name": module, "source": source})) {
         *err = Some(e);
+        return None;
     }
-    module
+    Some(module)
 }
 
 fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
@@ -707,10 +713,11 @@ pub fn macro_bar(app: &mut WordApp, ui: &mut Ui) {
                 ui.label(RichText::new(tl!("SECURITY WARNING")).strong());
                 ui.label(tl!("Macros have been disabled."));
                 if ui.button(tl!("Enable Content")).clicked() {
-                    if let Err(e) = app.run("developer.enableMacros", json!({})) {
-                        app.status(e);
+                    match app.run("developer.enableMacros", json!({})) {
+                        // Macros stay off on failure: the bar stays to try again.
+                        Ok(_) => app.macro_bar_done = Some(id),
+                        Err(e) => app.status(e),
                     }
-                    app.macro_bar_done = Some(id);
                 }
                 if crate::widgets::icon_button(ui, "close", tl!("Close")).clicked() {
                     app.macro_bar_done = Some(id);

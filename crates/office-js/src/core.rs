@@ -130,6 +130,9 @@ pub struct Ctx {
     /// must not hide a write made while it was in flight (#8297).
     set_at: std::collections::HashMap<(String, String), u64>,
     loaded_at: std::collections::HashMap<(String, String), u64>,
+    /// The stamp of the last load asking for an object's defaults (no properties named): every
+    /// property that answers is older than a later set.
+    loaded_all_at: std::collections::HashMap<String, u64>,
     stamp: u64,
     queue: Vec<Json>,
     loads: Vec<(usize, Path, Option<Named>)>,
@@ -235,9 +238,7 @@ impl Ctx {
     /// property of the object it leads to; `items` and `items/text` load a collection's items
     /// (with `text` of each), named as `items` says; no properties loads the host's defaults.
     pub fn load(&mut self, path: &[Json], props: &[String], items_named: Option<Named>) -> Result<(), OfficeError> {
-        for p in props {
-            self.loaded_at.insert((key(path), p.clone()), self.stamp);
-        }
+        let stamp = self.stamp;
         let mut own = Vec::new();
         let mut items: Option<Vec<String>> = None;
         let mut nested: Vec<(Path, Vec<String>)> = Vec::new();
@@ -271,14 +272,28 @@ impl Ctx {
         }
         let had_items = items.is_some();
         if let Some(list) = items {
+            self.loaded_at.insert((key(path), "items".to_string()), stamp);
+            for p in &list {
+                self.loaded_at.insert((key(path), p.clone()), stamp);
+            }
             let mut props = vec!["items".to_string()];
             props.extend(list);
             self.push_load(path, props, items_named);
         }
-        if !own.is_empty() || (nested.is_empty() && !had_items) {
+        if !own.is_empty() {
+            for p in &own {
+                self.loaded_at.insert((key(path), p.clone()), stamp);
+            }
+            self.push_load(path, own, None);
+        } else if nested.is_empty() && !had_items {
+            // No properties named: every default the host answers is this load's.
+            self.loaded_all_at.insert(key(path), stamp);
             self.push_load(path, own, None);
         }
         for (sub, list) in nested {
+            for p in &list {
+                self.loaded_at.insert((key(&sub), p.clone()), stamp);
+            }
             self.push_load(&sub, list, None);
         }
         Ok(())
@@ -366,7 +381,8 @@ impl Ctx {
         }
         let stale = |p: &str| {
             let k = (key(path), p.to_string());
-            self.set_at.get(&k).is_some_and(|s| self.loaded_at.get(&k).is_some_and(|l| s > l))
+            let loaded = [self.loaded_at.get(&k).copied(), self.loaded_all_at.get(&key(path)).copied()].into_iter().flatten().max();
+            self.set_at.get(&k).is_some_and(|s| loaded.is_some_and(|l| *s > l))
         };
         let fresh: Map<String, Json> = props.iter().filter(|(p, _)| !stale(p)).map(|(p, v)| (p.clone(), v.clone())).collect();
         self.cache.entry(key(path)).or_default().extend(fresh);
@@ -569,6 +585,28 @@ mod tests {
         let mut c = Ctx::new();
         c.load(&body(), &[], None).unwrap();
         assert_eq!(c.take().0, vec![json!({"op": "load", "path": body(), "props": []})]);
+    }
+
+    #[test]
+    fn a_set_made_while_a_load_is_in_flight_wins_over_its_answer() {
+        // A nested load's answer carries the host's pre-set value: the set queued after it stays.
+        let mut c = Ctx::new();
+        let font = child(&body(), prop("font"));
+        c.load(&body(), &["font/bold".into()], None).unwrap();
+        c.set(&font, "bold", json!(true));
+        let (actions, pending) = c.take();
+        assert_eq!(actions[1], json!({"op": "set", "path": [{"p": "document"}, {"p": "body"}, {"p": "font"}], "prop": "bold", "value": true}));
+        c.apply(pending, &json!({"results": [{"bold": false}, {}]})).unwrap();
+        assert_eq!(c.get(&font, "bold"), Some(&json!(true)), "the load's older value doesn't replace the set");
+
+        // An empty load asks for every default: a property set after it keeps the new value.
+        let mut c = Ctx::new();
+        c.load(&body(), &[], None).unwrap();
+        c.set(&body(), "text", json!("new"));
+        let (_, pending) = c.take();
+        c.apply(pending, &json!({"results": [{"text": "old", "style": "Normal"}]})).unwrap();
+        assert_eq!(c.get(&body(), "text"), Some(&json!("new")));
+        assert_eq!(c.get(&body(), "style"), Some(&json!("Normal")), "a default the load alone knows is kept");
     }
 
     #[test]

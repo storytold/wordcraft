@@ -173,8 +173,13 @@ pub fn open(app: &mut WordApp, plugin: &str, title: &str, url: &str, pane: Optio
     let k = key(plugin, pane, url);
     match app.office.open.iter().position(|p| p.key == k) {
         Some(i) => {
+            let document = app.session.document_id();
             if let Some(p) = app.office.open.get_mut(i) {
                 p.url = url.to_string();
+                p.title = title.into();
+                // The same pane opened again after a document switch belongs to the new document
+                // (its messages are dropped otherwise).
+                p.document = document;
             }
             app.office.current = i;
         }

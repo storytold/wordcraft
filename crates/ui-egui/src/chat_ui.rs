@@ -438,7 +438,7 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     }
 
     // The messages.
-    let chat = app.session.doc.chat.clone();
+    let chat = &app.session.doc.chat;
     let me = app.session.chat_user_id();
     let names = known_names(app);
     let mine_name = my_name(app);
@@ -458,7 +458,7 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
             }
             let from = chat.messages.len().saturating_sub(MAX_SHOWN);
             for m in chat.messages.get(from..).unwrap_or_default() {
-                let cx = Ctx { t: &t, chat: &chat, me: me.as_deref(), names: &names, mine_name: &mine_name, now };
+                let cx = Ctx { t: &t, chat, me: me.as_deref(), names: &names, mine_name: &mine_name, now };
                 if let Some(a) = message(ui, &cx, m) {
                     act = Some(a);
                 }
@@ -500,7 +500,7 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     let banner = match (&app.collab.chat.editing, &app.collab.chat.reply_to) {
         (Some(_), _) => Some(tl!("Editing your message").to_string()),
         (None, Some(r)) => {
-            let name = chat.get(r).map(|m| m.author.name.clone()).unwrap_or_default();
+            let name = app.session.doc.chat.get(r).map(|m| m.author.name.clone()).unwrap_or_default();
             Some(crate::i18n::fmt(tl!("Replying to {name}"), &[("name", &name)]))
         }
         _ => None,

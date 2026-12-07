@@ -70,12 +70,12 @@ pub(crate) fn place_dialog<'a>(ctx: &Context, id: Id, w: egui::Window<'a>) -> eg
 
 /// After a frame of a dialog: counts the frames it has been centred for.
 pub(crate) fn count_dialog_frame(ctx: &Context, id: Id) {
-    let frames = match ctx.data(|d| d.get_temp::<(Id, u8)>(dialog_top_key())) {
+    let frames = match ctx.data(|d| d.get_temp::<Option<(Id, u8)>>(dialog_top_key())).flatten() {
         Some((open, frames)) if open == id => frames,
         _ => 0,
     };
     if frames < DIALOG_CENTRED_FRAMES {
-        ctx.data_mut(|d| d.insert_temp(dialog_top_key(), (id, frames + 1)));
+        ctx.data_mut(|d| d.insert_temp(dialog_top_key(), Some((id, frames + 1))));
     }
 }
 
@@ -92,7 +92,7 @@ pub fn show(app: &mut WordApp, ctx: &Context) {
         return;
     }
     let Some(mut d) = app.dialog.take() else {
-        ctx.data_mut(|d| d.remove::<(Id, u8)>(dialog_top_key()));
+        ctx.data_mut(|d| d.remove_temp::<Option<(Id, u8)>>(dialog_top_key()));
         return;
     };
     let title = d.title();
@@ -114,9 +114,10 @@ pub fn show(app: &mut WordApp, ctx: &Context) {
             OfficeDialog::Plugin(_) | OfficeDialog::Share(_) => false,
         });
     });
-    // The window's own close button (✕), and Escape as a Word dialog takes it.
+    // The window's own close button (✕), and Escape as a Word dialog takes it -- unless Escape
+    // is closing a popup (a combo box's list, a colour picker) inside the dialog.
     close |= !open;
-    close |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    close |= ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx);
     if let Some(shown) = &shown {
         count_dialog_frame(ctx, id);
         // Modal: the window under it keeps the pointer until this one closes, as Word's dialogs do.

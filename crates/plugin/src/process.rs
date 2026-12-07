@@ -188,23 +188,25 @@ mod native {
                         }
                         Ok(_) => match serde_json::from_slice::<Json>(&line) {
                             Ok(msg) => {
+                                if flooded {
+                                    continue;
+                                }
+                                // Every line counts, not only pushed methods: responses and junk
+                                // would otherwise fill the inbox or the log unmetered.
+                                if meter.hit(start.elapsed().as_secs()) {
+                                    log::warn!("plugin {rid}: more than {} messages a second: stopped", push::FLOOD_RATE);
+                                    flooded = true;
+                                    push::push(&rid, Incoming::Flood);
+                                    continue;
+                                }
                                 let method = msg.get("method").and_then(Json::as_str);
                                 // `host/…` requests during one of the app's requests are still
                                 // answered by that request (protocol 1.1).
                                 let pushed = method.is_some_and(|m| m.starts_with("collab/") || !busy.load(Ordering::SeqCst));
                                 if pushed {
-                                    if flooded {
-                                        continue;
-                                    }
                                     if line.len() > push::MAX_PUSH_LINE {
                                         log::warn!("plugin {rid}: dropped a message of {} bytes", line.len());
                                         push::push(&rid, Incoming::Overlong);
-                                        continue;
-                                    }
-                                    if meter.hit(start.elapsed().as_secs()) {
-                                        log::warn!("plugin {rid}: more than {} messages a second: stopped", push::FLOOD_RATE);
-                                        flooded = true;
-                                        push::push(&rid, Incoming::Flood);
                                         continue;
                                     }
                                     push::push(&rid, Incoming::Message(msg));
@@ -213,6 +215,15 @@ mod native {
                                 }
                             }
                             Err(_) => {
+                                if flooded {
+                                    continue;
+                                }
+                                if meter.hit(start.elapsed().as_secs()) {
+                                    log::warn!("plugin {rid}: more than {} messages a second: stopped", push::FLOOD_RATE);
+                                    flooded = true;
+                                    push::push(&rid, Incoming::Flood);
+                                    continue;
+                                }
                                 let text = String::from_utf8_lossy(&line);
                                 if !text.trim().is_empty() {
                                     let shown: String = text.trim().chars().take(300).collect();

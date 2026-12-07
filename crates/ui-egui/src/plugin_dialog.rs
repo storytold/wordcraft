@@ -462,17 +462,18 @@ fn form(ui: &mut Ui, d: &mut PluginDialog) -> bool {
     egui::Grid::new("plugin-form").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
         for (i, f) in d.dialog.fields.iter().enumerate() {
             let Some(e) = d.edits.get_mut(i) else { continue };
+            let mut field: Option<egui::Response> = None;
             match (f.kind, e) {
                 (FieldKind::Checkbox, Edit::Check(b)) => {
                     ui.label("");
-                    ui.checkbox(b, &f.label);
+                    field = Some(ui.checkbox(b, &f.label));
                 }
                 (FieldKind::Choice, Edit::Choice(c)) => {
                     let label = ui.label(&f.label);
                     let options: Vec<Entry<String>> = f.options.iter().map(|o| Entry::new(o.id.clone(), o.label.clone())).collect();
                     let mut picked = c.clone();
                     let combo = ComboBox::new("", Bind::bound(&mut picked), &options).show(ui);
-                    combo.edit.response.labelled_by(label.id);
+                    field = Some(combo.edit.response.labelled_by(label.id));
                     *c = picked;
                 }
                 (FieldKind::Text, Edit::Text(text)) if f.multiline => {
@@ -495,10 +496,6 @@ fn form(ui: &mut Ui, d: &mut PluginDialog) -> bool {
                         .max_height(line_h * f32::from(rows) + 12.0)
                         .show(ui, |ui| ui.add(edit).labelled_by(label.id))
                         .inner;
-                    if focus_next == Some(i) {
-                        r.request_focus();
-                        focus_next = None;
-                    }
                     in_multiline |= r.has_focus();
                     // Tab indents here (the field keeps focus), so Ctrl+Tab is the way out for a
                     // keyboard user: it moves on instead of cancelling the dialog.
@@ -509,6 +506,7 @@ fn form(ui: &mut Ui, d: &mut PluginDialog) -> bool {
                     if i == 0 && !ui.ctx().memory(|m| m.focused().is_some()) && focus_next.is_none() {
                         r.request_focus();
                     }
+                    field = Some(r);
                 }
                 (kind, Edit::Text(text)) => {
                     let label = ui.label(&f.label);
@@ -517,11 +515,19 @@ fn form(ui: &mut Ui, d: &mut PluginDialog) -> bool {
                     if i == 0 && !ui.ctx().memory(|m| m.focused().is_some()) {
                         r.request_focus();
                     }
+                    field = Some(r);
                 }
                 _ => {
                     ui.label(&f.label);
                     ui.label("");
                 }
+            }
+            // Ctrl+Tab hands the focus on to the field after the code box, whatever its kind.
+            if focus_next == Some(i) {
+                if let Some(r) = &field {
+                    r.request_focus();
+                }
+                focus_next = None;
             }
             ui.end_row();
         }

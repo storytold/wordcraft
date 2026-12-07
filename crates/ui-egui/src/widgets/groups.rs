@@ -24,7 +24,7 @@ pub fn group_titled(ui: &mut Ui, id_title: &str, title: &str, launcher: Option<&
         collapsed_group(ui, id_title, position, title, launcher, app, add);
     } else {
         // Not folded: a drop-down left open while it was folded doesn't come back by itself.
-        ui.data_mut(|d| d.remove::<bool>(collapsed_open_id(ui, id_title, position)));
+        ui.data_mut(|d| d.remove_temp::<bool>(collapsed_open_id(ui, id_title, position)));
         let label_w = ui.ctx().fonts_mut(|f| f.layout_no_wrap(title.to_string(), regular(11.0), t.group_label).size().x);
         // Reserve the paint slot before children so the glow stays beneath the controls.
         let glow = ui.painter().add(egui::Shape::Noop);

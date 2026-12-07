@@ -175,6 +175,9 @@ mod install {
         assert_eq!(pick_asset(&any, "macos", "aarch64"), Some(0), "a zip naming no platform suits every one");
         assert_eq!(pick_asset(&any, "linux", "aarch64"), Some(1), "this platform's build beats the generic zip");
         assert_eq!(pick_asset(&["darwin-tools-windows.zip".to_string()], "macos", "x86_64"), Some(0));
+        let underscores: Vec<String> = ["fin_linux_arm64.zip", "fin_macos_x86_64.zip"].map(String::from).to_vec();
+        assert_eq!(pick_asset(&underscores, "macos", "x86_64"), Some(1), "underscores name the platform too");
+        assert_eq!(pick_asset(&underscores, "linux", "aarch64"), Some(0));
         assert_eq!(pick_asset(&[], "macos", "aarch64"), None);
     }
 

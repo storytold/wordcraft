@@ -153,8 +153,16 @@ fn current_id(id: &str, since: usize) -> String {
 
 /// Add-in settings, per open document and add-in, until they're saved in the file.
 fn settings_store() -> &'static std::sync::Mutex<HashMap<(u64, String), Value>> {
-    static S: std::sync::OnceLock<std::sync::Mutex<HashMap<(u64, String), Value>>> = std::sync::OnceLock::new();
-    S.get_or_init(Default::default)
+    static S: std::sync::LazyLock<std::sync::Mutex<HashMap<(u64, String), Value>>> = std::sync::LazyLock::new(Default::default);
+    &S
+}
+
+/// Drops the settings an add-in saved for document `id`: the document closed, or a new one took
+/// its place. Document ids are never reused, so nothing else reads them.
+pub(crate) fn forget_document(id: u64) {
+    if let Ok(mut store) = settings_store().lock() {
+        store.retain(|(document, _), _| *document != id);
+    }
 }
 
 fn sync(s: &mut Session, v: &Value) -> CmdResult {
@@ -1030,7 +1038,7 @@ fn search(s: &Session, text: &str, opts: &Value) -> R<Value> {
 fn call(s: &mut Session, addin: &str, obj: &Obj, method: &str, args: &[Value]) -> R<Value> {
     let text_arg = || args.first().and_then(Value::as_str).map(str::to_string).ok_or_else(|| invalid(format!("{method} needs text")));
     match (obj, method) {
-        (Obj::Document, "save") => Ok(Value::Null),
+        (Obj::Document, "save") => run(s, "file.save", json!({})).map(|_| Value::Null),
         (Obj::Document, "getSelectedData") => Ok(json!(s.selected_text())),
         (Obj::Document, "setSelectedData") => {
             let text = match args.first() {

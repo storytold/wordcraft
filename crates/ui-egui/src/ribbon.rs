@@ -299,12 +299,12 @@ fn is_builtin_tab(tab: &str) -> bool {
 /// Draws the add-in groups declared for `tab`, as the old ribbon did: large buttons, small ones stacked.
 fn addin_groups(row: &mut RibbonRow<'_>, tab: &str) {
     for (name, buttons) in crate::plugin_ui::groups(tab) {
-        let icon = buttons.first().map_or_else(|| crate::icons::spec("addins"), |b| crate::icons::for_command(&b.command));
+        let icon = buttons.first().map_or_else(|| crate::icons::spec("addins"), |b| crate::icons::spec_owned(&b.icon));
         let group = RibbonGroup::new(("addin", tab, name.as_str()), name.clone(), icon);
         row.group(group, |ui| {
             for b in &buttons {
                 let button = Button::command(CommandRef::with_params("plugins.run", b.run_params()))
-                    .icon(crate::icons::for_command(&b.command))
+                    .icon(crate::icons::spec_owned(&b.icon))
                     .label(b.label.clone())
                     .tooltip(b.tooltip.clone());
                 let button = if b.small { button } else { button.arrangement(Arrangement::Stacked) };
@@ -323,7 +323,7 @@ fn book_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, tab: &str) {
             Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
                 for b in &g.buttons {
                     let button = Button::command(CommandRef::with_params("developer.pressRibbonButton", json!({"id": b.id})))
-                        .icon(crate::icons::spec("macros"))
+                        .icon(crate::icons::spec(crate::dialogs_developer::picture(b.image.as_deref())))
                         .label(b.label.clone());
                     let button = if b.large { button.arrangement(Arrangement::Stacked) } else { button };
                     button.show(ui);
