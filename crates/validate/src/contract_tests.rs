@@ -372,6 +372,53 @@ fn aliased_zip_crate_imports_are_flagged_while_std_iter_zip_passes() {
     fs::remove_file(&probe).unwrap();
 }
 
+#[test]
+fn moved_sole_withheld_constructor_is_rejected_by_surface_audit() {
+    let tmp = TempCrateCopy::from_current_crate();
+    let authority_path = tmp.root.join("src/package/authority.rs");
+    let orig = fs::read_to_string(&authority_path).unwrap();
+    let target = "        Withheld(self._brand)\n    }";
+    assert!(orig.contains(target), "expected sole Withheld constructor at end of CheckCtx::issue_withheld");
+
+    // Mutation A: move sole construction into a sibling helper on `CheckCtx` (total count stays 1).
+    let sibling_helper = orig.replacen(
+        target,
+        "        self.rogue_withheld()\n    }\n    fn rogue_withheld(&self) -> Withheld<'scope> {\n        Withheld(self._brand)\n    }",
+        1,
+    );
+    fs::write(&authority_path, &sibling_helper).unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("moving sole Withheld(...) to sibling helper must fail");
+    assert!(err.contains("CheckCtx::issue_withheld"), "expected CheckCtx::issue_withheld error, got: {err}");
+
+    // Mutation B: move sole construction into a free function outside `impl CheckCtx` (total count stays 1).
+    let free_fn = format!(
+        "{}\nfn rogue_free_withheld<'scope>(brand: InvariantBrand<'scope>) -> Withheld<'scope> {{ Withheld(brand) }}\n",
+        orig.replacen(target, "        rogue_free_withheld(self._brand)\n    }", 1)
+    );
+    fs::write(&authority_path, &free_fn).unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("moving sole Withheld(...) to free function must fail");
+    assert!(err.contains("CheckCtx::issue_withheld"), "expected CheckCtx::issue_withheld error, got: {err}");
+
+    // Mutation C: hide sole construction inside a nested `fn` inside `issue_withheld` (total count stays 1).
+    let nested_fn =
+        orig.replacen(target, "        fn rogue<'s>(b: InvariantBrand<'s>) -> Withheld<'s> { Withheld(b) }\n        rogue(self._brand)\n    }", 1);
+    fs::write(&authority_path, &nested_fn).unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("nesting sole Withheld(...) in inner fn must fail");
+    assert!(err.contains("CheckCtx::issue_withheld"), "expected CheckCtx::issue_withheld error, got: {err}");
+
+    // Positive control: raw-spelled `r#CheckCtx` / `r#issue_withheld` still passes.
+    let raw_spelled = orig.replacen("impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {", "impl<'scope, 'pkg> r#CheckCtx<'scope, 'pkg> {", 1).replacen(
+        "fn issue_withheld(",
+        "fn r#issue_withheld(",
+        1,
+    );
+    assert_ne!(raw_spelled, orig);
+    fs::write(&authority_path, &raw_spelled).unwrap();
+    audit_crate_boundary(&tmp.root).expect("raw-spelled CheckCtx::issue_withheld must pass");
+
+    fs::write(&authority_path, &orig).unwrap();
+}
+
 struct TempCrateCopy {
     root: PathBuf,
 }
@@ -758,6 +805,10 @@ fn check_authority_pub_surface(prod: &[TokenTree]) -> Result<(), String> {
             "expected exactly 1 constructor call site `Withheld(...)` in package/authority.rs (`CheckCtx::issue_withheld`), found {withheld_ctor_count}"
         ));
     }
+    let in_issue_withheld = count_withheld_ctors_in_method(prod, "CheckCtx", "issue_withheld");
+    if in_issue_withheld != 1 {
+        return Err(format!("sole `Withheld(...)` constructor must reside directly in `CheckCtx::issue_withheld`, found {in_issue_withheld} there"));
+    }
 
     let forbidden_pub_types = ["SealedEntry", "RecordMeta", "RawDirectory", "RawDirectoryView", "UnconditionalArchiveFatalProof"];
     let forbidden_pub_fns = ["part_bytes", "part_decoded", "part_decode_error", "complete_records_sorted", "raw_directory_view", "set_incomplete"];
@@ -784,6 +835,135 @@ fn count_withheld_ctors(tokens: &[TokenTree], count: &mut usize) {
             }
             _ => {}
         }
+    }
+}
+
+fn count_withheld_ctors_in_method(tokens: &[TokenTree], impl_type: &str, method_name: &str) -> usize {
+    let mut count = 0usize;
+    let mut i = 0;
+    while i < tokens.len() {
+        if is_ident(tokens, i, "impl")
+            && let Some((body, next)) = inherent_impl_body(tokens, i, impl_type)
+        {
+            for fn_body in find_fn_bodies_in_impl(&body, method_name) {
+                count_withheld_ctors_excluding_nested_fns(&fn_body, &mut count);
+            }
+            i = next;
+            continue;
+        }
+        if let TokenTree::Group(g) = &tokens[i]
+            && g.delimiter() == Delimiter::Brace
+            && is_mod_body(tokens, i)
+        {
+            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+            count += count_withheld_ctors_in_method(&inner, impl_type, method_name);
+        }
+        i += 1;
+    }
+    count
+}
+
+fn skip_angle_brackets(tokens: &[TokenTree], mut i: usize) -> usize {
+    if !matches!(tokens.get(i), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
+        return i;
+    }
+    let mut depth = 0usize;
+    while i < tokens.len() {
+        if let TokenTree::Punct(p) = &tokens[i] {
+            if p.as_char() == '<' {
+                depth += 1;
+            } else if p.as_char() == '>' {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
+fn inherent_impl_body(tokens: &[TokenTree], impl_idx: usize, target_type: &str) -> Option<(Vec<TokenTree>, usize)> {
+    let mut i = skip_angle_brackets(tokens, impl_idx + 1);
+    let mut saw_target = false;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                return saw_target.then(|| (g.stream().into_iter().collect(), i + 1));
+            }
+            TokenTree::Punct(p) if p.as_char() == '<' => i = skip_angle_brackets(tokens, i),
+            TokenTree::Ident(id) if id == "for" => return None,
+            TokenTree::Ident(id) if id == "where" => {
+                i += 1;
+                while i < tokens.len() {
+                    if let TokenTree::Group(g) = &tokens[i]
+                        && g.delimiter() == Delimiter::Brace
+                    {
+                        return saw_target.then(|| (g.stream().into_iter().collect(), i + 1));
+                    }
+                    i += 1;
+                }
+                return None;
+            }
+            TokenTree::Ident(id) => {
+                if !saw_target {
+                    if !ident_eq_normalized(id, target_type) {
+                        return None;
+                    }
+                    saw_target = true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn find_fn_bodies_in_impl(tokens: &[TokenTree], method_name: &str) -> Vec<Vec<TokenTree>> {
+    let mut bodies = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if is_ident(tokens, i, "fn") && is_ident(tokens, i + 1, method_name) {
+            let mut j = i + 2;
+            while j < tokens.len() {
+                match &tokens[j] {
+                    TokenTree::Punct(p) if p.as_char() == ';' => break,
+                    TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                        bodies.push(g.stream().into_iter().collect());
+                        i = j;
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+        }
+        i += 1;
+    }
+    bodies
+}
+
+fn count_withheld_ctors_excluding_nested_fns(tokens: &[TokenTree], count: &mut usize) {
+    let mut i = 0;
+    while i < tokens.len() {
+        if is_ident(tokens, i, "fn") && matches!(tokens.get(i + 1), Some(TokenTree::Ident(_))) {
+            i = skip_single_item(tokens, i + 2);
+            continue;
+        }
+        match &tokens[i] {
+            TokenTree::Ident(id) if ident_eq_normalized(id, "Withheld") => {
+                if matches!(tokens.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+                    *count += 1;
+                }
+            }
+            TokenTree::Group(g) => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                count_withheld_ctors_excluding_nested_fns(&inner, count);
+            }
+            _ => {}
+        }
+        i += 1;
     }
 }
 
