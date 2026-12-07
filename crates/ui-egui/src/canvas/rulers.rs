@@ -3,7 +3,7 @@
 //! into commands. Margins, indents and column gaps run on every step of a drag, joined into one undo step; tab stops
 //! and table borders run once, on the commit. A cancelled drag takes back what it ran.
 
-use craft::behavior::{EditEvents, GestureId, GesturePhase};
+use craft::behavior::{CancelReason, EditEvent, EditEvents, GestureId, GesturePhase};
 use craft::pages::Margins;
 use craft::pages::ui::{PageEdges, PageRulers};
 use craft::text::ui::DocUnit;
@@ -197,14 +197,20 @@ fn table_drag(app: &mut WordApp, layout: &DocLayout, page: usize, drag: BorderDr
     }
 }
 
-/// Plays the events of a ruler's edit: a begin or cancel settles the drag (a cancel takes back what ran), any other
+/// Plays the events of a ruler's edit: a begin or cancel settles the drag (an Escape takes back what ran), any other
 /// event is a step with its value and gesture, and `last` marks the one that ends the gesture (a commit or a single
 /// set).
 fn drive<T>(app: &mut WordApp, events: &EditEvents<T>, mut step: impl FnMut(&mut WordApp, Option<GestureId>, &T, bool)) {
     for ev in events.iter() {
         match ev.phase() {
             Some(GesturePhase::Begin) => settle(app, false),
-            Some(GesturePhase::Cancel) => settle(app, true),
+            // Escape and a refused commit take the drag back. The window losing focus, or the ruler missing from a pass,
+            // ends the press with the drag already applied, and an undo or host change has moved the document under
+            // it: undoing there made the marker snap back (or took back an unrelated step).
+            Some(GesturePhase::Cancel) => {
+                let keep = matches!(ev, EditEvent::Cancel { reason, .. } if reason.document_moved() || matches!(reason, CancelReason::Blur | CancelReason::Removed));
+                settle(app, !keep);
+            }
             phase => {
                 let Some(v) = ev.value() else { continue };
                 let last = phase != Some(GesturePhase::Update);
