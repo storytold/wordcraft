@@ -309,6 +309,10 @@ pub struct SealedPackage {
     identity_incomplete: bool,
     /// Fixed-size typed seal-loss state captured at seal time (O(1), independent of `limits.notes`).
     seal_loss: SealLossReason,
+    /// Identity of the [`Acc`] used during [`SealedPackage::seal`], so PR 1A legacy mode on the
+    /// same accumulator preserves pre-1A `main` byte-for-byte while fresh-accumulator replay emits
+    /// canonical seal-loss notes.
+    seal_acc_id: u64,
     /// The raw central directory held more records than the entry budget (or was unavailable),
     /// so duplicate entry checking stopped early and later archive records were not checked.
     directory_truncated: bool,
@@ -429,6 +433,7 @@ impl SealedPackage {
             entries_truncated,
             identity_incomplete: unknown_unreadable,
             seal_loss,
+            seal_acc_id: acc.id(),
             directory_truncated,
             media_seal_queries: AtomicUsize::new(0),
         })
@@ -730,7 +735,7 @@ impl SealedPackage {
     fn seal_loss_note(&self, owner: Option<&str>) -> Option<String> {
         observation_contract! {
             rules: "-";
-            collections: "field.content_types*1,field.incomplete*2,field.rels*1,lookup.content_unavailable*1,lookup.entry_by_name*1";
+            collections: "field.content_types*1,field.entries*1,field.incomplete*2,field.rels*1,lookup.content_unavailable*1,lookup.entry_by_name*1";
             scope: "canonical seal-time coverage explanation matching discovery_unavailable(owner)";
             loss: "archive entry cap, unreadable identity, or incomplete manifest/relationships";
             fallback: "returns None when discovery is complete; otherwise returns the exact seal-time coverage text";
@@ -752,6 +757,9 @@ impl SealedPackage {
                     return Some(format!("{} declarations could not be read; dependent absence checks were skipped", entry.name));
                 }
                 if let Some(rp) = self.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case(&want) && rp.incomplete) {
+                    if self.entries.iter().any(|e| !e.is_dir && e.name == rp.name && e.decoded.is_none()) {
+                        return Some(format!("{} declarations could not be read; dependent absence checks were skipped", rp.name));
+                    }
                     return Some(format!("{} declarations were not fully examined; dependent absence checks were skipped", rp.name));
                 }
                 Some("archive entry discovery was incomplete; dependent absence checks were skipped".to_string())
@@ -1797,14 +1805,28 @@ impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
         self.acc.set_incomplete();
     }
 
-    /// Atomically ensure the canonical seal-loss coverage note for `owner` is present in the
-    /// current accumulator and mark the run incomplete whenever seal-time discovery loss occurred.
-    /// Reads typed [`SealLossReason`] state directly from [`SealedPackage`] (never searching a
-    /// capped note list). On a fresh accumulator passed to `SealedPackage::with_context`, the
-    /// canonical seal-loss note is emitted atomically alongside `incomplete = true` (at any
-    /// positive `limits.notes` budget; at `limits.notes == 0`, inherited `Acc::note` retains no
-    /// coverage notes while still setting `incomplete = true`).
+    /// Mark the run incomplete whenever seal-time discovery loss occurred for `owner`.
+    ///
+    /// - **PR 1A legacy-mode path (same [`Acc`] as `SealedPackage::seal`)**: inherited legacy
+    ///   behaviour per Ruling A2 — `seal()` already populated this accumulator with its seal-time
+    ///   coverage notes, so legacy mode marks `incomplete = true` without emitting a new note
+    ///   (preserving byte-for-byte report fidelity to pre-1A `main`, including on case-variant
+    ///   sidecars; explanatory notes for those shapes belong to PR 1B's non-legacy seal mode).
+    /// - **Fresh-accumulator replay path (distinct [`Acc`])**: reads typed [`SealLossReason`]
+    ///   state directly from [`SealedPackage`] (never searching a capped note list) and emits the
+    ///   canonical seal-loss note atomically alongside `incomplete = true` (at any positive
+    ///   `limits.notes` budget; at `limits.notes == 0`, inherited `Acc::note` retains no coverage
+    ///   notes while still setting `incomplete = true`).
     pub(crate) fn mark_incomplete_for_seal_loss(&mut self, owner: Option<&str>) {
+        if !self.pkg.discovery_unavailable(owner) {
+            return;
+        }
+        if self.acc.id() == self.pkg.seal_acc_id {
+            // Inherited PR 1A legacy-mode behaviour (Ruling A2): match pre-1A `main` byte-for-byte
+            // on the production same-accumulator path without adding new coverage notes.
+            self.acc.set_incomplete();
+            return;
+        }
         let Some(note) = self.pkg.seal_loss_note(owner) else {
             return;
         };
@@ -3452,6 +3474,51 @@ mod tests {
         assert_eq!(
             replay_report.coverage_notes,
             vec!["the zip directory record count disagrees with the reader after decoded duplicates; unaccounted records were not examined"]
+        );
+    }
+
+    #[test]
+    fn legacy_mode_case_variant_sidecar_matches_pre_1a_main_without_extra_coverage_note() {
+        // Case-variant sidecar fixture: valid `word/_rels/document.xml.rels` followed by an
+        // unreadable case-variant `word/_rels/DOCUMENT.XML.RELS`.
+        // Per Ruling A2, PR 1A legacy mode must match pre-1A `main` byte-for-byte: `load_rels`
+        // records `"word/_rels/DOCUMENT.XML.RELS declarations could not be read; ..."`, and
+        // `check_custom_xml` marks incomplete without adding a new `"declarations were not fully
+        // examined"` coverage note on the legacy path.
+        let bytes = build_minimal_transitional_zip(&[
+            (
+                "word/_rels/document.xml.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
+            ),
+            ("word/_rels/DOCUMENT.XML.RELS", &[0xff]),
+        ]);
+        let report = crate::validate_bytes(&bytes);
+        assert_eq!(report.verdict, crate::Verdict::Fail, "case collision fails package check: {report:?}");
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n == "word/_rels/DOCUMENT.XML.RELS declarations could not be read; dependent absence checks were skipped"),
+            "expected seal-time unreadable sidecar note: {:?}",
+            report.coverage_notes
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("declarations were not fully examined")),
+            "legacy mode must not emit the round-2 extra sidecar coverage note: {:?}",
+            report.coverage_notes
+        );
+
+        // Fresh-accumulator replay (non-legacy path) still emits the exact unreadable-sidecar note.
+        let pkg = SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default())).unwrap();
+        let mut fresh_acc = Acc::with_limits(Limits::default());
+        pkg.with_context(&mut fresh_acc, |ctx| {
+            ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
+        });
+        let fresh_report = fresh_acc.finish();
+        assert_eq!(fresh_report.verdict, crate::Verdict::Incomplete);
+        assert_eq!(
+            fresh_report.coverage_notes,
+            vec!["word/_rels/DOCUMENT.XML.RELS declarations could not be read; dependent absence checks were skipped"]
         );
     }
 

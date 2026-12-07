@@ -615,8 +615,18 @@ fn rule_spec(id: &str) -> Option<&'static RuleSpec> {
     RULES.iter().find(|r| r.id == id)
 }
 
+struct AccId(u64);
+
+impl Default for AccId {
+    fn default() -> Self {
+        static NEXT_ACC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT_ACC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Acc {
+    id: AccId,
     findings: Vec<Finding>,
     coverage: Vec<String>,
     checks: Vec<&'static str>,
@@ -635,6 +645,12 @@ impl Acc {
     /// Create a new accumulator initialized with the specified resource limits.
     pub(crate) fn with_limits(limits: Limits) -> Acc {
         Acc { limits, ..Acc::default() }
+    }
+
+    /// Unique instance identity of this accumulator, used to distinguish the production
+    /// same-accumulator legacy path from fresh-accumulator replay.
+    pub(crate) fn id(&self) -> u64 {
+        self.id.0
     }
 
     /// Record that a validation rule was executed.
