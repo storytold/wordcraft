@@ -1318,13 +1318,86 @@ fn compare_compacts_many_alternating_deleted_runs_and_note_separators() {
     assert!(sep_out.mark.del.is_none());
 }
 
-/// Asserts that every revision index referenced anywhere in `doc` (body, all parts including text
-/// boxes/notes/headers/footers/comments, nested tables to full depth, note separators, last
-/// section, and styles) resolves within `doc.revisions`.
+/// Asserts that every revision index referenced anywhere in `doc` — body, all parts (text boxes,
+/// notes, headers, footers, comments), nested tables to full depth, inline objects (`Ruby`,
+/// `ControlStart`, and nested `Group` children), table/row/cell content-control run properties,
+/// chained `fmt_change.old` snapshots, note separators, last section, and styles — resolves within
+/// `doc.revisions`.
 fn assert_all_revision_indices_valid(doc: &Document) {
     let limit = doc.revisions.len();
     let check = |ctx: &str, rev: u32| {
         assert!((rev as usize) < limit, "dangling revision index {rev} (revisions.len() == {limit}) at {ctx}");
+    };
+    let check_char = |ctx: &str, mut c: &CharProps| loop {
+        if let Some(id) = c.ins {
+            check(&format!("{ctx}.ins"), id);
+        }
+        if let Some(id) = c.del {
+            check(&format!("{ctx}.del"), id);
+        }
+        let Some(ch) = c.fmt_change.as_deref() else { break };
+        check(&format!("{ctx}.fmt_change"), ch.rev);
+        c = &ch.old;
+    };
+    let check_para_props = |ctx: &str, mut p: &wordcraft_doc::ParaProps| loop {
+        if let Some(ch) = p.num_change.as_deref() {
+            check(&format!("{ctx}.num_change"), ch.rev);
+        }
+        let Some(ch) = p.fmt_change.as_deref() else { break };
+        check(&format!("{ctx}.fmt_change"), ch.rev);
+        p = &ch.old;
+    };
+    let check_section = |ctx: &str, mut s: &wordcraft_doc::SectionProps| {
+        while let Some(ch) = s.fmt_change.as_deref() {
+            check(&format!("{ctx}.fmt_change"), ch.rev);
+            s = &ch.old;
+        }
+    };
+    let check_table_props = |ctx: &str, mut t: &wordcraft_doc::props::TableProps| {
+        while let Some(ch) = t.fmt_change.as_deref() {
+            check(&format!("{ctx}.fmt_change"), ch.rev);
+            t = &ch.old;
+        }
+    };
+    let check_row_props = |ctx: &str, mut r: &wordcraft_doc::props::RowProps| loop {
+        if let Some(ex) = r.exceptions.as_deref() {
+            check_table_props(&format!("{ctx}.exceptions"), ex);
+        }
+        let Some(ch) = r.fmt_change.as_deref() else { break };
+        check(&format!("{ctx}.fmt_change"), ch.rev);
+        r = &ch.old;
+    };
+    let check_cell_props = |ctx: &str, mut c: &wordcraft_doc::props::CellProps| {
+        while let Some(ch) = c.fmt_change.as_deref() {
+            check(&format!("{ctx}.fmt_change"), ch.rev);
+            c = &ch.old;
+        }
+    };
+    let check_controls = |ctx: &str, wrap: &wordcraft_doc::ControlWrap| {
+        for (ci, ctrl) in wrap.open.iter().enumerate() {
+            if let Some(rp) = &ctrl.run_props {
+                check_char(&format!("{ctx}.controls[{ci}].run_props"), rp);
+            }
+        }
+    };
+    let check_object = |ctx: &str, root: &InlineObject| {
+        let mut stack = vec![root];
+        while let Some(obj) = stack.pop() {
+            match obj {
+                InlineObject::Ruby { props, .. } => check_char(&format!("{ctx}.ruby"), props),
+                InlineObject::ControlStart { control } => {
+                    if let Some(rp) = &control.run_props {
+                        check_char(&format!("{ctx}.control.run_props"), rp);
+                    }
+                }
+                InlineObject::Group { children, .. } => {
+                    for child in children {
+                        stack.push(&child.obj);
+                    }
+                }
+                _ => {}
+            }
+        }
     };
     let check_blocks = |label: &str, blocks: &[Arc<Block>]| {
         let mut stack: Vec<&Block> = blocks.iter().map(|b| &**b).collect();
@@ -1332,50 +1405,26 @@ fn assert_all_revision_indices_valid(doc: &Document) {
             match blk {
                 Block::Para(p) => {
                     for (ri, r) in p.runs.iter().enumerate() {
-                        if let Some(id) = r.props.ins {
-                            check(&format!("{label} run[{ri}].ins"), id);
-                        }
-                        if let Some(id) = r.props.del {
-                            check(&format!("{label} run[{ri}].del"), id);
-                        }
-                        if let Some(ch) = &r.props.fmt_change {
-                            check(&format!("{label} run[{ri}].fmt_change"), ch.rev);
-                        }
+                        check_char(&format!("{label} run[{ri}]"), &r.props);
                     }
-                    if let Some(id) = p.mark.ins {
-                        check(&format!("{label} mark.ins"), id);
+                    check_char(&format!("{label} mark"), &p.mark);
+                    check_para_props(&format!("{label} props"), &p.props);
+                    if let Some(sec) = p.section.as_deref() {
+                        check_section(&format!("{label} section"), sec);
                     }
-                    if let Some(id) = p.mark.del {
-                        check(&format!("{label} mark.del"), id);
-                    }
-                    if let Some(ch) = &p.mark.fmt_change {
-                        check(&format!("{label} mark.fmt_change"), ch.rev);
-                    }
-                    if let Some(ch) = &p.props.fmt_change {
-                        check(&format!("{label} props.fmt_change"), ch.rev);
-                    }
-                    if let Some(ch) = &p.props.num_change {
-                        check(&format!("{label} props.num_change"), ch.rev);
-                    }
-                    if let Some(ch) = p.section.as_ref().and_then(|s| s.fmt_change.as_ref()) {
-                        check(&format!("{label} section.fmt_change"), ch.rev);
+                    for (oi, obj) in p.objects.iter().enumerate() {
+                        check_object(&format!("{label} obj[{oi}]"), obj);
                     }
                 }
                 Block::Table(t) => {
-                    if let Some(ch) = &t.props.fmt_change {
-                        check(&format!("{label} table.fmt_change"), ch.rev);
-                    }
+                    check_table_props(&format!("{label} table"), &t.props);
+                    check_controls(&format!("{label} table"), &t.controls);
                     for (ri, row) in t.rows.iter().enumerate() {
-                        if let Some(ch) = &row.props.fmt_change {
-                            check(&format!("{label} row[{ri}].fmt_change"), ch.rev);
-                        }
-                        if let Some(ch) = row.props.exceptions.as_ref().and_then(|e| e.fmt_change.as_ref()) {
-                            check(&format!("{label} row[{ri}].exceptions.fmt_change"), ch.rev);
-                        }
+                        check_row_props(&format!("{label} row[{ri}]"), &row.props);
+                        check_controls(&format!("{label} row[{ri}]"), &row.controls);
                         for (ci, cell) in row.cells.iter().enumerate() {
-                            if let Some(ch) = &cell.props.fmt_change {
-                                check(&format!("{label} cell[{ri},{ci}].fmt_change"), ch.rev);
-                            }
+                            check_cell_props(&format!("{label} cell[{ri},{ci}]"), &cell.props);
+                            check_controls(&format!("{label} cell[{ri},{ci}]"), &cell.controls);
                             stack.extend(cell.blocks.iter().map(|b| &**b));
                         }
                     }
@@ -1393,15 +1442,15 @@ fn assert_all_revision_indices_valid(doc: &Document) {
             check_blocks(name, blocks);
         }
     }
-    if let Some(ch) = &doc.last_section.fmt_change {
-        check("last_section.fmt_change", ch.rev);
-    }
+    check_section("last_section", &doc.last_section);
     for st in &doc.styles.styles {
-        if let Some(ch) = &st.para_change {
+        if let Some(ch) = st.para_change.as_deref() {
             check(&format!("style({}).para_change", st.id), ch.rev);
+            check_para_props(&format!("style({}).para_change.old", st.id), &ch.old);
         }
-        if let Some(ch) = &st.chr_change {
+        if let Some(ch) = st.chr_change.as_deref() {
             check(&format!("style({}).chr_change", st.id), ch.rev);
+            check_char(&format!("style({}).chr_change.old", st.id), &ch.old);
         }
     }
 }
