@@ -321,7 +321,7 @@ mod tests {
         s.doc.last_section.footers.default = Some(footer);
         s.doc.last_section.headers.even = Some(unused);
         let first = s.doc.last_section.clone();
-        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(first);
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(first));
         add_drawing(&mut s, StoryRef::Part(unused));
 
         add_drawing(&mut s, StoryRef::Body);
