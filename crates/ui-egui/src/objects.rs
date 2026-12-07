@@ -299,7 +299,7 @@ fn pt(x: f32, y: f32) -> Point {
 }
 
 /// `r` on screen, on page `pp`.
-fn screen_rect(pp: &PlacedPage, r: wordcraft_geom::Rect) -> Rect {
+pub(crate) fn screen_rect(pp: &PlacedPage, r: wordcraft_geom::Rect) -> Rect {
     Rect::from_two_pos(pp.to_screen(pt(r.x, r.y)), pp.to_screen(pt(r.right(), r.bottom())))
 }
 

@@ -25,6 +25,7 @@ pub mod inspector;
 pub mod lists;
 pub mod mailings;
 pub mod md_source;
+pub mod move_cells;
 pub mod moves;
 pub mod objects;
 pub mod options;
@@ -68,6 +69,7 @@ pub fn registry() -> Registry {
     v.extend(column::specs());
     v.extend(edit::specs());
     v.extend(paste::specs());
+    v.extend(move_cells::specs());
     v.extend(format::specs());
     v.extend(font::specs());
     v.extend(phonetic::specs());
