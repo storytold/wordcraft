@@ -34,14 +34,25 @@ fn law_app() -> WordApp {
 }
 
 fn harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
-    egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
-        |ui, app: &mut WordApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        a,
-    )
+    // A `WordApp` frame needs the craft runtime installed on the context before the first frame.
+    egui_kittest::Harness::builder()
+        .with_context_setup(|ctx| {
+            craft::ui::shell::embed::install(
+                ctx,
+                craft::ui::testing::install_spec(),
+                &wordcraft_ui_egui::ui_fonts(wordcraft_ui_egui::i18n::Lang::EN),
+            )
+            .expect("the craft runtime installs on a fresh test context");
+        })
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        )
 }
 
 fn form(a: &mut WordApp) -> &mut PleadingForm {
