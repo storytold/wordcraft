@@ -421,6 +421,10 @@ fn runtime_data_is_exempt_and_wording_is_not() {
 #[test]
 fn untranslated_interface_text() {
     let ctx = crate::test_harness::context();
+    // The audit reads every string painted in a frame. egui's duplicate-widget-ID overlay is
+    // drawn into it too ("🔥 First use of widget ID…"), but it is debug diagnosis in the
+    // interface's debug layer, not interface text: the UI tests own ID clashes. (#8297)
+    ctx.options_mut(|o| o.warn_on_id_clash = false);
     super::embedded_host(&ctx);
     let mut app = pseudo_app(&ctx);
     let math_placeholders = math_placeholders(&ctx);
