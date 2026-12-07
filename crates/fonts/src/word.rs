@@ -188,8 +188,23 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
 /// (`dejavusansmono`, `DEJAVUSANSMONO`, `sourcecodepro`), so `Unicode`, `Monotype`, and `Barcode`
 /// do not match `code` or `mono` (#9542, #9694, #9740).
 fn is_mono_name(family: &str) -> bool {
-    const STYLE_SUFFIXES: [&str; 12] =
-        ["pro", "regular", "bold", "italic", "oblique", "light", "medium", "semibold", "demibold", "extrabold", "black", "thin"];
+    const STYLE_SUFFIXES: [&str; 15] = [
+        "pro",
+        "regular",
+        "bold",
+        "italic",
+        "oblique",
+        "light",
+        "extralight",
+        "ultralight",
+        "semilight",
+        "medium",
+        "semibold",
+        "demibold",
+        "extrabold",
+        "black",
+        "thin",
+    ];
     const CODE_PREFIXES: [&str; 7] = ["fira", "source", "cascadia", "jetbrains", "maple", "lilex", "intelone"];
 
     let bytes = family.as_bytes();
@@ -1398,6 +1413,19 @@ mod tests {
     fn joined_mono_names_with_compound_bold_weights_use_mono() {
         for mono in ["jetbrainsmonosemibold", "ubuntumonodemibold", "JETBRAINSMONOEXTRABOLD", "sourcecodeprosemibold"] {
             assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
+        }
+    }
+
+    /// #9843: joined compound-light styles leave the same monospace stem as plain light.
+    #[test]
+    fn joined_mono_names_with_compound_light_weights_use_mono() {
+        for mono in ["jetbrainsmonoextralight", "robotomonoultralight", "UBUNTUMONOSEMILIGHT", "sourcecodeproextralightitalic"] {
+            assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
+        }
+        for sans in
+            ["lucidasansunicodeextralight", "monotypecorsivaultralight", "free3of9barcodesemilight", "kimonosemilight", "paperclipcodeultralight"]
+        {
+            assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
         }
     }
 }

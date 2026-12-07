@@ -11241,6 +11241,66 @@ fn chart_text_the_font_lacks_is_drawn_in_a_fallback_face() {
     assert!(xs.windows(2).all(|w| w[0] <= w[1]), "{xs:?}");
 }
 
+/// Chart titles and SmartArt labels use the same graphic text path, but both are laid out here.
+#[test]
+fn graphic_labels_use_one_covering_face_for_a_base_and_its_marks() {
+    use wordcraft_doc::graphic::{Graphic, GraphicItem, GraphicKind, TextAlign};
+    use wordcraft_doc::props::Rgb;
+    crate::test_fonts();
+    let (base, mark) = ('\u{221e}', '\u{338}');
+
+    let draw = |kind, label: &str, family: &str| {
+        let items = vec![GraphicItem::Text {
+            rect: [0.0, 20.0, 216.0, 20.0],
+            text: label.into(),
+            size: 12.0,
+            color: Rgb::BLACK,
+            bold: kind == GraphicKind::Chart,
+            align: TextAlign::Center,
+            font: Some(family.into()),
+            angle: 0.0,
+        }];
+        let graphic = Graphic { kind, items, ..Default::default() };
+        let object = InlineObject::Graphic { w: 216.0, h: 72.0, alt: String::new(), float: Default::default(), graphic: Arc::new(graphic) };
+        let mut doc = Document::new();
+        doc.insert_object(&Pos::body(0, 0), object, &Default::default()).unwrap();
+        let layout = lay(&doc);
+        assert!(layout.missing_glyphs(&doc, &Default::default(), None).chars.is_empty(), "{label:?} with {family}");
+        flat(display::page_display(&doc, &layout.pages[0], &Default::default()))
+            .into_iter()
+            .filter_map(|item| match item {
+                display::Draw::Glyphs { face, text, glyphs, .. } if !text.is_empty() => Some((face, text, glyphs)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let cluster = "\u{221e}\u{338}";
+    let label = "x \u{221e}\u{338} y";
+    for kind in [GraphicKind::Chart, GraphicKind::Diagram] {
+        let bold = kind == GraphicKind::Chart;
+        let serif = wordcraft_fonts::word::resolve("Source Serif 4", bold, false).face;
+        let sans = wordcraft_fonts::word::resolve("Source Sans 3", bold, false).face;
+        assert!(serif.covers(base) && !serif.covers(mark));
+        assert!(sans.covers(base) && sans.covers(mark));
+        let runs = draw(kind, label, "Source Serif 4");
+        let [(before, prefix, left), (fallback, marked, middle), (after, suffix, right)] = runs.as_slice() else { panic!("{kind:?}: {runs:?}") };
+        assert_eq!((prefix.as_str(), marked.as_str(), suffix.as_str()), ("x ", cluster, " y"));
+        assert_eq!((before.id(), after.id()), (serif.id(), serif.id()));
+        assert!(fallback.covers(base) && fallback.covers(mark));
+        assert!(middle.iter().all(|g| g.0 != 0));
+        assert!(left[0].1 < middle[0].1 && middle[0].1 < right[right.len() - 1].1);
+
+        // A covering face stays, as does a face that composes the pair into a glyph it has.
+        for (text, family, face) in [(label, "Source Sans 3", sans), ("x =\u{338} y", "Source Serif 4", serif)] {
+            let runs = draw(kind, text, family);
+            let [(actual, drawn, glyphs)] = runs.as_slice() else { panic!("{kind:?}: {runs:?}") };
+            assert_eq!(drawn, text);
+            assert_eq!(actual.id(), face.id());
+            assert!(glyphs.iter().all(|g| g.0 != 0));
+        }
+    }
+}
+
 /// A bundled Source Sans 3 font patched so its last cmap group (U+1F916) maps `first..=last`,
 /// registered in [`wordcraft_fonts::FontDb::global`] under `family`.
 fn diagram_test_font(family: &str, first: u32, last: u32) -> (Vec<u8>, String) {

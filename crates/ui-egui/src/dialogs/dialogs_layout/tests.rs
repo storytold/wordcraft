@@ -682,18 +682,78 @@ fn size_dialog_follows_the_selection() {
     a.run("picture.size", json!({})).unwrap();
     let mut f: SizeForm = form(&mut a);
     f.set_width(300.0);
-    assert!(f.follow(&a) && f.width == 300.0, "the same picture keeps the edits");
+    assert!(f.follow(&mut a) && f.width == 300.0, "the same picture keeps the edits");
     // Cropped from the ribbon meanwhile: read again, Reset is what the new crop leaves.
     a.run("picture.crop", json!({"left": 0.25, "right": 0.25})).unwrap();
-    assert!(f.follow(&a));
+    assert!(f.follow(&mut a));
     assert_eq!((f.width, f.original), (30.0, Some((15.0, 15.0))));
     a.run("select.collapse", json!({"end": true})).unwrap();
     a.run("insert.picture", json!({"data": png_data(20, 40)})).unwrap();
-    assert!(f.follow(&a), "another picture selected");
+    assert!(f.follow(&mut a), "another picture selected");
     assert_eq!((f.width, f.height, f.original), (15.0, 30.0, Some((15.0, 30.0))));
     a.run("select.collapse", json!({"end": true})).unwrap();
     a.run("text.insert", json!({"text": " caption"})).unwrap();
-    assert!(!f.follow(&a), "nothing to size");
+    assert!(!f.follow(&mut a), "nothing to size");
+}
+
+/// #9845: opening Size on a share-sized object shows its drawn size and pressing OK untouched
+/// keeps both relative shares; editing one unlocked side clears only that side's share.
+#[test]
+fn size_dialog_unchanged_ok_keeps_relative_shares_and_uses_drawn_size() {
+    use crate::dialogs::host::WordForm as _;
+    use egui_kittest::kittest::Queryable;
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+
+    let mut a = app();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 100.0, "height": 50.0})).unwrap();
+    a.run("arrange.bounds", json!({"page": 0, "x": 72.0, "y": 72.0})).unwrap();
+    let half_w = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+    let full_h = Some(RelSize { from: SizeFrom::Page, pct: 100_000 });
+    let (pos, _) = wordcraft_engine::cmd::objects::selected(&a.session).unwrap();
+    let para = a.session.doc.para_mut(pos.story, &pos.path).unwrap();
+    if let Some(f) = para.objects.first_mut().and_then(|o| o.float_mut()) {
+        f.rel_w = half_w;
+        f.rel_h = full_h;
+    }
+    para.touch();
+    a.session.touch();
+
+    let (page_w, page_h) = (a.session.doc.last_section.page_w, a.session.doc.last_section.page_h);
+    a.run("picture.size", json!({})).unwrap();
+    let mut f: SizeForm = form(&mut a);
+    assert!((f.width - page_w * 0.5).abs() < 0.5, "dialog shows drawn width, not hidden 100: {}", f.width);
+    assert!((f.height - page_h).abs() < 0.5, "dialog shows drawn height, not hidden 50: {}", f.height);
+    assert!(f.commands().is_empty(), "unchanged OK must not send picture.size");
+
+    // Verify end-to-end clicking OK on the untouched dialog leaves shares and drawn size alone.
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    crate::test_harness::frames(&mut h, 4);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().dialog_host.open_dialogs().is_empty(), "OK closes the dialog");
+    let (_, obj) = wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap();
+    let (_, _, fl) = obj.frame().unwrap();
+    assert_eq!((fl.rel_w, fl.rel_h), (half_w, full_h), "untouched OK must preserve both shares");
+
+    // Editing only width (unlocked) sends only width, clearing rel_w while preserving rel_h.
+    f.set_width(200.0);
+    let cmds = f.commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].0, "picture.size");
+    assert_eq!(cmds[0].1.get("width").and_then(Value::as_f64), Some(200.0));
+    assert!(cmds[0].1.get("height").is_none(), "unchanged height must not be sent: {:?}", cmds[0].1);
+    h.state_mut().run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let (_, obj) = wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap();
+    let (w, _, fl) = obj.frame().unwrap();
+    assert!((w - 200.0).abs() < 0.5, "width updated: {w}");
+    assert_eq!((fl.rel_w, fl.rel_h), (None, full_h), "only edited side's share is cleared");
 }
 
 /// Types `text` over the Size section's Height (the Scale section has one too, after it) as a user does: a click

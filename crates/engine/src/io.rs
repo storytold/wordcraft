@@ -1011,9 +1011,41 @@ pub fn save_path_checked(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
 ) -> Result<FileStamp, String> {
+    save_generated_path(path, unchanged, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
+}
+
+/// Write a PDF and report the non-metric substitutions used in that output.
+pub(crate) fn save_pdf_with_font_notices(
+    path: &std::path::Path,
+    doc: &Document,
+    opts: &ExportOptions,
+    unchanged: Option<FileStamp>,
+) -> Result<(FileStamp, Vec<(&'static str, String)>), String> {
+    let mut notices = Vec::new();
+    let stamp = save_generated_path(path, unchanged, || {
+        crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
+    })?;
+    Ok((stamp, notices))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_generated_path(
+    path: &std::path::Path,
+    unchanged: Option<FileStamp>,
+    generate: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
-    let bytes = save_bytes_with(&path.to_string_lossy(), doc, password, opts)?;
+    let bytes = generate()?;
     write_checked(path, &bytes, unchanged)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn save_generated_path(
+    path: &std::path::Path,
+    _unchanged: Option<FileStamp>,
+    _generate: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<FileStamp, String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
 }
 
 /// Saves a document to `path` with optional password and export options on web targets.

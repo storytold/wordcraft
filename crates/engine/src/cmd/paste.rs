@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
-use wordcraft_doc::{Block, Document, Paragraph};
+use wordcraft_doc::resolve::ResolvedChar;
+use wordcraft_doc::styles::{StyleKind, StyleSheet};
+use wordcraft_doc::{Block, CharProps, Document, Paragraph};
 
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -293,6 +295,10 @@ fn has_content(d: &Document) -> bool {
 /// fragment of this document. `None` when neither is given, either is larger than
 /// [`MAX_PASTE_BYTES`], or it holds nothing to paste (the caller pastes the text then).
 pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
+    rich_document(v).map(|doc| adopt(s, doc))
+}
+
+fn rich_document(v: &Value) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
     let doc = fits("html").and_then(|html| import_html(html).ok());
     let doc = match doc.filter(has_content) {
@@ -302,7 +308,7 @@ pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
             wordcraft_formats::rtf::import(rtf.as_bytes()).ok().filter(has_content)?
         }
     };
-    Some(adopt(s, doc))
+    Some(doc)
 }
 
 /// What a Paste brings in.
@@ -313,40 +319,56 @@ pub enum Pasted {
     Text(String),
 }
 
+impl Pasted {
+    fn into_fragment(self) -> Fragment {
+        match self {
+            Self::Fragment(f) => f,
+            Self::Text(t) => Fragment::from_text(&t),
+        }
+    }
+}
+
 /// What Paste inserts: WordCraft's own copy while the system clipboard still holds it, else
 /// another program's formatted copy (HTML, RTF), else the system clipboard's text. A front end
 /// that knows another program owns the clipboard passes `privateClipboard: false`, which keeps
 /// the fragment out even when the text matches.
 pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
-    let pasted = clipboard_content(s, v)?;
+    let (pasted, _) = clipboard_content(s, v)?;
     // Formatting Backspace carried over is for typing, not for what is pasted (#6518). An empty
     // clipboard pastes nothing, so it stays.
     s.forget_carried();
     Ok(pasted)
 }
 
-fn clipboard_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
+fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
     if matches_session_clipboard(s, v)
         && let Some(f) = &s.clipboard
     {
-        return Ok(Pasted::Fragment(f.clone()));
+        let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
+        return Ok((Pasted::Fragment(f.clone()), styles));
     }
-    if let Some(f) = rich_fragment(s, v) {
-        return Ok(Pasted::Fragment(f));
+    if let Some(doc) = rich_document(v) {
+        let styles = doc.styles.clone();
+        return Ok((Pasted::Fragment(adopt(s, doc)), styles));
     }
     let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
     match text {
-        Some(t) if !t.is_empty() => Ok(Pasted::Text(t)),
+        Some(t) if !t.is_empty() => Ok((Pasted::Text(t), s.doc.styles.clone())),
         _ => Err(CmdError::ClipboardEmpty),
     }
 }
 
 /// [`paste_content`] as a fragment. Text becomes paragraphs with no formatting of their own.
 pub fn paste_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
-    Ok(match paste_content(s, v)? {
-        Pasted::Fragment(f) => f,
-        Pasted::Text(t) => Fragment::from_text(&t),
-    })
+    Ok(paste_content(s, v)?.into_fragment())
+}
+
+pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
+    let (pasted, source_styles) = clipboard_content(s, v)?;
+    s.forget_carried();
+    let mut fragment = pasted.into_fragment();
+    merge_formatting_from(s, &mut fragment, &source_styles);
+    Ok(fragment)
 }
 
 /// Paste plain text the way Keep Text Only does, which is what Word does with text that carries
@@ -362,6 +384,10 @@ pub fn insert_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
 /// Merge Formatting (#687): the pasted text takes the formatting where it lands — the paragraph's
 /// and the caret's — keeping only its emphasis (bold, italic, underline, strikethrough).
 pub fn merge_formatting(s: &Session, frag: &mut Fragment) {
+    merge_formatting_from(s, frag, &s.doc.styles);
+}
+
+fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &StyleSheet) {
     let mut base = s.typing_props();
     base.ins = None;
     base.del = None;
@@ -370,18 +396,22 @@ pub fn merge_formatting(s: &Session, frag: &mut Fragment) {
     let para = s.doc.para_at(&start).map(|p| p.props.clone()).unwrap_or_default();
     for b in &mut frag.blocks {
         each_para(b, 0, &mut |p| {
+            let (_, source_para) = source_styles.para_style_props(p.props.style.as_deref().unwrap_or("Normal"));
             p.props = para.clone();
+            let mut start: usize = 0;
             for run in &mut p.runs {
+                let end = start.saturating_add(run.len);
+                let text = p.text.get(start..end).unwrap_or_default();
+                start = end;
                 let src = std::mem::replace(&mut run.props, base.clone());
-                let e = emphasis_of(s, &src);
-                // Emphasis the source shows in either script is kept for both, as the Bold and
-                // Italic buttons set it: text pasted into a run marked `w:cs` (Thai from a WPS or
-                // Word file) is drawn with the complex-script bold and italic.
-                if shown(e.bold, e.bold_cs, &e) {
+                let e = emphasis_of(source_styles, &src);
+                let (bold, italic) = shown_emphasis(text, &e, &source_para);
+                // Apply visible emphasis to both scripts, as the Bold and Italic buttons do.
+                if bold {
                     run.props.bold = Some(true);
                     run.props.bold_cs = Some(true);
                 }
-                if shown(e.italic, e.italic_cs, &e) {
+                if italic {
                     run.props.italic = Some(true);
                     run.props.italic_cs = Some(true);
                 }
@@ -401,32 +431,46 @@ pub fn merge_formatting(s: &Session, frag: &mut Fragment) {
     }
 }
 
-/// The formatting a pasted run's emphasis is judged by: its own, over its character style
-/// chain's. Word keeps the bold, italic, underline and strikethrough a character style gives the
-/// source, as direct formatting, but not a paragraph style's (measured in Word for Windows), so
-/// the paragraph style isn't consulted.
-fn emphasis_of(s: &Session, src: &wordcraft_doc::CharProps) -> wordcraft_doc::CharProps {
-    use wordcraft_doc::styles::StyleKind;
-    let mut e = wordcraft_doc::CharProps::default();
+/// Only emphasis from the run and its character style chain can become direct formatting.
+fn emphasis_of(styles: &StyleSheet, src: &CharProps) -> CharProps {
+    let mut e = CharProps::default();
     if let Some(id) = src.style.as_deref() {
-        for st in s.doc.styles.chain(id) {
+        for st in styles.chain(id) {
             if st.kind == StyleKind::Character || st.kind == StyleKind::Paragraph {
                 e.overlay(&st.chr);
             }
         }
     }
-    e.overlay(&wordcraft_doc::CharProps { style: None, ..src.clone() });
+    e.overlay(&CharProps { style: None, ..src.clone() });
     e
 }
 
-/// Whether a run with these Latin and complex-script values of a toggle (bold or italic) shows
-/// it anywhere, as the resolved formatting draws it: a run marked `w:cs` or `w:rtl` draws all
-/// its text with the complex-script value, which borrows the Latin one unless the run is marked
-/// `w:cs`; other runs draw their Latin text with the Latin value.
-fn shown(latin: Option<bool>, complex: Option<bool>, run: &wordcraft_doc::CharProps) -> bool {
-    let complex_shown = complex.or(latin.filter(|_| run.cs != Some(true))) == Some(true);
-    let all_complex = run.cs == Some(true) || run.rtl == Some(true);
-    complex_shown || (!all_complex && latin == Some(true))
+/// Which of the run's own bold and italic its source text shows. Paragraph properties can
+/// choose the complex-script channel or provide its own toggle, which prevents borrowing Latin.
+fn shown_emphasis(text: &str, run: &CharProps, para: &CharProps) -> (bool, bool) {
+    let shown = ResolvedChar::from(&CharProps {
+        cs: run.cs.or(para.cs),
+        rtl: run.rtl.or(para.rtl),
+        bold: run.bold,
+        italic: run.italic,
+        bold_cs: run.bold_cs.or(para.bold_cs.map(|_| false)),
+        italic_cs: run.italic_cs.or(para.italic_cs.map(|_| false)),
+        ..Default::default()
+    });
+    let (mut bold, mut italic) = (false, false);
+    for ch in text.chars().filter(|c| wordcraft_layout::para::draws_something(*c)) {
+        if shown.uses_complex(ch) {
+            bold |= shown.bold_cs;
+            italic |= shown.italic_cs;
+        } else {
+            bold |= shown.bold;
+            italic |= shown.italic;
+        }
+        if bold && italic {
+            break;
+        }
+    }
+    (bold, italic)
 }
 
 /// Paste `frag` at the selection. A copied table pasted with the caret in a table cell goes the way

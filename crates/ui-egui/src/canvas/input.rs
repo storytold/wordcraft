@@ -482,7 +482,17 @@ fn handle_primary_press(
         return true;
     }
     app.canvas.column_drag = None;
+    let previous_story = app.session.sel.focus.story;
     let _ = app.run("caret.set", json!({"pos": pj, "extend": mods.shift}));
+    // Open Shape Format on entry when it has a target. Further clicks keep a tab the user chose.
+    if !mods.shift
+        && !mods.command
+        && app.session.sel.focus.story != previous_story
+        && in_text_box(app)
+        && crate::ribbon::has_shape_selected(&app.session)
+    {
+        app.ui.tab = "Shape Format".into();
+    }
     // Double-click selects a word, triple-click a paragraph, Ctrl/⌘+click a sentence; holding
     // the button and dragging then extends by whole units (Word, #549).
     let unit = match clicks {
