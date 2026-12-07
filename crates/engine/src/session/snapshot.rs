@@ -120,6 +120,7 @@ impl Session {
             rev: _,
             protect_facts: _,
             format_state: _,
+            rtl_use: _,
             cache: _,
             layout: _,
             // The word being typed, like `column`: valid only while `sel` is where typing left it.

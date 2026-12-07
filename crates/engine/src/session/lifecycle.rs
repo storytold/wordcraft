@@ -136,6 +136,7 @@ impl Session {
             made_rev,
             protect_facts: std::sync::Mutex::new(None),
             format_state: std::sync::Mutex::new(None),
+            rtl_use: Default::default(),
             ime_body_epoch,
             ime_state_revision: None,
             ime_state_seen: None,

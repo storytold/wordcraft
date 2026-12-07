@@ -288,6 +288,21 @@ fn font_size_entries() -> &'static [Entry<String>] {
     })
 }
 
+/// Whether right-to-left is in use, so Home › Paragraph shows its Left-to-Right and Right-to-Left Text Direction
+/// buttons, much as Word shows them only while a right-to-left language is enabled: a right-to-left interface, a
+/// document that has had right-to-left text or paragraphs (kept until it closes, so editing never takes the buttons
+/// away), the caret in a paragraph that reads right to left (`caret_rtl`, which holds whatever the document fact has
+/// seen), or a right-to-left default language (Options › Language). The document fact is asked before the caret, so it
+/// sees the paragraph the caret is in and keeps it. Without the buttons each of the group's two rows holds seven
+/// controls. The commands stay in the Paragraph dialog, Search and the customize dialogs.
+fn rtl_in_use(ui: &Ui, app: &WordApp, caret_rtl: bool) -> bool {
+    let language = app.session.prefs.default_language.as_deref().or(app.session.editing_lang.as_deref());
+    craft::ui::runtime::env::Env::of(ui).direction.is_rtl()
+        || wordcraft_engine::cmd::para::uses_rtl(&app.session)
+        || caret_rtl
+        || language.is_some_and(|tag| craft::i18n::direction(tag).is_rtl())
+}
+
 pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     // Read directly, not as a command: every command consumes the engine's pending undo joins, and
     // the ribbon draws between an input method's deletion and the commit that replaces it.
@@ -411,6 +426,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         let lists = wordcraft_engine::cmd::para::list_buttons(&app.session.doc, rp.as_ref().and_then(|r| r.numbering));
         // Alignment is shown as it reads on the page, so Left and Right swap in a right-to-left paragraph.
         let (align, rtl) = rp.as_ref().map_or((Align::Left, false), |r| (r.align.visual(r.bidi), r.bidi));
+        let rtl_in_use = rtl_in_use(ui, app, rtl);
         let marks = app.session.view.marks;
         icon_only(ui, |ui| {
             centred_two_rows(ui, |ui, at| {
@@ -500,14 +516,16 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .tooltip(tl!("Show/Hide ¶").to_string())
                         .show(ui);
                 } else {
-                    for (icon, tip, id, on) in [
+                    let alignments = [
                         ("alignLeft", "Align Left", "para.alignLeft", align == Align::Left),
                         ("alignCenter", "Center", "para.alignCenter", align == Align::Center),
                         ("alignRight", "Align Right", "para.alignRight", align == Align::Right),
                         ("justify", "Justify", "para.justify", align == Align::Justify),
-                        ("textLtr", "Left-to-Right Text Direction", "para.ltr", !rtl),
-                        ("textRtl", "Right-to-Left Text Direction", "para.rtl", rtl),
-                    ] {
+                    ];
+                    let directions =
+                        [("textLtr", "Left-to-Right Text Direction", "para.ltr", !rtl), ("textRtl", "Right-to-Left Text Direction", "para.rtl", rtl)];
+                    let directions = if rtl_in_use { &directions[..] } else { &[] };
+                    for &(icon, tip, id, on) in alignments.iter().chain(directions) {
                         ToggleButton::command(CommandRef::new(id))
                             .icon(crate::icons::spec(icon))
                             .icon_only()
@@ -643,7 +661,7 @@ mod tests {
     use crate::test_harness::AppFrames as _;
     use egui::accesskit::Role;
     use egui::vec2;
-    use egui_kittest::kittest::{By, Queryable};
+    use egui_kittest::kittest::{By, NodeT as _, Queryable};
     use serde_json::json;
     use wordcraft_engine::Session;
 
@@ -651,21 +669,16 @@ mod tests {
     /// the collapsed group's popover. Centring must not stretch, shrink, overlap or drop controls.
     #[test]
     fn paragraph_rows_share_a_centre_without_changing_their_controls() {
-        const ROWS: [&[&str]; 2] = [
-            &["Bullets", "Numbering", "Multilevel List", "Decrease Indent", "Increase Indent", "Sort", "Show/Hide ¶"],
-            &[
-                "Align Left",
-                "Center",
-                "Align Right",
-                "Justify",
-                "Left-to-Right Text Direction",
-                "Right-to-Left Text Direction",
-                "Line and Paragraph Spacing",
-                "Shading",
-                "Borders",
-            ],
-        ];
-        let mut original_sizes: Option<Vec<egui::Vec2>> = None;
+        // A right-to-left interface brings in the text-direction buttons, after Justify (`rtl_in_use`).
+        let row_names = |rtl: bool| {
+            let mut lower = vec!["Align Left", "Center", "Align Right", "Justify"];
+            if rtl {
+                lower.extend(DIRECTIONS);
+            }
+            lower.extend(["Line and Paragraph Spacing", "Shading", "Borders"]);
+            [vec!["Bullets", "Numbering", "Multilevel List", "Decrease Indent", "Increase Indent", "Sort", "Show/Hide ¶"], lower]
+        };
+        let mut original_sizes = std::collections::HashMap::new();
         for (width, rtl, collapsed) in [(1440.0, false, false), (700.0, false, true), (1440.0, true, false), (700.0, true, true)] {
             let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
             app.ui.language = "en".into();
@@ -688,21 +701,19 @@ mod tests {
                 h.get_by_role_and_label(Role::Button, "Paragraph").click();
                 crate::test_harness::frames(&mut h, 4);
             }
-            let bounds = ROWS.map(|names| names.iter().map(|name| h.get_by_role_and_label(Role::Button, name).rect()).collect::<Vec<_>>());
+            let names = row_names(rtl);
+            let bounds =
+                names.each_ref().map(|names| names.iter().map(|name| h.get_by_role_and_label(Role::Button, name).rect()).collect::<Vec<_>>());
             let rows = bounds.each_ref().map(|rects| rects.iter().fold(egui::Rect::NOTHING, |all, rect| all.union(*rect)));
             assert!(
                 (rows[0].center().x - rows[1].center().x).abs() <= 0.5,
                 "width={width}, rtl={rtl}, collapsed={collapsed}: Paragraph row contents should share a centre: {rows:?}"
             );
-            let sizes = bounds.iter().flatten().map(egui::Rect::size).collect::<Vec<_>>();
-            if let Some(original) = &original_sizes {
-                for (size, before) in sizes.iter().zip(original) {
-                    assert!((*size - *before).length() <= 0.5, "a direction or group-level change resized a control: {before:?} -> {size:?}");
-                }
-            } else {
-                original_sizes = Some(sizes);
+            for (name, rect) in names.iter().flatten().zip(bounds.iter().flatten()) {
+                let before = *original_sizes.entry(*name).or_insert(rect.size());
+                assert!((rect.size() - before).length() <= 0.5, "a direction or group-level change resized {name}: {before:?} -> {:?}", rect.size());
             }
-            for (names, rects) in ROWS.iter().zip(&bounds) {
+            for (names, rects) in names.iter().zip(&bounds) {
                 for (name, rect) in names.iter().zip(rects) {
                     assert!(rect.width() >= 23.5 && rect.height() >= 23.5, "{name}: the 24-point command target shrank: {rect:?}");
                 }
@@ -717,6 +728,126 @@ mod tests {
                 let arrow = h.get_by_role_and_label(Role::Button, &format!("{name} options")).rect();
                 assert!(whole.expand(0.5).contains_rect(arrow), "{name}'s menu target left the split button: {arrow:?}, {whole:?}");
             }
+        }
+    }
+
+    /// The Paragraph group's text-direction buttons, in the order they show.
+    const DIRECTIONS: [&str; 2] = ["Left-to-Right Text Direction", "Right-to-Left Text Direction"];
+
+    /// An English window `width` points wide on `app`, with a right-to-left interface direction when `rtl`, settled.
+    /// In a narrow window the collapsed Paragraph group is opened.
+    fn paragraph_window(mut app: WordApp, width: f32, rtl: bool) -> egui_kittest::Harness<'static, WordApp> {
+        app.ui.language = "en".into();
+        let mut h = crate::test_harness::builder().with_size(vec2(width, 900.0)).build_ui_state(
+            move |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                ctx.global_style_mut(|style| style.right_to_left = rtl);
+                let direction = if rtl { craft::i18n::Direction::Rtl } else { craft::i18n::Direction::Ltr };
+                craft::ui::runtime::env::with_env(ui, |overrides| overrides.direction = Some(direction), |ui| app.ui(ui));
+                ctx.global_style_mut(|style| style.right_to_left = false);
+            },
+            app,
+        );
+        crate::test_harness::cjk_stand_in(&h.ctx);
+        crate::test_harness::frames(&mut h, 6);
+        if h.query_all(By::new().role(Role::Button).label("Bullets")).next().is_none() {
+            h.get_by_role_and_label(Role::Button, "Paragraph").click();
+            crate::test_harness::frames(&mut h, 4);
+        }
+        h
+    }
+
+    /// Which of the text-direction buttons show.
+    fn directions_shown(h: &egui_kittest::Harness<'static, WordApp>) -> [bool; 2] {
+        DIRECTIONS.map(|name| h.query_all(By::new().role(Role::Button).label(name)).next().is_some())
+    }
+
+    /// Without right-to-left in use, Home › Paragraph shows no text-direction buttons (Word shows them only with a
+    /// right-to-left language enabled), so its two rows hold matching controls, in the ribbon and in the collapsed
+    /// group's popover: they differ only by the lower row's Line and Paragraph Spacing, a menu button, against the upper
+    /// row's third split button, and share a centre.
+    #[test]
+    fn a_left_to_right_session_shows_no_direction_buttons_and_matching_paragraph_rows() {
+        const ROWS: [&[&str]; 2] = [
+            &["Bullets", "Numbering", "Multilevel List", "Decrease Indent", "Increase Indent", "Sort", "Show/Hide ¶"],
+            &["Align Left", "Center", "Align Right", "Justify", "Line and Paragraph Spacing", "Shading", "Borders"],
+        ];
+        for width in [1440.0, 700.0] {
+            let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+            let h = paragraph_window(app, width, false);
+            assert_eq!(directions_shown(&h), [false, false], "width={width}: a left-to-right session shows no text-direction buttons");
+            let rect = |name: &str| h.get_by_role_and_label(Role::Button, name).rect();
+            let rows = ROWS.map(|names| names.iter().fold(egui::Rect::NOTHING, |all, name| all.union(rect(name))));
+            let menu_over_split = rect("Line and Paragraph Spacing").width() - rect("Bullets").width();
+            assert!(
+                (rows[1].width() - rows[0].width() - menu_over_split).abs() <= 0.5 && (rows[0].center().x - rows[1].center().x).abs() <= 0.5,
+                "width={width}: the Paragraph rows should differ only by a menu button against a split button ({menu_over_split} pt): {rows:?}"
+            );
+        }
+    }
+
+    /// Each sign of right-to-left use brings both buttons, after Justify and named as before, with the caret
+    /// paragraph's direction selected: a right-to-left interface, the caret in a right-to-left paragraph (even one the
+    /// document fact hasn't seen), right-to-left text elsewhere in the document, and a right-to-left default language.
+    #[test]
+    fn each_sign_of_right_to_left_use_shows_both_direction_buttons() {
+        let with_text = |text: &str| {
+            let mut session = Session::new(wordcraft_doc::Document::new());
+            session.run("document.setText", &json!({"text": text})).unwrap();
+            session.run("caret.docStart", &json!({})).unwrap();
+            session
+        };
+        // The document fact has looked and found nothing. The caret paragraph then turns right to left without a
+        // command, so neither the revision nor its change counter moves and the fact still says no.
+        let caret_only = {
+            let mut session = with_text("Text");
+            assert!(!wordcraft_engine::cmd::para::uses_rtl(&session));
+            let at = session.sel.focus.clone();
+            session.doc.para_mut(at.story, &at.path).unwrap().props.bidi = Some(true);
+            assert!(!wordcraft_engine::cmd::para::uses_rtl(&session), "the document fact hasn't seen the change");
+            session
+        };
+        let hebrew = {
+            let mut session = with_text("Text");
+            session.prefs.default_language = Some("he-IL".into());
+            session
+        };
+        let signs = [
+            ("a right-to-left interface", with_text("Text"), true, false),
+            ("the caret in a right-to-left paragraph", caret_only, false, true),
+            ("right-to-left text elsewhere", with_text("Hello\nسلام دنیا"), false, false),
+            ("a right-to-left default language", hebrew, false, false),
+        ];
+        for (sign, session, interface_rtl, caret_rtl) in signs {
+            let h = paragraph_window(WordApp::new(session, crate::Services::default()), 1440.0, interface_rtl);
+            assert_eq!(directions_shown(&h), [true, true], "{sign}: both text-direction buttons show");
+            for (name, selected) in DIRECTIONS.into_iter().zip([!caret_rtl, caret_rtl]) {
+                let on = h.get_by_role_and_label(Role::Button, name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+                assert_eq!(on, selected, "{sign}: {name} should be selected only for a paragraph in its direction");
+            }
+            let (justify, first) =
+                (h.get_by_role_and_label(Role::Button, "Justify").rect(), h.get_by_role_and_label(Role::Button, DIRECTIONS[0]).rect());
+            let gap = if interface_rtl { justify.left() - first.right() } else { first.left() - justify.right() };
+            assert!(gap.abs() <= 0.5, "{sign}: the buttons follow Justify: {justify:?}, {first:?}");
+        }
+    }
+
+    /// The direction commands still run while their buttons are hidden (the Paragraph dialog, Search and the customize
+    /// dialogs reach them too). Turning a paragraph right to left brings the buttons, and they stay.
+    #[test]
+    fn direction_commands_run_while_their_buttons_are_hidden_and_bring_them() {
+        let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+        let mut h = paragraph_window(app, 1440.0, false);
+        let direction = |h: &egui_kittest::Harness<'static, WordApp>| {
+            let session = &h.state().session;
+            session.doc.para_at(&session.sel.focus).and_then(|p| p.props.bidi)
+        };
+        for (command, rtl, shown) in [("para.ltr", false, [false, false]), ("para.rtl", true, [true, true]), ("para.ltr", false, [true, true])] {
+            h.state_mut().run(command, json!({})).unwrap();
+            crate::test_harness::frames(&mut h, 2);
+            assert_eq!(direction(&h), Some(rtl), "{command} ran");
+            assert_eq!(directions_shown(&h), shown, "after {command}");
         }
     }
 

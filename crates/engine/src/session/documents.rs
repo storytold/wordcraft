@@ -293,6 +293,8 @@ impl Session {
             // Keyed by document id and revision, so one cache serves every document.
             protect_facts: _,
             format_state: _,
+            // Keyed by document id, so one cache serves every document.
+            rtl_use: _,
             // The input method talks to the window, whichever document it shows; the IME
             // context is keyed by `document_id`.
             ime_state_revision: _,
