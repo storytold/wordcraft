@@ -114,8 +114,11 @@ impl PartChart {
 /// A change to a chart part.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PartEdit {
-    /// New categories and series (each `None`: keep them). Series match by their place in
+    /// New categories and series (each `None`: keep them; categories equal to the chart's own are
+    /// kept too, so x/y series keep their own x values). Series match by their place in
     /// `c:order`; added ones copy the last one's markup without its own colours, removed ones go.
+    /// New values with the categories kept are refused when the series don't share one set of
+    /// categories, rather than changing some of them.
     Data { categories: Option<Vec<String>>, series: Option<Vec<SeriesData>> },
     /// The title's text; `None` removes the title.
     Title(Option<String>),
@@ -459,19 +462,32 @@ impl Layout<'_> {
 
 fn set_data(chart: &mut El, c: &str, sheet: Option<&str>, cats: Option<&[String]>, series: Option<&[SeriesData]>) -> Result<(), EditError> {
     let Some(plot) = chart.child_mut(Local("plotArea")) else { return err("the chart has no plot area") };
-    let current = current_data(plot);
+    let current = current_data(plot).bounded();
+    // Categories equal to the chart's own are no change: Edit Data sends them back with new
+    // values, and they must not replace an x/y series' own x values.
+    let cats = cats.map(|c| ChartData { categories: c.to_vec(), series: Vec::new() }.bounded().categories).filter(|c| *c != current.categories);
     let data = ChartData {
-        categories: cats.map_or_else(|| current.categories.clone(), <[String]>::to_vec),
+        categories: cats.clone().unwrap_or_else(|| current.categories.clone()),
         series: series.map_or_else(|| current.series.clone(), <[SeriesData]>::to_vec),
     }
     .bounded();
     if data.series.is_empty() {
         return err("a chart needs at least one series");
     }
-    if sheet.is_some() && !in_word_layout(&ordered(&groups(plot).collect::<Vec<_>>())) {
-        return err(
-            "this chart's cells aren't laid out in its sheet the way Word lays them out (series in columns from A1), so WordCraft can't change its data yet",
-        );
+    {
+        let sers = ordered(&groups(plot).collect::<Vec<_>>());
+        if let Some(sheet) = sheet
+            && !in_word_layout(&sers, sheet)
+        {
+            return err(
+                "this chart's cells aren't laid out in its sheet the way Word lays them out (series in columns from A1), so WordCraft can't change its data yet",
+            );
+        }
+        if cats.is_none() && !shares_categories(&sers, &current.categories, sheet.is_some()) {
+            return err(
+                "this chart's series don't share one set of categories (x values), so WordCraft can't change their values without changing some of them; give new categories for every series",
+            );
+        }
     }
     fit_series_count(plot, c, data.series.len())?;
     let layout = Layout { c, sheet, n: data.points() };
@@ -499,11 +515,15 @@ fn set_data(chart: &mut El, c: &str, sheet: Option<&str>, cats: Option<&[String]
 /// them, the layout an edit writes: series `k`'s name in row 1 of column `k + 1`, the categories
 /// (x values) down column A from row 2, its values down column `k + 1` from row 2. A chart laid out
 /// otherwise (other cells, series in rows, several category levels) can't be edited without
-/// moving its data. A series part without a reference (a literal) fits any layout.
-fn in_word_layout(sers: &[(bool, &El)]) -> bool {
+/// moving its data. Every reference must name `sheet`, the sheet the edit writes. A series part
+/// without a reference (a literal) fits any layout.
+fn in_word_layout(sers: &[(bool, &El)], sheet: &str) -> bool {
     let fits = |e: Option<&El>, col: usize, row: usize| {
         e.and_then(|e| e.find(Local("f"))).is_none_or(|f| {
             let f = f.text();
+            if !sheet_of(&f).is_some_and(|s| sheet_name(&s).eq_ignore_ascii_case(&sheet_name(sheet))) {
+                return false;
+            }
             let Some((_, cells)) = f.trim().rsplit_once('!') else { return false };
             let cells = cells.replace('$', "");
             let (from, to) = cells.split_once(':').unwrap_or((&cells, &cells));
@@ -513,6 +533,24 @@ fn in_word_layout(sers: &[(bool, &El)]) -> bool {
     sers.iter().enumerate().all(|(rank, (xy, s))| {
         let (cat, val) = fields(*xy);
         fits(s.child(Local("tx")), rank + 1, 0) && fits(s.child(Local(cat)), 0, 1) && fits(s.child(Local(val)), rank + 1, 1)
+    })
+}
+
+/// Whether new values can be written into `sers` keeping their categories `cats` (the chart's
+/// categories, from its first series that has them) without changing any series' own: an edit
+/// rewrites every category series' categories with `cats`, and with a sheet (`in_sheet`) writes
+/// `cats` down column A, where an x/y series' x values may be referenced. An x/y series that
+/// holds its x values itself keeps them.
+fn shares_categories(sers: &[(bool, &El)], cats: &[String], in_sheet: bool) -> bool {
+    let trimmed = |t: &[String]| t.len() - t.iter().rev().take_while(|c| c.is_empty()).count();
+    let want = cats.get(..trimmed(cats)).unwrap_or_default();
+    sers.iter().all(|(xy, s)| {
+        let Some(own) = s.child(Local(fields(*xy).0)) else { return true };
+        if *xy && !(in_sheet && own.find(Local("f")).is_some()) {
+            return true;
+        }
+        let texts = ChartData { categories: cell_texts(own), series: Vec::new() }.bounded().categories;
+        texts.get(..trimmed(&texts)).unwrap_or_default() == want
     })
 }
 

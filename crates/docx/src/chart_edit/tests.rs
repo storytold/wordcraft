@@ -306,18 +306,33 @@ fn series_stored_out_of_order_are_cut_by_their_order() {
     assert!(out.contains("4472C4") && out.contains("ED7D31") && !out.contains("A5A5A5"), "the last in order goes");
 }
 
+/// A scatter group of one series, x values 1, 2, 3 in A2:A4 and y values in D2:D4, for a combo
+/// with [`word_chart`]'s bar group.
+const SCATTER: &str = concat!(
+    r#"<c:scatterChart><c:scatterStyle val="lineMarker"/><c:ser><c:idx val="2"/><c:order val="2"/>"#,
+    r#"<c:tx><c:strRef><c:f>Sheet1!$D$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Points</c:v></c:pt></c:strCache></c:strRef></c:tx>"#,
+    r#"<c:xVal><c:numRef><c:f>Sheet1!$A$2:$A$4</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="3"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt><c:pt idx="2"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:xVal>"#,
+    r#"<c:yVal><c:numRef><c:f>Sheet1!$D$2:$D$4</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="3"/><c:pt idx="0"><c:v>7</c:v></c:pt><c:pt idx="1"><c:v>8</c:v></c:pt><c:pt idx="2"><c:v>9</c:v></c:pt></c:numCache></c:numRef></c:yVal>"#,
+    r#"<c:smooth val="0"/></c:ser><c:axId val="11"/><c:axId val="12"/></c:scatterChart>"#
+);
+
+/// [`SCATTER`] with its x values held in the chart (a literal) rather than in the sheet.
+fn scatter_own_x() -> String {
+    SCATTER
+        .replace(r#"<c:numRef><c:f>Sheet1!$A$2:$A$4</c:f><c:numCache>"#, "<c:numLit>")
+        .replace("</c:numCache></c:numRef></c:xVal>", "</c:numLit></c:xVal>")
+}
+
+/// [`word_chart`] with `scatter` as a second chart type group.
+fn combo(scatter: &str) -> String {
+    String::from_utf8(word_chart()).unwrap().replace("<c:catAx>", &format!("{scatter}<c:catAx>"))
+}
+
 /// In a combo chart whose scatter group follows a bar group, the scatter series is read and written
 /// through its own x and y values.
 #[test]
 fn a_scatter_group_after_a_bar_group_keeps_its_x_and_y_values() {
-    let scatter = concat!(
-        r#"<c:scatterChart><c:scatterStyle val="lineMarker"/><c:ser><c:idx val="2"/><c:order val="2"/>"#,
-        r#"<c:tx><c:strRef><c:f>Sheet1!$D$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Points</c:v></c:pt></c:strCache></c:strRef></c:tx>"#,
-        r#"<c:xVal><c:numRef><c:f>Sheet1!$A$2:$A$4</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="3"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt><c:pt idx="2"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:xVal>"#,
-        r#"<c:yVal><c:numRef><c:f>Sheet1!$D$2:$D$4</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="3"/><c:pt idx="0"><c:v>7</c:v></c:pt><c:pt idx="1"><c:v>8</c:v></c:pt><c:pt idx="2"><c:v>9</c:v></c:pt></c:numCache></c:numRef></c:yVal>"#,
-        r#"<c:smooth val="0"/></c:ser><c:axId val="11"/><c:axId val="12"/></c:scatterChart>"#
-    );
-    let xml = String::from_utf8(word_chart()).unwrap().replace("<c:catAx>", &format!("{scatter}<c:catAx>"));
+    let xml = combo(SCATTER);
     let read = read_part(xml.as_bytes()).unwrap();
     assert_eq!(read.data.series[2].values, [Some(7.0), Some(8.0), Some(9.0)]);
     assert_eq!(read.data.categories, ["North", "South", "East"], "the categories are the bar group's");
@@ -330,14 +345,90 @@ fn a_scatter_group_after_a_bar_group_keeps_its_x_and_y_values() {
     assert!(point_ser.child(Local("yVal")).is_some() && point_ser.child(Local("xVal")).is_some());
     assert!(point_ser.child(Local("val")).is_none() && point_ser.child(Local("cat")).is_none(), "no bar fields in a scatter series");
 
-    // New values alone leave the scatter series' own x values as they were.
-    let values_only = PartEdit::Data { categories: None, series: Some(want.series.clone()) };
-    let out = edit_part(xml.as_bytes(), &values_only).unwrap();
+    // New values alone leave the scatter series' own x values as they were, also when the
+    // categories are sent back unchanged (as Edit Data does).
+    let own_x = combo(&scatter_own_x());
+    let current = read_part(own_x.as_bytes()).unwrap().data.categories;
+    for categories in [None, Some(current)] {
+        let values_only = PartEdit::Data { categories, series: Some(want.series.clone()) };
+        let out = edit_part(own_x.as_bytes(), &values_only).unwrap();
+        let root = craft_xml::parse(&out).unwrap();
+        let x_val = root.find(Local("scatterChart")).unwrap().find(Local("xVal")).unwrap();
+        let xs: Vec<String> = x_val.find_all(Local("v")).map(|v| v.text().into_owned()).collect();
+        assert_eq!(xs, ["1", "2", "3"], "the x values are kept");
+        assert!(x_val.find(Local("numLit")).is_some(), "as numbers");
+    }
+}
+
+/// A scatter chart's series each keep their own x values when Edit Data sends the chart's
+/// categories (the first series' x values) back with new y values.
+#[test]
+fn sending_back_the_categories_keeps_each_scatter_series_x_values() {
+    let lit = |vals: &[u32]| {
+        let pts: String = vals.iter().enumerate().map(|(i, v)| format!(r#"<c:pt idx="{i}"><c:v>{v}</c:v></c:pt>"#)).collect();
+        format!(r#"<c:numLit><c:formatCode>General</c:formatCode><c:ptCount val="{}"/>{pts}</c:numLit>"#, vals.len())
+    };
+    let ser = |i: usize, x: &[u32], y: &[u32]| {
+        format!(
+            r#"<c:ser><c:idx val="{i}"/><c:order val="{i}"/><c:tx><c:v>s{i}</c:v></c:tx><c:xVal>{}</c:xVal><c:yVal>{}</c:yVal></c:ser>"#,
+            lit(x),
+            lit(y)
+        )
+    };
+    let xml = format!(
+        r#"<c:chartSpace {C}><c:chart><c:plotArea><c:scatterChart><c:scatterStyle val="lineMarker"/>{}{}<c:axId val="1"/><c:axId val="2"/></c:scatterChart><c:valAx><c:axId val="1"/><c:crossAx val="2"/></c:valAx><c:valAx><c:axId val="2"/><c:crossAx val="1"/></c:valAx></c:plotArea></c:chart></c:chartSpace>"#,
+        ser(0, &[1, 2, 3], &[7, 8, 9]),
+        ser(1, &[10, 20, 30], &[4, 5, 6])
+    );
+    let read = read_part(xml.as_bytes()).unwrap();
+    let edit = PartEdit::Data {
+        categories: Some(read.data.categories.clone()),
+        series: Some(data(&[], &[("s0", &[1.0, 1.0, 1.0]), ("s1", &[2.0, 2.0, 2.0])]).series),
+    };
+    let out = edit_part(xml.as_bytes(), &edit).unwrap();
     let root = craft_xml::parse(&out).unwrap();
-    let x_val = root.find(Local("scatterChart")).unwrap().find(Local("xVal")).unwrap();
-    let xs: Vec<String> = x_val.find_all(Local("v")).map(|v| v.text().into_owned()).collect();
-    assert_eq!(xs, ["1", "2", "3"], "the x values are kept");
-    assert!(x_val.find(Local("numRef")).is_some(), "as numbers");
+    let xs: Vec<Vec<String>> = root.find_all(Local("xVal")).map(|x| x.find_all(Local("v")).map(|v| v.text().into_owned()).collect()).collect();
+    assert_eq!(xs, [["1", "2", "3"], ["10", "20", "30"]], "each series keeps its own x values");
+    assert_eq!(read_part(&out).unwrap().data.series[1].values, [Some(2.0), Some(2.0), Some(2.0)], "the new values are in");
+}
+
+/// A combo chart whose bar group holds its categories itself while its scatter series reads its
+/// x values from column A can't take new values alone: the sheet would get the bar's categories in
+/// column A, over the x values. The edit is refused and the document left as it was; new
+/// categories for every series still go in.
+#[test]
+fn new_values_that_would_write_other_categories_over_x_values_are_refused() {
+    let bars_own = String::from_utf8(word_chart())
+        .unwrap()
+        .replace(r#"<c:strRef><c:f>Sheet1!$A$2:$A$4</c:f><c:strCache>"#, "<c:strLit>")
+        .replace("</c:strCache></c:strRef></c:cat>", "</c:strLit></c:cat>")
+        .replace("<c:catAx>", &format!("{SCATTER}<c:catAx>"));
+    let (mut doc, src) = kept_doc();
+    doc.passthrough.insert("word/charts/chart1.xml".into(), Arc::new(bars_own.into_bytes()));
+    let before = doc.passthrough.clone();
+    let current = read_kept(&doc, &src).unwrap().data;
+    let values = data(&[], &[("2025", &[1.0, 1.0, 1.0]), ("2026", &[2.0, 2.0, 2.0]), ("Points", &[3.0, 3.0, 3.0])]).series;
+    for categories in [None, Some(current.categories.clone())] {
+        assert!(edit_kept(&mut doc, &src, &PartEdit::Data { categories, series: Some(values.clone()) }).is_err());
+        assert_eq!(doc.passthrough, before);
+    }
+    // The same cells holding the bar's categories and the scatter's x values: refused too.
+    assert!(edit_part(combo(SCATTER).as_bytes(), &PartEdit::Data { categories: None, series: Some(values.clone()) }).is_err());
+
+    let done = edit_kept(&mut doc, &src, &PartEdit::Data { categories: Some(vec!["a".into(), "b".into(), "c".into()]), series: Some(values) });
+    assert_eq!(done.unwrap().workbook, "updated");
+}
+
+/// A chart one of whose series reads its cells from another sheet refuses new data: the edit would
+/// write that series into the first series' sheet.
+#[test]
+fn a_chart_with_a_series_on_another_sheet_refuses_new_data() {
+    let two_sheets = String::from_utf8(word_chart()).unwrap().replace("Sheet1!$C$2:$C$4", "Sheet2!$C$2:$C$4");
+    let (mut doc, src) = kept_doc();
+    doc.passthrough.insert("word/charts/chart1.xml".into(), Arc::new(two_sheets.into_bytes()));
+    let before = doc.passthrough.clone();
+    assert!(edit_kept(&mut doc, &src, &new_data(&data(&["a"], &[("x", &[1.0]), ("y", &[2.0])]))).is_err());
+    assert_eq!(doc.passthrough, before);
 }
 
 /// A chart whose cells aren't in Word's layout (here: values in C5:C7 and categories in B5:B7, as

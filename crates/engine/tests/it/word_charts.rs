@@ -103,6 +103,41 @@ fn drawn(s: &Session) -> Vec<GraphicItem> {
     out.unwrap()
 }
 
+fn part_text(parts: &[(String, Vec<u8>)], name: &str) -> String {
+    parts.iter().find(|(n, _)| n == name).map(|(_, b)| String::from_utf8_lossy(b).to_string()).unwrap_or_default()
+}
+
+/// The value of attribute `name` in the first tag of `xml`.
+fn attr<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let tag = xml.split('>').next()?;
+    let (_, rest) = tag.split_once(&format!(" {name}=\""))?;
+    rest.split('"').next()
+}
+
+/// The part that `from`'s first relationship `pick(id, type)` accepts targets.
+fn related(parts: &[(String, Vec<u8>)], from: &str, pick: impl Fn(&str, &str) -> bool) -> Option<String> {
+    let (dir, file) = from.rsplit_once('/').unwrap_or(("", from));
+    let rels = part_text(parts, &format!("{dir}/_rels/{file}.rels"));
+    let target = rels.split("<Relationship ").skip(1).map(|r| format!(" {r}")).find_map(|r| {
+        let wanted = pick(attr(&r, "Id")?, attr(&r, "Type")?) && attr(&r, "TargetMode") != Some("External");
+        if wanted { attr(&r, "Target").map(str::to_string) } else { None }
+    })?;
+    if let Some(abs) = target.strip_prefix('/') {
+        return Some(abs.to_string());
+    }
+    let mut path: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for seg in target.split('/') {
+        match seg {
+            ".." => {
+                path.pop();
+            }
+            "." | "" => {}
+            s => path.push(s),
+        }
+    }
+    Some(path.join("/"))
+}
+
 fn select(s: &mut Session) {
     s.run("select.objects", &json!({"index": 0})).unwrap();
 }
@@ -129,15 +164,15 @@ fn a_word_chart_is_edited_in_place_and_saved_with_its_look() {
 
     let saved = io::save_bytes("sales.docx", &s.doc).unwrap();
     let parts = entries(&saved);
-    let chart_xml = parts
-        .iter()
-        .find(|(n, _)| n.starts_with("word/charts/") && !n.contains("_rels"))
-        .map(|(_, b)| String::from_utf8_lossy(b).to_string())
-        .unwrap();
+    // The chart the document refers to, and the workbook that chart refers to.
+    let chart_name = related(&parts, "word/document.xml", |_, kind| kind.ends_with("/chart")).expect("the document refers to its chart");
+    let chart_xml = part_text(&parts, &chart_name);
     for kept in ["7030A0", r#"<a:prstDash val="dash"/>"#, r#"sz="1600""#] {
         assert!(chart_xml.contains(kept), "{kept} is kept through the save");
     }
-    let (_, wb) = parts.iter().find(|(n, _)| n.ends_with(".xlsx")).expect("the workbook is saved");
+    let data_id = chart_xml.split("externalData").nth(1).and_then(|rest| attr(rest, "r:id")).expect("the chart names its workbook");
+    let wb_name = related(&parts, &chart_name, |id, _| id == data_id).expect("the chart's workbook relationship");
+    let wb = parts.iter().find(|(n, _)| *n == wb_name).map(|(_, b)| b).expect("the workbook is saved");
     let sheet = entries(wb).into_iter().find(|(n, _)| n.ends_with("sheet1.xml")).map(|(_, b)| String::from_utf8(b).unwrap()).unwrap();
     assert!(sheet.contains("Returns") && sheet.contains("Wed"), "the workbook holds the new data");
 
