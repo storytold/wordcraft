@@ -1589,6 +1589,80 @@ fn compare_diff_table_unchanged_cell_strips_foreign_formatting_and_preserves_bas
 }
 
 #[test]
+fn compare_table_fallback_preserves_base_pending_insertions() {
+    let solid_png = |rgba: [u8; 4]| {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
+    };
+    let red_png = solid_png([220, 20, 20, 255]);
+    let blue_png = solid_png([20, 40, 220, 255]);
+
+    let make_fallback_table = |png: Vec<u8>, grid: Vec<f32>, span: u32, ins_extra: bool| {
+        let mut d = Document::new();
+        let k = d.add_media(png, "png");
+        let ins_rev = if ins_extra {
+            d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Prior Author", "2026-10-15T09:30:00Z"));
+            Some(0u32)
+        } else {
+            None
+        };
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            InlineObject::Image {
+                media: k,
+                w: 32.0,
+                h: 32.0,
+                alt: "img".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        let at = p.len();
+        p.insert_text(at, "keep ", &CharProps::default()).unwrap();
+        let at = p.len();
+        p.insert_text(at, "extra", &CharProps { ins: ins_rev, ..Default::default() }).unwrap();
+        let mut cell = wordcraft_doc::table::Cell::empty();
+        cell.props.span = span;
+        cell.blocks = vec![para_block(p)];
+        let tbl = wordcraft_doc::table::Table {
+            grid,
+            rows: vec![wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() }],
+            ..Default::default()
+        };
+        d.body = vec![Arc::new(Block::Table(tbl)), para_block(Paragraph::new())];
+        d
+    };
+
+    // Same cell text, different media, incompatible grid -> enters table fallback and retains
+    // base table `a`, which must keep base's own pending insertion by "Prior Author".
+    let base = make_fallback_table(red_png, vec![200.0], 1, true);
+    let rev = make_fallback_table(blue_png, vec![100.0, 100.0], 2, false);
+
+    let (cmp, res) = compare_docs(&base, &rev, "table-fallback-base-ins");
+    let not_honoured = res.get("notHonoured").and_then(Value::as_array).expect("notHonoured array");
+    assert!(not_honoured.iter().any(|v| v.as_str() == Some("tables")), "expected tables fallback in notHonoured: {res}");
+    assert_all_revision_indices_valid(&cmp.doc);
+
+    let cell_p = cmp.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap();
+    let extra_off = cell_p.text.find("extra").expect("extra text in fallback cell");
+    assert_eq!(cell_p.props_of_char(extra_off).ins, Some(0), "table fallback must preserve base pending insertion index");
+    assert_eq!(cmp.doc.revisions[0].author, "Prior Author");
+
+    let mut acc = Session::new(cmp.doc.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "keep extra");
+
+    let mut rej = Session::new(cmp.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "keep ");
+}
+
+#[test]
 fn compare_adopted_text_box_strips_foreign_formatting_revisions() {
     let mut tb_base = Session::new(Document::from_text("Main."));
     tb_base.run("insert.textBox", &json!({"text": "placeholder"})).unwrap();

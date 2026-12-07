@@ -735,70 +735,6 @@ fn diff_notes(
     }
 }
 
-/// Clears text insertion/deletion revision indices from a paragraph's runs and paragraph mark,
-/// normalizing runs if any index was cleared. Used on equal-block paths where revised runs are
-/// cloned without going through `word_diff`, so foreign `ins`/`del` indices never collide with
-/// the destination revision table or cause `review.rejectAll` to erase unchanged text.
-fn strip_para_text_revisions(p: &mut Paragraph) {
-    let mut changed = false;
-    for r in &mut p.runs {
-        changed |= r.props.ins.take().is_some();
-        changed |= r.props.del.take().is_some();
-    }
-    changed |= p.mark.ins.take().is_some();
-    changed |= p.mark.del.take().is_some();
-    if changed {
-        p.normalize();
-        p.touch();
-    }
-}
-
-/// Whether `b` (or any nested table cell within it) carries any `ins` or `del` revision index.
-fn block_has_text_revisions(b: &Block) -> bool {
-    let mut stack = vec![b];
-    while let Some(blk) = stack.pop() {
-        match blk {
-            Block::Para(p) => {
-                if p.mark.ins.is_some() || p.mark.del.is_some() || p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some()) {
-                    return true;
-                }
-            }
-            Block::Table(t) => {
-                for cell in t.rows.iter().flat_map(|r| r.cells.iter()) {
-                    stack.extend(cell.blocks.iter().map(|x| &**x));
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Clears text insertion/deletion revision indices from every paragraph in `b` (including nested
-/// tables iteratively to full depth).
-fn strip_block_text_revisions(b: &mut Block) {
-    let mut stack = vec![b];
-    while let Some(blk) = stack.pop() {
-        match blk {
-            Block::Para(p) => strip_para_text_revisions(p),
-            Block::Table(t) => {
-                for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
-                    stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
-                }
-            }
-        }
-    }
-}
-
-/// Returns `b` with any `ins`/`del` revision indices cleared, avoiding a deep clone when none exist.
-fn strip_arc_block_text_revisions(b: &Arc<Block>) -> Arc<Block> {
-    if !block_has_text_revisions(b) {
-        return b.clone();
-    }
-    let mut blk = (**b).clone();
-    strip_block_text_revisions(&mut blk);
-    Arc::new(blk)
-}
-
 /// Clears all tracked revision metadata (text and formatting) from `p` while preserving its
 /// current visible formatting, normalizing runs if any revision metadata was cleared.
 fn strip_para_revisions(p: &mut Paragraph) {
@@ -1008,7 +944,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 } else if let Some(x) = b {
                     out.push(strip_arc_block_revisions(x));
                 } else if let Some(x) = a {
-                    out.push(strip_arc_block_text_revisions(x));
+                    out.push(x.clone());
                 }
                 i += 1;
                 j += 1;
@@ -1920,13 +1856,13 @@ fn diff_matched_table(
             }
             out.push(blk);
         } else if let Some(x) = a {
-            out.push(strip_arc_block_text_revisions(x));
+            out.push(x.clone());
         }
     } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx) {
         out.push(Arc::new(Block::Table(diff_table(doc, ta, tb, ctx, depth))));
     } else {
         if let Some(x) = a {
-            out.push(strip_arc_block_text_revisions(x));
+            out.push(x.clone());
         } else if let Some(x) = b {
             out.push(strip_arc_block_revisions(x));
         }
