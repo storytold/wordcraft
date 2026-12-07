@@ -2357,6 +2357,51 @@ fn paste_merge_keeps_emphasis_only_in_scripts_the_source_shows() {
 }
 
 #[test]
+fn paste_merge_keeps_emphasis_on_stored_field_results() {
+    use wordcraft_doc::{InlineObject, Path, para::OBJ};
+
+    for (label, field, source_text, props, expected) in [
+        ("DATE", true, "", json!({"bold": true, "italic": true}), (true, true)),
+        ("complex DATE", true, "", json!({"cs": true, "bold": true, "boldCs": false, "italic": false, "italicCs": true}), (false, true)),
+        ("ordinary text", false, "Visible word", json!({"bold": true, "italic": true}), (true, true)),
+        ("whitespace", false, "  ", json!({"bold": true, "italic": true}), (false, false)),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("Source {source_text}\nTarget Z")));
+        let start = "Source ".len();
+        if field {
+            s.set_selection(crate::Selection::caret(Pos::body(0, start)));
+            run(&mut s, "insert.field", json!({"instr": r#"DATE \@ "yyyy-MM-dd""#, "result": "2000-01-02"}));
+        }
+        let copied = if field { OBJ.to_string() } else { source_text.into() };
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, start + copied.len())});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": props}));
+        run(&mut s, "select.range", selection);
+        let source = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        let source_field = source.objects.first().cloned();
+        if field {
+            let Some(InlineObject::Field { result, .. }) = &source_field else { panic!("the native DATE field must exist") };
+            assert!(result.chars().any(wordcraft_layout::para::draws_something), "DATE must have visible text");
+        }
+        let before = s.doc.body.clone();
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        let depth = s.undo_depth();
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        assert_eq!(target.text, format!("Target Z{copied}"));
+        assert_eq!(target.objects.first(), source_field.as_ref(), "{label} must keep the same field");
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
+        assert_eq!((pasted.bold_cs == Some(true), pasted.italic_cs == Some(true)), expected, "{label}");
+        assert_eq!(s.undo_depth(), depth + 1, "{label}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body, before, "{label}");
+    }
+}
+
+#[test]
 fn paste_merge_uses_the_copied_documents_paragraph_style() {
     use wordcraft_doc::styles::{Style, StyleKind};
     use wordcraft_doc::{CharProps, Document, Path};
