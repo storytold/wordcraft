@@ -45,12 +45,28 @@ pub(crate) struct CellDrag {
 /// How far (screen points) the pointer moves before a press on selected cells becomes a drag.
 const CELL_DRAG_START: f32 = 4.0;
 
-/// Whether (`x`, `y`) on `page` is over one of the selected cells, where a cell drag can start.
+/// Whether (`x`, `y`) on `page` is inside one of the selected cells, where a cell drag can start:
+/// the point must be in the cell's own area (not only nearest to it), and not on a text box over it.
 fn over_selected_cells(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32) -> bool {
     let Some(r) = app.session.cell_range() else { return false };
-    let Some(at) = layout.hit(page, x, y, r.story) else { return false };
-    let Some((tp, row, cell)) = at.path.cell() else { return false };
-    tp == r.table && app.session.doc.table(r.story, &tp).is_some_and(|t| r.cells(t).contains(&(row, cell)))
+    if layout.story_at(page, x, y).is_some_and(|st| st != r.story) {
+        return false;
+    }
+    let Some((story, tp, row, cell)) = layout.cell_at(page, x, y) else { return false };
+    story == r.story && tp == r.table && app.session.doc.table(r.story, &tp).is_some_and(|t| r.cells(t).contains(&(row, cell)))
+}
+
+/// The position in the cell whose own area holds (`x`, `y`), where dragged cells can land: `None`
+/// outside a cell, on a text box, or where the nearest text is in another cell.
+fn drop_cell_at(layout: &DocLayout, page: usize, x: f32, y: f32, story: StoryRef) -> Option<Pos> {
+    if layout.story_at(page, x, y).is_some_and(|st| st != story) {
+        return None;
+    }
+    let (cell_story, tp, row, cell) = layout.cell_at(page, x, y)?;
+    if cell_story != story {
+        return None;
+    }
+    layout.hit(page, x, y, story).filter(|p| p.path.cell() == Some((tp.clone(), row, cell)))
 }
 
 /// After a whole-document selection from a press (not a line, so it can't grow): holds the press
@@ -123,6 +139,18 @@ fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)> {
 }
 
 impl<'a> PageTextTool<'a> {
+    /// Whether a single press at (`x`, `y`) on `page` starts a cell drag: on a selected cell, with
+    /// no Shift or Alt, outside the selection bar and the header and footer band, and without the
+    /// Format Painter. The arrow cursor shows exactly where this holds.
+    fn cell_drag_starts(&self, page: usize, x: f32, y: f32, story: StoryRef, shift: bool, alt: bool) -> bool {
+        !shift
+            && !alt
+            && self.hf_zone(page, y).is_none()
+            && self.app.session.painter.is_none()
+            && !(story == StoryRef::Body && self.layout.selection_bar_at(page, x, y).is_some())
+            && over_selected_cells(&*self.app, &self.layout, page, x, y)
+    }
+
     /// The tool for this pass over `app`'s document. The shell facts say whether the I-beam is
     /// drawn (Windows, native: on the web the host OS is the browser's) and which key follows a link.
     // PLAN: the sheet's `pass` and `ctx` parameters are not taken: the page's keys run from `run_page_tool` (S-L240) and the tip goes through `ToolContext::tip`; canvas-w9 drops both from its call.
@@ -242,15 +270,7 @@ impl CanvasTool for PageTextTool<'_> {
             return ended();
         }
         let hf_zone = self.hf_zone(page, y);
-        if !over_text
-            && clicks == 1
-            && !mods.shift
-            && !mods.alt
-            && hf_zone.is_none()
-            && self.app.session.painter.is_none()
-            && !(story == StoryRef::Body && layout.selection_bar_at(page, x, y).is_some())
-            && over_selected_cells(self.app, &layout, page, x, y)
-        {
+        if !over_text && clicks == 1 && self.cell_drag_starts(page, x, y, story, mods.shift, mods.alt) {
             self.app.canvas.cell_drag = Some(CellDrag { press: pointer.pos, page, x, y, story, mods, moved: false, drop: None });
             return ToolAction::Claimed;
         }
@@ -274,9 +294,9 @@ impl CanvasTool for PageTextTool<'_> {
                 d.moved = true;
                 let story = d.story;
                 d.drop = page_of(self.body.pages, p).and_then(|(page, x, y)| {
-                    // Cells land in a table cell only.
-                    let pos = layout.hit(page, x, y, story).filter(|p| p.path.cell().is_some())?;
-                    if let Some(was) = d.drop.as_ref().filter(|w| w.0 == pos) {
+                    // Cells land only in the table cell under the pointer.
+                    let pos = drop_cell_at(&layout, page, x, y, story)?;
+                    if let Some(was) = d.drop.as_ref().filter(|w| w.0 == pos && w.1 == page) {
                         return Some(was.clone());
                     }
                     let c = layout.caret_on(&pos, page)?;
@@ -404,7 +424,7 @@ impl CanvasTool for PageTextTool<'_> {
             return Cursor::System(CursorIcon::PointingHand);
         }
         // Over selected cells the arrow shows: they can be dragged from there.
-        if !pointer.mods.shift && over_selected_cells(&*self.app, &self.layout, page, x, y) {
+        if self.cell_drag_starts(page, x, y, self.app.session.sel.focus.story, pointer.mods.shift, pointer.mods.alt) {
             return Cursor::System(CursorIcon::Default);
         }
         text()
