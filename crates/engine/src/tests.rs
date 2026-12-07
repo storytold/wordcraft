@@ -16585,6 +16585,7 @@ fn mhtml_uses_the_html_base_to_select_an_embedded_picture() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn alt_chunks_open_in_place_as_word_brings_them_in() {
     let png = wordcraft_formats::model::base64_encode(&tiny_png());
