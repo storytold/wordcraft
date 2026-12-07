@@ -21,9 +21,6 @@ use crate::table_resize::ruler_params;
 /// drag at a time, so a single id keeps its steps in one undo step.
 const GAP_GESTURE: GestureId = GestureId::new(u64::MAX);
 
-/// The snap step of indents, points: 1/16 inch.
-const INDENT_SNAP: f32 = 4.5;
-
 /// The narrowest text column an indent drag leaves, points.
 const MIN_INDENT_ROOM: f32 = 18.0;
 
@@ -242,21 +239,21 @@ fn settle(app: &mut WordApp, undo: bool) {
     }
 }
 
-/// `para.indents` params for the indents `v` moved from `shown`, snapped to 1/16 inch; the left indent stays within
-/// the column and leaves room for text.
+/// `para.indents` params for the indents `v` moved from `shown`, as the ruler snapped them (in the document's unit, Alt
+/// free): snapping them again here to another grid made the stored value differ from the ruler's, which ends the drag as
+/// changed by the host. The left indent stays within the column and leaves room for text.
 fn indent_params(shown: &RulerValues, v: &RulerValues, col_x: f32, w: f32) -> Option<Value> {
     let moved = |a: f32, b: f32| (a - b).abs() > 1e-3;
-    let snap = |x: f32| (x / INDENT_SNAP).round() * INDENT_SNAP;
     let mut p = Map::new();
     if moved(shown.left_indent, v.left_indent) {
         let most = (w - MIN_INDENT_ROOM).max(-col_x);
-        p.insert("left".into(), Value::from(snap(v.left_indent.min(most).max(-col_x))));
+        p.insert("left".into(), Value::from(v.left_indent.min(most).max(-col_x)));
     }
     if moved(shown.first_line_indent, v.first_line_indent) {
-        p.insert("firstLine".into(), Value::from(snap(v.first_line_indent)));
+        p.insert("firstLine".into(), Value::from(v.first_line_indent));
     }
     if moved(shown.right_indent, v.right_indent) {
-        p.insert("right".into(), Value::from(snap(v.right_indent)));
+        p.insert("right".into(), Value::from(v.right_indent));
     }
     (!p.is_empty()).then_some(Value::Object(p))
 }
