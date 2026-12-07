@@ -254,11 +254,18 @@ impl WordApp {
 
     /// Quit the app (the app menu's Quit): ask about every document with unsaved work, each in
     /// its window, as [`WordApp::close_requested`] does. True when the app may quit now; the
-    /// host closes it once `quit_requested` is set.
+    /// host closes it once `quit_requested` is set. The text typed in a focused field commits
+    /// only on that close, so a quit that found nothing unsaved checks once more there and asks
+    /// then if the text left something unsaved: a true answer can still turn into a prompt.
     pub fn quit(&mut self) -> bool {
+        // A quit already pending: leave `quit_recheck` for the host's close, which a second quit must not use up.
+        if self.quit_requested && !self.printing.busy() {
+            return true;
+        }
         let go = self.close_requested();
         if go {
             self.quit_requested = true;
+            self.quit_recheck = true;
         }
         go
     }
@@ -543,14 +550,17 @@ impl WordApp {
         }
     }
 
-    /// Where a window opening now cascades from: the outer rect of the window focused before it
-    /// that has reported one, moved one step. `None` where no window reports its place (the web,
-    /// an embedded shell); the overlay places the window then.
+    /// Cascade from the last window with reported outer bounds and a usable client size.
+    /// The outer rect anchors the cascade and the builder sizes the client area.
     fn cascade_from(&self, ui: &egui::Ui, new: WindowId, step: f32) -> Option<egui::Rect> {
         let host = WindowHost::of(ui.ctx());
-        let previous =
-            self.windows.list.recent().filter(|&id| id != new).find_map(|id| host.facts(self.windows.viewport_of(ui.ctx(), id)?)?.outer)?;
-        Some(DocumentWindow::cascaded(ui, previous, previous.size(), step))
+        let (outer, inner_size) = self.windows.list.recent().filter(|&id| id != new).find_map(|id| {
+            let facts = host.facts(self.windows.viewport_of(ui.ctx(), id)?)?;
+            let outer = facts.outer.filter(|rect| rect.is_finite() && rect.is_positive())?;
+            let inner_size = facts.inner.size();
+            (facts.inner.is_positive() && inner_size.is_finite()).then_some((outer, inner_size))
+        })?;
+        Some(DocumentWindow::cascaded(ui, outer, inner_size, step))
     }
 
     /// Draw every window (see the module documentation): the root entry in the root viewport,
@@ -668,6 +678,18 @@ impl WordApp {
             return;
         }
         let ctx = ui.ctx().clone();
+        // A press or a key in this window makes it the active one, as gaining focus does: a desktop that keeps focus
+        // on this window when another opens (GNOME on Wayland) sends it no focus change when it is used again, and the
+        // commands it fires would run in the other window (#9128).
+        let used = ui.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::Key { pressed: true, .. }))
+        });
+        if self.windows.native
+            && used
+            && let Some(id) = self.windows.id_of(key)
+        {
+            self.windows.list.focus(id);
+        }
         let queued = self.windows.get_mut(key).map(|w| std::mem::take(&mut w.requests)).unwrap_or_default();
         for req in queued {
             self.handle_request(&req);
