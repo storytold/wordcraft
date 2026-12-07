@@ -69,7 +69,7 @@ fn resolve_para(
         let sectioned = story == StoryRef::Body
             && path.0.len() == 1
             && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
-            && crate::cmd::has_next_block(s, story, path);
+            && crate::cmd::can_remove_before_next(s, story, path);
         if sectioned {
             if crate::cmd::has_next_para(s, story, path) {
                 s.doc.remove_section_break(path.last());
