@@ -217,8 +217,9 @@ test source in File › Options › Language and on the bar's Install.
 
 ## Fields Word acts on
 
-An agent can be steered by text in the document it was asked to edit, so from MCP and from the
-control channel WordCraft refuses to put into a document the field types Microsoft Word acts on
+An agent can be steered by text in the document it was asked to edit, so from MCP (in a headless
+session and in the open window, whose agent link is a control channel) and from the control
+channel WordCraft refuses to put into a document the field types Microsoft Word acts on
 when it opens a document or updates its fields: `DDE` and `DDEAUTO` (Word offers to start another
 program) and `INCLUDETEXT`, `INCLUDEPICTURE`, `LINK`, `IMPORT`, `INCLUDE`, `DATABASE` and `RD`
 (Word fetches the target, over the network for a `\\server\share` path), also nested in another
