@@ -273,7 +273,10 @@ enum VisualParagraph {
 
 fn visual_heading_paragraph(doc: &Document, paragraph: &Paragraph) -> Option<VisualParagraph> {
     let para = doc.styles.resolve_para(&paragraph.props);
-    if matches!(paragraph.props.style.as_deref(), Some("Title" | "Subtitle"))
+    let title_style = paragraph.props.style.as_deref().is_some_and(|id| {
+        matches!(id, "Title" | "Subtitle") || doc.styles.chain(id).iter().any(|style| matches!(style.id.as_str(), "Title" | "Subtitle"))
+    });
+    if title_style
         || para.outline_level.is_some()
         || para.numbering.is_some_and(|list| list.num != 0)
         || paragraph.props.list_item.is_some()
@@ -500,6 +503,45 @@ mod tests {
             front.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some(title_style.into());
             style_heading_labels(&mut front, &[0], 20.0);
             assert!(visual_heading_paths(front).is_empty(), "{title_style}");
+        }
+    }
+
+    #[test]
+    fn accessibility_excludes_titles_through_the_paragraph_style_chain() {
+        use std::sync::Arc;
+        use wordcraft_doc::styles::Style;
+        use wordcraft_doc::{Path, StoryRef};
+
+        let mut doc = heading_fixture(&["Week one overview", "Reading list"]);
+        style_heading_labels(&mut doc, &[0, 2], 20.0);
+        Arc::make_mut(&mut doc.styles).styles.extend(
+            [
+                ("CustomTitle", "Title"),
+                ("SubtitleIntermediate", "Subtitle"),
+                ("SubtitleLeaf", "SubtitleIntermediate"),
+                ("OrdinaryCustom", "Normal"),
+                ("RealOutlineCustom", "Heading1"),
+                ("MissingParent", "NoSuchStyle"),
+                ("LoopA", "LoopB"),
+                ("LoopB", "LoopA"),
+            ]
+            .map(|(id, base)| Style { id: id.into(), name: id.into(), based_on: Some(base.into()), ..Default::default() }),
+        );
+        for (id, reports) in [
+            ("CustomTitle", false),
+            ("SubtitleLeaf", false),
+            ("OrdinaryCustom", true),
+            ("RealOutlineCustom", false),
+            ("MissingParent", true),
+            ("LoopA", true),
+        ] {
+            let mut variant = doc.clone();
+            let left = variant.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            left.props.style = Some(id.into());
+            let right = variant.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+            right.props.style = Some(id.into());
+            let expected = if reports { vec![json!([0]), json!([2])] } else { Vec::new() };
+            assert_eq!(visual_heading_paths(variant), expected, "{id}");
         }
     }
 
