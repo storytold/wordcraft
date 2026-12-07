@@ -371,6 +371,46 @@ pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, Cmd
     Ok(fragment)
 }
 
+/// Several lines of text (or several plain paragraphs) pasted in a table cell go one line per
+/// cell down the column: returned as a one-column table, to be laid over the cells from the
+/// caret's cell (or the selected cells' top-left), adding the rows it needs. `None` when the caret
+/// is not in a table cell, the copy is one line, or it holds more than plain paragraphs
+/// (pictures, tables, section breaks). Keep Text Only still pastes it all into the one cell.
+pub fn lines_as_cells(s: &Session, pasted: &Pasted) -> Option<Fragment> {
+    s.sel.focus.path.cell()?;
+    if !s.sel.is_collapsed() && s.cell_range().is_none() {
+        return None;
+    }
+    let mut paras: Vec<Paragraph> = match pasted {
+        Pasted::Text(t) => t.split('\n').map(|l| Paragraph::with_text(l.trim_end_matches('\r'), CharProps::default())).collect(),
+        Pasted::Fragment(f) => {
+            if !f.media.is_empty() || !f.parts.is_empty() {
+                return None;
+            }
+            let mut v = Vec::with_capacity(f.blocks.len());
+            for b in &f.blocks {
+                match b {
+                    Block::Para(p) if p.objects.is_empty() && p.section.is_none() => v.push(p.clone()),
+                    _ => return None,
+                }
+            }
+            v
+        }
+    };
+    // A copy that ends with a line break: the empty line after it is not a row.
+    while paras.len() > 1 && paras.last().is_some_and(|p| p.plain_text().is_empty()) {
+        paras.pop();
+    }
+    if paras.len() < 2 || paras.len() > wordcraft_doc::table::MAX_ROWS {
+        return None;
+    }
+    let mut t = wordcraft_doc::Table::new(paras.len(), 1, 100.0);
+    for (row, p) in t.rows.iter_mut().zip(paras) {
+        row.cells[0].blocks = vec![Arc::new(Block::Para(p))];
+    }
+    Some(Fragment::new(vec![Block::Table(t)], Default::default(), Default::default()))
+}
+
 /// Paste plain text the way Keep Text Only does, which is what Word does with text that carries
 /// no formatting: the text takes the formatting before the caret, and each line after the first
 /// starts a paragraph formatted like the one the text lands in (direction, style, alignment,

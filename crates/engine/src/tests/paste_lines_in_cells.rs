@@ -1,0 +1,81 @@
+//! Several lines of text pasted in a table cell go one line per cell down the column, adding the
+//! rows they need (#6397).
+
+use std::sync::Arc;
+
+use serde_json::json;
+use wordcraft_doc::{Block, Cell, Document, Paragraph, Path, Pos, StoryRef, Table, para_block};
+
+use crate::cmd::table::cell_text;
+use crate::{Selection, Session};
+
+fn dest(rows: usize, cols: usize, row: usize, col: usize) -> Session {
+    let mut t = Table::new(rows, cols, 200.0);
+    for (r, rw) in t.rows.iter_mut().enumerate() {
+        for (c, cell) in rw.cells.iter_mut().enumerate() {
+            cell.blocks = Cell::with_text(&format!("d{}{}", r + 1, c + 1)).blocks;
+        }
+    }
+    let mut d = Document::new();
+    d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+    let mut s = Session::new(d);
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, row as u32, col as u32, 0]), 0));
+    s
+}
+
+fn grid(s: &Session) -> Vec<Vec<String>> {
+    let t = s.doc.body[0].as_table().unwrap();
+    t.rows.iter().map(|r| r.cells.iter().map(cell_text).collect()).collect()
+}
+
+#[test]
+fn lines_fill_cells_down_and_add_rows() {
+    let mut s = dest(3, 2, 1, 1);
+    s.run("edit.paste", &json!({"text": "one\r\ntwo\r\nthree\r\n", "privateClipboard": false})).unwrap();
+    assert_eq!(grid(&s), vec![vec!["d11", "d12"], vec!["d21", "one"], vec!["d31", "two"], vec!["", "three"]]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(grid(&s).len(), 3);
+}
+
+#[test]
+fn lines_in_the_first_column_of_a_one_column_table_overwrite_and_do_not_insert_rows() {
+    let mut s = dest(2, 1, 0, 0);
+    s.run("edit.paste", &json!({"text": "a\nb\nc", "privateClipboard": false})).unwrap();
+    assert_eq!(grid(&s), vec![vec!["a"], vec!["b"], vec!["c"]]);
+}
+
+#[test]
+fn lines_over_selected_cells_fill_from_their_top_left() {
+    let mut s = dest(3, 2, 1, 1);
+    crate::cmd::table::extend_selection(&mut s, Pos::new(StoryRef::Body, Path(vec![0, 2, 1, 0]), 0));
+    assert!(s.cell_range().is_some());
+    s.run("edit.paste", &json!({"text": "x\ny", "privateClipboard": false})).unwrap();
+    assert_eq!(grid(&s), vec![vec!["d11", "d12"], vec!["d21", "x"], vec!["d31", "y"]]);
+}
+
+#[test]
+fn one_line_stays_in_the_cell() {
+    let mut s = dest(3, 2, 0, 0);
+    s.run("edit.paste", &json!({"text": "x\n", "privateClipboard": false})).unwrap();
+    let g = grid(&s);
+    assert_eq!(g.len(), 3);
+    assert!(g[0][0].contains('x') && g[1][0] == "d21");
+}
+
+#[test]
+fn keep_text_only_puts_all_lines_in_one_cell() {
+    let mut s = dest(3, 2, 0, 0);
+    s.run("edit.pasteText", &json!({"text": "a\nb"})).unwrap();
+    let g = grid(&s);
+    assert_eq!(g.len(), 3);
+    assert_eq!(g[1][0], "d21");
+}
+
+#[test]
+fn lines_outside_a_table_stay_paragraphs() {
+    let mut s = dest(1, 1, 0, 0);
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![1]), 0));
+    s.run("edit.paste", &json!({"text": "a\nb", "privateClipboard": false})).unwrap();
+    assert_eq!(grid(&s).len(), 1);
+    assert!(s.doc.body.len() > 2);
+}
