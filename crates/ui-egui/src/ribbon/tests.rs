@@ -1868,6 +1868,57 @@ fn picture_ribbon_shows_drawn_size_and_locks_its_proportions() {
 }
 
 #[test]
+fn chart_and_smart_art_ribbons_show_drawn_size_and_commit_one_side() {
+    use wordcraft_doc::para::Wrap;
+
+    for (command, tab, kind) in
+        [("insert.chart", "Chart Design", json!({"type": "column"})), ("insert.smartArt", "SmartArt Design", json!({"layout": "cycle"}))]
+    {
+        let mut doc = wordcraft_doc::Document::from_text("Anchor");
+        doc.last_section.page_w = 600.0;
+        doc.last_section.page_h = 800.0;
+        let mut app = WordApp::new(Session::new(doc), crate::Services::default());
+        app.run("file.options", json!({"units": "points"})).unwrap();
+        let mut params = kind;
+        params["width"] = json!(100.0);
+        params["height"] = json!(50.0);
+        app.run(command, params).unwrap();
+
+        let mut h = tab_harness(app, tab);
+        let fixed = ((100.0, 50.0), [None; 2]);
+        assert_eq!(ribbon_drawing_state(&mut h), fixed, "{tab} fixed drawing");
+        assert_ribbon_drawing_size(&h, fixed.0);
+
+        // Set the shares directly on the selected graphic; the Design ribbon has no control for assigning shares.
+        let session = &mut h.state_mut().session;
+        let (at, _) = wordcraft_engine::cmd::objects::selected(session).unwrap();
+        let para = session.doc.para_mut(at.story, &at.path).unwrap();
+        let float = para.objects.first_mut().unwrap().float_mut().unwrap();
+        float.wrap = Wrap::InFrontOfText;
+        float.rel_w = Some(RIBBON_HALF_PAGE);
+        float.rel_h = Some(RIBBON_HALF_PAGE);
+        para.touch();
+        session.touch();
+        crate::test_harness::frames(&mut h, 2);
+        let before = ((300.0, 400.0), [Some(RIBBON_HALF_PAGE); 2]);
+        assert_eq!(object_size(h.state()), Some(fixed.0), "{tab} saved frame");
+        assert_eq!(ribbon_drawing_state(&mut h), before, "{tab} share-sized drawing");
+        assert_ribbon_drawing_size(&h, before.0);
+
+        let undo = h.state().session.undo_depth();
+        type_ribbon_width(&mut h);
+        let after = ((150.0, 400.0), [None, Some(RIBBON_HALF_PAGE)]);
+        assert_eq!(ribbon_drawing_state(&mut h), after, "{tab} edited drawing");
+        assert_ribbon_drawing_size(&h, after.0);
+        assert_eq!(h.state().session.undo_depth(), undo + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(ribbon_drawing_state(&mut h), before, "{tab} Undo");
+        assert_ribbon_drawing_size(&h, before.0);
+    }
+}
+
+#[test]
 fn picture_and_shape_size_fields_show_unit_hints() {
     use egui::accesskit::Role;
 
