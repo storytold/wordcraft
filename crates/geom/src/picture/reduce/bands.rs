@@ -208,7 +208,10 @@ pub(super) fn png(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Res
     let held = BoxAccumulator::bytes((h.width, h.height), stored_target).unwrap_or(u64::MAX);
     let band = row.saturating_mul(u64::from(group));
     let converted = conversion_bytes(u64::from(h.width) * u64::from(group), h.layout, h.sample);
-    charge(held.saturating_add(band).saturating_add(converted).saturating_add(turn_bytes(stored_target, o)), l, "reducing the PNG")?;
+    // The expanded row bounds the stored one the reader works on.
+    let reader = png_reader_bytes(row);
+    let all = held.saturating_add(band).saturating_add(converted).saturating_add(turn_bytes(stored_target, o)).saturating_add(reader);
+    charge(all, l, "reducing the PNG")?;
     let mut acc = BoxAccumulator::new((h.width, h.height), stored_target, h.layout)?;
     let row = usize::try_from(row).map_err(|_| CodecError::LimitExceeded("PNG row too wide".into()))?.max(1);
     let mut rows = |y0: u32, data: &[u8]| -> Result<(), CodecError> {
@@ -226,6 +229,15 @@ pub(super) fn png(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Res
     let mut img = upright(img, o, opts)?;
     img.cicp = extras.cicp;
     Ok(Some(img))
+}
+
+/// What the `png` crate's reader keeps beside the group it hands over, for rows of at most `row`
+/// bytes: its buffer of inflated rows not yet unfiltered (shifted back once about four rows or
+/// 128 KiB are done, so up to about twice that), the previous row, a row being grown into, and
+/// the inflater's state.
+fn png_reader_bytes(row: u64) -> u64 {
+    let row = row.saturating_add(1);
+    row.saturating_mul(8).max(256 << 10).saturating_add(row.saturating_mul(2)).saturating_add(40 << 10)
 }
 
 /// Rows of `row_bytes` each that make a group of about [`PNG_GROUP_BYTES`].

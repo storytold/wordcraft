@@ -3,7 +3,7 @@
 //! [`craft_jpeg::decode_reduced`], then averaged to the exact size.
 //!
 //! The header is read here rather than with the JPEG codec's `scan_metadata`, because charging
-//! the decode needs each component's sampling factors and whether the frame is progressive.
+//! the decode needs each component's sampling factors.
 //!
 //! [`check_scan_data`], [`craft_image`] and [`craft_jpeg_error`] stand in for image-codecs' own,
 //! which are private at the craft-libs rev WordCraft builds with; the craft-libs copy of this
@@ -22,7 +22,6 @@ type Frame = (u32, u32, Vec<(u32, u32)>);
 #[derive(Default)]
 struct Header<'a> {
     frame: Option<Frame>,
-    progressive: bool,
     adobe_marker: bool,
     adobe_transform: Option<u8>,
     /// `ICC_PROFILE` chunks by their sequence number, borrowed from the file until they are joined.
@@ -40,7 +39,6 @@ fn header(bytes: &[u8]) -> Header<'_> {
                 // Sampling factors as the decoder clamps them.
                 let sampling = comps.map(|c| (u32::from(c[1] >> 4).clamp(1, 4), u32::from(c[1] & 15).clamp(1, 4))).collect();
                 hd.frame = Some((width, height, sampling));
-                hd.progressive = matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
             }
             0xEE if seg.starts_with(b"Adobe") => {
                 hd.adobe_marker = true;
@@ -156,17 +154,20 @@ pub(super) fn reduced(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) ->
     let Some(shrink) = (1..=craft_jpeg::MAX_SHRINK).rev().find(|&s| fits(s)) else { return Ok(None) };
     // Refused as the whole decoder refuses it: no scan data, or a cut scan too short for its frame.
     check_scan_data(bytes, width, height)?;
-    // craft-jpeg checks its limits as if it decoded the whole picture; what it holds is the
-    // coefficients and the reduced planes, which are charged here against the caller's limit.
-    let mut lim = craft_jpeg::Limits::default();
-    lim.max_pixels = l.max_pixels;
-    lim.max_alloc = source_limits(l).max_alloc;
-    let (rw, rh, estimate) = craft_jpeg::reduced_estimate(bytes, &lim, shrink).map_err(craft_jpeg_error)?;
-    let coefficients = if hd.progressive { 0 } else { coefficient_bytes(width, height, &sampling) };
+    // craft-jpeg checks its limits as if it decoded the whole picture, and allocates every
+    // block's coefficients as it reads the frame. What it holds, the coefficients and the reduced
+    // planes (four bytes a sample, and four a pixel for the output), is charged here against the
+    // caller's limit before it is given the file.
+    let (rw, rh) = (width.div_ceil(1 << shrink), height.div_ceil(1 << shrink));
+    let planes = u64::from(rw) * u64::from(rh) * (sampling.len() as u64 * 4 + 4);
+    let coefficients = coefficient_bytes(width, height, &sampling);
     let layout = if sampling.len() == 4 { ChannelLayout::Cmyk } else { ChannelLayout::Rgb };
     let converted = conversion_bytes(u64::from(rw) * u64::from(rh), layout, SampleType::U8);
     let held = BoxAccumulator::bytes((rw, rh), (tw, th)).unwrap_or(u64::MAX).saturating_add(turn_bytes((tw, th), o));
-    charge((estimate as u64).saturating_add(coefficients).saturating_add(converted).saturating_add(held), l, "reducing the JPEG")?;
+    charge(planes.saturating_add(coefficients).saturating_add(converted).saturating_add(held), l, "reducing the JPEG")?;
+    let mut lim = craft_jpeg::Limits::default();
+    lim.max_pixels = l.max_pixels;
+    lim.max_alloc = source_limits(l).max_alloc;
 
     let d = craft_jpeg::decode_reduced(bytes, &lim, hd.adobe_transform, shrink).map_err(craft_jpeg_error)?;
     let damaged = d.damaged;
