@@ -11326,7 +11326,7 @@ fn an_odf_section_says_whether_its_columns_are_balanced() {
     assert_eq!((nl, nr), (10, 0));
 }
 
-/// Issue #3009: a paragraph that opens with a column or page break moves once, by its break, as Word
+/// Issue #8605: a paragraph that opens with a column or page break moves once, by its break, as Word
 /// lays it out, whatever keeps it carries. Keep with next (or keep lines together) used to move it to
 /// the next column first and the break then moved it again: a column skipped (the FCFCOA kit's
 /// "Relevant legislation" heading on a page of its own), or a blank page. For every fill of the
@@ -11381,6 +11381,42 @@ fn a_paragraph_opening_with_a_break_moves_once_whatever_it_keeps() {
                 assert_eq!((b, h), (before, heading), "{cols} column(s), {filler} filler lines, {keep:?}: moved more than once");
                 assert_eq!(kept, h, "{cols} column(s), {filler} filler lines, {keep:?}: the kept paragraph left the heading");
             }
+        }
+    }
+}
+
+/// Issue #8605: a bookmark before an opening break (a heading in a table of contents) changes
+/// nothing about where the heading's text starts after the break. A heading opening with a page
+/// break starts on the new page below its space before, bookmarked or not, with keep with next or
+/// without; one opening with a column break starts at the top of the next column either way.
+#[test]
+fn a_bookmarked_opening_break_keeps_its_space_before() {
+    let start = |brk: char, cols: u32, before: f32, keep_next: bool, bookmark: bool| {
+        let mut d = Document::from_text(&format!("Before the heading\n{brk}Heading\nAfter the heading"));
+        d.last_section.columns.count = cols;
+        let heading = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        heading.props.space_before = Some(before);
+        heading.props.keep_next = Some(keep_next);
+        if bookmark {
+            d.insert_object(&Pos::body(1, 0), InlineObject::BookmarkStart { name: "_Toc1".into() }, &Default::default()).unwrap();
+        }
+        let l = lay(&d);
+        let c = l.caret(&Pos::body(1, d.para(StoryRef::Body, &Path::top(1)).unwrap().text.len())).unwrap();
+        (c.page, c.x, c.top)
+    };
+    let (page, _, flush) = start(wordcraft_doc::para::PAGE_BREAK, 1, 0.0, false, false);
+    let (_, _, spaced) = start(wordcraft_doc::para::PAGE_BREAK, 1, 24.0, false, false);
+    assert_eq!(page, 1, "the heading's text starts on the new page");
+    assert!((spaced - flush - 24.0).abs() < 0.05, "its space before on the new page: {spaced} vs {}", flush + 24.0);
+    for (brk, cols) in [(wordcraft_doc::para::PAGE_BREAK, 1u32), (wordcraft_doc::para::COLUMN_BREAK, 2)] {
+        for keep_next in [false, true] {
+            let plain = start(brk, cols, 24.0, keep_next, false);
+            let marked = start(brk, cols, 24.0, keep_next, true);
+            assert_eq!(plain.0, marked.0, "{cols} column(s), keep with next {keep_next}: the same page");
+            assert!(
+                (plain.1 - marked.1).abs() < 0.05 && (plain.2 - marked.2).abs() < 0.05,
+                "{cols} column(s), keep with next {keep_next}: the bookmarked heading starts at {marked:?}, the plain one at {plain:?}"
+            );
         }
     }
 }

@@ -416,7 +416,7 @@ impl<'a> Flow<'a> {
     /// the space before applied (`before`, or what is left of it at the top of the next column).
     /// A paragraph that opens with a page or column break is moved by its break, once: kept here
     /// too, it went to the next column and the break then took it one further, skipping a column
-    /// or leaving a blank page (#3009; Word, observed with synthetic documents).
+    /// or leaving a blank page (#8605; Word, observed with synthetic documents).
     fn keep_together(&self, ctx: &mut Ctx, pb: &mut PageBuilder, rooms: Rooms, before: f32) -> f32 {
         let rp = &self.pl.rp;
         // A terminal page-break mark stays with the break and draws no bottom border there.
@@ -564,7 +564,7 @@ impl<'a> Flow<'a> {
     /// page even when it doesn't fit (it only ends the page, and moving it would leave a blank
     /// page behind it, as in Word), and so does an empty paragraph closing a section before a new
     /// page (measured in Word: it stays on a full page instead of starting one of its own).
-    /// Markers such as a bookmark may stand next to the break (#3009).
+    /// Markers such as a bookmark may stand next to the break (#8605).
     /// Measured in Word: a paragraph of only a page break is an ordinary line, and when its mark's
     /// text doesn't fit it goes to the next page, blank page and all.
     fn stays_at_bottom(&self, pb: &PageBuilder, li: usize) -> bool {
@@ -725,11 +725,8 @@ impl<'a> Flow<'a> {
     fn after_lines(&mut self, ctx: &mut Ctx, pb: &mut PageBuilder, forced: Option<LineEnd>, mark_with_break: bool) {
         let (block, body_top) = (self.block, self.body_top);
         // A paragraph that starts with a page break starts on the new page, its space before
-        // there (Word).
-        let starts_with_break = self.l0 == 1
-            && self.pl.lines.first().is_some_and(|l| {
-                self.p.text.get(l.start..l.stop).is_some_and(|t| !t.is_empty() && t.chars().all(|c| c == wordcraft_doc::para::PAGE_BREAK))
-            });
+        // there (Word), also with a bookmark or other marker beside the break (#8605).
+        let starts_with_break = self.l0 == 1 && self.pl.opens_with_break();
         match forced {
             Some(LineEnd::PageBreak) if mark_with_break => {
                 pb.new_page(block, body_top);
@@ -1193,7 +1190,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                 }
             };
             // One that opens with a page or column break needs no room here: its break line stays
-            // at the bottom of the column and the rest goes on past the break (#3009).
+            // at the bottom of the column and the rest goes on past the break (#8605).
             if pl.opens_with_break() && !matches!(ctx.opts.view, ViewMode::Web | ViewMode::Draft | ViewMode::Outline) {
                 return 0.0;
             }
