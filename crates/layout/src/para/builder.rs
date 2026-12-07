@@ -6,7 +6,7 @@ use super::chars::{
 use super::grid::east_asian;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, ParaEnv, RubyLayout, StyleRun, SymbolRun};
 use super::{Arc, Document, FaceRef, NumeralMode, OBJ, ResolvedChar, RubyAlign, SOFT_HYPHEN};
-use crate::substituted::{MetricNoticeIndex, MetricNotices, metric_notices_at};
+use crate::substituted::{FontNoticeIndex, FontNotices, MetricNotices, font_notices_at};
 use wordcraft_fonts::{ShapeContext, word};
 
 pub(super) struct Builder<'a> {
@@ -23,7 +23,7 @@ pub(super) struct Builder<'a> {
     /// Fonts asked for that aren't installed, and the faces drawn instead (see
     /// `ParaLayout::substituted`).
     pub(super) substituted: Vec<(String, FaceRef)>,
-    pub(super) metric_notices: MetricNoticeIndex,
+    pub(super) font_notices: FontNoticeIndex,
 }
 
 /// The fonts a run asks for that aren't installed (see [`Builder::note_missing_fonts`]).
@@ -305,12 +305,12 @@ impl<'a> Builder<'a> {
         i
     }
 
-    pub(super) fn merge_metric_notices(&mut self, indexes: impl Iterator<Item = u32>) -> u32 {
-        let mut notices = MetricNotices::default();
-        for index in indexes {
-            notices.merge(metric_notices_at(&self.metric_notices.sets, index));
+    pub(super) fn merge_font_notices(&mut self, indexes: impl Iterator<Item = u32>) -> u32 {
+        let mut notices = FontNotices::default();
+        for index in indexes.filter(|&index| index != 0) {
+            notices.merge(font_notices_at(&self.font_notices.sets, index));
         }
-        self.metric_notices.insert(notices)
+        self.font_notices.insert(notices)
     }
 
     /// Record that text asking for `font` (not installed) was drawn in `drawn`, once per pair;
@@ -622,11 +622,15 @@ impl<'a> Builder<'a> {
                 // Clusters index the document text, never the displayed text.
                 let (cs, ce) = if substituted { remap_range(&map_starts, &orig_of, sub.len(), gs, ge) } else { (gs, ge) };
                 let source = sub.get(cs..ce).unwrap_or("");
-                let metric_notice = metric.as_ref().map_or(0, |metric| self.metric_notices.insert(metric.notices(source, key.complex, in_ea_font)));
                 let substituted_mask = self.note_missing_fonts(source, key, (primary, primary_cs, primary_ea), &missing);
+                let font_notice = if substituted_mask == 0 && metric.is_none() {
+                    0
+                } else {
+                    let metric = metric.as_ref().map(|run| run.notices(source, key.complex, in_ea_font)).unwrap_or_default();
+                    self.font_notices.insert(FontNotices { metric, substituted_mask })
+                };
                 self.clusters.push(Cluster {
-                    metric_notice,
-                    substituted_mask,
+                    font_notice,
                     start: base + a + cs,
                     end: base + a + ce,
                     adv,
@@ -719,8 +723,7 @@ impl<'a> Builder<'a> {
                 obj_d: 0.0,
                 dot: false,
                 kern: 0.0,
-                metric_notice: 0,
-                substituted_mask: 0,
+                font_notice: 0,
             });
             return;
         };
@@ -754,11 +757,9 @@ impl<'a> Builder<'a> {
         let style = first.style;
         let g1 = added.last().map(|c| c.g1).unwrap_or(g0);
         self.shown.push((self.clusters.len(), text.to_string(), ranges));
-        let metric_notice = self.merge_metric_notices(added.iter().map(|cluster| cluster.metric_notice));
-        let substituted_mask = added.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
+        let font_notice = self.merge_font_notices(added.iter().map(|cluster| cluster.font_notice));
         self.clusters.push(Cluster {
-            metric_notice,
-            substituted_mask,
+            font_notice,
             start,
             end,
             adv: x,
@@ -817,15 +818,13 @@ impl<'a> Builder<'a> {
             Some(c) => c.style,
             None => self.style(rc, None, false),
         };
-        let metric_notice = self.merge_metric_notices(added.iter().map(|cluster| cluster.metric_notice));
-        let substituted_mask = added.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
+        let font_notice = self.merge_font_notices(added.iter().map(|cluster| cluster.font_notice));
         let k = self.clusters.len();
         if !text.is_empty() {
             self.shown.push((k, text, ranges));
         }
         self.clusters.push(Cluster {
-            metric_notice,
-            substituted_mask,
+            font_notice,
             start,
             end,
             adv,
@@ -988,12 +987,10 @@ impl Builder<'_> {
         // The base text centres (or aligns) under a wider ruby.
         let shift = lead(w - base_w);
         let ascent = cl.iter().filter_map(|c| self.styles.get(c.style as usize)).map(|s| s.ascent).fold(0.0f32, f32::max);
-        let base_notice = self.clusters.get(ci)?.metric_notice;
-        let metric_notice = self.merge_metric_notices(std::iter::once(base_notice).chain(cl.iter().map(|cluster| cluster.metric_notice)));
-        let ruby_mask = cl.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
+        let base_notice = self.clusters.get(ci)?.font_notice;
+        let notice = self.merge_font_notices(std::iter::once(base_notice).chain(cl.iter().map(|cluster| cluster.font_notice)));
         let c = self.clusters.get_mut(ci)?;
-        c.metric_notice = metric_notice;
-        c.substituted_mask |= ruby_mask;
+        c.font_notice = notice;
         for g in self.glyphs.get_mut(c.g0 as usize..c.g1 as usize).into_iter().flatten() {
             g.dx += shift;
         }

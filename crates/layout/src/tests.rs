@@ -1003,22 +1003,7 @@ fn a_megabyte_long_word_lays_out_quickly() {
 
 /// A cluster with the given advance and kind, for the tests that measure a word by hand.
 fn word_cluster(kind: para::ClKind, adv: f32, break_after: bool) -> para::Cluster {
-    para::Cluster {
-        start: 0,
-        end: 1,
-        adv,
-        kind,
-        style: 0,
-        g0: 0,
-        g1: 1,
-        break_after,
-        obj_h: 0.0,
-        obj_d: 0.0,
-        dot: false,
-        kern: 0.0,
-        metric_notice: 0,
-        substituted_mask: 0,
-    }
+    para::Cluster { start: 0, end: 1, adv, kind, style: 0, g0: 0, g1: 1, break_after, obj_h: 0.0, obj_d: 0.0, dot: false, kern: 0.0, font_notice: 0 }
 }
 
 /// A word that a negative advance makes narrower still fits beside a float: the width of a word
@@ -19819,6 +19804,7 @@ fn substituted_fonts_read_the_lines_of_each_shared_paragraph_piece() {
     let mut p = Paragraph::with_text(&lead, CharProps { font: Some("Source Sans 3".into()), ..Default::default() });
     p.insert_text(p.len(), "Missing font only on page two", &CharProps { font: Some("No Such Substituted Font".into()), ..Default::default() })
         .unwrap();
+    p.insert_text(p.len(), " 日", &CharProps { font: Some("Source Sans 3".into()), font_ea: Some("Cambria".into()), ..Default::default() }).unwrap();
     p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(17.0));
     let mut d = Document::new();
     d.last_section.page_h = 240.0;
@@ -19828,11 +19814,16 @@ fn substituted_fonts_read_the_lines_of_each_shared_paragraph_piece() {
     let lay = lay(&d);
     assert_eq!(lay.pages.len(), 2);
     assert!(DocLayout::substituted_fonts_on(&lay.pages[..1]).is_empty());
+    assert!(DocLayout::metric_font_notices_on(&lay.pages[..1]).is_empty());
     assert_eq!(
         DocLayout::substituted_fonts_on(&lay.pages[1..]).iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(),
-        vec!["No Such Substituted Font"]
+        vec!["No Such Substituted Font", "Cambria"]
     );
-    assert_eq!(DocLayout::substituted_fonts_on(&lay.pages).iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), vec!["No Such Substituted Font"]);
+    assert_eq!(lay.substituted_fonts().iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), vec!["No Such Substituted Font", "Cambria"]);
+    for pages in [&lay.pages[1..], &lay.pages[..]] {
+        let metric = DocLayout::metric_font_notices_on(pages);
+        assert_eq!(metric.iter().map(|(core, _)| *core).collect::<Vec<_>>(), vec!["Cambria"]);
+    }
 }
 
 fn boundary_header_para() -> Paragraph {
