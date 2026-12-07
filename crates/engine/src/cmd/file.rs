@@ -789,6 +789,25 @@ fn field_json(instr: &str, result: &str) -> Value {
     json!({"code": instr.trim(), "result": result, "perPage": per_page})
 }
 
+/// Add the effective language over nonempty stored text ranges, including unformatted runs.
+fn inspect_languages(doc: &wordcraft_doc::Document, p: &wordcraft_doc::Paragraph, block: &mut Value) {
+    let mut ranges = p.run_ranges().filter(|(range, _)| !range.is_empty());
+    let languages: Vec<_> = ranges
+        .by_ref()
+        .take(50)
+        .filter_map(|(range, props)| {
+            let lang = doc.styles.resolve_char(p.props.style.as_deref(), props).lang?;
+            Some(json!({"start": range.start, "end": range.end, "lang": lang}))
+        })
+        .collect();
+    if !languages.is_empty() {
+        block["languageRuns"] = Value::Array(languages);
+    }
+    if ranges.next().is_some() {
+        block["languageRunsTruncated"] = json!(true);
+    }
+}
+
 /// Structure for agents: blocks with text and formatting summary, selection, stats.
 fn inspect(s: &mut Session, v: &Value) -> CmdResult {
     let with_text = p::bool(v, "text").unwrap_or(true);
@@ -822,6 +841,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
                 if p.section.is_some() {
                     o["sectionBreak"] = json!(true);
                 }
+                inspect_languages(&s.doc, p, &mut o);
                 blocks.push(o);
             }
             Block::Table(t) => {
@@ -866,6 +886,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         "sections": s.doc.sections().iter().map(|(end, sp)| json!({"endBlock": end, "props": sp})).collect::<Vec<_>>(),
         "comments": s.doc.comments.len(),
         "trackChanges": s.doc.settings.track_changes,
+        "defaultLanguage": super::doc_lang(&s.doc),
         "properties": s.doc.core,
         "canUndo": s.can_undo(),
         "canRedo": s.can_redo(),
