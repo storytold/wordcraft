@@ -183,7 +183,7 @@ fn from_doc_rect(page: &PlacedPage, view: &CanvasView, r: DocRect) -> Rect {
 fn source_texture(app: &WordApp, ctx: &egui::Context, media: &str) -> Option<TextureId> {
     let bytes = app.session.doc.media.get(media)?;
     Some(TextureCache::texture(ctx, (media.to_owned(), bytes.len()), || {
-        let Ok(img) = wordcraft_geom::picture::decode(bytes, wordcraft_geom::MAX_DECODED_BYTES) else {
+        let Ok(img) = wordcraft_geom::picture::decode(bytes, wordcraft_geom::decode_budget()) else {
             return egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT);
         };
         let img = if img.width().max(img.height()) > SOURCE_MAX_PX { img.thumbnail(SOURCE_MAX_PX, SOURCE_MAX_PX) } else { img };

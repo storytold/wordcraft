@@ -36,6 +36,7 @@ use serde_json::Value;
 
 pub use io::Password;
 pub use locale::{set_bookmark_error, set_reference_error, system_locale};
+pub use prefs::{MIB, picture_memory_mib};
 pub use ribbon::RibbonLayout;
 pub use session::{
     CellRange, ColumnBlock, DocInfo, DocState, EditSnapshot, FindState, MathEdit, Prefs, Selection, Session, StylesPaneDock, UNDO_LIST_MAX,

@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("file.options", "Options", "File", options)
             .params(
-                r#"{"pane"?: "general|display|proofing|save|language|accessibility|advanced|agents", "author"?: string, "initials"?: string, "units"?: "inches|centimeters|millimeters|points|picas|auto" (auto: the region's), "region"?: string (a locale tag like pl-PL, saved: the paper File › New starts on, the default units and the decimal separator; auto: the system's), "typingReplacesSelection"?: bool, "insertKeyOvertype"?: bool, "overtype"?: bool, "marks"?: {"tabs"?: bool, "spaces"?: bool, "paragraphs"?: bool, "hidden"?: bool}, "checkSpelling"?: bool, "markGrammar"?: bool, "ignoreUppercase"?: bool, "ignoreNumbers"?: bool, "ignoreInternet"?: bool, "dictionariesFolder"?: string (a folder of Hunspell .aff/.dic files searched first, saved; auto: clear the configured folder), "customDictionary"?: string (a custom-word dictionary file like custom.dic, saved; auto: the default custom-dictionary.txt in the settings folder), "userTemplatesFolder"?: string (the folder File › New lists personal templates from, saved; auto: the app's own Templates folder; not a network folder), "addWords"?: [string], "removeWords"?: [string]} — with any setting it changes them and opens nothing; without, it opens File › Options (at `pane`). Returns the settings."#,
+                r#"{"pane"?: "general|display|proofing|save|language|accessibility|advanced|agents", "author"?: string, "initials"?: string, "units"?: "inches|centimeters|millimeters|points|picas|auto" (auto: the region's), "region"?: string (a locale tag like pl-PL, saved: the paper File › New starts on, the default units and the decimal separator; auto: the system's), "typingReplacesSelection"?: bool, "insertKeyOvertype"?: bool, "overtype"?: bool, "marks"?: {"tabs"?: bool, "spaces"?: bool, "paragraphs"?: bool, "hidden"?: bool}, "checkSpelling"?: bool, "markGrammar"?: bool, "ignoreUppercase"?: bool, "ignoreNumbers"?: bool, "ignoreInternet"?: bool, "dictionariesFolder"?: string (a folder of Hunspell .aff/.dic files searched first, saved; auto: clear the configured folder), "customDictionary"?: string (a custom-word dictionary file like custom.dic, saved; auto: the default custom-dictionary.txt in the settings folder), "userTemplatesFolder"?: string (the folder File › New lists personal templates from, saved; auto: the app's own Templates folder; not a network folder), "addWords"?: [string], "removeWords"?: [string], "pictureMemoryMiB"?: n (the memory one picture may take to decode, saved: 512 up to `pictureMemoryMaxMiB`, brought within that range; pictures needing more show as a grey box, and a higher limit lets a document with a hostile picture take that much memory)} — with any setting it changes them and opens nothing; without, it opens File › Options (at `pane`). Returns the settings."#,
             )
             .pure(),
         CommandSpec::new("text.overtype", "Overtype", "File › Options › Advanced", |s, v| {
@@ -159,6 +159,10 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         Some(_) => return Err(CmdError::Params("`marks` must be an object of true/false".into())),
     }
     let check_spelling = bool_param(v, "checkSpelling")?;
+    let picture_memory = match v.get("pictureMemoryMiB") {
+        None | Some(Value::Null) => None,
+        Some(n) => Some(n.as_f64().filter(|n| n.is_finite()).ok_or_else(|| CmdError::Params("`pictureMemoryMiB` must be a number of MiB".into()))?),
+    };
     let add = words_param(v, "addWords")?;
     let remove = words_param(v, "removeWords")?;
 
@@ -172,6 +176,7 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         || !flag_values.is_empty()
         || !mark_values.is_empty()
         || check_spelling.is_some()
+        || picture_memory.is_some()
         || !add.is_empty()
         || !remove.is_empty();
     if let Some(name) = author {
@@ -212,6 +217,12 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(b) = check_spelling {
         s.view.proofing = b;
         s.prefs.check_spelling = b;
+    }
+    if let Some(mib) = picture_memory {
+        // Saturating: negative is 0 and huge is u64::MAX, both then brought within range.
+        let mib = mib.round() as u64;
+        s.prefs.picture_memory_mib = mib;
+        s.prefs.apply_picture_memory();
     }
     for w in &add {
         wordcraft_proof::add_word(w);
@@ -259,6 +270,10 @@ pub fn current(s: &Session) -> Value {
         "customDictionary": pr.custom_dictionary,
         "dictionariesFolder": pr.dictionaries_folder,
         "userTemplatesFolder": pr.user_templates_folder,
+        "pictureMemoryMiB": crate::prefs::picture_memory_mib(wordcraft_geom::decode_budget()),
+        "pictureMemoryMinMiB": crate::prefs::picture_memory_mib(wordcraft_geom::MAX_DECODED_BYTES),
+        "pictureMemoryMaxMiB": crate::prefs::picture_memory_mib(wordcraft_geom::MAX_DECODE_BUDGET),
+        "largestPicture": wordcraft_geom::budget_square_side(wordcraft_geom::decode_budget()),
         "dictionaries": wordcraft_proof::installed_dictionaries()
             .into_iter()
             .map(|(lang, dic)| json!({"language": lang.tag(), "file": dic.map(|d| d.to_string_lossy().into_owned())}))

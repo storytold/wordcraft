@@ -1,8 +1,45 @@
 //! Pixel-budget arithmetic shared by every crate that decodes or allocates rasters: sizes are
 //! checked before anything is allocated, so a hostile header or request cannot exhaust memory.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 /// Bytes a decoded picture may take as RGBA8 (what the `image` crate's default decode budget is).
+/// The default of [`decode_budget`], and the least it can be set to.
 pub const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The most [`decode_budget`] can be raised to. On 64-bit targets it is what the largest picture
+/// every output draws needs: a square at the PDF export's 30,000-pixel side
+/// (`wordcraft_layout::MAX_PDF_PICTURE_SIDE`) at the 8 bytes a pixel an 8-bit picture peaks at
+/// ([`decode_fits`]); a larger budget would let pictures show on screen that PDFs still leave out.
+/// 32-bit targets (the web) keep to the 1 GiB the shared image decoders allow there, since the
+/// address space holds the document and history as well.
+pub const MAX_DECODE_BUDGET: u64 = if cfg!(target_pointer_width = "64") { 30_000 * 30_000 * 8 } else { 1 << 30 };
+
+/// Bytes a picture of the document may take to decode at its peak (File › Options › Advanced ›
+/// Picture memory limit): every crate that draws or edits a document's pictures checks against it.
+static DECODE_BUDGET: AtomicU64 = AtomicU64::new(MAX_DECODED_BYTES);
+
+/// Bytes one picture may take to decode at its peak: [`MAX_DECODED_BYTES`] unless the user raised
+/// it ([`set_decode_budget`]).
+pub fn decode_budget() -> u64 {
+    DECODE_BUDGET.load(Ordering::Relaxed)
+}
+
+/// Sets [`decode_budget`] for the whole process, kept within [`MAX_DECODED_BYTES`] and
+/// [`MAX_DECODE_BUDGET`]; returns the value set. A higher budget lets larger pictures show, and a
+/// document with a hostile picture take that much more memory.
+pub fn set_decode_budget(bytes: u64) -> u64 {
+    let bytes = bytes.clamp(MAX_DECODED_BYTES, MAX_DECODE_BUDGET);
+    DECODE_BUDGET.store(bytes, Ordering::Relaxed);
+    bytes
+}
+
+/// The side of the largest square 8-bit picture whose decode fits `budget` bytes ([`decode_fits`]):
+/// the size the setting shows beside its memory.
+pub fn budget_square_side(budget: u64) -> u32 {
+    let side = (budget / 8).isqrt();
+    u32::try_from(side).unwrap_or(u32::MAX)
+}
 
 /// Most pixels one page raster may hold (400 MB of RGBA8); larger requests are scaled down.
 pub const MAX_RASTER_PIXELS: u64 = 100_000_000;
@@ -84,6 +121,16 @@ mod tests {
         assert!(decode_peak_fits(16, 8, 8, 1536));
         assert!(!decode_peak_fits(16, 8, 16, 2559), "RGBA32F: 20 bytes a pixel");
         assert!(!decode_peak_fits(u32::MAX, u32::MAX, u64::MAX, u64::MAX), "overflow is refused");
+    }
+
+    /// The size shown beside the setting is one whose decode fits it, and one pixel more a side
+    /// does not.
+    #[test]
+    fn the_square_side_of_a_budget_is_the_largest_that_fits() {
+        for budget in [MAX_DECODED_BYTES, MAX_DECODED_BYTES * 3 + 7, MAX_DECODE_BUDGET] {
+            let side = budget_square_side(budget);
+            assert!(decode_fits(side, side, budget) && !decode_fits(side + 1, side + 1, budget), "{budget}: {side}");
+        }
     }
 
     #[test]

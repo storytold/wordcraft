@@ -400,13 +400,13 @@ pub fn background_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Whether a raster picture decodes for drawing, by the rule the exporters use ([`probe`] within
-/// [`crate::MAX_DECODED_BYTES`], then [`decode_for_drawing`] with `max_side`).
+/// [`crate::decode_budget`], then [`decode_for_drawing`] with `max_side`).
 pub fn check_for_drawing(bytes: &[u8], max_side: u32) -> Result<(), DrawFailure> {
     let fail = |r: Refusal| DrawFailure::from(&r);
-    if !probe(bytes).map_err(fail)?.fits(crate::MAX_DECODED_BYTES) {
+    if !probe(bytes).map_err(fail)?.fits(crate::decode_budget()) {
         return Err(DrawFailure::Undecodable);
     }
-    decode_for_drawing(bytes, crate::MAX_DECODED_BYTES, max_side).map(|_| ()).map_err(fail)
+    decode_for_drawing(bytes, crate::decode_budget(), max_side).map(|_| ()).map_err(fail)
 }
 
 /// Bytes decoding a `width` × `height` picture holds at its peak: the decoder's output (`native`

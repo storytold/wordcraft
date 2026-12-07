@@ -270,7 +270,7 @@ pub(super) fn adjust_media(
 ) -> CmdResult {
     let bytes = s.doc.media.get(base).cloned().ok_or_else(|| CmdError::Failed("picture data missing".into()))?;
     // Within the budget pictures are drawn within, checked from the header first (#3644, #3647).
-    let img = wordcraft_geom::picture::decode(&bytes, wordcraft_geom::MAX_DECODED_BYTES).map_err(|e| match e {
+    let img = wordcraft_geom::picture::decode(&bytes, wordcraft_geom::decode_budget()).map_err(|e| match e {
         wordcraft_geom::picture::Refusal::TooLarge { .. } => too_large(),
         e => CmdError::Failed(format!("can't decode the picture: {e}")),
     })?;
@@ -305,7 +305,7 @@ fn too_large() -> CmdError {
 /// A `w` × `h` bitmap of `fill` for an edit to draw on, refused when the picture it makes would be
 /// too large to draw (two RGBA buffers within the decode budget), before it is allocated (#3611).
 fn canvas(w: u32, h: u32, fill: [u8; 4]) -> Result<image::RgbaImage, CmdError> {
-    if !wordcraft_geom::decode_fits(w, h, wordcraft_geom::MAX_DECODED_BYTES) {
+    if !wordcraft_geom::decode_fits(w, h, wordcraft_geom::decode_budget()) {
         return Err(too_large());
     }
     Ok(image::RgbaImage::from_pixel(w, h, image::Rgba(fill)))

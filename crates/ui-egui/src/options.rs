@@ -301,6 +301,7 @@ impl<'a> OptionsModel<'a> {
                 ("advanced.templatesFolder", Text(String::new())),
                 ("advanced.scrollSpeed", Choice(ui.scroll_speed.code().to_string())),
                 ("advanced.touchpadScrollSpeed", Choice(ui.touchpad_scroll_speed.code().to_string())),
+                ("advanced.pictureMemory", Float(prefs.picture_memory_mib as f64)),
             ],
             _ => Vec::new(),
         }
@@ -623,6 +624,12 @@ impl PreferencesModel for OptionsModel<'_> {
         }
         groups.push(GroupSpec::new(Some(tl!("Scrolling")), scrolling));
         groups.push(GroupSpec::new(
+            Some(tl!("Pictures")),
+            vec![RowSpec::new("advanced.pictureMemory", tl!("Picture memory limit:"), RowKind::Custom).help(tl!(
+                "The memory one picture may take to show. Larger pictures show as a grey box. A higher limit also lets a damaged or hostile document use that much memory, and can make WordCraft run out of it."
+            ))],
+        ));
+        groups.push(GroupSpec::new(
             Some(tl!("Customize")),
             vec![
                 custom("advanced.customizeKeyboard", tl!("Keyboard shortcuts:")),
@@ -715,6 +722,7 @@ impl PreferencesModel for OptionsModel<'_> {
             }
             ("advanced.scrollSpeed", Choice(c)) => self.run("ui.scrollSpeed", json!({"value": c})),
             ("advanced.touchpadScrollSpeed", Choice(c)) => self.run("ui.touchpadScrollSpeed", json!({"value": c})),
+            ("advanced.pictureMemory", Float(v)) => self.options(json!({"pictureMemoryMiB": v})),
             _ => {}
         }
     }
@@ -748,6 +756,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 false
             }
             "accessibility.readAloudSpeed" => self.read_aloud_speed(ui),
+            "advanced.pictureMemory" => self.picture_memory(ui),
             "advanced.customizeKeyboard" => self.command_button(ui, tl!("Customize…"), "tools.customizeKeyboard"),
             "advanced.customizeRibbon" => self.command_button(ui, tl!("Customize…"), "tools.customizeRibbon"),
             _ => false,
@@ -815,6 +824,52 @@ impl OptionsModel<'_> {
         let committed = out.edit.events.committed().copied();
         if let Some(v) = committed {
             self.set("accessibility.readAloudSpeed", PrefValue::Float(v));
+        }
+        committed.is_some()
+    }
+
+    /// The picture memory limit: a slider in MiB, and beside it the largest square 8-bit picture
+    /// the value lets show, following a drag before it is committed.
+    fn picture_memory(&mut self, ui: &mut Ui) -> bool {
+        use wordcraft_geom::{MAX_DECODE_BUDGET, MAX_DECODED_BYTES, budget_square_side, decode_budget};
+        let mib = |bytes: u64| wordcraft_engine::picture_memory_mib(bytes) as f64;
+        let range = mib(MAX_DECODED_BYTES)..=mib(MAX_DECODE_BUDGET);
+        let now = mib(decode_budget());
+        let draft_id = egui::Id::unique("options.pictureMemory.draft");
+        let out = SliderField::new(tl!("Picture memory limit"), Bind::given(now), range)
+            .step(64.0)
+            .field_decimals(FieldDecimals::Fixed(0))
+            .layout(SliderFieldLayout::Inline)
+            .unit(tl!("MiB"))
+            .show(ui);
+        // Committed, not live: each change drops the cached pictures the old limit refused.
+        let mut draft = ui.data(|d| d.get_temp::<f64>(draft_id));
+        let mut committed = None;
+        for event in &out.edit.events {
+            match event {
+                EditEvent::Update { value, .. } => draft = Some(*value),
+                EditEvent::Commit { after, .. } => committed = Some(*after),
+                _ => {}
+            }
+        }
+        if committed.is_some() {
+            draft = None;
+        }
+        ui.data_mut(|d| match draft {
+            Some(v) => {
+                d.insert_temp(draft_id, v);
+            }
+            None => d.remove::<f64>(draft_id),
+        });
+        let shown = draft.or(committed).unwrap_or(now);
+        // Whole MiB, at most what the setting can be: as the engine reads it.
+        let bytes = (shown.max(0.0).round() as u64).saturating_mul(wordcraft_engine::MIB).min(MAX_DECODE_BUDGET);
+        let side = budget_square_side(bytes).to_string();
+        let line =
+            crate::i18n::fmt(tl!("Pictures up to about {width} × {height} pixels (8-bit colour) show"), &[("width", &side), ("height", &side)]);
+        Text::new(line).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
+        if let Some(v) = committed {
+            self.set("advanced.pictureMemory", PrefValue::Float(v));
         }
         committed.is_some()
     }

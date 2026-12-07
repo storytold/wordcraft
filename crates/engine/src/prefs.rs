@@ -69,6 +69,11 @@ pub struct Prefs {
     /// in Word). A damaged saved value reads as the defaults.
     #[serde(deserialize_with = "crate::cmd::tools::lenient_autocorrect")]
     pub autocorrect: crate::cmd::tools::AutoCorrectPrefs,
+    /// File › Options › Advanced › Picture memory limit: the MiB one picture may take to decode
+    /// ([`wordcraft_geom::decode_budget`]). Pictures that need more show as a grey box. Applied
+    /// with [`Prefs::apply_picture_memory`]; a saved value out of range is brought within it.
+    #[serde(rename = "pictureMemoryMiB")]
+    pub picture_memory_mib: u64,
 }
 
 impl Default for Prefs {
@@ -98,11 +103,27 @@ impl Default for Prefs {
             detect_language: true,
             default_language: None,
             autocorrect: Default::default(),
+            picture_memory_mib: wordcraft_geom::MAX_DECODED_BYTES / MIB,
         }
     }
 }
 
+/// Bytes in a MiB, the unit of [`Prefs::picture_memory_mib`].
+pub const MIB: u64 = 1024 * 1024;
+
+/// The setting in MiB for a decode budget of `bytes`, rounded up so that it sets that budget again.
+pub fn picture_memory_mib(bytes: u64) -> u64 {
+    bytes.div_ceil(MIB)
+}
+
 impl Prefs {
+    /// Makes [`Prefs::picture_memory_mib`] the decode budget pictures are drawn and edited within,
+    /// and keeps the value it was brought to.
+    pub fn apply_picture_memory(&mut self) {
+        let bytes = wordcraft_geom::set_decode_budget(self.picture_memory_mib.saturating_mul(MIB));
+        self.picture_memory_mib = picture_memory_mib(bytes);
+    }
+
     /// What the spelling check skips.
     pub fn spelling(&self) -> wordcraft_proof::Options {
         wordcraft_proof::Options {

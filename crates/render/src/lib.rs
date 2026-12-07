@@ -1160,7 +1160,13 @@ fn too_large_label(width: u32, height: u32) -> Arc<BoxLabel> {
         return l.clone();
     }
     let size = format!("{width} × {height} pixels");
-    let label = Arc::new(shape_box_label(&["Picture too large to display", &size, "Resize it to show it"]));
+    // Raising File › Options › Advanced › Picture memory limit shows it when the most it can be
+    // set to holds the picture; otherwise only a smaller picture shows.
+    let raisable = width <= media::MAX_DECODE_SIDE
+        && height <= media::MAX_DECODE_SIDE
+        && wordcraft_geom::decode_fits(width, height, wordcraft_geom::MAX_DECODE_BUDGET);
+    let hint = if raisable { "Raise the limit in Options to show it" } else { "Resize it to show it" };
+    let label = Arc::new(shape_box_label(&["Picture too large to display", &size, hint]));
     let mut c = lock(cache);
     // A handful of refused pictures at most; start over rather than grow without bound.
     if c.len() >= 64 {

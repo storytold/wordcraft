@@ -115,10 +115,11 @@ fn vectors() -> &'static Mutex<MediaCache<Option<Arc<Vector>>>> {
 /// Largest side (pixels) a document picture may decode to: what a `Pixmap` can hold (`u16`
 /// sides, which [`premul_pixmap`] enforces after decoding). Applying it as a decode limit rejects
 /// a small file that declares a bigger image at header time, before anything is allocated.
-const MAX_DECODE_SIDE: u32 = u16::MAX as u32;
+pub(crate) const MAX_DECODE_SIDE: u32 = u16::MAX as u32;
 
-/// Decode an encoded image to a premultiplied pixmap. The dimension limit above and the default
-/// allocation cap (512 MB, what `load_from_memory` applied) bound the decode during paint.
+/// Decode an encoded image to a premultiplied pixmap. The dimension limit above and the decode
+/// budget ([`wordcraft_geom::decode_budget`], 512 MiB unless the user raised it) bound the decode
+/// during paint.
 pub fn decode_pixmap(bytes: &[u8]) -> Option<Pixmap> {
     decode_pixmap_fx(bytes, wordcraft_doc::picfx::PicFx::default())
 }
@@ -133,10 +134,10 @@ pub fn decode_pixmap_fx(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Option
 fn decode_pixmap_checked(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap, Refusal> {
     // The shared probe also charges what the decoder holds beside its output (#3644).
     let probe = wordcraft_geom::picture::probe(bytes)?;
-    if !probe.fits(wordcraft_geom::MAX_DECODED_BYTES) {
+    if !probe.fits(wordcraft_geom::decode_budget()) {
         return Err(Refusal::TooLarge { width: probe.width, height: probe.height });
     }
-    decode_pixmap_within(bytes, fx, wordcraft_geom::MAX_DECODED_BYTES).ok_or_else(|| Refusal::Broken("it could not be decoded".into()))
+    decode_pixmap_within(bytes, fx, wordcraft_geom::decode_budget()).ok_or_else(|| Refusal::Broken("it could not be decoded".into()))
 }
 
 /// [`decode_pixmap_fx`] with an explicit RGBA byte budget (a small one in tests).
@@ -632,6 +633,7 @@ pub(crate) fn pixmap_for(doc: &Document, key: &str, fx: wordcraft_doc::picfx::Pi
     let fx = fx.clamped();
     let cache_key =
         if fx.changes_pixels() { std::borrow::Cow::Owned(format!("{key}#fx{},{}", fx.bright, fx.contrast)) } else { std::borrow::Cow::Borrowed(key) };
+    forget_refusals_past_budget();
     if let Some(v) = lock(images()).get(&cache_key, bytes) {
         return v;
     }
@@ -639,6 +641,17 @@ pub(crate) fn pixmap_for(doc: &Document, key: &str, fx: wordcraft_doc::picfx::Pi
     let size = pm.as_ref().map_or(0, |p| p.width() as usize * p.height() as usize * 4);
     lock(images()).insert(&cache_key, bytes, pm.clone(), size);
     pm
+}
+
+/// Drops the cached "too large" refusals once the decode budget has changed (File › Options ›
+/// Advanced), so the pictures they refused are tried again at the new one.
+fn forget_refusals_past_budget() {
+    static REFUSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(wordcraft_geom::MAX_DECODED_BYTES);
+    let budget = wordcraft_geom::decode_budget();
+    if REFUSED_AT.swap(budget, std::sync::atomic::Ordering::Relaxed) != budget {
+        let mut cache = lock(images());
+        cache.map.retain(|_, e| !matches!(e.val, Err(Refusal::TooLarge { .. })));
+    }
 }
 
 /// A decoded picture at a size the media cache keeps. One too large for the whole cache is

@@ -12,7 +12,10 @@ pub mod picture;
 mod region;
 pub use region::Region;
 mod pixels;
-pub use pixels::{MAX_DECODED_BYTES, MAX_RASTER_PIXELS, decode_fits, decode_peak_fits, fit_pixels, rgba_bytes, rgba_fits};
+pub use pixels::{
+    MAX_DECODE_BUDGET, MAX_DECODED_BYTES, MAX_RASTER_PIXELS, budget_square_side, decode_budget, decode_fits, decode_peak_fits, fit_pixels,
+    rgba_bytes, rgba_fits, set_decode_budget,
+};
 
 /// Points per inch.
 pub const PT_PER_IN: f32 = 72.0;
