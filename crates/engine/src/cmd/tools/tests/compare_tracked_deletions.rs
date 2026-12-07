@@ -509,7 +509,7 @@ fn compare_equal_path_strips_foreign_insertions_across_adjacent_authors_tables_a
     assert_eq!(accept_all_text(&compared.doc, StoryRef::Body), "keep");
     assert_eq!(reject_all_text(&compared.doc, StoryRef::Body), "keep", "Reject All must not erase unchanged text");
 
-    // Same probe with formatting: false.
+    // Same adjacent-author case with formatting: false.
     let rev_path = save_temp_docx(&rev, "adj-authors-nofmt");
     let mut s_nf = Session::new(base.clone());
     let res_nf = s_nf
@@ -519,7 +519,7 @@ fn compare_equal_path_strips_foreign_insertions_across_adjacent_authors_tables_a
     assert_eq!(res_nf["changes"], 0);
     assert_eq!(reject_all_text(&s_nf.doc, StoryRef::Body), "keep");
 
-    // Same probe where Author I also made "keep" bold: formatting change must be tracked, and
+    // Same adjacent-author case where Author I also made "keep" bold: formatting change must be tracked, and
     // Reject All must restore unbold "keep" rather than deleting it.
     let mut rev_bold = Document::new();
     rev_bold.body[0] = para_block(para_adjacent_foreign_del_and_ins(&mut rev_bold, "discard", "keep", true));
@@ -1478,7 +1478,7 @@ fn para_with_foreign_del_ins_and_fmt(doc: &mut Document, discard: &str, keep: &s
 
 #[test]
 fn compare_equal_paragraph_strips_foreign_formatting_and_preserves_base_record() {
-    // 1. Round-2 probe: base has bold "keep" with no revisions; revised DOCX has deleted "discard"
+    // 1. Base has bold "keep" with no revisions; revised DOCX has deleted "discard"
     //    then inserted bold "keep" carrying foreign run + mark + paragraph Format records whose
     //    old formatting was plain/left-aligned.
     let mut base = Document::new();
@@ -1496,7 +1496,7 @@ fn compare_equal_paragraph_strips_foreign_formatting_and_preserves_base_record()
     rev.body[0] = para_block(rev_p);
 
     // Verify both foreign formatting records survive a DOCX round trip.
-    let rev_rt = roundtrip_docx(&rev, "probe-fmt-rt");
+    let rev_rt = roundtrip_docx(&rev, "equal-foreign-fmt-rt");
     let rt_p = rev_rt.body[0].as_para().unwrap();
     assert!(rt_p.runs.iter().any(|r| r.props.fmt_change.is_some()), "revised DOCX must retain foreign run fmt_change");
     assert!(rt_p.props.fmt_change.is_some(), "revised DOCX must retain foreign para fmt_change");
