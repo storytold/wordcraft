@@ -133,8 +133,8 @@ impl<'pkg, 'scope> Iterator for XmlPartIter<'pkg, 'scope> {
 
 /// Private-field withholding token bound at compile time to the [`CheckCtx`] that issued it.
 /// Checks cannot construct `Withheld` without going through `CheckCtx::issue_withheld`, which
-/// atomically records its coverage note (at positive `limits.notes`) and marks that context's run
-/// incomplete.
+/// records its coverage note (subject to `Acc::note`'s `limits.notes` budget) and marks that
+/// context's run incomplete.
 #[must_use]
 pub struct Withheld<'scope>(InvariantBrand<'scope>);
 
@@ -949,7 +949,10 @@ impl<'acc> FindingSink<'acc> {
         self.acc.note(message);
     }
 
-    /// Atomically record an explanatory coverage note and mark the run incomplete.
+    /// Record an explanatory coverage note and mark the run incomplete (subject to inherited
+    /// `Acc::note` budget limits: at `limits.notes == 0`, no coverage notes are retained while
+    /// `incomplete = true` is still set; exhausting a positive cap replaces the last slot with
+    /// the deterministic truncation marker).
     pub(crate) fn note_incomplete(&mut self, message: String) {
         self.acc.note(message);
         self.acc.set_incomplete();
@@ -1324,9 +1327,10 @@ pub struct CheckCtx<'scope, 'pkg> {
 
 impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
     /// Internal choke point: the ONLY constructor of [`Withheld`] in the entire crate.
-    /// Atomically records the coverage note in `acc` (at any positive `limits.notes` budget; at
-    /// `limits.notes == 0`, inherited base `Acc::note` retains no coverage notes) and marks this
-    /// context's run incomplete before returning a branded [`Withheld`].
+    /// Records the coverage note in `acc` (subject to inherited `Acc::note` budget limits: at
+    /// `limits.notes == 0`, no coverage notes are retained; exhausting a positive cap replaces the
+    /// last slot with the deterministic truncation marker) and marks this context's run incomplete
+    /// before returning a branded [`Withheld`].
     fn issue_withheld(&mut self, message: String, deduplicate: bool) -> Withheld<'scope> {
         if !deduplicate || !self.acc.has_coverage_note(&message) {
             self.acc.note(message);
@@ -1815,15 +1819,18 @@ impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
     /// Mark the run incomplete whenever seal-time discovery loss occurred for `owner`.
     ///
     /// - **PR 1A legacy-mode path (same [`Acc`] as `SealedPackage::seal`)**: inherited legacy
-    ///   behaviour per Ruling A2 — `seal()` already populated this accumulator with its seal-time
-    ///   coverage notes, so legacy mode marks `incomplete = true` without emitting a new note
-    ///   (preserving byte-for-byte report fidelity to pre-1A `main`, including on case-variant
-    ///   sidecars; explanatory notes for those shapes belong to PR 1B's non-legacy seal mode).
-    /// - **Fresh-accumulator replay path (distinct [`Acc`])**: reads typed [`SealLossReason`]
-    ///   state directly from [`SealedPackage`] (never searching a capped note list) and emits the
-    ///   canonical seal-loss note atomically alongside `incomplete = true` (at any positive
-    ///   `limits.notes` budget; at `limits.notes == 0`, inherited `Acc::note` retains no coverage
-    ///   notes while still setting `incomplete = true`).
+    ///   behaviour per Ruling A2 (R2) — marks `incomplete = true` without emitting any additional
+    ///   coverage note, preserving byte-for-byte report fidelity to pre-1A `main` (including on
+    ///   case-variant sidecars). Because no new note is emitted here and `seal()`'s own notes are
+    ///   subject to `limits.notes`, under legacy mode (R2) a run can be marked incomplete with no
+    ///   corresponding retained explanation; explanatory notes for inherited legacy shapes belong
+    ///   to PR 1B's non-legacy seal mode.
+    /// - **Fresh-accumulator replay path (distinct [`Acc`])**: formats the exact canonical reason
+    ///   from typed [`SealLossReason`] state stored on [`SealedPackage`] (never searching a capped
+    ///   note list) and submits it alongside `incomplete = true`; the destination accumulator's
+    ///   `limits.notes` budget still governs whether that formatted reason is retained (at
+    ///   `limits.notes == 0` no notes are retained, and exhausting a positive cap replaces the last
+    ///   slot with the deterministic truncation marker).
     pub(crate) fn mark_incomplete_for_seal_loss(&mut self, owner: Option<&str>) {
         if !self.pkg.discovery_unavailable(owner) {
             return;
@@ -3751,8 +3758,9 @@ mod tests {
 /// });
 /// ```
 ///
-/// Escaping `PartRef` out of `with_context` fails to compile:
-/// ```compile_fail,E0521
+/// Escaping `PartRef` out of `with_context` fails to compile (uncoded lifetime diagnostic:
+/// `lifetime may not live long enough`):
+/// ```compile_fail
 /// use wordcraft_validate::ScopeBrandDoctest as h;
 /// let pkg = h::minimal_package().expect("pkg");
 /// let _escaped = h::with_ctx(&pkg, |ctx| h::first_part(ctx).expect("part"));
