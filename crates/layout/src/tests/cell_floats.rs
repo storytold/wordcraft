@@ -106,7 +106,8 @@ fn cell_letterhead_pulls_an_outside_picture_to_the_outer_left_edge() {
     }
 }
 
-/// Confinement follows the particular cell, including asymmetric margins mirrored for RTL.
+/// Confinement follows the particular cell, including asymmetric margins and RTL column
+/// mirroring (cell margins themselves stay on the sides they name).
 #[test]
 fn cell_float_outer_edges_include_asymmetric_and_mirrored_margins() {
     for rtl in [false, true] {

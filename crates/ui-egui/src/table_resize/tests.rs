@@ -191,6 +191,60 @@ fn a_column_marker_on_the_ruler_moves_the_columns_right_of_it() {
     assert!((c1.right() - (c.right() + 30.0)).abs() < 1.0, "and move along, so the table is wider");
 }
 
+/// The first internal ruler marker of a row whose first cell spans two columns still
+/// drags the grid line at the right of that merged cell (#8787).
+#[test]
+fn dragging_the_ruler_marker_after_a_merged_cell_resizes_its_grid_column() {
+    let mut h = table_window();
+    for c in 0..2 {
+        let rect = cell(&mut h, 0, c);
+        h.state_mut().run("caret.set", json!({"page": 0, "x": rect.x + rect.w / 2.0, "y": rect.y + rect.h / 2.0, "extend": c != 0})).unwrap();
+    }
+    h.state_mut().run("table.merge", json!({})).unwrap();
+    let merged = cell(&mut h, 0, 0);
+    let y = merged.y + merged.h / 2.0;
+    h.state_mut().run("caret.set", json!({"page": 0, "x": merged.x + merged.w / 2.0, "y": y})).unwrap();
+    steps(&mut h, 2);
+
+    let focus = &h.state().session.sel.focus;
+    let (path, row, _) = focus.path.cell().unwrap();
+    assert_eq!(row, 0, "the ruler must follow the merged row");
+    let story = focus.story;
+    let grid = |h: &H| h.state().session.doc.table(story, &path).unwrap().grid.clone();
+    let before = grid(&h);
+    let mut expected: [f32; 3] = std::array::from_fn(|c| cell(&mut h, 1, c).w);
+    let delta = 18.0;
+    expected[1] += delta;
+    let depth = h.state().session.undo_depth();
+
+    let layout = h.state_mut().session.layout();
+    let row = super::ruler_row(h.state(), &layout, 0).unwrap();
+    assert_eq!(row.borders.iter().map(|&(line, _)| line).collect::<Vec<_>>(), [0, 2, 3]);
+    let at = (merged.right(), y);
+    let to = (at.0 + delta, y);
+    let mods = super::mods_now(&h.ctx);
+    // Using the first internal marker's ordinal instead of its grid line drops the drag.
+    assert!(super::ruler_params(h.state_mut(), &layout, 0, Edge::Column(1), at, to, mods).is_none());
+
+    let near = screen(&mut h, at.0, y);
+    let start = ruler_marker(&h, "Table Column Width", near).center();
+    assert!((start.x - near.x).abs() < 0.5, "the marker is at the merged cell's right border");
+    let end = start + egui::vec2(screen(&mut h, to.0, y).x - near.x, 0.0);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    drag(&mut h, start, end);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "the drag commits one resize");
+    let after = grid(&h);
+    assert_eq!(after.len(), expected.len());
+    for (column, (actual, expected)) in after.into_iter().zip(expected).enumerate() {
+        assert!((actual - expected).abs() < 1.0, "column {column}: expected {expected}, got {actual}");
+    }
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(grid(&h), before, "Undo restores all three original grid widths");
+    assert_eq!(h.state().session.undo_depth(), depth);
+}
+
 /// With Shift a column marker on the ruler works the other way round, as on Word's ruler: the
 /// neighbour on the right makes up the difference, so the table keeps its width.
 #[test]
@@ -379,4 +433,141 @@ fn double_clicking_a_column_border_fits_the_column() {
     assert!(a1.w < a.w - 40.0, "{a:?} → {a1:?}");
     assert!((b1.w - b.w).abs() < 1.0 && (b1.x - b.x - (a1.w - a.w)).abs() < 1.0, "the next column keeps its width and moves along");
     assert_eq!(h.state().session.undo_depth(), depth + 1, "one undo step");
+}
+
+/// The widths Alt shows on the ruler are in the File › Options unit, written the region's way:
+/// centimetres with a decimal comma in Brazil, not inches (#5231).
+#[test]
+fn alt_column_widths_are_in_the_regions_unit() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.session.system_region = wordcraft_engine::Region::from_tag("pt-BR");
+    a.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(0.25).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 2);
+    let a = cell(&mut h, 0, 0);
+    let y = a.y + a.h / 2.0;
+    let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 18.0, y));
+    h.event(egui::Event::PointerMoved(start));
+    h.app_frame();
+    button(&h, start, true);
+    h.app_frame();
+    h.event(egui::Event::PointerMoved(end));
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    h.app_frame();
+    let layout = h.state_mut().session.layout();
+    let w = super::widths(h.state(), &h.ctx, &layout, 0);
+    let want = h.state().session.format_length(w[0].1);
+    assert!(want.ends_with(" cm") && want.contains(','), "{want}");
+    fn texts(s: &egui::Shape, out: &mut Vec<String>) {
+        match s {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+    let mut shown = Vec::new();
+    h.output().shapes.iter().for_each(|s| texts(&s.shape, &mut shown));
+    assert!(shown.contains(&want), "{want} not among {shown:?}");
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    button(&h, end, false);
+    h.app_frame();
+}
+
+/// A lower-row canvas drag previews the caret row's own borders and Alt widths before
+/// committing the same resize. A merged cell spans the dragged line, hiding that line.
+#[test]
+fn canvas_column_drag_keeps_ruler_feedback_on_caret_row_grid_lines() {
+    for merged in [false, true] {
+        let mut h = table_window();
+        if merged {
+            for c in 0..2 {
+                let b = cell(&mut h, 0, c);
+                h.state_mut().run("caret.set", json!({"page": 0, "x": b.x + b.w / 2.0, "y": b.y + b.h / 2.0, "extend": c != 0})).unwrap();
+            }
+            h.state_mut().run("table.merge", json!({})).unwrap();
+        }
+        let first = cell(&mut h, 0, 0);
+        h.state_mut().run("caret.set", json!({"page": 0, "x": first.x + first.w / 2.0, "y": first.y + first.h / 2.0})).unwrap();
+        steps(&mut h, 2);
+        let count = if merged { 2 } else { 3 };
+        let mut borders = vec![first.x];
+        borders.extend((0..count).map(|c| cell(&mut h, 0, c).right()));
+        let (left, right) = (cell(&mut h, 1, 0), cell(&mut h, 1, 1));
+        let y = left.y + left.h / 2.0;
+        let start = screen(&mut h, left.right(), y);
+        let end = screen(&mut h, left.right() + 18.0, y);
+        let depth = h.state().session.undo_depth();
+
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+        h.event(egui::Event::PointerMoved(start));
+        steps(&mut h, 2);
+        button(&h, start, true);
+        for (pointer, delta) in [(start, 0.0), (end, 18.0)] {
+            h.event(egui::Event::PointerMoved(pointer));
+            steps(&mut h, 2);
+            assert!(h.state().canvas.table_resize.is_some());
+            assert_eq!(h.state().session.sel.focus.path.cell().map(|(_, row, _)| row), Some(0));
+            assert_eq!(h.state().session.undo_depth(), depth);
+            let expected = |i: usize| borders[i] + if !merged && i == 1 { delta } else { 0.0 };
+            for i in 0..borders.len() {
+                let at = screen(&mut h, expected(i), first.y);
+                let mark = ruler_marker(&h, "Table Column Width", at).center();
+                assert!((mark.x - at.x).abs() < 1.0, "merged={merged}, delta={delta}, border {i}: {mark:?} vs {at:?}");
+            }
+            let layout = h.state_mut().session.layout();
+            let widths = super::widths(h.state(), &h.ctx, &layout, 0);
+            assert_eq!(widths.len(), count);
+            for (i, &(mid, width)) in widths.iter().enumerate() {
+                assert!((mid - (expected(i) + expected(i + 1)) / 2.0).abs() < 0.5, "{widths:?}");
+                assert!((width - (expected(i + 1) - expected(i))).abs() < 0.5, "{widths:?}");
+            }
+        }
+
+        button(&h, end, false);
+        steps(&mut h, 3);
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        assert!((cell(&mut h, 1, 0).w - (left.w + 18.0)).abs() < 0.5);
+        assert!((cell(&mut h, 1, 1).w - (right.w - 18.0)).abs() < 0.5);
+        if merged {
+            assert!((cell(&mut h, 0, 0).w - first.w).abs() < 0.5);
+        }
+    }
+}
+
+/// Alt while a column border is dragged reports each column's width on the ruler, as it is
+/// going to be (#7586).
+#[test]
+fn alt_shows_the_column_widths_while_dragging() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    let layout = app.session.layout();
+    let cell_rect = |c| {
+        layout.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                wordcraft_layout::Placed::Cell { rect, row: 0, cell, .. } if *cell == c => Some(*rect),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (a, b) = (cell_rect(0), cell_rect(1));
+    let y = a.y + a.h / 2.0;
+    let target = table_resize::resize_target(&layout, &app.session.doc, 0, a.right(), y, 1.0).unwrap();
+    app.canvas.table_resize = Some(ResizeDrag { page: 0, from: (a.right(), y), to: (a.right() + 18.0, y), target, ruler: false });
+    let ctx = egui::Context::default();
+    assert!(super::widths(&app, &ctx, &layout, 0).is_empty(), "not without Alt");
+    ctx.input_mut(|i| i.modifiers = egui::Modifiers::ALT);
+    let w = super::widths(&app, &ctx, &layout, 0);
+    assert_eq!(w.len(), 3, "{w:?}");
+    assert!((w[0].1 - (a.w + 18.0)).abs() < 0.5 && (w[1].1 - (b.w - 18.0)).abs() < 0.5, "{w:?}");
+    app.canvas.table_resize = None;
+    assert!(super::widths(&app, &ctx, &layout, 0).is_empty(), "gone with the drag");
 }

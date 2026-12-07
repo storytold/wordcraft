@@ -1,6 +1,7 @@
 use super::options::DisplayOptions;
 use super::paint::{Paint, paint_for};
 use super::{BezPath, Document, Draw, FaceRef, Graphic, GraphicItem, GraphicKind, InlineObject, PathSeg, Rect, Rgb, ShapeKind, Spin, TextAlign};
+use unicode_segmentation::UnicodeSegmentation;
 use wordcraft_doc::connector::{ArrowStyle, LineCap};
 
 /// The draws of a chart or diagram's items inside `rect` (page coordinates). The items were built
@@ -482,7 +483,8 @@ fn text_glyphs(
 /// `text` split into runs of the face that draws them: `primary` where it has the character, else a
 /// fallback face. A run the primary lacks takes one face covering all of it when one does (so a
 /// Chinese label doesn't mix serif and sans glyphs), else each character its own fallback. Spaces
-/// and combining marks stay in the run before them; a character no face has stays in `primary`.
+/// and marks join the preceding run. If that face cannot shape a mark with its base, try a face
+/// that draws the whole cluster.
 fn face_runs<'a>(
     text: &'a str,
     primary: FaceRef,
@@ -492,15 +494,27 @@ fn face_runs<'a>(
     let joins = |c: char| c.is_whitespace() || wordcraft_doc::math_linear::is_combining(c);
     // (start, end, drawn by `primary`)
     let mut spans: Vec<(usize, usize, bool)> = Vec::new();
+    let mut has_marks = false;
     for (i, c) in text.char_indices() {
         let end = i + c.len_utf8();
         let own = primary.covers(c);
+        let mark = wordcraft_doc::math_linear::is_combining(c);
+        has_marks |= mark;
         match spans.last_mut() {
-            Some(last) if last.2 == own || joins(c) => last.1 = end,
+            Some(last) if last.2 == own || c.is_whitespace() || mark => last.1 = end,
             _ => spans.push((i, end, own)),
         }
     }
     let db = wordcraft_fonts::FontDb::global();
+    let df_face_for = |df: &std::sync::Arc<wordcraft_fonts::FontFace>, covered: &[char]| {
+        if bold {
+            let styled = db.face(&df.family, "Bold");
+            if styled.family.eq_ignore_ascii_case(&df.family) && covered.iter().all(|c| styled.covers(*c)) {
+                return FaceRef::of(&styled);
+            }
+        }
+        FaceRef::of(df)
+    };
     let mut out: Vec<(FaceRef, &str)> = Vec::with_capacity(spans.len());
     for (start, end, own) in spans {
         let Some(s) = text.get(start..end) else { continue };
@@ -509,15 +523,6 @@ fn face_runs<'a>(
             continue;
         }
         let chars: Vec<char> = s.chars().filter(|c| !joins(*c)).collect();
-        let df_face_for = |df: &std::sync::Arc<wordcraft_fonts::FontFace>, covered: &[char]| {
-            if bold {
-                let styled = db.face(&df.family, "Bold");
-                if styled.family.eq_ignore_ascii_case(&df.family) && covered.iter().all(|c| styled.covers(*c)) {
-                    return FaceRef::of(&styled);
-                }
-            }
-            FaceRef::of(df)
-        };
         // A single SmartArt or chart diagram maintains a consistent fallback face across its labels (#5672).
         if let Some(df) = diagram_fallback
             && chars.iter().all(|c| df.covers(*c))
@@ -554,6 +559,46 @@ fn face_runs<'a>(
         if let Some((cur, from)) = run {
             out.extend(s.get(from..).map(|t| (cur, t)));
         }
+    }
+    if !has_marks {
+        return out;
+    }
+    combining_mark_runs(out, primary, bold, |cluster| {
+        diagram_fallback.map(|df| {
+            let chars: Vec<char> = cluster.chars().collect();
+            df_face_for(df, &chars)
+        })
+    })
+}
+
+/// Repair only clusters whose chosen face cannot shape their marks. Keep adjacent clusters on the
+/// same face together and leave the original run intact when no whole-cluster face is available.
+fn combining_mark_runs(
+    runs: Vec<(FaceRef, &str)>,
+    primary: FaceRef,
+    bold: bool,
+    diagram_face: impl Fn(&str) -> Option<FaceRef>,
+) -> Vec<(FaceRef, &str)> {
+    let mut out = Vec::with_capacity(runs.len());
+    for (face, text) in runs {
+        let (mut from, mut active) = (0, face);
+        for (at, cluster) in text.grapheme_indices(true) {
+            let mut chars = cluster.chars();
+            let has_base = chars.next().is_some_and(|c| !c.is_whitespace() && !wordcraft_doc::math_linear::is_combining(c));
+            let missing_mark = has_base && chars.any(|c| wordcraft_doc::math_linear::is_combining(c) && !face.covers(c));
+            let chosen = if missing_mark && !crate::para::draws_all(face, cluster) {
+                crate::para::cluster_face(cluster, face, diagram_face(cluster), primary, bold, false).unwrap_or(face)
+            } else {
+                face
+            };
+            if chosen.id() != active.id() {
+                if from < at {
+                    out.push((active, &text[from..at]));
+                }
+                (from, active) = (at, chosen);
+            }
+        }
+        out.push((active, &text[from..]));
     }
     out
 }
