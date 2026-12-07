@@ -2970,3 +2970,118 @@ fn compare_ruby_empty_base_preserves_sole_separator_on_reject() {
         assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), "A B old", "{level}: Reject mismatch");
     }
 }
+
+/// #8137: a bookmark between redundant Ruby-boundary spaces (or a renamed bookmark directly
+/// adjacent to Ruby with redundant whitespace inside it) must not leave redundant whitespace
+/// tracked at either word or character granularity, and must keep bookmark/space order intact.
+#[test]
+fn compare_ruby_bookmark_boundary_whitespace_resolves_at_both_granularities() {
+    let tracked_text_runs = |doc: &Document| -> Vec<(String, bool, bool)> {
+        let p = doc.body[0].as_para().unwrap();
+        p.run_ranges()
+            .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+            .filter_map(|(rng, c)| {
+                let text: String = p.text[rng].chars().filter(|&ch| ch != wordcraft_doc::para::OBJ).collect();
+                (!text.is_empty()).then_some((text, c.ins.is_some(), c.del.is_some()))
+            })
+            .collect()
+    };
+    let para_ruby_bookmark = |ruby: InlineObject, before_bm: &str, bm_name: &str, inside_bm: &str, after_bm: &str| {
+        let mut p = Paragraph::new();
+        let props = CharProps::default();
+        p.insert_object(0, ruby, &props).unwrap();
+        let at = p.len();
+        if !before_bm.is_empty() {
+            p.insert_text(at, before_bm, &props).unwrap();
+        }
+        let at = p.len();
+        p.insert_object(at, InlineObject::BookmarkStart { name: bm_name.into() }, &props).unwrap();
+        let at = p.len();
+        if !inside_bm.is_empty() {
+            p.insert_text(at, inside_bm, &props).unwrap();
+        }
+        let at = p.len();
+        p.insert_object(at, InlineObject::BookmarkEnd { name: bm_name.into() }, &props).unwrap();
+        let at = p.len();
+        if !after_bm.is_empty() {
+            p.insert_text(at, after_bm, &props).unwrap();
+        }
+        p
+    };
+
+    // 1. Bookmark between two redundant text-side spaces after Ruby("A "), forward and reverse.
+    for (tag, orig_p, rev_p, level, want_acc, want_rej) in [
+        (
+            "bm-between-spaces-drop-word",
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), " ", "mark", " B", " old"),
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), "", "mark", "B", " new"),
+            "word",
+            "A B new",
+            "A B old",
+        ),
+        (
+            "bm-between-spaces-drop-char",
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), " ", "mark", " B", " old"),
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), "", "mark", "B", " new"),
+            "character",
+            "A B new",
+            "A B old",
+        ),
+        (
+            "bm-between-spaces-add-word",
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), "", "mark", "B", " old"),
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), " ", "mark", " B", " new"),
+            "word",
+            "A   B new",
+            "A   B old",
+        ),
+        (
+            "bm-between-spaces-add-char",
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), "", "mark", "B", " old"),
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), " ", "mark", " B", " new"),
+            "character",
+            "A   B new",
+            "A   B old",
+        ),
+    ] {
+        let (_, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false, "level": level}));
+        assert_eq!(
+            tracked_text_runs(&doc),
+            vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+            "{tag}: only old->new text should be tracked"
+        );
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), want_acc, "{tag}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), want_rej, "{tag}: Reject mismatch");
+    }
+
+    // 2. Renamed bookmark directly after Ruby("A ") with redundant space added inside it:
+    //    no tracked space text, and the space stays inside the bookmark before the inner text.
+    for level in ["word", "character"] {
+        let (_, doc) = compare_ruby_docs(
+            &format!("renamed-bm-space-{level}"),
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), "", "old_mark", "B", ""),
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), "", "new_mark", " B", ""),
+            json!({"whiteSpace": false, "level": level}),
+        );
+        assert!(tracked_text_runs(&doc).is_empty(), "{level}: redundant space inside renamed bookmark must not be tracked");
+        let mut acc_s = Session::new(doc.clone());
+        acc_s.run("review.acceptAll", &json!({})).unwrap();
+        let acc_p = acc_s.doc.body[0].as_para().unwrap();
+        assert_eq!(acc_p.plain_text(), "A  B", "{level}: Accept plain text mismatch");
+        assert_eq!(acc_p.text, format!("{}{} B{}", wordcraft_doc::para::OBJ, wordcraft_doc::para::OBJ, wordcraft_doc::para::OBJ));
+
+        let (_, doc_edit) = compare_ruby_docs(
+            &format!("renamed-bm-space-edit-{level}"),
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), "", "old_mark", "old", ""),
+            para_ruby_bookmark(ruby_with_text("A ", "read", false), "", "new_mark", " new", ""),
+            json!({"whiteSpace": false, "level": level}),
+        );
+        assert_eq!(
+            tracked_text_runs(&doc_edit),
+            vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+            "{level}: only old->new text should be tracked inside renamed bookmark"
+        );
+        assert_eq!(plain_text_after_review_cmd(&doc_edit, "review.acceptAll"), "A  new", "{level}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc_edit, "review.rejectAll"), "A  old", "{level}: Reject mismatch");
+    }
+}

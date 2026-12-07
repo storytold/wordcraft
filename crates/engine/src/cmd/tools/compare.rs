@@ -2456,7 +2456,7 @@ fn coalesce_ws_before_ruby(out: &mut Vec<Tok<'_>>) {
 
 fn ruby_left_idx(toks: &[Tok<'_>], idx: usize) -> Option<usize> {
     let mut j = idx;
-    while j > 0 && toks.get(j - 1).is_some_and(is_transparent_obj_tok) {
+    while j > 0 && toks.get(j - 1).is_some_and(|t| is_transparent_obj_tok(t) || is_ws_only_tok(t)) {
         j -= 1;
     }
     j.checked_sub(1).filter(|&prev| toks.get(prev).is_some_and(is_ruby_tok))
@@ -2464,7 +2464,7 @@ fn ruby_left_idx(toks: &[Tok<'_>], idx: usize) -> Option<usize> {
 
 fn ruby_right_idx(toks: &[Tok<'_>], idx: usize) -> Option<usize> {
     let mut j = idx + 1;
-    while toks.get(j).is_some_and(is_transparent_obj_tok) {
+    while toks.get(j).is_some_and(|t| is_transparent_obj_tok(t) || is_ws_only_tok(t)) {
         j += 1;
     }
     toks.get(j).is_some_and(is_ruby_tok).then_some(j)
@@ -2566,6 +2566,97 @@ impl<'a> RubyWsCtx<'a> {
         };
         base_ws || (self.bounds_a.get(ra).is_some_and(|b| !b.before) && self.bounds_b.get(rb).is_some_and(|b| !b.before))
     }
+
+    fn resolve_gap(&mut self, gap: &[DiffOp], i: &mut usize, j: &mut usize, out: &mut Vec<DiffOp>) {
+        enum GapSide {
+            A(usize),
+            B(usize),
+            Other(DiffOp),
+        }
+        let mut order = Vec::with_capacity(gap.len());
+        let mut a_ops: Vec<(DiffOp, usize)> = Vec::new();
+        let mut b_ops: Vec<(DiffOp, usize)> = Vec::new();
+        for &op in gap {
+            if op.consumes_a() {
+                order.push(GapSide::A(a_ops.len()));
+                a_ops.push((op, *i));
+                *i += 1;
+            } else if op.consumes_b() {
+                order.push(GapSide::B(b_ops.len()));
+                b_ops.push((op, *j));
+                *j += 1;
+            } else {
+                order.push(GapSide::Other(op));
+            }
+        }
+
+        for (op, a_idx) in &mut a_ops {
+            if *op == DiffOp::Del && self.ta.get(*a_idx).is_some_and(is_ws_only_tok) {
+                let left_red = ruby_left_idx(self.ta, *a_idx)
+                    .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_after_redundant(ra, rb, true));
+                let right_red = ruby_right_idx(self.ta, *a_idx)
+                    .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, true));
+                if left_red || right_red {
+                    *op = DiffOp::IgnoreDel;
+                    if let Some(slot) = self.ignored_a.get_mut(*a_idx) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+
+        let mut b_lead_end = 0usize;
+        let mut b_trail_start = b_ops.len();
+        for (b_pos, (op, b_idx)) in b_ops.iter_mut().enumerate() {
+            if *op != DiffOp::Ins || !self.tb.get(*b_idx).is_some_and(is_ws_only_tok) {
+                continue;
+            }
+            let left_red = ruby_left_idx(self.tb, *b_idx)
+                .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
+                .is_some_and(|(ra, rb)| self.edge_after_redundant(ra, rb, false));
+            let right_red = ruby_right_idx(self.tb, *b_idx)
+                .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
+                .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, false));
+            if left_red {
+                *op = DiffOp::KeepIns;
+                b_lead_end = b_pos + 1;
+            } else if right_red {
+                *op = DiffOp::KeepIns;
+                b_trail_start = b_trail_start.min(b_pos);
+            }
+        }
+
+        let has_lead = b_lead_end > 0;
+        let has_trail = b_trail_start < b_ops.len();
+        if !has_lead && !has_trail {
+            for item in order {
+                match item {
+                    GapSide::A(idx) => out.push(a_ops[idx].0),
+                    GapSide::B(idx) => out.push(b_ops[idx].0),
+                    GapSide::Other(op) => out.push(op),
+                }
+            }
+            return;
+        }
+
+        let b_trail_start = b_trail_start.max(b_lead_end);
+        let is_a_transparent = |&(op, a_idx): &(DiffOp, usize)| op == DiffOp::IgnoreDel || self.ta.get(a_idx).is_some_and(is_transparent_obj_tok);
+        let a_lead_end = if has_lead { a_ops.iter().take_while(|x| is_a_transparent(x)).count() } else { 0 };
+        let a_trail_start = if has_trail {
+            a_ops.len().saturating_sub(a_ops[a_lead_end..].iter().rev().take_while(|x| is_a_transparent(x)).count())
+        } else {
+            a_ops.len()
+        };
+
+        out.extend(a_ops[..a_lead_end].iter().map(|&(op, _)| op));
+        out.extend(b_ops[..b_lead_end].iter().map(|&(op, _)| op));
+        out.extend(a_ops[a_lead_end..a_trail_start].iter().map(|&(op, _)| op));
+        out.extend(b_ops[b_lead_end..b_trail_start].iter().map(|&(op, _)| op));
+        out.extend(b_ops[b_trail_start..].iter().map(|&(op, _)| op));
+        out.extend(a_ops[a_trail_start..].iter().map(|&(op, _)| op));
+    }
 }
 
 /// Computes [`RubyBoundary`] for every token in `toks` in two linear passes.
@@ -2635,83 +2726,7 @@ fn resolve_ruby_boundary_ws(ops: &[DiffOp], ta: &[Tok<'_>], bounds_a: &[RubyBoun
         while k < ops.len() && !ops[k].is_untracked() {
             k += 1;
         }
-        let gap = &ops[gap_start..k];
-
-        let mut gap_items: Vec<(DiffOp, usize, usize)> = Vec::with_capacity(gap.len());
-        let mut del_count = 0usize;
-        let mut ins_indices: Vec<usize> = Vec::new();
-        for (pos, &op) in gap.iter().enumerate() {
-            gap_items.push((op, i, j));
-            match op {
-                DiffOp::Del => {
-                    del_count += 1;
-                    i += 1;
-                }
-                DiffOp::Ins => {
-                    ins_indices.push(pos);
-                    j += 1;
-                }
-                _ => {}
-            }
-        }
-
-        let mut remaining_dels = del_count;
-        for (op, a_idx, _) in &mut gap_items {
-            if *op == DiffOp::Del && ta.get(*a_idx).is_some_and(is_ws_only_tok) {
-                let left_red = ruby_left_idx(ta, *a_idx)
-                    .and_then(|ra| ctx.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
-                    .is_some_and(|(ra, rb)| ctx.edge_after_redundant(ra, rb, true));
-                let right_red = ruby_right_idx(ta, *a_idx)
-                    .and_then(|ra| ctx.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
-                    .is_some_and(|(ra, rb)| ctx.edge_before_redundant(ra, rb, true));
-                if left_red || right_red {
-                    *op = DiffOp::IgnoreDel;
-                    if let Some(slot) = ctx.ignored_a.get_mut(*a_idx) {
-                        *slot = true;
-                    }
-                    remaining_dels -= 1;
-                }
-            }
-        }
-
-        let mut leading_keep: Option<usize> = None;
-        let mut trailing_keep: Option<usize> = None;
-        let first_ins = ins_indices.first().copied();
-        let last_ins = ins_indices.last().copied();
-        for &pos in &ins_indices {
-            let b_idx = gap_items[pos].2;
-            if !tb.get(b_idx).is_some_and(is_ws_only_tok) {
-                continue;
-            }
-            let left_red = ruby_left_idx(tb, b_idx)
-                .and_then(|rb| ctx.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
-                .is_some_and(|(ra, rb)| ctx.edge_after_redundant(ra, rb, false));
-            let right_red = ruby_right_idx(tb, b_idx)
-                .and_then(|rb| ctx.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
-                .is_some_and(|(ra, rb)| ctx.edge_before_redundant(ra, rb, false));
-            if left_red && first_ins == Some(pos) {
-                gap_items[pos].0 = DiffOp::KeepIns;
-                leading_keep = Some(pos);
-            } else if right_red && last_ins == Some(pos) {
-                gap_items[pos].0 = DiffOp::KeepIns;
-                trailing_keep = Some(pos);
-            } else if (left_red || right_red) && remaining_dels == 0 {
-                gap_items[pos].0 = DiffOp::KeepIns;
-            }
-        }
-
-        if let Some(pos) = leading_keep {
-            out.push(gap_items[pos].0);
-        }
-        for (pos, &(op, _, _)) in gap_items.iter().enumerate() {
-            if Some(pos) == leading_keep || Some(pos) == trailing_keep {
-                continue;
-            }
-            out.push(op);
-        }
-        if let Some(pos) = trailing_keep {
-            out.push(gap_items[pos].0);
-        }
+        ctx.resolve_gap(&ops[gap_start..k], &mut i, &mut j, &mut out);
     }
     out
 }
