@@ -11,7 +11,9 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
 
 use super::arrange::{align_menu, group_menu, rotate_menu, rotation_field, wrap_menu};
-use super::common::{menu_button, object_readout_size, size_field};
+use wordcraft_engine::cmd::objects::drawn_frame_size;
+
+use super::common::{menu_button, size_field};
 use super::shape::alt_text_group;
 use super::{WordApp, json};
 use crate::colors::Target;
@@ -141,7 +143,7 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("picture.size", tl!("Size"), IconId::new("wordcraft.more").into()).launcher(CommandRef::new("picture.size")), |ui| {
         let (media, w0, h0, crop0, alt0) = match wordcraft_engine::cmd::objects::selected(&app.session) {
             Some((at, wordcraft_doc::para::InlineObject::Image { media, w, h, float, alt, crop, .. })) => {
-                let (w, h) = object_readout_size(&mut app.session, &at, (w, h, &float));
+                let (w, h) = drawn_frame_size(&mut app.session, &at, (w, h, &float));
                 (media, w, h, crop, alt)
             }
             _ => (String::new(), 0.0, 0.0, [0.0; 4], String::new()),

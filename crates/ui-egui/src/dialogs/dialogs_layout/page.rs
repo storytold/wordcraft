@@ -12,7 +12,7 @@ use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use wordcraft_engine::cmd::objects::fit_size;
+use wordcraft_engine::cmd::objects::{drawn_frame_size, fit_size};
 
 use super::{DialogId, WordApp, length_field, percent_field, points};
 use crate::dialogs::host::{Asks, FormHost, WordForm, captioned, labelled};
@@ -65,22 +65,12 @@ fn seen(o: &wordcraft_doc::para::InlineObject, (w, h): (f32, f32)) -> Seen {
     }
 }
 
-/// The object's shown size: its drawn layout rect when a relative page/margin share applies, else its own frame size.
-fn shown_size(app: &mut WordApp, at: &wordcraft_doc::Pos, o: &wordcraft_doc::para::InlineObject) -> Option<(f32, f32)> {
-    let (w, h, float) = o.frame()?;
-    if float.rel_w.is_some() || float.rel_h.is_some() {
-        Some(app.session.layout().object(at, app.session.page_hint).map_or((w, h), |r| (r.rect.w, r.rect.h)))
-    } else {
-        Some((w, h))
-    }
-}
-
 impl SizeForm {
     /// The selected picture's or shape's size; None when nothing that has one is selected.
     pub fn read(app: &mut WordApp) -> Option<SizeForm> {
         use wordcraft_doc::para::InlineObject;
         let (at, o) = wordcraft_engine::cmd::objects::selected(&app.session)?;
-        let (w, h) = shown_size(app, &at, &o)?;
+        let (w, h) = drawn_frame_size(&mut app.session, &at, o.frame()?);
         let full = match &o {
             InlineObject::Image { media, .. } => wordcraft_engine::cmd::objects::original_size(&app.session, media),
             _ => None,
@@ -109,7 +99,7 @@ impl SizeForm {
     /// never work from numbers read from another object or an older state of this one.
     pub fn follow(&mut self, app: &mut WordApp) -> bool {
         match wordcraft_engine::cmd::objects::selected(&app.session) {
-            Some((at, o)) => match shown_size(app, &at, &o) {
+            Some((at, o)) => match o.frame().map(|frame| drawn_frame_size(&mut app.session, &at, frame)) {
                 Some(drawn) if at == self.at && seen(&o, drawn) == self.seen => true,
                 _ => SizeForm::read(app).map(|f| *self = f).is_some(),
             },
