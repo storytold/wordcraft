@@ -492,6 +492,7 @@ fn a_web_save_that_cannot_keep_the_password_downloads_nothing() {
         for name in ["memo.rtf", "memo.txt"] {
             let result = a.run(id, json!({"path": name}));
             assert!(result.as_ref().is_err_and(|e| e.contains("password")), "{id}: {name}: {result:?}");
+            assert!(status_text(&a).contains("password"), "{id}: {name}: the refusal is shown: {}", status_text(&a));
         }
     }
     assert!(files.requests().is_empty(), "nothing was handed to the browser");
