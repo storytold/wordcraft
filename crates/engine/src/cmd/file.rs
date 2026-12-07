@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
         // to undo; it marks the document as changed itself.
         CommandSpec::new("file.encrypt", "Encrypt with Password", "File › Info › Protect Document", encrypt)
-            .params(r#"{"password": string (Word packages and OpenDocument text files (.odt, .ott) are saved encrypted with it) | null or "" (saved unencrypted)}"#)
+            .params(r#"{"password": string (Word packages and OpenDocument text files (.odt, .ott) are saved encrypted with it; a save in another format is refused, a `copy` is not) | null or "" (saved unencrypted)}"#)
             .pure(),
         CommandSpec::new("file.exportPdf", "Export PDF", "File › Export", |s, v| {
             // No path (the command search, say): the app asks where to save, as File › Export
@@ -451,6 +451,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         s.clear_recovery_before_password()?;
         s.password = Some(crate::io::Password::new(pw));
     }
+    if !as_copy {
+        check_keeps_password(s, &name()).map_err(CmdError::Params)?;
+    }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let mut opts = export_options(s, v);
     match v.get("format").filter(|f| !f.is_null()) {
@@ -563,6 +566,18 @@ pub fn export_options(s: &Session, v: &Value) -> crate::io::ExportOptions {
 fn check_strict_output(strict: bool, path: &str) -> Result<(), CmdError> {
     if strict && !crate::strict::is_strict_output(path) {
         return Err(CmdError::Params("`strict` applies to a .pdf or .png output only".into()));
+    }
+    Ok(())
+}
+
+/// A save (not a copy) to the file `name` while the document has a password (#7593): only the
+/// formats [`crate::io::can_encrypt`] names keep it, so any other is refused, writing nothing, as a
+/// `password` given to that save is, instead of putting the document on disk in the clear.
+pub fn check_keeps_password(s: &Session, name: &str) -> Result<(), String> {
+    if s.password.is_some() && !crate::io::can_encrypt(name) {
+        return Err(format!(
+            "{name} can't keep the document's password: only Word documents (.docx, .docm, .dotx, .dotm) and OpenDocument text files (.odt, .ott) can be saved with one. Remove the password (Encrypt with Password) or export a copy"
+        ));
     }
     Ok(())
 }

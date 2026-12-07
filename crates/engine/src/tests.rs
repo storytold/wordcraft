@@ -10624,6 +10624,30 @@ fn pdf_save_with_metric_notices_respects_password_policy() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// #7593: a save to a format that can't be encrypted is refused while Encrypt with Password is
+/// set, as a `password` given to that save is, instead of writing the document in the clear.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_that_cannot_keep_the_password_writes_nothing() {
+    let dir = scratch_dir("password-plain-save");
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "Confidential memo"}));
+    run(&mut a, "file.encrypt", json!({"password": "fixture-memo"}));
+    for name in ["memo.rtf", "memo.txt"] {
+        let target = dir.join(name);
+        let result = a.run("file.save", &json!({"path": target.to_string_lossy()}));
+        assert!(matches!(&result, Err(crate::CmdError::Params(message)) if message.contains("password")), "{name}: {result:?}");
+        assert!(!target.exists(), "{name} was written in the clear");
+        assert!(a.path.is_none() && a.dirty && a.password.is_some(), "{name}");
+    }
+    // An exported copy is the user's explicit choice of a separate, unprotected file.
+    let copy = dir.join("copy.txt");
+    let exported = run(&mut a, "file.save", json!({"path": copy.to_string_lossy(), "copy": true}));
+    assert_eq!(exported["encrypted"], false);
+    assert!(std::fs::read_to_string(&copy).unwrap().contains("Confidential memo"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_conditional_pdf_save_with_metric_notices_updates_the_written_stamp() {
