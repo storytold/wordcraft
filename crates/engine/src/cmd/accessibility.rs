@@ -8,6 +8,7 @@
 //! their wording are our own; the contrast rule uses the WCAG 2 contrast ratio.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::para::{InlineObject, OBJ};
@@ -19,6 +20,40 @@ use wordcraft_doc::{Block, Document, Paragraph, Path, Pos, StoryRef};
 const MAX_ISSUES: usize = 500;
 /// This many empty paragraphs in a row look like spacing made with Enter.
 const BLANK_RUN: usize = 3;
+
+/// How deep [`nested_tables`] looks: past any document's tables (edits stop at
+/// [`wordcraft_doc::table::MAX_TABLE_DEPTH`] and the .docx reader at 24), so the walk stays bounded.
+const TABLE_WALK_DEPTH: usize = 32;
+
+/// Every table inside a cell in `blocks` (at path `at`, inside `depth` tables), with the first
+/// paragraph directly in its cells if it has one, in `out`.
+fn nested_tables(blocks: &[Arc<Block>], at: &mut Vec<u32>, depth: usize, out: &mut BTreeMap<Path, Option<Path>>) {
+    for (i, b) in blocks.iter().enumerate() {
+        let Block::Table(t) = &**b else { continue };
+        at.push(i as u32);
+        let mut first = None;
+        for (r, row) in t.rows.iter().enumerate() {
+            for (c, cell) in row.cells.iter().enumerate() {
+                at.extend([r as u32, c as u32]);
+                if first.is_none()
+                    && let Some(k) = cell.blocks.iter().position(|b| b.as_para().is_some())
+                {
+                    let mut p = at.clone();
+                    p.push(k as u32);
+                    first = Some(Path(p));
+                }
+                if depth + 1 < TABLE_WALK_DEPTH {
+                    nested_tables(&cell.blocks, at, depth + 1, out);
+                }
+                at.truncate(at.len().saturating_sub(2));
+            }
+        }
+        if depth > 0 {
+            out.insert(Path(at.clone()), first);
+        }
+        at.pop();
+    }
+}
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips (each in document order).
 pub fn check(doc: &Document) -> Vec<Value> {
@@ -55,22 +90,15 @@ impl Checker<'_> {
         let mut last_level: Option<u8> = None;
         // Tables with a paragraph of their own (the ones the table rules look at).
         let mut tables: BTreeSet<Path> = BTreeSet::new();
-        // Every table inside a cell, found through any paragraph within it (a table whose cells
-        // hold only other tables has none of its own), with its first own paragraph if it has one.
+        // Every table inside a cell, with its first own paragraph if it has one. Found by walking
+        // the tables, not the paragraphs: the paragraph walk stops short of the deepest tables.
         let mut nested: BTreeMap<Path, Option<Path>> = BTreeMap::new();
+        nested_tables(&doc.body, &mut Vec::new(), 0, &mut nested);
         let mut blank: Vec<Path> = Vec::new();
         for path in doc.para_paths(StoryRef::Body) {
             let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
             if let Some((tp, _, _)) = path.cell() {
                 tables.insert(tp);
-            }
-            // A table path is a top-level block, or three more indexes per cell it sits in.
-            for k in (4..path.0.len()).step_by(3) {
-                let Some(tp) = path.0.get(..k) else { break };
-                let first = nested.entry(Path(tp.to_vec())).or_default();
-                if first.is_none() && k + 3 == path.0.len() {
-                    *first = Some(path.clone());
-                }
             }
             self.objects(&path, p);
             // Empty paragraphs in a row (top level, no section break): spacing made with Enter.
@@ -451,6 +479,58 @@ mod tests {
             }
         }
         assert_eq!(bare, 1, "the fixture has one table with no paragraph of its own");
+    }
+
+    /// Every table in a cell gets the warning, with its own paragraph as the place, however deep.
+    fn every_nested_table_is_reported_at_its_own_paragraph(doc: &Document) {
+        let mut tables = Vec::new();
+        all_tables(&doc.body, &[], &mut tables);
+        let mut inside: Vec<_> = tables.into_iter().filter(|t| t.len() > 1).collect();
+        inside.sort();
+        let issues = super::check(doc);
+        let found: Vec<&serde_json::Value> = issues.iter().filter(|i| i["rule"] == "nestedTable").collect();
+        let mut nested: Vec<Vec<u32>> = found.iter().map(|i| serde_json::from_value(i["where"].clone()).unwrap()).collect();
+        nested.sort();
+        assert_eq!(nested, inside);
+        for i in found {
+            let pos: wordcraft_doc::Pos = serde_json::from_value(i["pos"].clone()).unwrap();
+            assert!(doc.para(StoryRef::Body, &pos.path).is_some(), "{pos:?} is a paragraph");
+            assert_eq!(serde_json::to_value(pos.path.cell().unwrap().0.0).unwrap(), i["where"], "in the table itself");
+        }
+    }
+
+    #[test]
+    fn tables_nested_deeper_than_the_paragraph_walk_are_reported() {
+        // As deep as editing allows: each table inserted in the cell of the one before.
+        let mut s = Session::new(Document::from_text("Intro"));
+        s.doc.core.title = "T".into();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        for _ in 0..wordcraft_doc::table::MAX_TABLE_DEPTH {
+            s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        }
+        let mut tables = Vec::new();
+        all_tables(&s.doc.body, &[], &mut tables);
+        let deepest = tables.iter().map(|t| Path(t.clone()).depth()).max().unwrap();
+        assert!(deepest > wordcraft_doc::PARA_WALK_DEPTH, "the tables go deeper than the paragraph walk ({deepest})");
+        every_nested_table_is_reported_at_its_own_paragraph(&s.doc);
+
+        // Deeper still, as a .docx file can be, saved and opened again: each table with its own
+        // paragraph after the table inside it.
+        let mut t = Table::new(1, 1, 200.0);
+        for _ in 1..24 {
+            let mut outer = Table::new(1, 1, 200.0);
+            outer.rows[0].cells[0].blocks.insert(0, Arc::new(Block::Table(t)));
+            t = outer;
+        }
+        let mut doc = Document::from_text("Intro");
+        doc.core.title = "T".into();
+        doc.body.push(Arc::new(Block::Table(t)));
+        doc.body.push(para_block(Paragraph::new()));
+        let back = wordcraft_docx::read(&wordcraft_docx::write(&doc).unwrap()).unwrap();
+        let mut tables = Vec::new();
+        all_tables(&back.body, &[], &mut tables);
+        assert!(tables.len() > wordcraft_doc::table::MAX_TABLE_DEPTH, "the .docx keeps {} levels", tables.len());
+        every_nested_table_is_reported_at_its_own_paragraph(&back);
     }
 
     #[test]
