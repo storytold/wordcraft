@@ -460,7 +460,29 @@ fn moved_sole_withheld_constructor_is_rejected_by_surface_audit() {
     let err = audit_crate_boundary(&tmp.root).expect_err("nesting sole Withheld(...) in inner fn must fail");
     assert!(err.contains("CheckCtx::issue_withheld"), "expected CheckCtx::issue_withheld error, got: {err}");
 
-    // Positive control: raw-spelled `r#CheckCtx` / `r#issue_withheld` still passes.
+    // Mutation D (Astra Finding 4): hide sole construction inside a nested `fn` whose return type
+    // carries a braced const generic argument (`Identity<{ 2 - 1 }, Withheld<'s>>`).
+    let nested_braced_const = orig.replacen(
+        target,
+        "        type Identity<const N: usize, T> = T;\n        fn rogue<'s>(b: InvariantBrand<'s>) -> Identity<{ 2 - 1 }, Withheld<'s>> { Withheld(b) }\n        rogue(self._brand)\n    }",
+        1,
+    );
+    fs::write(&authority_path, &nested_braced_const).unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("nesting sole Withheld(...) in inner fn with braced const arg must fail");
+    assert!(err.contains("CheckCtx::issue_withheld"), "expected CheckCtx::issue_withheld error, got: {err}");
+
+    // Mutation E: hide sole construction inside a nested `fn` whose `where`-clause carries a
+    // braced const generic argument (including a `->` return arrow inside bounds).
+    let nested_where_const = orig.replacen(
+        target,
+        "        type Identity<const N: usize, T> = T;\n        fn rogue<'s, F>(b: InvariantBrand<'s>) -> Withheld<'s> where F: Fn() -> Identity<{ 2 - 1 }, ()> { Withheld(b) }\n        rogue::<fn()>(self._brand)\n    }",
+        1,
+    );
+    fs::write(&authority_path, &nested_where_const).unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("nesting sole Withheld(...) in inner fn with where-clause braced const arg must fail");
+    assert!(err.contains("CheckCtx::issue_withheld"), "expected CheckCtx::issue_withheld error, got: {err}");
+
+    // Positive control 1: raw-spelled `r#CheckCtx` / `r#issue_withheld` still passes.
     let raw_spelled = orig.replacen("impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {", "impl<'scope, 'pkg> r#CheckCtx<'scope, 'pkg> {", 1).replacen(
         "fn issue_withheld(",
         "fn r#issue_withheld(",
@@ -469,6 +491,21 @@ fn moved_sole_withheld_constructor_is_rejected_by_surface_audit() {
     assert_ne!(raw_spelled, orig);
     fs::write(&authority_path, &raw_spelled).unwrap();
     audit_crate_boundary(&tmp.root).expect("raw-spelled CheckCtx::issue_withheld must pass");
+
+    // Positive control 2: legitimate `CheckCtx::issue_withheld` whose signature itself carries a
+    // braced const generic argument (and where-clause const generic argument) must still pass.
+    let sig_target = "    fn issue_withheld(&mut self, message: String, deduplicate: bool) -> Withheld<'scope> {";
+    assert!(orig.contains(sig_target), "expected CheckCtx::issue_withheld signature in authority.rs");
+    let braced_const_sig = format!(
+        "type Identity<const N: usize, T> = T;\n{}",
+        orig.replacen(
+            sig_target,
+            "    fn issue_withheld(&mut self, message: String, deduplicate: bool) -> Identity<{ 2 - 1 }, Withheld<'scope>> where Identity<{ 1 + 1 }, ()>: Copy {",
+            1,
+        )
+    );
+    fs::write(&authority_path, &braced_const_sig).unwrap();
+    audit_crate_boundary(&tmp.root).expect("legitimate CheckCtx::issue_withheld with braced const generic signature must pass");
 
     fs::write(&authority_path, &orig).unwrap();
 }
@@ -868,15 +905,33 @@ fn group_is_cfg_test(group: &proc_macro2::Group) -> bool {
     false
 }
 
-fn skip_single_item(tokens: &[TokenTree], mut i: usize) -> usize {
+fn is_arrow_gt(tokens: &[TokenTree], idx: usize) -> bool {
+    idx > 0
+        && matches!(
+            &tokens[idx - 1],
+            TokenTree::Punct(prev) if prev.spacing() == proc_macro2::Spacing::Joint && matches!(prev.as_char(), '-' | '=')
+        )
+}
+
+fn find_item_end(tokens: &[TokenTree], mut i: usize) -> Option<(usize, Option<&proc_macro2::Group>)> {
+    let mut angle_depth = 0usize;
     while i < tokens.len() {
         match &tokens[i] {
-            TokenTree::Punct(p) if p.as_char() == ';' => return i + 1,
-            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => return i + 1,
-            _ => i += 1,
+            TokenTree::Punct(p) if p.as_char() == '<' => angle_depth += 1,
+            TokenTree::Punct(p) if p.as_char() == '>' && !is_arrow_gt(tokens, i) => {
+                angle_depth = angle_depth.saturating_sub(1);
+            }
+            TokenTree::Punct(p) if p.as_char() == ';' && angle_depth == 0 => return Some((i + 1, None)),
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace && angle_depth == 0 => return Some((i + 1, Some(g))),
+            _ => {}
         }
+        i += 1;
     }
-    i
+    None
+}
+
+fn skip_single_item(tokens: &[TokenTree], start: usize) -> usize {
+    find_item_end(tokens, start).map_or(tokens.len(), |(next, _)| next)
 }
 
 fn is_mod_body(tokens: &[TokenTree], brace_idx: usize) -> bool {
@@ -963,7 +1018,7 @@ fn skip_angle_brackets(tokens: &[TokenTree], mut i: usize) -> usize {
         if let TokenTree::Punct(p) = &tokens[i] {
             if p.as_char() == '<' {
                 depth += 1;
-            } else if p.as_char() == '>' {
+            } else if p.as_char() == '>' && !is_arrow_gt(tokens, i) {
                 depth -= 1;
                 if depth == 0 {
                     return i + 1;
@@ -986,16 +1041,10 @@ fn inherent_impl_body(tokens: &[TokenTree], impl_idx: usize, target_type: &str) 
             TokenTree::Punct(p) if p.as_char() == '<' => i = skip_angle_brackets(tokens, i),
             TokenTree::Ident(id) if id == "for" => return None,
             TokenTree::Ident(id) if id == "where" => {
-                i += 1;
-                while i < tokens.len() {
-                    if let TokenTree::Group(g) = &tokens[i]
-                        && g.delimiter() == Delimiter::Brace
-                    {
-                        return saw_target.then(|| (g.stream().into_iter().collect(), i + 1));
-                    }
-                    i += 1;
-                }
-                return None;
+                return find_item_end(tokens, i + 1).and_then(|(next, body)| {
+                    let body = body?;
+                    saw_target.then(|| (body.stream().into_iter().collect(), next))
+                });
             }
             TokenTree::Ident(id) => {
                 if !saw_target {
@@ -1017,18 +1066,14 @@ fn find_fn_bodies_in_impl(tokens: &[TokenTree], method_name: &str) -> Vec<Vec<To
     let mut i = 0;
     while i < tokens.len() {
         if is_keyword(tokens, i, "fn") && is_ident(tokens, i + 1, method_name) {
-            let mut j = i + 2;
-            while j < tokens.len() {
-                match &tokens[j] {
-                    TokenTree::Punct(p) if p.as_char() == ';' => break,
-                    TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
-                        bodies.push(g.stream().into_iter().collect());
-                        i = j;
-                        break;
-                    }
-                    _ => j += 1,
-                }
+            let Some((next, maybe_body)) = find_item_end(tokens, i + 2) else {
+                break;
+            };
+            if let Some(body) = maybe_body {
+                bodies.push(body.stream().into_iter().collect());
             }
+            i = next;
+            continue;
         }
         i += 1;
     }
@@ -1114,16 +1159,11 @@ fn audit_authority_visibility(tokens: &[TokenTree], forbidden_types: &[&str], fo
 
 fn find_struct_body(tokens: &[TokenTree], struct_name: &str) -> Option<Vec<TokenTree>> {
     for i in 0..tokens.len() {
-        if matches!(&tokens[i], TokenTree::Ident(id) if id == "struct")
-            && matches!(tokens.get(i + 1), Some(TokenTree::Ident(name)) if ident_eq_normalized(name, struct_name))
+        if is_keyword(tokens, i, "struct")
+            && is_ident(tokens, i + 1, struct_name)
+            && let Some((_, Some(body))) = find_item_end(tokens, i + 2)
         {
-            for tt in &tokens[i + 2..] {
-                if let TokenTree::Group(g) = tt
-                    && g.delimiter() == Delimiter::Brace
-                {
-                    return Some(g.stream().into_iter().collect());
-                }
-            }
+            return Some(body.stream().into_iter().collect());
         }
     }
     None
