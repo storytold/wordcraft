@@ -12,7 +12,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ownership::{OwnerContext, PartGraph, owner_scopes};
 use crate::package::{
@@ -37,46 +36,31 @@ impl<'a> RawZip<'a> {
     }
 }
 
-/// Unique per-seal package instance identity binding [`PartRef`] and scope witnesses to one [`SealedPackage`].
+/// Generative invariant lifetime brand binding handles, scope witnesses, withholding tokens,
+/// and views to a single [`SealedPackage::with_context`] invocation at compile time.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct PackageId(u64);
+struct InvariantBrand<'scope>(PhantomData<fn(&'scope ()) -> &'scope ()>);
 
-impl PackageId {
-    fn next() -> Self {
-        static NEXT_PACKAGE_ID: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT_PACKAGE_ID.fetch_add(1, Ordering::Relaxed))
+impl<'scope> InvariantBrand<'scope> {
+    #[inline]
+    fn new() -> Self {
+        Self(PhantomData)
     }
 }
 
-/// Unique per-context identity binding scope witnesses and withholding tokens to one [`CheckCtx`].
+/// Opaque handle proving a part was resolved through `package::authority` within one branded
+/// [`CheckCtx`] scope. Cannot be forged outside `package::authority` and cannot be passed across
+/// packages or across distinct validation contexts (compile-time invariant lifetime error).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct ContextId(u64);
-
-impl ContextId {
-    fn next() -> Self {
-        static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed))
-    }
-}
-
-/// Opaque handle proving a part was resolved through `package::authority` for one specific [`SealedPackage`].
-/// Cannot be forged outside `package::authority` and cannot open a slot in a different package.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct PartRef<'pkg> {
-    pkg_id: PackageId,
+pub struct PartRef<'scope> {
     id: usize,
-    _lt: PhantomData<&'pkg SealedPackage>,
+    _brand: InvariantBrand<'scope>,
 }
 
-impl<'pkg> PartRef<'pkg> {
-    /// Construct a handle for an internal entry index inside `package::authority`.
-    fn new(pkg_id: PackageId, id: usize) -> Self {
-        Self { pkg_id, id, _lt: PhantomData }
-    }
-
-    /// Retrieve the owning package identity inside `package::authority`.
-    fn package_id(self) -> PackageId {
-        self.pkg_id
+impl<'scope> PartRef<'scope> {
+    /// Construct a branded handle for an internal entry index inside `package::authority`.
+    fn new(id: usize, brand: InvariantBrand<'scope>) -> Self {
+        Self { id, _brand: brand }
     }
 
     /// Retrieve the internal entry index inside `package::authority`.
@@ -86,25 +70,26 @@ impl<'pkg> PartRef<'pkg> {
 }
 
 /// Authority-sealed handle proving a part was already selected by [`XmlPartIter`] as an
-/// XML-classified part for one specific [`SealedPackage`], avoiding redundant reclassification.
+/// XML-classified part within one branded [`CheckCtx`] scope, avoiding redundant reclassification.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct XmlPartRef<'pkg>(PartRef<'pkg>);
+pub struct XmlPartRef<'scope>(PartRef<'scope>);
 
-impl<'pkg> XmlPartRef<'pkg> {
-    pub(crate) fn as_part_ref(self) -> PartRef<'pkg> {
+impl<'scope> XmlPartRef<'scope> {
+    pub(crate) fn as_part_ref(self) -> PartRef<'scope> {
         self.0
     }
 }
 
-/// Zero-allocation iterator over opaque [`PartRef`] handles in a [`SealedPackage`].
-pub(crate) struct PartIter<'pkg> {
+/// Zero-allocation iterator over branded [`PartRef`] handles in a [`SealedPackage`].
+pub(crate) struct PartIter<'pkg, 'scope> {
     pkg: &'pkg SealedPackage,
     next: usize,
     xml_only: bool,
+    _brand: InvariantBrand<'scope>,
 }
 
-impl<'pkg> Iterator for PartIter<'pkg> {
-    type Item = PartRef<'pkg>;
+impl<'pkg, 'scope> Iterator for PartIter<'pkg, 'scope> {
+    type Item = PartRef<'scope>;
 
     fn next(&mut self) -> Option<Self::Item> {
         observation_contract! {
@@ -125,68 +110,54 @@ impl<'pkg> Iterator for PartIter<'pkg> {
             if self.xml_only && !self.pkg.is_xml_part_name(&entry.name) {
                 continue;
             }
-            return Some(PartRef::new(self.pkg.id, idx));
+            return Some(PartRef::new(idx, self._brand));
         }
         None
     }
 }
 
 /// Zero-allocation iterator over authority-verified [`XmlPartRef`] handles in legacy archive order.
-pub(crate) struct XmlPartIter<'pkg> {
-    inner: PartIter<'pkg>,
+pub(crate) struct XmlPartIter<'pkg, 'scope> {
+    inner: PartIter<'pkg, 'scope>,
 }
 
-impl<'pkg> Iterator for XmlPartIter<'pkg> {
-    type Item = XmlPartRef<'pkg>;
+impl<'pkg, 'scope> Iterator for XmlPartIter<'pkg, 'scope> {
+    type Item = XmlPartRef<'scope>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(XmlPartRef)
     }
 }
 
-/// Private-field withholding token bound to the [`CheckCtx`] that issued it.
+/// Private-field withholding token bound at compile time to the [`CheckCtx`] that issued it.
 /// Checks cannot construct `Withheld` without going through `CheckCtx::issue_withheld`, which
-/// atomically records its coverage note and marks that context's run incomplete.
+/// atomically records its coverage note (at positive `limits.notes`) and marks that context's run
+/// incomplete.
 #[must_use]
-pub(crate) struct Withheld(ContextId);
+pub struct Withheld<'scope>(InvariantBrand<'scope>);
 
 /// Result of a check that may withhold on unresolved or out-of-scope package inputs.
-pub(crate) type CheckResult = Result<(), Withheld>;
+pub(crate) type CheckResult<'scope> = Result<(), Withheld<'scope>>;
 
-/// Scope witness: package passed OPC container admission for one package and context.
+/// Scope witness: package passed OPC container admission for one branded context.
 /// In PR 1A legacy mode this carries no new withholding behaviour yet.
 #[derive(Clone, Copy)]
-pub(crate) struct OpcScope {
-    pkg_id: PackageId,
-    ctx_id: ContextId,
+pub struct OpcScope<'scope> {
+    _brand: InvariantBrand<'scope>,
 }
 
-impl OpcScope {
-    fn matches(self, ctx: &CheckCtx<'_, '_>) -> bool {
-        self.pkg_id == ctx.pkg.id && self.ctx_id == ctx.id
-    }
-}
-
-/// Scope witness: `_rels/.rels` entry-point profile is admitted for one package and context.
+/// Scope witness: `_rels/.rels` entry-point profile is admitted for one branded context.
 /// In PR 1A legacy mode this delegates to existing entry-point profile handling.
 #[derive(Clone, Copy)]
-pub(crate) struct EntryScope {
-    pkg_id: PackageId,
-    ctx_id: ContextId,
+pub struct EntryScope<'scope> {
+    _brand: InvariantBrand<'scope>,
 }
 
-/// Scope witness: Transitional WordprocessingML document profile is admitted for one package and context.
+/// Scope witness: Transitional WordprocessingML document profile is admitted for one branded context.
 /// In PR 1A legacy mode this delegates to existing owner-root profile handling.
 #[derive(Clone, Copy)]
-pub(crate) struct TransitionalScope {
-    pkg_id: PackageId,
-    ctx_id: ContextId,
-}
-
-impl TransitionalScope {
-    fn matches(self, ctx: &CheckCtx<'_, '_>) -> bool {
-        self.pkg_id == ctx.pkg.id && self.ctx_id == ctx.id
-    }
+pub struct TransitionalScope<'scope> {
+    _brand: InvariantBrand<'scope>,
 }
 
 /// Borrowed read-only view of raw central-directory records for authority-internal prefix checks
@@ -270,9 +241,9 @@ struct SealedEntry {
 
 /// Sealed package state constructed by consuming a [`RawZip`] by value.
 /// All fields are private to `package::authority`; callers interact exclusively through
-/// [`CheckCtx`], opaque [`PartRef`] handles, and sealed scope/view accessors.
-pub(crate) struct SealedPackage {
-    id: PackageId,
+/// [`SealedPackage::with_context`], [`CheckCtx`], branded [`PartRef`] handles, and sealed
+/// scope/view accessors.
+pub struct SealedPackage {
     entries: Vec<SealedEntry>,
     /// Declared total record count from the verified central directory, if parsed.
     directory_total: Option<u64>,
@@ -406,7 +377,6 @@ impl SealedPackage {
         let reachable = reachability(&rels, main_name);
 
         Some(Self {
-            id: PackageId::next(),
             entries,
             directory_total,
             collapsed_names,
@@ -426,46 +396,44 @@ impl SealedPackage {
         })
     }
 
-    /// Legacy lookup returning an opaque [`PartRef`] matching `name` (case-insensitive, leading `/` ignored).
-    pub(crate) fn part_ref_by_name_legacy(&self, name: &str) -> Resolution<PartRef<'_>> {
+    /// Private branded lookup matching `name` (case-insensitive, leading `/` ignored).
+    /// Branded [`PartRef`] handles are minted exclusively inside [`CheckCtx`].
+    fn part_ref_by_name_legacy<'scope>(&self, name: &str, brand: InvariantBrand<'scope>) -> Resolution<PartRef<'scope>> {
         observation_contract! {
             rules: "-";
             collections: "field.entries*1";
-            scope: "package entry identity and opaque PartRef handle; named unreadable entries remain present";
+            scope: "package entry identity and branded PartRef handle; named unreadable entries remain present";
             loss: "archive entry cap or unreadable entry with unrecoverable identity; named byte/decode loss preserves presence";
             fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown";
             package_loss: "independent";
         }
 
         let n = name.trim_start_matches('/');
-        let found = self.entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)).map(|idx| PartRef::new(self.id, idx));
+        let found = self.entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)).map(|idx| PartRef::new(idx, brand));
         Resolution::discovered(found, !self.entries_truncated && !self.identity_incomplete)
     }
 
-    /// Resolve a [`PartRef`] back to its stored entry inside `package::authority`, verifying
-    /// package instance identity so a handle from another package can never open a slot here.
+    /// Resolve a branded [`PartRef`] back to its stored entry inside `package::authority`.
+    /// Scope/package membership is statically guaranteed by the invariant `'scope` brand.
     fn slot(&self, part: PartRef<'_>) -> Option<&SealedEntry> {
         observation_contract! {
             rules: "-";
             collections: "field.entries*1";
-            scope: "internal slot lookup by opaque PartRef inside package::authority";
+            scope: "internal slot lookup by branded PartRef inside package::authority";
             loss: "archive entry cap";
-            fallback: "returns None if package identity disagrees or index is out of range";
+            fallback: "returns None if index is out of range";
             package_loss: "independent";
         }
 
-        if part.package_id() != self.id {
-            return None;
-        }
         self.entries.get(part.index())
     }
 
-    /// Stored case-preserving part name for an opaque [`PartRef`].
-    pub(crate) fn part_name(&self, part: PartRef<'_>) -> &str {
+    /// Stored case-preserving part name for a branded [`PartRef`], internal to `package::authority`.
+    fn part_name(&self, part: PartRef<'_>) -> &str {
         self.slot(part).map_or("", |e| e.name.as_str())
     }
 
-    /// Raw decompressed bytes for an opaque [`PartRef`], internal to `package::authority`.
+    /// Raw decompressed bytes for a branded [`PartRef`], internal to `package::authority`.
     fn part_bytes(&self, part: PartRef<'_>) -> Option<&[u8]> {
         observation_contract! {
             rules: "-";
@@ -479,29 +447,34 @@ impl SealedPackage {
         self.slot(part).and_then(|e| e.bytes.as_deref())
     }
 
-    /// Strictly decoded XML/text content for an opaque [`PartRef`], internal to `package::authority`.
+    /// Strictly decoded XML/text content for a branded [`PartRef`], internal to `package::authority`.
     fn part_decoded(&self, part: PartRef<'_>) -> Option<&str> {
         self.slot(part).and_then(|e| e.decoded.as_deref())
     }
 
-    /// Strict decode error recorded for an opaque [`PartRef`], internal to `package::authority`.
+    /// Strict decode error recorded for a branded [`PartRef`], internal to `package::authority`.
     fn part_decode_error(&self, part: PartRef<'_>) -> Option<&crate::scan::DecodeError> {
         self.slot(part).and_then(|e| e.decode_error.as_ref())
     }
 
-    /// Whether the part's bytes/text could not be read.
-    pub(crate) fn part_content_unavailable(&self, part: PartRef<'_>) -> bool {
+    /// Whether the part's bytes/text could not be read, internal to `package::authority`.
+    fn part_content_unavailable(&self, part: PartRef<'_>) -> bool {
         self.slot(part).is_none_or(|e| e.content_unavailable)
     }
 
-    /// Iterate non-directory file parts in legacy archive order, yielding only opaque [`PartRef`] handles.
-    pub(crate) fn file_parts(&self) -> PartIter<'_> {
-        PartIter { pkg: self, next: 0, xml_only: false }
-    }
+    /// Iterate non-directory file part names in legacy archive order (for ownership graph construction
+    /// without minting unbranded [`PartRef`] handles outside [`CheckCtx`]).
+    pub(crate) fn file_part_names(&self) -> impl Iterator<Item = &str> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.entries*1";
+            scope: "sealed iteration over examined non-directory package part names";
+            loss: "archive entry cap";
+            fallback: "yields only retained prefix names";
+            package_loss: "independent";
+        }
 
-    /// Iterate non-directory XML-classified parts in legacy archive order, yielding authority-verified [`XmlPartRef`] handles.
-    pub(crate) fn xml_file_parts(&self) -> XmlPartIter<'_> {
-        XmlPartIter { inner: PartIter { pkg: self, next: 0, xml_only: true } }
+        self.entries.iter().filter(|e| !e.is_dir).map(|e| e.name.as_str())
     }
 
     /// Whether `name` is classified as XML by the package's single XML classification (J4).
@@ -518,8 +491,8 @@ impl SealedPackage {
         self.xml_parts.contains(&name.to_ascii_lowercase())
     }
 
-    /// Content type of an opaque [`PartRef`] (witness-gated lookup).
-    pub(crate) fn content_type_of_part(&self, part: PartRef<'_>) -> Option<&str> {
+    /// Content type of a branded [`PartRef`], internal to `package::authority`.
+    fn content_type_of_part(&self, part: PartRef<'_>) -> Option<&str> {
         observation_contract! {
             rules: "-";
             collections: "field.content_types*1";
@@ -786,8 +759,8 @@ impl SealedPackage {
             && !self.rels.iter().any(|rp| rp.incomplete)
     }
 
-    /// Legacy content-type singleton lookup returning an opaque [`PartRef`].
-    pub(crate) fn find_by_type_legacy(&self, ct: &str) -> Resolution<PartRef<'_>> {
+    /// Private legacy content-type singleton lookup returning a branded [`PartRef`].
+    fn find_by_type_legacy<'scope>(&self, ct: &str, brand: InvariantBrand<'scope>) -> Resolution<PartRef<'scope>> {
         observation_contract! {
             rules: "-";
             collections: "field.content_types*1,field.entries*1";
@@ -802,7 +775,7 @@ impl SealedPackage {
             .iter()
             .enumerate()
             .filter(|(_, e)| !e.is_dir && self.content_types.of(&e.name) == Some(ct))
-            .map(|(i, _)| PartRef::new(self.id, i));
+            .map(|(i, _)| PartRef::new(i, brand));
         let first = candidates.next();
         if candidates.next().is_some() {
             return Resolution::Ambiguous("multiple content-type candidates compete");
@@ -810,8 +783,8 @@ impl SealedPackage {
         Resolution::discovered(first, !self.discovery_unavailable(None))
     }
 
-    /// Select an owner's official role target, deduplicating canonical part identities.
-    pub(crate) fn owner_rel_part_legacy(&self, owner: &str, kind: &str) -> Resolution<PartRef<'_>> {
+    /// Private owner official role target lookup returning a branded [`PartRef`].
+    fn owner_rel_part_legacy<'scope>(&self, owner: &str, kind: &str, brand: InvariantBrand<'scope>) -> Resolution<PartRef<'scope>> {
         observation_contract! {
             rules: "-";
             collections: "field.rels*1";
@@ -837,7 +810,7 @@ impl SealedPackage {
             }
         }
         match target {
-            Some(name) => match self.part_ref_by_name_legacy(name) {
+            Some(name) => match self.part_ref_by_name_legacy(name, brand) {
                 Resolution::One(part) => Resolution::One(part),
                 Resolution::Absent => Resolution::discovered(None, !self.discovery_unavailable(Some(owner))),
                 Resolution::Unknown(reason) => Resolution::Unknown(reason),
@@ -848,16 +821,27 @@ impl SealedPackage {
     }
 
     /// Resolve a role without recording coverage, including the explicit no-owner fallback.
-    fn owner_rel_selection_legacy(&self, owner: Option<&str>, kind: &str, ct: &str) -> Resolution<PartRef<'_>> {
+    fn owner_rel_selection_legacy<'scope>(
+        &self,
+        owner: Option<&str>,
+        kind: &str,
+        ct: &str,
+        brand: InvariantBrand<'scope>,
+    ) -> Resolution<PartRef<'scope>> {
         match owner {
-            Some(owner) => self.owner_rel_part_legacy(owner, kind),
-            None => self.find_by_type_legacy(ct),
+            Some(owner) => self.owner_rel_part_legacy(owner, kind, brand),
+            None => self.find_by_type_legacy(ct, brand),
         }
     }
 
-    /// Create a [`CheckCtx`] bound to this sealed package and accumulator.
-    pub(crate) fn context<'pkg, 'acc>(&'pkg self, acc: &'acc mut Acc) -> CheckCtx<'pkg, 'acc> {
-        CheckCtx { id: ContextId::next(), pkg: self, acc }
+    /// Enter a branded [`CheckCtx`] bound to this sealed package and accumulator.
+    ///
+    /// The generative invariant `'scope` lifetime makes passing any [`PartRef`], [`XmlPartRef`],
+    /// [`ContentTypesView`], [`OwnerScope`], [`SelectedSupportingPart`], [`Withheld`], or scope
+    /// witness across packages or across distinct contexts a compile-time error.
+    pub(crate) fn with_context<'pkg, R>(&'pkg self, acc: &'pkg mut Acc, f: impl for<'scope> FnOnce(&mut CheckCtx<'scope, 'pkg>) -> R) -> R {
+        let mut ctx = CheckCtx { _brand: InvariantBrand::new(), pkg: self, acc };
+        f(&mut ctx)
     }
 }
 
@@ -939,16 +923,17 @@ impl<'acc> FindingSink<'acc> {
     }
 }
 
-/// Read-only view of `[Content_Types].xml` bound to a [`SealedPackage`], obtained only through
-/// a verified scope witness on [`CheckCtx`].
+/// Read-only view of `[Content_Types].xml` bound to a [`SealedPackage`] and branded `'scope`,
+/// obtained only through a scope witness on [`CheckCtx`].
 #[derive(Clone, Copy)]
-pub(crate) struct ContentTypesView<'pkg> {
+pub struct ContentTypesView<'pkg, 'scope> {
     pkg: &'pkg SealedPackage,
+    _brand: InvariantBrand<'scope>,
 }
 
-impl<'pkg> ContentTypesView<'pkg> {
-    /// Look up the effective content type of an unambiguously resolved [`PartRef`].
-    pub(crate) fn lookup_part(&self, part: PartRef<'pkg>) -> Option<&'pkg str> {
+impl<'pkg, 'scope> ContentTypesView<'pkg, 'scope> {
+    /// Look up the effective content type of an unambiguously resolved, in-scope [`PartRef`].
+    pub(crate) fn lookup_part(&self, part: PartRef<'scope>) -> Option<&'pkg str> {
         self.pkg.content_type_of_part(part)
     }
 
@@ -998,26 +983,22 @@ impl<'pkg> ContentTypesView<'pkg> {
     }
 }
 
-/// Authority-sealed document owner scope bound to one [`SealedPackage`].
-/// Constructed only by [`CheckCtx::owner_scopes`]; callers cannot forge an arbitrary owner path
-/// or request fallback content-type selection when established owners exist.
+/// Authority-sealed document owner scope bound at compile time to one branded [`CheckCtx`] scope.
+/// Constructed only by [`CheckCtx::owner_scopes`]; callers cannot forge an arbitrary owner path,
+/// pass an owner across contexts/packages, or request fallback selection when established owners exist.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct OwnerScope {
-    pkg_id: PackageId,
+pub struct OwnerScope<'scope> {
     context: OwnerContext,
+    _brand: InvariantBrand<'scope>,
 }
 
-impl OwnerScope {
+impl<'scope> OwnerScope<'scope> {
     pub(crate) fn root(&self) -> Option<&str> {
         self.context.root()
     }
 
     pub(crate) fn is_fallback(&self) -> bool {
         matches!(self.context, OwnerContext::Fallback)
-    }
-
-    fn matches_pkg(&self, pkg: &SealedPackage) -> bool {
-        self.pkg_id == pkg.id
     }
 }
 
@@ -1095,12 +1076,13 @@ impl SupportingRole {
 /// Exposes the selected name immediately (for cache checks) while deferring legacy secondary
 /// name re-lookup and decoded text extraction until actually consumed.
 #[derive(Clone, Copy)]
-pub(crate) struct SelectedSupportingPart<'pkg> {
-    part: PartRef<'pkg>,
+pub struct SelectedSupportingPart<'pkg, 'scope> {
+    #[allow(dead_code)]
+    part: PartRef<'scope>,
     name: &'pkg str,
 }
 
-impl<'pkg> SelectedSupportingPart<'pkg> {
+impl<'pkg, 'scope> SelectedSupportingPart<'pkg, 'scope> {
     pub(crate) fn name(self) -> &'pkg str {
         self.name
     }
@@ -1108,20 +1090,21 @@ impl<'pkg> SelectedSupportingPart<'pkg> {
 
 /// Pure single-part text IR handed to categorized supporting-part and custom-XML extractors.
 #[derive(Clone, Copy)]
-pub(crate) struct ResolvedTextPart<'pkg> {
-    pub(crate) part: PartRef<'pkg>,
+pub(crate) struct ResolvedTextPart<'pkg, 'scope> {
+    pub(crate) part: PartRef<'scope>,
     pub(crate) name: &'pkg str,
     pub(crate) decoded: Option<&'pkg str>,
 }
 
 /// Lazy streaming iterator over custom-XML item-properties parts without materializing a `Vec`.
-pub(crate) struct CustomXmlPropsIter<'pkg> {
+pub(crate) struct CustomXmlPropsIter<'pkg, 'scope> {
     pkg: &'pkg SealedPackage,
     next: usize,
+    _brand: InvariantBrand<'scope>,
 }
 
-impl<'pkg> Iterator for CustomXmlPropsIter<'pkg> {
-    type Item = ResolvedTextPart<'pkg>;
+impl<'pkg, 'scope> Iterator for CustomXmlPropsIter<'pkg, 'scope> {
+    type Item = ResolvedTextPart<'pkg, 'scope>;
 
     fn next(&mut self) -> Option<Self::Item> {
         observation_contract! {
@@ -1137,7 +1120,7 @@ impl<'pkg> Iterator for CustomXmlPropsIter<'pkg> {
             let idx = self.next;
             self.next += 1;
             if !e.is_dir && self.pkg.content_types.of(&e.name) == Some(crate::package::CUSTOM_XML_PROPS_CONTENT_TYPE) {
-                return Some(ResolvedTextPart { part: PartRef::new(self.pkg.id, idx), name: &e.name, decoded: e.decoded.as_deref() });
+                return Some(ResolvedTextPart { part: PartRef::new(idx, self._brand), name: &e.name, decoded: e.decoded.as_deref() });
             }
         }
         None
@@ -1249,7 +1232,6 @@ pub(crate) enum CoverageReason {
     CustomPropertiesUnavailable(&'static str, &'static str),
     UnresolvedPart(String, &'static str),
     IncompleteDirectory(Option<u64>, usize),
-    MismatchedScope,
 }
 
 impl CoverageReason {
@@ -1276,96 +1258,56 @@ impl CoverageReason {
                 "the zip central directory holds {total} records, more than the {limit} examined; duplicate entry checking stopped early and later names were not checked"
             ),
             Self::IncompleteDirectory(None, _) => "the zip central directory could not be parsed; duplicate entry names were not checked".to_string(),
-            Self::MismatchedScope => "scope witness belongs to a different package or validation context; dependent checks were skipped".to_string(),
         }
     }
 
     fn deduplicate(&self) -> bool {
-        matches!(
-            self,
-            Self::AmbiguousSupportingPart(..)
-                | Self::UnknownSupportingPart(..)
-                | Self::UnresolvedPart(..)
-                | Self::IncompleteDirectory(..)
-                | Self::MismatchedScope
-        )
+        matches!(self, Self::AmbiguousSupportingPart(..) | Self::UnknownSupportingPart(..) | Self::UnresolvedPart(..) | Self::IncompleteDirectory(..))
     }
 }
 
-/// Capability-gated validation context: the sole constructor of [`Withheld`] and scope tokens.
-pub(crate) struct CheckCtx<'pkg, 'acc> {
-    id: ContextId,
+/// Capability-gated validation context: the sole constructor of branded handles, [`Withheld`],
+/// and scope tokens, entered exclusively through [`SealedPackage::with_context`].
+pub struct CheckCtx<'scope, 'pkg> {
+    _brand: InvariantBrand<'scope>,
     pkg: &'pkg SealedPackage,
-    acc: &'acc mut Acc,
+    acc: &'pkg mut Acc,
 }
 
-impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
+impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
     /// Internal choke point: the ONLY constructor of [`Withheld`] in the entire crate.
-    /// Atomically guarantees the coverage note exists in `acc` and the run is marked incomplete
-    /// before returning a [`Withheld`] bound to this context's identity.
-    fn issue_withheld(&mut self, message: String, deduplicate: bool) -> Withheld {
+    /// Atomically records the coverage note in `acc` (at any positive `limits.notes` budget; at
+    /// `limits.notes == 0`, inherited base `Acc::note` retains no coverage notes) and marks this
+    /// context's run incomplete before returning a branded [`Withheld`].
+    fn issue_withheld(&mut self, message: String, deduplicate: bool) -> Withheld<'scope> {
         if !deduplicate || !self.acc.has_coverage_note(&message) {
             self.acc.note(message);
         }
         self.acc.set_incomplete();
-        Withheld(self.id)
+        Withheld(self._brand)
     }
 
-    /// Verify a [`Withheld`] token was issued by this context. If a check returns a token from
-    /// a different `CheckCtx`, this context's accumulator has not recorded the explanation; record
-    /// a coverage note and mark this context incomplete so work is never silently skipped.
-    pub(crate) fn verify_withheld(&mut self, token: Withheld) {
-        if token.0 != self.id {
-            self.note_incomplete(
-                "a check returned a withholding token from a different validation context; dependent checks were skipped".to_string(),
-            );
-        }
-    }
-
-    /// Consume a [`CheckResult`] returned by a check invoked against this context, verifying any
-    /// [`Withheld`] token against this context's identity. Returns `true` on `Ok(())`.
-    pub(crate) fn consume_result(&mut self, result: CheckResult) -> bool {
-        match result {
-            Ok(()) => true,
-            Err(withheld) => {
-                self.verify_withheld(withheld);
-                false
-            }
-        }
+    /// Consume a [`CheckResult`] returned by a check invoked against this context.
+    /// The invariant `'scope` brand statically guarantees any `Err(Withheld<'scope>)` was issued
+    /// by this exact context. Returns `true` on `Ok(())`.
+    pub(crate) fn consume_result(&mut self, result: CheckResult<'scope>) -> bool {
+        result.is_ok()
     }
 
     /// Record the coverage note for `reason`, mark incomplete, and return [`Withheld`].
-    fn withhold(&mut self, reason: CoverageReason) -> Withheld {
+    fn withhold(&mut self, reason: CoverageReason) -> Withheld<'scope> {
         let deduplicate = reason.deduplicate();
         self.issue_withheld(reason.into_message(), deduplicate)
     }
 
-    /// Verify an [`OpcScope`] witness belongs to this package and context, failing closed with an
-    /// explanatory coverage note and `incomplete = true` on mismatch.
-    pub(crate) fn verify_opc_scope(&mut self, scope: OpcScope) -> CheckResult {
-        if !scope.matches(self) {
-            return Err(self.withhold(CoverageReason::MismatchedScope));
-        }
-        Ok(())
+    /// Obtain the OPC-level scope witness branded to this context.
+    pub(crate) fn opc_scope(&self) -> OpcScope<'scope> {
+        OpcScope { _brand: self._brand }
     }
 
-    /// Verify a [`TransitionalScope`] witness belongs to this package and context, failing closed
-    /// with an explanatory coverage note and `incomplete = true` on mismatch.
-    pub(crate) fn verify_transitional_scope(&mut self, scope: TransitionalScope) -> CheckResult {
-        if !scope.matches(self) {
-            return Err(self.withhold(CoverageReason::MismatchedScope));
-        }
-        Ok(())
-    }
-
-    /// Obtain the OPC-level scope witness bound to this package and context.
-    pub(crate) fn opc_scope(&mut self) -> Result<OpcScope, Withheld> {
-        Ok(OpcScope { pkg_id: self.pkg.id, ctx_id: self.id })
-    }
-
-    /// Obtain the entry-point scope witness bound to this package and context (PR 1A legacy mode:
+    /// Obtain the entry-point scope witness branded to this context (PR 1A legacy mode:
     /// delegates to existing `entry_point_profile` and `roots_ambiguous` checks).
-    pub(crate) fn entry_scope(&mut self) -> Result<EntryScope, Withheld> {
+    pub(crate) fn entry_scope(&mut self) -> Result<EntryScope<'scope>, Withheld<'scope>> {
         if !self.pkg.roots_ambiguous {
             match entry_point_profile(self.pkg) {
                 Resolution::Ambiguous(_) => return Err(self.withhold(CoverageReason::MixedEntryPointProfiles)),
@@ -1373,16 +1315,13 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
                 Resolution::One(EntryPointProfile::Transitional) | Resolution::Absent | Resolution::Unknown(_) => {}
             }
         }
-        Ok(EntryScope { pkg_id: self.pkg.id, ctx_id: self.id })
+        Ok(EntryScope { _brand: self._brand })
     }
 
-    /// Obtain the Transitional WordprocessingML scope witness bound to this package and context
+    /// Obtain the Transitional WordprocessingML scope witness branded to this context
     /// (PR 1A legacy mode: delegates to `entry_scope()` followed by existing `owner_roots_supported` checks).
-    pub(crate) fn transitional_scope(&mut self) -> Result<TransitionalScope, Withheld> {
-        let entry = self.entry_scope()?;
-        if entry.pkg_id != self.pkg.id || entry.ctx_id != self.id {
-            return Err(self.withhold(CoverageReason::MismatchedScope));
-        }
+    pub(crate) fn transitional_scope(&mut self) -> Result<TransitionalScope<'scope>, Withheld<'scope>> {
+        let _entry = self.entry_scope()?;
         if !self.pkg.roots_ambiguous {
             let mut notes = unsupported_owner_root_notes(self.pkg, self.acc.limits.events);
             if let Some(last) = notes.pop() {
@@ -1392,12 +1331,12 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
                 return Err(self.withhold(CoverageReason::UnsupportedOwnerRoot(last)));
             }
         }
-        Ok(TransitionalScope { pkg_id: self.pkg.id, ctx_id: self.id })
+        Ok(TransitionalScope { _brand: self._brand })
     }
 
     /// Pull-based part resolution that atomically withholds on unresolved slots.
-    pub(crate) fn part(&mut self, name: &str) -> Result<Option<PartRef<'pkg>>, Withheld> {
-        match self.pkg.part_ref_by_name_legacy(name) {
+    pub(crate) fn part(&mut self, name: &str) -> Result<Option<PartRef<'scope>>, Withheld<'scope>> {
+        match self.pkg.part_ref_by_name_legacy(name, self._brand) {
             Resolution::One(part) => Ok(Some(part)),
             Resolution::Absent => Ok(None),
             Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => {
@@ -1407,8 +1346,8 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     }
 
     /// Legacy part resolution returning `Resolution<PartRef>` without emitting an extra per-call note.
-    pub(crate) fn lookup_part_legacy(&self, name: &str) -> Resolution<PartRef<'pkg>> {
-        self.pkg.part_ref_by_name_legacy(name)
+    pub(crate) fn lookup_part_legacy(&self, name: &str) -> Resolution<PartRef<'scope>> {
+        self.pkg.part_ref_by_name_legacy(name, self._brand)
     }
 
     /// Legacy canonical entry name lookup without emitting an extra per-call note.
@@ -1440,19 +1379,16 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     }
 
     /// Resolve an authority-sealed owner's supporting part for a fixed role, atomically withholding
-    /// with a coverage note on witness/owner mismatch or ambiguity/unknown.
+    /// with a coverage note on ambiguity/unknown. Scope and owner membership are enforced at compile time.
     pub(crate) fn supporting_part(
         &mut self,
-        scope: TransitionalScope,
-        owner: &OwnerScope,
+        _scope: TransitionalScope<'scope>,
+        owner: &OwnerScope<'scope>,
         role: SupportingRole,
-    ) -> Result<Option<PartRef<'pkg>>, Withheld> {
-        if !scope.matches(self) || !owner.matches_pkg(self.pkg) {
-            return Err(self.withhold(CoverageReason::MismatchedScope));
-        }
+    ) -> Result<Option<PartRef<'scope>>, Withheld<'scope>> {
         let kind = role.kind();
         let ct = role.content_type();
-        match self.pkg.owner_rel_selection_legacy(owner.root(), kind, ct) {
+        match self.pkg.owner_rel_selection_legacy(owner.root(), kind, ct, self._brand) {
             Resolution::One(part) => Ok(Some(part)),
             Resolution::Absent => Ok(None),
             Resolution::Ambiguous(reason) => {
@@ -1462,28 +1398,25 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         }
     }
 
-    /// Non-withholding probe for supporting part presence (used when checking whether a rule is active);
-    /// still fails closed with an explained [`Withheld`] on witness or owner-scope mismatch.
+    /// Non-withholding probe for supporting part presence (used when checking whether a rule is active).
+    /// Scope and owner membership are enforced at compile time by the invariant `'scope` brand.
     pub(crate) fn supporting_part_probe(
-        &mut self,
-        scope: TransitionalScope,
-        owner: &OwnerScope,
+        &self,
+        _scope: TransitionalScope<'scope>,
+        owner: &OwnerScope<'scope>,
         role: SupportingRole,
-    ) -> Result<Resolution<PartRef<'pkg>>, Withheld> {
-        if !scope.matches(self) || !owner.matches_pkg(self.pkg) {
-            return Err(self.withhold(CoverageReason::MismatchedScope));
-        }
-        Ok(self.pkg.owner_rel_selection_legacy(owner.root(), role.kind(), role.content_type()))
+    ) -> Resolution<PartRef<'scope>> {
+        self.pkg.owner_rel_selection_legacy(owner.root(), role.kind(), role.content_type(), self._brand)
     }
 
     /// Resolve an authority-sealed owner's supporting part for a closed text-consuming role and
-    /// return its decoded text view, atomically withholding with a coverage note on mismatch/ambiguity/unknown.
+    /// return its decoded text view, atomically withholding with a coverage note on ambiguity/unknown.
     pub(crate) fn supporting_part_text(
         &mut self,
-        scope: TransitionalScope,
-        owner: &OwnerScope,
+        scope: TransitionalScope<'scope>,
+        owner: &OwnerScope<'scope>,
         role: SupportingTextRole,
-    ) -> Result<Option<ResolvedTextPart<'pkg>>, Withheld> {
+    ) -> Result<Option<ResolvedTextPart<'pkg, 'scope>>, Withheld<'scope>> {
         let Some(part) = self.supporting_part(scope, owner, role.as_part_role())? else {
             return Ok(None);
         };
@@ -1495,10 +1428,10 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     /// caches or owner preconditions before calling [`Self::relookup_selected_supporting_part_text_legacy`].
     pub(crate) fn select_supporting_part_for_text(
         &mut self,
-        scope: TransitionalScope,
-        owner: &OwnerScope,
+        scope: TransitionalScope<'scope>,
+        owner: &OwnerScope<'scope>,
         role: SupportingTextRole,
-    ) -> Result<Option<SelectedSupportingPart<'pkg>>, Withheld> {
+    ) -> Result<Option<SelectedSupportingPart<'pkg, 'scope>>, Withheld<'scope>> {
         let Some(part) = self.supporting_part(scope, owner, role.as_part_role())? else {
             return Ok(None);
         };
@@ -1506,28 +1439,25 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     }
 
     /// Perform base's legacy secondary case-insensitive name re-lookup on a previously selected
-    /// [`SelectedSupportingPart`] and return its decoded text view. Fails closed on witness or
-    /// package-identity mismatch.
+    /// [`SelectedSupportingPart`] and return its decoded text view.
     pub(crate) fn relookup_selected_supporting_part_text_legacy(
-        &mut self,
-        scope: TransitionalScope,
-        selected: SelectedSupportingPart<'pkg>,
-    ) -> Result<Option<ResolvedTextPart<'pkg>>, Withheld> {
-        self.verify_transitional_scope(scope)?;
-        if selected.part.package_id() != self.pkg.id {
-            return Err(self.withhold(CoverageReason::MismatchedScope));
-        }
-        let Resolution::One(relooked) = self.pkg.part_ref_by_name_legacy(selected.name) else {
-            return Ok(None);
+        &self,
+        _scope: TransitionalScope<'scope>,
+        selected: SelectedSupportingPart<'pkg, 'scope>,
+    ) -> Option<ResolvedTextPart<'pkg, 'scope>> {
+        let Resolution::One(relooked) = self.pkg.part_ref_by_name_legacy(selected.name, self._brand) else {
+            return None;
         };
-        Ok(Some(ResolvedTextPart { part: relooked, name: self.pkg.part_name(relooked), decoded: self.pkg.part_decoded(relooked) }))
+        Some(ResolvedTextPart { part: relooked, name: self.pkg.part_name(relooked), decoded: self.pkg.part_decoded(relooked) })
     }
 
     /// Resolve `docProps/custom.xml` (by content type) and return its decoded text view, atomically
     /// withholding on ambiguity/unknown.
-    pub(crate) fn custom_properties_text(&mut self, scope: TransitionalScope) -> Result<Option<ResolvedTextPart<'pkg>>, Withheld> {
-        self.verify_transitional_scope(scope)?;
-        match self.pkg.find_by_type_legacy(crate::package::CUSTOM_PROPERTIES_CONTENT_TYPE) {
+    pub(crate) fn custom_properties_text(
+        &mut self,
+        _scope: TransitionalScope<'scope>,
+    ) -> Result<Option<ResolvedTextPart<'pkg, 'scope>>, Withheld<'scope>> {
+        match self.pkg.find_by_type_legacy(crate::package::CUSTOM_PROPERTIES_CONTENT_TYPE, self._brand) {
             Resolution::One(part) => Ok(Some(ResolvedTextPart { part, name: self.pkg.part_name(part), decoded: self.pkg.part_decoded(part) })),
             Resolution::Absent => Ok(None),
             Resolution::Ambiguous(reason) => Err(self.withhold(CoverageReason::CustomPropertiesUnavailable("ambiguous", reason))),
@@ -1535,45 +1465,36 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         }
     }
 
-    /// Stream decoded text views exclusively for custom-XML item-properties parts, failing closed
-    /// with explanation on scope witness mismatch.
-    pub(crate) fn custom_xml_props_parts(&mut self, scope: TransitionalScope) -> Result<CustomXmlPropsIter<'pkg>, Withheld> {
-        self.verify_transitional_scope(scope)?;
-        Ok(CustomXmlPropsIter { pkg: self.pkg, next: 0 })
+    /// Stream decoded text views exclusively for custom-XML item-properties parts.
+    pub(crate) fn custom_xml_props_parts(&self, _scope: TransitionalScope<'scope>) -> CustomXmlPropsIter<'pkg, 'scope> {
+        CustomXmlPropsIter { pkg: self.pkg, next: 0, _brand: self._brand }
     }
 
-    /// Extract the XML prolog DOCTYPE form for an authority-verified [`XmlPartRef`] without
-    /// reclassifying or exposing raw bytes/decoded text outside `package::authority`, failing
-    /// closed on witness mismatch.
-    pub(crate) fn xml_prolog_doctype(&mut self, scope: OpcScope, part: XmlPartRef<'pkg>) -> Result<Option<crate::scan::DoctypeForm>, Withheld> {
-        self.verify_opc_scope(scope)?;
+    /// Extract the XML prolog DOCTYPE form for an authority-verified in-scope [`XmlPartRef`]
+    /// without reclassifying or exposing raw bytes/decoded text outside `package::authority`.
+    pub(crate) fn xml_prolog_doctype(&self, _scope: OpcScope<'scope>, part: XmlPartRef<'scope>) -> Option<crate::scan::DoctypeForm> {
         let part = part.0;
-        if self.pkg.slot(part).is_none() {
-            return Ok(None);
-        }
-        Ok(match self.pkg.part_decoded(part) {
+        match self.pkg.part_decoded(part) {
             Some(text) => crate::scan::doctype_in_prolog(text),
             None if matches!(self.pkg.part_decode_error(part), Some(crate::scan::DecodeError::Malformed(_))) => {
                 self.pkg.part_bytes(part).and_then(crate::scan::decoded_prefix).and_then(|text| crate::scan::doctype_in_prolog(&text))
             }
             None => None,
-        })
+        }
     }
 
-    /// Check whether a part matches the `[trash]/XXXX.dat` tombstone name and 4-byte `0xFF`
-    /// signature without exposing raw bytes outside `package::authority`, failing closed on mismatch.
-    pub(crate) fn is_tombstone_part(&mut self, scope: TransitionalScope, part: PartRef<'pkg>) -> Result<bool, Withheld> {
-        self.verify_transitional_scope(scope)?;
-        let Some(entry) = self.pkg.slot(part) else {
-            return Ok(false);
-        };
-        Ok(is_tombstone_name(&entry.name) && self.pkg.part_bytes(part).is_some_and(|bytes| bytes.starts_with(&[0xff; 4])))
+    /// Check whether an in-scope part matches the `[trash]/XXXX.dat` tombstone name and 4-byte `0xFF`
+    /// signature without exposing raw bytes outside `package::authority`.
+    pub(crate) fn is_tombstone_part(&self, _scope: TransitionalScope<'scope>, part: PartRef<'scope>) -> bool {
+        self.pkg
+            .slot(part)
+            .is_some_and(|entry| is_tombstone_name(&entry.name) && self.pkg.part_bytes(part).is_some_and(|bytes| bytes.starts_with(&[0xff; 4])))
     }
 
     /// Stream authority-filtered magic-mismatched media candidates for `word/media/*` entries and
     /// `image` relationship targets whose expected format is a checked media kind and whose leading
-    /// bytes fail magic matching. Fails closed with explanation on witness mismatch.
-    pub(crate) fn media_mismatches(&mut self, scope: TransitionalScope) -> Result<MediaMismatchIter<'pkg>, Withheld> {
+    /// bytes fail magic matching.
+    pub(crate) fn media_mismatches(&self, _scope: TransitionalScope<'scope>) -> MediaMismatchIter<'pkg> {
         observation_contract! {
             rules: "-";
             collections: "field.rels*2,type.HashSet*2";
@@ -1583,7 +1504,6 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
             package_loss: "independent";
         }
 
-        self.verify_transitional_scope(scope)?;
         let mut image_targets: HashSet<String> = HashSet::new();
         for rp in &self.pkg.rels {
             for r in &rp.rels {
@@ -1594,20 +1514,18 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
                 }
             }
         }
-        Ok(MediaMismatchIter { pkg: self.pkg, image_targets, next: 0 })
+        MediaMismatchIter { pkg: self.pkg, image_targets, next: 0 }
     }
 
-    /// Content-types manifest view gated by [`TransitionalScope`], failing closed on mismatch.
-    pub(crate) fn content_types(&mut self, scope: TransitionalScope) -> Result<ContentTypesView<'pkg>, Withheld> {
-        self.verify_transitional_scope(scope)?;
-        Ok(ContentTypesView { pkg: self.pkg })
+    /// Content-types manifest view gated by [`TransitionalScope`].
+    pub(crate) fn content_types(&self, _scope: TransitionalScope<'scope>) -> ContentTypesView<'pkg, 'scope> {
+        ContentTypesView { pkg: self.pkg, _brand: self._brand }
     }
 
     /// Content-types manifest view gated by [`OpcScope`] (for pre-Transitional OPC checks such as
-    /// `check_doctypes`), failing closed on mismatch.
-    pub(crate) fn content_types_opc(&mut self, scope: OpcScope) -> Result<ContentTypesView<'pkg>, Withheld> {
-        self.verify_opc_scope(scope)?;
-        Ok(ContentTypesView { pkg: self.pkg })
+    /// `check_doctypes`).
+    pub(crate) fn content_types_opc(&self, _scope: OpcScope<'scope>) -> ContentTypesView<'pkg, 'scope> {
+        ContentTypesView { pkg: self.pkg, _brand: self._brand }
     }
 
     pub(crate) fn content_types_present(&self) -> bool {
@@ -1615,7 +1533,7 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     }
 
     /// Lazy sidecar relationships lookup for `owner` (in PR 1A legacy mode: returns loaded `.rels` without withholding).
-    pub(crate) fn part_rels(&mut self, owner: &str) -> Result<Option<&'pkg RelsPart>, Withheld> {
+    pub(crate) fn part_rels(&mut self, owner: &str) -> Result<Option<&'pkg RelsPart>, Withheld<'scope>> {
         Ok(self.pkg.rels_for_owner_legacy(owner))
     }
 
@@ -1626,7 +1544,7 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
 
     /// Run authority-internal complete central-directory record auditing; withholds if the
     /// directory was truncated or unavailable without exposing raw names outside authority.
-    pub(crate) fn audit_complete_archive_records(&mut self, scope: TransitionalScope) -> CheckResult {
+    pub(crate) fn audit_complete_archive_records(&mut self, _scope: TransitionalScope<'scope>) -> CheckResult<'scope> {
         observation_contract! {
             rules: "-";
             collections: "field.entries*1";
@@ -1636,9 +1554,6 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
             package_loss: "independent";
         }
 
-        if !scope.matches(self) {
-            return Err(self.withhold(CoverageReason::MismatchedScope));
-        }
         if self.pkg.directory_truncated || self.pkg.directory_total.is_none() {
             let limit = self.acc.limits.entries;
             return Err(self.withhold(CoverageReason::IncompleteDirectory(self.pkg.directory_total, limit)));
@@ -1647,39 +1562,38 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
     }
 
     /// Iterate every resolved XML/story part in legacy archive order for dynamic XML extraction,
-    /// handing a read-only [`StoryPartView`] and [`FindingSink`] to the callback. Fails closed
-    /// with explanation on witness mismatch before visiting any part.
+    /// handing a read-only [`StoryPartView`] and [`FindingSink`] to the callback.
     pub(crate) fn for_each_resolved_story(
         &mut self,
-        scope: TransitionalScope,
+        _scope: TransitionalScope<'scope>,
         mut visit: impl FnMut(StoryPartView<'pkg>, &mut FindingSink<'_>),
-    ) -> CheckResult {
-        self.verify_transitional_scope(scope)?;
+    ) {
         let main = match &self.pkg.main {
             Resolution::One(name) => Some(name.as_str()),
             Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
         };
+        let xml_parts = self.xml_file_parts();
+        let pkg = self.pkg;
         let mut sink = FindingSink::new(self.acc);
-        for xml_part in self.pkg.xml_file_parts() {
+        for xml_part in xml_parts {
             let part = xml_part.as_part_ref();
-            let name = self.pkg.part_name(part);
+            let name = pkg.part_name(part);
             let view = StoryPartView {
                 name,
-                decoded: self.pkg.part_decoded(part),
-                decode_error: self.pkg.part_decode_error(part),
+                decoded: pkg.part_decoded(part),
+                decode_error: pkg.part_decode_error(part),
                 is_main: main.is_some_and(|m| m.eq_ignore_ascii_case(name)),
-                is_reachable: self.pkg.is_reachable(name),
+                is_reachable: pkg.is_reachable(name),
             };
             visit(view, &mut sink);
         }
-        Ok(())
     }
 
-    pub(crate) fn part_name(&self, part: PartRef<'pkg>) -> &'pkg str {
+    pub(crate) fn part_name(&self, part: PartRef<'scope>) -> &'pkg str {
         self.pkg.part_name(part)
     }
 
-    pub(crate) fn part_content_unavailable(&self, part: PartRef<'pkg>) -> bool {
+    pub(crate) fn part_content_unavailable(&self, part: PartRef<'scope>) -> bool {
         self.pkg.part_content_unavailable(part)
     }
 
@@ -1687,12 +1601,12 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         self.pkg.is_xml_part_name(name)
     }
 
-    pub(crate) fn file_parts(&self) -> PartIter<'pkg> {
-        self.pkg.file_parts()
+    pub(crate) fn file_parts(&self) -> PartIter<'pkg, 'scope> {
+        PartIter { pkg: self.pkg, next: 0, xml_only: false, _brand: self._brand }
     }
 
-    pub(crate) fn xml_file_parts(&self) -> XmlPartIter<'pkg> {
-        self.pkg.xml_file_parts()
+    pub(crate) fn xml_file_parts(&self) -> XmlPartIter<'pkg, 'scope> {
+        XmlPartIter { inner: PartIter { pkg: self.pkg, next: 0, xml_only: true, _brand: self._brand } }
     }
 
     pub(crate) fn main_name(&self) -> Resolution<&'pkg str> {
@@ -1735,17 +1649,18 @@ impl<'pkg, 'acc> CheckCtx<'pkg, 'acc> {
         relationships_incomplete(self.pkg, part)
     }
 
-    pub(crate) fn owner_scopes(&self) -> Vec<OwnerScope> {
+    pub(crate) fn owner_scopes(&self) -> Vec<OwnerScope<'scope>> {
         observation_contract! {
             rules: "-";
             collections: "type.Vec*1";
-            scope: "established main/glossary owner scopes or explicit no-owner fallback, sealed to this package";
+            scope: "established main/glossary owner scopes or explicit no-owner fallback, branded to this context";
             loss: "archive entry or manifest discovery loss";
             fallback: "delegates to ownership::owner_scopes";
             package_loss: "independent";
         }
 
-        owner_scopes(self.pkg).into_iter().map(|context| OwnerScope { pkg_id: self.pkg.id, context }).collect()
+        let brand = self._brand;
+        owner_scopes(self.pkg).into_iter().map(|context| OwnerScope { context, _brand: brand }).collect()
     }
 
     pub(crate) fn build_part_graph(&self) -> PartGraph {
@@ -3253,8 +3168,19 @@ mod test_support {
             content_unavailable(self, name)
         }
 
-        pub(crate) fn test_part_decode_error(&self, part: PartRef<'_>) -> Option<&crate::scan::DecodeError> {
-            self.part_decode_error(part)
+        pub(crate) fn test_part_decode_error_by_name(&self, name: &str) -> Option<&crate::scan::DecodeError> {
+            match self.part_ref_by_name_legacy(name, InvariantBrand::new()) {
+                Resolution::One(part) => self.part_decode_error(part),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn test_owner_rel_part_legacy(&self, owner: &str, kind: &str) -> Resolution<PartRef<'_>> {
+            self.owner_rel_part_legacy(owner, kind, InvariantBrand::new())
+        }
+
+        pub(crate) fn test_find_by_type_legacy(&self, ct: &str) -> Resolution<PartRef<'_>> {
+            self.find_by_type_legacy(ct, InvariantBrand::new())
         }
 
         /// Repack one synthetic part while preserving archive ordering and all other payloads.
@@ -3305,12 +3231,11 @@ mod tests {
         let pkg = SealedPackage::open_and_seal(&bytes, &mut load_acc).unwrap();
 
         let mut acc = Acc::with_limits(Limits::default());
-        {
-            let mut ctx = pkg.context(&mut acc);
+        pkg.with_context(&mut acc, |ctx| {
             let result = ctx.transitional_scope();
             assert!(result.is_err(), "Strict entry point must return Err(Withheld)");
             let _ = result;
-        }
+        });
         let report = acc.finish();
         assert_eq!(report.verdict, crate::Verdict::Incomplete);
         assert!(
@@ -3349,212 +3274,14 @@ mod tests {
     }
 
     #[test]
-    fn part_ref_from_other_package_cannot_open_slot() {
-        let bytes_a = build_minimal_transitional_zip(&[("[trash]/0001.dat", &[0xff; 8])]);
-        let bytes_b = build_minimal_transitional_zip(&[("[trash]/0001.dat", &[0xff; 8]), ("word/media/pic.png", b"not-png")]);
-        let pkg_a = SealedPackage::open_and_seal(&bytes_a, &mut Acc::with_limits(Limits::default())).unwrap();
-        let pkg_b = SealedPackage::open_and_seal(&bytes_b, &mut Acc::with_limits(Limits::default())).unwrap();
-
-        let Resolution::One(doc_a) = pkg_a.part_ref_by_name_legacy("word/document.xml") else {
-            panic!("expected doc in pkg_a");
-        };
-        let Resolution::One(trash_a) = pkg_a.part_ref_by_name_legacy("[trash]/0001.dat") else {
-            panic!("expected tombstone in pkg_a");
-        };
-        assert_eq!(pkg_a.part_name(doc_a), "word/document.xml");
-        assert!(pkg_a.content_type_of_part(doc_a).is_some());
-
-        // Passing pkg_a's PartRef to pkg_b must never resolve pkg_b's slot at the same index.
-        assert_eq!(pkg_b.part_name(doc_a), "");
-        assert_eq!(pkg_b.content_type_of_part(doc_a), None);
-        assert!(pkg_b.part_content_unavailable(doc_a));
-
-        let mut acc_b = Acc::with_limits(Limits::default());
-        let mut ctx_b = pkg_b.context(&mut acc_b);
-        let scope_b = ctx_b.transitional_scope().ok().unwrap();
-        let ct_b = ctx_b.content_types(scope_b).ok().unwrap();
-        assert_eq!(ct_b.lookup_part(doc_a), None);
-        assert!(!ctx_b.is_tombstone_part(scope_b, trash_a).ok().unwrap());
-    }
-
-    fn assert_fails_closed_individually<'pkg>(pkg: &'pkg SealedPackage, label: &str, invoke: impl FnOnce(&mut CheckCtx<'pkg, '_>) -> bool) {
-        let mut acc = Acc::with_limits(Limits::default());
-        {
-            let mut ctx = pkg.context(&mut acc);
-            assert!(invoke(&mut ctx), "{label}: expected Err(Withheld) on foreign witness");
-        }
-        let report = acc.finish();
-        assert_eq!(report.verdict, crate::Verdict::Incomplete, "{label}: foreign witness must leave Verdict::Incomplete, got {:?}", report.verdict);
-        assert!(
-            report.coverage_notes.iter().any(|n| n.contains("different package or validation context")),
-            "{label}: foreign witness must record an explanation in coverage_notes: {:?}",
-            report.coverage_notes
-        );
-    }
-
-    #[test]
-    fn scope_tokens_are_bound_to_package_and_context() {
-        let bytes_a = build_minimal_transitional_zip(&[
-            (
-                "word/_rels/document.xml.rels",
-                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
-            ),
-            ("word/styles.xml", br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#),
-            ("word/media/pic.png", b"not-png"),
-            ("[trash]/0001.dat", &[0xff; 8]),
-        ]);
-        let bytes_b = build_minimal_transitional_zip(&[
-            (
-                "word/_rels/document.xml.rels",
-                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
-            ),
-            ("word/styles.xml", br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#),
-            ("word/media/pic.png", b"not-png"),
-            ("[trash]/0001.dat", &[0xff; 8]),
-        ]);
-        let pkg_a = SealedPackage::open_and_seal(&bytes_a, &mut Acc::with_limits(Limits::default())).unwrap();
-        let pkg_b = SealedPackage::open_and_seal(&bytes_b, &mut Acc::with_limits(Limits::default())).unwrap();
-
-        let mut acc_a = Acc::with_limits(Limits::default());
-        let (opc_a, trans_a, owner_a, selected_a) = {
-            let mut ctx_a = pkg_a.context(&mut acc_a);
-            let opc = ctx_a.opc_scope().ok().unwrap();
-            let trans = ctx_a.transitional_scope().ok().unwrap();
-            let owner = ctx_a.owner_scopes().into_iter().next().unwrap();
-            let selected = ctx_a.select_supporting_part_for_text(trans, &owner, SupportingTextRole::Styles).ok().unwrap().unwrap();
-            (opc, trans, owner, selected)
-        };
-
-        // Exercise EVERY scope-gated accessor INDIVIDUALLY in its own fresh Acc, both
-        // cross-package (pkg_b receiving pkg_a's tokens) and cross-context (pkg_a's new CheckCtx
-        // receiving pkg_a's earlier tokens). No call can borrow an incomplete flag from another.
-        for (mode, target_pkg) in [("cross-package", &pkg_b), ("cross-context", &pkg_a)] {
-            let doc_xml_part = target_pkg.xml_file_parts().find(|p| target_pkg.part_name(p.as_part_ref()) == "word/document.xml").unwrap();
-            let Resolution::One(trash_part) = target_pkg.part_ref_by_name_legacy("[trash]/0001.dat") else {
-                panic!("expected tombstone part");
-            };
-
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/verify_opc_scope"), |ctx| ctx.verify_opc_scope(opc_a).is_err());
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/verify_transitional_scope"), |ctx| {
-                ctx.verify_transitional_scope(trans_a).is_err()
-            });
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/content_types"), |ctx| ctx.content_types(trans_a).is_err());
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/content_types_opc"), |ctx| ctx.content_types_opc(opc_a).is_err());
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/supporting_part"), |ctx| {
-                let owner = ctx.owner_scopes().into_iter().next().unwrap();
-                ctx.supporting_part(trans_a, &owner, SupportingRole::Styles).is_err()
-            });
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/supporting_part_probe"), |ctx| {
-                let owner = ctx.owner_scopes().into_iter().next().unwrap();
-                ctx.supporting_part_probe(trans_a, &owner, SupportingRole::Styles).is_err()
-            });
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/supporting_part_text"), |ctx| {
-                let owner = ctx.owner_scopes().into_iter().next().unwrap();
-                ctx.supporting_part_text(trans_a, &owner, SupportingTextRole::Styles).is_err()
-            });
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/select_supporting_part_for_text"), |ctx| {
-                let owner = ctx.owner_scopes().into_iter().next().unwrap();
-                ctx.select_supporting_part_for_text(trans_a, &owner, SupportingTextRole::Styles).is_err()
-            });
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/relookup_selected_supporting_part_text_legacy"), |ctx| {
-                let scope_ok = ctx.transitional_scope().ok().unwrap();
-                let owner = ctx.owner_scopes().into_iter().next().unwrap();
-                let selected = ctx.select_supporting_part_for_text(scope_ok, &owner, SupportingTextRole::Styles).ok().unwrap().unwrap();
-                ctx.relookup_selected_supporting_part_text_legacy(trans_a, selected).is_err()
-            });
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/custom_properties_text"), |ctx| {
-                ctx.custom_properties_text(trans_a).is_err()
-            });
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/custom_xml_props_parts"), |ctx| {
-                ctx.custom_xml_props_parts(trans_a).is_err()
-            });
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/xml_prolog_doctype"), |ctx| {
-                ctx.xml_prolog_doctype(opc_a, doc_xml_part).is_err()
-            });
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/is_tombstone_part"), |ctx| {
-                ctx.is_tombstone_part(trans_a, trash_part).is_err()
-            });
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/media_mismatches"), |ctx| ctx.media_mismatches(trans_a).is_err());
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/audit_complete_archive_records"), |ctx| {
-                ctx.audit_complete_archive_records(trans_a).is_err()
-            });
-            assert_fails_closed_individually(target_pkg, &format!("{mode}/for_each_resolved_story"), |ctx| {
-                let mut visited = 0usize;
-                let res = ctx.for_each_resolved_story(trans_a, |_, _| visited += 1);
-                assert_eq!(visited, 0);
-                res.is_err()
-            });
-        }
-
-        // Cross-package OwnerScope / SelectedSupportingPart with a valid TransitionalScope on pkg_b must fail closed individually.
-        assert_fails_closed_individually(&pkg_b, "cross-package/owner_scope/supporting_part", |ctx| {
-            let scope_b = ctx.transitional_scope().ok().unwrap();
-            ctx.supporting_part(scope_b, &owner_a, SupportingRole::Styles).is_err()
-        });
-        assert_fails_closed_individually(&pkg_b, "cross-package/owner_scope/supporting_part_probe", |ctx| {
-            let scope_b = ctx.transitional_scope().ok().unwrap();
-            ctx.supporting_part_probe(scope_b, &owner_a, SupportingRole::Styles).is_err()
-        });
-        assert_fails_closed_individually(&pkg_b, "cross-package/selected_supporting_part/relookup", |ctx| {
-            let scope_b = ctx.transitional_scope().ok().unwrap();
-            ctx.relookup_selected_supporting_part_text_legacy(scope_b, selected_a).is_err()
-        });
-    }
-
-    #[test]
-    fn withheld_from_other_context_marks_current_context_incomplete() {
-        // Build a Strict package so ctx_a legitimately issues a Withheld token.
-        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        w.start_file("[Content_Types].xml", opts).unwrap();
-        std::io::Write::write_all(
-            &mut w,
-            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
-        )
-        .unwrap();
-        w.start_file("_rels/.rels", opts).unwrap();
-        std::io::Write::write_all(
-            &mut w,
-            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
-        )
-        .unwrap();
-        w.start_file("word/document.xml", opts).unwrap();
-        std::io::Write::write_all(&mut w, br#"<w:document xmlns:w="http://purl.oclc.org/wordprocessingml/main"/>"#).unwrap();
-        let strict_bytes = w.finish().unwrap().into_inner();
-        let strict_pkg = SealedPackage::open_and_seal(&strict_bytes, &mut Acc::with_limits(Limits::default())).unwrap();
-
-        let mut acc_a = Acc::with_limits(Limits::default());
-        let foreign_withheld = {
-            let mut ctx_a = strict_pkg.context(&mut acc_a);
-            ctx_a.transitional_scope().err().expect("Strict entry point must issue Withheld")
-        };
-
-        let trans_bytes = build_minimal_transitional_zip(&[]);
-        let trans_pkg = SealedPackage::open_and_seal(&trans_bytes, &mut Acc::with_limits(Limits::default())).unwrap();
-        let mut acc_b = Acc::with_limits(Limits::default());
-        {
-            let mut ctx_b = trans_pkg.context(&mut acc_b);
-            assert!(!ctx_b.consume_result(Err(foreign_withheld)));
-        }
-        let report_b = acc_b.finish();
-        assert_eq!(report_b.verdict, crate::Verdict::Incomplete);
-        assert!(
-            report_b.coverage_notes.iter().any(|n| n.contains("different validation context")),
-            "consuming foreign Withheld must record an explanation in the current report: {:?}",
-            report_b.coverage_notes
-        );
-    }
-
-    #[test]
     fn mark_incomplete_for_seal_loss_is_noop_when_discovery_complete() {
         let bytes = build_minimal_transitional_zip(&[]);
         let pkg = SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default())).unwrap();
         let mut acc = Acc::with_limits(Limits::default());
-        {
-            let mut ctx = pkg.context(&mut acc);
+        pkg.with_context(&mut acc, |ctx| {
             ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
             ctx.mark_incomplete_for_seal_loss(None);
-        }
+        });
         assert_eq!(acc.finish().verdict, crate::Verdict::Pass);
     }
 
@@ -3570,18 +3297,16 @@ mod tests {
         let mut seal_acc = Acc::with_limits(Limits { entries: 1, ..Limits::default() });
         let truncated_pkg = SealedPackage::open_and_seal(&bytes, &mut seal_acc).unwrap();
         let notes_before = seal_acc.coverage.len();
-        {
-            let mut same_ctx = truncated_pkg.context(&mut seal_acc);
+        truncated_pkg.with_context(&mut seal_acc, |same_ctx| {
             same_ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
-        }
+        });
         assert_eq!(seal_acc.coverage.len(), notes_before, "production accumulator must not duplicate its seal note");
 
         let mut fresh_acc = Acc::with_limits(Limits::default());
-        {
-            let mut fresh_ctx = truncated_pkg.context(&mut fresh_acc);
+        truncated_pkg.with_context(&mut fresh_acc, |fresh_ctx| {
             fresh_ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
             fresh_ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
-        }
+        });
         let fresh_report = fresh_acc.finish();
         assert_eq!(fresh_report.verdict, crate::Verdict::Incomplete);
         assert_eq!(fresh_report.coverage_notes.len(), 1, "expected exactly 1 deduplicated seal note: {:?}", fresh_report.coverage_notes);
@@ -3591,10 +3316,9 @@ mod tests {
         let mut rels_pkg = SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default())).unwrap();
         rels_pkg.test_mark_rels_incomplete("word/_rels/document.xml.rels");
         let mut rels_acc = Acc::with_limits(Limits::default());
-        {
-            let mut ctx = rels_pkg.context(&mut rels_acc);
+        rels_pkg.with_context(&mut rels_acc, |ctx| {
             ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
-        }
+        });
         let rels_report = rels_acc.finish();
         assert_eq!(rels_report.verdict, crate::Verdict::Incomplete);
         assert_eq!(
@@ -3606,10 +3330,9 @@ mod tests {
         let mut ct_pkg = SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default())).unwrap();
         ct_pkg.test_mark_content_types_unavailable();
         let mut ct_acc = Acc::with_limits(Limits::default());
-        {
-            let mut ctx = ct_pkg.context(&mut ct_acc);
+        ct_pkg.with_context(&mut ct_acc, |ctx| {
             ctx.mark_incomplete_for_seal_loss(None);
-        }
+        });
         let ct_report = ct_acc.finish();
         assert_eq!(ct_report.verdict, crate::Verdict::Incomplete);
         assert_eq!(ct_report.coverage_notes, vec!["[Content_Types].xml declarations were not fully examined; dependent absence checks were skipped"]);
@@ -3659,46 +3382,6 @@ mod tests {
     }
 
     #[test]
-    fn foreign_owner_scope_cannot_select_supporting_part() {
-        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        w.start_file("[Content_Types].xml", opts).unwrap();
-        std::io::Write::write_all(
-            &mut w,
-            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
-        )
-        .unwrap();
-        let ownerless_bytes = w.finish().unwrap().into_inner();
-        let ownerless_pkg = SealedPackage::open_and_seal(&ownerless_bytes, &mut Acc::with_limits(Limits::default())).unwrap();
-        let mut ownerless_acc = Acc::with_limits(Limits::default());
-        let fallback_owner = {
-            let ctx = ownerless_pkg.context(&mut ownerless_acc);
-            let owners = ctx.owner_scopes();
-            assert_eq!(owners.len(), 1);
-            assert!(owners[0].is_fallback());
-            owners.into_iter().next().unwrap()
-        };
-
-        let target_bytes = build_minimal_transitional_zip(&[(
-            "word/styles.xml",
-            br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#,
-        )]);
-        let target_pkg = SealedPackage::open_and_seal(&target_bytes, &mut Acc::with_limits(Limits::default())).unwrap();
-        let mut target_acc = Acc::with_limits(Limits::default());
-        {
-            let mut ctx = target_pkg.context(&mut target_acc);
-            let scope = ctx.transitional_scope().ok().unwrap();
-            assert!(ctx.supporting_part_text(scope, &fallback_owner, SupportingTextRole::Styles).is_err());
-            assert!(ctx.select_supporting_part_for_text(scope, &fallback_owner, SupportingTextRole::Styles).is_err());
-            assert!(ctx.supporting_part(scope, &fallback_owner, SupportingRole::Styles).is_err());
-            assert!(ctx.supporting_part_probe(scope, &fallback_owner, SupportingRole::Styles).is_err());
-        }
-        let report = target_acc.finish();
-        assert_eq!(report.verdict, crate::Verdict::Incomplete);
-        assert!(report.coverage_notes.iter().any(|n| n.contains("different package or validation context")));
-    }
-
-    #[test]
     fn media_mismatches_withholds_non_media_matching_and_unrecognized_bytes() {
         let bytes = build_minimal_transitional_zip(&[
             (
@@ -3713,13 +3396,278 @@ mod tests {
         ]);
         let pkg = SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default())).unwrap();
         let mut acc = Acc::with_limits(Limits::default());
-        let mut ctx = pkg.context(&mut acc);
-        let scope = ctx.transitional_scope().ok().unwrap();
-        let mismatches: Vec<_> = ctx.media_mismatches(scope).ok().unwrap().collect();
-        let names: Vec<_> = mismatches.iter().map(|m| m.name).collect();
-        assert_eq!(names, vec!["word/media/xml_in_png.png", "word/media/jpeg_in_png.png"]);
-        assert_eq!(mismatches[0].name_lower, "word/media/xml_in_png.png");
-        assert!(matches!(mismatches[0].alternate_raster(), MediaAlternate::Unrecognized));
-        assert!(matches!(mismatches[1].alternate_raster(), MediaAlternate::ReadableRaster(craft_image_codecs::Format::Jpeg, _)));
+        pkg.with_context(&mut acc, |ctx| {
+            let scope = ctx.transitional_scope().ok().unwrap();
+            let mismatches: Vec<_> = ctx.media_mismatches(scope).collect();
+            let names: Vec<_> = mismatches.iter().map(|m| m.name).collect();
+            assert_eq!(names, vec!["word/media/xml_in_png.png", "word/media/jpeg_in_png.png"]);
+            assert_eq!(mismatches[0].name_lower, "word/media/xml_in_png.png");
+            assert!(matches!(mismatches[0].alternate_raster(), MediaAlternate::Unrecognized));
+            assert!(matches!(mismatches[1].alternate_raster(), MediaAlternate::ReadableRaster(craft_image_codecs::Format::Jpeg, _)));
+        });
+    }
+}
+
+/// Internal rustdoc `compile_fail` harness verifying that generative invariant `'scope` lifetime
+/// branding rejects cross-package and cross-context [`PartRef`], [`XmlPartRef`],
+/// [`ContentTypesView`], [`OpcScope`], [`TransitionalScope`], [`OwnerScope`], and [`Withheld`]
+/// misuse at compile time.
+///
+/// Positive control — in-scope handles and witnesses compile and work cleanly:
+/// ```rust
+/// use wordcraft_validate::ScopeBrandDoctest as h;
+/// let pkg = h::minimal_package().expect("minimal package");
+/// h::with_ctx(&pkg, |ctx| {
+///     let opc = h::opc_scope(ctx);
+///     let scope = h::transitional_scope(ctx).ok().expect("transitional scope");
+///     let part = h::first_part(ctx).expect("part");
+///     let xml = h::first_xml_part(ctx).expect("xml part");
+///     let ct = h::content_types(ctx, scope);
+///     assert!(!h::part_name(ctx, part).is_empty());
+///     let _ = h::lookup_part(ct, part);
+///     let _ = h::xml_prolog_doctype(ctx, opc, xml);
+///     let _ = h::is_tombstone_part(ctx, scope, part);
+///     let owners = h::owner_scopes(ctx);
+///     if let Some(owner) = owners.first() {
+///         let _ = h::supporting_part_styles(ctx, scope, owner);
+///     }
+/// });
+/// ```
+///
+/// Cross-package `PartRef` passed to `CheckCtx::part_name` fails to compile:
+/// ```compile_fail,E0521
+/// use wordcraft_validate::ScopeBrandDoctest as h;
+/// let pkg_a = h::minimal_package().expect("pkg_a");
+/// let pkg_b = h::minimal_package().expect("pkg_b");
+/// h::with_ctx(&pkg_a, |ctx_a| {
+///     let part_a = h::first_part(ctx_a).expect("part_a");
+///     h::with_ctx(&pkg_b, |ctx_b| {
+///         let _ = h::part_name(ctx_b, part_a);
+///     });
+/// });
+/// ```
+///
+/// Cross-package `PartRef` passed to `ContentTypesView::lookup_part` fails to compile:
+/// ```compile_fail,E0521
+/// use wordcraft_validate::ScopeBrandDoctest as h;
+/// let pkg_a = h::minimal_package().expect("pkg_a");
+/// let pkg_b = h::minimal_package().expect("pkg_b");
+/// h::with_ctx(&pkg_a, |ctx_a| {
+///     let part_a = h::first_part(ctx_a).expect("part_a");
+///     h::with_ctx(&pkg_b, |ctx_b| {
+///         let scope_b = h::transitional_scope(ctx_b).ok().expect("scope_b");
+///         let ct_b = h::content_types(ctx_b, scope_b);
+///         let _ = h::lookup_part(ct_b, part_a);
+///     });
+/// });
+/// ```
+///
+/// Cross-package `PartRef` passed to `CheckCtx::is_tombstone_part` fails to compile:
+/// ```compile_fail,E0521
+/// use wordcraft_validate::ScopeBrandDoctest as h;
+/// let pkg_a = h::minimal_package().expect("pkg_a");
+/// let pkg_b = h::minimal_package().expect("pkg_b");
+/// h::with_ctx(&pkg_a, |ctx_a| {
+///     let part_a = h::first_part(ctx_a).expect("part_a");
+///     h::with_ctx(&pkg_b, |ctx_b| {
+///         let scope_b = h::transitional_scope(ctx_b).ok().expect("scope_b");
+///         let _ = h::is_tombstone_part(ctx_b, scope_b, part_a);
+///     });
+/// });
+/// ```
+///
+/// Cross-package `XmlPartRef` passed to `CheckCtx::xml_prolog_doctype` fails to compile:
+/// ```compile_fail,E0521
+/// use wordcraft_validate::ScopeBrandDoctest as h;
+/// let pkg_a = h::minimal_package().expect("pkg_a");
+/// let pkg_b = h::minimal_package().expect("pkg_b");
+/// h::with_ctx(&pkg_a, |ctx_a| {
+///     let xml_a = h::first_xml_part(ctx_a).expect("xml_a");
+///     h::with_ctx(&pkg_b, |ctx_b| {
+///         let opc_b = h::opc_scope(ctx_b);
+///         let _ = h::xml_prolog_doctype(ctx_b, opc_b, xml_a);
+///     });
+/// });
+/// ```
+///
+/// Cross-context (same package, distinct `with_context`) `PartRef` fails to compile:
+/// ```compile_fail,E0521
+/// use wordcraft_validate::ScopeBrandDoctest as h;
+/// let pkg = h::minimal_package().expect("pkg");
+/// h::with_ctx(&pkg, |ctx_1| {
+///     let part_1 = h::first_part(ctx_1).expect("part_1");
+///     h::with_ctx(&pkg, |ctx_2| {
+///         let _ = h::part_name(ctx_2, part_1);
+///     });
+/// });
+/// ```
+///
+/// Cross-context (same package, distinct `with_context`) `TransitionalScope` fails to compile:
+/// ```compile_fail,E0521
+/// use wordcraft_validate::ScopeBrandDoctest as h;
+/// let pkg = h::minimal_package().expect("pkg");
+/// h::with_ctx(&pkg, |ctx_1| {
+///     let scope_1 = h::transitional_scope(ctx_1).ok().expect("scope_1");
+///     h::with_ctx(&pkg, |ctx_2| {
+///         let _ = h::content_types(ctx_2, scope_1);
+///     });
+/// });
+/// ```
+///
+/// Cross-package `OwnerScope` passed to `CheckCtx::supporting_part` fails to compile:
+/// ```compile_fail,E0521
+/// use wordcraft_validate::ScopeBrandDoctest as h;
+/// let pkg_a = h::minimal_package().expect("pkg_a");
+/// let pkg_b = h::minimal_package().expect("pkg_b");
+/// h::with_ctx(&pkg_a, |ctx_a| {
+///     let owners_a = h::owner_scopes(ctx_a);
+///     let owner_a = owners_a.first().expect("owner_a");
+///     h::with_ctx(&pkg_b, |ctx_b| {
+///         let scope_b = h::transitional_scope(ctx_b).ok().expect("scope_b");
+///         let _ = h::supporting_part_styles(ctx_b, scope_b, owner_a);
+///     });
+/// });
+/// ```
+///
+/// Escaping `PartRef` out of `with_context` fails to compile:
+/// ```compile_fail,E0521
+/// use wordcraft_validate::ScopeBrandDoctest as h;
+/// let pkg = h::minimal_package().expect("pkg");
+/// let _escaped = h::with_ctx(&pkg, |ctx| h::first_part(ctx).expect("part"));
+/// ```
+///
+/// Cross-context `Withheld` token passed to `CheckCtx::consume_result` fails to compile:
+/// ```compile_fail,E0521
+/// use wordcraft_validate::ScopeBrandDoctest as h;
+/// let strict_pkg = h::strict_package().expect("strict_pkg");
+/// let trans_pkg = h::minimal_package().expect("trans_pkg");
+/// h::with_ctx(&strict_pkg, |ctx_a| {
+///     let withheld_a = h::transitional_scope(ctx_a).err().expect("strict must withhold");
+///     h::with_ctx(&trans_pkg, |ctx_b| {
+///         let _ = h::consume_withheld(ctx_b, withheld_a);
+///     });
+/// });
+/// ```
+#[doc(hidden)]
+pub struct ScopeBrandDoctest;
+
+impl ScopeBrandDoctest {
+    fn build_fixture(doc_ns: &str, rel_type: &str) -> Option<SealedPackage> {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "doc-hidden minimal fixture builder for rustdoc compile_fail lifetime-branding tests";
+            loss: "none";
+            fallback: "returns None if synthetic ZIP construction fails";
+            package_loss: "independent";
+        }
+
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("[Content_Types].xml", opts).ok()?;
+        w.write_all(
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        )
+        .ok()?;
+        w.start_file("_rels/.rels", opts).ok()?;
+        let rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel_type}" Target="word/document.xml"/></Relationships>"#
+        );
+        w.write_all(rels.as_bytes()).ok()?;
+        w.start_file("word/document.xml", opts).ok()?;
+        let doc = format!(r#"<w:document xmlns:w="{doc_ns}"><w:body><w:p/></w:body></w:document>"#);
+        w.write_all(doc.as_bytes()).ok()?;
+        let bytes = w.finish().ok()?.into_inner();
+        SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default()))
+    }
+
+    pub fn minimal_package() -> Option<SealedPackage> {
+        Self::build_fixture(
+            "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+        )
+    }
+
+    pub fn strict_package() -> Option<SealedPackage> {
+        Self::build_fixture(
+            "http://purl.oclc.org/ooxml/wordprocessingml/main",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
+        )
+    }
+
+    pub fn with_ctx<R>(pkg: &SealedPackage, f: impl for<'scope, 'pkg> FnOnce(&mut CheckCtx<'scope, 'pkg>) -> R) -> R {
+        let mut acc = Acc::with_limits(Limits::default());
+        pkg.with_context(&mut acc, f)
+    }
+
+    pub fn opc_scope<'scope>(ctx: &CheckCtx<'scope, '_>) -> OpcScope<'scope> {
+        ctx.opc_scope()
+    }
+
+    pub fn transitional_scope<'scope>(ctx: &mut CheckCtx<'scope, '_>) -> Result<TransitionalScope<'scope>, Withheld<'scope>> {
+        ctx.transitional_scope()
+    }
+
+    pub fn first_part<'scope>(ctx: &CheckCtx<'scope, '_>) -> Option<PartRef<'scope>> {
+        ctx.file_parts().next()
+    }
+
+    pub fn first_xml_part<'scope>(ctx: &CheckCtx<'scope, '_>) -> Option<XmlPartRef<'scope>> {
+        ctx.xml_file_parts().next()
+    }
+
+    pub fn part_name<'scope, 'pkg>(ctx: &CheckCtx<'scope, 'pkg>, part: PartRef<'scope>) -> &'pkg str {
+        ctx.part_name(part)
+    }
+
+    pub fn content_types<'scope, 'pkg>(ctx: &CheckCtx<'scope, 'pkg>, scope: TransitionalScope<'scope>) -> ContentTypesView<'pkg, 'scope> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.content_types*1";
+            scope: "doc-hidden forwarder to CheckCtx::content_types for rustdoc compile_fail tests";
+            loss: "none";
+            fallback: "delegates directly to CheckCtx::content_types";
+            package_loss: "independent";
+        }
+
+        ctx.content_types(scope)
+    }
+
+    pub fn lookup_part<'pkg, 'scope>(ct: ContentTypesView<'pkg, 'scope>, part: PartRef<'scope>) -> Option<&'pkg str> {
+        ct.lookup_part(part)
+    }
+
+    pub fn xml_prolog_doctype<'scope>(ctx: &CheckCtx<'scope, '_>, opc: OpcScope<'scope>, part: XmlPartRef<'scope>) -> bool {
+        ctx.xml_prolog_doctype(opc, part).is_some()
+    }
+
+    pub fn is_tombstone_part<'scope>(ctx: &CheckCtx<'scope, '_>, scope: TransitionalScope<'scope>, part: PartRef<'scope>) -> bool {
+        ctx.is_tombstone_part(scope, part)
+    }
+
+    pub fn owner_scopes<'scope>(ctx: &CheckCtx<'scope, '_>) -> Vec<OwnerScope<'scope>> {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "doc-hidden forwarder to CheckCtx::owner_scopes for rustdoc compile_fail tests";
+            loss: "none";
+            fallback: "delegates directly to CheckCtx::owner_scopes";
+            package_loss: "independent";
+        }
+
+        ctx.owner_scopes()
+    }
+
+    pub fn supporting_part_styles<'scope>(
+        ctx: &mut CheckCtx<'scope, '_>,
+        scope: TransitionalScope<'scope>,
+        owner: &OwnerScope<'scope>,
+    ) -> Result<Option<PartRef<'scope>>, Withheld<'scope>> {
+        ctx.supporting_part(scope, owner, SupportingRole::Styles)
+    }
+
+    pub fn consume_withheld<'scope>(ctx: &mut CheckCtx<'scope, '_>, token: Withheld<'scope>) -> bool {
+        ctx.consume_result(Err(token))
     }
 }

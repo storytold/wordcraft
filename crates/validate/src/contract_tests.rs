@@ -356,15 +356,9 @@ fn contains_struct_literal(src: &str, name: &str) -> bool {
 }
 
 fn assert_authority_internal_invariants(prod: &str) {
-    // `Withheld` has a single private constructor choke point (`CheckCtx::issue_withheld`)
-    // plus its tuple-struct declaration (`struct Withheld(...)`).
+    // `Withheld` has a single private constructor choke point (`CheckCtx::issue_withheld`).
     let withheld_tokens: Vec<_> = prod.match_indices("Withheld(").collect();
-    assert_eq!(
-        withheld_tokens.len(),
-        2,
-        "expected exactly 1 struct definition + 1 constructor site for Withheld in package/authority.rs, found {}",
-        withheld_tokens.len()
-    );
+    assert_eq!(withheld_tokens.len(), 1, "expected exactly 1 constructor site for Withheld in package/authority.rs, found {}", withheld_tokens.len());
     for private_type in
         ["struct SealedEntry", "struct RecordMeta", "struct RawDirectory", "struct RawDirectoryView", "enum UnconditionalArchiveFatalProof"]
     {
@@ -385,8 +379,8 @@ fn assert_authority_internal_invariants(prod: &str) {
             "{private_fn} must remain private to package::authority"
         );
     }
-    let start = prod.find("pub(crate) struct SealedPackage {").expect("SealedPackage definition");
-    let body_start = start + "pub(crate) struct SealedPackage {".len();
+    let start = prod.find("pub struct SealedPackage {").expect("SealedPackage definition");
+    let body_start = start + "pub struct SealedPackage {".len();
     let body_end = closing_brace(prod, body_start - 1).expect("SealedPackage closing brace");
     let body = &prod[body_start..body_end];
     assert!(!body.contains("pub "), "SealedPackage must not expose pub fields:\n{body}");

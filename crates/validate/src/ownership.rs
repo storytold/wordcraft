@@ -67,9 +67,9 @@ pub(crate) fn owner_scopes(pkg: &SealedPackage) -> Vec<OwnerContext> {
         scopes.push(OwnerContext::Glossary(glossary.to_string()));
     }
     let roots: BTreeSet<_> = pkg
-        .file_parts()
-        .filter(|&part| pkg.content_type_of_part(part) == Some(package::GLOSSARY_CONTENT_TYPE))
-        .map(|part| pkg.part_name(part).to_string())
+        .file_part_names()
+        .filter(|name| pkg.content_type_of_target_legacy(name) == Some(package::GLOSSARY_CONTENT_TYPE))
+        .map(str::to_string)
         .collect();
     for root in roots {
         if !scopes.iter().any(|o| o.root().is_some_and(|r| r.eq_ignore_ascii_case(&root))) {
@@ -108,7 +108,7 @@ impl PartGraph {
 
         let owners = owner_scopes(pkg);
         let complete = pkg.ownership_discovery_complete();
-        let names: BTreeMap<_, _> = pkg.file_parts().map(|part| (PartId::new(pkg.part_name(part)), pkg.part_name(part))).collect();
+        let names: BTreeMap<_, _> = pkg.file_part_names().map(|name| (PartId::new(name), name)).collect();
         let relationships: BTreeMap<_, _> = pkg.all_rels_legacy().iter().map(|rp| (PartId::new(&rp.name), rp)).collect();
         let mut memberships: BTreeMap<_, _> =
             names.keys().cloned().map(|id| (id, if complete { Membership::Unowned } else { Membership::Unknown })).collect();
