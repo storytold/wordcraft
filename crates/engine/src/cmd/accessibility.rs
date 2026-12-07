@@ -574,11 +574,17 @@ mod tests {
     #[test]
     fn tables_shared_many_times_are_walked_only_as_far_as_the_report_goes() {
         // Each level's cell holds the level below twice, the same table both times, as pasting a
-        // table twice leaves it: 12 levels stored, thousands of tables in the document.
-        let mut t = Table::new(1, 1, 200.0);
+        // table twice leaves it: 12 levels stored, thousands of tables in the document. Each table
+        // has alt text and one row, so nesting is all there is to report.
+        let titled = || {
+            let mut t = Table::new(1, 1, 200.0);
+            t.props.caption = Some("Totals".into());
+            t
+        };
+        let mut t = titled();
         for _ in 1..12 {
             let inner = Arc::new(Block::Table(t));
-            let mut outer = Table::new(1, 1, 200.0);
+            let mut outer = titled();
             outer.rows[0].cells[0].blocks.splice(0..0, [inner.clone(), inner]);
             t = outer;
         }
@@ -594,12 +600,16 @@ mod tests {
 
         let mut nested = BTreeMap::new();
         super::nested_tables(&doc.body, &mut Vec::new(), 0, &mut nested);
-        assert!(nested.len() <= super::MAX_ISSUES, "the walk kept {} tables", nested.len());
-        // What it keeps, and what the report shows, are the first tables in document order.
+        // It keeps as many as the report holds, no more and no fewer: the first in document order.
+        assert_eq!(nested.len(), super::MAX_ISSUES, "the walk kept {} tables", nested.len());
         let kept: Vec<Vec<u32>> = nested.keys().map(|p| p.0.clone()).collect();
         assert_eq!(kept[..], inside[..kept.len()]);
+        // And the report is full of them, in that order.
+        let report = super::check(&doc);
         let shown = wheres(&doc, "nestedTable");
-        assert!(!shown.is_empty() && shown[..] == inside[..shown.len()], "the report shows the first ones");
+        assert_eq!(shown.len(), report.len(), "nothing but nesting to report");
+        assert_eq!(report.len(), super::MAX_ISSUES, "the report is full");
+        assert_eq!(shown[..], kept[..]);
     }
 
     #[test]
