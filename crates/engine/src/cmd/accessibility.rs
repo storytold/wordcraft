@@ -21,19 +21,34 @@ const MAX_ISSUES: usize = 500;
 /// This many empty paragraphs in a row look like spacing made with Enter.
 const BLANK_RUN: usize = 3;
 
-/// How deep [`nested_tables`] looks: past any document's tables (edits stop at
-/// [`wordcraft_doc::table::MAX_TABLE_DEPTH`] and the .docx reader at 24), so the walk stays bounded.
+/// How many tables deep [`nested_tables`] goes, a bound on its recursion. It is past the nesting
+/// editing allows ([`wordcraft_doc::table::MAX_TABLE_DEPTH`]) and the 24 levels the .docx reader
+/// keeps; a model built deeper some other way has its tables below this level left out.
 const TABLE_WALK_DEPTH: usize = 32;
 
-/// Every table inside a cell in `blocks` (at path `at`, inside `depth` tables), with the first
-/// paragraph directly in its cells if it has one, in `out`.
+/// The tables inside a cell in `blocks` (at path `at`, inside `depth` tables), in document order
+/// with a table before the ones inside it, each with the first paragraph directly in its cells if
+/// it has one, into `out`. It stops at [`MAX_ISSUES`] tables, all a report can show: tables share
+/// their blocks (a pasted table shares the tables in its cells with its source), so a small
+/// document can stand for far more tables than it stores.
 fn nested_tables(blocks: &[Arc<Block>], at: &mut Vec<u32>, depth: usize, out: &mut BTreeMap<Path, Option<Path>>) {
     for (i, b) in blocks.iter().enumerate() {
+        if out.len() >= MAX_ISSUES {
+            return;
+        }
         let Block::Table(t) = &**b else { continue };
         at.push(i as u32);
+        let me = (depth > 0).then(|| Path(at.clone()));
+        if let Some(me) = &me {
+            out.insert(me.clone(), None);
+        }
         let mut first = None;
-        for (r, row) in t.rows.iter().enumerate() {
+        'rows: for (r, row) in t.rows.iter().enumerate() {
             for (c, cell) in row.cells.iter().enumerate() {
+                // Once the report is full, only this table's own first paragraph is still wanted.
+                if first.is_some() && out.len() >= MAX_ISSUES {
+                    break 'rows;
+                }
                 at.extend([r as u32, c as u32]);
                 if first.is_none()
                     && let Some(k) = cell.blocks.iter().position(|b| b.as_para().is_some())
@@ -48,8 +63,10 @@ fn nested_tables(blocks: &[Arc<Block>], at: &mut Vec<u32>, depth: usize, out: &m
                 at.truncate(at.len().saturating_sub(2));
             }
         }
-        if depth > 0 {
-            out.insert(Path(at.clone()), first);
+        if let Some(me) = me
+            && let Some(f) = out.get_mut(&me)
+        {
+            *f = first;
         }
         at.pop();
     }
@@ -311,6 +328,7 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use serde_json::json;
@@ -531,6 +549,57 @@ mod tests {
         all_tables(&back.body, &[], &mut tables);
         assert!(tables.len() > wordcraft_doc::table::MAX_TABLE_DEPTH, "the .docx keeps {} levels", tables.len());
         every_nested_table_is_reported_at_its_own_paragraph(&back);
+    }
+
+    /// A chain of `levels` tables, each in the only cell of the one around it, before that cell's paragraph.
+    fn chain(levels: usize) -> Table {
+        let mut t = Table::new(1, 1, 200.0);
+        for _ in 1..levels {
+            let mut outer = Table::new(1, 1, 200.0);
+            outer.rows[0].cells[0].blocks.insert(0, Arc::new(Block::Table(t)));
+            t = outer;
+        }
+        t
+    }
+
+    #[test]
+    fn the_table_walk_stops_at_its_depth_bound() {
+        let levels = super::TABLE_WALK_DEPTH + 8;
+        let mut nested = BTreeMap::new();
+        super::nested_tables(&[Arc::new(Block::Table(chain(levels)))], &mut Vec::new(), 0, &mut nested);
+        assert!(!nested.is_empty() && nested.len() < levels - 1, "{} of {} nested tables", nested.len(), levels - 1);
+        assert!(nested.keys().all(|p| p.depth() < super::TABLE_WALK_DEPTH), "only the tables above the bound");
+    }
+
+    #[test]
+    fn tables_shared_many_times_are_walked_only_as_far_as_the_report_goes() {
+        // Each level's cell holds the level below twice, the same table both times, as pasting a
+        // table twice leaves it: 12 levels stored, thousands of tables in the document.
+        let mut t = Table::new(1, 1, 200.0);
+        for _ in 1..12 {
+            let inner = Arc::new(Block::Table(t));
+            let mut outer = Table::new(1, 1, 200.0);
+            outer.rows[0].cells[0].blocks.splice(0..0, [inner.clone(), inner]);
+            t = outer;
+        }
+        let mut doc = Document::from_text("Intro");
+        doc.core.title = "T".into();
+        doc.body.push(Arc::new(Block::Table(t)));
+        doc.body.push(para_block(Paragraph::new()));
+        let mut tables = Vec::new();
+        all_tables(&doc.body, &[], &mut tables);
+        let mut inside: Vec<_> = tables.into_iter().filter(|t| t.len() > 1).collect();
+        inside.sort();
+        assert!(inside.len() > 2 * super::MAX_ISSUES, "the document stands for {} nested tables", inside.len());
+
+        let mut nested = BTreeMap::new();
+        super::nested_tables(&doc.body, &mut Vec::new(), 0, &mut nested);
+        assert!(nested.len() <= super::MAX_ISSUES, "the walk kept {} tables", nested.len());
+        // What it keeps, and what the report shows, are the first tables in document order.
+        let kept: Vec<Vec<u32>> = nested.keys().map(|p| p.0.clone()).collect();
+        assert_eq!(kept[..], inside[..kept.len()]);
+        let shown = wheres(&doc, "nestedTable");
+        assert!(!shown.is_empty() && shown[..] == inside[..shown.len()], "the report shows the first ones");
     }
 
     #[test]
