@@ -6,8 +6,11 @@ use super::{
 };
 use wordcraft_doc::para::OBJ;
 
-/// Compare and Combine take the same settings.
+/// Parameters for `review.compare`.
 pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
+
+/// Parameters for `review.combine`.
+pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
 struct CompareOptions {
@@ -59,6 +62,16 @@ const MAX_CHAR_DIFF: usize = 2000;
 /// same-text table has media changes but an incompatible layout or exceeds [`wordcraft_doc::table::MAX_TABLE_DEPTH`],
 /// structural table replacement is deferred and `"tables"` is listed in `"notHonoured"`.
 pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
+    compare_impl(s, v, true)
+}
+
+/// Combine revisions from the current document (original, or `original` from a file) with a
+/// revised document without silently accepting pre-existing tracked deletions beforehand.
+pub(super) fn combine(s: &mut Session, v: &Value) -> CmdResult {
+    compare_impl(s, v, false)
+}
+
+fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult {
     // A revised side given as plain text carries no real runs or properties; one opened from a
     // path does. The diff takes the revised formatting only in the latter case.
     let (revised, plain_revised) = if let Some(t) = p::str(v, "text") {
@@ -93,8 +106,10 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let date = crate::cmd::now_iso();
     let mut budget = MAX_COMPARE_CELLS;
     let mut revised = revised;
-    accept_tracked_deletions(&mut s.doc);
-    accept_tracked_deletions(&mut revised);
+    if accept_deletions {
+        accept_tracked_deletions(&mut s.doc);
+        accept_tracked_deletions(&mut revised);
+    }
     let mut raw_media = std::mem::take(&mut revised.media);
     let mut media_map = BTreeMap::new();
     let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes);

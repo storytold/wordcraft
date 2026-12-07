@@ -111,6 +111,37 @@ fn compare_does_not_resurrect_preexisting_tracked_deletion_in_revised() {
 }
 
 #[test]
+fn combine_preserves_preexisting_pending_deletions_in_base() {
+    let mut base = Document::from_text("North\nReview deletion\nSouth");
+    base.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let p1 = base.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let len = p1.len();
+    p1.format(0, len, &|c| c.del = Some(0)).unwrap();
+    p1.mark.del = Some(0);
+    let rev = Document::from_text("North\nSouth");
+
+    // Combine must NOT silently accept the prior reviewer's pending deletion.
+    let rev_path = save_temp_docx(&rev, "combine-keep-del");
+    let mut combined = Session::new(base.clone());
+    let res = combined.run("review.combine", &json!({"path": rev_path.to_string_lossy(), "author": "Combine Study", "showIn": "new"})).unwrap();
+    let _ = std::fs::remove_file(&rev_path);
+
+    assert!(res["changes"].as_u64().unwrap() >= 1, "combine must retain the pending deletion instead of reporting zero changes: {res}");
+    assert_eq!(combined.doc.body.len(), 3, "pending deleted paragraph must survive in combine output");
+    let del_p = combined.doc.body[1].as_para().unwrap();
+    assert_eq!(del_p.plain_text(), "Review deletion");
+    assert!(del_p.runs.iter().all(|r| r.props.del.is_some()), "middle paragraph runs must stay marked deleted");
+    assert!(del_p.mark.del.is_some(), "middle paragraph mark must stay marked deleted");
+    assert_eq!(accept_all_text(&combined.doc, StoryRef::Body), "North\nSouth");
+    assert_eq!(reject_all_text(&combined.doc, StoryRef::Body), "North\nReview deletion\nSouth");
+
+    // Contrast: Compare accepts pre-existing tracked deletions before diffing.
+    let (compared, cmp_res) = compare_docs(&base, &rev, "compare-accept-del-contrast");
+    assert_eq!(cmp_res["changes"], 0, "compare accepts pre-existing deletions before diffing: {cmp_res}");
+    assert_eq!(reject_all_text(&compared.doc, StoryRef::Body), "North\nSouth");
+}
+
+#[test]
 fn compare_handles_preexisting_tracked_deletions_in_both_inputs_and_mixed_same_paragraph() {
     // Different pre-existing deletions on each side, identical accept-resolved text.
     let base = doc_with_deleted_text("The draft audit timetable was agreed.", "draft ");
