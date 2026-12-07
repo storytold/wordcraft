@@ -255,8 +255,10 @@ enum IdentityLossReason {
     DirectoryResidualDisagreement,
 }
 
-/// Fixed-size typed record of package-wide seal-time entry-discovery loss stored directly on
-/// [`SealedPackage`]. Replay reads this typed state and never searches the capped note buffer.
+/// Fixed-size typed record of package-wide seal-time entry truncation and identity loss stored
+/// directly on [`SealedPackage`]. Fresh-accumulator replay reads this typed state first (never
+/// searching a capped note buffer) and, when it supplies no note, derives source-local notes from
+/// sealed entries/relationship parts or sealed manifest state.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct SealLossReason {
     truncated_counts: Option<(usize, usize)>,
@@ -734,8 +736,12 @@ impl SealedPackage {
     }
 
     /// Canonical seal-time coverage explanation matching `discovery_unavailable(owner)`.
-    /// Returns `None` when discovery for `owner` is complete; otherwise returns the exact note
-    /// text `seal()` emits for that loss condition (or a canonical fallback if mutated in a test).
+    /// Returns `None` when discovery for `owner` is complete. Otherwise formats package-wide entry
+    /// truncation or identity loss from typed [`SealLossReason`] when present; when that supplies
+    /// no note, derives source-local relationship notes from sealed entries and relationship parts
+    /// (`owner = Some`) or manifest notes from sealed `[Content_Types].xml` state (`owner = None`),
+    /// falling back to a generic incomplete-discovery note if neither source applies (for example
+    /// under test mutation).
     fn seal_loss_note(&self, owner: Option<&str>) -> Option<String> {
         observation_contract! {
             rules: "-";
@@ -1825,12 +1831,17 @@ impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
     ///   subject to `limits.notes`, under legacy mode (R2) a run can be marked incomplete with no
     ///   corresponding retained explanation; explanatory notes for inherited legacy shapes belong
     ///   to PR 1B's non-legacy seal mode.
-    /// - **Fresh-accumulator replay path (distinct [`Acc`])**: formats the exact canonical reason
-    ///   from typed [`SealLossReason`] state stored on [`SealedPackage`] (never searching a capped
-    ///   note list) and submits it alongside `incomplete = true`; the destination accumulator's
-    ///   `limits.notes` budget still governs whether that formatted reason is retained (at
-    ///   `limits.notes == 0` no notes are retained, and exhausting a positive cap replaces the last
-    ///   slot with the deterministic truncation marker).
+    /// - **Fresh-accumulator replay path (distinct [`Acc`])**: obtains the canonical reason from
+    ///   [`SealedPackage::seal_loss_note`] without searching a capped note list — formatting
+    ///   package-wide entry truncation or identity loss from typed [`SealLossReason`] when present,
+    ///   and when that supplies no note deriving source-local relationship notes from sealed
+    ///   entries and relationship parts (`owner = Some`) or manifest notes from sealed
+    ///   `[Content_Types].xml` state (`owner = None`) (falling back to a generic
+    ///   incomplete-discovery note if neither source applies) — and submits it alongside
+    ///   `incomplete = true`. The destination accumulator's `limits.notes` budget still governs
+    ///   whether that derived or formatted reason is retained (at `limits.notes == 0` no notes are
+    ///   retained, and exhausting a positive cap replaces the last slot with the deterministic
+    ///   truncation marker).
     pub(crate) fn mark_incomplete_for_seal_loss(&mut self, owner: Option<&str>) {
         if !self.pkg.discovery_unavailable(owner) {
             return;
