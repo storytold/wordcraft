@@ -8,7 +8,7 @@ use super::{
     MAX_RECENT, SaveInFlight, Value, WordApp, applied_font, chrome, crop, dialogs, file_dialogs, i18n, json, keeps_everything, panes, printing,
     push_recent_font, system_clipboard, table_pen, theme, zotero,
 };
-use crate::colors;
+use crate::{colors, paste_picture};
 
 /// The document's own save stamps: zoom, last-modified-by, created, modified and revision.
 type SaveStamps = (Option<wordcraft_doc::Zoom>, String, String, String, u32);
@@ -44,6 +44,10 @@ impl WordApp {
         {
             return Ok(result);
         }
+        if id == "ui.quit" {
+            self.clear_command_targets(id);
+            return Ok(json!({"quit": self.quit()}));
+        }
         // Undo and Redo act on whole steps: a SmartArt typing run still open is folded into its one step first,
         // or Undo would take back only the last keystroke of it.
         if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
@@ -73,12 +77,14 @@ impl WordApp {
         }
         // All ordinary Paste controls use the same system clipboard formats.
         let mut params = params;
-        if let Some(r) = system_clipboard::fill(self, id, &mut params) {
-            return r;
-        }
+        let bitmap_if_empty = match system_clipboard::fill(self, id, &mut params) {
+            system_clipboard::PasteFill::Continue => false,
+            system_clipboard::PasteFill::BitmapIfEmpty => true,
+            system_clipboard::PasteFill::Handled(result) => return result,
+        };
         let applied = applied_font(id, &params);
         let previous = std::mem::replace(&mut self.user_origin, true);
-        let r = self.execute_user(id, params);
+        let r = if bitmap_if_empty { self.execute_command(id, params, true) } else { self.execute_user(id, params) };
         self.user_origin = previous;
         // A save error already on the status line is the reason to see; the refusal shows otherwise.
         if let (Some(e), true) = (refused, r.is_ok()) {
@@ -148,12 +154,55 @@ impl WordApp {
     /// Run a command for a script or an agent (control channel, MCP bridge): never asks first.
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.execute_command(id, params, false)
+    }
+
+    /// Resolving a comment saves the text typed in an open edit of its thread first and flushes
+    /// the thread's reply draft, but only after checking that the resolve target is valid (#9389).
+    /// Drafts in other threads stay drafts (#9390). If saving the open edit is refused, the
+    /// comment stays unresolved and the draft is kept.
+    fn save_comment_drafts_before_resolve(&mut self, params: &Value) -> Result<(), String> {
+        if let Ok(target) = wordcraft_engine::cmd::review::resolve_comment_target(&self.session, params) {
+            panes::commit_open_comment_edit(self, target)?;
+            let _ = panes::flush_resolved_reply_draft(self, target);
+        }
+        Ok(())
+    }
+
+    /// The IME state after a command: a composition belongs to the content it began in.
+    fn interrupt_ime_after_replacement(&mut self, body_epoch: u64, math_session: Option<u64>, composing_before: bool) {
+        if self.session.ime_body_epoch() != body_epoch {
+            self.canvas.ime_interrupted_preedit |= composing_before;
+            // The body (or the whole document) was replaced under the same id — setText, a
+            // version restore, compare, Undo/Redo. A composition belongs to the old content:
+            // drop its pre-edit and ask the platform to interrupt it, even when the new bounded
+            // window happens to be identical.
+            self.canvas.ime_preedit.clear();
+            self.canvas.ime_preedit_range = None;
+            self.canvas.ime_window_cache = None;
+            self.canvas.ime_interrupt_now = true;
+        }
+        if self.session.math.as_ref().map(|m| m.session) != math_session {
+            self.canvas.ime_interrupted_preedit |= composing_before;
+            // Entering, leaving or replacing the edited equation changes the IME target's
+            // replacement epoch under the same document id. The old composition belongs to a
+            // tree this session no longer edits.
+            self.canvas.ime_preedit.clear();
+            self.canvas.ime_preedit_range = None;
+            self.canvas.ime_interrupt_now = true;
+        }
+    }
+
+    fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
         }
         if let Some(r) = self.ui_command(id, &params) {
             return r;
+        }
+        if id == "review.resolveComment" {
+            self.save_comment_drafts_before_resolve(&params)?;
         }
         if id == "file.close" {
             return self.close_document(&params);
@@ -277,31 +326,18 @@ impl WordApp {
         let math_session = self.session.math.as_ref().map(|m| m.session);
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
-        let r = if self.ime_origin {
-            self.session.run_ime(id, &params).map_err(|e| e.to_string())
-        } else {
-            self.session.run(id, &params).map_err(|e| e.to_string())
-        };
-        if self.session.ime_body_epoch() != body_epoch {
-            self.canvas.ime_interrupted_preedit |= composing_before;
-            // The body (or the whole document) was replaced under the same id — setText, a
-            // version restore, compare, Undo/Redo. A composition belongs to the old content:
-            // drop its pre-edit and ask the platform to interrupt it, even when the new bounded
-            // window happens to be identical.
-            self.canvas.ime_preedit.clear();
-            self.canvas.ime_preedit_range = None;
-            self.canvas.ime_window_cache = None;
-            self.canvas.ime_interrupt_now = true;
+        let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
+        // Only the engine's no-content result can fall back. Protection and insertion failures
+        // still report their own error, and the empty paste did not create an undo step.
+        if bitmap_if_empty
+            && matches!(&r, Err(wordcraft_engine::CmdError::ClipboardEmpty))
+            && let Some(clip) = system_clipboard::handle(self)
+            && let Some(png) = paste_picture::bitmap_png(&clip).inspect_err(|e| self.status(e.clone()))?
+        {
+            return paste_picture::insert_bitmap(self, &png);
         }
-        if self.session.math.as_ref().map(|m| m.session) != math_session {
-            self.canvas.ime_interrupted_preedit |= composing_before;
-            // Entering, leaving or replacing the edited equation changes the IME target's
-            // replacement epoch under the same document id. The old composition belongs to a
-            // tree this session no longer edits.
-            self.canvas.ime_preedit.clear();
-            self.canvas.ime_preedit_range = None;
-            self.canvas.ime_interrupt_now = true;
-        }
+        let r = r.map_err(|e| e.to_string());
+        self.interrupt_ime_after_replacement(body_epoch, math_session, composing_before);
         // Copy and Cut put what they took on the system clipboard, whichever control ran them
         // (the ribbon, a context menu, the native menu, or the Cmd+C/X event). Only the key event
         // used to write it, so a Cut button deleted the words without copying them.
@@ -348,6 +384,7 @@ impl WordApp {
             self.keep_web_font(id, &params, v);
         }
         self.after_command(id);
+        panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
             self.status(e.clone());
         }
@@ -859,8 +896,16 @@ impl WordApp {
                 };
                 return Some(self.answer_save_changes(answer));
             }
-            // The app menu's Quit (⌘Q): asks about each unsaved document, as the Dock's Quit does.
-            "ui.quit" => json!({"quit": self.quit()}),
+            // Programmatic calls (`execute`, control channel, MCP) never open the Save prompt:
+            // unsaved work needs `{"force": true}`, as `app.quit` does (#8709, #8793).
+            // The app menu's Quit (⌘Q) runs through `WordApp::run`, which calls `self.quit()`.
+            "ui.quit" => {
+                if let Some(e) = crate::control::quit_refused(self, p) {
+                    return Some(Err(e.into()));
+                }
+                self.quit_requested = true;
+                json!({"quit": true})
+            }
             "ui.openFileDialog" => {
                 self.open_dialog();
                 json!({})
@@ -1294,6 +1339,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "tools.customizeRibbon"
             | "view.darkMode"
             | "view.paperColor"
+            | "view.textSmoothing"
             | "view.marks"
             | "view.ruler"
             | "view.numeral"

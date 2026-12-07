@@ -152,6 +152,10 @@ pub struct Cluster {
     /// The kerning between this cluster and the next (part of `adv`, usually negative): a line
     /// that ends between them lays the cluster out without it.
     pub kern: f32,
+    /// Index into the paragraph’s core-font notice table (zero means none).
+    pub(crate) metric_notice: u32,
+    /// Bitmask into `ParaLayout::substituted` for missing fonts used by this cluster (#9533).
+    pub(crate) substituted_mask: u64,
 }
 
 #[cfg(test)]
@@ -171,6 +175,8 @@ impl Cluster {
             obj_d: 0.0,
             dot: false,
             kern: 0.0,
+            metric_notice: 0,
+            substituted_mask: 0,
         }
     }
 }
@@ -332,6 +338,8 @@ impl Line {
 /// The list label drawn on the first text line (after an opening page break, if any).
 #[derive(Clone, Debug)]
 pub struct Label {
+    pub(crate) metric_notice: u32,
+    pub(crate) substituted_mask: u64,
     pub text: String,
     /// Maximum line ascent of every shaped font in the label, including its leading.
     pub ascent: f32,
