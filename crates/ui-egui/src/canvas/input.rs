@@ -24,6 +24,51 @@ pub(super) struct UnitDrag {
     last: Pos,
 }
 
+/// A press on selected table cells that may become a drag of them (#6397): dragging shows an
+/// insertion cursor in the cell under the pointer, and the release moves the cells' contents to the
+/// cells from there (`table.moveCells`), or copies them with Ctrl (⌘ on the Mac). A press that
+/// never moves is an ordinary click.
+pub(crate) struct CellDrag {
+    /// Where the button went down, on screen and on its page.
+    press: Pos2,
+    page: usize,
+    x: f32,
+    y: f32,
+    story: StoryRef,
+    mods: egui::Modifiers,
+    /// The pointer has gone far enough to be a drag.
+    moved: bool,
+    /// Where the cells would land: the position in the cell, the page and caret box there, and its colour.
+    drop: Option<(Pos, usize, wordcraft_geom::Rect, egui::Color32)>,
+}
+
+/// How far (screen points) the pointer moves before a press on selected cells becomes a drag.
+const CELL_DRAG_START: f32 = 4.0;
+
+/// Whether (`x`, `y`) on `page` is inside one of the selected cells, where a cell drag can start:
+/// the point must be in the cell's own area (not only nearest to it), and not on a text box over it.
+fn over_selected_cells(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32) -> bool {
+    let Some(r) = app.session.cell_range() else { return false };
+    if layout.story_at(page, x, y).is_some_and(|st| st != r.story) {
+        return false;
+    }
+    let Some((story, tp, row, cell)) = layout.cell_at(page, x, y) else { return false };
+    story == r.story && tp == r.table && app.session.doc.table(r.story, &tp).is_some_and(|t| r.cells(t).contains(&(row, cell)))
+}
+
+/// The position in the cell whose own area holds (`x`, `y`), where dragged cells can land: `None`
+/// outside a cell, on a text box, or where the nearest text is in another cell.
+fn drop_cell_at(layout: &DocLayout, page: usize, x: f32, y: f32, story: StoryRef) -> Option<Pos> {
+    if layout.story_at(page, x, y).is_some_and(|st| st != story) {
+        return None;
+    }
+    let (cell_story, tp, row, cell) = layout.cell_at(page, x, y)?;
+    if cell_story != story {
+        return None;
+    }
+    layout.hit(page, x, y, story).filter(|p| p.path.cell() == Some((tp.clone(), row, cell)))
+}
+
 /// After a whole-document selection from a press (not a line, so it can't grow): holds the press
 /// so its release isn't a caret click.
 pub(crate) fn hold_document_selection(app: &mut WordApp, clicks: u8) {
@@ -100,6 +145,18 @@ fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)> {
 }
 
 impl<'a> PageTextTool<'a> {
+    /// Whether a single press at (`x`, `y`) on `page` starts a cell drag: on a selected cell, with
+    /// no Shift or Alt, outside the selection bar and the header and footer band, and without the
+    /// Format Painter. The arrow cursor shows exactly where this holds.
+    fn cell_drag_starts(&self, page: usize, x: f32, y: f32, story: StoryRef, shift: bool, alt: bool) -> bool {
+        !shift
+            && !alt
+            && self.hf_zone(page, y).is_none()
+            && self.app.session.painter.is_none()
+            && !(story == StoryRef::Body && self.layout.selection_bar_at(page, x, y).is_some())
+            && over_selected_cells(&*self.app, &self.layout, page, x, y)
+    }
+
     /// The tool for this pass over `app`'s document. The shell facts say whether the I-beam is
     /// drawn (Windows, native: on the web the host OS is the browser's) and which key follows a link.
     // PLAN: the sheet's `pass` and `ctx` parameters are not taken: the page's keys run from `run_page_tool` (S-L240) and the tip goes through `ToolContext::tip`; canvas-w9 drops both from its call.
@@ -219,6 +276,10 @@ impl CanvasTool for PageTextTool<'_> {
             return ended();
         }
         let hf_zone = self.hf_zone(page, y);
+        if !over_text && clicks == 1 && self.cell_drag_starts(page, x, y, story, mods.shift, mods.alt) {
+            self.app.canvas.cell_drag = Some(CellDrag { press: pointer.pos, page, x, y, story, mods, moved: false, drop: None });
+            return ToolAction::Claimed;
+        }
         let hf_enter = enters_header_footer(self.app, story, hf_zone);
         handle_primary_press(self.app, &pp, mods, hf_zone, hf_enter);
         // A press in the header or footer band keeps the gesture: its release decides a double-click there
@@ -231,6 +292,25 @@ impl CanvasTool for PageTextTool<'_> {
         if let Some(mut g) = self.app.canvas.object_gesture.take() {
             g.drag(self.app, &layout, self.body, pointer, cx);
             self.app.canvas.object_gesture = Some(g);
+            return;
+        }
+        if let Some(mut d) = self.app.canvas.cell_drag.take() {
+            let p = cx.rect.clamp(pointer.pos);
+            if d.moved || (p - d.press).length() >= CELL_DRAG_START {
+                d.moved = true;
+                let story = d.story;
+                d.drop = page_of(self.body.pages, p).and_then(|(page, x, y)| {
+                    // Cells land only in the table cell under the pointer.
+                    let pos = drop_cell_at(&layout, page, x, y, story)?;
+                    if let Some(was) = d.drop.as_ref().filter(|w| w.0 == pos && w.1 == page) {
+                        return Some(was.clone());
+                    }
+                    let c = layout.caret_on(&pos, page)?;
+                    let color = crate::canvas::caret_color_on(self.app, &layout, c.page, c.x, c.top + c.height / 2.0);
+                    Some((pos, c.page, wordcraft_geom::Rect::new(c.x, c.top, 0.0, c.height), color))
+                });
+            }
+            self.app.canvas.cell_drag = Some(d);
             return;
         }
         if !self.app.canvas.dragging {
@@ -252,6 +332,19 @@ impl CanvasTool for PageTextTool<'_> {
                 self.app.canvas.unit_drag = None;
                 return;
             }
+        }
+        if let Some(d) = self.app.canvas.cell_drag.take() {
+            if d.moved {
+                // A drop on the selection's own first cell changes nothing (the command checks that).
+                if let Some((to, ..)) = d.drop {
+                    let _ = self.app.run("table.moveCells", json!({"to": to, "copy": pointer.mods.cmd}));
+                }
+                self.app.canvas.cancel_text_drag();
+                return;
+            }
+            // It never moved: the press was an ordinary click there, finished below.
+            let pp = PagePointer { layout: &layout, page: d.page, x: d.x, y: d.y, story: d.story, clicks: 1 };
+            handle_primary_press(self.app, &pp, d.mods, None, false);
         }
         if let Some((page, x, y, clicks)) = self.pointer_at(pointer.pos, pointer.clicks) {
             let story = self.app.session.sel.focus.story;
@@ -282,6 +375,7 @@ impl CanvasTool for PageTextTool<'_> {
         if let Some(g) = self.app.canvas.object_gesture.take() {
             g.cancel(self.app);
         }
+        self.app.canvas.cell_drag = None;
         self.app.canvas.dragging = false;
         self.app.canvas.column_drag = None;
         self.app.canvas.unit_drag = None;
@@ -291,11 +385,30 @@ impl CanvasTool for PageTextTool<'_> {
         if let Some(g) = self.app.canvas.object_gesture() {
             g.paint(&*self.app, draw, self.body);
         }
+        // The insertion cursor in the cell the dragged cells will land in: dotted, as for a drop.
+        if let Some(CellDrag { moved: true, drop: Some((_, page, caret, color)), .. }) = &self.app.canvas.cell_drag
+            && let Some(pp) = self.body.pages.iter().find(|p| p.page == *page)
+        {
+            let r = crate::objects::screen_rect(pp, *caret);
+            let (x, mut y) = (r.left(), r.top());
+            while y < r.bottom() {
+                let bottom = (y + 2.0).min(r.bottom());
+                let dot = egui::Rect::from_min_max(egui::pos2(x - 1.0, y), egui::pos2(x + 1.0, bottom));
+                draw.data_fill(&craft::ui::primitives::PaintShape::Rect(dot, egui::CornerRadius::ZERO), craft::ui::style::DataColor::new(*color));
+                y += 4.0;
+            }
+        }
     }
 
     fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
         let text = || self.text_cursor.clone();
         let Some(pointer) = cx.pointer else { return text() };
+        // Dragging cells: the arrow, with a plus while Ctrl copies.
+        if let Some(d) = &self.app.canvas.cell_drag
+            && d.moved
+        {
+            return Cursor::System(if pointer.mods.cmd { CursorIcon::Copy } else { CursorIcon::Default });
+        }
         if let Some(c) = ObjectGesture::cursor(&*self.app, &self.layout, self.body, pointer.pos, pointer.mods) {
             return c;
         }
@@ -315,6 +428,10 @@ impl CanvasTool for PageTextTool<'_> {
         // A text box's own link only follows when Shift is not held; inner text links follow either way.
         if pointer.mods.cmd && self.link_at(pointer.pos, !pointer.mods.shift).is_some() {
             return Cursor::System(CursorIcon::PointingHand);
+        }
+        // Over selected cells the arrow shows: they can be dragged from there.
+        if self.cell_drag_starts(page, x, y, self.app.session.sel.focus.story, pointer.mods.shift, pointer.mods.alt) {
+            return Cursor::System(CursorIcon::Default);
         }
         text()
     }
