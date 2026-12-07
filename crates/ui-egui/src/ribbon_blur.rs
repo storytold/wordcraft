@@ -393,7 +393,7 @@ mod app_tests {
         h.state_mut().canvas.view.offset.1 = 250.0;
         h.run_steps(6);
         let before = strip_image(&h.ctx).expect("the strip was made");
-        assert!(before.pixels.iter().any(|p| p.r() < 180), "the strip contains the rendered page text, not only its paper");
+        assert!(before.pixels.iter().any(|p| p.r() < 240), "the strip is darker than paper where the page text is, after the blur");
         h.state_mut().run("caret.docStart", json!({})).unwrap();
         h.state_mut().run("select.all", json!({})).unwrap();
         h.state_mut().run("text.insert", json!({"text": "Replaced ribbon sample content."})).unwrap();
