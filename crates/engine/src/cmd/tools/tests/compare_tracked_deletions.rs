@@ -57,7 +57,7 @@ fn doc_with_deleted_text(text: &str, needle: &str) -> Document {
     s.doc
 }
 
-/// Builds a document from `text`, selects `anchor` (inserting `inserted` before it) as a tracked
+/// Builds a document from `prefix` and `suffix`, inserting `inserted` between them as a tracked
 /// insertion authored by `"Prior Author"`.
 fn doc_with_inserted_text(prefix: &str, inserted: &str, suffix: &str) -> Document {
     let mut s = Session::new(Document::from_text(&format!("{prefix}{suffix}")));
