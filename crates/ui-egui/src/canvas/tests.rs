@@ -2927,8 +2927,7 @@ fn clicking_inside_a_text_box_opens_shape_format_and_keeps_typing_in_the_box() {
     assert_eq!(h.state().ui.tab, "Shape Format");
     assert_eq!(h.state().session.sel.focus.story, story);
     assert!(h.state().session.sel.is_collapsed());
-    let page_focus = h.state().canvas.shown.canvas.expect("the page has a focus target");
-    assert_eq!(h.ctx.memory(|m| m.focused()), Some(page_focus), "activating Shape Format keeps page focus");
+    assert!(h.state().canvas.focused(&h.ctx), "activating Shape Format keeps keyboard focus in the editor");
     let pane = crate::format_shape::current_layout(h.state()).expect("the pane still targets the box");
     assert!(pane.is_text_box);
     assert_eq!((pane.width, pane.height), (170.0, 75.0));
