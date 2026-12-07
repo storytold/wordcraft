@@ -254,6 +254,70 @@ fn turned_line_crosses_page_boundary() {
     assert_eq!((back.path, back.off), (Path::top(page0_last_para), 2));
 }
 
+/// A body table repeats its header without adding new editable columns to the vertical cell.
+#[test]
+fn turned_line_does_not_wrap_to_a_repeated_table_heading() {
+    let mut d = Document::from_text("Before table");
+    let mut t = wordcraft_doc::Table::new(80, 2, 468.0);
+    t.rows[0].props.header = true;
+    for cell in &mut t.rows[0].cells {
+        cell.props.text_direction = TextDirection::Down;
+        cell.blocks = ["ab", "cd"].into_iter().map(|s| wordcraft_doc::para_block(Paragraph::with_text(s, Default::default()))).collect();
+    }
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let first = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 1 };
+    let last = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 1]), off: 1 };
+
+    assert!(l.pages.len() >= 2);
+    for (hint, page) in l.pages.iter().take(2).enumerate() {
+        for pos in [&first, &last] {
+            assert!(
+                page.items.iter().any(|item| matches!(item, Placed::Lines { path, turn: TextDirection::Down, .. } if path == &pos.path)),
+                "page {hint} draws both vertical lines of the heading"
+            );
+        }
+        let (next, goal) = l.turned_line(&first, None, true, hint).expect("next column inside the cell");
+        assert_eq!(next, last);
+        let (prev, _) = l.turned_line(&last, Some(goal), false, hint).expect("previous column inside the cell");
+        assert_eq!(prev, first);
+        assert!(l.turned_line(&last, None, true, hint).is_none(), "no next column beyond the last, page hint {hint}");
+        assert!(l.turned_line(&first, None, false, hint).is_none(), "no previous column before the first, page hint {hint}");
+    }
+}
+
+/// A continued paragraph keeps its path while the adjacent page advances the line index.
+#[test]
+fn turned_line_crosses_pages_inside_a_single_paragraph() {
+    let line_break = wordcraft_doc::para::LINE_BREAK.to_string();
+    let text = ["column"; 110].join(&line_break);
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(Paragraph::with_text(&text, Default::default()))];
+    d.last_section.text_direction = TextDirection::Down;
+    let l = lay(&d);
+    let path = Path::top(0);
+    let piece = |page: usize| {
+        l.pages[page]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Lines { path: p, para, l0, l1, turn: TextDirection::Down, .. } if p == &path => Some((para, *l0, *l1)),
+                _ => None,
+            })
+            .expect("vertical paragraph is placed on this page")
+    };
+    let (first, _, first_end) = piece(0);
+    let (second, second_start, _) = piece(1);
+    assert_eq!(first_end, second_start, "adjacent slices of the same paragraph");
+    let from = Pos::body(0, first.lines[first_end - 1].start + 1);
+    let want = Pos::body(0, second.lines[second_start].start + 1);
+    let (next, goal) = l.turned_line(&from, None, true, 0).expect("forward to the continued line");
+    assert_eq!(next, want);
+    assert_eq!(l.caret_on(&next, 1).unwrap().page, 1);
+    let (back, _) = l.turned_line(&next, Some(goal), false, 1).expect("back to the first page");
+    assert_eq!(back, from);
+}
+
 /// #9151: a header is laid out again on every page, so a vertical text box in it holds the same
 /// columns on each; stepping past its last or first column stays in the box instead of entering
 /// the copy on the adjacent page.
