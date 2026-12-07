@@ -7,11 +7,14 @@
 //! "params"}`) that fixes it, run with the caret at `pos` (or the object selected). The rules and
 //! their wording are our own; the contrast rule uses the WCAG 2 contrast ratio.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
-use wordcraft_doc::para::{InlineObject, OBJ};
+use wordcraft_doc::fill::Fill;
+use wordcraft_doc::para::{InlineObject, OBJ, ShapeKind};
 use wordcraft_doc::props::{Rgb, TextColor, VMerge};
 use wordcraft_doc::table::Table;
-use wordcraft_doc::{Block, Document, Paragraph, Path, Pos, StoryRef};
+use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
 
 /// Most issues reported (a hostile document can't make the report huge).
 const MAX_ISSUES: usize = 500;
@@ -41,6 +44,38 @@ fn at(story: StoryRef, path: &Path, off: usize) -> Pos {
     Pos { story, path: path.clone(), off }
 }
 
+/// Follow visible drawing members in document order, without traversing a hidden group's children.
+/// Only a uniform opaque rectangle can provide a single contrast background.
+fn visible_text_boxes(object: &InlineObject) -> impl Iterator<Item = (u32, Option<Rgb>)> {
+    let mut root = Some(object);
+    let mut pending = Vec::new();
+    std::iter::from_fn(move || {
+        loop {
+            let object = root.take().or_else(|| pending.pop())?;
+            if object.frame().is_some_and(|(_, _, float)| float.hidden) {
+                continue;
+            }
+            if let InlineObject::Group { children, .. } = object {
+                pending.extend(children.iter().rev().map(|child| &child.obj));
+                continue;
+            }
+            let InlineObject::Shape { story: Some(id), kind, fill, effects, freeform, .. } = object else { continue };
+            let color = match fill {
+                Some(Fill::Solid { color, transparency })
+                    if *transparency == 0.0
+                        && matches!(kind, ShapeKind::TextBox | ShapeKind::Rectangle)
+                        && effects.soft_edge.is_none()
+                        && freeform.is_none() =>
+                {
+                    Some(*color)
+                }
+                _ => None,
+            };
+            return Some((*id, color));
+        }
+    })
+}
+
 impl Checker<'_> {
     fn push(&mut self, v: Value) {
         if self.issues.len() < MAX_ISSUES * 2 {
@@ -49,15 +84,40 @@ impl Checker<'_> {
     }
 
     fn run(&mut self) {
-        for story in self.doc.shown_stories() {
-            self.story(story);
+        let mut fills = BTreeMap::new();
+        let stories = self.doc.shown_stories_with_text_boxes(|object| {
+            visible_text_boxes(object)
+                .map(|(id, fill)| {
+                    fills
+                        .entry(id)
+                        .and_modify(|known| {
+                            if *known != fill {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(fill);
+                    id
+                })
+                .collect()
+        });
+        let page = self.doc.settings.page_color.unwrap_or(Rgb::WHITE);
+        for story in stories {
+            // Linked text can span boxes with different fills. Use a shared story's fill only
+            // if every visible anchor agrees and it has no continuation frame.
+            let background = match story {
+                StoryRef::Part(id) if self.doc.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox && p.body.next.is_none()) => {
+                    fills.get(&id).copied().flatten()
+                }
+                _ => None,
+            };
+            self.story(story, background.unwrap_or(page));
         }
         if self.doc.core.title.trim().is_empty() {
             self.push(json!({"kind": "tip", "rule": "docTitle", "issue": "Document has no title", "fix": "file.properties {title}"}));
         }
     }
 
-    fn story(&mut self, story: StoryRef) {
+    fn story(&mut self, story: StoryRef, background: Rgb) {
         let doc = self.doc;
         let mut last_level = None;
         let mut tables = Vec::new();
@@ -80,7 +140,7 @@ impl Checker<'_> {
                     self.push(json!({"kind": "tip", "rule": "linkText", "issue": "Link text \"click here\" isn't descriptive", "where": path.0, "pos": at(story, &path, 0)}));
                 }
             }
-            self.contrast(story, &path, p, rp.shading);
+            self.contrast(story, &path, p, rp.shading, background);
         }
         self.blank_run(&blank);
         for tp in tables {
@@ -165,13 +225,12 @@ impl Checker<'_> {
     }
 
     /// Text whose colour is too close to what it's drawn on (WCAG 2: 4.5:1, 3:1 for large text).
-    fn contrast(&mut self, story: StoryRef, path: &Path, p: &Paragraph, para_shading: Option<Rgb>) {
+    fn contrast(&mut self, story: StoryRef, path: &Path, p: &Paragraph, para_shading: Option<Rgb>, background: Rgb) {
         let doc = self.doc;
         let cell = path.cell().and_then(|(tp, r, c)| {
             let t = doc.table(story, &tp)?;
             t.rows.get(r).and_then(|row| row.cells.get(c)).and_then(|c| c.props.shading).or(t.props.shading)
         });
-        let page = doc.settings.page_color.unwrap_or(Rgb::WHITE);
         let mut start = 0usize;
         for r in &p.runs {
             let text = p.text.get(start..start.saturating_add(r.len)).unwrap_or("");
@@ -181,7 +240,7 @@ impl Checker<'_> {
             }
             let rc = doc.styles.resolve_char(p.props.style.as_deref(), &r.props);
             let TextColor::Rgb(fg) = rc.color else { continue };
-            let bg = rc.highlight.or(rc.shading).or(para_shading).or(cell).unwrap_or(page);
+            let bg = rc.highlight.or(rc.shading).or(para_shading).or(cell).unwrap_or(background);
             let ratio = contrast_ratio(fg, bg);
             let large = rc.size >= 18.0 || (rc.bold && rc.size >= 14.0);
             let need = if large { 3.0 } else { 4.5 };
@@ -360,6 +419,50 @@ mod tests {
         let remaining: Vec<_> = next["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "altText").collect();
         assert_eq!(remaining.len(), secondaries.len(), "the action only fixes the selected header object");
         assert!(remaining.iter().all(|i| i["pos"]["story"] != json!(header_story)));
+    }
+
+    fn add_text_box(s: &mut Session, into: StoryRef) -> u32 {
+        s.run("caret.set", &json!({"pos": s.doc.end_of(into)})).unwrap();
+        s.run("insert.textBox", &json!({"text": "Text in a box"})).unwrap()["story"].as_u64().unwrap() as u32
+    }
+
+    #[test]
+    fn hidden_text_box_anchors_do_not_expose_nested_stories() {
+        let mut s = Session::new(Document::from_text("Body"));
+        let parent = add_text_box(&mut s, StoryRef::Body);
+        let nested = StoryRef::Part(add_text_box(&mut s, StoryRef::Part(parent)));
+        add_drawing(&mut s, nested);
+        let owner = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects.last_mut().unwrap();
+        owner.float_mut().unwrap().hidden = true;
+        let mut visible_owner = owner.clone();
+        visible_owner.float_mut().unwrap().hidden = false;
+        let nested_findings =
+            |s: &Session| super::check(&s.doc).into_iter().filter(|i| i["rule"] == "altText" && i["pos"]["story"] == json!(nested)).count();
+        assert_eq!(nested_findings(&s), 0, "the hidden parent is the only route");
+
+        for _ in 0..2 {
+            let at = s.doc.end_of(StoryRef::Body);
+            s.doc.insert_object(&at, visible_owner.clone(), &CharProps::default()).unwrap();
+        }
+        assert_eq!(nested_findings(&s), 1, "shared visible routes reach the nested story once");
+    }
+
+    #[test]
+    fn opaque_text_box_fill_is_the_contrast_fallback() {
+        let mut s = Session::new(Document::from_text("Body"));
+        let story = StoryRef::Part(add_text_box(&mut s, StoryRef::Body));
+        let owner = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects.last_mut().unwrap();
+        let wordcraft_doc::para::InlineObject::Shape { fill, .. } = owner else { panic!("text box shape") };
+        *fill = Some(wordcraft_doc::fill::Fill::solid(Rgb::BLACK));
+        let path = Path::top(0);
+        s.doc.para_mut(story, &path).unwrap().runs[0].props.color = Some(TextColor::Rgb(Rgb::WHITE));
+        let contrast = |s: &Session| super::check(&s.doc).iter().any(|i| i["rule"] == "contrast" && i["pos"]["story"] == json!(story));
+        assert!(!contrast(&s), "white text contrasts with the opaque black shape");
+
+        s.doc.para_mut(story, &path).unwrap().props.shading = Some(Rgb::WHITE);
+        assert!(contrast(&s), "paragraph shading overrides the shape fill");
+        s.doc.para_mut(story, &path).unwrap().runs[0].props.shading = Some(Rgb::BLACK);
+        assert!(!contrast(&s), "run shading still overrides paragraph shading");
     }
 
     #[test]
