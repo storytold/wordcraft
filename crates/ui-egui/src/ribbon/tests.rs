@@ -65,7 +65,13 @@ fn shape_format_pass_reuses_the_active_text_box_anchor() {
         },
         (app, 0),
     );
-    h.app_frame();
+    // Match the app frame lifecycle for this harness's tuple state.
+    let app_frame = |h: &mut egui_kittest::Harness<'_, (WordApp, usize)>| {
+        let ctx = h.ctx.clone();
+        craft::ui::shell::embed::before_input(&ctx, |out| h.state_mut().0.frame_input(out));
+        h.step();
+    };
+    app_frame(&mut h);
     assert_eq!(h.state().0.ui.tab, "Shape Format");
     assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some());
     assert!(h.query_by_label_contains("Rotation").is_some(), "the real Shape Format body drew");
@@ -90,22 +96,22 @@ fn shape_format_pass_reuses_the_active_text_box_anchor() {
     );
 
     h.state_mut().0.session.set_selection(selected);
-    h.app_frame();
+    app_frame(&mut h);
     assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some(), "selected shapes still expose the tab");
     assert_eq!(h.state().1, 0, "a direct selection needs no anchor search");
 
     h.state_mut().0.session.set_selection(Selection::caret(Pos::body(0, 0)));
-    h.app_frame();
+    app_frame(&mut h);
     assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_none(), "the tab disappears outside the box");
 
     let app = &mut h.state_mut().0;
     app.session.set_selection(Selection::caret(inside));
     let previous = app.session.document_id();
     app.session.add_document(Document::from_text("Another document"));
-    h.app_frame();
+    app_frame(&mut h);
     assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_none(), "switching documents cannot keep the box tab");
     h.state_mut().0.session.switch_document(previous).unwrap();
-    h.app_frame();
+    app_frame(&mut h);
     assert!(h.query_by_role_and_label(egui::accesskit::Role::Tab, "Shape Format").is_some(), "the original document restores its box tab");
 }
 
