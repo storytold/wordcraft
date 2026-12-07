@@ -577,6 +577,163 @@ fn a_box_over_the_budget_leaves_later_smaller_boxes_their_stories() {
 }
 
 #[test]
+fn part_allocation_failure_warns_once_per_paste_with_adopt_text_box_label() {
+    let small = para_block(Paragraph::with_text("small", CharProps::default()));
+    let mut p = Paragraph::new();
+    for _ in 0..3 {
+        p.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    }
+    let mut parts = BTreeMap::new();
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![small], body: Default::default() });
+    let mut blocks = vec![Block::Para(p)];
+    let mut d = doc(&["x"]);
+    let mut budget = BoxBudget::new();
+    let mut remaining = 1usize;
+    let (_, during) = crate::test_log::warnings(|| {
+        d.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, &mut |doc, bl| {
+            if remaining > 0 {
+                remaining -= 1;
+                doc.try_add_part(PartKind::TextBox, bl)
+            } else {
+                Err(DocError::Invalid("no free part id".into()))
+            }
+        });
+    });
+    assert!(during.is_empty(), "must not log once per failing box: {during:?}");
+    let Some(Block::Para(p)) = blocks.first() else { panic!() };
+    let got: Vec<bool> = p.objects.iter().map(|o| matches!(o, InlineObject::Shape { story: Some(_), .. })).collect();
+    assert_eq!(got, [true, false, false], "first box allocates, remaining two stay empty");
+    assert_eq!(budget.alloc.failed, 2);
+
+    let (_, summary) = crate::test_log::warnings(|| budget.alloc.warn());
+    assert_eq!(summary.len(), 1, "must log one summary warning: {summary:?}");
+    assert!(summary[0].starts_with("adopt_text_box:"), "{summary:?}");
+    assert!(summary[0].contains("2 text boxes are left empty"), "{summary:?}");
+    assert!(summary[0].contains("no free part id"), "{summary:?}");
+}
+
+#[test]
+fn cross_document_paste_combines_note_and_body_alloc_warnings_into_one() {
+    let make_src = || {
+        let mut src = Document::new();
+        let tb1 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("note box", CharProps::default()))]);
+        let tb2 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("body box 1", CharProps::default()))]);
+        let tb3 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("body box 2", CharProps::default()))]);
+        let mut note_para = Paragraph::with_text("fn", CharProps::default());
+        note_para.insert_object(2, box_shape(Some(tb1)), &CharProps::default()).unwrap();
+        let fn_id = src.add_part(PartKind::Footnote, vec![para_block(note_para)]);
+        let mut body_para = Paragraph::with_text("hi", CharProps::default());
+        body_para
+            .insert_object(
+                2,
+                InlineObject::NoteRef { kind: crate::para::NoteKind::Footnote, id: fn_id, custom: String::new() },
+                &CharProps::default(),
+            )
+            .unwrap();
+        body_para.insert_object(0, box_shape(Some(tb2)), &CharProps::default()).unwrap();
+        body_para.insert_object(0, box_shape(Some(tb3)), &CharProps::default()).unwrap();
+        src.body = vec![para_block(body_para)];
+        src
+    };
+
+    // adopt_blocks: note + body failures combine into one summary warning.
+    let mut d = doc(&["x"]);
+    let mut perms = 1;
+    let (_, warned) = crate::test_log::warnings(|| {
+        d.adopt_blocks_with(make_src(), false, &mut perms, &mut |_, _| Err(DocError::Invalid("no free part id".into())))
+    });
+    assert_eq!(warned.len(), 1, "adopt_blocks must log once across notes and body: {warned:?}");
+    assert!(warned[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{warned:?}");
+
+    // adopt_with + insert_fragment: zero warnings during adopt_with, one combined warning on insert_fragment.
+    let mut d = doc(&["x"]);
+    let (frag, during_adopt) =
+        crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert!(during_adopt.is_empty(), "adopt_with must defer note alloc warnings to paste: {during_adopt:?}");
+    let (_, during_insert) = crate::test_log::warnings(|| {
+        d.insert_fragment_with(&Pos::body(0, 1), &frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))).unwrap()
+    });
+    assert_eq!(during_insert.len(), 1, "insert_fragment must log one combined warning: {during_insert:?}");
+    assert!(during_insert[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{during_insert:?}");
+
+    // adopt_with + adopt_fragment: one combined warning, and pending count is drained.
+    let mut d = doc(&["x"]);
+    let (frag, during_adopt) =
+        crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert!(during_adopt.is_empty(), "{during_adopt:?}");
+    let (_, during_frag) = crate::test_log::warnings(|| d.adopt_fragment_with(&frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert_eq!(during_frag.len(), 1, "adopt_fragment must log one combined warning: {during_frag:?}");
+    assert!(during_frag[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{during_frag:?}");
+    // A subsequent paste with no failures must not re-log the drained note failures.
+    let (_, after) = crate::test_log::warnings(|| d.adopt_fragment(&Fragment::from_text("ok")));
+    assert!(after.is_empty(), "{after:?}");
+}
+
+fn source_with_boxed_note(note_boxes: usize, body_boxes: usize) -> Document {
+    let mut source = Document::new();
+    let textbox = source.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("box", CharProps::default()))]);
+    let mut note = Paragraph::with_text("note", CharProps::default());
+    for _ in 0..note_boxes {
+        note.insert_object(note.len(), box_shape(Some(textbox)), &CharProps::default()).unwrap();
+    }
+    let note_id = source.add_part(PartKind::Footnote, vec![para_block(note)]);
+    let mut body = Paragraph::with_text("body", CharProps::default());
+    body.insert_object(
+        body.len(),
+        InlineObject::NoteRef { kind: crate::para::NoteKind::Footnote, id: note_id, custom: String::new() },
+        &CharProps::default(),
+    )
+    .unwrap();
+    for _ in 0..body_boxes {
+        body.insert_object(body.len(), box_shape(Some(textbox)), &CharProps::default()).unwrap();
+    }
+    source.body = vec![para_block(body)];
+    source
+}
+
+#[test]
+fn deferred_adoptions_warn_only_for_the_fragment_inserted() {
+    let mut d = doc(&["destination"]);
+    let ((first, second), during_adopt) = crate::test_log::warnings(|| {
+        let first = d.adopt_with_allocator(source_with_boxed_note(1, 1), false, &mut |_, _| Err(DocError::Invalid("first note".into())));
+        let second = d.adopt_with_allocator(source_with_boxed_note(2, 1), false, &mut |_, _| Err(DocError::Invalid("second note".into())));
+        (first, second)
+    });
+    assert!(during_adopt.is_empty(), "{during_adopt:?}");
+
+    let (_, first_paste) =
+        crate::test_log::warnings(|| d.insert_fragment_with(&Pos::body(0, 0), &first, &mut |_, _| Err(DocError::Invalid("body".into()))).unwrap());
+    assert_eq!(first_paste.len(), 1, "{first_paste:?}");
+    assert!(first_paste[0].starts_with("adopt_text_box: 2 text boxes are left empty"), "{first_paste:?}");
+    assert!(first_paste[0].contains("first note"), "{first_paste:?}");
+
+    let (_, second_paste) = crate::test_log::warnings(|| d.adopt_fragment_with(&second.clone(), &mut |_, _| Err(DocError::Invalid("body".into()))));
+    assert_eq!(second_paste.len(), 1, "{second_paste:?}");
+    assert!(second_paste[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{second_paste:?}");
+    assert!(second_paste[0].contains("second note"), "{second_paste:?}");
+
+    let (_, discarded) = crate::test_log::warnings(|| drop((first, second)));
+    assert!(discarded.is_empty(), "consumed reports must stay consumed across clones: {discarded:?}");
+}
+
+#[test]
+fn an_abandoned_fragment_warns_after_a_real_insert_failure() {
+    let mut d = doc(&["destination"]);
+    let (result, failed_insert) = crate::test_log::warnings(|| {
+        let frag = d.adopt_with_allocator(source_with_boxed_note(1, 0), false, &mut |_, _| Err(DocError::Invalid("abandoned note".into())));
+        d.insert_fragment(&Pos::body(10, 0), &frag)
+    });
+    assert!(matches!(result, Err(DocError::BadPath(_))), "{result:?}");
+    assert_eq!(failed_insert.len(), 1, "{failed_insert:?}");
+    assert!(failed_insert[0].starts_with("adopt_text_box: 1 text box is left empty"), "{failed_insert:?}");
+    assert!(failed_insert[0].contains("abandoned note"), "{failed_insert:?}");
+
+    let (_, unrelated) = crate::test_log::warnings(|| d.insert_fragment(&Pos::body(0, 0), &Fragment::from_text("unrelated ")).unwrap());
+    assert!(unrelated.is_empty(), "{unrelated:?}");
+    assert_eq!(d.plain_text(crate::StoryRef::Body), "unrelated destination");
+}
+
+#[test]
 fn many_boxes_sharing_one_story_paste_with_their_text() {
     // Review of #3874: a document converted from PDF has thousands of boxes showing story
     // data they share. 64 boxes x a 1 MiB block is 64 MiB counted per box (over the 32 MiB
@@ -1176,7 +1333,7 @@ fn insert_fragment_remaps_conflicting_media_keys() {
         fx: Default::default(),
         ole: None,
     });
-    let frag = Fragment { blocks: vec![Block::Para(p)], parts: Default::default(), media: frag_media };
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), frag_media);
 
     let pos = Pos::body(0, 0);
     d.insert_fragment(&pos, &frag).unwrap();
@@ -1232,7 +1389,7 @@ fn adopt_fragment_copies_and_remaps_conflicting_media_in_blocks_and_text_boxes()
         effects: Default::default(),
         extra: Default::default(),
     });
-    let frag = Fragment { blocks: vec![Block::Para(top_para)], parts, media: frag_media };
+    let frag = Fragment::new(vec![Block::Para(top_para)], parts, frag_media);
 
     let adopted = d.adopt_fragment(&frag);
     assert_eq!(d.media["image1.png"].as_slice(), &[1, 1, 1]);
