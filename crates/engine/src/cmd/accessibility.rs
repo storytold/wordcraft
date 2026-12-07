@@ -20,22 +20,15 @@ const BLANK_RUN: usize = 3;
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips.
 pub fn check(doc: &Document) -> Vec<Value> {
-    let mut c = Checker { doc, issues: Vec::new() };
+    let mut c = Checker { doc, issues: Default::default() };
     c.run();
     c.typed_lists();
-    let rank = |v: &Value| match v["kind"].as_str() {
-        Some("error") => 0,
-        Some("warning") => 1,
-        _ => 2,
-    };
-    c.issues.sort_by_key(rank);
-    c.issues.truncate(MAX_ISSUES);
-    c.issues
+    c.issues.into_iter().flatten().collect()
 }
 
 struct Checker<'a> {
     doc: &'a Document,
-    issues: Vec<Value>,
+    issues: [Vec<Value>; 3],
 }
 
 fn at(path: &Path, off: usize) -> Pos {
@@ -44,9 +37,17 @@ fn at(path: &Path, off: usize) -> Pos {
 
 impl Checker<'_> {
     fn push(&mut self, v: Value) {
-        if self.issues.len() < MAX_ISSUES * 2 {
-            self.issues.push(v);
+        let rank = match v["kind"].as_str() {
+            Some("error") => 0,
+            Some("warning") => 1,
+            _ => 2,
+        };
+        if self.issues.iter().map(Vec::len).sum::<usize>() == MAX_ISSUES {
+            // Keep the earliest finding when priorities tie.
+            let Some(lower) = self.issues[rank + 1..].iter_mut().rfind(|issues| !issues.is_empty()) else { return };
+            lower.pop();
         }
+        self.issues[rank].push(v);
     }
 
     fn run(&mut self) {
@@ -433,6 +434,43 @@ mod tests {
         assert!(findings.iter().all(|i| i["kind"] == "warning" && i["action"].is_null()));
         assert_eq!(findings[0]["pos"], json!({"story": "body", "path": [1], "off": 0}));
         assert_eq!(s.sel, before);
+    }
+
+    #[test]
+    fn accessibility_admits_late_errors_and_typed_lists_when_tips_fill_the_report() {
+        use wordcraft_doc::props::TextColor;
+        use wordcraft_doc::{Path, Pos, StoryRef};
+
+        let tips = 2 * super::MAX_ISSUES;
+        let text = "Low contrast\n".repeat(tips) + "1. Alpha\n2. Beta\nRunning prose\n1. Gamma\n2. Delta\nFirst drawing\nSecond drawing";
+        let mut doc = Document::from_text(&text);
+        doc.core.title = "Report priority fixture".into();
+        for i in 0..tips {
+            let run = &mut doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().runs[0];
+            run.props.color = Some(TextColor::Rgb(Rgb(0x77, 0x77, 0x77)));
+            run.props.size = Some(11.0);
+        }
+        let mut s = Session::new(doc);
+        for i in [tips + 5, tips + 6] {
+            s.run("caret.set", &json!({"pos": Pos::body(i, 0)})).unwrap();
+            s.run("insert.shape", &json!({"kind": "ellipse"})).unwrap();
+        }
+
+        let report = s.run("file.accessibility", &json!({})).unwrap();
+        let issues = report["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), super::MAX_ISSUES);
+        let priority =
+            [("error", "altText", tips + 5), ("error", "altText", tips + 6), ("warning", "typedList", tips), ("warning", "typedList", tips + 3)];
+        for (finding, (kind, rule, path)) in issues.iter().zip(priority) {
+            assert_eq!(finding["kind"], kind);
+            assert_eq!(finding["rule"], rule);
+            assert_eq!(finding["where"], json!([path]));
+        }
+        for (path, tip) in issues[priority.len()..].iter().enumerate() {
+            assert_eq!(tip["kind"], "tip");
+            assert_eq!(tip["rule"], "contrast");
+            assert_eq!(tip["where"], json!([path]));
+        }
     }
 
     #[test]
