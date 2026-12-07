@@ -239,6 +239,19 @@ pub fn parse_number(text: &str, lang: Option<&str>) -> Option<f64> {
         let x = if negative { -x.abs() } else { x };
         return x.is_finite().then_some(x);
     }
+    // The legacy fallback accepts point decimals and exponents. A comma there must still be
+    // valid thousands grouping in the mantissa, not a character to discard from any number.
+    if t.contains(',') {
+        let (mantissa, exponent) = t.split_once(['e', 'E']).unwrap_or((t, ""));
+        if exponent.contains(',') {
+            return None;
+        }
+        // A sign may come before the `৳` (`-৳1,234`), which the locale parser doesn't know.
+        let mantissa = mantissa.trim();
+        let mantissa = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
+        let mantissa = mantissa.trim_matches(|c: char| c == '৳' || c.is_whitespace());
+        wordcraft_doc::locale_number::parse_number(mantissa, None)?;
+    }
     let cleaned: String = t.chars().filter(|c| !matches!(c, ',' | '$' | '€' | '£' | '¥' | '৳' | '%') && !c.is_whitespace()).collect();
     if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')) {
         return None;
@@ -919,6 +932,23 @@ mod tests {
         assert!(ev(&t, 1, 0, "=A1 A1").is_err());
         assert!(ev(&t, 1, 0, "=A1:").is_err());
         assert!(ev(&t, 1, 0, &format!("={}", "(".repeat(64))).is_err(), "deep nesting is refused");
+    }
+
+    #[test]
+    fn the_legacy_number_fallback_checks_comma_grouping() {
+        let en = Some("en-US");
+        let de = Some("de-DE");
+        for malformed in ["1,5", "190,00", "1,2,3", "1.234,50", "0,125", "1,2 34", "1,25e3", "1e1,5"] {
+            assert_eq!(parse_number(malformed, en), None, "{malformed}");
+        }
+        assert_eq!(parse_number("1,234", en), Some(1234.0));
+        assert_eq!(parse_number("1,234.50", de), Some(1234.5), "the valid point-decimal fallback");
+        assert_eq!(parse_number("1,234e2", en), Some(123400.0), "valid grouping before an exponent");
+        assert_eq!(parse_number("৳1,234", en), Some(1234.0), "legacy currency prefix");
+        assert_eq!(parse_number("-৳1,234", en), Some(-1234.0), "a sign before the legacy currency prefix");
+        assert_eq!(parse_number("1,5", de), Some(1.5));
+        assert_eq!(parse_number("190,00", de), Some(190.0));
+        assert_eq!(parse_number("1,234", de), Some(1.234));
     }
 
     #[test]
