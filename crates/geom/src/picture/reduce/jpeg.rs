@@ -15,8 +15,9 @@ use craft_image_codecs::{ChannelLayout, CodecError, DecodeOptions, DecodeWarning
 use super::bands::{BoxAccumulator, conversion_bytes, profile, to_rgba8, turn_bytes, upright};
 use super::{charge, source_limits, stored};
 
-/// Width, height and each component's sampling factors (horizontal, vertical).
-type Frame = (u32, u32, Vec<(u32, u32)>);
+/// Width, height, sample precision (bits) and each component's sampling factors (horizontal,
+/// vertical).
+type Frame = (u32, u32, u8, Vec<(u32, u32)>);
 
 /// What the marker segments before the first scan say.
 #[derive(Default)]
@@ -38,7 +39,7 @@ fn header(bytes: &[u8]) -> Header<'_> {
                 let comps = seg.get(6..).unwrap_or_default().as_chunks::<3>().0.iter().take(usize::from(seg[5]));
                 // Sampling factors as the decoder clamps them.
                 let sampling = comps.map(|c| (u32::from(c[1] >> 4).clamp(1, 4), u32::from(c[1] & 15).clamp(1, 4))).collect();
-                hd.frame = Some((width, height, sampling));
+                hd.frame = Some((width, height, seg[0], sampling));
             }
             0xEE if seg.starts_with(b"Adobe") => {
                 hd.adobe_marker = true;
@@ -62,13 +63,25 @@ fn icc(mut chunks: Vec<(u8, u8, &[u8])>) -> Option<Vec<u8>> {
     complete.then(|| chunks.iter().flat_map(|c| c.2).copied().collect())
 }
 
-/// Bytes of coefficients the decoder holds: 64 four-byte values for every block of every component.
-fn coefficient_bytes(width: u32, height: u32, sampling: &[(u32, u32)]) -> u64 {
+/// Bytes craft-jpeg holds together while it decodes a `width` × `height` frame of `precision`-bit
+/// samples at `1 / 2^shrink`: for every block of every component (padded to whole MCUs) 64
+/// four-byte coefficients and an `n` × `n` plane of four-byte samples (`n` = 8 >> `shrink`), a
+/// column and a row map for upsampling each component, and the output (two bytes a sample past
+/// eight bits, copied once more into the image).
+fn render_bytes(width: u32, height: u32, precision: u8, sampling: &[(u32, u32)], shrink: u8) -> u64 {
     let hmax = sampling.iter().map(|s| s.0).max().unwrap_or(1);
     let vmax = sampling.iter().map(|s| s.1).max().unwrap_or(1);
     let mcux = u64::from(width.div_ceil(8 * hmax));
     let mcuy = u64::from(height.div_ceil(8 * vmax));
-    sampling.iter().map(|&(h, v)| mcux * u64::from(h) * mcuy * u64::from(v) * 256).sum()
+    let n = 8u64 >> shrink;
+    let (rw, rh) = (u64::from(width.div_ceil(1 << shrink)), u64::from(height.div_ceil(1 << shrink)));
+    let maps = (rw + rh).saturating_mul(std::mem::size_of::<(usize, usize, f32)>() as u64);
+    let per_block = 256 + n * n * 4;
+    let components: u64 =
+        sampling.iter().map(|&(h, v)| (mcux * u64::from(h) * mcuy * u64::from(v)).saturating_mul(per_block).saturating_add(maps)).sum();
+    let output = (rw * rh).saturating_mul(sampling.len() as u64);
+    let output = if precision > 8 { output.saturating_mul(4) } else { output };
+    components.saturating_add(output)
 }
 
 /// Most pixels one byte of a cut scan may account for, as image-codecs' JPEG decoder counts them.
@@ -143,7 +156,7 @@ fn craft_image(width: u32, height: u32, components: u8, samples: craft_jpeg::Sam
 /// shrink it was decoded at; None when it can't be decoded at half its size or less.
 pub(super) fn reduced(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Result<Option<(Image, u8)>, CodecError> {
     let hd = header(bytes);
-    let Some((width, height, sampling)) = hd.frame else { return Ok(None) };
+    let Some((width, height, precision, sampling)) = hd.frame else { return Ok(None) };
     let l = &opts.limits;
     if width > l.max_width || height > l.max_height || u64::from(width) * u64::from(height) > l.max_pixels {
         return Err(CodecError::LimitExceeded(format!("{width} × {height} pixels is past the limits")));
@@ -155,16 +168,19 @@ pub(super) fn reduced(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) ->
     // Refused as the whole decoder refuses it: no scan data, or a cut scan too short for its frame.
     check_scan_data(bytes, width, height)?;
     // craft-jpeg checks its limits as if it decoded the whole picture, and allocates every
-    // block's coefficients as it reads the frame. What it holds, the coefficients and the reduced
-    // planes (four bytes a sample, and four a pixel for the output), is charged here against the
+    // block's coefficients as it reads the frame. What it holds is charged here against the
     // caller's limit before it is given the file.
     let (rw, rh) = (width.div_ceil(1 << shrink), height.div_ceil(1 << shrink));
-    let planes = u64::from(rw) * u64::from(rh) * (sampling.len() as u64 * 4 + 4);
-    let coefficients = coefficient_bytes(width, height, &sampling);
-    let layout = if sampling.len() == 4 { ChannelLayout::Cmyk } else { ChannelLayout::Rgb };
-    let converted = conversion_bytes(u64::from(rw) * u64::from(rh), layout, SampleType::U8);
+    let render = render_bytes(width, height, precision, &sampling, shrink);
+    let layout = match sampling.len() {
+        1 => ChannelLayout::Gray,
+        4 => ChannelLayout::Cmyk,
+        _ => ChannelLayout::Rgb,
+    };
+    let sample = if precision > 8 { SampleType::U16 } else { SampleType::U8 };
+    let converted = conversion_bytes(u64::from(rw) * u64::from(rh), layout, sample);
     let held = BoxAccumulator::bytes((rw, rh), (tw, th)).unwrap_or(u64::MAX).saturating_add(turn_bytes((tw, th), o));
-    charge(planes.saturating_add(coefficients).saturating_add(converted).saturating_add(held), l, "reducing the JPEG")?;
+    charge(render.saturating_add(converted).saturating_add(held), l, "reducing the JPEG")?;
     let mut lim = craft_jpeg::Limits::default();
     lim.max_pixels = l.max_pixels;
     lim.max_alloc = source_limits(l).max_alloc;

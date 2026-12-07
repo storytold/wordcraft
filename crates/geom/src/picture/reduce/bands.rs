@@ -285,9 +285,14 @@ pub(super) fn tiff(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Re
     let cap = left / (native + conversion_bytes(1, layout, sample)) * native;
     // The page opened again with that as its `max_alloc` bounds a group on 64-bit targets (in
     // craft-libs, `TiffBands::cap_group_bytes` does it on every target); on 32-bit ones a group
-    // too large for what is left is refused by the charge below.
-    let mut bands =
-        if cfg!(target_pointer_width = "64") { TiffBands::open(bytes, None, &Limits { max_alloc: cap, ..source_limits(l) })? } else { page };
+    // too large for what is left is refused by the charge below. The first opening goes before the
+    // second, so only one holds the profile and the page's scratch.
+    let mut bands = if cfg!(target_pointer_width = "64") {
+        drop(page);
+        TiffBands::open(bytes, None, &Limits { max_alloc: cap, ..source_limits(l) })?
+    } else {
+        page
+    };
     let group = u64::try_from(bands.group_bytes()?).unwrap_or(u64::MAX);
     charge(held.saturating_add(group).saturating_add(conversion_bytes(group / native, layout, sample)), l, "reducing the TIFF")?;
     let mut acc = BoxAccumulator::new((w, h), stored_target, layout)?;

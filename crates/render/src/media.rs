@@ -634,16 +634,19 @@ pub(crate) fn pixmap_for(doc: &Document, key: &str, fx: wordcraft_doc::picfx::Pi
     let cache_key =
         if fx.changes_pixels() { std::borrow::Cow::Owned(format!("{key}#fx{},{}", fx.bright, fx.contrast)) } else { std::borrow::Cow::Borrowed(key) };
     let budget = wordcraft_geom::decode_budget();
-    forget_past_budget(budget);
-    if let Some(v) = lock(images()).get(&cache_key, bytes) {
-        return v;
+    {
+        let mut cache = lock(images());
+        forget_past_budget(&mut cache, budget);
+        if let Some(v) = cache.get(&cache_key, bytes) {
+            return v;
+        }
     }
     let pm = decode_pixmap_checked(bytes, fx, budget).map(|p| Arc::new(cacheable(p)));
     let size = pm.as_ref().map_or(0, |p| p.width() as usize * p.height() as usize * 4);
     let mut cache = lock(images());
     // Kept only while the limit is the one it was decoded at: a change since then has cleared the
-    // cache, or clears it once this lets go of the lock (`forget_past_budget` takes it after the
-    // change), so nothing decided at an old limit outlives it.
+    // cache, or clears it at the next lookup (`forget_past_budget` runs under this lock), so
+    // nothing decided at an old limit outlives it.
     if wordcraft_geom::decode_budget() == budget {
         cache.insert(&cache_key, bytes, pm.clone(), size);
     }
@@ -652,14 +655,14 @@ pub(crate) fn pixmap_for(doc: &Document, key: &str, fx: wordcraft_doc::picfx::Pi
 
 /// Drops what the picture memory limit decided once it has changed (File › Options › Advanced):
 /// its "too large" refusals, so the pictures they refused are tried again at the new limit, and
-/// below the old limit every picture, so the ones the new limit doesn't hold are refused.
-fn forget_past_budget(budget: u64) {
+/// below the old limit every picture, so the ones the new limit doesn't hold are refused. Called
+/// with the cache locked, so no lookup sees the new limit before what it decided is gone.
+fn forget_past_budget(cache: &mut MediaCache<Decoded>, budget: u64) {
     static DECIDED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(wordcraft_geom::MAX_DECODED_BYTES);
     let before = DECIDED_AT.swap(budget, std::sync::atomic::Ordering::Relaxed);
     if before == budget {
         return;
     }
-    let mut cache = lock(images());
     if budget < before {
         cache.map.clear();
         cache.bytes = 0;
