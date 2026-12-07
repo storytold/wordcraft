@@ -4583,7 +4583,7 @@ fn a_whole_body_selection_resolves_style_changes_after_text_shrinks() {
 /// #2697 review: change navigation selects the collapsed style-change anchor, where an
 /// individual Reject resolves it.
 #[test]
-fn a_navigated_style_change_can_be_resolved_at_its_anchor() {
+fn a_navigated_target_change_can_be_resolved_at_its_anchor() {
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "body"}));
     run(&mut s, "review.trackChanges", json!({"value": true}));
@@ -4604,7 +4604,7 @@ fn a_navigated_style_change_can_be_resolved_at_its_anchor() {
 /// put at the document start by other means resolves none of them; Accept/Reject All still
 /// resolve them all.
 #[test]
-fn a_navigated_style_change_is_resolved_alone() {
+fn a_navigated_target_change_is_resolved_alone() {
     for (command, accept) in [("review.accept", true), ("review.reject", false)] {
         let mut s = s();
         run(&mut s, "document.setText", json!({"text": "body"}));
@@ -8454,11 +8454,28 @@ fn styles_modify_rejects_unknown_para_and_chr_fields() {
     let err = s.run("styles.modify", &json!({"style": "Heading1", "chr": {"unknownKey": true}})).unwrap_err();
     assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error, got {err:?}");
 
-    // #9291: unknown keys inside nested structs (such as Borders / Border) are rejected too.
+    // #9291: unknown keys inside nested structs (such as Borders / Border) are rejected too,
+    // naming the path and expected fields (#9411).
     let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"Top": {"width": 1.0}}}})).unwrap_err();
-    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Borders key, got {err:?}");
+    assert!(
+        matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`para.borders`") && msg.contains("`Top`") && msg.contains("`top`")),
+        "{err:?}"
+    );
     let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"top": {"bogus": 1.0}}}})).unwrap_err();
-    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Border key, got {err:?}");
+    assert!(
+        matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`para.borders.top`") && msg.contains("`bogus`") && msg.contains("`width`")),
+        "{err:?}"
+    );
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"lineSpacing": {"Multiple": 1.5}}})).unwrap_err();
+    assert!(
+        matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`para.lineSpacing`") && msg.contains("`Multiple`") && msg.contains("expected `rule` or `value`")),
+        "{err:?}"
+    );
+    // #9635: type/missing errors inside gradient stops keep the full `textEffects.fill.stops[i].field` path (#9663).
+    let err = s
+        .run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": {"type": "gradient", "stops": [{"pos": "bad"}]}}}}))
+        .unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(ref msg) if msg.contains("`chr.textEffects.fill.stops[0].pos`")), "{err:?}");
 
     s.run(
         "styles.modify",
@@ -10056,6 +10073,77 @@ fn password_protected_documents_round_trip() {
     // A password never shows in debug output.
     assert_eq!(format!("{:?}", crate::io::Password::new("hunter2")), "Password(***)");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pdf_save_with_metric_notices_respects_password_policy() {
+    let dir = scratch_dir("pdf-notices-password");
+    let source = dir.join("source.docx");
+    let pdf = dir.join(".PDF");
+    let path = pdf.to_string_lossy();
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "Protected source"}));
+    let saved = run(&mut a, "file.save", json!({"path": source.to_string_lossy(), "password": "fixture-original"}));
+    assert_eq!(saved["encrypted"], true);
+    run(&mut a, "text.insert", json!({"text": "Unsaved text"}));
+    assert!(a.dirty);
+    let stamp = a.disk_stamp;
+    std::fs::write(&pdf, b"existing destination").unwrap();
+
+    let result = a.run("file.save", &json!({"path": path, "password": "fixture-rejected", "metricFontNotices": true}));
+    assert!(matches!(result, Err(crate::CmdError::Params(message)) if message.contains("can be saved with a password")));
+    assert_eq!(std::fs::read(&pdf).unwrap(), b"existing destination");
+    assert_eq!(a.password.as_ref().map(crate::io::Password::as_str), Some("fixture-original"));
+    assert_eq!(a.path.as_deref(), Some(source.as_path()));
+    assert_eq!(a.disk_stamp, stamp);
+    assert!(a.dirty);
+
+    let exported = run(&mut a, "file.save", json!({"path": path, "copy": true, "metricFontNotices": true}));
+    assert_eq!(exported["saved"], true);
+    assert_eq!(exported["copy"], true);
+    assert_eq!(exported["encrypted"], false);
+    assert!(exported["metricFontNotices"].is_array());
+    let bytes = std::fs::read(&pdf).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+    assert!(!bytes.windows(b"/Encrypt".len()).any(|part| part == b"/Encrypt"));
+    assert_eq!(a.password.as_ref().map(crate::io::Password::as_str), Some("fixture-original"));
+    assert_eq!(a.path.as_deref(), Some(source.as_path()));
+    assert_eq!(a.disk_stamp, stamp);
+    assert!(a.dirty);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_conditional_pdf_save_with_metric_notices_updates_the_written_stamp() {
+    let dir = scratch_dir("pdf-notices-unchanged");
+    let path = dir.join("document.pdf");
+    std::fs::write(&path, b"existing destination").unwrap();
+    let initial_stamp = crate::io::file_stamp(&path);
+    assert!(initial_stamp.is_some());
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "New PDF contents"}));
+    a.path = Some(path.clone());
+    a.disk_stamp = initial_stamp;
+    let params = json!({"ifUnchanged": true, "metricFontNotices": true});
+    let saved = a.run("file.save", &params).unwrap();
+    assert_eq!(saved["saved"], true);
+    assert!(saved["metricFontNotices"].is_array());
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF-"));
+    let saved_stamp = crate::io::file_stamp(&path);
+    assert_ne!(saved_stamp, initial_stamp);
+    assert_eq!(a.disk_stamp, saved_stamp);
+    assert!(!a.dirty);
+
+    std::fs::write(&path, b"another program's contents").unwrap();
+    run(&mut a, "text.insert", json!({"text": "Another edit"}));
+    let error = a.run("file.save", &params).unwrap_err().to_string();
+    assert!(error.contains("another program"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"another program's contents");
+    assert_eq!(a.disk_stamp, saved_stamp);
+    assert!(a.dirty);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -16801,4 +16889,152 @@ fn opening_open_document_files_reports_section_conversion_errors_without_replaci
         run(&mut s, "file.open", params);
         assert_eq!(text(&s), "Incoming document", "{name}");
     }
+}
+
+/// #7069: AutoSave's save (`ifUnchanged`) leaves the document's own file alone once another
+/// program has changed or removed it since the document was opened or saved here. A save the user
+/// asks for still writes it, and AutoSave goes on from there.
+#[test]
+fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("wordcraft-7069-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shared.docx");
+    let p = path.to_string_lossy().to_string();
+    let theirs = crate::io::save_bytes("shared.docx", &wordcraft_doc::Document::from_text("Theirs, newer")).unwrap();
+    // Another program writes the file, each time later than any stamp before (whatever the clock
+    // or file system resolution).
+    let ahead = std::cell::Cell::new(10u64);
+    let write_theirs = || {
+        std::fs::write(&path, &theirs).unwrap();
+        ahead.set(ahead.get() + 10);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(ahead.get());
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    };
+    let mut s = crate::Session::new(wordcraft_doc::Document::from_text("Mine"));
+    s.run("file.save", &json!({"path": p})).unwrap();
+    s.run("text.insert", &json!({"text": "more "})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("the file is as we saved it");
+    assert!(!s.dirty);
+
+    write_theirs();
+    s.run("text.insert", &json!({"text": "again "})).unwrap();
+    let err = s.run("file.save", &json!({"ifUnchanged": true})).unwrap_err().to_string();
+    assert!(err.contains("shared.docx") && err.contains("another program"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "their version stays");
+    assert!(s.dirty);
+    // Removed by another program: not written back either.
+    std::fs::remove_file(&path).unwrap();
+    assert!(s.run("file.save", &json!({"ifUnchanged": true})).is_err());
+    assert!(!path.exists());
+
+    // The user's own Save writes it, and AutoSave goes on from there.
+    write_theirs();
+    s.run("file.save", &json!({})).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), theirs);
+    s.run("text.insert", &json!({"text": "on "})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("saved here last");
+    // A copy written over the file is the file now: AutoSave goes on from it.
+    s.run("file.save", &json!({"path": p, "copy": true})).unwrap();
+    s.run("text.insert", &json!({"text": "copied "})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("the copy is the file now");
+    // Without a record of how the file looked, no conditional write; the user's own save writes.
+    s.disk_stamp = None;
+    s.run("text.insert", &json!({"text": "unknown "})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(s.run("file.save", &json!({"ifUnchanged": true})).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    s.run("file.save", &json!({})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("saved here again");
+
+    // A document opened from the file: the stamp is the one it was read with.
+    let mut o = crate::Session::new(wordcraft_doc::Document::new());
+    o.run("file.open", &json!({"path": p})).unwrap();
+    write_theirs();
+    o.run("text.insert", &json!({"text": "edit "})).unwrap();
+    assert!(o.run("file.save", &json!({"ifUnchanged": true})).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    // Renamed after another program changed it: still changed (a rename keeps the file as it is).
+    let mut r = crate::Session::new(wordcraft_doc::Document::new());
+    r.run("file.open", &json!({"path": p})).unwrap();
+    write_theirs();
+    r.run("file.rename", &json!({"name": "renamed"})).unwrap();
+    r.run("text.insert", &json!({"text": "edit "})).unwrap();
+    assert!(r.run("file.save", &json!({"ifUnchanged": true})).is_err());
+    assert_eq!(std::fs::read(dir.join("renamed.docx")).unwrap(), theirs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #9865: a template saved over the document's own file is the file now, so AutoSave goes on
+/// from it instead of taking WordCraft's own write for another program's.
+#[test]
+fn a_template_saved_over_the_own_file_keeps_autosave_going() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("wordcraft-9865-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("own.dotx").to_string_lossy().to_string();
+    let mut s = crate::Session::new(wordcraft_doc::Document::from_text("Mine"));
+    s.run("file.save", &json!({"path": p})).unwrap();
+    s.run("text.insert", &json!({"text": "more "})).unwrap();
+    s.run("file.saveTemplate", &json!({"path": p})).unwrap();
+    s.run("text.insert", &json!({"text": "again "})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("the template is the file now");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #9905: saving a template to a different path leaves `disk_stamp` alone, so AutoSave still
+/// refuses when another program changes the document's own file.
+#[test]
+fn a_template_saved_to_another_path_leaves_the_autosave_stamp_alone() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("wordcraft-9905-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = dir.join("own.docx");
+    let other = dir.join("other.dotx");
+    let mut s = crate::Session::new(wordcraft_doc::Document::from_text("Mine"));
+    s.run("file.save", &json!({"path": own.to_string_lossy()})).unwrap();
+    let stamp_before = s.disk_stamp;
+    s.run("text.insert", &json!({"text": "more "})).unwrap();
+    s.run("file.saveTemplate", &json!({"path": other.to_string_lossy()})).unwrap();
+    assert_eq!(s.disk_stamp, stamp_before, "saving a template elsewhere leaves the AutoSave stamp alone");
+
+    std::fs::write(&own, b"external").unwrap();
+    s.run("text.insert", &json!({"text": "again "})).unwrap();
+    let err = s.run("file.save", &json!({"ifUnchanged": true})).unwrap_err().to_string();
+    assert!(err.contains("changed or removed by another program"), "{err}");
+    assert_eq!(std::fs::read(&own).unwrap(), b"external");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #7069 review: the check a save that may write only over an unchanged file makes once its new
+/// bytes are ready, just before they replace the file; the stamp it returns is the written file's.
+#[test]
+fn a_checked_save_writes_only_over_the_file_it_expects() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-7069-checked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shared.docx");
+    let theirs = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    };
+    std::fs::write(&path, b"first").unwrap();
+    let first = crate::io::file_stamp(&path).unwrap();
+    theirs(b"theirs, newer");
+    let doc = wordcraft_doc::Document::from_text("Mine");
+    let opts = crate::io::ExportOptions::default();
+    let err = crate::io::save_path_checked(&path, &doc, None, &opts, Some(first)).unwrap_err();
+    assert!(err.contains("shared.docx") && err.contains("another program"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"theirs, newer");
+    let err = crate::io::save_text_path_checked(&path, "mine", Some(first)).unwrap_err();
+    assert!(err.contains("another program"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"theirs, newer");
+
+    let now = crate::io::file_stamp(&path).unwrap();
+    let stamp = crate::io::save_path_checked(&path, &doc, None, &opts, Some(now)).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), b"theirs, newer");
+    assert_eq!(crate::io::file_stamp(&path), Some(stamp), "the stamp of the file written");
+    let stamp = crate::io::save_text_path_checked(&path, "mine", Some(stamp)).unwrap();
+    assert_eq!(crate::io::file_stamp(&path), Some(stamp));
+    let _ = std::fs::remove_dir_all(&dir);
 }

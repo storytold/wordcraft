@@ -311,6 +311,7 @@ fn strip_block_revisions(b: &mut Block) {
                     }
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
+                        cell.props.merge_change = None;
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }

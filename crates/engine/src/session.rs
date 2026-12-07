@@ -59,6 +59,10 @@ pub struct Session {
     /// Last highlighter choice for the shortcut; palette state, outside document undo.
     pub(crate) last_highlight: wordcraft_doc::props::Highlight,
     pub path: Option<std::path::PathBuf>,
+    /// How `path` looked on disk (size and modified time) when the document was read from it or
+    /// last saved to it: AutoSave writes it only while it still looks so (#7069). `None` when the
+    /// document didn't come from that file here.
+    pub disk_stamp: Option<crate::io::FileStamp>,
     /// Name given to a document not saved yet (File › Info › Rename): what Save suggests. A file
     /// name, not document metadata, so it is not part of the document or its undo history.
     pub file_name: Option<String>,
@@ -115,7 +119,7 @@ pub struct Session {
     /// The style-definition change Next / Previous Change selected, for the Accept or Reject that
     /// follows (`cmd::review`). It names its document and selection, so it is shared by the open
     /// documents and stops counting once either changes.
-    pub(crate) review_style: Option<crate::cmd::review::StyleTarget>,
+    pub(crate) review_target: Option<crate::cmd::review::ReviewTarget>,
     /// Undo and redo steps. Shared so `run` can snapshot both stacks cheaply (a pointer per
     /// step) and put them back exactly when a command fails.
     history: Vec<Arc<Undo>>,
