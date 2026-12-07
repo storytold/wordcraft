@@ -50,10 +50,20 @@ fn write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
         return Err(error);
     }
-    if let Ok(directory) = File::open(directory)
-        && let Err(e) = directory.sync_all()
-    {
-        log::warn!("couldn't sync {}: {e}", path.display());
+    match File::open(directory) {
+        Ok(dir) => {
+            if let Err(e) = dir.sync_all() {
+                log::warn!("couldn't sync {}: {e}", directory.display());
+            }
+        }
+        #[cfg(unix)]
+        Err(e) => {
+            log::warn!("couldn't open {} to sync: {e}", directory.display());
+        }
+        #[cfg(not(unix))]
+        Err(_) => {
+            // Opening a directory handle with File::open is not supported on Windows, so skipping the sync there is expected.
+        }
     }
     Ok(())
 }

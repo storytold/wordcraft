@@ -87,6 +87,7 @@ impl Session {
             default_user_dict_path: _,
             dirty,
             clipboard: _,
+            clipboard_styles: _,
             // Like the clipboard: what the next paste can make a move of.
             pending_move: _,
             clipboard_text: _,

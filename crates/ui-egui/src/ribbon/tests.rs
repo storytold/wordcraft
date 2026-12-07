@@ -1528,16 +1528,17 @@ fn table_style_options_align_in_two_columns() {
         "rows should remain Gap::Tight ({tight_gap} pt) apart, got {row_gap_1} and {row_gap_2}"
     );
     // A horizontal gap at least `space.gap.stack` separates the widest left-column label from the second column.
-    let text_rect = |label: &str| {
-        h.output()
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == label => Some(egui::Rect::from_min_size(t.pos, t.galley.size())),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("painted text for {label:?}"))
-    };
+    // A replayed ribbon paints through `Shape::PaintChunk`, so look inside nested groups too.
+    fn find_text(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(egui::Rect::from_min_size(t.pos, t.galley.size())),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find_text(s, label)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().find_map(|c| find_text(&c.shape, label)),
+            _ => None,
+        }
+    }
+    let text_rect =
+        |label: &str| h.output().shapes.iter().find_map(|s| find_text(&s.shape, label)).unwrap_or_else(|| panic!("painted text for {label:?}"));
     let left_label_max_right =
         ["Header Row", "Total Row", "Banded Rows"].into_iter().map(|label| text_rect(label).right()).fold(f32::NEG_INFINITY, f32::max);
     let col_gap = first_col.left() - left_label_max_right;
@@ -1769,6 +1770,152 @@ fn symbol_tip_names_known_characters_and_falls_back_to_the_code_point() {
     let unnamed = symbol_tip("\u{2602}", "");
     assert!(unnamed.contains("2602") && unnamed.contains("Miscellaneous Symbols"), "unnamed character: {unnamed}");
     assert_eq!(symbol_tip("", ""), "");
+}
+
+const RIBBON_HALF_PAGE: wordcraft_doc::para::RelSize = wordcraft_doc::para::RelSize { from: wordcraft_doc::para::SizeFrom::Page, pct: 50_000 };
+
+fn ribbon_sized_object(picture: bool, relative: bool) -> Harness {
+    let mut doc = wordcraft_doc::Document::from_text("Anchor");
+    doc.last_section.page_w = 600.0;
+    doc.last_section.page_h = 800.0;
+    let mut a = WordApp::new(Session::new(doc), crate::Services::default());
+    a.run("file.options", json!({"units": "points"})).unwrap();
+    if picture {
+        a.run("insert.picture", json!({"data": png_data()})).unwrap();
+    } else {
+        a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+    }
+    a.run("picture.size", json!({"width": 100.0, "height": 50.0, "lockAspect": false})).unwrap();
+    a.run("arrange.bounds", json!({"page": 0, "x": 72.0, "y": 100.0})).unwrap();
+    if relative {
+        let (at, _) = wordcraft_engine::cmd::objects::selected(&a.session).unwrap();
+        let para = a.session.doc.para_mut(at.story, &at.path).unwrap();
+        let float = para.objects.first_mut().unwrap().float_mut().unwrap();
+        float.wrap = wordcraft_doc::para::Wrap::InFrontOfText;
+        float.rel_w = Some(RIBBON_HALF_PAGE);
+        float.rel_h = Some(RIBBON_HALF_PAGE);
+        para.touch();
+        a.session.touch();
+    }
+    tab_harness(a, if picture { "Picture Format" } else { "Shape Format" })
+}
+
+fn ribbon_drawing_state(h: &mut Harness) -> ((f32, f32), [Option<wordcraft_doc::para::RelSize>; 2]) {
+    let session = &mut h.state_mut().session;
+    let (at, object) = wordcraft_engine::cmd::objects::selected(session).unwrap();
+    let (_, _, float) = object.frame().unwrap();
+    let rect = session.layout().object(&at, session.page_hint).unwrap().rect;
+    ((rect.w, rect.h), [float.rel_w, float.rel_h])
+}
+
+fn assert_ribbon_drawing_size(h: &Harness, (width, height): (f32, f32)) {
+    use egui::accesskit::Role;
+    for (field, points) in [("W:", width), ("H:", height)] {
+        let node = h.get_by_role_and_label(Role::SpinButton, field);
+        assert_eq!(node.accesskit_node().numeric_value(), Some(f64::from(points)), "{field}");
+    }
+}
+
+fn type_ribbon_width(h: &mut Harness) {
+    use egui::accesskit::Role;
+    h.get_by_role_and_label(Role::SpinButton, "W:").click();
+    crate::test_harness::frames(h, 2);
+    h.get_by_role_and_label(Role::SpinButton, "W:").type_text("150 pt");
+    crate::test_harness::frames(h, 2);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(h, 3);
+}
+
+#[test]
+fn shape_ribbon_shows_drawn_size_and_commits_one_side() {
+    let mut h = ribbon_sized_object(false, true);
+    let before = ((300.0, 400.0), [Some(RIBBON_HALF_PAGE); 2]);
+    assert_eq!(object_size(h.state()), Some((100.0, 50.0)));
+    assert_eq!(ribbon_drawing_state(&mut h), before);
+    assert_ribbon_drawing_size(&h, before.0);
+
+    let undo = h.state().session.undo_depth();
+    type_ribbon_width(&mut h);
+    assert_eq!(ribbon_drawing_state(&mut h), ((150.0, 400.0), [None, Some(RIBBON_HALF_PAGE)]));
+    assert_ribbon_drawing_size(&h, (150.0, 400.0));
+    assert_eq!(h.state().session.undo_depth(), undo + 1);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(ribbon_drawing_state(&mut h), before);
+    assert_ribbon_drawing_size(&h, before.0);
+
+    let fixed = ribbon_sized_object(false, false);
+    assert_ribbon_drawing_size(&fixed, (100.0, 50.0));
+}
+
+#[test]
+fn picture_ribbon_shows_drawn_size_and_locks_its_proportions() {
+    let mut h = ribbon_sized_object(true, true);
+    let before = ((300.0, 400.0), [Some(RIBBON_HALF_PAGE); 2]);
+    assert_eq!(object_size(h.state()), Some((100.0, 50.0)));
+    assert_eq!(ribbon_drawing_state(&mut h), before);
+    assert_ribbon_drawing_size(&h, before.0);
+
+    let undo = h.state().session.undo_depth();
+    type_ribbon_width(&mut h);
+    assert_eq!(ribbon_drawing_state(&mut h), ((150.0, 200.0), [None, None]));
+    assert_ribbon_drawing_size(&h, (150.0, 200.0));
+    assert_eq!(h.state().session.undo_depth(), undo + 1);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(ribbon_drawing_state(&mut h), before);
+    assert_ribbon_drawing_size(&h, before.0);
+}
+
+#[test]
+fn chart_and_smart_art_ribbons_show_drawn_size_and_commit_one_side() {
+    use wordcraft_doc::para::Wrap;
+
+    for (command, tab, kind) in
+        [("insert.chart", "Chart Design", json!({"type": "column"})), ("insert.smartArt", "SmartArt Design", json!({"layout": "cycle"}))]
+    {
+        let mut doc = wordcraft_doc::Document::from_text("Anchor");
+        doc.last_section.page_w = 600.0;
+        doc.last_section.page_h = 800.0;
+        let mut app = WordApp::new(Session::new(doc), crate::Services::default());
+        app.run("file.options", json!({"units": "points"})).unwrap();
+        let mut params = kind;
+        params["width"] = json!(100.0);
+        params["height"] = json!(50.0);
+        app.run(command, params).unwrap();
+
+        let mut h = tab_harness(app, tab);
+        let fixed = ((100.0, 50.0), [None; 2]);
+        assert_eq!(ribbon_drawing_state(&mut h), fixed, "{tab} fixed drawing");
+        assert_ribbon_drawing_size(&h, fixed.0);
+
+        // Set the shares directly on the selected graphic; the Design ribbon has no control for assigning shares.
+        let session = &mut h.state_mut().session;
+        let (at, _) = wordcraft_engine::cmd::objects::selected(session).unwrap();
+        let para = session.doc.para_mut(at.story, &at.path).unwrap();
+        let float = para.objects.first_mut().unwrap().float_mut().unwrap();
+        float.wrap = Wrap::InFrontOfText;
+        float.rel_w = Some(RIBBON_HALF_PAGE);
+        float.rel_h = Some(RIBBON_HALF_PAGE);
+        para.touch();
+        session.touch();
+        crate::test_harness::frames(&mut h, 2);
+        let before = ((300.0, 400.0), [Some(RIBBON_HALF_PAGE); 2]);
+        assert_eq!(object_size(h.state()), Some(fixed.0), "{tab} saved frame");
+        assert_eq!(ribbon_drawing_state(&mut h), before, "{tab} share-sized drawing");
+        assert_ribbon_drawing_size(&h, before.0);
+
+        let undo = h.state().session.undo_depth();
+        type_ribbon_width(&mut h);
+        let after = ((150.0, 400.0), [None, Some(RIBBON_HALF_PAGE)]);
+        assert_eq!(ribbon_drawing_state(&mut h), after, "{tab} edited drawing");
+        assert_ribbon_drawing_size(&h, after.0);
+        assert_eq!(h.state().session.undo_depth(), undo + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(ribbon_drawing_state(&mut h), before, "{tab} Undo");
+        assert_ribbon_drawing_size(&h, before.0);
+    }
 }
 
 #[test]

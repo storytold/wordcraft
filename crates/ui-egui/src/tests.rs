@@ -2092,13 +2092,16 @@ fn save_prompt_shows_why_the_save_failed() {
     h.run_steps(4);
     // The prompt shows it, and so does the status line the failed save wrote it to (`prompt_message` above is the prompt's own).
     assert!(h.query_all_by_label(reason.as_str()).next().is_some(), "the reason is in the prompt");
-    // The accepting button: the platform's word for Save (the framework asks Yes, No, Cancel off macOS). macOS also
-    // keeps a hidden, greyed Save in the title bar, so ask for the one on screen.
-    let accept = if cfg!(target_os = "macos") { "Save" } else { "Yes" };
+    // The accepting button: Save on every platform (the framework asks Save, Don't Save, Cancel). The title bar
+    // also keeps a hidden, greyed Save, so ask for the one on screen.
     let offered = h
-        .query_all_by_role_and_label(egui::accesskit::Role::Button, accept)
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Save")
         .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
-    assert!(offered, "{accept} again is offered");
+    assert!(offered, "Save again is offered");
+    let dont_save = h
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Don't Save")
+        .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
+    assert!(dont_save, "the prompt itself is up, not just the title bar's Save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
