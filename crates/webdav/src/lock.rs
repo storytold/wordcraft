@@ -1,6 +1,8 @@
 //! A WebDAV lock and the header values that describe it (RFC 4918 §10.5, §10.7).
 use std::time::Duration;
 
+use crate::{Error, Result};
+
 /// The longest lock lifetime taken from a server's `Timeout` header. RFC 4918 lets a value run to
 /// 2³²−1 seconds; anything past a day is treated as a day, so a refresh still happens.
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -11,15 +13,35 @@ const MIN_REFRESH: Duration = Duration::from_millis(500);
 const MAX_REFRESH: Duration = Duration::from_secs(5 * 60);
 
 /// An exclusive write lock the server granted on one document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Lock {
     token: String,
     timeout: Option<Duration>,
 }
 
+/// By hand, so `{:?}` never writes the token to a log: whoever has it can save to or unlock the
+/// document until it expires.
+impl std::fmt::Debug for Lock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lock").field("timeout", &self.timeout).finish_non_exhaustive()
+    }
+}
+
 impl Lock {
     /// A lock with this token; `timeout` is `None` for a lock that never expires (`Infinite`).
-    pub fn new(token: impl Into<String>, timeout: Option<Duration>) -> Self {
+    ///
+    /// The token must be one that can go into the `If` and `Lock-Token` headers: printable ASCII
+    /// without spaces or angle brackets. Anything else is [`Error::InvalidLockToken`].
+    pub fn new(token: impl Into<String>, timeout: Option<Duration>) -> Result<Self> {
+        let token = token.into();
+        if !is_valid_token(&token) {
+            return Err(Error::InvalidLockToken);
+        }
+        Ok(Self { token, timeout })
+    }
+
+    /// A lock whose token the caller has already checked ([`parse_lock_token`], or a held lock).
+    pub(crate) fn checked(token: impl Into<String>, timeout: Option<Duration>) -> Self {
         Self { token: token.into(), timeout }
     }
 
@@ -58,10 +80,13 @@ impl Lock {
 pub(crate) fn parse_lock_token(value: &str) -> Option<String> {
     let value = value.trim();
     let inner = value.strip_prefix('<').and_then(|v| v.strip_suffix('>')).unwrap_or(value).trim();
-    // A token is a URI: printable ASCII without spaces or angle brackets. Anything else could not
-    // be sent back in the `If` and `Lock-Token` headers anyway.
-    let valid = !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>');
-    valid.then(|| inner.to_owned())
+    is_valid_token(inner).then(|| inner.to_owned())
+}
+
+/// A token is a URI: printable ASCII without spaces or angle brackets. Anything else could not be
+/// sent back in the `If` and `Lock-Token` headers.
+fn is_valid_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')
 }
 
 /// The lock lifetime in a `Timeout` value: `Second-600` → 600 s, `Infinite` → `Some(None)`.
@@ -178,19 +203,28 @@ mod tests {
 
     #[test]
     fn refresh_comes_at_half_the_timeout_within_bounds() {
-        assert_eq!(Lock::new("t", Some(Duration::from_secs(600))).refresh_interval(), Duration::from_secs(300));
-        assert_eq!(Lock::new("t", Some(Duration::from_secs(120))).refresh_interval(), Duration::from_secs(60));
+        assert_eq!(Lock::checked("t", Some(Duration::from_secs(600))).refresh_interval(), Duration::from_secs(300));
+        assert_eq!(Lock::checked("t", Some(Duration::from_secs(120))).refresh_interval(), Duration::from_secs(60));
         // Short locks still refresh before they expire.
-        assert_eq!(Lock::new("t", Some(Duration::from_secs(4))).refresh_interval(), Duration::from_secs(2));
-        assert_eq!(Lock::new("t", Some(Duration::from_secs(1))).refresh_interval(), Duration::from_millis(500));
-        assert_eq!(Lock::new("t", Some(Duration::from_secs(0))).refresh_interval(), MIN_REFRESH);
-        assert_eq!(Lock::new("t", Some(MAX_TIMEOUT)).refresh_interval(), MAX_REFRESH);
-        assert_eq!(Lock::new("t", None).refresh_interval(), MAX_REFRESH);
+        assert_eq!(Lock::checked("t", Some(Duration::from_secs(4))).refresh_interval(), Duration::from_secs(2));
+        assert_eq!(Lock::checked("t", Some(Duration::from_secs(1))).refresh_interval(), Duration::from_millis(500));
+        assert_eq!(Lock::checked("t", Some(Duration::from_secs(0))).refresh_interval(), MIN_REFRESH);
+        assert_eq!(Lock::checked("t", Some(MAX_TIMEOUT)).refresh_interval(), MAX_REFRESH);
+        assert_eq!(Lock::checked("t", None).refresh_interval(), MAX_REFRESH);
+    }
+
+    #[test]
+    fn a_token_that_cannot_go_into_a_header_is_refused_and_never_printed() {
+        for bad in ["", "a b", "a<b>", "a\r\nX-Injected: 1", "t\u{f6}ken"] {
+            assert_eq!(Lock::new(bad, None), Err(Error::InvalidLockToken), "{bad:?}");
+        }
+        let lock = Lock::new("opaquelocktoken:secret-1234", None).unwrap();
+        assert!(!format!("{lock:?}").contains("secret-1234"));
     }
 
     #[test]
     fn headers_name_the_lock() {
-        let lock = Lock::new("opaquelocktoken:abc", None);
+        let lock = Lock::new("opaquelocktoken:abc", None).unwrap();
         assert_eq!(lock.if_header(), "(<opaquelocktoken:abc>)");
         assert_eq!(lock.lock_token_header(), "<opaquelocktoken:abc>");
         assert_eq!(timeout_header(Duration::from_secs(600)), "Second-600");

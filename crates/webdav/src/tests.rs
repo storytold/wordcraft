@@ -207,7 +207,7 @@ fn a_document_locked_by_someone_else_is_reported() {
 #[test]
 fn refresh_names_the_lock_in_an_if_header() {
     let server = Server::start(vec![("200 OK", vec![("Timeout", "Second-300".to_owned())], Vec::new())]);
-    let held = Lock::new("opaquelocktoken:abc", Some(Duration::from_secs(60)));
+    let held = Lock::new("opaquelocktoken:abc", Some(Duration::from_secs(60))).unwrap();
     let fresh = Resource::new(&server.url).unwrap().refresh(&held, Duration::from_secs(600)).unwrap();
     assert_eq!(fresh.token(), "opaquelocktoken:abc");
     assert_eq!(fresh.timeout(), Some(Duration::from_secs(300)));
@@ -220,7 +220,7 @@ fn refresh_names_the_lock_in_an_if_header() {
 #[test]
 fn put_saves_under_the_lock() {
     let server = Server::start(vec![ok("204 No Content")]);
-    let held = Lock::new("opaquelocktoken:abc", None);
+    let held = Lock::new("opaquelocktoken:abc", None).unwrap();
     let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
     Resource::new(&server.url).unwrap().put(b"new bytes", docx, Some(&held)).unwrap();
     let seen = server.finish();
@@ -233,7 +233,7 @@ fn put_saves_under_the_lock() {
 #[test]
 fn a_save_after_the_lock_was_lost_is_refused() {
     let server = Server::start(vec![ok("412 Precondition Failed")]);
-    let held = Lock::new("opaquelocktoken:gone", None);
+    let held = Lock::new("opaquelocktoken:gone", None).unwrap();
     let err = Resource::new(&server.url).unwrap().put(b"x", "application/octet-stream", Some(&held)).unwrap_err();
     assert_eq!(err, Error::LockLost { method: "PUT" });
     server.finish();
@@ -242,7 +242,7 @@ fn a_save_after_the_lock_was_lost_is_refused() {
 #[test]
 fn unlock_names_the_lock_token() {
     let server = Server::start(vec![ok("204 No Content")]);
-    Resource::new(&server.url).unwrap().unlock(Lock::new("opaquelocktoken:abc", None)).unwrap();
+    Resource::new(&server.url).unwrap().unlock(Lock::new("opaquelocktoken:abc", None).unwrap()).unwrap();
     let seen = server.finish();
     assert_eq!(seen[0].method, "UNLOCK");
     assert_eq!(seen[0].header("Lock-Token"), Some("<opaquelocktoken:abc>"));

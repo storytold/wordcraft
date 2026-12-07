@@ -63,6 +63,9 @@ pub enum Error {
     /// A LOCK succeeded but the answer carries no lock token to save or unlock with.
     #[error("the server granted the lock but sent no lock token")]
     NoLockToken,
+    /// A lock token that cannot be sent back in the `If` and `Lock-Token` headers.
+    #[error("the lock token cannot be sent to the server")]
+    InvalidLockToken,
     /// The connection failed, timed out, or the answer wasn't valid HTTP.
     #[error("could not reach the server: {0}")]
     Transport(String),

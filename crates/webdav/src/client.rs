@@ -114,7 +114,7 @@ impl Resource {
         let mut response = self.agent.run(request).map_err(transport)?;
         expect(response.status(), "LOCK", &[StatusCode::OK, StatusCode::CREATED])?;
         let token = header(&response, "Lock-Token").and_then(lock::parse_lock_token).ok_or(Error::NoLockToken)?;
-        Ok(Lock::new(token, granted(&mut response, timeout)))
+        Ok(Lock::checked(token, granted(&mut response, timeout)))
     }
 
     /// Keeps `held` alive for another `timeout` (a LOCK with only an `If` header, RFC 4918
@@ -128,7 +128,7 @@ impl Resource {
             .map_err(transport)?;
         let mut response = self.agent.run(request).map_err(transport)?;
         expect(response.status(), "LOCK", &[StatusCode::OK])?;
-        Ok(Lock::new(held.token(), granted(&mut response, timeout)))
+        Ok(Lock::checked(held.token(), granted(&mut response, timeout)))
     }
 
     /// Saves `bytes` as the document (PUT). With `held`, the save only goes through while the
