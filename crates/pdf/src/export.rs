@@ -12,9 +12,15 @@ use super::{
 /// markup area with the comment balloons. Page references in the body show their bookmarks'
 /// pages, as Word's export fills them in.
 pub fn export(doc: &Document, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    export_and_layout(doc, opts).map(|(bytes, _)| bytes)
+}
+
+/// Write the PDF and return the layout used to draw it.
+pub fn export_and_layout(doc: &Document, opts: &PdfOptions) -> Result<(Vec<u8>, DocLayout), PdfError> {
     write::guard(|| {
         let lay = layout(doc, &mut LayoutCache::new(), &opts.layout_options());
-        export_layout_inner(doc, &lay, opts)
+        let bytes = export_layout_inner(doc, &lay, opts)?;
+        Ok((bytes, lay))
     })
 }
 
@@ -137,12 +143,10 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
             }
         }
         surface.finish();
-        for (annotation, tag_slot) in annotations {
-            if opts.tagged
-                && let Some((para_idx, child_idx)) = tag_slot
-            {
+        for (annotation, tag) in annotations {
+            if opts.tagged {
                 let annot_id = kp.add_tagged_annotation(annotation);
-                ex.attach_link_annotation(para_idx, child_idx, annot_id);
+                ex.attach_link_annotation(tag, annot_id);
             } else {
                 kp.add_annotation(annotation);
             }

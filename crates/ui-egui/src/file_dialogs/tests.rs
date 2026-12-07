@@ -167,6 +167,19 @@ fn imported_word_close_waits_for_save_as_and_keeps_failed_or_cancelled_drafts() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Spec rules 5 and 6: cancelling the Save As a quit's Save opened cancels the quit.
+#[test]
+fn cancelling_save_as_cancels_the_quit() {
+    let (mut a, files) = async_app();
+    a.run("text.insert", json!({"text": "Draft"})).unwrap();
+    assert!(!a.quit());
+    assert_eq!(a.run("ui.saveChanges", json!({"answer": "save"})).unwrap()["pending"], "saveAs");
+    answer(&files, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["done"], false);
+    assert!(a.closing.is_none() && !a.quit_requested && a.session.dirty, "nothing closes, nothing is lost");
+    assert!(!a.quit(), "the next quit asks again");
+}
+
 /// A late Save As answer belongs to the imported document that opened the picker: once that
 /// document is closed, it writes nothing.
 #[test]
@@ -992,6 +1005,33 @@ fn entries_expose_names_selection_and_picking() {
 
     let answer = h.state_mut().dialog_host.take::<FileChooser>();
     assert_eq!(answer, Some(DialogResult::Ok(Answer::Paths(vec![PathBuf::from("/d/chapter.docx")]))));
+}
+
+/// A Save As opened inside an agent's folders (its request, or a frame playing its input) keeps
+/// them for its answer, which arrives on a later frame with nothing in force: a path outside them
+/// is refused, one inside is saved.
+#[test]
+fn a_dialog_an_agent_opened_keeps_its_folders_for_the_answer() {
+    use wordcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = scratch("agent-dialog");
+    let inside = dir.join("agents");
+    std::fs::create_dir_all(&inside).unwrap();
+    let roots = AutomationRoots::new(Some(&inside), Some(&inside)).unwrap();
+    let (mut a, files) = async_app();
+    a.run("text.insert", json!({"text": UNSAVED})).unwrap();
+    let outside = dir.join("outside.docx");
+    confine(roots.as_ref(), || a.save_as_dialog());
+    assert!(a.file_dialog_open(), "Save As asks for a file");
+    answer(&files, Some(&outside.to_string_lossy()));
+    let refused = a.poll_file_dialog().unwrap();
+    assert_eq!(refused.unwrap()["saved"], false, "refused outside the agent's folder");
+    assert!(!outside.exists());
+
+    let kept = inside.join("kept.docx");
+    confine(roots.as_ref(), || a.save_as_dialog());
+    answer(&files, Some(&kept.to_string_lossy()));
+    assert!(a.poll_file_dialog().unwrap().is_ok());
+    assert!(kept.is_file(), "saved inside it");
 }
 
 /// #6131: File › Export to DOCX, ODT or RTF writes a copy. It ran a plain Save As, which made

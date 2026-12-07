@@ -141,7 +141,8 @@ fn all_objects(page: &Page, index: usize) -> impl Iterator<Item = ObjectHit> + '
 }
 
 fn objects_in(items: &[Placed], index: usize) -> impl Iterator<Item = ObjectHit> + '_ {
-    items.iter().rev().filter_map(move |it| match it {
+    // Count each item inspected, including pages a lookup searches without finding its object.
+    items.iter().rev().inspect(|_| wordcraft_doc::work::steps(1)).filter_map(move |it| match it {
         Placed::Object { rect, spin, story, path, off, text_box, wrap, origin, .. } => Some(ObjectHit {
             page: index,
             rect: *rect,
@@ -786,6 +787,66 @@ impl DocLayout {
         None
     }
 
+    /// The text direction of the lines holding `pos`; `None` for upright (horizontal) text.
+    pub fn turn_at(&self, pos: &Pos, page_hint: usize) -> Option<TextDirection> {
+        self.pieces(pos.story, &pos.path, page_hint).into_iter().find_map(|(_, it)| match it {
+            Placed::Lines { para, l0, l1, turn, .. } if turn.is_turned() && (*l0..*l1).contains(&para.line_of(pos.off)) => Some(*turn),
+            _ => None,
+        })
+    }
+
+    /// In turned text, the position on the next (`next`) or previous line in reading order, at
+    /// `goal` along the line (its own frame; `None` keeps the caret's). Returns it with that
+    /// along-line coordinate. Only lines of the same flow count (the paragraphs of one story
+    /// level or of one table cell, not another cell's). In the body the step crosses page
+    /// boundaries, so `None` only at the first/last line of the flow; in any other story (laid
+    /// out again on every page) it stops at the first/last line on the page.
+    pub fn turned_line(&self, pos: &Pos, goal: Option<f32>, next: bool, page_hint: usize) -> Option<(Pos, f32)> {
+        // Only the body flows from page to page: a header, a footer or a text box in one is laid
+        // out again on every page, so the adjacent page holds the caret's own lines again.
+        let crosses_pages = pos.story == StoryRef::Body;
+        let page_lines = |page_idx: usize| -> Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)> {
+            let Some(page) = self.pages.get(page_idx) else { return Vec::new() };
+            items_of(page, pos.story)
+                .filter_map(|it| match it {
+                    Placed::Lines { story, path, para, l0, l1, turn, .. }
+                        if *story == pos.story && turn.is_turned() && path.parent() == pos.path.parent() =>
+                    {
+                        Some((path, para, *l0, *l1))
+                    }
+                    _ => None,
+                })
+                .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
+                .collect()
+        };
+        let c = self.caret_on(pos, page_hint)?;
+        let lines = page_lines(c.page);
+        let here = lines.iter().position(|(path, para, li)| *path == &pos.path && *li == para.line_of(pos.off))?;
+        let adjacent;
+        let current = (&pos.path, lines[here].2);
+        // A repeated table heading lays out the same paths and line indexes on the adjacent page.
+        // Look for a line past the current one in reading order, including another line of this paragraph.
+        let (path, para, li) = if next {
+            if let Some(t) = lines.get(here + 1) {
+                t
+            } else {
+                adjacent = if crosses_pages { page_lines(c.page + 1) } else { Vec::new() };
+                adjacent.iter().find(|(path, _, li)| (*path, *li) > current)?
+            }
+        } else if let Some(prev) = here.checked_sub(1).and_then(|i| lines.get(i)) {
+            prev
+        } else {
+            adjacent = if crosses_pages { page_lines(c.page.checked_sub(1)?) } else { Vec::new() };
+            adjacent.iter().rfind(|(path, _, li)| (*path, *li) < current)?
+        };
+        let gx = match goal {
+            Some(g) => g,
+            None => lines[here].1.x_of(lines[here].2, pos.off)?,
+        };
+        let off = para.off_at_x(*li, gx);
+        Some((Pos { story: pos.story, path: (*path).clone(), off }, gx))
+    }
+
     /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x).
     pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32)> {
         let c = self.caret_on(pos, page_hint)?;
@@ -1025,6 +1086,12 @@ impl DocLayout {
             let here = para.x_of(li, pos.off)?;
             let mut best: Option<(usize, f32)> = None;
             for (off, x) in para.line_carets(li) {
+                // Omitted runs retain byte offsets as zero-width markers. Keep their
+                // visible edges as candidates without placing the caret inside a run.
+                let span = para.left_out.partition_point(|range| range.end <= off);
+                if para.left_out.get(span).is_some_and(|range| range.start < off) {
+                    continue;
+                }
                 let Some(x) = x else { continue };
                 let ahead = if left { x < here - 0.01 } else { x > here + 0.01 };
                 let d = (x - here).abs();
