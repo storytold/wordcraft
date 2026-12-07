@@ -462,13 +462,6 @@ pub(crate) fn open_form_panel<F: WordForm>(app: &mut WordApp, parent: Option<Dia
     id
 }
 
-/// [`open_form_panel`] with the caller's hooks, as [`open_form_with`].
-pub(crate) fn open_form_panel_with<F: WordForm>(app: &mut WordApp, parent: Option<DialogId>, form: F, hooks: DialogHooks) -> DialogId {
-    let id = open_node(app, parent, panel_host(app, parent, form));
-    register(app, id, &[hooks, form_hooks::<F>()]);
-    id
-}
-
 /// A form's host, in a window of its own titled as the form when the app shows panels.
 fn panel_host<F: WordForm>(app: &WordApp, parent: Option<DialogId>, form: F) -> FormHost<F> {
     let mut host = FormHost::new(form, parent);
