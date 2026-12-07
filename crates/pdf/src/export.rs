@@ -3,18 +3,24 @@ use super::metadata::metadata;
 use super::options::{PdfError, PdfOptions};
 use super::paint::{clamp_side, ok, rect_path};
 use super::{
-    DocLayout, Document, FillRule, HashMap, HashSet, KrillaError, LayoutCache, LayoutOptions, Page, PageSettings, Rect, Size, Transform, WriteError,
-    Writer, imposition, krilla, layout, write,
+    DocLayout, Document, FillRule, HashMap, HashSet, KrillaError, LayoutCache, Page, PageSettings, Rect, Size, Transform, WriteError, Writer,
+    imposition, krilla, layout, write,
 };
 
 /// Lay out `doc` and write it as PDF. Without markup the layout is the final text: tracked
 /// deletions are left out, as in Word's "No Markup" view. With `comments` each page carries the
-/// markup area with the comment balloons.
+/// markup area with the comment balloons. Page references in the body show their bookmarks'
+/// pages, as Word's export fills them in.
 pub fn export(doc: &Document, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    export_and_layout(doc, opts).map(|(bytes, _)| bytes)
+}
+
+/// Write the PDF and return the layout used to draw it.
+pub fn export_and_layout(doc: &Document, opts: &PdfOptions) -> Result<(Vec<u8>, DocLayout), PdfError> {
     write::guard(|| {
-        let lo = LayoutOptions { hide_deleted: !opts.include_markup, comment_balloons: opts.comments, numeral: opts.numeral, ..Default::default() };
-        let lay = layout(doc, &mut LayoutCache::new(), &lo);
-        export_layout_inner(doc, &lay, opts)
+        let lay = layout(doc, &mut LayoutCache::new(), &opts.layout_options());
+        let bytes = export_layout_inner(doc, &lay, opts)?;
+        Ok((bytes, lay))
     })
 }
 
@@ -104,7 +110,10 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
         vectors: HashMap::new(),
         tags: Vec::new(),
         tag_index: HashMap::new(),
+        objects: crate::exporter::ObjectLookup::new(doc),
+        at: (0, 0),
         links: Vec::new(),
+        last_link: None,
         bookmarks: std::cell::OnceCell::new(),
     };
     if let Some(o) = ex.outline(pages) {
@@ -134,8 +143,13 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
             }
         }
         surface.finish();
-        for annotation in annotations {
-            kp.add_annotation(annotation);
+        for (annotation, tag) in annotations {
+            if opts.tagged {
+                let annot_id = kp.add_tagged_annotation(annotation);
+                ex.attach_link_annotation(tag, annot_id);
+            } else {
+                kp.add_annotation(annotation);
+            }
         }
         kp.finish();
     }
