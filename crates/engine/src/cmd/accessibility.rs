@@ -7,7 +7,7 @@
 //! "params"}`) that fixes it, run with the caret at `pos` (or the object selected). The rules and
 //! their wording are our own; the contrast rule uses the WCAG 2 contrast ratio.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use wordcraft_doc::para::{InlineObject, OBJ};
@@ -53,17 +53,16 @@ impl Checker<'_> {
     fn run(&mut self) {
         let doc = self.doc;
         let mut last_level: Option<u8> = None;
-        let mut tables: Vec<Path> = Vec::new();
+        // Tables with a paragraph of their own (the ones the table rules look at).
+        let mut tables: BTreeSet<Path> = BTreeSet::new();
         // Every table inside a cell, found through any paragraph within it (a table whose cells
         // hold only other tables has none of its own), with its first own paragraph if it has one.
         let mut nested: BTreeMap<Path, Option<Path>> = BTreeMap::new();
         let mut blank: Vec<Path> = Vec::new();
         for path in doc.para_paths(StoryRef::Body) {
             let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
-            if let Some((tp, _, _)) = path.cell()
-                && !tables.contains(&tp)
-            {
-                tables.push(tp);
+            if let Some((tp, _, _)) = path.cell() {
+                tables.insert(tp);
             }
             // A table path is a top-level block, or three more indexes per cell it sits in.
             for k in (4..path.0.len()).step_by(3) {
@@ -103,19 +102,24 @@ impl Checker<'_> {
             self.contrast(&path, p, rp.shading);
         }
         self.blank_run(&blank);
-        for tp in tables {
-            if let Some(t) = doc.table(StoryRef::Body, &tp) {
-                self.table(&tp, t);
+        // Table by table in document order (a path sorts before the paths inside it).
+        let mut all: BTreeSet<&Path> = tables.iter().collect();
+        all.extend(nested.keys());
+        for tp in all {
+            if let Some(first) = nested.get(tp) {
+                // The caret goes in the table's own text, so the fix acts on it and not on a table
+                // in its first cell or around it; a table with no text of its own gets no place.
+                let mut v = json!({"kind": "warning", "rule": "nestedTable", "issue": "Table is inside another table's cell, which screen readers can lose track of", "where": tp.0, "fix": "Move the table out of the cell, or convert it to text (Table Layout › Convert to Text)"});
+                if let Some(p) = first {
+                    v["pos"] = json!(at(p, 0));
+                }
+                self.push(v);
             }
-        }
-        for (tp, first) in &nested {
-            // The caret goes in the table's own text, so the fix acts on it and not on a table in
-            // its first cell or around it; a table with no text of its own gets no place.
-            let mut v = json!({"kind": "warning", "rule": "nestedTable", "issue": "Table is inside another table's cell, which screen readers can lose track of", "where": tp.0, "fix": "Move the table out of the cell, or convert it to text (Table Layout › Convert to Text)"});
-            if let Some(p) = first {
-                v["pos"] = json!(at(p, 0));
+            if tables.contains(tp)
+                && let Some(t) = doc.table(StoryRef::Body, tp)
+            {
+                self.table(tp, t);
             }
-            self.push(v);
         }
         if doc.core.title.trim().is_empty() {
             self.push(json!({"kind": "tip", "rule": "docTitle", "issue": "Document has no title", "fix": "file.properties {title}"}));
@@ -431,6 +435,40 @@ mod tests {
         assert_eq!(merged_at.len(), 1, "{merged_at:?}");
         let t = doc.table(StoryRef::Body, &Path(merged_at[0].clone())).unwrap();
         assert!(t.rows.iter().flat_map(|r| &r.cells).any(|c| c.span() > 1));
+        // Each finding's place is the first paragraph directly in its table (these have one in
+        // every cell), and a table with no paragraph of its own has none.
+        let paras = doc.para_paths(StoryRef::Body);
+        let mut bare = 0;
+        for i in super::check(&doc).iter().filter(|i| i["rule"] == "nestedTable") {
+            let tp: Vec<u32> = serde_json::from_value(i["where"].clone()).unwrap();
+            let own = paras.iter().find(|p| p.cell().is_some_and(|c| c.0.0 == tp));
+            match own {
+                Some(first) => assert_eq!(i["pos"]["path"], json!(first.0), "{tp:?}"),
+                None => {
+                    bare += 1;
+                    assert!(i.get("pos").is_none(), "{tp:?} has no paragraph to put the caret in");
+                }
+            }
+        }
+        assert_eq!(bare, 1, "the fixture has one table with no paragraph of its own");
+    }
+
+    #[test]
+    fn a_nested_table_is_reported_in_document_order_even_when_the_report_is_full() {
+        let mut outer = Table::new(2, 2, 200.0);
+        nest(&mut outer, 0, 0, Table::new(2, 2, 100.0));
+        let mut doc = Document::from_text("Intro");
+        doc.core.title = "T".into();
+        doc.body.push(Arc::new(Block::Table(outer)));
+        // Enough later tables, each with warnings of its own, to fill the report.
+        for _ in 0..super::MAX_ISSUES {
+            doc.body.push(Arc::new(Block::Table(Table::new(2, 2, 200.0))));
+        }
+        doc.body.push(para_block(Paragraph::new()));
+        let issues = super::check(&doc);
+        let nested = issues.iter().position(|i| i["rule"] == "nestedTable").expect("the nested table is still reported");
+        let later = issues.iter().position(|i| i["where"].as_array().is_some_and(|w| w.len() == 1 && w[0].as_u64() > Some(1))).unwrap();
+        assert!(nested < later, "a nested table early in the document is reported before a later table");
     }
 
     #[test]
