@@ -293,8 +293,8 @@ mod tests {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod launcher_updates {
     #[test]
-    fn a_nightly_check_never_reaches_the_network_and_names_the_launcher() {
+    fn a_nightly_check_explains_that_there_is_no_update_channel() {
         let error = super::launcher_check()().unwrap_err();
-        assert!(error.to_string().contains("ArtCraft Launcher"), "{error}");
+        assert!(error.to_string().contains("SigmaWriter Nightly has no automatic update channel"), "{error}");
     }
 }

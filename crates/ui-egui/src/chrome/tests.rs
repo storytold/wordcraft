@@ -584,26 +584,25 @@ fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'
     }
 }
 
-/// The texts the last frame painted on the row of `anchor` (its vertical middle inside theirs), each with the part of
-/// it its clip lets show.
+/// The visible text on the same row as `anchor`. A glyph can sit above or below the control midpoint
+/// at high display scaling, so use the control height to identify the row.
 fn painted_on_row_of(h: &egui_kittest::Harness<'static, WordApp>, anchor: egui::Rect) -> Vec<(String, egui::Rect)> {
-    fn walk(shape: &egui::Shape, clip: egui::Rect, y: f32, out: &mut Vec<(String, egui::Rect)>) {
+    fn walk(shape: &egui::Shape, clip: egui::Rect, row: egui::Rect, out: &mut Vec<(String, egui::Rect)>) {
         match shape {
-            egui::Shape::Vec(children) => children.iter().for_each(|c| walk(c, clip, y, out)),
-            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| walk(&c.shape, clip.intersect(c.clip_rect), y, out)),
+            egui::Shape::Vec(children) => children.iter().for_each(|c| walk(c, clip, row, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| walk(&c.shape, clip.intersect(c.clip_rect), row, out)),
             egui::Shape::Text(t) => {
                 let r = shape.visual_bounding_rect().intersect(clip);
-                if r.is_positive() && r.min.y <= y && y <= r.max.y {
+                if r.is_positive() && r.min.y < row.max.y && r.max.y > row.min.y {
                     out.push((t.galley.text().to_string(), r));
                 }
             }
             _ => {}
         }
     }
-    let y = anchor.center().y;
     let mut out = Vec::new();
     for c in &h.output().shapes {
-        walk(&c.shape, c.clip_rect, y, &mut out);
+        walk(&c.shape, c.clip_rect, anchor, &mut out);
     }
     out
 }
