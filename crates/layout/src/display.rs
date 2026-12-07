@@ -81,6 +81,8 @@ pub enum Draw {
     Image {
         rect: Rect,
         media: String,
+        /// Hyperlink carried by a directly placed inline picture.
+        link: Option<String>,
         crop: [f32; 4],
         /// Opacity, the picture's own transparency folded in.
         alpha: f32,
