@@ -226,6 +226,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             // The entries between its first and last paragraphs go.
             for _ in i.saturating_add(1)..last {
                 s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
+                shift_sel_body_block(s, i + 1, -1);
             }
             // Its first paragraph keeps what comes before the field (bookmarks, other fields)
             // and the field; its last (or, ending in its first, the
@@ -236,6 +237,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
                 q.delete(0, end)?;
                 if q.is_empty() && q.section.is_none() {
                     s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
+                    shift_sel_body_block(s, i + 1, -1);
                 }
                 s.doc.para_mut(StoryRef::Body, &Path::top(i))?.len()
             } else {
@@ -255,6 +257,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             if p.len() > field {
                 let rest = p.split_off(field)?;
                 s.doc.insert_block(StoryRef::Body, &Path::top(i + 1), Block::Para(rest))?;
+                shift_sel_body_block(s, i + 1, 1);
             }
             // Another list's field before it would be the paragraph's list on later updates (and
             // have its shown list cleared with this one's): the list gets a paragraph of its own,
@@ -267,6 +270,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
                     relocated_index_leader = Some((list.rev, leader));
                 }
                 s.doc.insert_block(StoryRef::Body, &Path::top(i + 1), Block::Para(list))?;
+                shift_sel_body_block(s, i + 1, 1);
                 converted = None;
             }
             s.touch();
@@ -320,6 +324,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             .unwrap_or(TabLeader::Dot);
         while s.doc.body.get(i + 1).and_then(|b| b.as_para()).is_some_and(is_list_entry) {
             s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
+            shift_sel_body_block(s, i + 1, -1);
         }
         if figures_label(&kind).is_some() {
             rebuild_figures(s, i, leader, &kind)?;
@@ -338,6 +343,7 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
                 para.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader }]);
             }
             s.doc.insert_block(StoryRef::Body, &Path::top(i + 1 + k), Block::Para(para))?;
+            shift_sel_body_block(s, i + 1 + k, 1);
         }
         s.touch();
         i += 1;
@@ -370,6 +376,23 @@ fn page_of(s: &mut Session, formats: &[NumFormat], pos: &Pos) -> (usize, String)
     page_at(&l, formats, pos).map_or_else(|| (0, "1".into()), |(i, n, fmt)| (i, page_text(n, fmt)))
 }
 
+/// Shift `s.sel` when a top-level body block is inserted (`delta = 1`) or removed (`delta = -1`)
+/// at `at`, so carets in paragraphs below keep their block path across list rebuilds.
+fn shift_sel_body_block(s: &mut Session, at: usize, delta: isize) {
+    let shift = |p: &mut Pos| {
+        if p.story == StoryRef::Body
+            && let Some(top) = p.path.0.first_mut()
+        {
+            let idx = *top as usize;
+            if (delta > 0 && idx >= at) || (delta < 0 && idx > at) {
+                *top = u32::try_from(idx.saturating_add_signed(delta)).unwrap_or(u32::MAX);
+            }
+        }
+    };
+    shift(&mut s.sel.anchor);
+    shift(&mut s.sel.focus);
+}
+
 /// Rebuilds a table of figures (`TOC \c` or `TOC \a`) at body block `list_block`.
 /// When `\h` is set, bookmarks each caption with `_Toc…`, links the entry text to it, and writes
 /// a `PAGEREF … \h` page-number field using two layout passes so entries below update accurately.
@@ -383,7 +406,7 @@ fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: 
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         if captioned_as(&s.doc, p, &ident) {
             let text = if bare { caption_body(p, &label_text) } else { p.plain_text() };
-            let lead = p.text.bytes().take_while(|b| *b == 0x0C).count();
+            let lead = super::leading_breaks(&s.doc, &Pos { story: StoryRef::Body, path: path.clone(), off: 0 });
             entries.push((path, text, lead));
         }
     }
@@ -410,6 +433,7 @@ fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: 
         if pass == 1 {
             for _ in 0..entries.len() {
                 s.doc.remove_block(StoryRef::Body, &Path::top(list_block + 1))?;
+                shift_sel_body_block(s, list_block + 1, -1);
             }
         }
         let shift = if pass == 0 { 0 } else { entries.len() };
@@ -431,6 +455,7 @@ fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: 
                 para.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader }]);
             }
             s.doc.insert_block(StoryRef::Body, &Path::top(list_block + 1 + k), Block::Para(para))?;
+            shift_sel_body_block(s, list_block + 1 + k, 1);
         }
     }
     s.touch();

@@ -1079,3 +1079,82 @@ fn table_of_figures_two_pass_updates_page_after_insertion() {
     let page = last_entry.plain_text().split('\t').nth(1).unwrap().to_string();
     assert!(page.parse::<usize>().unwrap() >= 2, "pushed captions must report page >= 2, got {page:?}");
 }
+
+#[test]
+fn table_of_figures_places_toc_bookmark_after_leading_page_break_and_ref_bookmark() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Top\nPic\n"));
+    s.run("select.text", &json!({"text": "Pic"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    let cap_idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().contains("Kiln"))).unwrap();
+    // Leading page break preceded by a `_Ref` bookmark at offset 0.
+    let props = wordcraft_doc::CharProps::default();
+    s.doc.para_mut(StoryRef::Body, &Path::top(cap_idx)).unwrap().insert_text(0, "\u{0C}", &props).unwrap();
+    let end = s.doc.para(StoryRef::Body, &Path::top(cap_idx)).unwrap().len();
+    s.doc
+        .insert_object(
+            &Pos { story: StoryRef::Body, path: Path::top(cap_idx), off: end },
+            InlineObject::BookmarkEnd { name: "_Ref000000001".into() },
+            &props,
+        )
+        .unwrap();
+    s.doc
+        .insert_object(
+            &Pos { story: StoryRef::Body, path: Path::top(cap_idx), off: 0 },
+            InlineObject::BookmarkStart { name: "_Ref000000001".into() },
+            &props,
+        )
+        .unwrap();
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+
+    let cap = s
+        .doc
+        .body
+        .iter()
+        .filter_map(|b| b.as_para())
+        .find(|p| p.props.style.as_deref() == Some("Caption") && p.plain_text().contains("Kiln"))
+        .unwrap();
+    let toc_off = cap
+        .objects_with_offsets()
+        .find_map(|(off, o)| matches!(o, InlineObject::BookmarkStart { name } if name.starts_with("_Toc")).then_some(off))
+        .expect("_Toc bookmark start");
+    let brk_off = cap.text.find('\u{0C}').expect("leading page break");
+    assert!(toc_off > brk_off, "_Toc bookmark ({toc_off}) must start after leading page break ({brk_off})");
+    let entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    let page: usize = entry.plain_text().split('\t').nth(1).unwrap().parse().unwrap();
+    assert!(page >= 2, "caption after leading page break must report page >= 2, got {page}");
+}
+
+#[test]
+fn update_figures_preserves_caret_in_caption_below_list() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("List\nOne\nTwo\n"));
+    s.run("select.text", &json!({"text": "One"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "First"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+
+    // Add a second caption below the list and place the caret inside it before updating.
+    s.run("select.text", &json!({"text": "Two"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Second"})).unwrap();
+    let cap2_before = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().contains("Second"))).unwrap();
+    let off_before = s.doc.para(StoryRef::Body, &Path::top(cap2_before)).unwrap().text.find("Second").unwrap();
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(cap2_before), off: off_before });
+
+    s.run("references.updateFigures", &json!({})).unwrap();
+    let cap2_after = s
+        .doc
+        .body
+        .iter()
+        .position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Caption") && p.plain_text().contains("Second")))
+        .unwrap();
+    assert_eq!(cap2_after, cap2_before + 1, "one new entry inserted above the second caption");
+    assert_eq!(s.sel.focus.path, Path::top(cap2_after));
+    let off_after = s.sel.focus.off;
+    assert_eq!(off_after, off_before + wordcraft_doc::para::OBJ.len_utf8());
+    assert!(s.doc.para(StoryRef::Body, &s.sel.focus.path).unwrap().text[off_after..].starts_with("Second"));
+
+    // Re-updating when already bookmarked preserves both path and offset.
+    s.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, Pos { story: StoryRef::Body, path: Path::top(cap2_after), off: off_after });
+}

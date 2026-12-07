@@ -139,7 +139,6 @@ impl WordForm for TocForm {
             .label(Label::from(tl!("Page numbers at the right margin").to_string()))
             .enabled(self.page_numbers)
             .show(ui);
-        Checkbox::new(Bind::bound(&mut self.hyperlinks)).label(Label::from(tl!("Link entries to their captions").to_string())).show(ui);
         let title = Label::from(tl!("Tab leader:").to_string());
         let entries = leaders();
         let leader = Field::new(title.clone())
@@ -441,7 +440,6 @@ impl WordForm for FiguresForm {
             .label(Label::from(tl!("Page numbers at the right margin").to_string()))
             .enabled(self.page_numbers)
             .show(ui);
-        Checkbox::new(Bind::bound(&mut self.hyperlinks)).label(Label::from(tl!("Link entries to their captions").to_string())).show(ui);
         let title = Label::from(tl!("Tab leader:").to_string());
         let entries = leaders();
         let leader = Field::new(title.clone())
