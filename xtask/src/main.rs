@@ -157,7 +157,7 @@ fn wasm_set() -> Result<Vec<String>, String> {
 
 /// Crates in `wasm_set()` whose test targets still rely on native-only APIs or
 /// dev-dependencies (`proptest` -> `wait-timeout`, `rayon`, `egui_kittest`, `load_system_fonts`).
-const WASM_TEST_EXCLUDED: &[&str] = &["doc", "docx", "fonts", "formats", "ui-egui", "validate", "zotero"];
+const WASM_TEST_EXCLUDED: &[&str] = &["doc", "docx", "fonts", "formats", "law", "ui-egui", "validate", "zotero"];
 
 fn wasm_test_set(set: &[String]) -> Vec<String> {
     set.iter().filter(|pkg| !WASM_TEST_EXCLUDED.contains(&layers::short_name(pkg))).cloned().collect()
