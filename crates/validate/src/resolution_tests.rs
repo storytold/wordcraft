@@ -60,7 +60,7 @@ fn round18_entry_lookup_truth_table() {
             pkg.test_set_entries_truncated(truncated);
             pkg.test_set_identity_incomplete(identity);
             assert!(matches!(pkg.test_canonical_entry("/WORD/header.xml"), Resolution::One(n) if n == "word/Header.XML"));
-            assert!(matches!(pkg.test_content_unavailable("word/Header.XML"), Resolution::One(false)));
+            assert!(matches!(pkg.test_content_unavailable("/WORD/header.xml"), Resolution::One(false)));
             let missing = pkg.test_canonical_entry("word/missing.xml");
             let unavailable = pkg.test_content_unavailable("word/missing.xml");
             if truncated || identity {
