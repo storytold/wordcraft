@@ -271,10 +271,10 @@ impl Drop for MaybeWipe {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WipePhase {
-    BeforeGrowWipe,
-    AfterGrowWipe,
-    BeforeDropWipe,
-    AfterDropWipe,
+    BeforeGrow,
+    AfterGrow,
+    BeforeDrop,
+    AfterDrop,
 }
 
 #[cfg(test)]
@@ -330,10 +330,10 @@ impl ZeroizingCursor {
         let mut old = std::mem::replace(vec, next);
         if old.capacity() > 0 {
             #[cfg(test)]
-            self.notify(WipePhase::BeforeGrowWipe, &old);
+            self.notify(WipePhase::BeforeGrow, &old);
             wipe_vec_bytes(&mut old);
             #[cfg(test)]
-            self.notify(WipePhase::AfterGrowWipe, &old);
+            self.notify(WipePhase::AfterGrow, &old);
             old.clear();
         }
         Ok(())
@@ -344,12 +344,12 @@ impl ZeroizingCursor {
         if buf.capacity() > 0 {
             #[cfg(test)]
             if let Some(obs) = &self.observer {
-                obs(WipePhase::BeforeDropWipe, buf);
+                obs(WipePhase::BeforeDrop, buf);
             }
             wipe_vec_bytes(buf);
             #[cfg(test)]
             if let Some(obs) = &self.observer {
-                obs(WipePhase::AfterDropWipe, buf);
+                obs(WipePhase::AfterDrop, buf);
             }
             buf.clear();
         }
@@ -3250,13 +3250,13 @@ mod tests {
             let wiped_on_drop = Rc::clone(&wiped_on_drop);
             let drop_wipes = Rc::clone(&drop_wipes);
             Rc::new(move |phase, bytes| match phase {
-                WipePhase::BeforeDropWipe => {
+                WipePhase::BeforeDrop => {
                     before_len.set(bytes.len());
                     if bytes.windows(sentinel.len()).any(|w| w == sentinel) {
                         saw_sentinel.set(true);
                     }
                 }
-                WipePhase::AfterDropWipe => {
+                WipePhase::AfterDrop => {
                     drop_wipes.set(drop_wipes.get() + 1);
                     let expected = before_len.get();
                     // Check the full initialized slice before `clear()` resets len to 0, so a
@@ -3265,7 +3265,7 @@ mod tests {
                         wiped_on_drop.set(true);
                     }
                 }
-                WipePhase::BeforeGrowWipe | WipePhase::AfterGrowWipe => {}
+                WipePhase::BeforeGrow | WipePhase::AfterGrow => {}
             })
         };
 
@@ -3298,20 +3298,20 @@ mod tests {
             let wiped = Rc::clone(&wiped_before_grow_release);
             let grow_wipes = Rc::clone(&grow_wipes);
             Rc::new(move |phase, bytes| match phase {
-                WipePhase::BeforeGrowWipe => {
+                WipePhase::BeforeGrow => {
                     before_len.set(bytes.len());
                     if bytes.windows(sentinel.len()).any(|w| w == sentinel) {
                         saw_sentinel.set(true);
                     }
                 }
-                WipePhase::AfterGrowWipe => {
+                WipePhase::AfterGrow => {
                     grow_wipes.set(grow_wipes.get() + 1);
                     let expected = before_len.get();
                     if expected >= sentinel.len() && bytes.len() == expected && bytes.iter().all(|&b| b == 0) {
                         wiped.set(true);
                     }
                 }
-                WipePhase::BeforeDropWipe | WipePhase::AfterDropWipe => {}
+                WipePhase::BeforeDrop | WipePhase::AfterDrop => {}
             })
         };
 
