@@ -1,3 +1,4 @@
+use super::NormalizedF32;
 use super::export::Fit;
 use super::glyphs::{baseline, cluster_ends, glyph_id, glyph_outlines, left_to_right, split_clusters_with_actual, visual_order};
 use super::options::{PdfError, PdfOptions};
@@ -308,7 +309,15 @@ impl Exporter<'_> {
         // A paragraph's continuation gets its own entry so this page's header links and the
         // previous page's footer links are read before the continued text.
         self.tag_index.clear();
-        if let Some(c) = self.doc.settings.page_color
+        // `page_color` is only the fallback older readers use for a gradient (its first stop) or
+        // a pattern (its back colour). Painting it under the fill composites a translucent fill
+        // over itself, so the screen renderer ignores it the same way. A gradient that paints
+        // nothing (fewer than two positioned stops) leaves the colour as the page's only
+        // background, though, so it is still drawn then: the same test the gradient itself makes.
+        let gradient_fills = self.doc.settings.page_gradient.as_ref().is_some_and(draw::gradient_paints);
+        if !gradient_fills
+            && self.doc.settings.page_pattern.is_none()
+            && let Some(c) = self.doc.settings.page_color
             && let Some(p) = rect_path(&Rect::new(0.0, 0.0, w, h))
         {
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |_, s| {
@@ -318,8 +327,26 @@ impl Exporter<'_> {
                 s.set_fill(None);
             });
         }
+        if let Some(g) = self.doc.settings.page_gradient.clone() {
+            self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.page_gradient(s, &g, w, h));
+        }
+        if let Some(p) = self.doc.settings.page_pattern.clone() {
+            self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.page_pattern(s, &p, w, h));
+        }
         if let Some(pic) = self.doc.settings.page_picture.clone() {
-            self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.page_picture(s, &pic, w, h));
+            self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
+                let alpha = 1.0 - pic.transparency.clamp(0.0, 100.0) / 100.0;
+                if alpha <= 0.0 {
+                    return;
+                }
+                if alpha < 1.0 {
+                    s.push_opacity(NormalizedF32::new(alpha).unwrap_or(NormalizedF32::ONE));
+                }
+                me.page_picture(s, &pic, w, h);
+                if alpha < 1.0 {
+                    s.pop();
+                }
+            });
         }
         if let Some(wm) = self.doc.settings.watermark.clone()
             && !wm.text.trim().is_empty()
