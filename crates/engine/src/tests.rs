@@ -2758,11 +2758,29 @@ fn copy_as_markdown_puts_the_markdown_source_on_the_clipboard() {
     run(&mut s, "caret.docEnd", json!({}));
     run(&mut s, "edit.paste", json!({}));
     assert!(text(&s).contains("**bold**") && text(&s).contains("# Title"), "{}", text(&s));
+    // The app pastes the system clipboard's text: it is this copy, and pastes the same.
+    let pasted = text(&s);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({"text": md}));
+    assert_eq!(text(&s), pasted, "the clipboard's text pastes as the engine's own paste does");
 
     // Only the empty paragraph: nothing to copy, and the Markdown stays on the clipboard.
     run(&mut s, "select.range", json!({"anchor": {"block": 2, "off": 0}, "focus": {"block": 3, "off": 0}}));
     assert!(s.run("edit.copyMarkdown", &json!({})).is_err());
     assert_eq!(s.clipboard_text, md);
+    // A shape picked inside a drawing canvas has no Markdown form, even in a heading, whose
+    // paragraph alone would export as `# `: refused, and the clipboard keeps what it held.
+    let mut c = self::s();
+    run(&mut c, "para.style", json!({"style": "Heading1"}));
+    run(&mut c, "insert.canvas", json!({"width": 200, "height": 100}));
+    run(&mut c, "insert.shape", json!({"kind": "rectangle", "width": 50, "height": 30}));
+    run(&mut c, "select.objects", json!({"index": 0}));
+    run(&mut c, "select.member", json!({"index": 0}));
+    assert!(crate::cmd::canvas::selected_member(&c).is_some());
+    let held = c.clipboard_text.clone();
+    assert!(c.run("edit.copyMarkdown", &json!({})).is_err());
+    assert_eq!(c.clipboard_text, held);
 
     // A block selection copies its rows alone, as Copy does.
     let mut s = column_doc();

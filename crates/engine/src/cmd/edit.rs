@@ -77,7 +77,11 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("edit.cut", "Cut", LINKED_CLIPBOARD_LOCATION, cut).key("Mod+X").when(has_sel),
         CommandSpec::new("edit.copy", "Copy", LINKED_CLIPBOARD_LOCATION, copy).key("Mod+C / Mod+Insert").pure().when(has_sel),
-        CommandSpec::new("edit.copyMarkdown", "Copy as Markdown", "Home › Clipboard", copy_markdown).pure().when(has_sel),
+        // A shape picked inside a drawing canvas has no Markdown form; the export would see the
+        // whole canvas, or only its paragraph's marks (`# ` in a heading).
+        CommandSpec::new("edit.copyMarkdown", "Copy as Markdown", "Home › Clipboard", copy_markdown).pure().when(|s| {
+            if super::canvas::selected_member(s).is_some() { Some("a shape inside a drawing canvas has no Markdown form") } else { has_sel(s) }
+        }),
         // Word's Spike (Ctrl+F3, Ctrl+Shift+F3; ⌘ on the Mac): the AutoText entry "Spike", so Quick
         // Parts and AutoText insert it without emptying it, as in Word.
         CommandSpec::new("edit.spike", "Spike", "Editing", spike).key("Mod+F3").when(has_text_sel),
@@ -250,7 +254,10 @@ fn copy_markdown(s: &mut Session, _: &Value) -> CmdResult {
     if md.trim().is_empty() {
         return Err(CmdError::Failed("the selection has nothing Markdown can show".into()));
     }
+    // One text for the fragment, the history and the system clipboard, so a paste of the
+    // clipboard's text is recognised as this copy and pastes the same as the engine's own paste.
     let plain = Fragment::from_text(md.trim_end_matches(['\r', '\n']));
+    let md = plain.clipboard_text();
     s.clip_history.push(&plain, &md);
     s.clipboard_text = md.clone();
     s.clipboard = Some(plain);
