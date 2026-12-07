@@ -951,6 +951,14 @@ mod tests {
             Ok(1250.5),
             "the cell's language selects the separators; English does not read `1 250,50`",
         );
+        assert_eq!(parse_number("R$ 1,200.00", None), Some(1200.0), "the Brazilian real");
+        assert_eq!(parse_number("Bs. 1,200.00", None), Some(1200.0), "the Bolivian boliviano");
+        assert_eq!(parse_number("Bs.1,200.00", None), None, "the boliviano sign is a word of its own");
+        assert_eq!(parse_number("Q 1,200.00", None), Some(1200.0), "the Guatemalan quetzal");
+        let real = table(&[&["R$ 1,250.50"], &[""]]);
+        assert_eq!(ev(&real, 1, 0, "=SUM(ABOVE)"), Ok(1250.5), "a real cell sums");
+        let boliviano = table(&[&["Bs. 1,250.50"], &[""]]);
+        assert_eq!(ev(&boliviano, 1, 0, "=SUM(ABOVE)"), Ok(1250.5), "a boliviano cell sums");
         assert_eq!(parse_number(" 12% ", None), Some(12.0));
         assert_eq!(parse_number("(5)", None), Some(-5.0));
         assert_eq!(parse_number("x9", None), None);
