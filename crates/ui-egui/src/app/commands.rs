@@ -921,8 +921,8 @@ impl WordApp {
                 json!({"dir": dir})
             }
             // The built-in file browser (#576), for when the system's file dialog doesn't show up
-            // (desktop only): `purpose` is document (default), picture, recipients, save or export. A system
-            // dialog still waiting for an answer is given up as cancelled.
+            // (desktop only). The default document request can recover a pending insertion.
+            // Use open to open a document explicitly, or object to continue that insertion.
             #[cfg(not(target_arch = "wasm32"))]
             "ui.fileBrowser" => {
                 return Some(self.ask_file_browser(s("purpose").unwrap_or("document"), s("folder")));
@@ -1109,15 +1109,18 @@ impl WordApp {
         let _ = self.ask_file(Self::recipients_request(), file_dialogs::AfterPick::Recipients);
     }
 
-    /// `ui.fileBrowser`: the in-app chooser for `purpose` (document, picture, recipients, save,
-    /// export), even when a system dialog was asked for and never showed up (it is given up as
-    /// cancelled). `folder` is where it starts, when it lies inside the automation folder.
+    /// `ui.fileBrowser`: document, open, object, picture, recipients, save or export.
+    /// An explicit open gives up a pending system dialog as cancelled. An object request
+    /// continues only a pending insertion. A starting folder must lie inside the automation root.
     #[cfg(not(target_arch = "wasm32"))]
     fn ask_file_browser(&mut self, purpose: &str, folder: Option<&str>) -> Result<Value, String> {
-        if purpose == "document"
+        if matches!(purpose, "document" | "object")
             && let Some(result) = self.recover_object_picker(folder)
         {
             return result;
+        }
+        if purpose == "object" {
+            return Ok(json!({"open": false}));
         }
         // An export that was waiting on the system dialog keeps its format.
         let pending = self.give_up_file_dialog();
