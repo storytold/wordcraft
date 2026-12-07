@@ -12,11 +12,12 @@ workspace = true
 # The craft libraries through their one facade (`craft::ui`, `craft::i18n`, `craft::window`, `craft::update`, ...),
 # at the workspace's one craft-libs pin.
 craft = { workspace = true, features = [
-    "ui", "automation", "codepage", "keymap", "platform", "quit", "settings",
+    "ui", "automation", "automation-agents", "codepage", "keymap", "platform", "quit", "settings",
     "color", "color-ui", "control", "draw", "font-manager", "gpu", "menu", "pages", "print", "review", "table", "text",
     "text-find", "web-api", "web-host", "window",
 ] }
-craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "7097741460d683b4ddf1ba78026e7759f2d5ee21" }
+craft-html = { workspace = true }
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2" }
 wordcraft-geom = { workspace = true, features = ["image"] }
 wordcraft-doc = { workspace = true }
 wordcraft-fonts = { workspace = true }
@@ -76,7 +77,7 @@ craft-ui-test-kit = { workspace = true }
 craft = { workspace = true, features = ["ui-testing"] }
 
 [build-dependencies]
-craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "7097741460d683b4ddf1ba78026e7759f2d5ee21", features = ["subset"] }
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2", features = ["subset"] }
 serde_json = { workspace = true }
 toml = "1"
 
