@@ -66,6 +66,8 @@ struct App {
     file_service: Arc<FileService>,
     /// The native panels behind the file service the app reaches through `Host::files`.
     panels: FilePanels,
+    #[cfg(target_os = "macos")]
+    dialog_windows: Arc<DialogWindows>,
     /// Feeds the files dropped on the window into the app's intake (`Services::intake`), the one
     /// queue the OS's requests are read from.
     drops: IntakeSender,
@@ -117,17 +119,37 @@ impl App {
     }
 
     fn pump_file_panels(&mut self, _ctx: &egui::Context, frame: Option<&eframe::Frame>) {
+        #[cfg(target_os = "macos")]
+        if let Some(owner) = self.app.file_panel_owner() {
+            let window = self.app.window_viewport(owner).and_then(|viewport| self.dialog_windows.get(viewport));
+            if window.is_some() {
+                self.app.submit_file_panel(owner);
+            }
+            // The native macOS backend resolves the borrowed handle and starts the sheet
+            // during the pump. AppKit keeps the sheet and its parent for the presentation.
+            if let Some(dialogs) = self.app.window_dialog_host_mut(owner) {
+                self.panels.pump_with(dialogs, window.as_deref());
+            } else {
+                self.panels.pump_with(self.app.dialog_host_mut(), None::<&winit::window::Window>);
+            }
+            self.sync_panel_menu(_ctx);
+            return;
+        }
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
         #[cfg(target_os = "macos")]
-        {
-            use craft::host::Files as _;
+        self.sync_panel_menu(_ctx);
+    }
 
-            let pending = self.file_service.pending_pick().is_some();
-            self.panel_menu.sync(pending);
-            if pending {
-                // A native panel can become key between egui frames.
-                _ctx.request_repaint_after(std::time::Duration::from_millis(250));
-            }
+    /// macOS: the panel's Edit menu while an Open or Save panel or its sheet is the key window.
+    #[cfg(target_os = "macos")]
+    fn sync_panel_menu(&mut self, ctx: &egui::Context) {
+        use craft::host::Files as _;
+
+        let pending = self.file_service.pending_pick().is_some();
+        self.panel_menu.sync(pending);
+        if pending {
+            // A native panel can become key between egui frames.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 
@@ -177,12 +199,44 @@ impl eframe::App for App {
 /// viewports' input, and document windows are immediate viewports (every one under the windowless
 /// root), so their drops come through this hook. It runs first and takes the batch, so nothing reads
 /// it twice.
-struct ChildDrops(IntakeSender);
+struct ChildWindows {
+    drops: IntakeSender,
+    #[cfg(target_os = "macos")]
+    dialogs: Arc<DialogWindows>,
+}
 
-impl eframe::ViewportHooks for ChildDrops {
+/// Native attachment identities prevent a detached window from removing its viewport's replacement.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct DialogWindows(Mutex<Vec<(eframe::ViewportWindowKey, std::sync::Weak<winit::window::Window>)>>);
+
+#[cfg(target_os = "macos")]
+impl DialogWindows {
+    fn get(&self, viewport: egui::ViewportId) -> Option<Arc<winit::window::Window>> {
+        let windows = self.0.lock().ok()?;
+        windows.iter().find(|(key, _)| key.viewport_id() == viewport)?.1.upgrade()
+    }
+}
+
+impl eframe::ViewportHooks for ChildWindows {
+    #[cfg(target_os = "macos")]
+    fn window_attached(&self, key: eframe::ViewportWindowKey, window: std::sync::Weak<winit::window::Window>) {
+        if let Ok(mut windows) = self.dialogs.0.lock() {
+            windows.retain(|(attached, _)| attached.viewport_id() != key.viewport_id());
+            windows.push((key, window));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn window_detached(&self, key: eframe::ViewportWindowKey) {
+        if let Ok(mut windows) = self.dialogs.0.lock() {
+            windows.retain(|(attached, _)| *attached != key);
+        }
+    }
+
     fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         if raw.viewport_id != egui::ViewportId::ROOT && !raw.dropped_files.is_empty() {
-            self.0.dropped(dropped_files(raw));
+            self.drops.dropped(dropped_files(raw));
             raw.dropped_files.clear();
         }
     }
@@ -752,7 +806,13 @@ fn main() -> eframe::Result {
     // Registered before the event loop starts, so it catches the Finder event that launched us as
     // well as later ones. Lives until the event loop returns.
     let drops = intake.sender();
-    options.viewport_hooks = Some(Arc::new(ChildDrops(drops.clone())));
+    #[cfg(target_os = "macos")]
+    let dialog_windows = Arc::new(DialogWindows::default());
+    options.viewport_hooks = Some(Arc::new(ChildWindows {
+        drops: drops.clone(),
+        #[cfg(target_os = "macos")]
+        dialogs: dialog_windows.clone(),
+    }));
     #[cfg(target_os = "macos")]
     let _apple_events = craft::platform::open::apple_events::install(sender);
     #[cfg(not(target_os = "macos"))]
@@ -942,6 +1002,8 @@ fn main() -> eframe::Result {
                 );
             noticed_in_window.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(target_os = "macos")]
+        let app = app.with_window_file_panels();
         Ok(Box::new(App {
             #[cfg(target_os = "macos")]
             native_menu: native_menu::install(&ctx, &app),
@@ -951,6 +1013,8 @@ fn main() -> eframe::Result {
             file_service,
             app,
             panels,
+            #[cfg(target_os = "macos")]
+            dialog_windows,
             drops,
             settings,
             spool,
@@ -1176,6 +1240,8 @@ mod smoke {
                     file_service,
                     app,
                     panels,
+                    #[cfg(target_os = "macos")]
+                    dialog_windows: Arc::new(DialogWindows::default()),
                     drops,
                     settings,
                     spool,
