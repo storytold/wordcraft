@@ -1381,11 +1381,16 @@ impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
     pub(crate) fn transitional_scope(&mut self) -> Result<TransitionalScope<'scope>, Withheld<'scope>> {
         let _entry = self.entry_scope()?;
         if !self.pkg.roots_ambiguous {
-            let mut notes = unsupported_owner_root_notes(self.pkg, self.acc.limits.events);
-            if let Some(last) = notes.pop() {
-                for note in notes {
-                    self.acc.note(note);
+            let mut pending: Option<String> = None;
+            let event_limit = self.acc.limits.events;
+            let pkg = self.pkg;
+            let acc = &mut *self.acc;
+            for_each_unsupported_owner_root_note(pkg, event_limit, |note| {
+                if let Some(prev) = pending.replace(note) {
+                    acc.note(prev);
                 }
+            });
+            if let Some(last) = pending {
                 return Err(self.withhold(CoverageReason::UnsupportedOwnerRoot(last)));
             }
         }
@@ -1906,11 +1911,11 @@ fn magic_matches(kind: &str, bytes: &[u8]) -> bool {
     }
 }
 
-/// Collect coverage notes for every established owner root that the Transitional scanner cannot interpret.
-fn unsupported_owner_root_notes(pkg: &SealedPackage, event_limit: usize) -> Vec<String> {
+/// Stream coverage notes for every established owner root that the Transitional scanner cannot interpret.
+fn for_each_unsupported_owner_root_note(pkg: &SealedPackage, event_limit: usize, mut emit: impl FnMut(String)) {
     observation_contract! {
         rules: "-";
-        collections: "lookup.entry_by_name*1,type.Vec*3";
+        collections: "lookup.entry_by_name*1,type.Vec*1";
         scope: "every independently established main/glossary owner root; Transitional namespace and expected root element";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1918,7 +1923,6 @@ fn unsupported_owner_root_notes(pkg: &SealedPackage, event_limit: usize) -> Vec<
     }
 
     use quick_xml::{events::Event, name::ResolveResult};
-    let mut notes = Vec::new();
     for owner in owner_scopes(pkg) {
         let (name, expected) = match &owner {
             OwnerContext::Main(name) => (name, "document"),
@@ -1939,7 +1943,7 @@ fn unsupported_owner_root_notes(pkg: &SealedPackage, event_limit: usize) -> Vec<
                     };
                     let local = element.local_name();
                     if unresolved {
-                        notes.push(format!(
+                        emit(format!(
                             "{} has a root in a namespace that is not resolved (an undeclared prefix or a declaration that cannot be expanded); its ownership is unknown and document checks were not run",
                             entry.name
                         ));
@@ -1947,7 +1951,7 @@ fn unsupported_owner_root_notes(pkg: &SealedPackage, event_limit: usize) -> Vec<
                         let actual = format!("{{{ns}}}{}", String::from_utf8_lossy(local.as_ref()));
                         let profile =
                             if ns == "http://purl.oclc.org/ooxml/wordprocessingml/main" { "the Strict OOXML profile is unsupported; " } else { "" };
-                        notes.push(format!("{profile}{} has root {actual}; document checks require {{{NS_W}}}{expected}", entry.name));
+                        emit(format!("{profile}{} has root {actual}; document checks require {{{NS_W}}}{expected}", entry.name));
                     }
                     break;
                 }
@@ -1957,7 +1961,6 @@ fn unsupported_owner_root_notes(pkg: &SealedPackage, event_limit: usize) -> Vec<
             buf.clear();
         }
     }
-    notes
 }
 
 impl<'a> CentralDirectory<'a> {
@@ -3563,6 +3566,51 @@ mod tests {
             fresh_report.coverage_notes,
             vec!["word/_rels/DOCUMENT.XML.RELS declarations could not be read; dependent absence checks were skipped"]
         );
+    }
+
+    #[test]
+    fn transitional_scope_streams_multiple_unsupported_owner_root_notes_in_order() {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/glossary/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml"/></Types>"#,
+        )
+        .unwrap();
+        w.start_file("_rels/.rels", opts).unwrap();
+        std::io::Write::write_all(
+            &mut w,
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        )
+        .unwrap();
+        w.start_file("word/document.xml", opts).unwrap();
+        std::io::Write::write_all(&mut w, br#"<other xmlns="urn:example:main"/>"#).unwrap();
+        w.start_file("word/glossary/document.xml", opts).unwrap();
+        std::io::Write::write_all(&mut w, br#"<other xmlns="urn:example:glossary"/>"#).unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+
+        let pkg = SealedPackage::open_and_seal(&bytes, &mut Acc::with_limits(Limits::default())).unwrap();
+
+        let mut acc = Acc::with_limits(Limits::default());
+        let withheld = pkg.with_context(&mut acc, |ctx| ctx.transitional_scope().is_err());
+        assert!(withheld, "unsupported owner roots must withhold transitional_scope");
+        let report = acc.finish();
+        assert_eq!(report.verdict, crate::Verdict::Incomplete);
+        assert_eq!(
+            report.coverage_notes,
+            vec![
+                format!("word/document.xml has root {{urn:example:main}}other; document checks require {{{NS_W}}}document"),
+                format!("word/glossary/document.xml has root {{urn:example:glossary}}other; document checks require {{{NS_W}}}glossaryDocument"),
+            ]
+        );
+
+        let mut capped_acc = Acc::with_limits(Limits { notes: 1, ..Limits::default() });
+        let capped_withheld = pkg.with_context(&mut capped_acc, |ctx| ctx.transitional_scope().is_err());
+        assert!(capped_withheld, "capped accumulator must still withhold transitional_scope");
+        let capped_report = capped_acc.finish();
+        assert_eq!(capped_report.verdict, crate::Verdict::Incomplete);
+        assert_eq!(capped_report.coverage_notes, vec!["coverage-note budget exhausted; additional explanations omitted"]);
     }
 
     #[test]
