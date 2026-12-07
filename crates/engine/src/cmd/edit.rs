@@ -319,14 +319,10 @@ fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
 fn paste(s: &mut Session, v: &Value) -> CmdResult {
     let pasted = super::paste::paste_content(s, v)?;
     // Several lines pasted in a table cell go one per cell down the column.
-    if let Some(mut cells) = super::paste::lines_as_cells(s, &pasted) {
-        // Plain text has no formatting of its own: it takes the destination's.
-        if matches!(pasted, super::paste::Pasted::Text(_)) {
-            super::paste::merge_formatting(s, &mut cells);
-        }
-        if super::paste_cells::paste_over_selection(s, &cells)? || super::paste_cells::overwrite_from_caret(s, &cells)? {
-            return sel_result(s);
-        }
+    if let Some(cells) = super::paste::lines_as_cells(s, &pasted)
+        && (super::paste_cells::paste_over_selection(s, &cells)? || super::paste_cells::overwrite_from_caret(s, &cells)?)
+    {
+        return sel_result(s);
     }
     if let super::paste::Pasted::Fragment(frag) = &pasted
         && super::paste_cells::paste_over_selection(s, frag)?

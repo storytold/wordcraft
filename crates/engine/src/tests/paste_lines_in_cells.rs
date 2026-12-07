@@ -79,3 +79,44 @@ fn lines_outside_a_table_stay_paragraphs() {
     assert_eq!(grid(&s).len(), 1);
     assert!(s.doc.body.len() > 2);
 }
+
+#[test]
+fn cr_lf_crlf_and_paragraph_separators_all_end_a_line() {
+    let mut s = dest(4, 1, 0, 0);
+    s.run("edit.paste", &json!({"text": "a\rb\nc\r\nd", "privateClipboard": false})).unwrap();
+    assert_eq!(grid(&s), vec![vec!["a"], vec!["b"], vec!["c"], vec!["d"]]);
+    let mut s = dest(2, 1, 0, 0);
+    s.run("edit.paste", &json!({"text": "x\u{2029}y", "privateClipboard": false})).unwrap();
+    assert_eq!(grid(&s), vec![vec!["x"], vec!["y"]]);
+}
+
+#[test]
+fn only_the_final_line_break_is_dropped_blank_lines_before_it_stay_rows() {
+    let mut s = dest(3, 1, 0, 0);
+    s.run("edit.paste", &json!({"text": "a\nb\n\n", "privateClipboard": false})).unwrap();
+    assert_eq!(grid(&s), vec![vec!["a"], vec!["b"], vec![""]]);
+}
+
+#[test]
+fn right_to_left_lines_make_right_to_left_paragraphs() {
+    let mut s = dest(2, 1, 0, 0);
+    s.run("edit.paste", &json!({"text": "שלום\nمرحبا", "privateClipboard": false})).unwrap();
+    let t = s.doc.body[0].as_table().unwrap();
+    for row in &t.rows {
+        let Block::Para(p) = &*row.cells[0].blocks[0] else { panic!("a paragraph") };
+        assert_eq!(p.props.bidi, Some(true));
+    }
+}
+
+#[test]
+fn an_empty_pasted_line_keeps_the_destination_formatting_for_typing() {
+    let mut s = dest(3, 1, 0, 0);
+    s.run("format.size", &json!({"size": 24})).unwrap();
+    let want = s.typing_props().size;
+    assert!(want.is_some());
+    s.run("edit.paste", &json!({"text": "a\n\nb", "privateClipboard": false})).unwrap();
+    let t = s.doc.body[0].as_table().unwrap();
+    let Block::Para(p) = &*t.rows[1].cells[0].blocks[0] else { panic!("a paragraph") };
+    assert!(p.text.is_empty());
+    assert_eq!(p.mark.size, want);
+}
