@@ -2,7 +2,8 @@
 //! [`BoxAccumulator`], which averages them into the smaller picture as they come.
 
 use craft_image_codecs::{
-    ChannelLayout, CodecError, DecodeOptions, Image, JpegBands, Limits, PngDecodeRows, SampleType, TiffBands, convert_samples, png_probe,
+    ChannelLayout, CodecError, DecodeOptions, Image, JpegBands, Limits, PngDecodeRows, SampleType, TiffBands, convert_samples, exif_orientation,
+    png_probe,
 };
 
 use super::{charge, source_limits, stored};
@@ -197,6 +198,11 @@ pub(super) fn png(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Res
     let found = png_probe::header_with_max_pixels(bytes, l.max_pixels).map_or(1, |(_, _, o)| o);
     let o = if opts.keep_orientation { 1 } else { found };
     let stored_target = stored(target, o);
+    // Without a banded route the reader would charge the whole image, and refuse one past the limit
+    // before it can say so.
+    if !png_streamable(bytes) {
+        return Ok(None);
+    }
     // The caller's limits, except that the whole image needn't fit: only a group of rows is held.
     let mut dec = PngDecodeRows::new_bounded_streaming(bytes, l)?;
     if !dec.streamable() {
@@ -229,6 +235,28 @@ pub(super) fn png(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Res
     let mut img = upright(img, o, opts)?;
     img.cicp = extras.cicp;
     Ok(Some(img))
+}
+
+/// Whether [`PngDecodeRows::streamable`] will hold for this PNG, read from its chunks before the
+/// image data: not interlaced, not an APNG (`acTL`), and no `eXIf` there that turns it.
+fn png_streamable(bytes: &[u8]) -> bool {
+    // IHDR's interlace method.
+    if bytes.get(28).is_some_and(|&m| m != 0) {
+        return false;
+    }
+    let mut p = 8usize;
+    while let Some(head) = bytes.get(p..p.saturating_add(8)) {
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let data = bytes.get(p + 8..p.saturating_add(8).saturating_add(len)).unwrap_or_default();
+        match &head[4..] {
+            b"IDAT" => return true,
+            b"acTL" => return false,
+            b"eXIf" if exif_orientation(data) != 1 => return false,
+            _ => {}
+        }
+        p = p.saturating_add(12).saturating_add(len);
+    }
+    true
 }
 
 /// What the `png` crate's reader keeps beside the group it hands over, for rows of at most `row`

@@ -89,8 +89,9 @@ const MAX_PIXELS_PER_BYTE: u64 = 2048;
 
 /// Refuses scan data craft-jpeg shouldn't be given, as image-codecs' JPEG decoder does (it sizes
 /// its buffers from the frame header before it reads a scan): no data after the first scan's
-/// header, or a scan cut before its end marker that is too short for a `w` × `h` frame.
-fn check_scan_data(bytes: &[u8], w: u32, h: u32) -> Result<(), CodecError> {
+/// header, or a scan cut before its end marker that is too short for a `w` × `h` frame; then
+/// whether the file ends before its end-of-image marker, which that decoder warns of.
+fn check_scan_data(bytes: &[u8], w: u32, h: u32) -> Result<bool, CodecError> {
     let bad = |m: &str| CodecError::Malformed { format: Format::Jpeg, message: m.into() };
     // The first scan's header follows the last segment the walk visits.
     let mut end = 2;
@@ -106,15 +107,17 @@ fn check_scan_data(bytes: &[u8], w: u32, h: u32) -> Result<(), CodecError> {
         }
         _ => &[],
     };
-    let complete = scan.ends_with(&[0xFF, 0xD9]);
-    let scan_bytes = (scan.len() - if complete { 2 } else { 0 }) as u64;
+    // In the scan data (coded bytes stuff every FF) an FF D9 is the end-of-image marker.
+    let eoi = scan.windows(2).position(|m| m == [0xFF, 0xD9]);
+    let complete = eoi.is_some();
+    let scan_bytes = eoi.unwrap_or(scan.len()) as u64;
     if scan_bytes == 0 {
         return Err(bad("the file has no scan data"));
     }
     if !complete && u64::from(w) * u64::from(h) / MAX_PIXELS_PER_BYTE > scan_bytes {
         return Err(bad("the truncated scan is too short for the frame it declares"));
     }
-    Ok(())
+    Ok(!complete)
 }
 
 fn craft_jpeg_error(e: craft_jpeg::Error) -> CodecError {
@@ -165,8 +168,9 @@ pub(super) fn reduced(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) ->
     let (tw, th) = stored(target, o);
     let fits = |s: u8| width.div_ceil(1 << s) >= tw && height.div_ceil(1 << s) >= th;
     let Some(shrink) = (1..=craft_jpeg::MAX_SHRINK).rev().find(|&s| fits(s)) else { return Ok(None) };
-    // Refused as the whole decoder refuses it: no scan data, or a cut scan too short for its frame.
-    check_scan_data(bytes, width, height)?;
+    // Refused as the whole decoder refuses it: no scan data, or a cut scan too short for its frame;
+    // and cut where it would say so.
+    let cut = check_scan_data(bytes, width, height)?;
     // craft-jpeg checks its limits as if it decoded the whole picture, and allocates every
     // block's coefficients as it reads the frame. What it holds is charged here against the
     // caller's limit before it is given the file.
@@ -186,7 +190,7 @@ pub(super) fn reduced(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) ->
     lim.max_alloc = source_limits(l).max_alloc;
 
     let d = craft_jpeg::decode_reduced(bytes, &lim, hd.adobe_transform, shrink).map_err(craft_jpeg_error)?;
-    let damaged = d.damaged;
+    let damaged = d.damaged || cut;
     let img = craft_image(d.width, d.height, d.components, d.samples, hd.adobe_marker)?;
     let layout = img.layout();
     let mut acc = BoxAccumulator::new((img.width(), img.height()), (tw, th), layout.without_alpha())?;

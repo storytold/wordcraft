@@ -160,6 +160,16 @@ fn a_picture_without_a_route_is_left_to_the_whole_decode() {
     }
 }
 
+/// An interlaced PNG larger than the limit allows whole has no route either: it isn't refused
+/// before the route is known.
+#[test]
+fn an_interlaced_png_past_the_limit_is_left_to_the_whole_decode() {
+    let bytes = encoded(&picture(40, 30, false), Format::Png, |o| o.png_interlaced = true);
+    let small = Limits { max_alloc: 2 << 10, ..Limits::default() };
+    let r = decode_reduced(&bytes, 20, 15, &opts(small));
+    assert!(matches!(r, Ok(None)), "{:?}", r.map(|r| r.map(|r| r.route)));
+}
+
 /// Cut and damaged files end in an error or a picture, never a panic.
 #[test]
 fn damaged_pictures_do_not_panic() {
@@ -217,6 +227,10 @@ fn a_cut_jpeg_is_refused_or_says_it_was_cut() {
     let sos = progressive.windows(2).position(|m| m == [0xFF, 0xDA]).unwrap();
     let header_end = sos + 2 + usize::from(u16::from_be_bytes([progressive[sos + 2], progressive[sos + 3]]));
     assert!(decode_reduced(&progressive[..header_end], 16, 8, &opts(Limits::default())).is_err());
+    // Every scan there but the end-of-image marker: cut, as the whole decoder says.
+    let no_eoi = progressive.strip_suffix(&[0xFF, 0xD9]).unwrap();
+    let r = decode_reduced(no_eoi, 16, 8, &opts(Limits::default())).unwrap().unwrap();
+    assert!(r.image.warnings.iter().any(|w| matches!(w, DecodeWarning::Truncated { .. })), "{:?}", r.image.warnings);
 
     let baseline = encoded(&picture(300, 200, false), Format::Jpeg, |_| {});
     let cut = &baseline[..baseline.len() * 7 / 10];
