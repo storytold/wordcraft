@@ -2336,12 +2336,6 @@ fn compare_ruby_redundant_whitespace_across_boundary_keeps_guide_untracked() {
             })
             .collect()
     };
-    let doc_after_review_cmd = |doc: &Document, cmd: &str| -> Document {
-        let mut s = Session::new(doc.clone());
-        s.run(cmd, &json!({})).unwrap();
-        assert_all_revision_indices_valid(&s.doc);
-        s.doc
-    };
     let para_two_rubies = |r1: InlineObject, mid: &str, r2: InlineObject, tail: &str| {
         let mut p = Paragraph::new();
         p.insert_object(0, r1, &CharProps::default()).unwrap();
@@ -2691,10 +2685,45 @@ fn compare_ruby_redundant_whitespace_across_boundary_keeps_guide_untracked() {
         assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), want_acc, "{tag}: Accept mismatch");
         assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), want_rej, "{tag}: Reject mismatch");
     }
+}
 
-    // 3. Control: a single separator moved across the Ruby boundary MUST still diff in both
-    //    directions on both edges so Accept and Reject both preserve the single space, and
-    //    dropping all whitespace across the boundary MUST also diff.
+/// #8049 / #8137 controls for Ruby-boundary whitespace: moving a single separator, dropping all
+/// boundary whitespace, enabling `whiteSpace: true`, and removing or adding the Ruby guide at the
+/// same boundary (nonempty and empty readings) must still register tracked changes.
+#[test]
+fn compare_ruby_redundant_whitespace_boundary_controls_and_guide_absent() {
+    let tracked_runs = |doc: &Document| -> Vec<(String, bool, bool)> {
+        let p = doc.body[0].as_para().unwrap();
+        p.run_ranges()
+            .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+            .map(|(rng, c)| (p.text[rng].to_string(), c.ins.is_some(), c.del.is_some()))
+            .collect()
+    };
+    let ruby_readings = |p: &Paragraph| -> Vec<String> {
+        p.objects
+            .iter()
+            .filter_map(|o| match o {
+                InlineObject::Ruby { ruby, .. } => Some(ruby.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let doc_after_review_cmd = |doc: &Document, cmd: &str| -> Document {
+        let mut s = Session::new(doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_all_revision_indices_valid(&s.doc);
+        s.doc
+    };
+    let para_two_rubies = |r1: InlineObject, r2: InlineObject| {
+        let mut p = Paragraph::new();
+        p.insert_object(0, r1, &CharProps::default()).unwrap();
+        let at = p.len();
+        p.insert_object(at, r2, &CharProps::default()).unwrap();
+        p
+    };
+
+    // 1. Moving a single separator across the Ruby boundary or dropping all boundary spaces MUST
+    //    still diff so Accept and Reject preserve exact endpoints.
     for (tag, orig_p, rev_p, want_objs, want_acc, want_rej) in [
         (
             "ruby-moved-trail-to-text",
@@ -2714,8 +2743,8 @@ fn compare_ruby_redundant_whitespace_across_boundary_keeps_guide_untracked() {
         ),
         (
             "ruby-moved-adjacent",
-            para_two_rubies(ruby_with_text("A ", "r1", false), "", ruby_with_text("B", "r2", false), ""),
-            para_two_rubies(ruby_with_text("A", "r1", false), "", ruby_with_text(" B", "r2", false), ""),
+            para_two_rubies(ruby_with_text("A ", "r1", false), ruby_with_text("B", "r2", false)),
+            para_two_rubies(ruby_with_text("A", "r1", false), ruby_with_text(" B", "r2", false)),
             4usize,
             "A B",
             "A B",
@@ -2736,7 +2765,7 @@ fn compare_ruby_redundant_whitespace_across_boundary_keeps_guide_untracked() {
         assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), want_rej, "{tag}: Reject mismatch");
     }
 
-    // 4. Control under whiteSpace=true: redundant space across Ruby boundary (both base-owned and
+    // 2. Control under whiteSpace=true: redundant space across Ruby boundary (both base-owned and
     //    text-owned) is still tracked.
     for (tag, orig_p, rev_p, want_objs, want_acc, want_rej) in [
         (
@@ -2762,7 +2791,7 @@ fn compare_ruby_redundant_whitespace_across_boundary_keeps_guide_untracked() {
         assert_eq!(plain_text_after_review_cmd(&doc_ws_true, "review.rejectAll"), want_rej, "{tag}: Reject mismatch");
     }
 
-    // 5. Guide-absent controls at the same boundary (solo and mixed edit, word and character,
+    // 3. Guide-absent controls at the same boundary (solo and mixed edit, word and character,
     //    nonempty and empty readings): removing or adding a Ruby guide must still register tracked
     //    changes and restore the exact guide/plain endpoints under Accept/Reject.
     for (tag, orig_p, rev_p, level, want_acc_readings, want_acc_text, want_rej_readings, want_rej_text) in [
