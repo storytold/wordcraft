@@ -2694,12 +2694,24 @@ fn flatten_region(out: &mut Vec<Op>, region: &[(Op, usize, Kind)]) {
     out.extend(std::iter::repeat_n(Op::Ins, inss));
 }
 
+/// A source-byte piece of a [`Tok::Text`] token whose displayed text differs from the raw slice
+/// (because an inline object with plain text or a broken marker expanded into the token).
+struct TokSpan {
+    /// Byte range within the token's displayed `text`.
+    text: std::ops::Range<usize>,
+    /// Byte range within the source paragraph's `text`.
+    src: std::ops::Range<usize>,
+    /// `true` when this slice came from an expanded `OBJ` marker (all characters map to the run
+    /// covering `src.start`); `false` for a literal `p.text[src]` slice.
+    is_marker: bool,
+}
+
 /// A token of a changed paragraph: a word (or character), or an inline object without text
 /// of its own (a text box anchor, a picture, a bookmark…), which is compared and kept whole.
 /// Each token also carries the byte range it came from in its source paragraph, so the output
 /// segment can take the formatting of the run it came from instead of the paragraph's first run.
 enum Tok<'a> {
-    Text(String, std::ops::Range<usize>),
+    Text { text: String, range: std::ops::Range<usize>, spans: Vec<TokSpan> },
     Obj(&'a InlineObject, std::ops::Range<usize>),
 }
 
@@ -2760,54 +2772,100 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
 /// formatting. An object's flattened text (or a broken marker's placeholder) maps to the marker's
 /// own range, which is the nearest formatting the object has.
 fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
-    fn push(v: &mut Vec<Tok<'_>>, cur: &mut String, start: usize, end: usize, c: char, characters: bool) {
-        cur.push(c);
-        if characters || c == ' ' {
-            v.push(Tok::Text(std::mem::take(cur), start..end));
+    struct Cur {
+        text: String,
+        start: usize,
+        spans: Vec<TokSpan>,
+        expanded: bool,
+    }
+    impl Cur {
+        fn push_literal(&mut self, c: char, src_start: usize, src_end: usize) {
+            if self.text.is_empty() {
+                self.start = src_start;
+            }
+            let t_start = self.text.len();
+            self.text.push(c);
+            let t_end = self.text.len();
+            if self.expanded {
+                if let Some(last) = self.spans.last_mut()
+                    && !last.is_marker
+                    && last.src.end == src_start
+                {
+                    last.text.end = t_end;
+                    last.src.end = src_end;
+                } else {
+                    self.spans.push(TokSpan { text: t_start..t_end, src: src_start..src_end, is_marker: false });
+                }
+            }
+        }
+        fn push_marker(&mut self, c: char, marker: &std::ops::Range<usize>) {
+            if self.text.is_empty() {
+                self.start = marker.start;
+            }
+            if !self.expanded {
+                self.expanded = true;
+                if !self.text.is_empty() {
+                    self.spans.push(TokSpan { text: 0..self.text.len(), src: self.start..marker.start, is_marker: false });
+                }
+            }
+            let t_start = self.text.len();
+            self.text.push(c);
+            let t_end = self.text.len();
+            if let Some(last) = self.spans.last_mut()
+                && last.is_marker
+                && last.src == *marker
+            {
+                last.text.end = t_end;
+            } else {
+                self.spans.push(TokSpan { text: t_start..t_end, src: marker.clone(), is_marker: true });
+            }
+        }
+        fn flush<'a>(&mut self, end: usize, v: &mut Vec<Tok<'a>>) {
+            if !self.text.is_empty() {
+                v.push(Tok::Text { text: std::mem::take(&mut self.text), range: self.start..end, spans: std::mem::take(&mut self.spans) });
+                self.expanded = false;
+            }
         }
     }
+
     let mut v = Vec::new();
-    let mut cur = String::new();
-    let mut cur_start = 0usize;
+    let mut cur = Cur { text: String::new(), start: 0, spans: Vec::new(), expanded: false };
     let mut objects = p.objects.iter();
     for (i, c) in p.text.char_indices() {
         let marker = i..i + OBJ.len_utf8();
         if c != OBJ {
-            if cur.is_empty() {
-                cur_start = i;
+            let end = i + c.len_utf8();
+            cur.push_literal(c, i, end);
+            if characters || c == ' ' {
+                cur.flush(end, &mut v);
             }
-            push(&mut v, &mut cur, cur_start, i + c.len_utf8(), c, characters);
             continue;
         }
         match objects.next() {
             Some(o) if o.plain_text().is_empty() => {
-                if !cur.is_empty() {
-                    v.push(Tok::Text(std::mem::take(&mut cur), cur_start..i));
-                }
+                cur.flush(i, &mut v);
                 v.push(Tok::Obj(o, marker));
             }
             Some(o) => {
                 for c in o.plain_text().chars() {
-                    if cur.is_empty() {
-                        cur_start = i;
+                    cur.push_marker(c, &marker);
+                    if characters || c == ' ' {
+                        cur.flush(marker.end, &mut v);
                     }
-                    push(&mut v, &mut cur, cur_start, marker.end, c, characters);
                 }
             }
             None => {
                 // A marker without its object (a broken paragraph): kept as a visible
                 // placeholder, so the loss shows in the result instead of vanishing.
                 log::warn!("compare: an object marker without its object");
-                if cur.is_empty() {
-                    cur_start = i;
+                cur.push_marker(char::REPLACEMENT_CHARACTER, &marker);
+                if characters {
+                    cur.flush(marker.end, &mut v);
                 }
-                push(&mut v, &mut cur, cur_start, marker.end, char::REPLACEMENT_CHARACTER, characters);
             }
         }
     }
-    if !cur.is_empty() {
-        v.push(Tok::Text(cur, cur_start..p.text.len()));
-    }
+    cur.flush(p.text.len(), &mut v);
     v
 }
 
@@ -2820,18 +2878,24 @@ struct SideProps<'a> {
     ranges: Vec<(std::ops::Range<usize>, &'a CharProps)>,
     mark: &'a CharProps,
     cursor: usize,
-    /// When `Some(del)` (under `review.combine` for the revised side), keep pending deletion marks
-    /// remapped onto `Some(del)` instead of clearing them.
-    preserve_del: Option<u32>,
 }
 
 impl<'a> SideProps<'a> {
-    fn new(p: &'a Paragraph, preserve_del: Option<u32>) -> Self {
-        SideProps { ranges: p.run_ranges().collect(), mark: &p.mark, cursor: 0, preserve_del }
+    fn new(p: &'a Paragraph) -> Self {
+        SideProps { ranges: p.run_ranges().collect(), mark: &p.mark, cursor: 0 }
     }
 
     /// The props of the run holding byte `off`: that run's props, or the paragraph mark when
     /// `off` is past the last run — the same answer `Paragraph::props_of_char` gives.
+    fn run_props_at(&self, off: usize) -> &'a CharProps {
+        let idx = self.ranges.partition_point(|(r, _)| r.start <= off);
+        match idx.checked_sub(1).and_then(|i| self.ranges.get(i)) {
+            Some((range, props)) if range.contains(&off) => props,
+            _ => self.mark,
+        }
+    }
+
+    /// The props of the run holding byte `off`, using the forward cursor for amortised O(1) lookup.
     fn run_props(&mut self, off: usize) -> &'a CharProps {
         while self.cursor < self.ranges.len() && self.ranges[self.cursor].0.end <= off {
             self.cursor += 1;
@@ -2841,28 +2905,25 @@ impl<'a> SideProps<'a> {
         {
             return props;
         }
-        let idx = self.ranges.partition_point(|(r, _)| r.start <= off);
-        match idx.checked_sub(1).and_then(|i| self.ranges.get(i)) {
-            Some((range, props)) if range.contains(&off) => props,
-            _ => self.mark,
-        }
+        self.run_props_at(off)
     }
 
     /// The formatting of the source run a token came from: the run holding the token's first
     /// byte, with foreign revision metadata stripped. `ins`, `del` and `fmt_change` are indices
     /// into the *source* document's own revision table, and the rebuilt paragraph lives in the
     /// result document, whose table is a different one, so a source index is never carried across;
-    /// when `preserve_del` is `Some(del)` (revised side under `review.combine`), any pending
-    /// deletion is remapped onto `Some(del)` instead of cleared. `word_diff` stamps the compare's
-    /// own `ins`/`del` on the segments it marks. The hyperlink is kept, because Reject restores it
+    /// under `review.combine`, [`put_revised`] remaps per-span pending deletions onto the result's
+    /// deletion index directly from the source runs so expanded-object tokens never inherit a
+    /// neighbouring deleted prefix's first-byte mark. `word_diff` stamps the compare's own
+    /// `ins`/`del` on the segments it marks. The hyperlink is kept, because Reject restores it
     /// on a deleted run (at token granularity: the link is taken from the token's first byte, so a
     /// token that starts unlinked can lose a mid-token link).
     fn props_of(&mut self, t: &Tok<'_>) -> CharProps {
         let off = match t {
-            Tok::Text(_, range) | Tok::Obj(_, range) => range.start,
+            Tok::Text { range, .. } | Tok::Obj(_, range) => range.start,
         };
         let c = self.run_props(off);
-        CharProps { ins: None, del: c.del.and(self.preserve_del), fmt_change: None, ..c.clone() }
+        CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
     }
 }
 
@@ -2879,8 +2940,8 @@ fn output_props(side: &mut SideProps<'_>, t: Option<&Tok<'_>>, fallback: &CharPr
 fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
     let at = p.len();
     match t {
-        Some(Tok::Text(t, _)) => {
-            let _ = p.insert_text(at, t, props);
+        Some(Tok::Text { text, .. }) => {
+            let _ = p.insert_text(at, text, props);
         }
         Some(Tok::Obj(o, _)) => {
             let _ = p.insert_object(at, (*o).clone(), props);
@@ -2889,39 +2950,70 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
     }
 }
 
-/// Add a revised token at the end of `p` with `props`, preserving sub-token pending deletion
-/// boundaries when `preserve_del` is `Some(del)` (for example a deleted word followed by a live
-/// trailing space in the same word token).
-fn put_revised(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, t: Option<&Tok<'_>>, props: &CharProps, preserve_del: Option<u32>) {
-    if let (Some(del), Some(Tok::Text(text, range))) = (preserve_del, t)
-        && b.text.get(range.clone()) == Some(text.as_str())
-    {
-        let idx = b_props.ranges.partition_point(|(r, _)| r.end <= range.start);
-        let mut cursor = range.start;
-        for (r, c) in b_props.ranges.get(idx..).unwrap_or_default() {
-            if r.start >= range.end {
-                break;
-            }
-            let seg_start = cursor.max(r.start);
-            let seg_end = range.end.min(r.end);
-            if seg_start < seg_end
-                && let Some(slice) = b.text.get(seg_start..seg_end)
-            {
-                let seg_props = CharProps { del: c.del.map(|_| del), ..props.clone() };
-                let at = p.len();
-                let _ = p.insert_text(at, slice, &seg_props);
-                cursor = seg_end;
-            }
+/// Emit a literal slice `range` of `b.text` at the end of `p`, splitting across `b`'s run
+/// boundaries so each sub-segment keeps its own pending deletion mark.
+fn put_literal_slice(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, range: std::ops::Range<usize>, props: &CharProps, del: u32) {
+    let idx = b_props.ranges.partition_point(|(r, _)| r.end <= range.start);
+    let mut cursor = range.start;
+    for (r, c) in b_props.ranges.get(idx..).unwrap_or_default() {
+        if r.start >= range.end {
+            break;
         }
-        if cursor < range.end
-            && let Some(slice) = b.text.get(cursor..range.end)
+        let seg_start = cursor.max(r.start);
+        let seg_end = range.end.min(r.end);
+        if seg_start < seg_end
+            && let Some(slice) = b.text.get(seg_start..seg_end)
         {
+            let seg_props = CharProps { del: c.del.map(|_| del), ..props.clone() };
             let at = p.len();
-            let _ = p.insert_text(at, slice, props);
+            let _ = p.insert_text(at, slice, &seg_props);
+            cursor = seg_end;
         }
-        return;
     }
-    put(p, t, props);
+    if cursor < range.end
+        && let Some(slice) = b.text.get(cursor..range.end)
+    {
+        let seg_props = CharProps { del: b_props.mark.del.map(|_| del), ..props.clone() };
+        let at = p.len();
+        let _ = p.insert_text(at, slice, &seg_props);
+    }
+}
+
+/// Add a revised token at the end of `p` with `props`, preserving per-run pending deletion
+/// boundaries when `preserve_del` is `Some(del)` (both for sub-token literal runs such as a
+/// deleted word followed by a live space, and for tokens containing expanded inline objects such
+/// as fields or positional tabs).
+fn put_revised(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, t: Option<&Tok<'_>>, props: &CharProps, preserve_del: Option<u32>) {
+    let Some(del) = preserve_del else {
+        put(p, t, props);
+        return;
+    };
+    match t {
+        Some(Tok::Text { text, range, spans }) if spans.is_empty() && b.text.get(range.clone()) == Some(text.as_str()) => {
+            put_literal_slice(p, b, b_props, range.clone(), props, del);
+        }
+        Some(Tok::Text { text, spans, .. }) if !spans.is_empty() => {
+            for span in spans {
+                if span.is_marker {
+                    let c = b_props.run_props_at(span.src.start);
+                    let seg_props = CharProps { del: c.del.map(|_| del), ..props.clone() };
+                    if let Some(slice) = text.get(span.text.clone()) {
+                        let at = p.len();
+                        let _ = p.insert_text(at, slice, &seg_props);
+                    }
+                } else {
+                    put_literal_slice(p, b, b_props, span.src.clone(), props, del);
+                }
+            }
+        }
+        Some(Tok::Obj(o, range)) => {
+            let c = b_props.run_props_at(range.start);
+            let seg_props = CharProps { del: c.del.map(|_| del), ..props.clone() };
+            let at = p.len();
+            let _ = p.insert_object(at, (*o).clone(), &seg_props);
+        }
+        _ => put(p, t, props),
+    }
 }
 
 /// Returns `true` if paragraph `p` contains more characters than `limit`.
@@ -2954,10 +3046,10 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let plain_revised = ctx.plain_revised;
     let revised_preserve_del = (!plain_revised).then_some(ctx.preserve_del).flatten();
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
-    let (mut a_props, mut b_props) = (SideProps::new(a, None), SideProps::new(b, revised_preserve_del));
+    let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
     let (ka, kb): (Vec<_>, Vec<_>) = {
         let key = |t: &Tok<'_>| match t {
-            Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
+            Tok::Text { text, .. } => Key::Text(ctx.opts.key(text)),
             Tok::Obj(o, _) => obj_key(&doc.parts, o),
         };
         (ta.iter().map(&key).collect(), tb.iter().map(&key).collect())
@@ -2987,11 +3079,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     };
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
-    let fallback_b = b
-        .runs
-        .first()
-        .map(|r| CharProps { ins: None, del: r.props.del.and(revised_preserve_del), fmt_change: None, ..r.props.clone() })
-        .unwrap_or_default();
+    let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let (mut i, mut j) = (0, 0);
     for op in ops {
         match op {

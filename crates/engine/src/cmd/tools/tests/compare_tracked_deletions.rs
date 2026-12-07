@@ -366,6 +366,92 @@ fn combine_preserves_revised_pending_deletions_through_word_diff() {
 }
 
 #[test]
+fn combine_word_diff_does_not_overmark_expanded_objects_after_deleted_prefix() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    use wordcraft_doc::props::TabLeader;
+
+    // 1. Locked QUOTE field ("draft") immediately after tracked-deleted "pre".
+    let orig_field = Document::from_text("The predraft audit.");
+    let mut rev_field = Session::new(Document::from_text("The pre audit."));
+    rev_field.author = "Prior Author".into();
+    rev_field
+        .doc
+        .para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .insert_object(
+            7,
+            InlineObject::Field { instr: "QUOTE draft".into(), result: "draft".into(), locked: true, dirty: false, code: false, form: String::new() },
+            &wordcraft_doc::CharProps::default(),
+        )
+        .unwrap();
+    rev_field.run("review.trackChanges", &json!({"value": true})).unwrap();
+    rev_field.run("select.text", &json!({"text": "pre"})).unwrap();
+    rev_field.run("text.delete", &json!({})).unwrap();
+
+    let (combined_field, _) = combine_docs(&orig_field, &rev_field.doc, "combine-rev-word-diff-field");
+    assert_all_revision_indices_valid(&combined_field.doc);
+    let fp = combined_field.doc.body[0].as_para().unwrap();
+    let pre_off = fp.text.find("predraft ").unwrap();
+    assert!(fp.props_of_char(pre_off).del.is_some(), "deleted prefix must stay deleted");
+    assert!(fp.props_of_char(pre_off + "pre".len()).del.is_none(), "live field result must not inherit prefix deletion");
+    assert!(fp.props_of_char(pre_off + "predraft".len()).del.is_none(), "live trailing space must not inherit prefix deletion");
+    assert_eq!(accept_all_text(&combined_field.doc, StoryRef::Body), "The draft audit.");
+    assert_eq!(reject_all_text(&combined_field.doc, StoryRef::Body), "The predraft audit.");
+
+    // 2. Positional tab immediately after tracked-deleted "pre".
+    let orig_tab = Document::from_text("The pre\t audit.");
+    let mut rev_tab = Session::new(Document::from_text("The pre audit."));
+    rev_tab.author = "Prior Author".into();
+    rev_tab
+        .doc
+        .para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .insert_object(
+            7,
+            InlineObject::PositionalTab { align: PTabAlign::Left, relative_to: PTabBase::Margin, leader: TabLeader::None },
+            &wordcraft_doc::CharProps::default(),
+        )
+        .unwrap();
+    rev_tab.run("review.trackChanges", &json!({"value": true})).unwrap();
+    rev_tab.run("select.text", &json!({"text": "pre"})).unwrap();
+    rev_tab.run("text.delete", &json!({})).unwrap();
+
+    let (combined_tab, _) = combine_docs(&orig_tab, &rev_tab.doc, "combine-rev-word-diff-ptab");
+    assert_all_revision_indices_valid(&combined_tab.doc);
+    let tp = combined_tab.doc.body[0].as_para().unwrap();
+    let tab_pre = tp.text.find("pre\t ").unwrap();
+    assert!(tp.props_of_char(tab_pre).del.is_some(), "deleted prefix before positional tab must stay deleted");
+    assert!(tp.props_of_char(tab_pre + "pre".len()).del.is_none(), "live positional tab must not inherit prefix deletion");
+    assert!(tp.props_of_char(tab_pre + "pre\t".len()).del.is_none(), "live trailing space after positional tab must not inherit prefix deletion");
+    assert_eq!(accept_all_text(&combined_tab.doc, StoryRef::Body), "The \t audit.");
+    assert_eq!(reject_all_text(&combined_tab.doc, StoryRef::Body), "The pre\t audit.");
+
+    // 3. Reverse boundary: live "pre" followed by deleted locked QUOTE field ("draft") and live space.
+    let mut rev_del_field = Document::from_text("The pre audit.");
+    rev_del_field.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let del_props = wordcraft_doc::CharProps { del: Some(0), ..Default::default() };
+    rev_del_field
+        .para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .insert_object(
+            7,
+            InlineObject::Field { instr: "QUOTE draft".into(), result: "draft".into(), locked: true, dirty: false, code: false, form: String::new() },
+            &del_props,
+        )
+        .unwrap();
+
+    let (combined_del_field, _) = combine_docs(&orig_field, &rev_del_field, "combine-rev-word-diff-del-field");
+    assert_all_revision_indices_valid(&combined_del_field.doc);
+    let dfp = combined_del_field.doc.body[0].as_para().unwrap();
+    let df_pre = dfp.text.find("predraft ").unwrap();
+    assert!(dfp.props_of_char(df_pre).del.is_none(), "live prefix before deleted field must stay live");
+    assert!(dfp.props_of_char(df_pre + "pre".len()).del.is_some(), "deleted field result must stay deleted");
+    assert!(dfp.props_of_char(df_pre + "predraft".len()).del.is_none(), "live trailing space after deleted field must stay live");
+    assert_eq!(accept_all_text(&combined_del_field.doc, StoryRef::Body), "The pre audit.");
+    assert_eq!(reject_all_text(&combined_del_field.doc, StoryRef::Body), "The predraft audit.");
+}
+
+#[test]
 fn compare_handles_preexisting_tracked_deletions_in_both_inputs_and_mixed_same_paragraph() {
     // Different pre-existing deletions on each side, identical accept-resolved text.
     let base = doc_with_deleted_text("The draft audit timetable was agreed.", "draft ");
