@@ -2,28 +2,34 @@
 //! turned by their EXIF orientation): decoded at 1/2, 1/4 or 1/8 from their coefficients with
 //! [`craft_jpeg::decode_reduced`], then averaged to the exact size.
 //!
-//! The header reading and the sample fix-up repeat what image-codecs' own JPEG decoder does in
-//! private (`scan_metadata`, `decode_craft_jpeg`); in craft-libs this file uses those instead.
+//! The header is read here rather than with the JPEG codec's `scan_metadata`, because charging
+//! the decode needs each component's sampling factors and whether the frame is progressive.
+//!
+//! [`check_scan_data`], [`craft_image`] and [`craft_jpeg_error`] stand in for image-codecs' own,
+//! which are private at the craft-libs rev WordCraft builds with; the craft-libs copy of this
+//! file uses those.
 
 use craft_image_codecs::jpeg_probe::{JpegVisit, strict_exif_orientation, walk_jpeg_segments};
-use craft_image_codecs::{ChannelLayout, CodecError, DecodeOptions, Format, Image, SampleType};
+use craft_image_codecs::{ChannelLayout, CodecError, DecodeOptions, DecodeWarning, Format, Image, SampleType};
 
-use super::bands::{BoxAccumulator, to_rgba8, upright};
+use super::bands::{BoxAccumulator, conversion_bytes, profile, to_rgba8, turn_bytes, upright};
 use super::{charge, source_limits, stored};
+
+/// Width, height and each component's sampling factors (horizontal, vertical).
+type Frame = (u32, u32, Vec<(u32, u32)>);
 
 /// What the marker segments before the first scan say.
 #[derive(Default)]
-struct Header {
-    /// Width, height and each component's sampling factors (horizontal, vertical).
-    frame: Option<(u32, u32, Vec<(u32, u32)>)>,
+struct Header<'a> {
+    frame: Option<Frame>,
     progressive: bool,
     adobe_marker: bool,
     adobe_transform: Option<u8>,
-    /// `ICC_PROFILE` chunks by their sequence number.
-    icc: Vec<(u8, u8, Vec<u8>)>,
+    /// `ICC_PROFILE` chunks by their sequence number, borrowed from the file until they are joined.
+    icc: Vec<(u8, u8, &'a [u8])>,
 }
 
-fn header(bytes: &[u8]) -> Header {
+fn header(bytes: &[u8]) -> Header<'_> {
     let mut hd = Header::default();
     let _ = walk_jpeg_segments(bytes, |marker, _, seg| {
         match marker {
@@ -41,7 +47,7 @@ fn header(bytes: &[u8]) -> Header {
                 hd.adobe_transform = seg.get(11).copied();
             }
             0xE2 if seg.starts_with(b"ICC_PROFILE\0") && seg.len() >= 14 => {
-                hd.icc.push((seg[12], seg[13], seg[14..].to_vec()));
+                hd.icc.push((seg[12], seg[13], &seg[14..]));
             }
             _ => {}
         }
@@ -51,11 +57,11 @@ fn header(bytes: &[u8]) -> Header {
 }
 
 /// The ICC profile its chunks make, when every chunk is there once.
-fn icc(mut chunks: Vec<(u8, u8, Vec<u8>)>) -> Option<Vec<u8>> {
+fn icc(mut chunks: Vec<(u8, u8, &[u8])>) -> Option<Vec<u8>> {
     chunks.sort_by_key(|c| c.0);
     let count = chunks.first()?.1;
     let complete = chunks.len() == usize::from(count) && chunks.iter().enumerate().all(|(i, c)| usize::from(c.0) == i + 1 && c.1 == count);
-    complete.then(|| chunks.into_iter().flat_map(|c| c.2).collect())
+    complete.then(|| chunks.iter().flat_map(|c| c.2).copied().collect())
 }
 
 /// Bytes of coefficients the decoder holds: 64 four-byte values for every block of every component.
@@ -67,11 +73,71 @@ fn coefficient_bytes(width: u32, height: u32, sampling: &[(u32, u32)]) -> u64 {
     sampling.iter().map(|&(h, v)| mcux * u64::from(h) * mcuy * u64::from(v) * 256).sum()
 }
 
-fn jpeg_error(e: craft_jpeg::Error) -> CodecError {
+/// Most pixels one byte of a cut scan may account for, as image-codecs' JPEG decoder counts them.
+const MAX_PIXELS_PER_BYTE: u64 = 2048;
+
+/// Refuses scan data craft-jpeg shouldn't be given, as image-codecs' JPEG decoder does (it sizes
+/// its buffers from the frame header before it reads a scan): no data after the first scan's
+/// header, or a scan cut before its end marker that is too short for a `w` × `h` frame.
+fn check_scan_data(bytes: &[u8], w: u32, h: u32) -> Result<(), CodecError> {
+    let bad = |m: &str| CodecError::Malformed { format: Format::Jpeg, message: m.into() };
+    // The first scan's header follows the last segment the walk visits.
+    let mut end = 2;
+    let _ = walk_jpeg_segments(bytes, |_, span, _| {
+        end = span.end;
+        Ok(JpegVisit::Continue)
+    });
+    let rest = bytes.get(end..).unwrap_or_default();
+    let scan = match rest.iter().position(|&b| b != 0xFF) {
+        Some(i) if rest[i] == 0xDA => {
+            let len = rest.get(i + 1..i + 3).map_or(0, |l| usize::from(u16::from_be_bytes([l[0], l[1]])));
+            rest.get(i + 1 + len..).unwrap_or_default()
+        }
+        _ => &[],
+    };
+    let complete = scan.ends_with(&[0xFF, 0xD9]);
+    let scan_bytes = (scan.len() - if complete { 2 } else { 0 }) as u64;
+    if scan_bytes == 0 {
+        return Err(bad("the file has no scan data"));
+    }
+    if !complete && u64::from(w) * u64::from(h) / MAX_PIXELS_PER_BYTE > scan_bytes {
+        return Err(bad("the truncated scan is too short for the frame it declares"));
+    }
+    Ok(())
+}
+
+fn craft_jpeg_error(e: craft_jpeg::Error) -> CodecError {
     match e {
         craft_jpeg::Error::Unsupported(reason) => CodecError::Unsupported { format: Format::Jpeg, reason },
         craft_jpeg::Error::LimitExceeded(m) => CodecError::LimitExceeded(m),
         e => CodecError::Malformed { format: Format::Jpeg, message: e.to_string() },
+    }
+}
+
+/// craft-jpeg's samples as an [`Image`]: grey, RGB or CMYK by `components`.
+fn craft_image(width: u32, height: u32, components: u8, samples: craft_jpeg::Samples, adobe_marker: bool) -> Result<Image, CodecError> {
+    let layout = match components {
+        1 => ChannelLayout::Gray,
+        3 => ChannelLayout::Rgb,
+        4 => ChannelLayout::Cmyk,
+        n => return Err(CodecError::Unsupported { format: Format::Jpeg, reason: format!("{n} components") }),
+    };
+    // craft-jpeg undoes Adobe's CMYK inversion whether or not the file has an Adobe marker; one
+    // without holds its ink amounts directly (as image-codecs reads it).
+    let invert = !adobe_marker && layout == ChannelLayout::Cmyk;
+    match samples {
+        craft_jpeg::Samples::U8(mut px) => {
+            if invert {
+                px.iter_mut().for_each(|v| *v = 255 - *v);
+            }
+            Image::from_raw(width, height, layout, SampleType::U8, px)
+        }
+        craft_jpeg::Samples::U16(mut px) => {
+            if invert {
+                px.iter_mut().for_each(|v| *v = 65535 - *v);
+            }
+            Image::from_u16(width, height, layout, &px)
+        }
     }
 }
 
@@ -88,44 +154,30 @@ pub(super) fn reduced(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) ->
     let (tw, th) = stored(target, o);
     let fits = |s: u8| width.div_ceil(1 << s) >= tw && height.div_ceil(1 << s) >= th;
     let Some(shrink) = (1..=craft_jpeg::MAX_SHRINK).rev().find(|&s| fits(s)) else { return Ok(None) };
+    // Refused as the whole decoder refuses it: no scan data, or a cut scan too short for its frame.
+    check_scan_data(bytes, width, height)?;
     // craft-jpeg checks its limits as if it decoded the whole picture; what it holds is the
     // coefficients and the reduced planes, which are charged here against the caller's limit.
     let mut lim = craft_jpeg::Limits::default();
     lim.max_pixels = l.max_pixels;
     lim.max_alloc = source_limits(l).max_alloc;
-    let (rw, rh, estimate) = craft_jpeg::reduced_estimate(bytes, &lim, shrink).map_err(jpeg_error)?;
+    let (rw, rh, estimate) = craft_jpeg::reduced_estimate(bytes, &lim, shrink).map_err(craft_jpeg_error)?;
     let coefficients = if hd.progressive { 0 } else { coefficient_bytes(width, height, &sampling) };
-    let converted = u64::from(rw) * u64::from(rh) * 4;
-    let held = BoxAccumulator::bytes((rw, rh), (tw, th)).unwrap_or(u64::MAX);
+    let layout = if sampling.len() == 4 { ChannelLayout::Cmyk } else { ChannelLayout::Rgb };
+    let converted = conversion_bytes(u64::from(rw) * u64::from(rh), layout, SampleType::U8);
+    let held = BoxAccumulator::bytes((rw, rh), (tw, th)).unwrap_or(u64::MAX).saturating_add(turn_bytes((tw, th), o));
     charge((estimate as u64).saturating_add(coefficients).saturating_add(converted).saturating_add(held), l, "reducing the JPEG")?;
 
-    let d = craft_jpeg::decode_reduced(bytes, &lim, hd.adobe_transform, shrink).map_err(jpeg_error)?;
-    let layout = match d.components {
-        1 => ChannelLayout::Gray,
-        3 => ChannelLayout::Rgb,
-        4 => ChannelLayout::Cmyk,
-        n => return Err(CodecError::Unsupported { format: Format::Jpeg, reason: format!("{n} components") }),
-    };
-    // craft-jpeg undoes Adobe's CMYK inversion whether or not the file has an Adobe marker; one
-    // without holds its ink amounts directly (as image-codecs reads it).
-    let invert = !hd.adobe_marker && layout == ChannelLayout::Cmyk;
-    let img = match d.samples {
-        craft_jpeg::Samples::U8(mut px) => {
-            if invert {
-                px.iter_mut().for_each(|v| *v = 255 - *v);
-            }
-            Image::from_raw(d.width, d.height, layout, SampleType::U8, px)?
-        }
-        craft_jpeg::Samples::U16(mut px) => {
-            if invert {
-                px.iter_mut().for_each(|v| *v = 65535 - *v);
-            }
-            Image::from_u16(d.width, d.height, layout, &px)?
-        }
-    };
-    let mut acc = BoxAccumulator::new((img.width(), img.height()), (tw, th), img.layout().without_alpha())?;
-    acc.add(0, &to_rgba8(img.data(), img.width(), img.height(), (img.layout(), img.sample_type()))?)?;
+    let d = craft_jpeg::decode_reduced(bytes, &lim, hd.adobe_transform, shrink).map_err(craft_jpeg_error)?;
+    let damaged = d.damaged;
+    let img = craft_image(d.width, d.height, d.components, d.samples, hd.adobe_marker)?;
+    let layout = img.layout();
+    let mut acc = BoxAccumulator::new((img.width(), img.height()), (tw, th), layout.without_alpha())?;
+    acc.add(0, &to_rgba8(img.data(), img.width(), img.height(), (layout, img.sample_type()))?)?;
     drop(img);
-    let out = acc.finish()?.with_icc(icc(hd.icc));
+    let mut out = acc.finish()?.with_icc(profile(layout, icc(hd.icc)));
+    if damaged {
+        out.warnings.push(DecodeWarning::Truncated { format: Format::Jpeg });
+    }
     upright(out, o, opts).map(|img| Some((img, shrink)))
 }

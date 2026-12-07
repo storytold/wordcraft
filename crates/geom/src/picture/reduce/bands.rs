@@ -1,10 +1,8 @@
 //! The banded routes: each format's own banded decoder hands rows, in order, to a
 //! [`BoxAccumulator`], which averages them into the smaller picture as they come.
 
-use std::cell::RefCell;
-
 use craft_image_codecs::{
-    ChannelLayout, CodecError, DecodeOptions, Image, JpegBands, Limits, PngHeader, SampleType, TiffBands, convert_samples, decode_png_rows, png_probe,
+    ChannelLayout, CodecError, DecodeOptions, Image, JpegBands, Limits, PngDecodeRows, SampleType, TiffBands, convert_samples, png_probe,
 };
 
 use super::{charge, source_limits, stored};
@@ -122,10 +120,20 @@ impl BoxAccumulator {
         self.flush();
         let layout = if self.alpha { ChannelLayout::Rgba } else { ChannelLayout::Rgb };
         let (layout, data) = if self.gray {
-            // A grey source's red, green and blue are equal: one of them, and the alpha.
+            // A grey source's red, green and blue are equal: one of them, and the alpha, moved
+            // to the front of the same buffer (each write lands at or before what it reads).
             let channels = layout.channels();
-            let grey = self.out.chunks_exact(channels).flat_map(|px| [px[0]].into_iter().chain(px.get(3).copied())).collect();
-            (if self.alpha { ChannelLayout::GrayA } else { ChannelLayout::Gray }, grey)
+            let keep = if self.alpha { 2 } else { 1 };
+            let mut data = self.out;
+            let pixels = data.len() / channels;
+            for i in 0..pixels {
+                data[i * keep] = data[i * channels];
+                if self.alpha {
+                    data[i * keep + 1] = data[i * channels + 3];
+                }
+            }
+            data.truncate(pixels * keep);
+            (if self.alpha { ChannelLayout::GrayA } else { ChannelLayout::Gray }, data)
         } else {
             (layout, self.out)
         };
@@ -152,9 +160,28 @@ pub(super) fn to_rgba8(data: &[u8], width: u32, rows: u32, from: (ChannelLayout,
     convert_samples(data, width, rows, from, (ChannelLayout::Rgba, SampleType::U8)).map(std::borrow::Cow::Owned)
 }
 
-/// What converting a band of `pixels` to RGBA8 holds beside it.
-fn conversion_bytes(pixels: u64) -> u64 {
-    pixels.saturating_mul(4)
+/// What converting a band of `pixels` in `layout` and `sample` to RGBA8 holds beside it: nothing
+/// for RGBA8, which [`to_rgba8`] borrows; otherwise the result, and where [`convert_samples`] has
+/// no integer path (CMYK, Lab, float samples) a float copy of the band and of the result.
+pub(super) fn conversion_bytes(pixels: u64, layout: ChannelLayout, sample: SampleType) -> u64 {
+    let direct = matches!(sample, SampleType::U8 | SampleType::U16) && (layout.is_gray() || layout.is_rgb());
+    let per_pixel = match (layout, sample) {
+        (ChannelLayout::Rgba, SampleType::U8) => 0,
+        _ if direct => 4,
+        _ => 4 + 4 * (layout.channels() as u64 + 4),
+    };
+    pixels.saturating_mul(per_pixel)
+}
+
+/// The copy [`Image::oriented`] makes beside a `target`-sized picture when orientation `o` turns it.
+pub(super) fn turn_bytes(target: (u32, u32), o: u16) -> u64 {
+    if (2..=8).contains(&o) { u64::from(target.0) * u64::from(target.1) * 4 } else { 0 }
+}
+
+/// `icc` when the reduced picture keeps the colour model of `layout` (grey or RGB): a CMYK or Lab
+/// profile doesn't describe the RGB the picture becomes.
+pub(super) fn profile(layout: ChannelLayout, icc: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    icc.filter(|_| layout.is_gray() || layout.is_rgb())
 }
 
 /// The picture turned upright for orientation `o` when the options ask for it.
@@ -164,43 +191,41 @@ pub(super) fn upright(img: Image, o: u16, opts: &DecodeOptions) -> Result<Image,
 
 /// A PNG that isn't interlaced, a group of rows at a time.
 pub(super) fn png(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Result<Option<Image>, CodecError> {
-    let Some((img, o)) = png_pass(bytes, target, opts)? else { return Ok(None) };
-    if opts.keep_orientation || !(2..=8).contains(&o) {
-        return Ok(Some(img));
+    let l = &opts.limits;
+    // The orientation may sit in an `eXIf` after the pixels; the chunk walk finds it first, so
+    // one pass decodes to the stored size that turns into `target`.
+    let found = png_probe::header_with_max_pixels(bytes, l.max_pixels).map_or(1, |(_, _, o)| o);
+    let o = if opts.keep_orientation { 1 } else { found };
+    let stored_target = stored(target, o);
+    // The caller's limits, except that the whole image needn't fit: only a group of rows is held.
+    let mut dec = PngDecodeRows::new_bounded_streaming(bytes, l)?;
+    if !dec.streamable() {
+        return Ok(None);
     }
-    // The orientation sits in an `eXIf` that may follow the pixels, so it is known only now; one
-    // that swaps the sides needs the other stored size, and a second pass.
-    let img = if (5..=8).contains(&o) { png_pass(bytes, stored(target, o), opts)?.map_or(img, |(img, _)| img) } else { img };
-    img.oriented(o).map(Some)
-}
-
-/// One pass of [`png`] to a stored size of `target`: the picture and its EXIF orientation.
-fn png_pass(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Result<Option<(Image, u16)>, CodecError> {
-    let model = png_probe::pixel_model(bytes)?;
-    let group = group_rows(u64::from(model.width) * u64::from(model.bytes_per_pixel()));
-    let source_opts = DecodeOptions { limits: source_limits(&opts.limits), keep_orientation: true };
-    // Both closures reach the accumulator, which the header's arrival makes.
-    let acc: RefCell<Option<(BoxAccumulator, PngHeader)>> = RefCell::new(None);
-    let limits = &opts.limits;
-    let mut begin = |h: &PngHeader| -> Result<bool, CodecError> {
-        let row = u64::from(h.width) * (h.layout.channels() * h.sample.bytes()) as u64;
-        let band = row.saturating_mul(u64::from(group));
-        let held = BoxAccumulator::bytes((h.width, h.height), target).unwrap_or(u64::MAX);
-        charge(held.saturating_add(band).saturating_add(conversion_bytes(u64::from(h.width) * u64::from(group))), limits, "reducing the PNG")?;
-        *acc.borrow_mut() = Some((BoxAccumulator::new((h.width, h.height), target, h.layout)?, *h));
-        Ok(true)
-    };
+    let h = dec.header();
+    let row = u64::from(h.width) * (h.layout.channels() * h.sample.bytes()) as u64;
+    let group = group_rows(row);
+    let held = BoxAccumulator::bytes((h.width, h.height), stored_target).unwrap_or(u64::MAX);
+    let band = row.saturating_mul(u64::from(group));
+    let converted = conversion_bytes(u64::from(h.width) * u64::from(group), h.layout, h.sample);
+    charge(held.saturating_add(band).saturating_add(converted).saturating_add(turn_bytes(stored_target, o)), l, "reducing the PNG")?;
+    let mut acc = BoxAccumulator::new((h.width, h.height), stored_target, h.layout)?;
+    let row = usize::try_from(row).map_err(|_| CodecError::LimitExceeded("PNG row too wide".into()))?.max(1);
     let mut rows = |y0: u32, data: &[u8]| -> Result<(), CodecError> {
-        let mut acc = acc.borrow_mut();
-        let Some((acc, h)) = acc.as_mut() else { return Err(CodecError::InvalidImage("rows before the header".into())) };
-        let row = h.width as usize * h.layout.channels() * h.sample.bytes();
-        let n = u32::try_from(data.len() / row.max(1)).map_err(|_| CodecError::LimitExceeded("band too tall".into()))?;
+        let n = u32::try_from(data.len() / row).map_err(|_| CodecError::LimitExceeded("band too tall".into()))?;
         acc.add(y0, &to_rgba8(data, h.width, n, (h.layout, h.sample))?)
     };
-    let Some(extras) = decode_png_rows(bytes, &source_opts, group, &mut begin, &mut rows)? else { return Ok(None) };
-    let Some((acc, _)) = acc.into_inner() else { return Ok(None) };
-    let img = acc.finish()?.with_icc(extras.icc);
-    Ok(Some((img, extras.orientation)))
+    let Some(extras) = dec.step_stream(group, &mut || true, &mut rows)? else { return Ok(None) };
+    if !opts.keep_orientation && extras.orientation != found {
+        // The decoder read another orientation than the chunk walk: leave it to the whole decode.
+        return Ok(None);
+    }
+    let mut img = acc.finish()?.with_icc(extras.icc);
+    img.warnings = extras.warnings;
+    // Turning keeps the profile and the warnings, not the colour description.
+    let mut img = upright(img, o, opts)?;
+    img.cicp = extras.cicp;
+    Ok(Some(img))
 }
 
 /// Rows of `row_bytes` each that make a group of about [`PNG_GROUP_BYTES`].
@@ -217,10 +242,13 @@ pub(super) fn jpeg(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Re
     // `working_bytes` counts two groups; a group is converted while the next decodes.
     let group = bands.working_bytes() / 2;
     let group_pixels = group / layout.channels().max(1) as u64;
-    charge(held.saturating_add(bands.working_bytes()).saturating_add(conversion_bytes(group_pixels)), &opts.limits, "reducing the JPEG")?;
+    let converted = conversion_bytes(group_pixels, layout, SampleType::U8);
+    charge(held.saturating_add(bands.working_bytes()).saturating_add(converted), &opts.limits, "reducing the JPEG")?;
     let mut acc = BoxAccumulator::new((w, h), target, layout)?;
     bands.decode(|y0, img: &Image| acc.add(y0, &to_rgba8(img.data(), img.width(), img.height(), (img.layout(), img.sample_type()))?))?;
-    Ok(Some(acc.finish()?.with_icc(bands.icc.take())))
+    let mut img = acc.finish()?.with_icc(profile(layout, bands.icc.take()));
+    img.warnings = std::mem::take(&mut bands.warnings);
+    Ok(Some(img))
 }
 
 /// A TIFF page whose samples are all colour (or colour and one alpha the bands carry), a group of
@@ -233,27 +261,31 @@ pub(super) fn tiff(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Re
     }
     let o = if opts.keep_orientation { 1 } else { page.orientation() };
     let (w, h) = page.dimensions();
+    let (layout, sample) = (page.layout(), page.sample_type());
     let stored_target = stored(target, o);
-    let held = BoxAccumulator::bytes((w, h), stored_target).unwrap_or(u64::MAX).saturating_add(page.decode_scratch_bytes());
-    let native = (page.layout().channels() * page.sample_type().bytes()).max(1) as u64;
-    // On 64-bit targets a group is bounded by the `max_alloc` the page opens with: what is left
-    // beside the output, shared between the group and its conversion.
-    let mut bands = if cfg!(target_pointer_width = "64") {
-        let left = l.max_alloc.saturating_sub(held);
-        let group = left / (native + 4) * native;
-        TiffBands::open(bytes, None, &Limits { max_alloc: group, ..source_limits(l) })?
-    } else {
-        page
-    };
+    let held = BoxAccumulator::bytes((w, h), stored_target)
+        .unwrap_or(u64::MAX)
+        .saturating_add(page.decode_scratch_bytes())
+        .saturating_add(turn_bytes(stored_target, o));
+    // A group is what is left beside the output, shared between the group and its conversion.
+    let native = (layout.channels() * sample.bytes()).max(1) as u64;
+    let left = l.max_alloc.saturating_sub(held);
+    let cap = left / (native + conversion_bytes(1, layout, sample)) * native;
+    // The page opened again with that as its `max_alloc` bounds a group on 64-bit targets (in
+    // craft-libs, `TiffBands::cap_group_bytes` does it on every target); on 32-bit ones a group
+    // too large for what is left is refused by the charge below.
+    let mut bands =
+        if cfg!(target_pointer_width = "64") { TiffBands::open(bytes, None, &Limits { max_alloc: cap, ..source_limits(l) })? } else { page };
     let group = u64::try_from(bands.group_bytes()?).unwrap_or(u64::MAX);
-    charge(held.saturating_add(group).saturating_add(conversion_bytes(group / native)), l, "reducing the TIFF")?;
-    let mut acc = BoxAccumulator::new((w, h), stored_target, bands.layout())?;
+    charge(held.saturating_add(group).saturating_add(conversion_bytes(group / native, layout, sample)), l, "reducing the TIFF")?;
+    let mut acc = BoxAccumulator::new((w, h), stored_target, layout)?;
     bands.decode(|x, y0, img: &Image| {
         if x != 0 || img.width() != w {
             return Err(CodecError::InvalidImage("a TIFF band narrower than the page".into()));
         }
         acc.add(y0, &to_rgba8(img.data(), img.width(), img.height(), (img.layout(), img.sample_type()))?)
     })?;
-    let img = acc.finish()?.with_icc(bands.icc.take());
+    let mut img = acc.finish()?.with_icc(profile(layout, bands.icc.take()));
+    img.warnings = std::mem::take(&mut bands.warnings);
     upright(img, o, opts).map(Some)
 }

@@ -4,9 +4,10 @@
 //!
 //! **Bound for craft-libs `image-codecs`** (as its `reduce` module). This folder depends only on
 //! `craft-image-codecs`, `craft-jpeg` and `std`, takes and returns their types, and keeps its
-//! tests to them, so it moves there as it is; WordCraft's policy (what size to ask for, what to
-//! do when there is no route) lives in [`super::decode_shrunk`]. The one part the move rewrites
-//! is [`jpeg`], which repeats a few lines of image-codecs' private JPEG handling.
+//! tests to them; WordCraft's policy (what size to ask for, what to do when there is no route)
+//! lives in [`super::decode_shrunk`]. It is kept the same as the craft-libs copy but for two
+//! stand-ins for what that rev of image-codecs lacks: [`jpeg`]'s scan check and sample fix-up, and
+//! the TIFF group's cap in [`bands`].
 //!
 //! Routes, cheapest first:
 //! - PNG that isn't interlaced: [`craft_image_codecs::decode_png_rows`].
@@ -28,6 +29,7 @@ mod tests;
 
 /// How [`decode_reduced`] read the picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Route {
     /// A band of rows at a time from the format's own banded decoder.
     Banded,
@@ -37,10 +39,13 @@ pub enum Route {
 
 /// A picture [`decode_reduced`] made.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Reduced {
-    /// Upright, 8 bits a sample: grey or RGB as the source is, with alpha when it has one, and
-    /// the source's ICC profile.
+    /// Upright, 8 bits a sample: grey or RGB as the source is, with alpha when it has one; the
+    /// source's ICC profile when it was grey or RGB, its PNG colour description, and the
+    /// decoder's warnings (a cut file's missing rows come out transparent, or black).
     pub image: Image,
+    /// How it was read.
     pub route: Route,
 }
 
@@ -72,6 +77,10 @@ pub fn decode_reduced(bytes: &[u8], width: u32, height: u32, opts: &DecodeOption
         Some(Format::Tiff) => bands::tiff(bytes, (width, height), opts)?.map(|image| (image, Route::Banded)),
         _ => None,
     };
+    if let Some((image, _)) = &reduced {
+        // Turned upright, a picture whose stored size passed the limits may not.
+        opts.limits.check(image.width(), image.height(), image.layout(), image.sample_type())?;
+    }
     Ok(reduced.map(|(image, route)| Reduced { image, route }))
 }
 
