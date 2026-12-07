@@ -28,6 +28,9 @@ impl PanelMenu {
     /// While `panel_open`, show the panel's menu bar when the key window is in an Open or Save
     /// panel; otherwise put the usual one back. Call again whenever either may have changed.
     pub fn sync(&mut self, panel_open: bool) {
+        if !panel_open && self.0.is_none() {
+            return;
+        }
         let Some(mtm) = MainThreadMarker::new() else { return };
         let app = NSApplication::sharedApplication(mtm);
         self.set_shown(&app, panel_open && in_file_panel(app.keyWindow()));

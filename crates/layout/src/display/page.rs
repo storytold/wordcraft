@@ -222,7 +222,7 @@ fn turned_frame(frames: &[(u32, Rect, Spin)], it: &Placed) -> Option<usize> {
 /// preview, which mustn't show what was behind it (#1010).
 pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect, text_box: Option<u32>, opts: &DisplayOptions) -> Vec<Draw> {
     let mut out = Vec::new();
-    object_draws(o, rect, Spin::default(), 1.0, opts, &mut out);
+    object_draws(o, rect, Spin::default(), 1.0, opts, None, &mut out);
     let Some(id) = text_box else { return out };
     let authors = Authors::new(doc);
     for items in [&page.items, &page.header, &page.footer] {
@@ -459,7 +459,16 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             spun(
                 *spin,
                 *rect,
-                vec![Draw::Image { rect: *rect, media: media.clone(), crop: *crop, alpha, alt: String::new(), fx: *fx, decorative: false }],
+                vec![Draw::Image {
+                    rect: *rect,
+                    media: media.clone(),
+                    crop: *crop,
+                    link: None,
+                    alpha,
+                    alt: String::new(),
+                    fx: *fx,
+                    decorative: false,
+                }],
                 out,
             )
         }

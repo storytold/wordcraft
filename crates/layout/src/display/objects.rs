@@ -1,12 +1,13 @@
 use super::options::DisplayOptions;
 use super::paint::{Paint, paint_for};
 use super::{BezPath, Document, Draw, FaceRef, Graphic, GraphicItem, GraphicKind, InlineObject, PathSeg, Rect, Rgb, ShapeKind, Spin, TextAlign};
-use wordcraft_doc::connector::ArrowStyle;
+use unicode_segmentation::UnicodeSegmentation;
+use wordcraft_doc::connector::{ArrowStyle, LineCap};
 
 /// The draws of a chart or diagram's items inside `rect` (page coordinates). The items were built
 /// for the size `g.w` × `g.h` (0: `rect`'s own size), so they are scaled to `rect`; strokes and text
 /// by the mean of the two scales.
-pub(super) fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32) -> Vec<Draw> {
+pub fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32) -> Vec<Draw> {
     let (sx, sy) = (scale_of(rect.w, g.w), scale_of(rect.h, g.h));
     let k = (sx + sy) / 2.0;
     let inside = |r: &[f32; 4]| Rect::new(rect.x + r[0] * sx, rect.y + r[1] * sy, r[2] * sx, r[3] * sy);
@@ -111,6 +112,7 @@ pub(super) fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32)
                 rect: inside(r),
                 media: media.clone(),
                 crop: [0.0; 4],
+                link: None,
                 alpha,
                 alt: String::new(),
                 fx: Default::default(),
@@ -294,9 +296,14 @@ fn line_draws(
     out: &mut Vec<Draw>,
 ) {
     use wordcraft_doc::connector::{connector_segs, end_direction};
+    let start_dir = end_direction(kind, rect.w, rect.h, false);
+    let end_dir = end_direction(kind, rect.w, rect.h, true);
+    // An arrowed end stops inside its head, which the stroke would otherwise stick out of.
+    let inset = |on: bool, style| if on && stroke.is_some() { arrow_inset(stroke_width, style, extra.cap) } else { 0.0 };
+    let ends = [(inset(extra.arrow_start, extra.start_style), start_dir), (inset(extra.arrow_end, extra.end_style), end_dir)];
     match connector_segs(kind, rect.w, rect.h) {
         Some(segs) => {
-            let segs = segs
+            let mut segs: Vec<PathSeg> = segs
                 .into_iter()
                 .map(|s| match s {
                     PathSeg::Move(x, y) => PathSeg::Move(rect.x + x, rect.y + y),
@@ -305,29 +312,89 @@ fn line_draws(
                     PathSeg::Close => PathSeg::Close,
                 })
                 .collect();
+            shorten_ends(&mut segs, ends);
             let width = path_stroke_width(stroke_width);
             out.push(Draw::Path { segs, fill: None, stroke, stroke_width: width, dash: extra.dash.pattern(width), cap: extra.cap });
         }
-        None => out.push(Draw::Shape {
-            rect,
-            kind,
-            fill: None,
-            stroke,
-            stroke_width,
-            effects,
-            corner: None,
-            dash: extra.dash.pattern(stroke_width),
-            cap: extra.cap,
-        }),
+        None => {
+            // A line's frame is its diagonal, top left to bottom right: shortened, it stays one.
+            let mut segs = [PathSeg::Move(rect.x, rect.y), PathSeg::Line(rect.right(), rect.bottom())];
+            shorten_ends(&mut segs, ends);
+            let line = match segs {
+                [PathSeg::Move(x0, y0), PathSeg::Line(x1, y1)] => Rect::new(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs()),
+                _ => rect,
+            };
+            out.push(Draw::Shape {
+                rect: line,
+                kind,
+                fill: None,
+                stroke,
+                stroke_width,
+                effects,
+                corner: None,
+                dash: extra.dash.pattern(stroke_width),
+                cap: extra.cap,
+            });
+        }
     }
     let Some(color) = stroke else { return };
     // A line runs from the top-left corner to the bottom-right, as it is drawn (DrawingML's
     // `line`), and so do connectors; flips are the frame's turn.
     let (start, end) = ((rect.x, rect.y), (rect.right(), rect.bottom()));
-    for (on, tip, at_end, style) in [(extra.arrow_start, start, false, extra.start_style), (extra.arrow_end, end, true, extra.end_style)] {
+    for (on, tip, dir, style) in [(extra.arrow_start, start, start_dir, extra.start_style), (extra.arrow_end, end, end_dir, extra.end_style)] {
         if on {
-            out.push(arrowhead(tip, end_direction(kind, rect.w, rect.h, at_end), stroke_width, style, color));
+            out.push(arrowhead(tip, dir, stroke_width, style, color));
         }
+    }
+}
+
+/// How far short of an arrowhead's tip a line `stroke_width` wide with `cap` ends stops, so that
+/// none of its stroke shows outside the head (#6767): where the head is as wide as the stroke,
+/// plus what the cap reaches past the end. A head is at least twice as wide as its line, so this
+/// is inside the head; never past its base.
+fn arrow_inset(stroke_width: f32, style: ArrowStyle, cap: LineCap) -> f32 {
+    let width = path_stroke_width(stroke_width);
+    let (len, wide) = style.dims(stroke_width);
+    let reach = if cap == LineCap::Flat { 0.0 } else { width / 2.0 };
+    (len * width / wide.max(f32::EPSILON) + reach).clamp(0.0, len)
+}
+
+/// Draw the path `segs` (a line's or connector's, from its start to its end) short of its ends:
+/// each end by its distance, back against its unit direction (where its arrowhead points). An end
+/// moves at most half way to its neighbouring point, so the path keeps its shape, and a curve its
+/// direction at the end. The two ends of a single straight segment share its length in proportion
+/// to their distances instead, so an end without an arrowhead leaves its share to the other.
+fn shorten_ends(segs: &mut [PathSeg], [(start, start_dir), (end, end_dir)]: [(f32, (f32, f32)); 2]) {
+    let distance = |by: f32| if by.is_finite() { by.max(0.0) } else { 0.0 };
+    let (start, end) = (distance(start), distance(end));
+    let share = |by: f32| match segs {
+        [PathSeg::Move(..), PathSeg::Line(..)] => by / (start + end).max(f32::EPSILON),
+        _ => 0.5,
+    };
+    let (start_share, end_share) = (share(start), share(end));
+    let pull = |(x, y): (f32, f32), toward: Option<(f32, f32)>, by: f32, share: f32, (dx, dy): (f32, f32)| {
+        let room = toward.map_or(0.0, |(tx, ty)| (tx - x).hypot(ty - y) * share);
+        let by = if room.is_finite() { by.min(room) } else { 0.0 };
+        (x - dx * by, y - dy * by)
+    };
+    // The points next to each end, before either moves.
+    let after_first = match segs.get(1) {
+        Some(PathSeg::Line(x, y) | PathSeg::Cubic(x, y, ..)) => Some((*x, *y)),
+        _ => None,
+    };
+    let before_last = match segs.len().checked_sub(1).map(|i| segs.split_at(i)) {
+        Some((_, [PathSeg::Cubic(_, _, x, y, ..)])) => Some((*x, *y)),
+        Some((head, [PathSeg::Line(..)])) => match head.last() {
+            Some(PathSeg::Move(x, y) | PathSeg::Line(x, y) | PathSeg::Cubic(.., x, y)) => Some((*x, *y)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(PathSeg::Move(x, y)) = segs.first_mut() {
+        (*x, *y) = pull((*x, *y), after_first, start, start_share, start_dir);
+    }
+    if let Some(PathSeg::Line(x, y) | PathSeg::Cubic(.., x, y)) = segs.last_mut() {
+        (*x, *y) = pull((*x, *y), before_last, end, end_share, end_dir);
     }
 }
 
@@ -417,7 +484,8 @@ fn text_glyphs(
 /// `text` split into runs of the face that draws them: `primary` where it has the character, else a
 /// fallback face. A run the primary lacks takes one face covering all of it when one does (so a
 /// Chinese label doesn't mix serif and sans glyphs), else each character its own fallback. Spaces
-/// and combining marks stay in the run before them; a character no face has stays in `primary`.
+/// and marks join the preceding run. If that face cannot shape a mark with its base, try a face
+/// that draws the whole cluster.
 fn face_runs<'a>(
     text: &'a str,
     primary: FaceRef,
@@ -427,15 +495,27 @@ fn face_runs<'a>(
     let joins = |c: char| c.is_whitespace() || wordcraft_doc::math_linear::is_combining(c);
     // (start, end, drawn by `primary`)
     let mut spans: Vec<(usize, usize, bool)> = Vec::new();
+    let mut has_marks = false;
     for (i, c) in text.char_indices() {
         let end = i + c.len_utf8();
         let own = primary.covers(c);
+        let mark = wordcraft_doc::math_linear::is_combining(c);
+        has_marks |= mark;
         match spans.last_mut() {
-            Some(last) if last.2 == own || joins(c) => last.1 = end,
+            Some(last) if last.2 == own || c.is_whitespace() || mark => last.1 = end,
             _ => spans.push((i, end, own)),
         }
     }
     let db = wordcraft_fonts::FontDb::global();
+    let df_face_for = |df: &std::sync::Arc<wordcraft_fonts::FontFace>, covered: &[char]| {
+        if bold {
+            let styled = db.face(&df.family, "Bold");
+            if styled.family.eq_ignore_ascii_case(&df.family) && covered.iter().all(|c| styled.covers(*c)) {
+                return FaceRef::of(&styled);
+            }
+        }
+        FaceRef::of(df)
+    };
     let mut out: Vec<(FaceRef, &str)> = Vec::with_capacity(spans.len());
     for (start, end, own) in spans {
         let Some(s) = text.get(start..end) else { continue };
@@ -444,15 +524,6 @@ fn face_runs<'a>(
             continue;
         }
         let chars: Vec<char> = s.chars().filter(|c| !joins(*c)).collect();
-        let df_face_for = |df: &std::sync::Arc<wordcraft_fonts::FontFace>, covered: &[char]| {
-            if bold {
-                let styled = db.face(&df.family, "Bold");
-                if styled.family.eq_ignore_ascii_case(&df.family) && covered.iter().all(|c| styled.covers(*c)) {
-                    return FaceRef::of(&styled);
-                }
-            }
-            FaceRef::of(df)
-        };
         // A single SmartArt or chart diagram maintains a consistent fallback face across its labels (#5672).
         if let Some(df) = diagram_fallback
             && chars.iter().all(|c| df.covers(*c))
@@ -490,6 +561,46 @@ fn face_runs<'a>(
             out.extend(s.get(from..).map(|t| (cur, t)));
         }
     }
+    if !has_marks {
+        return out;
+    }
+    combining_mark_runs(out, primary, bold, |cluster| {
+        diagram_fallback.map(|df| {
+            let chars: Vec<char> = cluster.chars().collect();
+            df_face_for(df, &chars)
+        })
+    })
+}
+
+/// Repair only clusters whose chosen face cannot shape their marks. Keep adjacent clusters on the
+/// same face together and leave the original run intact when no whole-cluster face is available.
+fn combining_mark_runs(
+    runs: Vec<(FaceRef, &str)>,
+    primary: FaceRef,
+    bold: bool,
+    diagram_face: impl Fn(&str) -> Option<FaceRef>,
+) -> Vec<(FaceRef, &str)> {
+    let mut out = Vec::with_capacity(runs.len());
+    for (face, text) in runs {
+        let (mut from, mut active) = (0, face);
+        for (at, cluster) in text.grapheme_indices(true) {
+            let mut chars = cluster.chars();
+            let has_base = chars.next().is_some_and(|c| !c.is_whitespace() && !wordcraft_doc::math_linear::is_combining(c));
+            let missing_mark = has_base && chars.any(|c| wordcraft_doc::math_linear::is_combining(c) && !face.covers(c));
+            let chosen = if missing_mark && !crate::para::draws_all(face, cluster) {
+                crate::para::cluster_face(cluster, face, diagram_face(cluster), primary, bold, false).unwrap_or(face)
+            } else {
+                face
+            };
+            if chosen.id() != active.id() {
+                if from < at {
+                    out.push((active, &text[from..at]));
+                }
+                (from, active) = (at, chosen);
+            }
+        }
+        out.push((active, &text[from..]));
+    }
     out
 }
 
@@ -505,13 +616,27 @@ pub(super) fn spun(spin: Spin, rect: Rect, items: Vec<Draw>, out: &mut Vec<Draw>
 /// A picture, shape or group drawn in `rect` (its unturned frame), turned by its own spin about
 /// the rect's centre; a group's members are turned inside it. `outer` is the spin it is already
 /// drawn inside (its group's). Nothing for anything else.
-pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32, opts: &DisplayOptions, out: &mut Vec<Draw>) {
+pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32, opts: &DisplayOptions, link: Option<&str>, out: &mut Vec<Draw>) {
     let own = o.frame().map(|(_, _, f)| f.spin()).unwrap_or_default();
     match o {
         InlineObject::Image { media, crop, alt, fx, .. } => {
             let alpha = alpha * fx.opacity();
             let decorative = o.is_decorative();
-            spun(own, rect, vec![Draw::Image { rect, media: media.clone(), crop: *crop, alpha, alt: alt.clone(), fx: *fx, decorative }], out)
+            spun(
+                own,
+                rect,
+                vec![Draw::Image {
+                    rect,
+                    media: media.clone(),
+                    crop: *crop,
+                    link: link.map(str::to_owned),
+                    alpha,
+                    alt: alt.clone(),
+                    fx: *fx,
+                    decorative,
+                }],
+                out,
+            )
         }
         InlineObject::Shape { kind, fill, stroke, stroke_width, effects, freeform, extra, .. } => {
             let effects = effects_in(*effects, own.within(outer));
@@ -546,7 +671,7 @@ pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32
                 if c.frame().is_some_and(|(_, _, f)| f.hidden) {
                     continue;
                 }
-                object_draws(c, Rect::new(x, y, w, h), own.within(outer), alpha, opts, &mut members);
+                object_draws(c, Rect::new(x, y, w, h), own.within(outer), alpha, opts, None, &mut members);
             }
             match o.canvas_style() {
                 // A Drawing Canvas: its background and outline, then its members clipped to its
@@ -566,6 +691,7 @@ pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32
                         rect: Rect::new(rect.x + r[0] * sx, rect.y + r[1] * sy, r[2] * sx, r[3] * sy),
                         media: media.clone(),
                         crop: [0.0; 4],
+                        link: None,
                         alpha,
                         alt: String::new(),
                         fx: Default::default(),

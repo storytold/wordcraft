@@ -9,6 +9,7 @@ use craft::behavior::{EditEvent, MotionMode, keyed};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Props as _, Show, ShowCollection, ShowContainer};
 use craft::ui::display::{Elide, Shade, Text};
+use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::list::{List, ListRow};
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PrefValue, PreferencesModel, PreferencesPage, RowKind, RowSpec};
@@ -124,10 +125,14 @@ struct Strings {
     region_id: String,
     paper: Vec<(String, String)>,
     paper_id: String,
+    smoothing: Vec<(String, String)>,
+    smoothing_id: String,
     numerals: Vec<(String, String)>,
     numeral_id: String,
     proofing_language: String,
     autosave_reason: String,
+    /// The Initials box's placeholder: the initials an empty box falls back to (#8018).
+    initials_hint: String,
 }
 
 impl Strings {
@@ -168,6 +173,8 @@ impl Strings {
 
         let paper = PaperColor::ALL.iter().map(|c| (id_of(c), tl!(c.label()).to_string())).collect();
         let paper_id = id_of(&app.session.prefs.paper_color);
+        let smoothing = wordcraft_engine::cmd::view::TextSmoothing::ALL.iter().map(|c| (id_of(c), tl!(c.label()).to_string())).collect();
+        let smoothing_id = id_of(&app.session.prefs.text_smoothing);
         let numerals = [NumeralMode::Arabic, NumeralMode::Hindi, NumeralMode::Context, NumeralMode::System]
             .iter()
             .map(|m| (id_of(m), tl!(m.label()).to_string()))
@@ -194,10 +201,13 @@ impl Strings {
             region_id,
             paper,
             paper_id,
+            smoothing,
+            smoothing_id,
             numerals,
             numeral_id,
             proofing_language,
             autosave_reason: crate::AutoSaveBlock::Browser.reason().to_string(),
+            initials_hint: app.session.user_initials(),
         }
     }
 }
@@ -207,8 +217,7 @@ impl Strings {
 pub(crate) struct OptionsModel<'a> {
     app: &'a mut WordApp,
     strings: Strings,
-    /// Whether the runtime's resolved motion runs animations in full: what "Use system setting"
-    /// comes to while the app's choice is System.
+    /// Whether the runtime runs animations in full after applying the app's motion policy.
     motion_full: bool,
 }
 
@@ -243,6 +252,7 @@ impl<'a> OptionsModel<'a> {
                 ("general.theme", Choice(ui.theme.code().to_string())),
                 ("general.interfaceSize", Choice(size)),
                 ("general.paperColor", Choice(id_of(&prefs.paper_color))),
+                ("general.textSmoothing", Choice(id_of(&prefs.text_smoothing))),
                 ("general.miniToolbar", Bool(ui.mini_toolbar)),
                 ("general.darkPage", Bool(view.dark_mode)),
                 ("general.showCommunity", Bool(ui.show_discord)),
@@ -302,7 +312,6 @@ impl PreferencesModel for OptionsModel<'_> {
         use crate::StatusCount;
         use crate::scroll::ScrollSpeed;
         use crate::theme::{Animations, Appearance};
-        use wordcraft_engine::speech::{MAX_RATE, MIN_RATE};
         let app = &*self.app;
         let s = &self.strings;
         let prefs = &app.session.prefs;
@@ -335,6 +344,9 @@ impl PreferencesModel for OptionsModel<'_> {
                         RowSpec::new("general.paperColor", tl!("Screen paper color:"), RowKind::choice(&s.paper_id, owned(&s.paper))).help(tl!(
                             "Screen only. Document backgrounds, printing and exports keep their colours. Dark page and explicit Read Mode colours take precedence."
                         )),
+                        RowSpec::new("general.textSmoothing", tl!("Screen text smoothing:"), RowKind::choice(&s.smoothing_id, owned(&s.smoothing))).help(tl!(
+                            "Screen only. Subpixel smoothing makes the edges of page text finer sideways, with faint colour in them, and takes longer to draw. Printing and exports are unchanged."
+                        )),
                         b("general.miniToolbar", tl!("Show the mini toolbar when text is selected"), app.ui.mini_toolbar),
                         b("general.darkPage", tl!("Dark page (white text on black)"), app.session.view.dark_mode)
                             .help(tl!("Show documents with their colours inverted, like View › Switch Modes. Saving, printing and PDFs are unchanged.")),
@@ -344,7 +356,9 @@ impl PreferencesModel for OptionsModel<'_> {
                             tl!("Tell me when a document's missing fonts can be downloaded"),
                             app.ui.font_download_notice,
                         ),
-                        custom("general.defaultApp", tl!("Make WordCraft the default for Word documents…")).visible(can_default),
+                        RowSpec::new("general.defaultApp", "", RowKind::CustomRows)
+                            .keywords(tl!("Make WordCraft the default for Word documents…"))
+                            .visible(can_default),
                     ],
                 ),
                 GroupSpec::new(
@@ -357,7 +371,7 @@ impl PreferencesModel for OptionsModel<'_> {
                     Some(tl!("Personalize")),
                     vec![
                         RowSpec::new("general.userName", tl!("User name:"), RowKind::Text(&app.session.author)).enabled(!protected),
-                        RowSpec::new("general.initials", tl!("Initials:"), RowKind::Text(&app.session.initials)),
+                        RowSpec::new("general.initials", tl!("Initials:"), RowKind::Text(&app.session.initials)).placeholder(&s.initials_hint),
                     ],
                 ),
             ],
@@ -375,7 +389,8 @@ impl PreferencesModel for OptionsModel<'_> {
                         b("display.spaces", tl!("Spaces"), marks.spaces),
                         b("display.paragraphs", tl!("Paragraph marks"), marks.paragraphs),
                         b("display.hidden", tl!("Hidden text"), marks.hidden),
-                        b("display.allMarks", tl!("Show all formatting marks"), app.session.view.marks),
+                        b("display.allMarks", tl!("Show all formatting marks"), app.session.view.marks)
+                            .help(tl!("These marks show even when Show/Hide ¶ is off.")),
                     ],
                 ),
                 GroupSpec::new(
@@ -404,8 +419,7 @@ impl PreferencesModel for OptionsModel<'_> {
                     ],
                 ),
             ],
-        )
-        .footnote(tl!("These marks show even when Show/Hide ¶ is off."));
+        );
 
         let proofing = page_of(
             "proofing",
@@ -444,8 +458,13 @@ impl PreferencesModel for OptionsModel<'_> {
             vec![
                 GroupSpec::new(Some(tl!("Save documents")), {
                     // The browser can't write to the user's files, so AutoSave can't be turned on there (#176).
-                    let row = b("save.autosave", tl!("AutoSave documents you have saved in WordCraft"), app.autosave && !browser).enabled(!browser);
-                    vec![if browser { row.help(&s.autosave_reason) } else { row }]
+                    let autosaving = !browser && app.autosave && app.autosave_choice != Some(false);
+                    let row = b("save.autosave", tl!("AutoSave documents you have saved in WordCraft"), autosaving).enabled(!browser);
+                    vec![row.help(if browser {
+                        &s.autosave_reason
+                    } else {
+                        tl!("AutoSave writes your changes to the file a moment after you stop typing.")
+                    })]
                 }),
                 // The open document's `file.privacyOptions` (#1062): saved with it, honoured when it is saved.
                 GroupSpec::new(
@@ -460,12 +479,12 @@ impl PreferencesModel for OptionsModel<'_> {
                             "save.removeDateTime",
                             tl!("Leave out the date and time of comments and tracked changes when saving"),
                             settings.remove_date_time,
-                        ),
+                        )
+                        .help(tl!("The document you are editing keeps the names and dates; only the saved file leaves them out.")),
                     ],
                 ),
             ],
-        )
-        .footnote(tl!("AutoSave writes your changes to the file a moment after you stop typing."));
+        );
 
         let language = page_of(
             "language",
@@ -486,11 +505,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 GroupSpec::new(
                     Some(tl!("Dictionaries")),
                     vec![
-                        RowSpec::new(
-                            "language.dictionariesFolder",
-                            tl!("Dictionaries folder:"),
-                            RowKind::Text(prefs.dictionaries_folder.as_deref().unwrap_or("")),
-                        )
+                        RowSpec::new("language.dictionariesFolder", tl!("Dictionaries folder:"), RowKind::Custom)
                         .help(tl!("Hunspell .aff and .dic files here (pl_PL, pt_BR, it_IT, hr_HR, tr_TR) are used before the system's.\nAn installed Language pack is used after this folder.")),
                         custom("language.dictionaryFiles", tl!("Dictionary files")),
                     ],
@@ -499,10 +514,12 @@ impl PreferencesModel for OptionsModel<'_> {
         );
 
         let animations_help = if app.ui.animations == Animations::System {
-            Some(if self.motion_full {
-                tl!("Your system has animation effects turned on.")
-            } else {
+            Some(if !app.system_animations() {
                 tl!("Your system has animation effects turned off.")
+            } else if app.software_drawing && !self.motion_full {
+                tl!("Animation effects are turned off because the window is drawn using software rendering.")
+            } else {
+                tl!("Your system has animation effects turned on.")
             })
         } else {
             None
@@ -523,12 +540,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 GroupSpec::new(
                     Some(tl!("Read Aloud")),
                     vec![
-                        RowSpec::new(
-                            "accessibility.readAloudSpeed",
-                            tl!("Speed"),
-                            RowKind::float(app.session.read_aloud.rate() as f64, (MIN_RATE as f64)..=(MAX_RATE as f64), 2),
-                        )
-                        .step(0.05),
+                        RowSpec::new("accessibility.readAloudSpeed", tl!("Speed"), RowKind::Custom),
                         b("accessibility.skipCitations", tl!("Skip citations & bibliography"), app.session.read_aloud.skip_citations),
                     ],
                 ),
@@ -586,12 +598,8 @@ impl PreferencesModel for OptionsModel<'_> {
             groups.push(GroupSpec::new(
                 Some(tl!("File locations")),
                 vec![
-                    RowSpec::new(
-                        "advanced.templatesFolder",
-                        tl!("User templates:"),
-                        RowKind::Text(prefs.user_templates_folder.as_deref().unwrap_or("")),
-                    )
-                    .help(tl!("File › New lists the .dotx and .dotm templates here under Personal; Save as Word Template starts here.")),
+                    RowSpec::new("advanced.templatesFolder", tl!("User templates:"), RowKind::Custom)
+                        .help(tl!("File › New lists the .dotx and .dotm templates here under Personal; Save as Word Template starts here.")),
                 ],
             ));
         }
@@ -636,6 +644,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 Err(_) => self.run("ui.interfaceSize", json!({"value": "auto"})),
             },
             ("general.paperColor", Choice(c)) => self.run("view.paperColor", json!({"value": c})),
+            ("general.textSmoothing", Choice(c)) => self.run("view.textSmoothing", json!({"value": c})),
             ("general.miniToolbar", Bool(v)) => self.app.ui.mini_toolbar = v,
             ("general.showCommunity", Bool(v)) => self.app.ui.show_discord = v,
             ("general.fontDownloadNotice", Bool(v)) => self.app.ui.font_download_notice = v,
@@ -669,6 +678,11 @@ impl PreferencesModel for OptionsModel<'_> {
                 if self.app.autosave_block() != Some(crate::AutoSaveBlock::Browser) {
                     self.app.autosave = v;
                     self.app.session.autosave = v;
+                    // The Options row clears a document opt-out so ticking it re-enables saved
+                    // documents; an opened-only file's switch approval (`Some(true)`) is kept.
+                    if v && self.app.autosave_choice == Some(false) {
+                        self.app.autosave_choice = None;
+                    }
                 }
             }
             ("save.removePersonalInfo", Bool(v)) => self.run("file.privacyOptions", json!({"removePersonalInfo": v})),
@@ -710,6 +724,15 @@ impl PreferencesModel for OptionsModel<'_> {
             "general.defaultApp" => default_app_row(self.app, ui),
             "proofing.autoCorrect" => self.command_button(ui, tl!("AutoCorrect Options"), "tools.autocorrect"),
             "proofing.customDictionaryFile" => self.custom_dictionary_file(ui),
+            "language.dictionariesFolder" => {
+                let saved = self.app.session.prefs.dictionaries_folder.clone().unwrap_or_default();
+                self.folder_row(ui, key, tl!("Dictionaries folder:"), saved, tl!("Not set: the system's usual places").to_string())
+            }
+            "advanced.templatesFolder" => {
+                let saved = self.app.session.prefs.user_templates_folder.clone().unwrap_or_default();
+                let default = self.app.services.templates_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
+                self.folder_row(ui, key, tl!("User templates:"), saved, default.unwrap_or_else(|| tl!("Not set").to_string()))
+            }
             "proofing.customDictionary" => self.custom_dictionary(ui),
             "language.proofingLanguage" => {
                 Text::new(self.strings.proofing_language.clone()).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
@@ -724,6 +747,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 dictionary_files(ui);
                 false
             }
+            "accessibility.readAloudSpeed" => self.read_aloud_speed(ui),
             "advanced.customizeKeyboard" => self.command_button(ui, tl!("Customize…"), "tools.customizeKeyboard"),
             "advanced.customizeRibbon" => self.command_button(ui, tl!("Customize…"), "tools.customizeRibbon"),
             _ => false,
@@ -731,12 +755,19 @@ impl PreferencesModel for OptionsModel<'_> {
     }
 
     fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
-        if page == "agents" {
-            Text::new(tl!("Agents")).role(TypeRole::Heading).show(ui);
+        if page != "agents" {
+            return false;
+        }
+        // The launcher's switch, the link's state, the port, the agent folders and the closed-app
+        // choice: the framework's Agents page, as in every Craft app.
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::agents::page(self.app, ui);
+        #[cfg(target_arch = "wasm32")]
+        {
             Text::new(tl!("Every command is available to scripts and AI agents: run `wordcraft-cli mcp` for an MCP server, or start the app with `--control <port>` for the JSON control channel."))
                 .show(ui);
+            false
         }
-        false
     }
 
     fn reset_page(&mut self, page: &str) {
@@ -767,6 +798,57 @@ impl OptionsModel<'_> {
             self.run(command, json!({}));
         }
         clicked
+    }
+
+    /// The Read Aloud speed: a slider with its number, as the player's.
+    fn read_aloud_speed(&mut self, ui: &mut Ui) -> bool {
+        use wordcraft_engine::speech::{MAX_RATE, MIN_RATE};
+        let rate = f64::from(self.app.session.read_aloud.rate());
+        let out = SliderField::new(tl!("Speed"), Bind::given(rate), f64::from(MIN_RATE)..=f64::from(MAX_RATE))
+            .step(0.05)
+            .field_decimals(FieldDecimals::Fixed(2))
+            .layout(SliderFieldLayout::Inline)
+            .short(true)
+            .unit(tl!("×"))
+            .show(ui);
+        // Committed, not live, so a drag doesn't restart the sentence on every frame.
+        let committed = out.edit.events.committed().copied();
+        if let Some(v) = committed {
+            self.set("accessibility.readAloudSpeed", PrefValue::Float(v));
+        }
+        committed.is_some()
+    }
+
+    /// A folder setting (v0.19.1's): the saved path or a placeholder, Apply (or Enter) saves the typed path,
+    /// Clear returns to the default. The draft follows the saved path whenever that changes.
+    fn folder_row(&mut self, ui: &mut Ui, key: &str, label: &'static str, saved: String, placeholder: String) -> bool {
+        #[derive(Clone, Default)]
+        struct Draft {
+            text: String,
+            seen: Option<String>,
+        }
+        let mut changed = false;
+        Row::new().id_salt(key).show(ui, |ui, cx| {
+            let draft = &mut cx.keep::<Draft>();
+            if draft.seen.as_deref() != Some(saved.as_str()) {
+                draft.text = saved.clone();
+                draft.seen = Some(saved.clone());
+            }
+            let out = TextField::new(label, Bind::bound(&mut draft.text)).limit(None).placeholder(placeholder.clone()).submits().show(ui);
+            let typed = draft.text.trim().to_string();
+            let differs = typed != saved;
+            let apply = Button::new(tl!("Apply")).enabled(differs).show(ui).clicked() || (out.submitted && differs);
+            let clear = Button::new(tl!("Clear")).enabled(!saved.is_empty()).show(ui).clicked();
+            if apply {
+                self.set(key, PrefValue::Text(typed));
+                changed = true;
+            } else if clear {
+                self.set(key, PrefValue::Text(String::new()));
+                draft.text.clear();
+                changed = true;
+            }
+        });
+        changed
     }
 
     fn custom_dictionary_file(&mut self, ui: &mut Ui) -> bool {
@@ -858,6 +940,8 @@ fn language_name(lang: wordcraft_engine::proof::ProofLang) -> &'static str {
         ProofLang::EsMx => tl!("Spanish (Mexico)"),
         ProofLang::Es419 => tl!("Spanish (Latin America)"),
         ProofLang::EsUy => tl!("Spanish (Uruguay)"),
+        ProofLang::Gu => tl!("Gujarati"),
+        ProofLang::Hi => tl!("Hindi"),
         // English uses its bundled word list; Bulgarian and German have no dictionary yet.
         ProofLang::En
         | ProofLang::EnGb
@@ -908,8 +992,6 @@ pub fn page(app: &mut WordApp, ui: &mut Ui) {
     Text::new(tl!("Options")).role(TypeRole::Display).show(ui);
     let current = if PANES.contains(&app.ui.options_pane.as_str()) { app.ui.options_pane.clone() } else { "general".to_string() };
     let native = ui.ctx().native_pixels_per_point().unwrap_or(1.0);
-    // The page says what the system answered, so it reads the resolved choice: the env's own
-    // motion still holds `System` while that is followed.
     let motion_full = app.resolved_root().motion == MotionMode::Full;
     // The page list is the state's; a command that set `options_pane` since the last pass wins.
     // PLAN: assumed field `options_state: PreferencesState` on WordApp (app-hub)
