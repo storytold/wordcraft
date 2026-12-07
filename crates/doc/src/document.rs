@@ -522,19 +522,58 @@ impl Document {
         out
     }
 
-    /// Drop the text box stories no box shows any more (a deleted or cut box's text), nested
-    /// ones too. Undo snapshots and the clipboard keep their own copies. Free for a document
-    /// without text boxes; otherwise one pass over its paragraphs. Returns how many went.
+    /// Drop the text box stories no box shows or links to any more (a deleted or cut box's text),
+    /// nested and chained ones too. Undo snapshots and the clipboard keep their own copies. Free
+    /// for a document without text boxes; otherwise one pass over its paragraphs. Returns how many
+    /// went.
     pub fn prune_text_boxes(&mut self) -> usize {
         if !self.parts.values().any(|p| p.kind == PartKind::TextBox) {
             return 0;
         }
-        let roots = std::iter::once(StoryRef::Body)
+        let mut queue: Vec<StoryRef> = std::iter::once(StoryRef::Body)
             .chain(self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(id, _)| StoryRef::Part(*id)))
             .collect();
-        let live = self.reachable(roots, &|o| o.text_boxes().into_iter().map(|id| (id, &[PartKind::TextBox][..])).collect());
+        let mut live: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for sep in [&self.footnote_separators, &self.endnote_separators] {
+            for blocks in [&sep.separator, &sep.continuation_separator, &sep.continuation_notice].into_iter().flatten() {
+                for b in blocks {
+                    edit::each_para(b, 0, &mut |p| {
+                        for o in &p.objects {
+                            for id in o.text_boxes() {
+                                if self.parts.get(&id).is_some_and(|part| part.kind == PartKind::TextBox) && live.insert(id) {
+                                    queue.push(StoryRef::Part(id));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        let mut i = 0;
+        while let Some(s) = queue.get(i).copied() {
+            i += 1;
+            let mut found = Vec::new();
+            for b in self.story(s).into_iter().flatten() {
+                edit::each_para(b, 0, &mut |p| {
+                    for o in &p.objects {
+                        found.extend(o.text_boxes());
+                    }
+                });
+            }
+            if let StoryRef::Part(id) = s
+                && let Some(part) = self.parts.get(&id).filter(|p| p.kind == PartKind::TextBox)
+                && let Some(next) = part.body.next
+            {
+                found.push(next);
+            }
+            for id in found {
+                if self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox) && live.insert(id) {
+                    queue.push(StoryRef::Part(id));
+                }
+            }
+        }
         let before = self.parts.len();
-        self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(&StoryRef::Part(*id)));
+        self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(id));
         let gone = before - self.parts.len();
         if gone > 0 {
             // A link to a box that went ends the chain there (its id may be reused).
