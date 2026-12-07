@@ -311,6 +311,7 @@ fn strip_block_revisions(b: &mut Block) {
                     }
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
+                        cell.props.merge_change = None;
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }
@@ -386,7 +387,7 @@ fn adopt_revised_blocks(
     if parts.is_empty() {
         return frag_blocks.into_iter().map(Arc::new).collect();
     }
-    let frag = wordcraft_doc::edit::Fragment { parts, media: BTreeMap::new(), blocks: frag_blocks };
+    let frag = wordcraft_doc::edit::Fragment::new(frag_blocks, parts, BTreeMap::new());
     doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
 }
 
