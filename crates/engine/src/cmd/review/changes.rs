@@ -88,9 +88,16 @@ fn resolve_para(
     Ok(())
 }
 
+/// Collect header and footer part ids referenced by `sec`.
+fn collect_section_hf_ids(sec: &wordcraft_doc::SectionProps, out: &mut std::collections::HashSet<u32>) {
+    for set in [&sec.headers, &sec.footers] {
+        out.extend([set.default, set.first, set.even].into_iter().flatten());
+    }
+}
+
 /// Remove header/footer parts that belonged to `dropped` when no remaining section in `doc`
-/// references them, so discarding a tracked section break before a table does not leave orphan
-/// header/footer parts behind.
+/// (including document glossary Quick Parts) references them, so discarding a tracked section break
+/// before a table does not leave orphan header/footer parts behind.
 fn prune_unreferenced_hf_parts(doc: &mut wordcraft_doc::Document, dropped: &wordcraft_doc::SectionProps) {
     let mut candidates = Vec::new();
     for set in [&dropped.headers, &dropped.footers] {
@@ -101,8 +108,15 @@ fn prune_unreferenced_hf_parts(doc: &mut wordcraft_doc::Document, dropped: &word
     }
     let mut live = std::collections::HashSet::new();
     for (_, sec) in doc.sections() {
-        for set in [&sec.headers, &sec.footers] {
-            live.extend([set.default, set.first, set.even].into_iter().flatten());
+        collect_section_hf_ids(sec, &mut live);
+    }
+    for entry in &doc.glossary {
+        for b in &entry.blocks {
+            if let wordcraft_doc::Block::Para(p) = &**b
+                && let Some(sec) = &p.section
+            {
+                collect_section_hf_ids(sec, &mut live);
+            }
         }
     }
     for id in candidates {

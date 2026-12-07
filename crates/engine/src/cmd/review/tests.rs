@@ -2177,3 +2177,60 @@ fn accept_and_move_next_remaps_table_anchor_through_linked_move_join() {
     assert_eq!(block_shapes(&s_no_join.doc.body), ["P:P0", "P:P1", "T:2x2", "P:End p4"]);
     assert_eq!(s_no_join.sel, crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 0 }));
 }
+
+/// #8093 (review thread 4824264214): saving a body range with a deleted sectioned paragraph as an
+/// interior block into the document's Quick Parts glossary (`"in": "document"`) keeps references
+/// to the header/footer part ids in `Document::glossary`. Accepting the deletion must preserve
+/// those parts without giving the surviving body section a header or footer, so inserting the
+/// saved Quick Part later restores them intact.
+#[test]
+fn accept_keeps_hf_parts_referenced_by_document_quick_parts() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, StoryRef, section::HeaderSet};
+
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let hdr = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("A header", CharProps::default())))]);
+    let ftr = doc.add_part(PartKind::Footer, vec![Arc::new(Block::Para(Paragraph::with_text("A footer", CharProps::default())))]);
+    let mut sec = doc.last_section.clone();
+    sec.headers.default = Some(hdr);
+    sec.footers.default = Some(ftr);
+    let mut middle = tracked_para("Middle", 0, true);
+    middle.section = Some(Box::new(sec));
+    doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Para(middle)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection {
+        anchor: Pos { story: StoryRef::Body, path: Path(vec![0]), off: 0 },
+        focus: Pos { story: StoryRef::Body, path: Path(vec![3]), off: 5 },
+    };
+    s.run("insert.quickParts", &json!({"save": "SavedSec", "in": "document"})).unwrap();
+
+    // Accepting the deletion removes the body section break without giving the surviving body
+    // section a header or footer, yet keeps the header/footer parts alive for the document Quick
+    // Part that still references them.
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s.doc.body), ["P:Before", "T:2x2", "P:After"]);
+    assert_eq!(s.doc.sections().len(), 1);
+    assert_eq!(s.doc.last_section.headers, HeaderSet::default());
+    assert_eq!(s.doc.last_section.footers, HeaderSet::default());
+    assert_eq!(s.doc.parts.get(&hdr).map(|p| p.kind), Some(PartKind::Header), "glossary-referenced header stays live");
+    assert_eq!(s.doc.parts.get(&ftr).map(|p| p.kind), Some(PartKind::Footer), "glossary-referenced footer stays live");
+
+    // Inserting the saved document Quick Part restores its interior section's header and footer.
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.quickParts", &json!({"insert": "SavedSec"})).unwrap();
+    let sections = s.doc.sections();
+    assert_eq!(sections.len(), 2, "inserted Quick Part restores its interior section break");
+    let inserted_hdr = sections[0].1.headers.default.expect("inserted Quick Part keeps its header");
+    let inserted_ftr = sections[0].1.footers.default.expect("inserted Quick Part keeps its footer");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(inserted_hdr)), "A header");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(inserted_ftr)), "A footer");
+    assert_eq!(s.doc.last_section.headers, HeaderSet::default(), "surviving trailing body section stays headerless");
+    assert_eq!(s.doc.last_section.footers, HeaderSet::default(), "surviving trailing body section stays footerless");
+}
