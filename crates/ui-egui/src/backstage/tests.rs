@@ -1042,6 +1042,30 @@ fn save_as_file_name_keeps_its_extension_and_falls_back_when_unusable() {
     }
 }
 
+/// Each document keeps the name typed for it: going to another document and typing there doesn't
+/// replace it, and coming back shows it again (#5800).
+#[test]
+fn save_as_file_name_is_kept_per_document() {
+    use egui::accesskit::Role;
+    let (mut h, _files) = save_as_names();
+    let first = h.state().session.document_id();
+    let first_window = h.state().windows.shown();
+    type_file_name(&mut h, "Alpha");
+    h.state_mut().run("file.new", json!({})).unwrap();
+    let second = h.state().session.document_id();
+    assert_ne!(first, second, "file.new made another document");
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "saveAs"})).unwrap();
+    h.run_steps(3);
+    assert_ne!(h.get_by_role_and_label(Role::TextInput, "File name:").value().as_deref(), Some("Alpha"), "another document's field starts fresh");
+    type_file_name(&mut h, "Beta");
+    h.state_mut().show_window(first_window);
+    h.run_steps(3);
+    assert_eq!(h.state().session.document_id(), first, "back on the first document");
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "saveAs"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.get_by_role_and_label(Role::TextInput, "File name:").value().as_deref(), Some("Alpha"));
+}
+
 /// The cleaning rules for a typed name.
 #[test]
 fn typed_save_names_are_cleaned() {
@@ -1052,6 +1076,14 @@ fn typed_save_names_are_cleaned() {
     assert_eq!(clean_save_name("Talk.", "docx").as_deref(), Some("Talk.docx"));
     assert_eq!(clean_save_name("a/b\\c", "docx").as_deref(), Some("a b c.docx"));
     assert_eq!(clean_save_name("a\tb", "docx").as_deref(), Some("ab.docx"));
+    // Characters Windows refuses in a name are dropped.
+    assert_eq!(clean_save_name("Q1: <draft> \"v2\"? *|", "docx").as_deref(), Some("Q1 draft v2.docx"));
+    // A device name is the device, with or without an extension, in any case.
+    assert_eq!(clean_save_name("CON", "docx").as_deref(), Some("CON_.docx"));
+    assert_eq!(clean_save_name("nul.docx", "docx").as_deref(), Some("nul_.docx"));
+    assert_eq!(clean_save_name("Lpt1 .pdf", "docx").as_deref(), Some("Lpt1_.pdf"));
+    assert_eq!(clean_save_name("Console", "docx").as_deref(), Some("Console.docx"), "only the whole name before the dot is reserved");
+    assert_eq!(clean_save_name("com10", "docx").as_deref(), Some("com10.docx"));
     for nothing in ["", "   ", "/", ".", "..", ".docx", " .pdf"] {
         assert_eq!(clean_save_name(nothing, "docx"), None, "{nothing:?}");
     }

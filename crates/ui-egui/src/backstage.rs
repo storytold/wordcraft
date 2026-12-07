@@ -102,9 +102,10 @@ pub(crate) struct BackstageState {
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
     /// status bar, so a failed write (no permission, disk full, a bad path) says why here.
     pub(crate) save_as_error: Option<String>,
-    /// The Save As page's File name field: what was typed, with the id of the document it was
-    /// typed for (#5800). `None` until the person types, so the field follows the document's title.
-    pub(crate) save_as_name: Option<(u64, String)>,
+    /// The Save As page's File name field: what was typed, by the id of the document it was typed
+    /// for (#5800), so switching documents and coming back keeps each one's name. A document with
+    /// no entry has not been typed for, so its field follows its own default name.
+    pub(crate) save_as_names: std::collections::HashMap<u64, String>,
     /// Why the last attempt to open a personal template failed.
     pub(crate) personal_error: Option<String>,
     /// The personal templates as last read (when New was shown, the folder setting changed, or

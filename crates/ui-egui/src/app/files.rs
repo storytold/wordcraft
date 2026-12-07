@@ -934,14 +934,36 @@ pub(crate) fn suggested_stem(text: &str) -> Option<String> {
     (!words.is_empty()).then_some(words)
 }
 
-/// A name typed in Save As › File name, ready to save under (#5800): control characters are
-/// dropped, a folder separator (a name can't hold one) becomes a space, spaces and trailing dots
-/// are trimmed (Windows refuses both), and `default_ext` is added unless the name already ends in
-/// one of [`wordcraft_engine::io::SAVE_EXTS`], so "Letter.docx" isn't saved as "Letter.docx.docx"
-/// and "Notes.pdf" is a PDF. `None` when nothing is left, so the default name is used.
+/// Device names Windows reserves: a file named for one (with or without an extension) is the
+/// device, not a file.
+const RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
+    "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// A name typed in Save As › File name, ready to save under (#5800): control characters and the
+/// characters Windows refuses in a name (`: * ? " < > |`) are dropped, a folder separator (a name
+/// can't hold one) becomes a space, spaces and trailing dots are trimmed (Windows refuses both), a
+/// reserved device name (`CON`, `NUL`, `LPT1`…) gets an underscore after it, and `default_ext` is
+/// added unless the name already ends in one of [`wordcraft_engine::io::SAVE_EXTS`], so
+/// "Letter.docx" isn't saved as "Letter.docx.docx" and "Notes.pdf" is a PDF. `None` when nothing
+/// is left, so the default name is used.
 pub(crate) fn clean_save_name(typed: &str, default_ext: &str) -> Option<String> {
-    let cleaned: String = typed.chars().filter(|c| !c.is_control()).map(|c| if matches!(c, '/' | '\\') { ' ' } else { c }).collect();
+    let cleaned: String = typed
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .map(|c| if matches!(c, '/' | '\\') { ' ' } else { c })
+        .collect();
     let name = cleaned.trim().trim_end_matches('.').trim_end();
+    // The device is named by what precedes the first dot: `CON`, `con.docx` and `CON .txt` all are.
+    let (base, rest) = name.split_once('.').map_or((name, ""), |(base, rest)| (base, rest));
+    let name = if RESERVED_DEVICE_NAMES.contains(&base.trim_end().to_ascii_lowercase().as_str()) {
+        let dot = if name.len() > base.len() { "." } else { "" };
+        format!("{}_{dot}{rest}", base.trim_end())
+    } else {
+        name.to_string()
+    };
+    let name = name.as_str();
     let lower = name.to_ascii_lowercase();
     let own = wordcraft_engine::io::SAVE_EXTS.iter().find(|e| lower.ends_with(&format!(".{e}")));
     match own {
