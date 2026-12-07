@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use wordcraft_engine::cmd::objects::{drawn_frame_size, fit_size};
 
 use super::{DialogId, WordApp, length_field, percent_field, points};
-use crate::dialogs::host::{Asks, FormHost, WordForm, captioned, labelled};
+use crate::dialogs::host::{Asks, Filed, FormHost, WordForm, captioned, labelled};
 
 // ---------------------------------------------------------------------------------------------
 // Size
@@ -241,6 +241,13 @@ impl WordForm for SizeForm {
         true
     }
 
+    /// Reduce: runs and announces `picture.reduce` (the picture changes away from the focus).
+    fn applied(&mut self, app: &mut WordApp, filed: Filed, _outcome: Result<&[Value], &str>) {
+        if let (Filed::Act(REDUCE), Some(reduce)) = (filed, &self.reduce) {
+            crate::too_large_bar::reduce(app, reduce.params());
+        }
+    }
+
     fn commands(&self) -> Vec<(String, Value)> {
         if !self.dirty_w && !self.dirty_h {
             return Vec::new();
@@ -248,6 +255,9 @@ impl WordForm for SizeForm {
         vec![("picture.size".to_string(), self.params())]
     }
 }
+
+/// The Size dialog's body action that reduces the picture ([`Asks::Act`]).
+const REDUCE: u32 = 0;
 
 /// The Size dialog's Picture resolution section: Reduce Picture Size (`picture.reduce`) for the
 /// picture, every picture, or every picture too large to show.
@@ -343,7 +353,7 @@ impl ReduceForm {
             });
             let unchanged = self.target == "selected" && self.reduced() == self.pixels;
             if Button::new(tl!("Reduce").to_string()).enabled(!unchanged).show(ui).clicked() {
-                asks.push(Asks::Run("picture.reduce".into(), self.params()));
+                asks.push(Asks::Act(REDUCE));
             }
         });
     }

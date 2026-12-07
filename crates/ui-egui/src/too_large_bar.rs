@@ -65,6 +65,24 @@ fn message(count: usize) -> String {
     }
 }
 
+/// Runs `picture.reduce` with `params` and says what it did, or why not, through the live region
+/// (the pictures change away from the focus) and the status bar.
+pub(crate) fn reduce(app: &mut WordApp, params: serde_json::Value) {
+    let said = match app.run("picture.reduce", params) {
+        Ok(r) => match r["reduced"].as_array().map(Vec::as_slice) {
+            Some([one]) => {
+                let (w, h) = (one["to"][0].to_string(), one["to"][1].to_string());
+                crate::i18n::fmt(tl!("Picture reduced to {width} × {height} pixels"), &[("width", &w), ("height", &h)]).to_string()
+            }
+            Some(all) if !all.is_empty() => crate::i18n::fmt(tl!("Pictures reduced: {count}"), &[("count", &all.len().to_string())]).to_string(),
+            _ => tl!("No picture needed reducing").to_string(),
+        },
+        Err(e) => e.to_string(),
+    };
+    app.status(said.clone());
+    crate::announce::say(app, said);
+}
+
 /// The bar.
 pub(crate) fn bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     if !offer(app) {
@@ -83,13 +101,7 @@ pub(crate) fn bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     }
     let out = notice.show(ui);
     match out.action {
-        Some(0) => match app.run("picture.reduce", json!({"fit": true, "target": "tooLarge"})) {
-            Ok(r) => {
-                let done = r["reduced"].as_array().map_or(0, Vec::len).to_string();
-                crate::announce::say(app, crate::i18n::fmt(tl!("Pictures reduced to show: {count}"), &[("count", &done)]).to_string());
-            }
-            Err(e) => app.status(e),
-        },
+        Some(0) => reduce(app, json!({"fit": true, "target": "tooLarge"})),
         Some(1) => {
             if let Err(e) = app.run("file.options", json!({"pane": "advanced"})) {
                 app.status(e);
@@ -99,5 +111,64 @@ pub(crate) fn bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     }
     if out.dismissed {
         app.too_large_rt.dismissed.insert(document);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::accesskit::{Live, Role};
+    use egui_kittest::kittest::{By, NodeT as _, Queryable};
+    use serde_json::json;
+
+    use crate::{Services, WordApp};
+
+    /// A GIF that declares `w` × `h` pixels over an empty image, padded to a length such a GIF
+    /// could plausibly have: too large to show at the default limit, and with no banded route.
+    fn too_large_gif(w: u16, h: u16) -> Vec<u8> {
+        let mut b = b"GIF89a".to_vec();
+        b.extend(w.to_le_bytes().into_iter().chain(h.to_le_bytes()).chain([0xF7, 0, 0]));
+        b.extend((0..=255u8).flat_map(|v| [v, v, v]));
+        let blocks = (u64::from(w) * u64::from(h) * 4).div_ceil(16_384 * 255) + 1;
+        b.extend([0x21, 0xFE]);
+        for _ in 0..blocks {
+            b.push(255);
+            b.extend([b'.'; 255]);
+        }
+        b.extend([0, 0x2C, 0, 0, 0, 0]);
+        b.extend(w.to_le_bytes().into_iter().chain(h.to_le_bytes()));
+        b.extend([0, 8, 3, 0x00, 0x03, 0x02, 0, 0x3B]);
+        b
+    }
+
+    fn live_text(h: &egui_kittest::Harness<'_, WordApp>) -> Vec<String> {
+        h.query_all(By::new().predicate(|n| n.role() == Role::Label && n.data().live() == Some(Live::Polite)))
+            .filter_map(|n| n.accesskit_node().value())
+            .collect()
+    }
+
+    /// The bar appears and is announced, the picture's node says it is too large to show, and
+    /// Reduce them to show, from the keyboard, says why this one can't be.
+    #[test]
+    fn the_bar_is_announced_and_its_action_works_from_the_keyboard() {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Services::default());
+        let data = wordcraft_engine::cmd::insert::base64_encode(&too_large_gif(8200, 8200));
+        a.run("insert.picture", json!({"data": data})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        crate::test_harness::frames(&mut h, 4);
+        assert!(live_text(&h).iter().any(|t| t == "1 picture is too large to show."), "{:?}", live_text(&h));
+        assert!(h.query_all(By::new().role(Role::Image).label_contains("too large to show")).next().is_some(), "the picture's node says so");
+
+        h.get_by_role_and_label(Role::Link, "Reduce them to show").focus();
+        crate::test_harness::frames(&mut h, 1);
+        h.key_press(egui::Key::Enter);
+        crate::test_harness::frames(&mut h, 3);
+        assert!(live_text(&h).iter().any(|t| t.contains("raise the limit")), "{:?}", live_text(&h));
     }
 }

@@ -198,12 +198,13 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     });
 }
 
-/// Reduce Size: opens the Size dialog's Picture resolution section. On (the selected look, with
-/// a tooltip and description saying why) while the selected picture is too large to show.
+/// Reduce Size: opens the Size dialog's Picture resolution section. While the selected picture is
+/// too large to show it reads Reduce Size to Show, with a description saying why: words, not a
+/// look or a state, carry it.
 fn reduce_button(ui: &mut egui::Ui, app: &WordApp, media: &str) {
     let too_large = !media.is_empty() && too_large_to_show(ui, app, media);
-    let button =
-        ToggleButton::command(CommandRef::new("picture.reduce")).label(tl!("Reduce Size")).icon(IconId::new("reducePicture")).selected(too_large);
+    let label = if too_large { tl!("Reduce Size to Show") } else { tl!("Reduce Size") };
+    let button = Button::command(CommandRef::new("picture.reduce")).label(label).icon(IconId::new("reducePicture"));
     let button = if too_large {
         let why = tl!("This picture is too large to show. Reduce its size to show it.");
         button.tooltip(why).description(why.to_string())

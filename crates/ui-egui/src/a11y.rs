@@ -249,13 +249,13 @@ impl<'a, 'o> Walk<'a, 'o> {
                     (ClKind::Tab, None) => "\t",
                     (ClKind::LineBreak, None) => "\n",
                     (ClKind::Object(_), None) => {
-                        if let Some(InlineObject::Image { alt, .. } | InlineObject::Graphic { alt, .. }) = dp.object_at(cl.start) {
+                        if let Some(o @ (InlineObject::Image { alt, .. } | InlineObject::Graphic { alt, .. })) = dp.object_at(cl.start) {
                             flush(&mut cur, &mut pieces, &mut runs, false);
                             let rect = pictures.get(&(path.0.clone(), cl.start)).copied().or_else(|| {
                                 let (x0, x1) = (line.cl_left(k)?, line.cl_right(k)?);
                                 Some(at.rect(wordcraft_geom::Rect::new(x0.min(x1), top, (x1 - x0).abs(), line.height)))
                             });
-                            pieces.push(Piece::Image(alt.clone(), rect));
+                            pieces.push(Piece::Image(picture_name(self.doc, o, alt), rect));
                         }
                         ""
                     }
@@ -361,6 +361,19 @@ impl<'a, 'o> Walk<'a, 'o> {
 }
 
 /// Adds `text`'s characters to the run, the cluster's box shared between them.
+/// A picture's name: its alt text, and that it shows only as a grey box when it is too large to
+/// show within the picture memory limit (read from its header).
+fn picture_name(doc: &Document, o: &InlineObject, alt: &str) -> String {
+    let InlineObject::Image { media, .. } = o else { return alt.to_string() };
+    let too_large =
+        doc.media.get(media).and_then(|b| wordcraft_geom::picture::probe(b).ok()).is_some_and(|p| !p.fits(wordcraft_geom::decode_budget()));
+    if !too_large {
+        return alt.to_string();
+    }
+    let note = tl!("too large to show");
+    if alt.is_empty() { note.to_string() } else { format!("{alt}, {note}") }
+}
+
 fn push_chars(run: &mut Seg, text: &str, x: f32, w: f32) {
     let n = text.chars().count();
     if n == 0 {
