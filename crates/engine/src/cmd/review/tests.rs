@@ -2412,7 +2412,9 @@ fn accept_and_move_next_remaps_table_anchor_through_linked_move_join() {
 /// interior block into the document's Quick Parts glossary (`"in": "document"`) keeps references
 /// to the header/footer part ids in `Document::glossary`. Accepting the deletion must preserve
 /// those parts without giving the surviving body section a header or footer, so inserting the
-/// saved Quick Part later restores them intact.
+/// saved Quick Part in memory restores them intact. (DOCX round-trip persistence of newly saved
+/// glossary sections and glossary-only header/footer stories is currently limited by pinned
+/// `craft-libs@476e89c`, whose glossary writer passes `top = false` and flushes `wr.hf` earlier.)
 #[test]
 fn accept_keeps_hf_parts_referenced_by_document_quick_parts() {
     use std::sync::Arc;
@@ -2465,9 +2467,12 @@ fn accept_keeps_hf_parts_referenced_by_document_quick_parts() {
     assert_eq!(s.doc.last_section.footers, HeaderSet::default(), "surviving trailing body section stays footerless");
 }
 
-/// #8093 (review thread 4824264224): accepting a deleted sectioned paragraph before a table must
-/// keep header/footer parts still referenced by a surviving section's pending `fmt_change.old`
-/// snapshot, while still pruning parts with no surviving reference anywhere.
+/// #8093 (review thread 4824264224): single `review.accept` on a deleted sectioned paragraph
+/// before a table must keep header/footer parts still referenced by an unresolved surviving
+/// section's `fmt_change.old` snapshot, while still pruning parts with no surviving reference
+/// anywhere. (Once `fmt_change` is consumed by Accept All / Reject All, those unreferenced
+/// snapshot parts are pruned; `fmt_revisions::resolve_section` intentionally keeps current
+/// headers/footers on Reject per ECMA-376 §17.13.5.32 `CT_SectPrBase`.)
 #[test]
 fn accept_keeps_hf_parts_referenced_by_pending_section_revision() {
     use std::sync::Arc;
@@ -2524,6 +2529,133 @@ fn accept_keeps_hf_parts_referenced_by_pending_section_revision() {
     assert_eq!(s.doc.parts.get(&hist_hdr).map(|p| p.kind), Some(PartKind::Header), "hist_hdr referenced by fmt_change.old must stay live");
     assert_eq!(s.doc.parts.get(&hist_ftr).map(|p| p.kind), Some(PartKind::Footer), "hist_ftr referenced by fmt_change.old must stay live");
     assert!(!s.doc.parts.contains_key(&orphan_hdr), "unreferenced orphan_hdr must still be pruned");
+}
+
+/// #8093 (#8152): Accept All / Reject All must not leave historical header/footer parts orphaned
+/// in `doc.parts` once a section's `fmt_change` snapshot is consumed (both when the snapshot lived
+/// on a surviving section like `last_section` and when it lived on the dropped section carrier).
+#[test]
+fn accept_all_prunes_hf_parts_from_consumed_section_fmt_change_snapshots() {
+    use std::sync::Arc;
+    use wordcraft_doc::{
+        Block, CharProps, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, StoryRef,
+        props::PropChange,
+        section::{HeaderSet, SectionProps},
+    };
+
+    // Reproduction A: snapshot on surviving `last_section`, deleted/inserted carrier before table.
+    let build_doc_a = |del: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(if del { RevisionKind::Delete } else { RevisionKind::Insert }, "Alice", "2026-11-29T00:00:00Z"));
+        doc.revisions.push(Revision::new(RevisionKind::Format, "Bob", "2026-11-29T00:00:00Z"));
+        let hist_hdr = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("Historical header", CharProps::default())))]);
+        let hist_ftr = doc.add_part(PartKind::Footer, vec![Arc::new(Block::Para(Paragraph::with_text("Historical footer", CharProps::default())))]);
+        let orphan_hdr = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("Orphan header", CharProps::default())))]);
+        let mut dropped = doc.last_section.clone();
+        dropped.headers.default = Some(hist_hdr);
+        dropped.headers.first = Some(orphan_hdr);
+        dropped.footers.default = Some(hist_ftr);
+        let mut mid = Paragraph::new();
+        if del {
+            mid.mark.del = Some(0);
+        } else {
+            mid.mark.ins = Some(0);
+        }
+        mid.section = Some(Box::new(dropped));
+        let mut old = SectionProps::default();
+        old.headers.default = Some(hist_hdr);
+        old.footers.default = Some(hist_ftr);
+        doc.last_section.fmt_change = PropChange::boxed(1, old);
+        doc.body = vec![
+            Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+            Arc::new(Block::Para(mid)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+        ];
+        (doc, hist_hdr, hist_ftr, orphan_hdr)
+    };
+
+    for (del, cmd) in [(true, "review.acceptAll"), (false, "review.rejectAll")] {
+        let (doc_a, hist_hdr_a, hist_ftr_a, orphan_hdr_a) = build_doc_a(del);
+        let mut sa = Session::new(doc_a);
+        sa.run(cmd, &json!({})).unwrap();
+        assert_eq!(block_shapes(&sa.doc.body), ["P:Before", "T:2x2", "P:After"], "Repro A ({cmd})");
+        assert!(sa.doc.last_section.fmt_change.is_none(), "Repro A ({cmd}): snapshot consumed");
+        assert_eq!(sa.doc.last_section.headers, HeaderSet::default(), "Repro A ({cmd})");
+        assert_eq!(sa.doc.last_section.footers, HeaderSet::default(), "Repro A ({cmd})");
+        assert!(!sa.doc.parts.contains_key(&orphan_hdr_a), "Repro A ({cmd}): orphan_hdr pruned");
+        assert!(!sa.doc.parts.contains_key(&hist_hdr_a), "Repro A ({cmd}): hist_hdr pruned once last_section fmt_change is consumed");
+        assert!(!sa.doc.parts.contains_key(&hist_ftr_a), "Repro A ({cmd}): hist_ftr pruned once last_section fmt_change is consumed");
+    }
+
+    // Reproduction B: snapshot on the dropped carrier itself (historical ids only in fmt_change.old).
+    let build_doc_b = |del: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(if del { RevisionKind::Delete } else { RevisionKind::Insert }, "Alice", "2026-11-29T00:00:00Z"));
+        doc.revisions.push(Revision::new(RevisionKind::Format, "Bob", "2026-11-29T00:00:00Z"));
+        let hist_hdr = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("Historical header", CharProps::default())))]);
+        let hist_ftr = doc.add_part(PartKind::Footer, vec![Arc::new(Block::Para(Paragraph::with_text("Historical footer", CharProps::default())))]);
+        let orphan_hdr = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("Orphan header", CharProps::default())))]);
+        let mut old_sec = SectionProps::default();
+        old_sec.headers.default = Some(hist_hdr);
+        old_sec.footers.default = Some(hist_ftr);
+        let mut dropped = doc.last_section.clone();
+        dropped.headers.first = Some(orphan_hdr);
+        dropped.fmt_change = PropChange::boxed(1, old_sec);
+        let mut mid = Paragraph::new();
+        if del {
+            mid.mark.del = Some(0);
+        } else {
+            mid.mark.ins = Some(0);
+        }
+        mid.section = Some(Box::new(dropped));
+        doc.body = vec![
+            Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+            Arc::new(Block::Para(mid)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+        ];
+        (doc, hist_hdr, hist_ftr, orphan_hdr)
+    };
+
+    for (del, all_cmd, one_cmd) in [(true, "review.acceptAll", "review.accept"), (false, "review.rejectAll", "review.reject")] {
+        let (doc_b_all, hist_hdr_b, hist_ftr_b, orphan_hdr_b) = build_doc_b(del);
+        let mut sb_all = Session::new(doc_b_all);
+        sb_all.run(all_cmd, &json!({})).unwrap();
+        assert_eq!(block_shapes(&sb_all.doc.body), ["P:Before", "T:2x2", "P:After"], "Repro B ({all_cmd})");
+        assert!(!sb_all.doc.parts.contains_key(&orphan_hdr_b), "Repro B ({all_cmd}): orphan_hdr pruned");
+        assert!(!sb_all.doc.parts.contains_key(&hist_hdr_b), "Repro B ({all_cmd}): hist_hdr pruned");
+        assert!(!sb_all.doc.parts.contains_key(&hist_ftr_b), "Repro B ({all_cmd}): hist_ftr pruned");
+
+        let (doc_b_one, hist_hdr_one, hist_ftr_one, orphan_hdr_one) = build_doc_b(del);
+        let mut sb_one = Session::new(doc_b_one);
+        sb_one.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1]), off: 0 });
+        sb_one.run(one_cmd, &json!({})).unwrap();
+        assert_eq!(block_shapes(&sb_one.doc.body), ["P:Before", "T:2x2", "P:After"], "Repro B ({one_cmd})");
+        assert!(!sb_one.doc.parts.contains_key(&orphan_hdr_one), "Repro B ({one_cmd}): orphan_hdr pruned");
+        assert!(!sb_one.doc.parts.contains_key(&hist_hdr_one), "Repro B ({one_cmd}): hist_hdr pruned");
+        assert!(!sb_one.doc.parts.contains_key(&hist_ftr_one), "Repro B ({one_cmd}): hist_ftr pruned");
+    }
+
+    // Control: a historical header still referenced by a document Quick Part must survive Accept All
+    // even after `last_section.fmt_change` is consumed, while unreferenced parts are still pruned.
+    let (mut doc_ctrl, hist_hdr_c, hist_ftr_c, orphan_hdr_c) = build_doc_a(true);
+    let mut qp_sec = SectionProps::default();
+    qp_sec.headers.default = Some(hist_hdr_c);
+    let mut qp_para = Paragraph::with_text("Saved", CharProps::default());
+    qp_para.section = Some(Box::new(qp_sec));
+    doc_ctrl.glossary.push(wordcraft_doc::BuildingBlock {
+        name: "KeepHistHdr".into(),
+        gallery: "Quick Parts".into(),
+        category: "General".into(),
+        blocks: vec![Arc::new(Block::Para(qp_para))],
+        ..Default::default()
+    });
+    let mut sc = Session::new(doc_ctrl);
+    sc.run("review.acceptAll", &json!({})).unwrap();
+    assert!(sc.doc.parts.contains_key(&hist_hdr_c), "control: glossary-referenced hist_hdr survives");
+    assert!(!sc.doc.parts.contains_key(&hist_ftr_c), "control: unreferenced hist_ftr is pruned");
+    assert!(!sc.doc.parts.contains_key(&orphan_hdr_c), "control: unreferenced orphan_hdr is pruned");
 }
 
 /// #8093 (review thread 4824264195): when Accept All (or Reject All) removes a tracked-deleted

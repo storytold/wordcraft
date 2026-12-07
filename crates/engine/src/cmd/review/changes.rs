@@ -28,6 +28,9 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
 /// the section break on it), `props` the paragraph's own formatting change. If the next
 /// paragraph moves into this path, return how many bytes of this paragraph precede it.
+/// When `deferred_hf` is `Some`, header/footer part ids released by a dropped section or consumed
+/// section `fmt_change` snapshot are collected there so bulk resolution can prune once every
+/// section snapshot in the document has been resolved.
 fn resolve_para(
     s: &mut Session,
     story: StoryRef,
@@ -35,63 +38,67 @@ fn resolve_para(
     (from, to): (usize, usize),
     (mark, props): (bool, bool),
     accept: bool,
+    deferred_hf: Option<&mut std::collections::HashSet<u32>>,
 ) -> Result<Option<usize>, CmdError> {
     let para = s.doc.para_mut(story, path)?;
     resolve_runs(para, from, to, props, accept)?;
     if !mark {
         return Ok(None);
     }
+    let mut hf_candidates = std::collections::HashSet::new();
     if para.mark.fmt_change.is_some() || para.section.as_ref().is_some_and(|x| x.fmt_change.is_some()) {
         fmt_revisions::resolve_char(&mut para.mark, accept);
         if let Some(sec) = para.section.as_deref_mut() {
+            if let Some(ch) = sec.fmt_change.as_deref() {
+                collect_section_hf_ids(&ch.old, &mut hf_candidates);
+            }
             fmt_revisions::resolve_section(sec, accept);
         }
         para.touch();
     }
     let (ins, del) = (para.mark.ins, para.mark.del);
-    if ins.is_none() && del.is_none() {
-        return Ok(None);
-    }
-    let prefix_len = para.len();
-    // An inserted paragraph mark that is rejected, or a deleted one that is accepted, goes away:
-    // the next paragraph joins this one (the split is undone). A paragraph left empty goes away
-    // whole when another block follows in the same container: a following paragraph keeps its
-    // own style and numbering, as in Word, and a following table is an independent block so no
-    // empty paragraph stays before it. The end mark of a story or cell has no follower to join
-    // here; `resolve_all` removes the whole paragraph instead when one is left over (see
-    // `remove_trailing_para`). An empty paragraph whose mark carries a section break goes whole
-    // too: before a paragraph its section joins the following one via `remove_section_break`
-    // (`SectionProps::absorb`), as when the break is deleted (#5667); before a table the removed
-    // section is discarded outright instead of absorbing its headers/footers into the surviving
-    // section (#8093), so accepting a deleted section (or rejecting an inserted one) does not
-    // resurrect references the surviving section leaves unspecified.
-    if (del.is_some() && accept) || (ins.is_some() && !accept) {
-        let sectioned = story == StoryRef::Body
-            && path.0.len() == 1
-            && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
-            && crate::cmd::can_remove_before_next(s, story, path);
-        if sectioned {
-            if crate::cmd::has_next_para(s, story, path) {
-                s.doc.remove_section_break(path.last());
-            } else {
-                let dropped = s.doc.para_mut(story, path).ok().and_then(|p| p.section.take());
-                if let Some(dropped) = dropped {
-                    prune_unreferenced_hf_parts(&mut s.doc, &dropped);
+    let mut merged = None;
+    if ins.is_some() || del.is_some() {
+        let prefix_len = para.len();
+        // An inserted paragraph mark that is rejected, or a deleted one that is accepted, goes away:
+        // the next paragraph joins this one (the split is undone). A paragraph left empty goes away
+        // whole when another block follows in the same container: a following paragraph keeps its
+        // own style and numbering, as in Word, and a following table is an independent block so no
+        // empty paragraph stays before it. The end mark of a story or cell has no follower to join
+        // here; `resolve_all` removes the whole paragraph instead when one is left over (see
+        // `remove_trailing_para`). An empty paragraph whose mark carries a section break goes whole
+        // too: before a paragraph its section joins the following one via `remove_section_break`
+        // (`SectionProps::absorb`), as when the break is deleted (#5667); before a table the removed
+        // section is discarded outright instead of absorbing its headers/footers into the surviving
+        // section (#8093), so accepting a deleted section (or rejecting an inserted one) does not
+        // resurrect references the surviving section leaves unspecified.
+        if (del.is_some() && accept) || (ins.is_some() && !accept) {
+            let sectioned = story == StoryRef::Body
+                && path.0.len() == 1
+                && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
+                && crate::cmd::can_remove_before_next(s, story, path);
+            if sectioned {
+                if crate::cmd::has_next_para(s, story, path) {
+                    s.doc.remove_section_break(path.last());
+                } else if let Some(dropped) = s.doc.para_mut(story, path).ok().and_then(|p| p.section.take()) {
+                    collect_section_hf_ids(&dropped, &mut hf_candidates);
                 }
             }
+            if crate::cmd::remove_empty_para(s, story, path)? {
+                merged = Some(0);
+            } else if crate::cmd::join_next_para(s, story, path)? {
+                merged = Some(prefix_len);
+            }
         }
-        if crate::cmd::remove_empty_para(s, story, path)? {
-            return Ok(Some(0));
-        }
-        if crate::cmd::join_next_para(s, story, path)? {
-            return Ok(Some(prefix_len));
+        if merged.is_none() {
+            let para = s.doc.para_mut(story, path)?;
+            para.mark.ins = None;
+            para.mark.del = None;
+            para.touch();
         }
     }
-    let para = s.doc.para_mut(story, path)?;
-    para.mark.ins = None;
-    para.mark.del = None;
-    para.touch();
-    Ok(None)
+    flush_hf_candidates(&mut s.doc, deferred_hf, hf_candidates);
+    Ok(merged)
 }
 
 /// Remove the whole paragraph at `path` when a whole-paragraph revision on its mark resolved to
@@ -123,14 +130,26 @@ fn collect_section_hf_ids(sec: &wordcraft_doc::SectionProps, out: &mut std::coll
     }
 }
 
-/// Remove header/footer parts that belonged to `dropped` when no remaining section in `doc`
-/// (including document glossary Quick Parts) references them, so discarding a tracked section break
-/// before a table does not leave orphan header/footer parts behind.
-fn prune_unreferenced_hf_parts(doc: &mut wordcraft_doc::Document, dropped: &wordcraft_doc::SectionProps) {
-    let mut candidates = Vec::new();
-    for set in [&dropped.headers, &dropped.footers] {
-        candidates.extend([set.default, set.first, set.even].into_iter().flatten());
+/// Forward released header/footer candidate ids to `deferred` when bulk resolution will prune
+/// after all section snapshots are consumed, or prune them immediately for single-change resolve.
+fn flush_hf_candidates(
+    doc: &mut wordcraft_doc::Document,
+    deferred: Option<&mut std::collections::HashSet<u32>>,
+    candidates: std::collections::HashSet<u32>,
+) {
+    if candidates.is_empty() {
+        return;
     }
+    match deferred {
+        Some(buf) => buf.extend(candidates),
+        None => prune_unreferenced_hf_ids(doc, &candidates),
+    }
+}
+
+/// Remove header/footer parts in `candidates` when no remaining section in `doc` (including
+/// document glossary Quick Parts) references them, so discarding a tracked section break before a
+/// table or consuming a section `fmt_change` snapshot does not leave orphan header/footer parts.
+fn prune_unreferenced_hf_ids(doc: &mut wordcraft_doc::Document, candidates: &std::collections::HashSet<u32>) {
     if candidates.is_empty() {
         return;
     }
@@ -148,10 +167,10 @@ fn prune_unreferenced_hf_parts(doc: &mut wordcraft_doc::Document, dropped: &word
         }
     }
     for id in candidates {
-        if !live.contains(&id)
-            && doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+        if !live.contains(id)
+            && doc.parts.get(id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
         {
-            doc.parts.remove(&id);
+            doc.parts.remove(id);
         }
     }
 }
@@ -447,6 +466,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, accept));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
+    let mut deferred_hf = std::collections::HashSet::new();
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
@@ -456,7 +476,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             let is_last = s.doc.block(st, &path.with_last(path.last().saturating_add(1))).is_none();
             let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| (p.mark.del.is_some() && accept) || (p.mark.ins.is_some() && !accept));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), accept)?;
+            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), accept, Some(&mut deferred_hf))?;
             if trailing && remove_trailing_para(s, st, &path)? {
                 // Selection ends in the removed paragraph go to the end of the one before it;
                 // keep that offset through any later remapping when earlier edits resolve.
@@ -472,12 +492,20 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             }
         }
     }
+    // Collect any remaining section `fmt_change.old` header/footer ids (including `last_section`)
+    // before resolving containers and `last_section`, then prune any candidates left unreferenced.
+    for (_, sec) in s.doc.sections() {
+        if let Some(ch) = sec.fmt_change.as_deref() {
+            collect_section_hf_ids(&ch.old, &mut deferred_hf);
+        }
+    }
     // Tables, rows, cells, sections and style definitions.
     fmt_revisions::resolve_containers(&mut s.doc.body, accept, 0);
     for part in s.doc.parts.values_mut() {
         fmt_revisions::resolve_containers(&mut part.blocks, accept, 0);
     }
     fmt_revisions::resolve_section(&mut s.doc.last_section, accept);
+    prune_unreferenced_hf_ids(&mut s.doc, &deferred_hf);
     if s.doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
         for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
             fmt_revisions::resolve_style(st, accept);
@@ -1177,7 +1205,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
+        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept, None)?;
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }
