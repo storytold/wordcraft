@@ -243,6 +243,42 @@ struct SealedEntry {
     media_slot_withheld: bool,
 }
 
+/// Fixed-size typed reason for seal-time entry-identity loss, captured directly when the loss
+/// occurs (O(1) space, completely independent of `Acc::limits.notes`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdentityLossReason {
+    /// Unreadable archive entry at `index` had no recoverable name/identity.
+    UnnamedUnreadableEntry(usize),
+    /// Parsed central-directory record count disagreed with the reader after decoded duplicates.
+    DirectoryResidualDisagreement,
+}
+
+/// Fixed-size typed record of package-wide seal-time entry-discovery loss stored directly on
+/// [`SealedPackage`]. Replay reads this typed state and never searches the capped note buffer.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct SealLossReason {
+    truncated_counts: Option<(usize, usize)>,
+    identity_loss: Option<IdentityLossReason>,
+}
+
+impl SealLossReason {
+    fn format_note(self) -> Option<String> {
+        if let Some((declared, examined)) = self.truncated_counts {
+            return Some(format!("the archive declares {declared} entries; only the first {examined} were examined"));
+        }
+        match self.identity_loss {
+            Some(IdentityLossReason::UnnamedUnreadableEntry(index)) => {
+                Some(format!("entry {index} could not be read from the archive and was not checked"))
+            }
+            Some(IdentityLossReason::DirectoryResidualDisagreement) => Some(
+                "the zip directory record count disagrees with the reader after decoded duplicates; unaccounted records were not examined"
+                    .to_string(),
+            ),
+            None => None,
+        }
+    }
+}
+
 /// Sealed package state constructed by consuming a [`RawZip`] by value.
 /// All fields are private to `package::authority`; callers interact exclusively through
 /// [`SealedPackage::with_context`], [`CheckCtx`], branded [`PartRef`] handles, and sealed
@@ -269,12 +305,10 @@ pub struct SealedPackage {
     /// The archive declared more entries than the entry budget: the examined entry list is a
     /// prefix, so a part absent from `entries` is not proven absent from the archive.
     entries_truncated: bool,
-    /// Canonical seal-time coverage note recorded when `entries_truncated` was set during `seal()`.
-    entries_truncated_note: Option<String>,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     identity_incomplete: bool,
-    /// Canonical seal-time coverage note recorded when `identity_incomplete` was set during `seal()`.
-    identity_incomplete_note: Option<String>,
+    /// Fixed-size typed seal-loss state captured at seal time (O(1), independent of `limits.notes`).
+    seal_loss: SealLossReason,
     /// The raw central directory held more records than the entry budget (or was unavailable),
     /// so duplicate entry checking stopped early and later archive records were not checked.
     directory_truncated: bool,
@@ -309,7 +343,7 @@ impl SealedPackage {
     pub(crate) fn seal(mut raw: RawZip<'_>, acc: &mut Acc) -> Option<Self> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*2,field.coverage*2,field.entries*3";
+            collections: "field.bytes*2,field.entries*3";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -318,10 +352,7 @@ impl SealedPackage {
 
         let limits = acc.limits;
         let unique_count = raw.archive.len();
-        let seal_note_start = acc.coverage.len();
-        let (mut entries, entries_truncated, mut unknown_unreadable) = read_zip_entries(&mut raw.archive, limits, acc);
-        let entries_truncated_note = (unique_count > limits.entries)
-            .then(|| format!("the archive declares {unique_count} entries; only the first {} were examined", limits.entries));
+        let (mut entries, entries_truncated, mut unknown_unreadable, first_unnamed_unreadable) = read_zip_entries(&mut raw.archive, limits, acc);
         let (cd, directory_disagreement) = reader_checked_directory(raw.bytes, &raw.archive, limits.entries, acc);
 
         unknown_unreadable |= directory_disagreement;
@@ -342,16 +373,16 @@ impl SealedPackage {
         let (collapsed_names, unexplained) =
             run_unconditional_duplicate_check(UnconditionalArchiveFatalProof::DuplicateEntryNames, raw_view, &mut FindingSink::new(acc));
         unknown_unreadable |= unexplained;
-        let identity_incomplete_note = acc
-            .coverage
-            .get(seal_note_start..)
-            .and_then(|notes| {
-                notes.iter().find(|n| {
-                    (n.starts_with("entry ") && n.ends_with(" could not be read from the archive and was not checked") && n.find('(').is_none())
-                        || n.as_str() == "the zip directory record count disagrees with the reader after decoded duplicates; unaccounted records were not examined"
-                })
-            })
-            .cloned();
+        let seal_loss = SealLossReason {
+            truncated_counts: (unique_count > limits.entries).then_some((unique_count, limits.entries)),
+            identity_loss: if let Some(index) = first_unnamed_unreadable {
+                Some(IdentityLossReason::UnnamedUnreadableEntry(index))
+            } else if unexplained {
+                Some(IdentityLossReason::DirectoryResidualDisagreement)
+            } else {
+                None
+            },
+        };
         if unknown_unreadable {
             acc.set_unknown_unreadable();
         }
@@ -396,9 +427,8 @@ impl SealedPackage {
             reachable,
             xml_parts,
             entries_truncated,
-            entries_truncated_note,
             identity_incomplete: unknown_unreadable,
-            identity_incomplete_note,
+            seal_loss,
             directory_truncated,
             media_seal_queries: AtomicUsize::new(0),
         })
@@ -710,11 +740,8 @@ impl SealedPackage {
         if !self.discovery_unavailable(owner) {
             return None;
         }
-        if let Some(note) = &self.entries_truncated_note {
-            return Some(note.clone());
-        }
-        if let Some(note) = &self.identity_incomplete_note {
-            return Some(note.clone());
+        if let Some(note) = self.seal_loss.format_note() {
+            return Some(note);
         }
         match owner {
             Some(owner) => {
@@ -1761,7 +1788,10 @@ impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
         self.acc.note(message);
     }
 
-    /// Atomically record an explanatory coverage note and mark the run incomplete.
+    /// Atomically record an explanatory coverage note and mark the run incomplete (subject to
+    /// inherited `Acc::note` budget limits: at `limits.notes == 0`, no coverage notes are retained
+    /// while `incomplete = true` is still set; at positive caps, exhausting the budget replaces
+    /// the last slot with the deterministic truncation marker).
     pub(crate) fn note_incomplete(&mut self, message: String) {
         self.acc.note(message);
         self.acc.set_incomplete();
@@ -1769,10 +1799,11 @@ impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
 
     /// Atomically ensure the canonical seal-loss coverage note for `owner` is present in the
     /// current accumulator and mark the run incomplete whenever seal-time discovery loss occurred.
-    /// On the production path the identical seal note is already present in `acc`, so no duplicate
-    /// is emitted; on a fresh accumulator passed to `SealedPackage::context`, the canonical
-    /// seal-loss note is emitted atomically alongside `incomplete = true`, making a bare marker
-    /// with no note in the same report impossible.
+    /// Reads typed [`SealLossReason`] state directly from [`SealedPackage`] (never searching a
+    /// capped note list). On a fresh accumulator passed to `SealedPackage::with_context`, the
+    /// canonical seal-loss note is emitted atomically alongside `incomplete = true` (at any
+    /// positive `limits.notes` budget; at `limits.notes == 0`, inherited `Acc::note` retains no
+    /// coverage notes while still setting `incomplete = true`).
     pub(crate) fn mark_incomplete_for_seal_loss(&mut self, owner: Option<&str>) {
         let Some(note) = self.pkg.seal_loss_note(owner) else {
             return;
@@ -1898,7 +1929,7 @@ impl<'a> CentralDirectory<'a> {
 }
 
 /// Read bounded entries from the raw ZIP archive up to `limits.entries`, `limits.part_bytes`, and `limits.total_bytes`.
-fn read_zip_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, limits: Limits, acc: &mut Acc) -> (Vec<SealedEntry>, bool, bool) {
+fn read_zip_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, limits: Limits, acc: &mut Acc) -> (Vec<SealedEntry>, bool, bool, Option<usize>) {
     observation_contract! {
         rules: "-";
         collections: "field.entries*3,type.Vec*2";
@@ -1917,14 +1948,18 @@ fn read_zip_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, limits: Limits, ac
     let mut entries = Vec::new();
     let mut total: u64 = 0;
     let mut unknown_unreadable = false;
+    let mut first_unnamed_unreadable = None;
     for i in 0..limit {
         let (entry, unnamed_error) = read_single_entry(zip, i, limits, &mut total, acc);
         if let Some(entry) = entry {
             entries.push(entry);
         }
         unknown_unreadable |= unnamed_error;
+        if unnamed_error && first_unnamed_unreadable.is_none() {
+            first_unnamed_unreadable = Some(i);
+        }
     }
-    (entries, entries_truncated, unknown_unreadable)
+    (entries, entries_truncated, unknown_unreadable, first_unnamed_unreadable)
 }
 
 /// Read one entry from the raw ZIP archive while enforcing per-part and total decompression caps.
@@ -3386,6 +3421,38 @@ mod tests {
         let ct_report = ct_acc.finish();
         assert_eq!(ct_report.verdict, crate::Verdict::Incomplete);
         assert_eq!(ct_report.coverage_notes, vec!["[Content_Types].xml declarations were not fully examined; dependent absence checks were skipped"]);
+    }
+
+    #[test]
+    fn seal_budget_1_replay_preserves_exact_entry_identity_loss_reason() {
+        // Leading-slash twin ("/word/document.xml" beside "word/document.xml") triggers both a
+        // duplicate-record note and a directory-residual entry-identity-loss note at seal time.
+        // With `seal_budget = 1`, the sealing accumulator's capped note list overflows and loses
+        // the exact identity-loss text; replay into a fresh default-budget accumulator must still
+        // emit the exact entry-identity-loss reason note from typed state on `SealedPackage`.
+        let bytes = build_minimal_transitional_zip(&[(
+            "/word/document.xml",
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#,
+        )]);
+        let mut seal_acc = Acc::with_limits(Limits { notes: 1, ..Limits::default() });
+        let pkg = SealedPackage::open_and_seal(&bytes, &mut seal_acc).expect("archive must seal");
+        assert!(pkg.identity_incomplete, "fixture must establish entry-identity loss");
+        assert_eq!(
+            seal_acc.coverage,
+            vec!["coverage-note budget exhausted; additional explanations omitted"],
+            "seal_budget = 1 must overflow seal_acc.coverage before replay"
+        );
+
+        let mut fresh_acc = Acc::with_limits(Limits::default());
+        pkg.with_context(&mut fresh_acc, |ctx| {
+            ctx.mark_incomplete_for_seal_loss(Some("word/document.xml"));
+        });
+        let replay_report = fresh_acc.finish();
+        assert_eq!(replay_report.verdict, crate::Verdict::Incomplete);
+        assert_eq!(
+            replay_report.coverage_notes,
+            vec!["the zip directory record count disagrees with the reader after decoded duplicates; unaccounted records were not examined"]
+        );
     }
 
     #[test]
