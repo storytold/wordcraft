@@ -256,15 +256,45 @@ def discover_fields(sources):
         FIELDS.update(discovered_fields(text))
 
 
-def module_candidates(name, module):
-    parent = Path(name).parent
-    stem = Path(name).stem
+def module_base_dir(name, inline_path=()):
+    path = Path(name)
+    if name in ('lib.rs', 'main.rs') or path.name == 'mod.rs':
+        base = path.parent
+    else:
+        base = path.parent / path.stem
+    for segment in inline_path:
+        base = base / segment
+    return base
+
+
+def module_candidates(name, module, inline_path=()):
+    base = module_base_dir(name, inline_path)
     return [
-        (parent / f'{module}.rs').as_posix(),
-        (parent / stem / f'{module}.rs').as_posix(),
-        (parent / module / 'mod.rs').as_posix(),
-        (parent / stem / module / 'mod.rs').as_posix(),
+        (base / f'{module}.rs').as_posix(),
+        (base / module / 'mod.rs').as_posix(),
     ]
+
+
+def parse_module_decl(decl):
+    if isinstance(decl, str):
+        return decl, ()
+    return decl[-1], tuple(decl[:-1])
+
+
+def resolve_external_module(name, decl, sources, allowed_targets, errors):
+    module, inline_path = parse_module_decl(decl)
+    label = '::'.join((*inline_path, module)) if inline_path else module
+    candidates = module_candidates(name, module, inline_path)
+    present = [candidate for candidate in candidates if candidate in sources]
+    if not present:
+        errors.append(f'{name}: external module {label} has no supplied audited source or explicit excluded table/test/policy source')
+        return
+    if len(present) > 1:
+        errors.append(f'{name}: external module {label} is ambiguous across supplied sources {present}')
+        return
+    target = present[0]
+    if target not in allowed_targets:
+        errors.append(f'{name}: external module {label} resolves to excluded test source {target} without #[cfg(test)]')
 
 
 
@@ -401,17 +431,14 @@ def declarations(sources):
     FIELDS.update(f for file in recognized.values() for f in file['collection_fields'])
     enum_variants = [v for file in recognized.values() for v in file['enum_variants']]
     field_key=frozenset(FIELDS); variant_key=tuple(enum_variants); rule_key=tuple(sorted(known_rules))
+    allowed_prod_modules = set(audited) | EXCLUDED_TABLE_POLICY_SOURCES
     for name,text in sorted(sources.items()):
         if name in EXCLUDED_SOURCES:
             continue
-        for module in recognized[name]['modules']:
-            candidates = module_candidates(name, module)
-            if not any(candidate in audited or candidate in EXCLUDED_TABLE_POLICY_SOURCES for candidate in candidates):
-                errors.append(f'{name}: external module {module} has no supplied audited source or explicit excluded table/test/policy source')
-        for module in recognized[name].get('test_modules', ()):
-            candidates = module_candidates(name, module)
-            if not any(candidate in sources for candidate in candidates):
-                errors.append(f'{name}: external module {module} has no supplied audited source or explicit excluded table/test/policy source')
+        for decl in recognized[name]['modules']:
+            resolve_external_module(name, decl, sources, allowed_prod_modules, errors)
+        for decl in recognized[name].get('test_modules', ()):
+            resolve_external_module(name, decl, sources, sources, errors)
         surface = surface_text(name, tuple(recognized[name]['surface']), sources['lib.rs'])
         if re.search(r'\bPackageRegistryContext\b|(?:\.|::)\s*contexts\b', surface):
             errors.append(f'{name}: module-scope package-registry aliases/queries are unsupported')
@@ -1151,6 +1178,128 @@ def case_pool(rows, mutations, controls, jobs, timings):
 
 
 def module_audit_self_test(sources, rows):
+    # Rust 2018 candidate resolution unit checks: crate roots (`lib.rs`, `main.rs`) and `mod.rs`
+    # own their parent directory; other files own `<parent>/<stem>/`; inline `mod` nesting extends
+    # that directory.
+    assert module_candidates('lib.rs', 'model_tests') == ['model_tests.rs', 'model_tests/mod.rs']
+    assert module_candidates('main.rs', 'model_tests') == ['model_tests.rs', 'model_tests/mod.rs']
+    assert module_candidates('package.rs', 'authority') == ['package/authority.rs', 'package/authority/mod.rs']
+    assert module_candidates('package/mod.rs', 'authority') == ['package/authority.rs', 'package/authority/mod.rs']
+    assert module_candidates('sub/lib.rs', 'child') == ['sub/lib/child.rs', 'sub/lib/child/mod.rs']
+    assert module_candidates('lib.rs', 'inner', ('outer',)) == ['outer/inner.rs', 'outer/inner/mod.rs']
+    assert module_candidates('package.rs', 'leaf', ('outer', 'mid')) == ['package/outer/mid/leaf.rs', 'package/outer/mid/leaf/mod.rs']
+    assert module_candidates('package/mod.rs', 'leaf', ('outer',)) == ['package/outer/leaf.rs', 'package/outer/leaf/mod.rs']
+
+    # Astra Finding 1 mutation: removing `#[cfg(test)]` from root `mod model_tests;`, adding an
+    # unregistered Vec consumer to `src/model_tests.rs`, and supplying a clean decoy
+    # `src/lib/model_tests.rs` must be REJECTED (rustc loads `src/model_tests.rs`, not `lib/model_tests.rs`).
+    astra_decoy = dict(sources)
+    replaced_model = astra_decoy['lib.rs'].replace(
+        '#[cfg(test)]\n#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]\nmod model_tests;',
+        '#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]\nmod model_tests;',
+        1,
+    )
+    assert replaced_model != astra_decoy['lib.rs'], 'expected #[cfg(test)] mod model_tests in lib.rs'
+    astra_decoy['lib.rs'] = replaced_model
+    astra_decoy['model_tests.rs'] += '\nfn unregistered_vec_leak() -> Vec<u8> { Vec::new() }\n'
+    astra_decoy['lib/model_tests.rs'] = 'pub fn clean_decoy() {}\n'
+    try:
+        declarations(astra_decoy)
+    except ValueError as error:
+        assert 'lib.rs: external module model_tests resolves to excluded test source model_tests.rs' in str(error), (
+            f'unexpected diagnostic for Astra decoy mutation: {error}'
+        )
+    else:
+        raise AssertionError('audit accepted unconditional root mod model_tests via unrelated lib/model_tests.rs decoy')
+
+    # Clean control for Astra Finding 1: keeping `#[cfg(test)]` on `mod model_tests;` accepts
+    # `src/model_tests.rs` as the resolved test-excluded file (even with an unrelated clean file).
+    clean_control = dict(sources)
+    assert declarations(clean_control) == rows, 'pristine crate with #[cfg(test)] mod model_tests must pass audit'
+
+    # Ambiguity between `foo.rs` and `foo/mod.rs` must be rejected (matches rustc E0761).
+    ambiguous = dict(sources)
+    ambiguous['lib.rs'] += '\nmod ambig_probe;\n'
+    ambiguous['ambig_probe.rs'] = 'pub fn a() {}\n'
+    ambiguous['ambig_probe/mod.rs'] = 'pub fn b() {}\n'
+    try:
+        declarations(ambiguous)
+    except ValueError as error:
+        assert 'lib.rs: external module ambig_probe is ambiguous' in str(error), f'unexpected diagnostic for ambiguous module: {error}'
+    else:
+        raise AssertionError('audit accepted ambiguous external module with both .rs and /mod.rs')
+
+    # Non-root file (`package.rs`) must NOT resolve `mod sibling_decoy;` to sibling `sibling_decoy.rs`.
+    sibling_decoy = dict(sources)
+    sibling_decoy['package.rs'] += '\nmod sibling_decoy;\n'
+    sibling_decoy['sibling_decoy.rs'] = 'pub fn wrong_dir() {}\n'
+    try:
+        declarations(sibling_decoy)
+    except ValueError as error:
+        assert 'package.rs: external module sibling_decoy has no supplied audited source' in str(error), (
+            f'unexpected diagnostic for sibling decoy: {error}'
+        )
+    else:
+        raise AssertionError('audit allowed package.rs external module to resolve to sibling root file')
+
+    # `mod.rs` file owns its parent directory (`dir_mod/mod.rs` -> `dir_mod/child.rs`, never `dir_mod/mod/child.rs`).
+    mod_rs_wrong = dict(sources)
+    mod_rs_wrong['lib.rs'] += '\nmod dir_mod;\n'
+    mod_rs_wrong['dir_mod/mod.rs'] = 'mod child;\n'
+    mod_rs_wrong['dir_mod/mod/child.rs'] = 'pub fn wrong() {}\n'
+    try:
+        declarations(mod_rs_wrong)
+    except ValueError as error:
+        assert 'dir_mod/mod.rs: external module child has no supplied audited source' in str(error), (
+            f'unexpected diagnostic for mod.rs wrong-dir decoy: {error}'
+        )
+    else:
+        raise AssertionError('audit allowed dir_mod/mod.rs external module to resolve to dir_mod/mod/child.rs')
+
+    mod_rs_clean = dict(sources)
+    mod_rs_clean['lib.rs'] += '\nmod dir_mod;\n'
+    mod_rs_clean['dir_mod/mod.rs'] = 'mod child;\n'
+    mod_rs_clean['dir_mod/child.rs'] = 'pub fn ok() {}\n'
+    assert declarations(mod_rs_clean) == rows, 'clean mod.rs -> sibling child.rs should pass audit'
+
+    # Nested inline-module declaration case: `#[cfg(test)] mod outer { mod inner; }` resolves
+    # relative to `<dir(F)>/outer/`, rejecting wrong-directory decoys and accepting the rustc path.
+    nested_inline_wrong = dict(sources)
+    nested_inline_wrong['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
+    nested_inline_wrong['inner_probe.rs'] = 'pub fn wrong_root() {}\n'
+    nested_inline_wrong['lib/outer_probe/inner_probe.rs'] = 'pub fn wrong_lib_dir() {}\n'
+    try:
+        declarations(nested_inline_wrong)
+    except ValueError as error:
+        assert 'lib.rs: external module outer_probe::inner_probe has no supplied audited source' in str(error), (
+            f'unexpected diagnostic for nested inline wrong-dir decoy: {error}'
+        )
+    else:
+        raise AssertionError('audit accepted nested inline module declaration via wrong directory')
+
+    nested_inline_clean = dict(sources)
+    nested_inline_clean['lib.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
+    nested_inline_clean['outer_probe/inner_probe.rs'] = 'pub fn ok() {}\n'
+    assert declarations(nested_inline_clean) == rows, 'clean nested inline module declaration in lib.rs should pass audit'
+
+    nested_inline_pkg_wrong = dict(sources)
+    nested_inline_pkg_wrong['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
+    nested_inline_pkg_wrong['outer_probe/inner_probe.rs'] = 'pub fn missing_package_dir() {}\n'
+    nested_inline_pkg_wrong['package/inner_probe.rs'] = 'pub fn missing_outer_dir() {}\n'
+    try:
+        declarations(nested_inline_pkg_wrong)
+    except ValueError as error:
+        assert 'package.rs: external module outer_probe::inner_probe has no supplied audited source' in str(error), (
+            f'unexpected diagnostic for nested inline package wrong-dir decoy: {error}'
+        )
+    else:
+        raise AssertionError('audit accepted nested inline module declaration in package.rs via wrong directory')
+
+    nested_inline_pkg_clean = dict(sources)
+    nested_inline_pkg_clean['package.rs'] += '\n#[cfg(test)]\nmod outer_probe {\n    mod inner_probe;\n}\n'
+    nested_inline_pkg_clean['package/outer_probe/inner_probe.rs'] = 'pub fn ok() {}\n'
+    assert declarations(nested_inline_pkg_clean) == rows, 'clean nested inline module declaration in package.rs should pass audit'
+
     # Unconditional production modules ending in `_tests.rs` must still be audited, never skipped by suffix.
     nested_leak = dict(sources)
     nested_leak['package.rs'] += '\nmod fixture_tests;\n'

@@ -169,8 +169,9 @@ struct Audit {
     readers: Vec<Value>,
     derive_context: bool,
     scope: Vec<String>,
-    modules: Vec<String>,
-    test_modules: Vec<String>,
+    mod_path: Vec<String>,
+    modules: Vec<Vec<String>>,
+    test_modules: Vec<Vec<String>>,
     templates: HashMap<String, Template>,
     depth: usize,
     in_unit: usize,
@@ -233,6 +234,21 @@ impl Audit {
                 self.depth -= 1;
             }
             Err(e) => self.fail(format!("unsupported item macro expansion: {e}")),
+        }
+    }
+    fn collect_test_modules(&mut self, items: &[Item], inline_path: &mut Vec<String>) {
+        for item in items {
+            if let Item::Mod(m) = item {
+                if let Some((_, nested)) = &m.content {
+                    inline_path.push(ident(&m.ident));
+                    self.collect_test_modules(nested, inline_path);
+                    inline_path.pop();
+                } else {
+                    let mut path = inline_path.clone();
+                    path.push(ident(&m.ident));
+                    self.test_modules.push(path);
+                }
+            }
         }
     }
     fn expression_list(&mut self, stream: TokenStream) {
@@ -395,14 +411,25 @@ impl<'ast> Visit<'ast> for Audit {
             }
             Item::Mod(m)
                 if m.content.is_some()
-                    && m.attrs.iter().any(|a| matches!(&a.meta, Meta::List(l) if l.path.is_ident("cfg") && l.tokens.to_string() == "test")) => {} // Inline unit tests are explicitly outside the production audit.
+                    && m.attrs.iter().any(|a| matches!(&a.meta, Meta::List(l) if l.path.is_ident("cfg") && l.tokens.to_string() == "test")) =>
+            {
+                // Inline unit tests are explicitly outside the production audit, while external
+                // `mod foo;` declarations inside them still record their inline-module path stack.
+                if let Some((_, items)) = &m.content {
+                    let mut inline_path = self.mod_path.clone();
+                    inline_path.push(ident(&m.ident));
+                    self.collect_test_modules(items, &mut inline_path);
+                }
+            }
             Item::Mod(m) if m.content.is_none() => {
                 let is_cfg_test =
                     m.attrs.iter().any(|a| matches!(&a.meta, Meta::List(l) if l.path.is_ident("cfg") && l.tokens.to_string() == "test"));
+                let mut path = self.mod_path.clone();
+                path.push(ident(&m.ident));
                 if is_cfg_test {
-                    self.test_modules.push(ident(&m.ident));
+                    self.test_modules.push(path);
                 } else {
-                    self.modules.push(ident(&m.ident));
+                    self.modules.push(path);
                 }
                 visit::visit_item_mod(self, m);
             }
@@ -663,6 +690,7 @@ fn audit(name: &str, source: &str, templates: HashMap<String, Template>) -> Chec
         readers: vec![],
         derive_context: false,
         scope: vec![],
+        mod_path: vec![],
         modules: vec![],
         test_modules: vec![],
         templates,
@@ -924,5 +952,24 @@ mod cache_tests {
         assert_eq!(template_fingerprint(&left), template_fingerprint(&right));
         left.insert("a".into(), parse("macro_rules! a { ($name:literal) => { const N: u8 = $name; }; }"));
         assert_ne!(template_fingerprint(&left), template_fingerprint(&right));
+    }
+
+    #[test]
+    fn external_modules_preserve_inline_module_path_stack() {
+        let src = r#"
+            mod prod_child;
+            #[cfg(test)]
+            mod root_tests;
+            #[cfg(test)]
+            mod outer {
+                mod inner;
+                mod mid {
+                    mod leaf;
+                }
+            }
+        "#;
+        let (data, _) = audit("lib.rs", src, HashMap::new()).unwrap();
+        assert_eq!(data["modules"], json!([["prod_child"]]));
+        assert_eq!(data["test_modules"], json!([["root_tests"], ["outer", "inner"], ["outer", "mid", "leaf"]]));
     }
 }
