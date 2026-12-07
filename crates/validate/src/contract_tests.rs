@@ -308,11 +308,23 @@ fn raw_identifier_mutations_are_flagged_by_boundary_and_visibility_audits() {
     let err = audit_crate_boundary(&tmp.root).expect_err("extra r#Withheld(...) constructor must fail authority surface audit");
     assert!(err.contains("Withheld"), "expected Withheld constructor count error, got: {err}");
 
+    // Positive control: raw-spelled `r#SealedPackage` with all-private fields must be recognized
+    // and accepted without error.
+    let raw_sealed_private_fields = orig_authority.replacen("pub struct SealedPackage {", "pub struct r#SealedPackage {", 1);
+    assert_ne!(raw_sealed_private_fields, orig_authority, "expected SealedPackage definition in authority.rs");
+    fs::write(&authority_path, &raw_sealed_private_fields).unwrap();
+    audit_crate_boundary(&tmp.root).expect("raw-spelled r#SealedPackage with only private fields must pass authority surface audit");
+
+    // Negative case: raw-spelled `r#SealedPackage` with a `pub` field must fail with the specific
+    // field-visibility error (not a missing-definition lookup error).
     let raw_sealed_pub_field = orig_authority.replacen("pub struct SealedPackage {", "pub struct r#SealedPackage {\n    pub leak: u8,", 1);
     assert_ne!(raw_sealed_pub_field, orig_authority, "expected SealedPackage definition in authority.rs");
     fs::write(&authority_path, &raw_sealed_pub_field).unwrap();
     let err = audit_crate_boundary(&tmp.root).expect_err("pub field on r#SealedPackage must fail authority surface audit");
-    assert!(err.contains("SealedPackage"), "expected SealedPackage pub-field error, got: {err}");
+    assert_eq!(
+        err, "SealedPackage must not expose any pub or pub(...) fields",
+        "expected specific SealedPackage pub-field visibility error, got: {err}"
+    );
 
     fs::write(&authority_path, &orig_authority).unwrap();
     audit_crate_boundary(&tmp.root).expect("restored temporary copy must pass full audit");
