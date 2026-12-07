@@ -88,14 +88,21 @@ pub fn save(ext: &str, doc: &Document, opts: &crate::io::ExportOptions) -> Optio
         "xml" if opts.word2003 => Some(wordcraft_docx::write_wordml2003(doc).map_err(|e| e.to_string())),
         "xml" => Some(wordcraft_docx::write_flat(doc).map_err(|e| e.to_string())),
         "png" => Some(render_png(doc, 0, 2.0, opts)),
-        "pdf" => {
-            // Output shows the fields Word fills in as it prints (see `output_fields`).
-            let out = crate::cmd::references::output_fields(doc);
-            let doc = out.as_ref().unwrap_or(doc);
-            Some(crate::strict::export_pdf(&pdf_document(doc), opts))
-        }
+        "pdf" => Some(export_pdf(doc, opts, |_| {})),
         other => wordcraft_formats::export_with(other, doc, &wordcraft_formats::ExportOptions { comments: opts.markup && opts.comments }),
     }
+}
+
+/// Write the PDF and let the caller inspect its rendered layout.
+pub(crate) fn export_pdf(
+    doc: &Document,
+    opts: &crate::io::ExportOptions,
+    inspect: impl FnOnce(&wordcraft_layout::DocLayout),
+) -> Result<Vec<u8>, String> {
+    // Output shows the fields Word fills in as it prints.
+    let out = crate::cmd::references::output_fields(doc);
+    let doc = out.as_ref().unwrap_or(doc);
+    crate::strict::export_pdf(&pdf_document(doc), opts, inspect)
 }
 
 /// A UTC date and time (a `Z` or an offset) as Word writes `w:date`: the wall-clock time in the
