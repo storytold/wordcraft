@@ -1,6 +1,6 @@
 //! File › Options › Advanced › Picture memory limit (`file.options` `pictureMemoryMiB`). The limit
 //! is one for the whole process, so these tests live here, apart from the unit tests that rely on
-//! the default; they are the only ones in this binary that change it, and they run one at a time.
+//! the default; they and the tests that rely on its default (`picture_reduce`) run one at a time.
 
 use std::sync::Mutex;
 
@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 use wordcraft_engine::Session;
 use wordcraft_engine::cmd::insert::base64_encode;
 
-/// Held by every test that changes the limit; each puts the default back before it lets go.
-static LIMIT: Mutex<()> = Mutex::new(());
+/// Held by every test that changes the limit (each puts the default back before it lets go) or
+/// relies on its default.
+pub(crate) static LIMIT: Mutex<()> = Mutex::new(());
 
 /// A PNG whose header declares `w` × `h` pixels (8-bit RGB) over the data of an 8 × 8 one:
 /// refused from the header when it is over the limit, and failing to decode when it is not.

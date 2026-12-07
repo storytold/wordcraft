@@ -497,6 +497,7 @@ impl Session {
                         | "picture.transparency"
                         | "picture.removeBackground"
                         | "picture.compress"
+                        | "picture.reduce"
                         | "picture.style"
                         | "picture.border"
                         | "arrange.rotate"

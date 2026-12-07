@@ -165,6 +165,13 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"maxPixels"?: n}"#)
         .when(has_any_picture),
+        CommandSpec::new("picture.reduce", "Reduce Picture Size", "Picture Format › Size", super::reduce::reduce)
+            .params(
+                r#"{"ratio"?: 0.01..1 (each side), "fit"?: true (the largest size that shows within the picture memory limit), "ppi"?: n (that resolution at the picture's size on the page), "target"?: "selected|all|tooLarge"} (default: the size that shows for a picture too large to show, else 220 ppi; returns each picture's old and new pixels, bytes and how it was read)"#,
+            ),
+        CommandSpec::new("picture.tooLarge", "Pictures Too Large to Show", "Picture Format › Size", super::reduce::too_large)
+            .params(r#"{} (the body's pictures over the picture memory limit, with the size that shows and whether raising the limit would show them)"#)
+            .pure(),
         CommandSpec::new("picture.reset", "Reset Picture", "Picture Format › Adjust", |s, v| each_picture(s, |s| reset(s, v))).when(has_any_picture),
         CommandSpec::new("picture.change", "Change Picture", "Picture Format › Adjust", |s, v| {
             let bytes = if let Some(d) = p::str(v, "data") {

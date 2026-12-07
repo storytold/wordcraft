@@ -11,6 +11,7 @@ mod odt_password;
 mod odt_sections;
 mod odt_toc;
 mod picture_memory;
+mod picture_reduce;
 mod recovery_format;
 #[cfg(not(target_arch = "wasm32"))]
 mod rtf_sections;

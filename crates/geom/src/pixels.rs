@@ -41,6 +41,51 @@ pub fn budget_square_side(budget: u64) -> u32 {
     u32::try_from(side).unwrap_or(u32::MAX)
 }
 
+/// The pixel size a `w` × `h` picture is brought down to so that it shows: its decode fits
+/// `budget` bytes ([`decode_fits`]) and no side is past `max_side`. Both sides shrink by one ratio,
+/// as closely as whole pixels allow; a picture that already shows keeps its size.
+pub fn fit_within(w: u32, h: u32, budget: u64, max_side: u32) -> (u32, u32) {
+    let (w, h, max_side) = (w.max(1), h.max(1), max_side.max(1));
+    let longest = w.max(h);
+    let (w, h) = if longest > max_side { (scaled(w, max_side, longest), scaled(h, max_side, longest)) } else { (w, h) };
+    fit_pixels(w, h, budget / 8)
+}
+
+/// `n × num / den`, rounded down, at least 1.
+fn scaled(n: u32, num: u32, den: u32) -> u32 {
+    let v = u64::from(n) * u64::from(num) / u64::from(den.max(1));
+    u32::try_from(v).unwrap_or(u32::MAX).max(1)
+}
+
+/// `w` × `h` with each side multiplied by `ratio` (0 to 1), rounded, each side at least 1 and at
+/// most its own.
+pub fn reduced_size(w: u32, h: u32, ratio: f64) -> (u32, u32) {
+    let ratio = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 1.0 };
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "A rounded value within 0..=side, which a u32 holds.")]
+    let side = |n: u32| ((f64::from(n) * ratio).round() as u32).clamp(1, n.max(1));
+    (side(w), side(h))
+}
+
+/// Pixels an inch on the page of a picture of `pixels` shown at `shown` points, with `crop`
+/// (left, top, right, bottom: shares of the picture cut off): the lower of its two sides'. None
+/// when it isn't shown at a size.
+pub fn shown_ppi(pixels: (u32, u32), shown: (f32, f32), crop: [f32; 4]) -> Option<f64> {
+    let along = |px: u32, pt: f32, lo: f32, hi: f32| {
+        let inches = f64::from(pt) / 72.0;
+        let visible = f64::from(px) * f64::from((1.0 - lo - hi).clamp(0.05, 1.0));
+        (inches > 0.0 && visible > 0.0).then(|| visible / inches)
+    };
+    let ppi = along(pixels.0, shown.0, crop[0], crop[2])?.min(along(pixels.1, shown.1, crop[1], crop[3])?);
+    ppi.is_finite().then_some(ppi)
+}
+
+/// The per-side ratio (at most 1) that brings a picture down to `ppi` pixels an inch on the page
+/// ([`shown_ppi`]): the side with fewer pixels an inch decides, so neither falls below `ppi`. 1
+/// when it is already at or below `ppi`, or isn't shown at a size.
+pub fn ratio_for_ppi(pixels: (u32, u32), shown: (f32, f32), crop: [f32; 4], ppi: f32) -> f64 {
+    shown_ppi(pixels, shown, crop).map_or(1.0, |now| (f64::from(ppi) / now).min(1.0))
+}
+
 /// Most pixels one page raster may hold (400 MB of RGBA8); larger requests are scaled down.
 pub const MAX_RASTER_PIXELS: u64 = 100_000_000;
 
@@ -131,6 +176,36 @@ mod tests {
             let side = budget_square_side(budget);
             assert!(decode_fits(side, side, budget) && !decode_fits(side + 1, side + 1, budget), "{budget}: {side}");
         }
+    }
+
+    /// The size a picture is brought down to shows (within the budget and the side limit), keeps
+    /// its shape, and is not needlessly small; one that shows keeps its size.
+    #[test]
+    fn a_picture_fitted_within_a_budget_shows_and_keeps_its_shape() {
+        for (w, h, side) in [(40_000, 30_000, 30_000), (9_000, 9_000, 30_000), (60_000, 500, 30_000), (12_000, 8_000, 5_000)] {
+            let (fw, fh) = fit_within(w, h, MAX_DECODED_BYTES, side);
+            assert!(decode_fits(fw, fh, MAX_DECODED_BYTES) && fw.max(fh) <= side, "{w} × {h} → {fw} × {fh}");
+            let (aspect, fitted) = (f64::from(w) / f64::from(h), f64::from(fw) / f64::from(fh));
+            assert!((fitted / aspect - 1.0).abs() < 0.01, "{w} × {h} → {fw} × {fh}");
+            let grown = reduced_size(w, h, (f64::from(fw) + 2.0) / f64::from(w));
+            assert!(!decode_fits(grown.0, grown.1, MAX_DECODED_BYTES) || grown.0.max(grown.1) > side, "{w} × {h} → {fw} × {fh}: not the largest");
+        }
+        assert_eq!(fit_within(800, 600, MAX_DECODED_BYTES, 30_000), (800, 600));
+    }
+
+    /// A picture with more pixels an inch than asked comes down to it on the side with fewer, a
+    /// crop counting what it hides; one with fewer stays as it is.
+    #[test]
+    fn the_ratio_for_a_resolution_counts_the_size_shown_and_the_crop() {
+        // 4400 pixels across 2 inches: 2200 ppi, ten times 220.
+        let r = ratio_for_ppi((4400, 4400), (144.0, 144.0), [0.0; 4], 220.0);
+        assert!((r - 0.1).abs() < 1e-6, "{r}");
+        let cropped = ratio_for_ppi((4400, 4400), (144.0, 144.0), [0.25, 0.0, 0.25, 0.0], 220.0);
+        assert!(cropped > r, "half the width shown across the same inches holds fewer pixels an inch: {cropped}");
+        let stretched = ratio_for_ppi((4400, 4400), (144.0, 288.0), [0.0; 4], 220.0);
+        assert!(stretched > r, "the taller side has fewer pixels an inch and decides: {stretched}");
+        assert!((ratio_for_ppi((400, 300), (288.0, 216.0), [0.0; 4], 220.0) - 1.0).abs() < f64::EPSILON, "below 220 ppi already");
+        assert!((ratio_for_ppi((400, 300), (0.0, 0.0), [0.0; 4], 220.0) - 1.0).abs() < f64::EPSILON, "no size shown");
     }
 
     #[test]

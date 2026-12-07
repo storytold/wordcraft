@@ -1,12 +1,14 @@
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowContainer as _, SideLabel};
-use craft::ui::display::Text;
+use craft::ui::display::{Shade, Text};
+use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Stack;
 use craft::ui::patterns::form_dialogs::FormCx;
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::{Label, LengthUnits};
+use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::sections::Section;
+use craft::ui::style::TypeRole;
 use craft::ui::text::NumberField;
 use egui::Ui;
 use serde::{Deserialize, Serialize};
@@ -42,6 +44,9 @@ pub struct SizeForm {
     /// The original size before the crop, and a bitmap's pixels, as shown.
     pub uncropped: Option<(f32, f32)>,
     pub pixels: Option<(u32, u32)>,
+    /// Picture resolution (Reduce Picture Size); None for a shape, or a picture whose header
+    /// can't be read.
+    pub reduce: Option<ReduceForm>,
     /// What the form was read from (see [`seen`]).
     #[serde(skip)]
     seen: Seen,
@@ -76,6 +81,7 @@ impl SizeForm {
             _ => None,
         };
         let original = wordcraft_engine::cmd::objects::cropped_original_size(&app.session, &o);
+        let reduce = ReduceForm::read(app, &o, (w, h));
         Some(SizeForm {
             at,
             width: w,
@@ -86,6 +92,7 @@ impl SizeForm {
             original,
             uncropped: full.map(|f| (f.w, f.h)),
             pixels: full.and_then(|f| f.pixels),
+            reduce,
             seen: seen(&o, (w, h)),
             lengths: Some(crate::options::lengths(app.session.units())),
             dirty_w: false,
@@ -189,7 +196,7 @@ impl WordForm for SizeForm {
         tl!("Size").to_string().into()
     }
 
-    fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
+    fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, asks: &mut Vec<Asks>) -> bool {
         let lengths = self.lengths.unwrap_or_else(points);
         // A value already outside the range (a 1 px picture is 0.75 pt) is shown as it is; only a typed
         // change is applied.
@@ -228,6 +235,9 @@ impl WordForm for SizeForm {
                 }
             });
         }
+        if let Some(reduce) = &mut self.reduce {
+            reduce.show(ui, asks);
+        }
         true
     }
 
@@ -236,6 +246,106 @@ impl WordForm for SizeForm {
             return Vec::new();
         }
         vec![("picture.size".to_string(), self.params())]
+    }
+}
+
+/// The Size dialog's Picture resolution section: Reduce Picture Size (`picture.reduce`) for the
+/// picture, every picture, or every picture too large to show.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReduceForm {
+    /// The picture's pixels as they are (after any earlier edit).
+    pub pixels: (u32, u32),
+    /// Whether it shows within the picture memory limit.
+    pub shows: bool,
+    /// The most each side keeps for it to show, percent.
+    pub fit_percent: f64,
+    /// Pixels an inch at its size on the page, its crop counted; None when it isn't shown at a size.
+    pub ppi: Option<f64>,
+    /// Each side kept, percent: the slider.
+    pub percent: f64,
+    /// `picture.reduce`'s `target`: `selected`, `all` or `tooLarge`.
+    pub target: String,
+}
+
+impl ReduceForm {
+    fn read(app: &WordApp, o: &wordcraft_doc::para::InlineObject, shown: (f32, f32)) -> Option<ReduceForm> {
+        let wordcraft_doc::para::InlineObject::Image { crop, .. } = o else { return None };
+        let fit = wordcraft_engine::cmd::objects::reduce_fit(&app.session, o)?;
+        // Whole percents, rounded down, so the starting one never asks for more than shows.
+        let percent = |ratio: f64| (ratio * 100.0).floor().clamp(1.0, 100.0);
+        Some(ReduceForm {
+            pixels: fit.pixels,
+            shows: fit.shows,
+            fit_percent: percent(fit.fit_ratio()),
+            ppi: wordcraft_geom::shown_ppi(fit.pixels, shown, *crop),
+            percent: percent(fit.start_ratio()),
+            target: "selected".to_string(),
+        })
+    }
+
+    /// The pixels each side keeps at the slider's percent.
+    fn reduced(&self) -> (u32, u32) {
+        wordcraft_geom::reduced_size(self.pixels.0, self.pixels.1, self.percent / 100.0)
+    }
+
+    /// `picture.reduce` parameters: the slider's ratio for this picture, its resolution for every
+    /// picture (each at its own size on the page), and each one's own fit for the pictures too
+    /// large to show.
+    pub fn params(&self) -> Value {
+        match self.target.as_str() {
+            "tooLarge" => json!({"fit": true, "target": "tooLarge"}),
+            "all" => match self.ppi {
+                Some(ppi) => json!({"ppi": (ppi * self.percent / 100.0).round().max(1.0), "target": "all"}),
+                None => json!({"ratio": self.percent / 100.0, "target": "all"}),
+            },
+            _ => json!({"ratio": self.percent / 100.0}),
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui, asks: &mut Vec<Asks>) {
+        Section::new(tl!("Picture resolution").to_string()).show(ui, |ui, _| {
+            if !self.shows {
+                let most = format!("{:.0}", self.fit_percent);
+                let line = tl!("This picture is too large to show. Reduce it to {percent}% or less to show it.");
+                Text::new(crate::i18n::fmt(line, &[("percent", &most)])).show(ui);
+            }
+            SliderField::new(tl!("Reduce to"), Bind::bound(&mut self.percent), 1.0..=100.0)
+                .step(1.0)
+                .field_decimals(FieldDecimals::Fixed(0))
+                .layout(SliderFieldLayout::Inline)
+                .unit_kind(UnitKind::Percent)
+                .show(ui);
+            let (w, h) = self.reduced();
+            let mib = (u64::from(w) * u64::from(h) * 8).div_ceil(wordcraft_engine::MIB).to_string();
+            let (ws, hs) = (w.to_string(), h.to_string());
+            let size = crate::i18n::fmt(tl!("{width} × {height} pixels, {mib} MiB to show"), &[("width", &ws), ("height", &hs), ("mib", &mib)]);
+            Text::new(size).role(TypeRole::Caption).show(ui);
+            if let Some(ppi) = self.ppi {
+                let at = format!("{:.0}", ppi * self.percent / 100.0);
+                let line = if ppi <= f64::from(wordcraft_engine::cmd::objects::PRINT_PPI) {
+                    crate::i18n::fmt(tl!("{ppi} ppi at this size: no more than print needs already"), &[("ppi", &at)])
+                } else {
+                    crate::i18n::fmt(tl!("{ppi} ppi at this size (print needs about 220)"), &[("ppi", &at)])
+                };
+                Text::new(line).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
+            }
+            captioned(ui, tl!("Apply to").to_string(), |name, ui| {
+                RadioGroup::new(name, Bind::bound(&mut self.target)).show(ui, |ui, _| {
+                    Stack::new().show(ui, |ui, _| {
+                        Radio::new("selected".to_string()).label(tl!("This picture").to_string()).show(ui);
+                        Radio::new("all".to_string()).label(tl!("All pictures, to this resolution").to_string()).show(ui);
+                        Radio::new("tooLarge".to_string())
+                            .label(tl!("All pictures too large to show, each to the size that shows").to_string())
+                            .show(ui);
+                    });
+                });
+            });
+            let unchanged = self.target == "selected" && self.reduced() == self.pixels;
+            if Button::new(tl!("Reduce").to_string()).enabled(!unchanged).show(ui).clicked() {
+                asks.push(Asks::Run("picture.reduce".into(), self.params()));
+            }
+        });
     }
 }
 

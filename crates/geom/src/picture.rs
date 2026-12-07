@@ -7,6 +7,8 @@
 
 use std::borrow::Cow;
 
+pub mod reduce;
+
 use craft_image_codecs::{
     ChannelLayout, CodecError, DecodeOptions, EncodeOptions, Format as CodecFormat, Image as CodecImage, Limits as CodecLimits, RasterColorType,
     SampleType, bmp_probe, decode_as_with, detect, encode as codec_encode, inspect_raster, jpeg_worst_case_coefficients, png_probe, probe_size,
@@ -332,6 +334,72 @@ impl Probe<'_> {
 /// Returns the probing or decoding `Refusal`; see [`probe`] and [`Probe::decode`].
 pub fn decode(bytes: &[u8], budget: u64) -> Result<DynamicImage, Refusal> {
     probe(bytes)?.decode(budget)
+}
+
+/// How [`decode_shrunk`] read a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShrunkRoute {
+    /// A band of rows at a time, averaged as they came ([`reduce::Route::Banded`]).
+    Banded,
+    /// A JPEG decoded smaller from its coefficients ([`reduce::Route::JpegReduced`]).
+    JpegReduced,
+    /// Decoded whole within the budget, then averaged.
+    Whole,
+}
+
+impl ShrunkRoute {
+    /// The name commands report.
+    pub fn name(self) -> &'static str {
+        match self {
+            ShrunkRoute::Banded => "banded",
+            ShrunkRoute::JpegReduced => "jpegReduced",
+            ShrunkRoute::Whole => "whole",
+        }
+    }
+}
+
+/// `bytes` decoded straight to `width` × `height` pixels (each side at most the picture's; the
+/// pixels as stored, like [`decode`]), within `budget` bytes at its peak. A picture too large to
+/// decode whole within `budget` is read a band at a time where its format allows (PNG, JPEG,
+/// TIFF; see [`reduce`]), so it can be brought down to a size that shows. Others are decoded whole
+/// when they fit `budget`, then averaged down.
+///
+/// # Errors
+///
+/// [`probe`]'s refusals, and `Refusal::TooLarge` when what decoding holds would pass `budget`:
+/// a picture with no banded route that doesn't fit `budget` whole, or a reduced size too large
+/// for it.
+pub fn decode_shrunk(bytes: &[u8], width: u32, height: u32, budget: u64) -> Result<(DynamicImage, ShrunkRoute), Refusal> {
+    let p = probe(bytes)?;
+    let (width, height) = (width.clamp(1, p.width), height.clamp(1, p.height));
+    let too_large = Refusal::TooLarge { width: p.width, height: p.height };
+    if (width, height) != (p.width, p.height) {
+        let opts = DecodeOptions { limits: codec_limits(Some(p.width), Some(p.height), budget), keep_orientation: true };
+        match reduce::decode_reduced(&p.bytes, width, height, &opts) {
+            Ok(Some(r)) => {
+                let route = match r.route {
+                    reduce::Route::Banded => ShrunkRoute::Banded,
+                    reduce::Route::JpegReduced { .. } => ShrunkRoute::JpegReduced,
+                };
+                return Ok((codec_to_dynamic(r.image)?, route));
+            }
+            Ok(None) => {}
+            Err(CodecError::LimitExceeded(_)) => return Err(too_large),
+            Err(e) => return Err(broken(e)),
+        }
+    }
+    if !p.fits(budget) {
+        return Err(too_large);
+    }
+    let whole = p.decode(budget)?;
+    let out = if (width, height) == (whole.width(), whole.height()) { whole } else { whole.thumbnail_exact(width, height) };
+    Ok((out, ShrunkRoute::Whole))
+}
+
+/// The quality a JPEG was most likely saved at (1–100), from its quantisation tables; None for
+/// anything else.
+pub fn jpeg_quality(bytes: &[u8]) -> Option<u8> {
+    craft_image_codecs::jpeg_quality(bytes)
 }
 
 /// Why a picture can't be drawn, as strict export reports it (#6005).

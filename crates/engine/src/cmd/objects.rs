@@ -16,6 +16,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 mod arrange;
 mod group;
 mod picture;
+mod reduce;
 mod select;
 mod shape;
 mod specs;
@@ -27,6 +28,7 @@ use group::ungroup;
 pub use picture::{OriginalSize, PictureLook, cropped_original_size, drawn_frame_size, fit_size, original_size};
 #[cfg(test)]
 use picture::{clear_background, grown, picture_style};
+pub use reduce::{PRINT_PPI, ReduceFit, reduce_fit, too_large_pictures};
 #[cfg(test)]
 pub(crate) use select::all_objects;
 pub(crate) use select::select_object;

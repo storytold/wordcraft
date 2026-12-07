@@ -154,6 +154,7 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 size_field(ui, app, "W:", "width", w0, true, 1.0..=4000.0);
                 size_field(ui, app, "H:", "height", h0, true, 1.0..=4000.0);
                 rotation_field(ui, app);
+                reduce_button(ui, app, &media);
             });
             Row::new().show(ui, |ui, _| {
                 ToggleButton::command(CommandRef::new("ui.crop"))
@@ -195,6 +196,34 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             });
         });
     });
+}
+
+/// Reduce Size: opens the Size dialog's Picture resolution section. On (the selected look, with
+/// a tooltip and description saying why) while the selected picture is too large to show.
+fn reduce_button(ui: &mut egui::Ui, app: &WordApp, media: &str) {
+    let too_large = !media.is_empty() && too_large_to_show(ui, app, media);
+    let button =
+        ToggleButton::command(CommandRef::new("picture.reduce")).label(tl!("Reduce Size")).icon(IconId::new("reducePicture")).selected(too_large);
+    let button = if too_large {
+        let why = tl!("This picture is too large to show. Reduce its size to show it.");
+        button.tooltip(why).description(why.to_string())
+    } else {
+        button.tooltip(tl!("Reduce the picture's pixels: a smaller document, or a picture too large to show brought down to one that shows"))
+    };
+    button.show(ui);
+}
+
+/// Whether the picture `media` is too large to show within the picture memory limit: read from
+/// its header once per picture and limit, not every frame.
+pub(crate) fn too_large_to_show(ui: &egui::Ui, app: &WordApp, media: &str) -> bool {
+    let budget = wordcraft_geom::decode_budget();
+    let id = egui::Id::unique("picture.tooLargeToShow").with((media, budget));
+    if let Some(known) = ui.data(|d| d.get_temp::<bool>(id)) {
+        return known;
+    }
+    let known = app.session.doc.media.get(media).and_then(|b| wordcraft_geom::picture::probe(b).ok()).is_some_and(|p| !p.fits(budget));
+    ui.data_mut(|d| d.insert_temp(id, known));
+    known
 }
 
 #[cfg(test)]

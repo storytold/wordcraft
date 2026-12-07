@@ -14,7 +14,7 @@ pub use region::Region;
 mod pixels;
 pub use pixels::{
     MAX_DECODE_BUDGET, MAX_DECODED_BYTES, MAX_RASTER_PIXELS, budget_square_side, decode_budget, decode_fits, decode_peak_fits, fit_pixels,
-    rgba_bytes, rgba_fits, set_decode_budget,
+    fit_within, ratio_for_ppi, reduced_size, rgba_bytes, rgba_fits, set_decode_budget, shown_ppi,
 };
 
 /// Points per inch.
