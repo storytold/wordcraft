@@ -875,9 +875,10 @@ fn compare_prunes_notes_orphaned_by_deleted_text_box_anchors_and_preserves_share
     assert_eq!(res_shared_tb["changes"], 0, "shared text box must match accepted counterpart: {res_shared_tb}");
     assert!(cmp_shared_tb.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::Footnote));
 
-    // 7. Retained orphaned (previously unreferenced) text box holding a NoteRef to a footnote
-    //    whose body NoteRef was tracked-deleted: the retained box is a non-candidate root, so the
-    //    footnote must survive rather than leaving a dangling NoteRef.
+    // 7. Unreferenced (unshown) text box holding a NoteRef to a footnote whose body NoteRef was
+    //    tracked-deleted: an unshown text box is not a live root (and `prune_text_boxes` drops it),
+    //    so neither the unshown box nor an orphaned footnote with no surviving NoteRef may remain
+    //    (whether invoked directly or end-to-end through `Session::run`, on base or revised).
     let mut orphan_box_doc = Document::from_text("Body.");
     let retained_fn_id = orphan_box_doc
         .add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("Retained box note.", CharProps::default()))]);
@@ -902,36 +903,49 @@ fn compare_prunes_notes_orphaned_by_deleted_text_box_anchors_and_preserves_share
         )
         .unwrap();
     let unref_tb_id = orphan_box_doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(unref_tb_para)]);
-    let (cmp_direct, res_direct) = compare_docs_direct(&orphan_box_doc, &plain, "retained-orphan-tb-fn-direct");
-    assert_eq!(res_direct["changes"], 0);
-    let retained_tb = cmp_direct.doc.parts.get(&unref_tb_id).expect("retained unreferenced text box must survive compare pruning");
-    assert_eq!(retained_tb.kind, wordcraft_doc::PartKind::TextBox);
-    let linked_fn_id = retained_tb
-        .blocks
-        .iter()
-        .filter_map(|blk| blk.as_para())
-        .flat_map(|p| p.objects.iter())
-        .find_map(|o| match o {
-            InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, .. } => Some(*id),
-            _ => None,
-        })
-        .expect("retained unreferenced text box must keep its Footnote NoteRef");
-    assert_eq!(linked_fn_id, retained_fn_id, "text box NoteRef must still target the retained footnote");
-    assert!(
-        cmp_direct.doc.parts.get(&linked_fn_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote),
-        "footnote referenced by retained unreferenced text box must survive pruning"
-    );
-    assert!(cmp_direct.doc.plain_text(StoryRef::Part(linked_fn_id)).contains("Retained box note."), "surviving footnote must keep its content");
 
-    // End-to-end through Session::run: post-command `prune_text_boxes` drops the unshown box,
-    // while the footnote preserved during compare remains intact.
-    let (cmp_unref_tb, res_unref_tb) = compare_docs(&orphan_box_doc, &plain, "retained-orphan-tb-fn");
-    assert_eq!(res_unref_tb["changes"], 0);
+    for (cmp_out, res_out, label) in [
+        {
+            let (s, r) = compare_docs_direct(&orphan_box_doc, &plain, "orphan-tb-fn-base-direct");
+            (s, r, "base direct")
+        },
+        {
+            let (s, r) = compare_docs(&orphan_box_doc, &plain, "orphan-tb-fn-base");
+            (s, r, "base Session::run")
+        },
+        {
+            let (s, r) = compare_docs(&plain, &orphan_box_doc, "orphan-tb-fn-rev");
+            (s, r, "revised Session::run")
+        },
+    ] {
+        assert_eq!(res_out["changes"], 0, "{label}: {res_out}");
+        assert!(
+            !cmp_out.doc.parts.contains_key(&unref_tb_id) && !cmp_out.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox),
+            "{label}: unshown text box must be pruned"
+        );
+        assert!(
+            !cmp_out.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::Footnote),
+            "{label}: footnote referenced only by an unshown text box must not survive orphaned"
+        );
+    }
+
+    // 8. Positive control: when a live (anchored in a header) text box holds a NoteRef to a
+    //    footnote whose body NoteRef was tracked-deleted, both the anchored box and the footnote
+    //    survive end-to-end through `Session::run`.
+    let mut live_hdr_tb_doc = orphan_box_doc.clone();
+    let mut hdr_p = Paragraph::with_text("Header ", CharProps::default());
+    let at_hdr = hdr_p.len();
+    hdr_p.insert_object(at_hdr, text_box_shape(unref_tb_id), &CharProps::default()).unwrap();
+    let hdr_id = live_hdr_tb_doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(hdr_p)]);
+    live_hdr_tb_doc.last_section.headers.default = Some(hdr_id);
+    let (cmp_live, res_live) = compare_docs(&live_hdr_tb_doc, &plain, "live-hdr-tb-fn");
+    assert_eq!(res_live["changes"], 0, "live header text box keeps footnote: {res_live}");
+    assert!(cmp_live.doc.parts.get(&unref_tb_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
     assert!(
-        cmp_unref_tb.doc.parts.get(&retained_fn_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote),
-        "footnote referenced by retained unreferenced text box must survive Session::run compare"
+        cmp_live.doc.parts.get(&retained_fn_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote),
+        "footnote referenced by live header text box must survive"
     );
-    assert!(cmp_unref_tb.doc.plain_text(StoryRef::Part(retained_fn_id)).contains("Retained box note."), "surviving footnote must keep its content");
+    assert!(cmp_live.doc.plain_text(StoryRef::Part(retained_fn_id)).contains("Retained box note."));
 }
 
 #[test]

@@ -535,14 +535,16 @@ fn prune_deleted_story_parts(doc: &mut Document, deleted_notes: std::collections
     }
 
     // 2. Compute all parts reachable from surviving roots (Body, Headers, Footers, Comments,
-    //    note separators, and non-candidate notes and text boxes).
+    //    note separators, and non-candidate notes). Unshown text boxes are not roots because
+    //    `Document::prune_text_boxes` drops them; reachable text boxes (and their `body.next`
+    //    chains) are discovered from live anchors during the BFS below.
     let mut reachable: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut bfs_stories: Vec<StoryRef> = vec![StoryRef::Body];
     for (&id, part) in &doc.parts {
         let is_root = match part.kind {
             wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer | wordcraft_doc::PartKind::Comment => true,
             wordcraft_doc::PartKind::Footnote | wordcraft_doc::PartKind::Endnote => !candidate_notes.contains(&id),
-            wordcraft_doc::PartKind::TextBox => !candidate_boxes.contains(&id),
+            wordcraft_doc::PartKind::TextBox => false,
         };
         if is_root {
             reachable.insert(id);
@@ -631,6 +633,7 @@ fn accept_tracked_deletions(doc: &mut Document) {
         }
     }
     prune_deleted_story_parts(doc, deleted_notes, deleted_boxes);
+    doc.prune_text_boxes();
     doc.ensure_nonempty();
 }
 
