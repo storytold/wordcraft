@@ -1055,7 +1055,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         if same_placement(&laid_before, &now) && Arc::ptr_eq(layout, &laid_before) {
             ui.ctx().request_repaint();
         } else {
-            ui.ctx().request_discard("the page's input moved the pages");
+            ui.ctx().request_discard("the page's input moved the pages, or a preview is shown");
         }
     }
     // The caret's page was not placed this pass: the whole layout says where it lies on screen, so the follow moves the
