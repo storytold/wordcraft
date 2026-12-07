@@ -36,6 +36,9 @@ impl CompareOptions {
 struct DiffCtx<'a> {
     ins: u32,
     del: u32,
+    /// Under `review.combine`, remap revised-side pending deletion marks onto `Some(del)` instead
+    /// of stripping them (under `review.compare`, deletions were already accepted beforehand).
+    preserve_del: Option<u32>,
     opts: &'a CompareOptions,
     author: &'a str,
     date: &'a str,
@@ -110,20 +113,25 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
         accept_tracked_deletions(&mut s.doc);
         accept_tracked_deletions(&mut revised);
     }
+    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
+    let ins = (s.doc.revisions.len() - 1) as u32;
+    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
+    let del = (s.doc.revisions.len() - 1) as u32;
+    let preserve_del = (!accept_deletions).then_some(del);
     let mut raw_media = std::mem::take(&mut revised.media);
     let mut media_map = BTreeMap::new();
-    let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes);
+    let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes, preserve_del);
     let old: Vec<Arc<Block>> = s.doc.body.clone();
     let new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
-            strip_block_revisions(b);
+            strip_block_revisions(b, preserve_del);
             remap_block_media(b, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
                 let blk = Arc::make_mut(b);
-                strip_block_revisions(blk);
+                strip_block_revisions(blk, preserve_del);
                 remap_block_media(blk, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
             }
         }
@@ -133,21 +141,18 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     } else {
         for b in &mut revised.body {
             let blk = Arc::make_mut(b);
-            strip_block_revisions(blk);
+            strip_block_revisions(blk, preserve_del);
             remap_block_media(blk, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         std::mem::take(&mut revised.body)
     };
-    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
-    let ins = (s.doc.revisions.len() - 1) as u32;
-    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
-    let del = (s.doc.revisions.len() - 1) as u32;
     let mut char_fallbacks = 0usize;
     let mut table_fallbacks = 0usize;
     let (out, changes) = {
         let mut ctx = DiffCtx {
             ins,
             del,
+            preserve_del,
             opts: &opts,
             author: &author,
             date: &date,
@@ -671,6 +676,7 @@ fn prepare_notes(
     media_map: &mut BTreeMap<String, String>,
     opts: &CompareOptions,
     compare_notes: bool,
+    preserve_del: Option<u32>,
 ) -> NotePlan {
     let mut note_budget = MAX_NOTE_ALIGN_BUDGET;
     let mut note_map = std::collections::HashMap::new();
@@ -709,7 +715,7 @@ fn prepare_notes(
     }
     for (new_id, rev_id) in adopted_notes {
         let blocks = revised.parts.get(&rev_id).map(|p| p.blocks.clone()).unwrap_or_default();
-        let adopted = adopt_revised_blocks(doc, revised, raw_media, media_map, &blocks);
+        let adopted = adopt_revised_blocks(doc, revised, raw_media, media_map, &blocks, preserve_del);
         if let Some(part) = doc.parts.get_mut(&new_id) {
             part.blocks = adopted;
         }
@@ -729,7 +735,7 @@ fn diff_notes(
     for &(orig_id, rev_id) in &notes.paired {
         let orig_blocks = doc.parts.get(&orig_id).map(|p| p.blocks.clone()).unwrap_or_default();
         let rev_blocks_raw = revised.parts.get(&rev_id).map(|p| p.blocks.clone()).unwrap_or_default();
-        let rev_blocks = adopt_revised_blocks(doc, revised, raw_media, media_map, &rev_blocks_raw);
+        let rev_blocks = adopt_revised_blocks(doc, revised, raw_media, media_map, &rev_blocks_raw, ctx.preserve_del);
         let note_out = diff_blocks(doc, &orig_blocks, &rev_blocks, ctx, 0);
         if let Some(part) = doc.parts.get_mut(&orig_id) {
             part.blocks = note_out;
@@ -742,7 +748,9 @@ fn diff_notes(
                 .iter()
                 .map(|b| {
                     Arc::new(mark_block(b, &|c| {
-                        c.del = None;
+                        if ctx.preserve_del.is_none() {
+                            c.del = None;
+                        }
                         c.ins = Some(ctx.ins);
                     }))
                 })
@@ -766,17 +774,33 @@ fn diff_notes(
     }
 }
 
-/// Clears all tracked revision metadata (text and formatting) from `p` while preserving its
-/// current visible formatting, normalizing runs if any revision metadata was cleared.
-fn strip_para_revisions(p: &mut Paragraph) {
+/// Clears tracked revision metadata (text and formatting) from `p` while preserving its current
+/// visible formatting, normalizing runs if any revision metadata was modified. When `preserve_del`
+/// is `Some(del_rev)` (used by `review.combine`), pending deletion marks are remapped to `del_rev`
+/// instead of cleared so revised-side deletions survive with a valid destination revision index.
+fn strip_para_revisions(p: &mut Paragraph, preserve_del: Option<u32>) {
     let mut changed = false;
+    let strip_or_remap_del = |slot: &mut Option<u32>| -> bool {
+        match preserve_del {
+            Some(del_rev) => {
+                if let Some(d) = slot.as_mut()
+                    && *d != del_rev
+                {
+                    *d = del_rev;
+                    return true;
+                }
+                false
+            }
+            None => slot.take().is_some(),
+        }
+    };
     for r in &mut p.runs {
         changed |= r.props.ins.take().is_some();
-        changed |= r.props.del.take().is_some();
+        changed |= strip_or_remap_del(&mut r.props.del);
         changed |= r.props.fmt_change.take().is_some();
     }
     changed |= p.mark.ins.take().is_some();
-    changed |= p.mark.del.take().is_some();
+    changed |= strip_or_remap_del(&mut p.mark.del);
     changed |= p.mark.fmt_change.take().is_some();
     changed |= p.props.fmt_change.take().is_some();
     changed |= p.props.num_change.take().is_some();
@@ -789,20 +813,21 @@ fn strip_para_revisions(p: &mut Paragraph) {
     }
 }
 
-/// Whether `b` (or any nested table cell within it) carries any tracked revision metadata
-/// (text insertions/deletions or formatting/numbering/section/table/row/cell change records).
-fn block_has_revisions(b: &Block) -> bool {
+/// Whether `b` (or any nested table cell within it) carries tracked revision metadata that
+/// [`strip_block_revisions`] would strip or remap under `preserve_del`.
+fn block_needs_revision_strip(b: &Block, preserve_del: Option<u32>) -> bool {
+    let del_needs_strip = |d: Option<u32>| d.is_some_and(|rev| preserve_del != Some(rev));
     let mut stack = vec![b];
     while let Some(blk) = stack.pop() {
         match blk {
             Block::Para(p) => {
                 if p.mark.ins.is_some()
-                    || p.mark.del.is_some()
+                    || del_needs_strip(p.mark.del)
                     || p.mark.fmt_change.is_some()
                     || p.props.fmt_change.is_some()
                     || p.props.num_change.is_some()
                     || p.section.as_ref().is_some_and(|s| s.fmt_change.is_some())
-                    || p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some() || r.props.fmt_change.is_some())
+                    || p.runs.iter().any(|r| r.props.ins.is_some() || del_needs_strip(r.props.del) || r.props.fmt_change.is_some())
                 {
                     return true;
                 }
@@ -829,12 +854,13 @@ fn block_has_revisions(b: &Block) -> bool {
 }
 
 /// Clears tracked revision metadata from a block tree so foreign revision indices from `revised`
-/// never leak into the comparison result document.
-fn strip_block_revisions(b: &mut Block) {
+/// never leak into the comparison result document, preserving deletion marks remapped to
+/// `preserve_del` when `Some`.
+fn strip_block_revisions(b: &mut Block, preserve_del: Option<u32>) {
     let mut stack = vec![b];
     while let Some(block) = stack.pop() {
         match block {
-            Block::Para(p) => strip_para_revisions(p),
+            Block::Para(p) => strip_para_revisions(p, preserve_del),
             Block::Table(t) => {
                 t.props.fmt_change = None;
                 for row in &mut t.rows {
@@ -852,13 +878,14 @@ fn strip_block_revisions(b: &mut Block) {
     }
 }
 
-/// Returns `b` with all tracked revision metadata cleared, avoiding a deep clone when none exist.
-fn strip_arc_block_revisions(b: &Arc<Block>) -> Arc<Block> {
-    if !block_has_revisions(b) {
+/// Returns `b` with tracked revision metadata cleared (or deletion marks remapped to
+/// `preserve_del`), avoiding a deep clone when nothing needs changing.
+fn strip_arc_block_revisions(b: &Arc<Block>, preserve_del: Option<u32>) -> Arc<Block> {
+    if !block_needs_revision_strip(b, preserve_del) {
         return b.clone();
     }
     let mut blk = (**b).clone();
-    strip_block_revisions(&mut blk);
+    strip_block_revisions(&mut blk, preserve_del);
     Arc::new(blk)
 }
 
@@ -885,7 +912,11 @@ fn collect_text_box_ids(blocks: &[Arc<Block>], todo: &mut Vec<u32>) {
 
 /// Collects the `TextBox` parts in `revised` reachable from `blocks` (including nested text boxes),
 /// stripping pre-existing source revision metadata from their blocks.
-fn reachable_text_boxes(revised: &Document, blocks: &[Arc<Block>]) -> std::collections::BTreeMap<u32, wordcraft_doc::Part> {
+fn reachable_text_boxes(
+    revised: &Document,
+    blocks: &[Arc<Block>],
+    preserve_del: Option<u32>,
+) -> std::collections::BTreeMap<u32, wordcraft_doc::Part> {
     let mut out = std::collections::BTreeMap::new();
     let mut todo = Vec::new();
     collect_text_box_ids(blocks, &mut todo);
@@ -899,7 +930,7 @@ fn reachable_text_boxes(revised: &Document, blocks: &[Arc<Block>]) -> std::colle
         collect_text_box_ids(&part.blocks, &mut todo);
         let mut clean = part.clone();
         for b in &mut clean.blocks {
-            strip_block_revisions(Arc::make_mut(b));
+            strip_block_revisions(Arc::make_mut(b), preserve_del);
         }
         out.insert(id, clean);
     }
@@ -914,13 +945,14 @@ fn adopt_revised_blocks(
     raw_media: &mut BTreeMap<String, Arc<Vec<u8>>>,
     media_map: &mut BTreeMap<String, String>,
     blocks: &[Arc<Block>],
+    preserve_del: Option<u32>,
 ) -> Vec<Arc<Block>> {
     let mut frag_blocks: Vec<Block> = blocks.iter().map(|b| (**b).clone()).collect();
     for b in &mut frag_blocks {
-        strip_block_revisions(b);
+        strip_block_revisions(b, preserve_del);
         remap_block_media(b, &mut |k| adopt_media_key(doc, raw_media, media_map, k));
     }
-    let mut parts = reachable_text_boxes(revised, blocks);
+    let mut parts = reachable_text_boxes(revised, blocks, preserve_del);
     for part in parts.values_mut() {
         for b in &mut part.blocks {
             remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(doc, raw_media, media_map, k));
@@ -956,7 +988,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
-                        strip_para_revisions(&mut p);
+                        strip_para_revisions(&mut p, ctx.preserve_del);
                         if ctx.opts.formatting && pa.text == p.text {
                             if crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date) {
                                 ctx.changes = ctx.changes.saturating_add(1);
@@ -973,7 +1005,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 } else if let (Some(Block::Table(ta)), Some(Block::Table(tb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
                 } else if let Some(x) = b {
-                    out.push(strip_arc_block_revisions(x));
+                    out.push(strip_arc_block_revisions(x, ctx.preserve_del));
                 } else if let Some(x) = a {
                     out.push(x.clone());
                 }
@@ -1001,9 +1033,11 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                             }
                             if let Some(x) = b {
                                 let mut blk = (**x).clone();
-                                strip_block_revisions(&mut blk);
+                                strip_block_revisions(&mut blk, ctx.preserve_del);
                                 mark_block_mut(&mut blk, &|c| {
-                                    c.del = None;
+                                    if ctx.preserve_del.is_none() {
+                                        c.del = None;
+                                    }
                                     c.ins = Some(ctx.ins);
                                 });
                                 out.push(Arc::new(blk));
@@ -1882,7 +1916,7 @@ fn diff_matched_table(
 ) {
     if ta == tb || table_media_keys(ta) == table_media_keys(tb) {
         if let Some(x) = b {
-            let mut blk = strip_arc_block_revisions(x);
+            let mut blk = strip_arc_block_revisions(x, ctx.preserve_del);
             if ctx.opts.formatting
                 && table_has_fmt_changes(ta)
                 && let Block::Table(t) = Arc::make_mut(&mut blk)
@@ -1899,7 +1933,7 @@ fn diff_matched_table(
         if let Some(x) = a {
             out.push(x.clone());
         } else if let Some(x) = b {
-            out.push(strip_arc_block_revisions(x));
+            out.push(strip_arc_block_revisions(x, ctx.preserve_del));
         }
         *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
     }
@@ -2268,8 +2302,8 @@ fn diff_table(
                 }
             } else {
                 for blk in &mut cb.blocks {
-                    if block_has_revisions(blk) {
-                        strip_block_revisions(Arc::make_mut(blk));
+                    if block_needs_revision_strip(blk, ctx.preserve_del) {
+                        strip_block_revisions(Arc::make_mut(blk), ctx.preserve_del);
                     }
                 }
             }
