@@ -280,6 +280,54 @@ pub(crate) fn check_opened_from_automation(doc: &Document) -> Result<(), CmdErro
     }
 }
 
+/// Each open document's template before a command automation runs, for
+/// [`after_run_from_automation`]; nothing when the command isn't automation's.
+pub(crate) fn before_run_from_automation(s: &Session) -> Option<Vec<(u64, Option<String>)>> {
+    crate::automation::active().then(|| s.attached_templates())
+}
+
+/// The check [`Session::run`](crate::Session::run) makes after every command automation runs,
+/// whichever command it is (#6101 review): no open document may be left attached to a template
+/// that isn't a file on this computer, by the rules of [`check_from_automation`], unless an open
+/// document was attached to that template before the command, or the command read a file by its
+/// path that is (a document opened by its path keeps its template, as in Word). `before` is from
+/// [`before_run_from_automation`].
+///
+/// Undo, Redo and restoring a saved version only bring back what a document held before, which
+/// this check let through when it got there, so they aren't held to it.
+///
+/// On refusal the documents that were open get their templates back and the command's `result`
+/// becomes the refusal; the caller rolls back the rest of the command, and the documents it
+/// opened close.
+pub(crate) fn after_run_from_automation(s: &mut Session, id: &str, before: Option<Vec<(u64, Option<String>)>>, result: CmdResult) -> CmdResult {
+    match before {
+        Some(before) => match check_run_from_automation(s, id, &before) {
+            Err(e) if result.is_ok() => Err(e),
+            _ => result,
+        },
+        None => result,
+    }
+}
+
+fn check_run_from_automation(s: &mut Session, id: &str, before: &[(u64, Option<String>)]) -> Result<(), CmdError> {
+    if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo" | "file.versions") {
+        return Ok(());
+    }
+    let allowed = |t: &str| local_for_automation(t.trim()) || before.iter().any(|(_, b)| b.as_deref() == Some(t)) || crate::automation::from_file(t);
+    let added: Vec<(u64, String)> = s.attached_templates().into_iter().filter_map(|(doc, t)| t.filter(|t| !allowed(t)).map(|t| (doc, t))).collect();
+    let Some((_, template)) = added.first() else { return Ok(()) };
+    let e = CmdError::Failed(format!(
+        "automation path rejected: {id} would attach a document to a template that isn't a file on this computer: {}",
+        template.trim()
+    ));
+    for (doc, _) in &added {
+        if let Some((_, had)) = before.iter().find(|(d, _)| d == doc) {
+            s.put_back_attached_template(*doc, had.clone());
+        }
+    }
+    Err(e)
+}
+
 /// Whether automation may make `path` (trimmed) a document's attached template: a file on this
 /// computer both as written and percent-decoded, with no character the writer drops. The saved
 /// relationship target is a URI, so a reader may decode `%5C%5Chost%5Cshare` (no `file:` scheme)
@@ -837,6 +885,75 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #6101 review: what `Session::run` checks after every command from automation holds a
+    /// command with no check of its own, such as one added later. It can't attach the open
+    /// document, mutating or not, nor a document it opens, to a template on another machine:
+    /// it fails and nothing changes. A template an open document already has, and the template of
+    /// a file read by its path, may stay; Undo brings a file's template back.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_command_without_a_check_of_its_own_cannot_attach_a_template_on_another_machine() {
+        use crate::automation::from_automation;
+        fn attach(s: &mut Session, v: &Value) -> CmdResult {
+            s.doc.settings.attached_template = p::str(v, "path").map(String::from);
+            Ok(Value::Null)
+        }
+        fn open(s: &mut Session, v: &Value) -> CmdResult {
+            let mut d = Document::new();
+            d.settings.attached_template = p::str(v, "path").map(String::from);
+            s.add_document(d);
+            Ok(Value::Null)
+        }
+        fn open_file(s: &mut Session, v: &Value) -> CmdResult {
+            let d = crate::io::open_path(Path::new(p::req_str(v, "file")?)).map_err(CmdError::Failed)?;
+            s.add_document(d);
+            Ok(Value::Null)
+        }
+        let mut specs = crate::cmd::registry().all().to_vec();
+        specs.extend([
+            CommandSpec::new("test.attach", "Attach", "", attach),
+            CommandSpec::new("test.attachUnmarked", "Attach", "", attach).pure(),
+            CommandSpec::new("test.open", "Open", "", open),
+            CommandSpec::new("test.openFile", "Open", "", open_file),
+        ]);
+        let registry = Arc::new(crate::Registry::new(specs));
+        let session = || {
+            let mut s = Session::new(Document::new());
+            s.registry = registry.clone();
+            s
+        };
+        for remote in REMOTE.iter().chain(&NOT_LOCAL) {
+            let mut s = session();
+            s.run("tools.attachTemplate", &json!({"path": "Local.dotx"})).unwrap();
+            for id in ["test.attach", "test.attachUnmarked", "test.open"] {
+                let e = from_automation(|| s.run(id, &json!({"path": remote}))).unwrap_err().to_string();
+                assert!(e.starts_with(&format!("automation path rejected: {id} would attach a document to a template")), "{id} {remote}: {e}");
+                assert_eq!((s.documents().len(), s.doc.settings.attached_template.as_deref()), (1, Some("Local.dotx")), "{id} {remote}");
+            }
+            // From the person it goes in; then an open document has it, and automation may too.
+            s.run("test.attach", &json!({"path": remote})).unwrap();
+            from_automation(|| s.run("test.open", &json!({"path": remote}))).unwrap();
+            assert_eq!(s.doc.settings.attached_template.as_deref(), Some(*remote));
+        }
+        for local in LOCAL {
+            let mut s = session();
+            from_automation(|| s.run("test.attach", &json!({"path": local}))).unwrap();
+            from_automation(|| s.run("test.open", &json!({"path": local}))).unwrap();
+            assert_eq!((s.documents().len(), s.doc.settings.attached_template.as_deref()), (2, Some(local)));
+        }
+        // A file read by its path keeps its template, and Undo brings it back.
+        let mut d = Document::new();
+        d.settings.attached_template = Some(REMOTE[0].into());
+        let path = save("unchecked-command", &d);
+        let mut s = session();
+        from_automation(|| s.run("test.openFile", &json!({"file": path.to_string_lossy()}))).unwrap();
+        assert_eq!(s.doc.settings.attached_template.as_deref(), Some(REMOTE[0]));
+        from_automation(|| s.run("tools.attachTemplate", &json!({"path": "Local.dotx"}))).unwrap();
+        from_automation(|| s.run("edit.undo", &json!({}))).unwrap();
+        assert_eq!(s.doc.settings.attached_template.as_deref(), Some(REMOTE[0]));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

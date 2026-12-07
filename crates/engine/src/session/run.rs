@@ -251,17 +251,20 @@ impl Session {
         let mutates = spec.mutates;
         let ime_caret_before = self.current_ime_caret_state();
         let rev_before = self.rev;
+        // Automation can't leave a document attached to a template on another machine (#6101).
+        let templates_before = crate::cmd::templates::before_run_from_automation(self);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::cmd::canvas::member_command(self, id, params) {
             Some(r) => r,
             None => crate::cmd::column::dispatch(self, id, mutates, run, params),
         }));
-        let mut result = match result {
+        let result = match result {
             Ok(r) => r,
             Err(p) => {
                 let msg = p.downcast_ref::<&str>().map(ToString::to_string).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
                 Err(CmdError::Failed(format!("{id} panicked: {msg}")))
             }
         };
+        let mut result = crate::cmd::templates::after_run_from_automation(self, id, templates_before, result);
         if self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark)) {
             return self.finish_elsewhere(
                 ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before },

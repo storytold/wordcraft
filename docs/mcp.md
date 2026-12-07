@@ -1,6 +1,6 @@
 # MCP server
 
-> **Last updated:** 2026-12-07 · Attached templates (#6101): automation can't attach a template on another machine, nor open bytes attached to one. Earlier (2026-12-02): Agents in the open window: while ArtCraft Launcher › Settings › AI agents is on, plain `wordcraft-cli mcp` sends each tool call to the open WordCraft window, confined to its agent folder, and `agent_folders` says where that is; `--connect` is deprecated (#8415). Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
+> **Last updated:** 2026-12-07 · Attached templates (#6101): automation can't attach a template on another machine with any command, nor open bytes attached to one. Earlier (2026-12-02): Agents in the open window: while ArtCraft Launcher › Settings › AI agents is on, plain `wordcraft-cli mcp` sends each tool call to the open WordCraft window, confined to its agent folder, and `agent_folders` says where that is; `--connect` is deprecated (#8415). Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
 
 WordCraft speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so
 Claude and other agents can write and edit documents.
@@ -201,7 +201,15 @@ is a URI. The error is
 such a template by the same rules, so automation can't bring one in and save it:
 ``automation path rejected: the document given in `data` is attached to a template that isn't a file on this computer: …``.
 
-Automation here means MCP (headless or `--connect`), any request on the app's control channel
+Every other command is held to it too, including ones added later: after each command
+automation runs, no open document may be attached to such a template unless an open document
+already was before the command, or the command read a file by its path that is. A command
+that would leave one fails and changes nothing:
+`automation path rejected: <command> would attach a document to a template that isn't a file on this computer: …`.
+Undo, Redo and restoring a saved version only bring back what a document already held.
+
+Automation here means MCP (headless, or in the open window through the agent link or
+`--connect`), any request on the app's control channel
 (also the web app's `window.wordcraft` page API, which uses it), and the commands
 `wordcraft-cli run` (`--cmd`, `--script`) and `wordcraft-cli zotero` (`--cmd`) run. With no
 roots in force the check still applies. The person at the keyboard can still attach a template on a share, as in Word.
