@@ -2047,8 +2047,10 @@ fn compare_matched_nested_table_preserves_matching_base_format_revisions() {
     assert_eq!(rej_f_leaf.props_of_char(0).bold, None);
     assert_eq!(rej_f_leaf.props_of_char(0).italic, None, "Reject All restores base plain, not foreign italic");
 
-    // 3. Visible formatting differs (revised leaf is italic instead of bold): base's stale
-    //    fmt_change is NOT copied onto mismatched visible properties.
+    // 3. Visible formatting differs (revised leaf is italic instead of bold): Compare does not
+    //    currently track formatting-only differences inside media-identical matched tables
+    //    (pre-existing gap, so `changes == 0`), and base's stale `fmt_change` must NOT be copied
+    //    onto mismatched visible properties.
     let mut rev_changed = Document::new();
     let italic_leaf = Paragraph::with_text("leaf", CharProps { italic: Some(true), ..Default::default() });
     rev_changed.body = vec![Arc::new(Block::Table(build_nested(italic_leaf, None))), para_block(Paragraph::new())];
@@ -2506,8 +2508,10 @@ fn compare_equal_paragraph_preserves_matching_section_format_revision() {
     assert_eq!(cmp_same.doc.revisions[kept_ch.rev as usize].author, "Prior");
     assert_eq!(kept_ch.old.margin_left, 72.0, "foreign old margin must not leak");
 
-    // 3. Differing visible section properties: revised foreign sectPrChange stays stripped and
-    //    base's sectPrChange is not attached to the differing section.
+    // 3. Differing visible section properties: Compare does not currently track section-property
+    //    differences on equal paragraphs (pre-existing gap, so `changes == 0`); revised's foreign
+    //    `sectPrChange` stays stripped and base's stale `sectPrChange` is not attached to the
+    //    differing section.
     let rev_diff = make_two_section_doc(36.0, Some((90.0, "Foreign")));
     let (cmp_diff, res_diff) = compare_docs(&base_doc, &rev_diff, "equal-para-sect-diff");
     assert_eq!(res_diff["changes"], 0);
