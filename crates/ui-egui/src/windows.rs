@@ -426,7 +426,9 @@ impl WordApp {
             {
                 continue;
             }
-            self.windows.list.open(Window::new(d.id, Some(Box::new(WindowUi::new(d.id))), None, true));
+            let mut state = Box::new(WindowUi::new(d.id));
+            state.ribbon_collapsed = self.ui.ribbon_collapsed;
+            self.windows.list.open(Window::new(d.id, Some(state), None, true));
             changed = true;
         }
         if let Some(behind) = behind {
