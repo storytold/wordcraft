@@ -187,6 +187,7 @@ struct SaveFormatLoss {
     document: u64,
     revision: u64,
     password: Option<wordcraft_engine::Password>,
+    roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
     output: wordcraft_engine::io::confirmed_output::CapturedOutput,
 }
 
@@ -209,6 +210,7 @@ pub(crate) fn open_save_format_loss(
         document: app.session.document_id(),
         revision: app.session.rev(),
         password: app.session.password.clone(),
+        roots: wordcraft_engine::file_access::current(),
         output,
     });
     open_with(app, None, Keyed::new("saveFormatLoss", prompt), DialogHooks { prepare: None, settle: settle_save_format_loss })
@@ -229,7 +231,7 @@ pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, i
         let result = if write {
             let path = pending.output.path().to_string_lossy().into_owned();
             app.session.confirmed_output = Some(pending.output);
-            let result = app.run("file.save", json!({"path": path}));
+            let result = wordcraft_engine::file_access::confine(pending.roots.as_ref(), || app.run("file.save", json!({"path": path})));
             app.session.confirmed_output = None;
             Some(result)
         } else {

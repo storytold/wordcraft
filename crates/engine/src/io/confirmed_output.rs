@@ -93,7 +93,7 @@ mod native {
     fn owns(path: &Path, expected: (u64, u64)) -> bool {
         fs::symlink_metadata(path).is_ok_and(|info| info.is_file() && identity(&info) == expected)
     }
-    pub(super) fn publish_captured(path: &Path, bytes: &[u8], captured: &Captured) -> io::Result<()> {
+    pub(super) fn publish_captured(path: &Path, bytes: &[u8], captured: &Captured) -> io::Result<fs::Metadata> {
         publish_checked(path, bytes, Some(captured), |_| Ok(()))
     }
     #[cfg(test)]
@@ -103,14 +103,14 @@ mod native {
 
     #[cfg(test)]
     fn publish_with(path: &Path, bytes: &[u8], before_commit: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
-        publish_checked(path, bytes, None, before_commit)
+        publish_checked(path, bytes, None, before_commit).map(|_| ())
     }
     fn publish_checked(
         path: &Path,
         bytes: &[u8],
         captured: Option<&Captured>,
         before_commit: impl FnOnce(&Path) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<fs::Metadata> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name = path.file_name().ok_or_else(|| io::Error::other("A document filename is required"))?;
         // Linux UAPI O_DIRECTORY on the supported x86_64 target rejects FIFOs before opening.
@@ -156,7 +156,9 @@ mod native {
             if let Some(captured) = captured {
                 captured.validate(&directory, &target)?;
             }
-            fs::rename(&temporary, &target)
+            let written = file.metadata()?;
+            fs::rename(&temporary, &target)?;
+            Ok(written)
         })();
         if result.is_err() && owns(&temporary, owned) {
             let _ = fs::remove_file(&temporary);
@@ -375,7 +377,8 @@ mod native {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
             let captured = super::super::capture_output(&path).unwrap();
             assert_eq!(captured.path(), path);
-            super::super::write_captured(&captured, b"copy").unwrap();
+            let stamp = super::super::write_captured(&captured, b"copy").unwrap();
+            assert_eq!(super::super::super::file_stamp(&path), Some(stamp));
             assert_eq!(fs::read(&path).unwrap(), b"copy");
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
             assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
@@ -397,6 +400,7 @@ impl CapturedOutput {
 pub fn capture_output(path: &std::path::Path) -> Result<CapturedOutput, String> {
     #[cfg(target_os = "linux")]
     {
+        crate::file_access::check_write(&path.to_string_lossy())?;
         native::capture(path)
             .map(|captured| CapturedOutput { path: path.to_owned(), captured })
             .map_err(|error| format!("{}: {error}", path.display()))
@@ -406,10 +410,13 @@ pub fn capture_output(path: &std::path::Path) -> Result<CapturedOutput, String> 
         Err(format!("{}: confirmed filesystem output is not supported on this platform", path.display()))
     }
 }
-pub fn write_captured(output: &CapturedOutput, bytes: &[u8]) -> Result<(), String> {
+pub fn write_captured(output: &CapturedOutput, bytes: &[u8]) -> Result<super::FileStamp, String> {
     #[cfg(target_os = "linux")]
     {
-        native::publish_captured(&output.path, bytes, &output.captured).map_err(|error| format!("{}: {error}", output.path.display()))
+        crate::file_access::check_write(&output.path.to_string_lossy())?;
+        native::publish_captured(&output.path, bytes, &output.captured)
+            .map(|metadata| super::FileStamp::of(&metadata))
+            .map_err(|error| format!("{}: {error}", output.path.display()))
     }
     #[cfg(not(target_os = "linux"))]
     {

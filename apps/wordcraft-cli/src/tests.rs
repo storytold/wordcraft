@@ -38,7 +38,7 @@ fn validators_accept_only_the_documented_options() {
     assert!(validate_options("run", &args(&["--cmd", "text.insert={}", "--cmd", "edit.undo", "--print"]), RUN_OPTIONS).is_ok());
     assert!(validate_options("commands", &args(&["--json"]), COMMANDS_OPTIONS).is_ok());
     assert!(validate_options("parity", &args(&["--markdown"]), PARITY_OPTIONS).is_ok());
-    assert!(validate_options("mcp", &args(&["--connect", "127.0.0.1:9000"]), MCP_OPTIONS).is_ok());
+    assert!(validate_options("mcp", &args(&["--headless", "--when-closed", "launch"]), MCP_OPTIONS).is_ok());
     assert!(validate_options("render", &args(&["in.docx", "out.png", "--page"]), RENDER_OPTIONS).is_ok());
     assert!(
         validate_options(
@@ -326,18 +326,32 @@ fn every_agent_entry_point_refuses_to_start_without_both_roots() {
     }
 }
 
-/// The desktop app doesn't confine its control channel to roots yet (#3695, #5819), so the bridge
-/// to it is refused, with roots or without, before anything connects.
+/// `mcp`'s plan never runs anything unconfined (shared rule 18): headless needs both roots, and
+/// with the suite's AI-MCP flag the live client runs without them only while the launcher's switch
+/// lets agents into the window, which confines them to its agent folder.
 #[test]
-fn mcp_connect_is_refused_until_the_app_confines_its_control_channel() {
-    let dir = std::env::temp_dir().to_string_lossy().into_owned();
-    for line in [
-        args(&["mcp", "--connect", "127.0.0.1:9"]),
-        args(&["mcp", "--connect", "127.0.0.1:9", "--author", "Claude"]),
-        args(&["mcp", "--connect", "127.0.0.1:9", "--automation-read-root", &dir, "--automation-write-root", &dir]),
-    ] {
-        let e = run(&line).unwrap_err().to_string();
-        assert!(e.contains("--connect") && e.contains("#3695") && e.contains("#5819"), "{line:?}: {e}");
+fn mcp_never_plans_an_unconfined_session() {
+    let scratch = Scratch::new("mcp-plan");
+    let root = |read: bool, write: bool| {
+        let (r, w) = (read.then_some(scratch.0.as_path()), write.then_some(scratch.0.as_path()));
+        wordcraft_engine::file_access::AutomationRoots::new(r, w).unwrap()
+    };
+    let both = || root(true, true);
+    // --headless, or no flag: both roots or nothing.
+    for (headless, flag, switch) in [(true, true, true), (true, false, false), (false, false, true), (false, false, false)] {
+        assert!(matches!(mcp_plan(both(), headless, flag, switch), Ok(McpPlan::Headless(_))));
+        for partial in [None, root(true, false), root(false, true)] {
+            assert_eq!(mcp_plan(partial, headless, flag, switch).unwrap_err(), MCP_NEEDS_ROOTS);
+        }
+    }
+    // The flag and the switch: the window, with or without roots.
+    for roots in [None, root(true, false), both()] {
+        assert!(matches!(mcp_plan(roots, false, true, true), Ok(McpPlan::Live(_))));
+    }
+    // The flag without the switch: only with both roots, which confine its headless sessions.
+    assert!(matches!(mcp_plan(both(), false, true, false), Ok(McpPlan::Live(Some(_)))));
+    for partial in [None, root(true, false), root(false, true)] {
+        assert_eq!(mcp_plan(partial, false, true, false).unwrap_err(), MCP_NEEDS_ROOTS_OR_AGENTS);
     }
 }
 
@@ -352,17 +366,36 @@ fn mcp_headless_session_takes_the_author_flag() {
     assert_eq!(unnamed.session.author, wordcraft_mcp::Headless::default().session.author, "no flag keeps the default author");
 }
 
-/// `--connect` is refused whether or not it has a value, written apart or as `--connect=…`, even with both roots valid.
+/// `mcp --author` without a name is refused, also when another option follows it, instead of
+/// starting with the default author or that option as the name.
 #[test]
-fn mcp_connect_is_refused_without_a_value_too() {
-    let scratch = Scratch::new("connect-bare");
-    let dir = scratch.0.to_string_lossy().into_owned();
-    let roots = ["--automation-read-root", &dir, "--automation-write-root", &dir];
-    for tail in [vec!["--connect"], vec!["--connect", "--author", "Claude"], vec!["--connect=127.0.0.1:9"], vec!["--connect="]] {
-        let line = args(&[&["mcp"][..], &roots, &tail].concat());
-        let e = run(&line).unwrap_err().to_string();
-        assert!(e.contains("--connect") && e.contains("#3695") && e.contains("#5819"), "{line:?}: {e}");
+fn mcp_author_needs_a_name() {
+    assert_eq!(mcp_author(&args(&["--headless", "--author", "Claude"])), Ok(Some("Claude".to_string())));
+    assert_eq!(mcp_author(&args(&["--headless"])), Ok(None));
+    for given in [vec!["--author"], vec!["--author", "--headless"], vec!["--author", "A", "--author", "B"]] {
+        assert!(mcp_author(&args(&given)).is_err(), "{given:?}");
     }
+}
+
+/// The deprecated `--connect` is taken out with its value, whether it has one, written apart or as
+/// `--connect=…`, and leaves the other options as they were.
+#[test]
+fn mcp_connect_is_taken_out_with_its_value() {
+    for (given, left) in [
+        (vec!["--connect", "127.0.0.1:9", "--author", "Claude"], vec!["--author", "Claude"]),
+        (vec!["--connect"], vec![]),
+        (vec!["--connect", "--author", "Claude"], vec!["--author", "Claude"]),
+        (vec!["--headless", "--connect=127.0.0.1:9"], vec!["--headless"]),
+        (vec!["--connect=", "--connect", "x"], vec![]),
+    ] {
+        let mut rest = args(&given);
+        assert!(take_connect(&mut rest), "{given:?}");
+        assert_eq!(rest, args(&left), "{given:?}");
+        assert!(validate_options("mcp", &rest, MCP_OPTIONS).is_ok());
+    }
+    let mut rest = args(&["--author", "Claude"]);
+    assert!(!take_connect(&mut rest));
+    assert_eq!(rest, args(&["--author", "Claude"]));
 }
 
 #[test]
@@ -708,6 +741,70 @@ fn script_reads_from_a_stream_and_caps_its_size() {
     let e = script::load_from(big, "-", None).unwrap_err();
     assert!(e.contains("too large"), "{e}");
     assert!(script::load_from(&b"{"[..], "-", None).is_err());
+}
+
+#[test]
+fn run_result_warnings_use_stderr_without_print() {
+    use std::process::Command;
+
+    const CHILD_ARGS: &str = "WORDCRAFT_CLI_WARNING_TEST_ARGS";
+    const STORE: &str = "WORDCRAFT_CLI_WARNING_TEST_STORE";
+    const WARNING: &str = "added for this session only: couldn't store it";
+    if let Ok(argv) = std::env::var(CHILD_ARGS) {
+        let store = PathBuf::from(std::env::var_os(STORE).unwrap());
+        wordcraft_fonts::FontDb::global().load_user_fonts(&store);
+        run(&serde_json::from_str::<Vec<String>>(&argv).unwrap()).unwrap();
+        // Bypass the test harness summary so the parent sees only the same header and the CLI's
+        // output. Each child has its own font database and never configures a real user store.
+        std::process::exit(0);
+    }
+
+    let dir = script_dir("run-warnings");
+    let store = dir.join("not-a-directory");
+    std::fs::write(&store, b"blocked font store").unwrap();
+    // Like the engine's font.add fixture, rename the bundled JetBrains Mono family in memory
+    // so it is treated as a new face. No additional font asset is used.
+    let mut font = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec();
+    let utf16 = |name: &str| name.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (old, new) in [(b"JetBrains Mono".to_vec(), b"Cli Fixture 42".to_vec()), (utf16("JetBrains Mono"), utf16("Cli Fixture 42"))] {
+        let mut start = 0;
+        while let Some(at) = font[start..].windows(old.len()).position(|bytes| bytes == old) {
+            let range = start + at..start + at + old.len();
+            start = range.end;
+            font[range].copy_from_slice(&new);
+        }
+    }
+    let path = dir.join("fixture.ttf");
+    std::fs::write(&path, font).unwrap();
+    let params = json!({"path": path.to_string_lossy()});
+    let spec = format!("font.add={params}");
+    let script = write_script(&dir, &json!({"commands": [{"command": "font.add", "params": params}]}).to_string());
+
+    let child = |argv: &[&str]| {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::run_result_warnings_use_stderr_without_print", "--nocapture"])
+            .env(CHILD_ARGS, json!(argv).to_string())
+            .env(STORE, &store)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (header, quiet_stderr) = child(&["run", "--cmd", "caret.docEnd"]);
+    assert!(quiet_stderr.is_empty(), "{quiet_stderr}");
+    for argv in [["run", "--cmd", &spec], ["run", "--script", &script]] {
+        let (stdout, stderr) = child(&argv);
+        assert_eq!(stdout, header);
+        assert!(stderr.starts_with(&format!("wordcraft-cli: warning: {WARNING}")), "{stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+
+        let (stdout, stderr) = child(&[argv[0], argv[1], argv[2], "--print"]);
+        assert!(stderr.is_empty(), "{stderr}");
+        let result = stdout.strip_prefix(&header).unwrap().strip_prefix("font.add: ").unwrap();
+        let result: Value = serde_json::from_str(result).unwrap();
+        let warning = result["warning"].as_str().unwrap();
+        assert!(warning.starts_with(WARNING), "{result}");
+    }
 }
 
 #[test]
