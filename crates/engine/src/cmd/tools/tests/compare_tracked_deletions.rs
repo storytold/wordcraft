@@ -23,9 +23,9 @@ fn compare_docs(orig: &Document, rev: &Document, tag: &str) -> (Session, Value) 
     (s, res)
 }
 
-/// Calls `super::compare::compare` directly (without `Session::run`'s post-command
-/// `Document::prune_text_boxes`), so pruning tests inspect the exact parts kept or dropped by
-/// `prune_deleted_story_parts`.
+/// Calls `super::compare::compare` directly without `Session::run`'s post-command lifecycle
+/// (e.g. post-command `Document::prune_text_boxes`), so pruning tests verify what Compare's own
+/// pre-pass (`prune_deleted_story_parts` + `Document::prune_text_boxes`) keeps or drops.
 fn compare_docs_direct(orig: &Document, rev: &Document, tag: &str) -> (Session, Value) {
     let rev_path = save_temp_docx(rev, tag);
     let mut s = Session::new(orig.clone());
@@ -805,12 +805,22 @@ fn compare_resolves_tracked_deletions_past_depth_16_and_preserves_deep_note_refs
 
     let (cmp_deep_ref, res_deep_ref) = compare_docs(&doc_with_shallow_del, &surviving_doc, "deep-note-ref");
     assert_eq!(res_deep_ref["changes"], 0, "surviving deep footnote ref must match: {res_deep_ref}");
-    let kept_fn = cmp_deep_ref
-        .doc
-        .parts
-        .values()
-        .find(|p| p.kind == wordcraft_doc::PartKind::Footnote)
-        .expect("footnote referenced at depth 17 must not be pruned");
+    let shallow_out = cmp_deep_ref.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).expect("shallow trailing para must exist");
+    assert!(
+        !shallow_out.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })),
+        "tracked-deleted shallow footnote reference must be removed"
+    );
+    let deep_leaf = cmp_deep_ref.doc.para(StoryRef::Body, &leaf_path).expect("depth-17 leaf paragraph must survive");
+    let target_fn_id = deep_leaf
+        .objects
+        .iter()
+        .find_map(|o| match o {
+            InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("depth-17 leaf paragraph must retain its footnote NoteRef");
+    let kept_fn = cmp_deep_ref.doc.parts.get(&target_fn_id).expect("footnote targeted by the surviving depth-17 reference must not be pruned");
+    assert_eq!(kept_fn.kind, wordcraft_doc::PartKind::Footnote);
     assert!(kept_fn.blocks[0].as_para().unwrap().plain_text().contains("Deeply referenced note."));
 }
 
@@ -1208,7 +1218,25 @@ fn compare_agrees_with_prune_text_boxes_on_separator_anchored_boxes() {
 fn compare_pruning_respects_text_box_chain_links() {
     let plain = Document::from_text("Body.");
 
-    let assert_chain_preserved = |doc: &Document, a_id: u32, b_id: u32, c_id: u32, ctx: &str| {
+    let story_box_anchors = |doc: &Document, story: StoryRef| -> Vec<u32> {
+        let mut ids = Vec::new();
+        for blk in doc.story(story).into_iter().flatten() {
+            if let Block::Para(p) = &**blk {
+                for o in &p.objects {
+                    ids.extend(o.text_boxes());
+                }
+            }
+        }
+        ids
+    };
+    let assert_chain_preserved = |doc: &Document, anchor_story: StoryRef, a_id: u32, b_id: u32, c_id: u32, ctx: &str| {
+        let anchored = story_box_anchors(doc, anchor_story);
+        assert!(anchored.contains(&a_id), "{ctx}: anchor story {anchor_story:?} must hold a shape targeting box A ({a_id}); found {anchored:?}");
+        let body_anchors = story_box_anchors(doc, StoryRef::Body);
+        assert!(
+            !body_anchors.contains(&b_id) && !body_anchors.contains(&c_id),
+            "{ctx}: tracked-deleted body anchors for B ({b_id}) and C ({c_id}) must be removed; found {body_anchors:?}"
+        );
         let part_a = doc.parts.get(&a_id).unwrap_or_else(|| panic!("{ctx}: surviving box A must remain"));
         assert_eq!(part_a.kind, wordcraft_doc::PartKind::TextBox);
         assert_eq!(part_a.body.next, Some(b_id), "{ctx}: surviving box A must keep its chain link to B");
@@ -1244,7 +1272,7 @@ fn compare_pruning_respects_text_box_chain_links() {
 
     let (cmp_body_chain, res_body_chain) = compare_docs(&chained_base, &plain, "tb-chain-survive-body");
     assert!(res_body_chain["changes"].as_u64().unwrap() >= 1, "removing body box A counts as a change: {res_body_chain}");
-    assert_chain_preserved(&cmp_body_chain.doc, a_id, b_id, c_id, "body A->B->C via Session::run");
+    assert_chain_preserved(&cmp_body_chain.doc, StoryRef::Body, a_id, b_id, c_id, "body A->B->C via Session::run");
 
     // 1b. Surviving header box A chained transitively to B -> C while body holds tracked-deleted
     //     anchors for B and C: zero body changes, header keeps A anchored, and both continuation
@@ -1272,7 +1300,8 @@ fn compare_pruning_respects_text_box_chain_links() {
 
     let (cmp_hdr_chain, res_hdr_chain) = compare_docs(&hdr_chained_base, &plain, "tb-chain-survive-header");
     assert_eq!(res_hdr_chain["changes"], 0, "matching body with header box A->B->C reports zero changes: {res_hdr_chain}");
-    assert_chain_preserved(&cmp_hdr_chain.doc, ha_id, hb_id, hc_id, "header A->B->C via Session::run");
+    assert_eq!(cmp_hdr_chain.doc.last_section.headers.default, Some(hdr_id), "header part must remain wired to section");
+    assert_chain_preserved(&cmp_hdr_chain.doc, StoryRef::Part(hdr_id), ha_id, hb_id, hc_id, "header A->B->C via Session::run");
 
     // 2. Control: B chained only from a deleted box A and otherwise unreferenced (no anchor of its
     //    own) must still be pruned along with A both directly and end-to-end through Session::run.
