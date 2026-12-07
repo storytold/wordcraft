@@ -1,6 +1,7 @@
 {
   "id": "sigmawriter",
   "name": "SigmaWriter",
+  "suiteFolder": "OpenW4",
   "upgradeCode": "3C96A7F7-6AF4-50EB-A684-9465484699F4",
   "sources": [
     "wordcraft.wxs"
