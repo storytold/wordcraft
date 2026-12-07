@@ -1,10 +1,25 @@
-//! The generated register, its rejection paths, and the sealed-authority visibility boundary run
-//! with the ordinary validator tests.
+//! The generated register, its rejection paths, and the sealed-authority boundary audit run with
+//! the ordinary validator tests.
+//!
+//! **Capability boundary model**: Rust module visibility, type privacy, and invariant `'scope`
+//! lifetime branding (`package::authority`) are the actual capability boundary — check modules
+//! outside `package::authority` never receive raw outer-ZIP bytes or private `SealedPackage`
+//! internals, and cannot forge branded handles or scope witnesses. This test file audits two
+//! complementary invariants using Rust lexical tokenization (`proc_macro2` + `litrs`, dev-deps
+//! only — no comment-stripping substring scanners):
+//! 1. The `pub` surface of `src/package/authority.rs` (private internals stay private, `Withheld`
+//!    has a single constructor choke point, and `SealedPackage` exposes zero `pub` fields).
+//! 2. Decoded literal signatures (byte strings, byte/integer arrays, integer constants decoded to
+//!    actual byte values while ignoring ordinary `LitStr` string literals by construction) plus
+//!    exact `zip` crate identifiers across `src/` and `tests/`, checked against a token-precise
+//!    reviewed exception table for test/oracle fixtures.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 #[test]
 fn observation_contracts_are_current_and_reject_undeclared_consumption() {
@@ -31,51 +46,13 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
     collect_rs_files(&tests_root, &mut test_files);
     test_files.sort();
 
-    // Forbidden everywhere outside `src/package/authority.rs`, in both production and test code
-    // (zero exceptions).
-    let forbidden_authority_tokens = [
-        "CentralDirectory",
-        "find_eocd",
-        "reader_checked_directory",
-        "SealedEntry",
-        "RecordMeta",
-        "RawDirectory",
-        "RawDirectoryView",
-        "UnconditionalArchiveFatalProof",
-        "Withheld(",
-        "OpcScope(",
-        "EntryScope(",
-        "TransitionalScope(",
-        "XmlPartRef(",
-        "part_bytes(",
-        "part_decoded(",
-        "complete_records_sorted(",
-        "raw_directory_view(",
-    ];
-
-    // Struct-literal construction of authority-sealed types is forbidden everywhere outside
-    // `src/package/authority.rs` (distinguished from `-> Type {` function signatures).
-    let forbidden_struct_literals = [
-        "Withheld",
-        "OpcScope",
-        "EntryScope",
-        "TransitionalScope",
-        "OwnerScope",
-        "PartRef",
-        "XmlPartRef",
-        "SelectedSupportingPart",
-        "MediaMismatch",
-        "ConsumedMedia",
-        "RawZip",
-        "SealedPackage",
-    ];
-
     // Reviewed token-precise exception table for test/oracle files outside `package::authority`.
-    // Every entry names the EXACT ZIP reader/writer identifiers and raw-header signature tokens
+    // Every entry names the EXACT `zip` crate identifiers and decoded raw-header signature tokens
     // permitted in that file:
     //   - any detected token absent from a file's permitted set FAILS the test;
-    //   - any permitted token no longer present in the file FAILS as stale (substring imports such
-    //     as `raw_zip::` never satisfy `zip::` or writer identifiers).
+    //   - any permitted token no longer present in the file FAILS as stale (unrelated identifiers
+    //     such as `raw_zip::` never satisfy `zip::` or writer identifiers, and ordinary `LitStr`
+    //     string literals are ignored by construction).
     // For `src/` files this exception applies strictly to `#[cfg(test)]` / `*_tests.rs`; production
     // `src/` code has ZERO exceptions.
     let reviewed_exceptions: BTreeMap<&str, &[&str]> = BTreeMap::from([
@@ -146,65 +123,63 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
             continue;
         }
         let raw = fs::read_to_string(path).unwrap();
-        let comments_stripped = strip_comments_only(&raw);
-        let masked = strip_comments_and_strings(&raw);
+        let all_tokens = parse_tokens(&raw, &rel);
 
         if rel == "src/package/authority.rs" {
             saw_authority = true;
-            let prod = strip_cfg_test_modules(&masked);
-            assert_authority_internal_invariants(&prod);
+            let prod_tokens = strip_cfg_test_items(&all_tokens);
+            assert_authority_pub_surface(&prod_tokens);
             continue;
         }
 
-        // 1. Production code in `src/` (excluding `*_tests.rs` and `#[cfg(test)]` modules):
+        // 1. Production code in `src/` (excluding `*_tests.rs` and `#[cfg(test)]` items):
         //    zero exceptions for any raw ZIP, authority-internal, or capability token.
         if rel.starts_with("src/") && !rel.ends_with("_tests.rs") {
-            let prod = strip_cfg_test_modules(&masked);
-            let prod_comments = strip_cfg_test_modules_using(&comments_stripped, &masked);
-            for needle in forbidden_authority_tokens {
-                assert!(
-                    !prod.contains(needle),
-                    "authority boundary violation in {rel} (production): forbidden token `{needle}` found outside package::authority"
-                );
-            }
-            for ty in forbidden_struct_literals {
-                assert!(
-                    !contains_struct_literal(&prod, ty),
-                    "authority boundary violation in {rel} (production): forbidden struct literal `{ty} {{` found outside package::authority"
-                );
-            }
-            let prod_zip_tokens = collect_zip_and_raw_tokens(&prod, &prod_comments);
+            let prod_tokens = strip_cfg_test_items(&all_tokens);
+            let prod_audit = audit_tokens(&prod_tokens);
             assert!(
-                prod_zip_tokens.is_empty(),
-                "authority boundary violation in {rel} (production): forbidden ZIP/raw-header tokens {prod_zip_tokens:?} found outside package::authority"
+                prod_audit.forbidden_authority.is_empty(),
+                "authority boundary violation in {rel} (production): forbidden tokens {:?} found outside package::authority",
+                prod_audit.forbidden_authority
+            );
+            assert!(
+                prod_audit.forbidden_struct_literals.is_empty(),
+                "authority boundary violation in {rel} (production): forbidden struct literals {:?} found outside package::authority",
+                prod_audit.forbidden_struct_literals
+            );
+            assert!(
+                prod_audit.zip_and_raw.is_empty(),
+                "authority boundary violation in {rel} (production): forbidden ZIP/raw-header tokens {:?} found outside package::authority",
+                prod_audit.zip_and_raw
             );
         }
 
         // 2. Full file (including `#[cfg(test)]`, `*_tests.rs`, and `tests/**`):
         //    - Authority-internal and capability tokens have ZERO exceptions.
-        for needle in forbidden_authority_tokens {
-            assert!(!masked.contains(needle), "authority boundary violation in {rel}: forbidden token `{needle}` found outside package::authority");
-        }
-        for ty in forbidden_struct_literals {
-            assert!(
-                !contains_struct_literal(&masked, ty),
-                "authority boundary violation in {rel}: forbidden struct literal `{ty} {{` found outside package::authority"
-            );
-        }
+        let full_audit = audit_tokens(&all_tokens);
+        assert!(
+            full_audit.forbidden_authority.is_empty(),
+            "authority boundary violation in {rel}: forbidden tokens {:?} found outside package::authority",
+            full_audit.forbidden_authority
+        );
+        assert!(
+            full_audit.forbidden_struct_literals.is_empty(),
+            "authority boundary violation in {rel}: forbidden struct literals {:?} found outside package::authority",
+            full_audit.forbidden_struct_literals
+        );
 
-        //    - ZIP reader/writer identifiers and raw-header signatures require an exact token-precise
-        //      entry in `reviewed_exceptions`.
-        let actual_tokens = collect_zip_and_raw_tokens(&masked, &comments_stripped);
+        //    - ZIP reader/writer identifiers and decoded raw-header signatures require an exact
+        //      token-precise entry in `reviewed_exceptions`.
         let permitted_tokens: BTreeSet<&str> = reviewed_exceptions.get(rel.as_str()).map(|list| list.iter().copied().collect()).unwrap_or_default();
         if reviewed_exceptions.contains_key(rel.as_str()) {
             visited_exception_files.insert(rel.clone());
         }
-        let unpermitted: Vec<&str> = actual_tokens.difference(&permitted_tokens).copied().collect();
+        let unpermitted: Vec<&str> = full_audit.zip_and_raw.difference(&permitted_tokens).copied().collect();
         assert!(
             unpermitted.is_empty(),
             "authority boundary violation in {rel}: unpermitted ZIP/raw-header tokens {unpermitted:?} outside reviewed exception list"
         );
-        let stale: Vec<&str> = permitted_tokens.difference(&actual_tokens).copied().collect();
+        let stale: Vec<&str> = permitted_tokens.difference(&full_audit.zip_and_raw).copied().collect();
         assert!(stale.is_empty(), "stale exception tokens in reviewed_exceptions for {rel}: {stale:?} are no longer present in the file");
     }
 
@@ -216,176 +191,423 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
 
 #[test]
 fn token_precise_boundary_scanner_rejects_raw_zip_import_as_zip_crate_match() {
-    // Astra's mutation probe: removing real ZIP/writer identifiers while leaving `use raw_zip::Record;`
-    // must NOT satisfy `zip::` or writer tokens.
+    // Astra's Round-1 mutation probe: removing real ZIP/writer identifiers while leaving
+    // `use raw_zip::Record;` must NOT satisfy `zip::` or writer tokens.
     let mutated = r#"
         #[path = "../common/raw_zip.rs"]
         mod raw_zip;
         use raw_zip::Record;
         fn helper(_r: &[Record]) {}
     "#;
-    let tokens = collect_zip_and_raw_tokens(&strip_comments_and_strings(mutated), &strip_comments_only(mutated));
-    assert!(tokens.is_empty(), "raw_zip:: import must never satisfy zip:: or writer tokens, got {tokens:?}");
+    let audit = audit_tokens(&parse_tokens(mutated, "probe"));
+    assert!(audit.zip_and_raw.is_empty(), "raw_zip:: import must never satisfy zip:: or writer tokens, got {:?}", audit.zip_and_raw);
 }
 
-fn collect_zip_and_raw_tokens(code_masked: &str, comments_stripped: &str) -> BTreeSet<&'static str> {
-    let mut found = BTreeSet::new();
+#[test]
+fn lexical_boundary_scanner_decodes_escaped_byte_strings_and_ignores_ordinary_strings() {
+    // Astra's Round-2 escaping mutation 1: alternative escape spellings of ZIP signatures in
+    // byte-string literals (`b"\x50\x4b\x03\x04"`, `b"\x50K\x01\x02"`), byte-char array literals
+    // (`[b'P', b'K', 5, 6]`), and decimal u32 literals (`67324752u32` == 0x04034b50) are decoded to
+    // actual byte/integer values and caught by construction.
+    let escaped_signatures = r#"
+        const A: &[u8] = b"\x50\x4b\x03\x04";
+        const B: &[u8] = b"\x50K\x01\x02";
+        const C: [u8; 4] = [b'P', b'K', 5, 6];
+        const D: u32 = 67324752u32;
+    "#;
+    let escaped_audit = audit_tokens(&parse_tokens(escaped_signatures, "escaped"));
+    assert_eq!(
+        escaped_audit.zip_and_raw,
+        BTreeSet::from(["raw-lfh-bstr", "raw-cdfh-bstr", "raw-eocd-bytes", "raw-lfh-hex"]),
+        "escaped/alternative signature spellings must be decoded and detected by construction"
+    );
 
-    // Standalone `zip::` crate path root (identifier-boundary checked so `raw_zip::` never matches).
-    if contains_standalone_path_root(code_masked, "zip") {
-        found.insert("zip::");
-    }
-
-    // Exact whole-identifier matches for `zip` crate reader and writer types.
-    for ident in ["ZipArchive", "ZipFile", "ZipWriter", "SimpleFileOptions", "FileOptions", "ExtendedFileOptions", "CompressionMethod"] {
-        if contains_ident(code_masked, ident) {
-            found.insert(ident);
-        }
-    }
-
-    // Raw ZIP signatures as hex u32 literals (e.g. `0x0403_4b50u32`).
-    let code_norm = normalize_hex_tokens(code_masked);
-    for (needle, label) in [
-        ("0x04034b50", "raw-lfh-hex"),
-        ("0x02014b50", "raw-cdfh-hex"),
-        ("0x06054b50", "raw-eocd-hex"),
-        ("0x06064b50", "raw-zip64-eocd-hex"),
-        ("0x07064b50", "raw-zip64-loc-hex"),
-    ] {
-        if code_norm.contains(needle) {
-            found.insert(label);
-        }
-    }
-
-    // Raw ZIP signatures as 4-byte array literals (e.g. `[0x50, 0x4B, 0x03, 0x04]`).
-    let code_compact: String = code_masked.bytes().filter(|b| !b.is_ascii_whitespace()).map(|b| (b as char).to_ascii_lowercase()).collect();
-    for (needle, label) in [
-        ("[0x50,0x4b,0x03,0x04]", "raw-lfh-bytes"),
-        ("[0x50,0x4b,0x01,0x02]", "raw-cdfh-bytes"),
-        ("[0x50,0x4b,0x05,0x06]", "raw-eocd-bytes"),
-        ("[0x50,0x4b,0x06,0x06]", "raw-zip64-eocd-bytes"),
-        ("[0x50,0x4b,0x07,0x06]", "raw-zip64-loc-bytes"),
-    ] {
-        if code_compact.contains(needle) {
-            found.insert(label);
-        }
-    }
-
-    // Raw ZIP signatures as byte-string literals (e.g. `b"PK\x03\x04"`), scanned on comment-stripped
-    // source so string masking does not hide raw-header patching. Constructed with `concat!` so this
-    // test file does not match itself.
-    let comments_lower = comments_stripped.to_ascii_lowercase();
-    for (needle, label) in [
-        (concat!("b\"pk", "\\x03\\x04\""), "raw-lfh-bstr"),
-        (concat!("b\"pk", "\\x01\\x02\""), "raw-cdfh-bstr"),
-        (concat!("b\"pk", "\\x05\\x06\""), "raw-eocd-bstr"),
-        (concat!("b\"pk", "\\x06\\x06\""), "raw-zip64-eocd-bstr"),
-        (concat!("b\"pk", "\\x07\\x06\""), "raw-zip64-loc-bstr"),
-    ] {
-        if comments_lower.contains(needle) {
-            found.insert(label);
-        }
-    }
-
-    found
+    // Astra's Round-2 escaping mutation 2: tokens and byte-string spellings appearing inside
+    // ordinary `LitStr` string literals (and raw strings) are ignored by construction.
+    let inside_ordinary_strings = r####"
+        const S1: &str = "b\"\x50\x4b\x03\x04\"";
+        const S2: &str = r#"b"PK\x03\x04" [0x50, 0x4b, 0x03, 0x04] 0x04034b50"#;
+        const S3: &str = "zip::ZipWriter CentralDirectory Withheld( SealedPackage {";
+    "####;
+    let string_audit = audit_tokens(&parse_tokens(inside_ordinary_strings, "strings"));
+    assert!(
+        string_audit.zip_and_raw.is_empty() && string_audit.forbidden_authority.is_empty() && string_audit.forbidden_struct_literals.is_empty(),
+        "ordinary LitStr contents must be ignored by construction: zip={:?} auth={:?} struct={:?}",
+        string_audit.zip_and_raw,
+        string_audit.forbidden_authority,
+        string_audit.forbidden_struct_literals
+    );
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+#[derive(Default)]
+struct TokenAudit {
+    forbidden_authority: BTreeSet<&'static str>,
+    forbidden_struct_literals: BTreeSet<&'static str>,
+    zip_and_raw: BTreeSet<&'static str>,
 }
 
-fn contains_ident(src: &str, ident: &str) -> bool {
-    let bytes = src.as_bytes();
-    let mut pos = 0usize;
-    while let Some(rel) = src[pos..].find(ident) {
-        let start = pos + rel;
-        let end = start + ident.len();
-        pos = end;
-        let prev_ident = start > 0 && is_ident_byte(bytes[start - 1]);
-        let next_ident = end < bytes.len() && is_ident_byte(bytes[end]);
-        if !prev_ident && !next_ident {
-            return true;
+struct ZipSignature {
+    bytes: [u8; 4],
+    le_u32: u32,
+    hex_label: &'static str,
+    bytes_label: &'static str,
+    bstr_label: &'static str,
+}
+
+fn zip_signatures() -> [ZipSignature; 5] {
+    // Construct signature bytes from scalar byte tuples rather than 4-byte array or hex u32
+    // literals so this test file never triggers its own raw-header signature audit.
+    let mk = |(a, b, c, d): (u8, u8, u8, u8), hex_label, bytes_label, bstr_label| {
+        let bytes = [a, b, c, d];
+        ZipSignature { bytes, le_u32: u32::from_le_bytes(bytes), hex_label, bytes_label, bstr_label }
+    };
+    [
+        mk((b'P', b'K', 3, 4), "raw-lfh-hex", "raw-lfh-bytes", "raw-lfh-bstr"),
+        mk((b'P', b'K', 1, 2), "raw-cdfh-hex", "raw-cdfh-bytes", "raw-cdfh-bstr"),
+        mk((b'P', b'K', 5, 6), "raw-eocd-hex", "raw-eocd-bytes", "raw-eocd-bstr"),
+        mk((b'P', b'K', 6, 6), "raw-zip64-eocd-hex", "raw-zip64-eocd-bytes", "raw-zip64-eocd-bstr"),
+        mk((b'P', b'K', 6, 7), "raw-zip64-loc-hex", "raw-zip64-loc-bytes", "raw-zip64-loc-bstr"),
+    ]
+}
+
+const FORBIDDEN_AUTHORITY_IDENTS: &[&str] = &[
+    "CentralDirectory",
+    "find_eocd",
+    "reader_checked_directory",
+    "SealedEntry",
+    "RecordMeta",
+    "RawDirectory",
+    "RawDirectoryView",
+    "UnconditionalArchiveFatalProof",
+];
+
+const FORBIDDEN_AUTHORITY_CALLS: &[(&str, &str)] = &[
+    ("Withheld", "Withheld("),
+    ("OpcScope", "OpcScope("),
+    ("EntryScope", "EntryScope("),
+    ("TransitionalScope", "TransitionalScope("),
+    ("XmlPartRef", "XmlPartRef("),
+    ("part_bytes", "part_bytes("),
+    ("part_decoded", "part_decoded("),
+    ("complete_records_sorted", "complete_records_sorted("),
+    ("raw_directory_view", "raw_directory_view("),
+];
+
+const FORBIDDEN_STRUCT_LITERALS: &[&str] = &[
+    "Withheld",
+    "OpcScope",
+    "EntryScope",
+    "TransitionalScope",
+    "OwnerScope",
+    "PartRef",
+    "XmlPartRef",
+    "SelectedSupportingPart",
+    "MediaMismatch",
+    "ConsumedMedia",
+    "RawZip",
+    "SealedPackage",
+];
+
+const ZIP_CRATE_TYPES: &[&str] =
+    &["ZipArchive", "ZipFile", "ZipWriter", "SimpleFileOptions", "FileOptions", "ExtendedFileOptions", "CompressionMethod"];
+
+fn parse_tokens(src: &str, label: &str) -> Vec<TokenTree> {
+    let stream: TokenStream = src.parse().unwrap_or_else(|e| panic!("failed to tokenize {label}: {e}"));
+    stream.into_iter().collect()
+}
+
+fn audit_tokens(tokens: &[TokenTree]) -> TokenAudit {
+    let sigs = zip_signatures();
+    let mut out = TokenAudit::default();
+    walk_tokens(tokens, &sigs, &mut out);
+    out
+}
+
+fn walk_tokens(tokens: &[TokenTree], sigs: &[ZipSignature; 5], out: &mut TokenAudit) {
+    for (idx, tt) in tokens.iter().enumerate() {
+        match tt {
+            TokenTree::Ident(ident) => audit_ident(tokens, idx, &ident.to_string(), out),
+            TokenTree::Literal(lit) => audit_literal(&lit.to_string(), sigs, out),
+            TokenTree::Group(group) => {
+                let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+                if group.delimiter() == Delimiter::Bracket {
+                    audit_byte_array_literals(&inner, sigs, out);
+                }
+                walk_tokens(&inner, sigs, out);
+            }
+            TokenTree::Punct(_) => {}
         }
     }
-    false
 }
 
-fn contains_standalone_path_root(src: &str, root: &str) -> bool {
-    let bytes = src.as_bytes();
-    let mut pos = 0usize;
-    while let Some(rel) = src[pos..].find(root) {
-        let start = pos + rel;
-        let end = start + root.len();
-        pos = end;
-        let prev_ident = start > 0 && is_ident_byte(bytes[start - 1]);
-        if prev_ident {
-            continue;
-        }
-        if src[end..].trim_start().starts_with("::") {
-            return true;
-        }
+fn audit_ident(tokens: &[TokenTree], idx: usize, name: &str, out: &mut TokenAudit) {
+    if name == "zip" && is_path_colon_colon(tokens, idx + 1) {
+        out.zip_and_raw.insert("zip::");
     }
-    false
-}
-
-fn normalize_hex_tokens(s: &str) -> String {
-    s.bytes().filter(|&b| b != b'_').map(|b| (b as char).to_ascii_lowercase()).collect()
-}
-
-fn contains_struct_literal(src: &str, name: &str) -> bool {
-    let bytes = src.as_bytes();
-    let mut pos = 0usize;
-    while let Some(rel) = src[pos..].find(name) {
-        let start = pos + rel;
-        let end = start + name.len();
-        pos = end;
-        let prev_ident = start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-        if prev_ident {
-            continue;
-        }
-        let after = src[end..].trim_start();
-        if !after.starts_with('{') {
-            continue;
-        }
-        let before = src[..start].trim_end();
-        if before.ends_with("->") || before.ends_with("struct") || before.ends_with("impl") {
-            continue;
-        }
-        return true;
+    if let Some(&ty) = ZIP_CRATE_TYPES.iter().find(|&&candidate| candidate == name) {
+        out.zip_and_raw.insert(ty);
     }
-    false
-}
-
-fn assert_authority_internal_invariants(prod: &str) {
-    // `Withheld` has a single private constructor choke point (`CheckCtx::issue_withheld`).
-    let withheld_tokens: Vec<_> = prod.match_indices("Withheld(").collect();
-    assert_eq!(withheld_tokens.len(), 1, "expected exactly 1 constructor site for Withheld in package/authority.rs, found {}", withheld_tokens.len());
-    for private_type in
-        ["struct SealedEntry", "struct RecordMeta", "struct RawDirectory", "struct RawDirectoryView", "enum UnconditionalArchiveFatalProof"]
+    if let Some(&forbidden) = FORBIDDEN_AUTHORITY_IDENTS.iter().find(|&&candidate| candidate == name) {
+        out.forbidden_authority.insert(forbidden);
+    }
+    if matches!(tokens.get(idx + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+        && let Some(&(_, label)) = FORBIDDEN_AUTHORITY_CALLS.iter().find(|&&(candidate, _)| candidate == name)
     {
-        assert!(
-            !prod.contains(&format!("pub {private_type}"))
-                && !prod.contains(&format!("pub(crate) {private_type}"))
-                && !prod.contains(&format!("pub(super) {private_type}")),
-            "{private_type} must remain private to package::authority"
-        );
+        out.forbidden_authority.insert(label);
     }
-    for private_fn in
-        ["fn part_bytes", "fn part_decoded", "fn part_decode_error", "fn complete_records_sorted", "fn raw_directory_view", "fn set_incomplete"]
+    if matches!(tokens.get(idx + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace)
+        && !is_type_decl_or_return(tokens, idx)
+        && let Some(&ty) = FORBIDDEN_STRUCT_LITERALS.iter().find(|&&candidate| candidate == name)
     {
-        assert!(
-            !prod.contains(&format!("pub {private_fn}"))
-                && !prod.contains(&format!("pub(crate) {private_fn}"))
-                && !prod.contains(&format!("pub(super) {private_fn}")),
-            "{private_fn} must remain private to package::authority"
-        );
+        out.forbidden_struct_literals.insert(ty);
     }
-    let start = prod.find("pub struct SealedPackage {").expect("SealedPackage definition");
-    let body_start = start + "pub struct SealedPackage {".len();
-    let body_end = closing_brace(prod, body_start - 1).expect("SealedPackage closing brace");
-    let body = &prod[body_start..body_end];
-    assert!(!body.contains("pub "), "SealedPackage must not expose pub fields:\n{body}");
-    assert!(!body.contains("pub("), "SealedPackage must not expose pub(...) fields:\n{body}");
+}
+
+fn is_path_colon_colon(tokens: &[TokenTree], start: usize) -> bool {
+    matches!(
+        (tokens.get(start), tokens.get(start + 1)),
+        (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2))) if p1.as_char() == ':' && p2.as_char() == ':'
+    )
+}
+
+fn is_type_decl_or_return(tokens: &[TokenTree], idx: usize) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    match &tokens[idx - 1] {
+        TokenTree::Ident(prev) => matches!(prev.to_string().as_str(), "struct" | "impl" | "trait" | "enum"),
+        TokenTree::Punct(p) if p.as_char() == '>' && idx >= 2 => {
+            matches!(&tokens[idx - 2], TokenTree::Punct(prev) if prev.as_char() == '-')
+        }
+        _ => false,
+    }
+}
+
+fn audit_literal(raw_lit: &str, sigs: &[ZipSignature; 5], out: &mut TokenAudit) {
+    let Ok(parsed) = litrs::Literal::parse(raw_lit) else { return };
+    match parsed {
+        // Ordinary text string literals (`"..."`, `r#"..."#`) are ignored by construction.
+        litrs::Literal::String(_) => {}
+        // Byte-string literals (`b"..."`, `br#"..."#`) are decoded to their actual byte values.
+        litrs::Literal::ByteString(bs) => {
+            let decoded = bs.value();
+            for sig in sigs {
+                if decoded.windows(4).any(|w| w == sig.bytes) {
+                    out.zip_and_raw.insert(sig.bstr_label);
+                }
+            }
+        }
+        // Integer literals (hex, decimal, octal, binary, with underscores or type suffixes) are
+        // decoded to their numeric u32 value.
+        litrs::Literal::Integer(int_lit) => {
+            if let Some(val) = int_lit.value::<u32>() {
+                for sig in sigs {
+                    if val == sig.le_u32 {
+                        out.zip_and_raw.insert(sig.hex_label);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn audit_byte_array_literals(inner: &[TokenTree], sigs: &[ZipSignature; 5], out: &mut TokenAudit) {
+    // Decode comma-separated sequences of byte or integer-u8 literals inside `[...]` into actual
+    // byte values (handling `[0x50, 0x4b, 0x03, 0x04]`, `[b'P', b'K', 3, 4]`, `[80u8, ...]`, etc.).
+    let mut run: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < inner.len() {
+        if let TokenTree::Literal(lit) = &inner[i]
+            && let Some(byte) = decode_u8_literal(&lit.to_string())
+        {
+            run.push(byte);
+            i += 1;
+            if matches!(inner.get(i), Some(TokenTree::Punct(p)) if p.as_char() == ',') {
+                i += 1;
+            }
+            continue;
+        }
+        check_byte_run(&run, sigs, out);
+        run.clear();
+        i += 1;
+    }
+    check_byte_run(&run, sigs, out);
+}
+
+fn decode_u8_literal(raw_lit: &str) -> Option<u8> {
+    match litrs::Literal::parse(raw_lit).ok()? {
+        litrs::Literal::Byte(b) => Some(b.value()),
+        litrs::Literal::Integer(i) => i.value::<u8>(),
+        _ => None,
+    }
+}
+
+fn check_byte_run(bytes: &[u8], sigs: &[ZipSignature; 5], out: &mut TokenAudit) {
+    if bytes.len() < 4 {
+        return;
+    }
+    for sig in sigs {
+        if bytes.windows(4).any(|w| w == sig.bytes) {
+            out.zip_and_raw.insert(sig.bytes_label);
+        }
+    }
+}
+
+/// Remove `#[cfg(test)]` attributed items (including `mod tests { ... }` and test helper items)
+/// from a tokenized module stream so production `src/` audits have zero test noise.
+fn strip_cfg_test_items(tokens: &[TokenTree]) -> Vec<TokenTree> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let attr_start = i;
+        let mut is_cfg_test = false;
+        while is_outer_attr_at(tokens, i) {
+            if let TokenTree::Group(g) = &tokens[i + 1]
+                && group_is_cfg_test(g)
+            {
+                is_cfg_test = true;
+            }
+            i += 2;
+        }
+        if is_cfg_test {
+            i = skip_single_item(tokens, i);
+            continue;
+        }
+        if i > attr_start {
+            out.extend_from_slice(&tokens[attr_start..i]);
+            continue;
+        }
+        match &tokens[i] {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace && is_mod_body(tokens, i) => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                let stripped = strip_cfg_test_items(&inner);
+                let rebuilt: TokenStream = stripped.into_iter().collect();
+                out.push(TokenTree::Group(proc_macro2::Group::new(Delimiter::Brace, rebuilt)));
+            }
+            other => out.push(other.clone()),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_outer_attr_at(tokens: &[TokenTree], i: usize) -> bool {
+    matches!(
+        (tokens.get(i), tokens.get(i + 1)),
+        (Some(TokenTree::Punct(p)), Some(TokenTree::Group(g))) if p.as_char() == '#' && g.delimiter() == Delimiter::Bracket
+    )
+}
+
+fn group_is_cfg_test(group: &proc_macro2::Group) -> bool {
+    let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+    if let [TokenTree::Ident(cfg), TokenTree::Group(args)] = inner.as_slice()
+        && cfg == "cfg"
+        && args.delimiter() == Delimiter::Parenthesis
+    {
+        let arg_tokens: Vec<TokenTree> = args.stream().into_iter().collect();
+        return matches!(arg_tokens.as_slice(), [TokenTree::Ident(id)] if id == "test");
+    }
+    false
+}
+
+fn skip_single_item(tokens: &[TokenTree], mut i: usize) -> usize {
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Punct(p) if p.as_char() == ';' => return i + 1,
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => return i + 1,
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn is_mod_body(tokens: &[TokenTree], brace_idx: usize) -> bool {
+    brace_idx >= 2 && matches!(&tokens[brace_idx - 2], TokenTree::Ident(id) if id == "mod")
+}
+
+/// Audit the `pub` / `pub(...)` surface of `src/package/authority.rs` directly from its tokenized
+/// production stream. Module visibility and type privacy are the capability boundary; this check
+/// verifies that private internals stay private, `Withheld` has one constructor choke point, and
+/// `SealedPackage` exposes zero `pub` fields.
+fn assert_authority_pub_surface(prod: &[TokenTree]) {
+    let mut withheld_ctor_count = 0usize;
+    count_withheld_ctors(prod, &mut withheld_ctor_count);
+    assert_eq!(
+        withheld_ctor_count, 1,
+        "expected exactly 1 constructor call site `Withheld(...)` in package/authority.rs (`CheckCtx::issue_withheld`), found {withheld_ctor_count}"
+    );
+
+    let forbidden_pub_types = ["SealedEntry", "RecordMeta", "RawDirectory", "RawDirectoryView", "UnconditionalArchiveFatalProof"];
+    let forbidden_pub_fns = ["part_bytes", "part_decoded", "part_decode_error", "complete_records_sorted", "raw_directory_view", "set_incomplete"];
+    audit_authority_visibility(prod, &forbidden_pub_types, &forbidden_pub_fns);
+
+    let sealed_body = find_struct_body(prod, "SealedPackage").expect("SealedPackage definition");
+    assert!(
+        !sealed_body.iter().any(|tt| matches!(tt, TokenTree::Ident(id) if id == "pub")),
+        "SealedPackage must not expose any pub or pub(...) fields"
+    );
+}
+
+fn count_withheld_ctors(tokens: &[TokenTree], count: &mut usize) {
+    for (idx, tt) in tokens.iter().enumerate() {
+        match tt {
+            TokenTree::Ident(id) if id == "Withheld" => {
+                if matches!(tokens.get(idx + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+                    *count += 1;
+                }
+            }
+            TokenTree::Group(g) => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                count_withheld_ctors(&inner, count);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn audit_authority_visibility(tokens: &[TokenTree], forbidden_types: &[&str], forbidden_fns: &[&str]) {
+    let mut i = 0;
+    while i < tokens.len() {
+        if let TokenTree::Group(g) = &tokens[i] {
+            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+            audit_authority_visibility(&inner, forbidden_types, forbidden_fns);
+        }
+        if matches!(&tokens[i], TokenTree::Ident(id) if id == "pub") {
+            let mut next = i + 1;
+            if matches!(tokens.get(next), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+                next += 1;
+            }
+            if let (Some(TokenTree::Ident(kw)), Some(TokenTree::Ident(name))) = (tokens.get(next), tokens.get(next + 1)) {
+                let kw_s = kw.to_string();
+                let name_s = name.to_string();
+                if matches!(kw_s.as_str(), "struct" | "enum") && forbidden_types.contains(&name_s.as_str()) {
+                    panic!("{kw_s} {name_s} must remain private to package::authority");
+                }
+                if kw_s == "fn" && forbidden_fns.contains(&name_s.as_str()) {
+                    panic!("fn {name_s} must remain private to package::authority");
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn find_struct_body(tokens: &[TokenTree], struct_name: &str) -> Option<Vec<TokenTree>> {
+    for i in 0..tokens.len() {
+        if matches!(&tokens[i], TokenTree::Ident(id) if id == "struct")
+            && matches!(tokens.get(i + 1), Some(TokenTree::Ident(name)) if name == struct_name)
+        {
+            for tt in &tokens[i + 2..] {
+                if let TokenTree::Group(g) = tt
+                    && g.delimiter() == Delimiter::Brace
+                {
+                    return Some(g.stream().into_iter().collect());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -397,236 +619,4 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
-}
-
-fn strip_comments_only(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i = skip_line_comment(bytes, i, &mut out);
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = skip_block_comment(bytes, i, &mut out);
-        } else if let Some(next) = copy_raw_string(bytes, i, &mut out) {
-            i = next;
-        } else if bytes[i] == b'"' {
-            i = copy_quoted_string(bytes, i, &mut out);
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap()
-}
-
-fn copy_raw_string(bytes: &[u8], i: usize, out: &mut Vec<u8>) -> Option<usize> {
-    let prefix_start = if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'r') {
-        i + 2
-    } else if bytes[i] == b'r' {
-        i + 1
-    } else {
-        return None;
-    };
-    let mut hashes = 0usize;
-    let mut j = prefix_start;
-    while bytes.get(j) == Some(&b'#') {
-        hashes += 1;
-        j += 1;
-    }
-    if bytes.get(j) != Some(&b'"') {
-        return None;
-    }
-    j += 1;
-    out.extend_from_slice(&bytes[i..j]);
-    while j < bytes.len() {
-        if bytes[j] == b'"' && (0..hashes).all(|k| bytes.get(j + 1 + k) == Some(&b'#')) {
-            out.extend_from_slice(&bytes[j..=j + hashes]);
-            return Some(j + 1 + hashes);
-        }
-        out.push(bytes[j]);
-        j += 1;
-    }
-    Some(j)
-}
-
-fn copy_quoted_string(bytes: &[u8], mut i: usize, out: &mut Vec<u8>) -> usize {
-    out.push(bytes[i]);
-    i += 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            out.push(bytes[i]);
-            out.push(bytes[i + 1]);
-            i += 2;
-        } else if bytes[i] == b'"' {
-            out.push(bytes[i]);
-            return i + 1;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    i
-}
-
-fn strip_comments_and_strings(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i = skip_line_comment(bytes, i, &mut out);
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = skip_block_comment(bytes, i, &mut out);
-        } else if let Some(next) = try_skip_raw_string(bytes, i, &mut out) {
-            i = next;
-        } else if bytes[i] == b'"' {
-            i = skip_quoted_string(bytes, i, &mut out);
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap()
-}
-
-fn skip_line_comment(bytes: &[u8], mut i: usize, out: &mut Vec<u8>) -> usize {
-    while i < bytes.len() && bytes[i] != b'\n' {
-        out.push(b' ');
-        i += 1;
-    }
-    i
-}
-
-fn skip_block_comment(bytes: &[u8], mut i: usize, out: &mut Vec<u8>) -> usize {
-    let mut depth = 1usize;
-    out.extend_from_slice(b"  ");
-    i += 2;
-    while i < bytes.len() && depth > 0 {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            depth += 1;
-            out.extend_from_slice(b"  ");
-            i += 2;
-        } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-            depth -= 1;
-            out.extend_from_slice(b"  ");
-            i += 2;
-        } else {
-            out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
-            i += 1;
-        }
-    }
-    i
-}
-
-fn try_skip_raw_string(bytes: &[u8], i: usize, out: &mut Vec<u8>) -> Option<usize> {
-    let prefix_start = if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'r') {
-        i + 2
-    } else if bytes[i] == b'r' {
-        i + 1
-    } else {
-        return None;
-    };
-    let mut hashes = 0usize;
-    let mut j = prefix_start;
-    while bytes.get(j) == Some(&b'#') {
-        hashes += 1;
-        j += 1;
-    }
-    if bytes.get(j) != Some(&b'"') {
-        return None;
-    }
-    j += 1;
-    for _ in i..j {
-        out.push(b' ');
-    }
-    while j < bytes.len() {
-        if bytes[j] == b'"' && (0..hashes).all(|k| bytes.get(j + 1 + k) == Some(&b'#')) {
-            for _ in 0..=hashes {
-                out.push(b' ');
-            }
-            return Some(j + 1 + hashes);
-        }
-        out.push(if bytes[j] == b'\n' { b'\n' } else { b' ' });
-        j += 1;
-    }
-    Some(j)
-}
-
-fn skip_quoted_string(bytes: &[u8], mut i: usize, out: &mut Vec<u8>) -> usize {
-    out.push(b' ');
-    i += 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            out.push(b' ');
-            out.push(if bytes[i + 1] == b'\n' { b'\n' } else { b' ' });
-            i += 2;
-        } else if bytes[i] == b'"' {
-            out.push(b' ');
-            return i + 1;
-        } else {
-            out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
-            i += 1;
-        }
-    }
-    i
-}
-
-fn strip_cfg_test_modules(masked: &str) -> String {
-    strip_cfg_test_modules_using(masked, masked)
-}
-
-fn strip_cfg_test_modules_using(target: &str, masked: &str) -> String {
-    debug_assert_eq!(target.len(), masked.len());
-    let mut out = target.as_bytes().to_vec();
-    let mut pos = 0;
-    while let Some(rel) = masked[pos..].find("#[cfg(test)]") {
-        let start = pos + rel;
-        let rest = &masked[start..];
-        let Some(mod_off) = rest.find("mod ") else {
-            pos = start + 12;
-            continue;
-        };
-        let between = &rest[12..mod_off];
-        if !between.chars().all(|c| c.is_whitespace() || c == '#' || c == '[' || c == ']' || c.is_alphanumeric() || "()_,:=".contains(c)) {
-            pos = start + 12;
-            continue;
-        }
-        let after_mod = &rest[mod_off..];
-        let Some(brace_or_semi) = after_mod.find(['{', ';']) else {
-            break;
-        };
-        if after_mod.as_bytes()[brace_or_semi] == b';' {
-            pos = start + mod_off + brace_or_semi + 1;
-            continue;
-        }
-        let open = start + mod_off + brace_or_semi;
-        let Some(close) = closing_brace(masked, open) else {
-            break;
-        };
-        for byte in &mut out[start..=close] {
-            if *byte != b'\n' {
-                *byte = b' ';
-            }
-        }
-        pos = close + 1;
-    }
-    String::from_utf8(out).unwrap()
-}
-
-fn closing_brace(s: &str, open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (offset, b) in s.as_bytes()[open..].iter().enumerate() {
-        match b {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(open + offset);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }

@@ -3957,9 +3957,11 @@ fn check_commentex<'scope>(ctx: &mut CheckCtx<'scope, '_>, scope: TransitionalSc
     let roles = story_roles(ctx, ct_view);
     let mut active_owners = Vec::with_capacity(owners.len());
     for owner in &owners {
-        let ext_present = !matches!(ctx.supporting_part_probe(scope, owner, SupportingRole::CommentsExtended), Resolution::Absent);
-        let ids_present = !matches!(ctx.supporting_part_probe(scope, owner, SupportingRole::CommentsIds), Resolution::Absent);
-        active_owners.push(ext_present || ids_present);
+        // Short-circuit: skip the redundant `commentsIds` probe when `commentsExtended` already
+        // activates this owner.
+        let active = !matches!(ctx.supporting_part_probe(scope, owner, SupportingRole::CommentsExtended), Resolution::Absent)
+            || !matches!(ctx.supporting_part_probe(scope, owner, SupportingRole::CommentsIds), Resolution::Absent);
+        active_owners.push(active);
     }
     if !active_owners.iter().any(|&active| active) {
         return Ok(());
