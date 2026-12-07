@@ -305,8 +305,6 @@ pub(crate) struct FormHost<F: WordForm> {
     pending: Vec<Pending>,
     asks: Vec<Asks>,
     children: Vec<Child>,
-    /// The title of the window of its own the form shows in (a macOS utility panel), when it has one.
-    window: Option<String>,
 }
 
 impl<F: WordForm> FormHost<F> {
@@ -320,7 +318,6 @@ impl<F: WordForm> FormHost<F> {
             pending: Vec::new(),
             asks: Vec::new(),
             children: Vec::new(),
-            window: None,
         }
     }
 
@@ -346,14 +343,6 @@ impl<F: WordForm> StackDialog for FormHost<F> {
         self.form.modeless()
     }
 
-    fn windowed(&self) -> bool {
-        self.window.is_some()
-    }
-
-    fn window_title(&self) -> Option<String> {
-        self.window.clone()
-    }
-
     fn key(&self) -> Option<&str> {
         Some(self.form.key())
     }
@@ -366,9 +355,8 @@ impl<F: WordForm> StackDialog for FormHost<F> {
         let buttons = self.form.extra_buttons();
         let collection = self.form.collection_body();
         let waiting = self.held.is_waiting();
-        let bare = self.window.is_some();
         let FormHost { form, held, parent, accepts, pending, asks, .. } = self;
-        let mut dialog = FormDialog::new(title, Bind::bound(&mut *form)).held(held).buttons(buttons_kind).collection_body(collection).bare(bare);
+        let mut dialog = FormDialog::new(title, Bind::bound(&mut *form)).held(held).buttons(buttons_kind).collection_body(collection);
         if let Some(label) = ok_label {
             dialog = dialog.ok_label(label);
         }
@@ -452,23 +440,6 @@ pub(crate) fn open_form<F: WordForm>(app: &mut WordApp, parent: Option<DialogId>
     let id = open_node(app, parent, FormHost::new(form, parent));
     register(app, id, &[form_hooks::<F>()]);
     id
-}
-
-/// [`open_form`] in a window of its own (a macOS utility panel, `Services::paragraph_window`) titled as the form,
-/// showing its content alone; elsewhere as [`open_form`].
-pub(crate) fn open_form_panel<F: WordForm>(app: &mut WordApp, parent: Option<DialogId>, form: F) -> DialogId {
-    let id = open_node(app, parent, panel_host(app, parent, form));
-    register(app, id, &[form_hooks::<F>()]);
-    id
-}
-
-/// A form's host, in a window of its own titled as the form when the app shows panels.
-fn panel_host<F: WordForm>(app: &WordApp, parent: Option<DialogId>, form: F) -> FormHost<F> {
-    let mut host = FormHost::new(form, parent);
-    if app.services.paragraph_window {
-        host.window = Some(host.form.title().as_str().to_owned());
-    }
-    host
 }
 
 /// [`open_form`] with the caller's hooks: `hooks.prepare` runs before every host run, and the form's own settle runs
