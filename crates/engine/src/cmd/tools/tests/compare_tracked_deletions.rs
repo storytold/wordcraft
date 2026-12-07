@@ -294,6 +294,78 @@ fn combine_preserves_revised_pending_deletions_on_inserted_blocks() {
 }
 
 #[test]
+fn combine_preserves_revised_pending_deletions_through_word_diff() {
+    // 1. Matched paragraph with identical plain text where revised adds a footnote and has a
+    //    run-level pending deletion: Op::Same routes through word_diff because objects differ.
+    let base = Document::from_text("The draft audit timetable was agreed.");
+    let mut rev_s = session_with_note("The draft audit timetable was agreed.", "Note.", false);
+    rev_s.author = "Prior Author".into();
+    rev_s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    rev_s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    rev_s.run("select.text", &json!({"text": "draft "})).unwrap();
+    rev_s.run("text.delete", &json!({})).unwrap();
+
+    let (combined, res) = combine_docs(&base, &rev_s.doc, "combine-rev-word-diff-fn-run");
+    assert!(res["changes"].as_u64().unwrap() >= 1);
+    assert_all_revision_indices_valid(&combined.doc);
+    let out_p0 = combined.doc.body[0].as_para().unwrap();
+    assert!(out_p0.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, .. })));
+    let draft_start = out_p0.text.find("draft ").unwrap();
+    let del_idx = out_p0.props_of_char(draft_start).del.expect("pending deleted run in matched paragraph with footnote must stay deleted");
+    assert_eq!(combined.doc.revisions[del_idx as usize].kind, RevisionKind::Delete);
+    assert!(out_p0.props_of_char(0).del.is_none());
+    assert!(out_p0.props_of_char(draft_start + "draft ".len()).del.is_none());
+    assert_eq!(accept_all_text(&combined.doc, StoryRef::Body), "The audit timetable was agreed.");
+    assert_eq!(reject_all_text(&combined.doc, StoryRef::Body), "The draft audit timetable was agreed.");
+
+    // Control: Compare accepts the revised pending deletion before diffing, so "draft" is gone
+    // from Accept All while Reject All restores the original paragraph.
+    let (compared, _) = compare_docs(&base, &rev_s.doc, "compare-rev-word-diff-fn-ctrl");
+    assert_all_revision_indices_valid(&compared.doc);
+    assert_eq!(accept_all_text(&compared.doc, StoryRef::Body), "The audit timetable was agreed.");
+    assert_eq!(reject_all_text(&compared.doc, StoryRef::Body), "The draft audit timetable was agreed.");
+
+    // 2. Sub-token deletion boundary ("draft" deleted without trailing space) + added footnote.
+    let mut rev_sub = session_with_note("The draft audit timetable was agreed.", "Note.", false);
+    rev_sub.author = "Prior Author".into();
+    rev_sub.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    rev_sub.run("review.trackChanges", &json!({"value": true})).unwrap();
+    rev_sub.run("select.text", &json!({"text": "draft"})).unwrap();
+    rev_sub.run("text.delete", &json!({})).unwrap();
+
+    let (combined_sub, _) = combine_docs(&base, &rev_sub.doc, "combine-rev-word-diff-subtok");
+    assert_all_revision_indices_valid(&combined_sub.doc);
+    let sub_p0 = combined_sub.doc.body[0].as_para().unwrap();
+    let sub_start = sub_p0.text.find("draft ").unwrap();
+    assert!(sub_p0.props_of_char(sub_start).del.is_some());
+    assert!(sub_p0.props_of_char(sub_start + "draft".len()).del.is_none(), "live trailing space must not inherit sub-token deletion");
+    assert_eq!(accept_all_text(&combined_sub.doc, StoryRef::Body), "The  audit timetable was agreed.");
+    assert_eq!(reject_all_text(&combined_sub.doc, StoryRef::Body), "The draft audit timetable was agreed.");
+
+    // 3. Matched paragraph with whole-paragraph pending deletion (runs + mark) and an added
+    //    footnote: word_diff must also preserve the revised paragraph mark deletion.
+    let base_whole = Document::from_text("North\nReview deletion\nSouth");
+    let mut rev_whole_s = Session::new(base_whole.clone());
+    let mid_len = rev_whole_s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().len();
+    rev_whole_s.run("caret.set", &json!({"pos": Pos::body(1, mid_len)})).unwrap();
+    rev_whole_s.run("references.footnote", &json!({"text": "Note."})).unwrap();
+    rev_whole_s.doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Reviewer", "2026-10-15T09:30:00Z"));
+    let rev_del_idx = (rev_whole_s.doc.revisions.len() - 1) as u32;
+    let p1 = rev_whole_s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let len = p1.len();
+    p1.format(0, len, &|c| c.del = Some(rev_del_idx)).unwrap();
+    p1.mark.del = Some(rev_del_idx);
+
+    let (combined_whole, _) = combine_docs(&base_whole, &rev_whole_s.doc, "combine-rev-word-diff-fn-whole");
+    assert_all_revision_indices_valid(&combined_whole.doc);
+    let out_p1 = combined_whole.doc.body[1].as_para().unwrap();
+    let mark_del = out_p1.mark.del.expect("whole-paragraph pending deletion mark must survive word_diff under combine");
+    assert_eq!(combined_whole.doc.revisions[mark_del as usize].kind, RevisionKind::Delete);
+    assert_eq!(accept_all_text(&combined_whole.doc, StoryRef::Body), "North\nSouth");
+    assert_eq!(reject_all_text(&combined_whole.doc, StoryRef::Body), "North\nReview deletion\nSouth");
+}
+
+#[test]
 fn compare_handles_preexisting_tracked_deletions_in_both_inputs_and_mixed_same_paragraph() {
     // Different pre-existing deletions on each side, identical accept-resolved text.
     let base = doc_with_deleted_text("The draft audit timetable was agreed.", "draft ");

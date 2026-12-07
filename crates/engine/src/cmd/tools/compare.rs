@@ -2820,11 +2820,14 @@ struct SideProps<'a> {
     ranges: Vec<(std::ops::Range<usize>, &'a CharProps)>,
     mark: &'a CharProps,
     cursor: usize,
+    /// When `Some(del)` (under `review.combine` for the revised side), keep pending deletion marks
+    /// remapped onto `Some(del)` instead of clearing them.
+    preserve_del: Option<u32>,
 }
 
 impl<'a> SideProps<'a> {
-    fn new(p: &'a Paragraph) -> Self {
-        SideProps { ranges: p.run_ranges().collect(), mark: &p.mark, cursor: 0 }
+    fn new(p: &'a Paragraph, preserve_del: Option<u32>) -> Self {
+        SideProps { ranges: p.run_ranges().collect(), mark: &p.mark, cursor: 0, preserve_del }
     }
 
     /// The props of the run holding byte `off`: that run's props, or the paragraph mark when
@@ -2846,20 +2849,20 @@ impl<'a> SideProps<'a> {
     }
 
     /// The formatting of the source run a token came from: the run holding the token's first
-    /// byte, with the revision metadata stripped. `ins`, `del` and `fmt_change` are indices into
-    /// the *source* document's own revision table, and the rebuilt paragraph lives in the result
-    /// document, whose table is a different one, so a source mark can never be carried across;
-    /// `word_diff` stamps the compare's own `ins`/`del` on the segments it marks. The consequence
-    /// is plain: a pre-existing pending revision inside a changed paragraph (say another author's
-    /// deletion) is superseded by the compare result rather than preserved. The hyperlink is
-    /// kept, because Reject restores it on a deleted run (at token granularity: the link is taken
-    /// from the token's first byte, so a token that starts unlinked can lose a mid-token link).
+    /// byte, with foreign revision metadata stripped. `ins`, `del` and `fmt_change` are indices
+    /// into the *source* document's own revision table, and the rebuilt paragraph lives in the
+    /// result document, whose table is a different one, so a source index is never carried across;
+    /// when `preserve_del` is `Some(del)` (revised side under `review.combine`), any pending
+    /// deletion is remapped onto `Some(del)` instead of cleared. `word_diff` stamps the compare's
+    /// own `ins`/`del` on the segments it marks. The hyperlink is kept, because Reject restores it
+    /// on a deleted run (at token granularity: the link is taken from the token's first byte, so a
+    /// token that starts unlinked can lose a mid-token link).
     fn props_of(&mut self, t: &Tok<'_>) -> CharProps {
         let off = match t {
             Tok::Text(_, range) | Tok::Obj(_, range) => range.start,
         };
         let c = self.run_props(off);
-        CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+        CharProps { ins: None, del: c.del.and(self.preserve_del), fmt_change: None, ..c.clone() }
     }
 }
 
@@ -2884,6 +2887,41 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
         }
         None => {}
     }
+}
+
+/// Add a revised token at the end of `p` with `props`, preserving sub-token pending deletion
+/// boundaries when `preserve_del` is `Some(del)` (for example a deleted word followed by a live
+/// trailing space in the same word token).
+fn put_revised(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, t: Option<&Tok<'_>>, props: &CharProps, preserve_del: Option<u32>) {
+    if let (Some(del), Some(Tok::Text(text, range))) = (preserve_del, t)
+        && b.text.get(range.clone()) == Some(text.as_str())
+    {
+        let idx = b_props.ranges.partition_point(|(r, _)| r.end <= range.start);
+        let mut cursor = range.start;
+        for (r, c) in b_props.ranges.get(idx..).unwrap_or_default() {
+            if r.start >= range.end {
+                break;
+            }
+            let seg_start = cursor.max(r.start);
+            let seg_end = range.end.min(r.end);
+            if seg_start < seg_end
+                && let Some(slice) = b.text.get(seg_start..seg_end)
+            {
+                let seg_props = CharProps { del: c.del.map(|_| del), ..props.clone() };
+                let at = p.len();
+                let _ = p.insert_text(at, slice, &seg_props);
+                cursor = seg_end;
+            }
+        }
+        if cursor < range.end
+            && let Some(slice) = b.text.get(cursor..range.end)
+        {
+            let at = p.len();
+            let _ = p.insert_text(at, slice, props);
+        }
+        return;
+    }
+    put(p, t, props);
 }
 
 /// Returns `true` if paragraph `p` contains more characters than `limit`.
@@ -2914,8 +2952,9 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         false
     };
     let plain_revised = ctx.plain_revised;
+    let revised_preserve_del = (!plain_revised).then_some(ctx.preserve_del).flatten();
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
-    let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
+    let (mut a_props, mut b_props) = (SideProps::new(a, None), SideProps::new(b, revised_preserve_del));
     let (ka, kb): (Vec<_>, Vec<_>) = {
         let key = |t: &Tok<'_>| match t {
             Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
@@ -2938,16 +2977,21 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     p.props.fmt_change = fmt_prop_change(doc, ctx, a.props.formatting(), &p.props);
     // The paragraph mark (the formatting typing into the paragraph's end would get) is the revised
     // paragraph's when it comes from a document, and the original's when the revised side is plain
-    // text and has no mark of its own. Its own revision bookkeeping (`ins`, `del`, `fmt_change`)
-    // is cleared because those indices belong to another document's revision table.
+    // text and has no mark of its own. Foreign revision bookkeeping (`ins`, `del`, `fmt_change`)
+    // is cleared, except under Combine where a revised pending deletion is remapped onto
+    // `revised_preserve_del`.
     p.mark = if plain_revised {
         CharProps { ins: None, del: None, fmt_change: None, ..a.mark.clone() }
     } else {
-        CharProps { ins: None, del: None, fmt_change: None, ..b.mark.clone() }
+        CharProps { ins: None, del: b.mark.del.and(revised_preserve_del), fmt_change: None, ..b.mark.clone() }
     };
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
-    let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
+    let fallback_b = b
+        .runs
+        .first()
+        .map(|r| CharProps { ins: None, del: r.props.del.and(revised_preserve_del), fmt_change: None, ..r.props.clone() })
+        .unwrap_or_default();
     let (mut i, mut j) = (0, 0);
     for op in ops {
         match op {
@@ -2967,7 +3011,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                     p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
                     p_b
                 };
-                put(&mut p, tb.get(j), &props);
+                put_revised(&mut p, b, &b_props, tb.get(j), &props, revised_preserve_del);
                 i += 1;
                 j += 1;
             }
@@ -2977,8 +3021,9 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 i += 1;
             }
             Op::Ins => {
-                let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
-                put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback_b.clone());
+                let ins_props = CharProps { ins: Some(ctx.ins), ..props };
+                put_revised(&mut p, b, &b_props, tb.get(j), &ins_props, revised_preserve_del);
                 j += 1;
             }
         }
