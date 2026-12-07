@@ -28,12 +28,22 @@ pub(super) fn write_checked(path: &Path, bytes: &[u8], check: impl FnOnce() -> i
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    // On Windows, `Permissions` only tracks `FILE_ATTRIBUTE_READONLY`. Stop before creating a
+    // temporary file if the destination is read-only; if it isn't, a fresh temporary file is
+    // already writable, so skip `set_permissions` (which issues `SetFileInformationByHandle` and
+    // fails with `ERROR_ACCESS_DENIED` on some SMB/NAS shares, #10034).
+    if cfg!(windows) && permissions.as_ref().is_some_and(fs::Permissions::readonly) {
+        check()?;
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file is read-only"));
+    }
     // A new document gets the usual mode (0666 less the umask); a replaced one keeps its own,
     // and its temporary file stays private until that mode is applied.
     let private = permissions.is_some();
     let written = replace_with(path, private, check, |file| {
         file.write_all(bytes)?;
-        if let Some(permissions) = permissions {
+        if cfg!(unix)
+            && let Some(permissions) = permissions
+        {
             keep_permissions(file.set_permissions(permissions))?;
         }
         // Synchronize the prepared file before replacing the destination. Directory durability
@@ -83,10 +93,11 @@ fn keep_permissions(set: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// ENOTSUP and EOPNOTSUPP, which std doesn't count as `Unsupported` (only ENOSYS), plus that kind.
+/// ENOTSUP and EOPNOTSUPP, which std doesn't count as `Unsupported` (only ENOSYS), plus that kind
+/// and `ENOTTY` on Linux/Android (`kio-fuse` reports unsupported `fchmod` that way, #6924).
 fn not_supported(e: &io::Error) -> bool {
     const CODES: &[i32] = if cfg!(any(target_os = "linux", target_os = "android")) {
-        &[95]
+        &[25, 95]
     } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         &[45, 102]
     } else if cfg!(target_os = "openbsd") {
@@ -192,6 +203,146 @@ fn explain(e: io::Error) -> io::Error {
     e
 }
 
+fn next_temp_path(destination: &Path, kind: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    destination.with_file_name(format!(".wordcraft-save-{kind}{}-{id}.tmp", std::process::id()))
+}
+
+fn pick_temp_path<T>(destination: &Path, kind: &str, exhausted: &str, mut try_path: impl FnMut(PathBuf) -> io::Result<Option<T>>) -> io::Result<T> {
+    for _ in 0..128 {
+        if let Some(found) = try_path(next_temp_path(destination, kind))? {
+            return Ok(found);
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, exhausted))
+}
+
+fn unused_backup_path(destination: &Path) -> io::Result<PathBuf> {
+    pick_temp_path(destination, "backup-", "could not pick a save backup name", |path| match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Some(path)),
+        Err(e) => Err(e),
+        Ok(_) => Ok(None),
+    })
+}
+
+fn create_exclusive_backup(destination: &Path) -> io::Result<(PathBuf, File)> {
+    pick_temp_path(destination, "backup-", "could not create a save backup file", |path| {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => Ok(Some((path, file))),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e),
+        }
+    })
+}
+
+fn both_copies_left_error(err: io::Error, restore_err: io::Error, backup: &Path, temp: &Path) -> io::Error {
+    io::Error::new(
+        err.kind(),
+        format!("{err}; restoring the previous file from {} also failed ({restore_err}); the new copy is at {}", backup.display(), temp.display()),
+    )
+}
+
+fn is_windows_sharing_violation(e: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    cfg!(windows) && matches!(e.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
+}
+
+fn is_transient_rename_error(e: &io::Error) -> bool {
+    cfg!(windows) && (e.kind() == io::ErrorKind::PermissionDenied || is_windows_sharing_violation(e))
+}
+
+fn should_fallback_replace(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied || e.kind() == io::ErrorKind::AlreadyExists || is_windows_sharing_violation(e)
+}
+
+fn eligible_existing_regular_file(destination: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(destination) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    !(cfg!(windows) && meta.permissions().readonly())
+}
+
+fn open_regular_for(path: &Path, write: bool) -> io::Result<File> {
+    if !eligible_existing_regular_file(path) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "destination is not a writable regular file"));
+    }
+    let mut options = OpenOptions::new();
+    if write {
+        options.write(true);
+    } else {
+        options.read(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "destination is not a regular file"));
+    }
+    Ok(file)
+}
+
+fn copy_and_sync(src: &mut File, dst: &mut File) -> io::Result<()> {
+    let written = io::copy(src, dst)?;
+    dst.set_len(written)?;
+    sync_file(dst)
+}
+
+fn backup_destination(destination: &Path) -> io::Result<PathBuf> {
+    let mut orig = open_regular_for(destination, false)?;
+    let (backup_path, mut backup_file) = create_exclusive_backup(destination)?;
+    let copied = io::copy(&mut orig, &mut backup_file).and_then(|_| backup_file.flush());
+    drop(backup_file);
+    drop(orig);
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&backup_path);
+        return Err(e);
+    }
+    Ok(backup_path)
+}
+
+fn try_rename(from: &Path, to: &Path, rename: &impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+    let delays_ms: &[u64] = if cfg!(windows) { &[15, 30, 60] } else { &[] };
+    retry_rename_with(from, to, delays_ms, is_transient_rename_error, rename, |ms| {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    })
+}
+
+fn retry_rename_with(
+    from: &Path,
+    to: &Path,
+    delays_ms: &[u64],
+    should_retry: impl Fn(&io::Error) -> bool,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+    mut sleep_ms: impl FnMut(u64),
+) -> io::Result<()> {
+    let mut delays = delays_ms.iter().copied();
+    loop {
+        match rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if should_retry(&e) => match delays.next() {
+                Some(ms) => sleep_ms(ms),
+                None => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+enum BackupRename {
+    Committed,
+    DestinationUntouched,
+    Failed(io::Error),
+}
+
 struct Temporary {
     path: PathBuf,
     file: Option<File>,
@@ -202,14 +353,11 @@ impl Temporary {
     /// `private`: create the file readable by its owner only (0600) rather than with the default
     /// mode (0666 less the umask).
     fn create(destination: &Path, private: bool) -> io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         if destination.file_name().is_none() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "save destination needs a file name"));
         }
         // A short name also works beside a destination already at the filename-length limit.
-        for _ in 0..128 {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = destination.with_file_name(format!(".wordcraft-save-{}-{id}.tmp", std::process::id()));
+        pick_temp_path(destination, "", "could not create a save temporary file", |path| {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -220,12 +368,11 @@ impl Temporary {
             #[cfg(not(unix))]
             let _ = private;
             match options.open(&path) {
-                Ok(file) => return Ok(Self { path, file: Some(file), committed: false }),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
+                Ok(file) => Ok(Some(Self { path, file: Some(file), committed: false })),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+                Err(e) => Err(e),
             }
-        }
-        Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create a save temporary file"))
+        })
     }
 
     fn file(&mut self) -> io::Result<&mut File> {
@@ -235,12 +382,139 @@ impl Temporary {
     /// Put the file in place of `destination`; returns its metadata as it went in. It is closed
     /// first, before replacement and before the metadata is read: Windows settles a file's
     /// last-write time only once its writing handles close, and a rename keeps it.
-    fn commit(mut self, destination: &Path) -> io::Result<fs::Metadata> {
+    fn commit(self, destination: &Path) -> io::Result<fs::Metadata> {
+        self.commit_with(
+            destination,
+            |from, to| fs::rename(from, to),
+            |src_path, dst| {
+                let mut src = File::open(src_path)?;
+                copy_and_sync(&mut src, dst)
+            },
+        )
+    }
+
+    fn commit_with(
+        mut self,
+        destination: &Path,
+        rename: impl Fn(&Path, &Path) -> io::Result<()>,
+        write_new: impl FnOnce(&Path, &mut File) -> io::Result<()>,
+    ) -> io::Result<fs::Metadata> {
         drop(self.file.take());
         let meta = fs::metadata(&self.path)?;
-        fs::rename(&self.path, destination)?;
+        let replacing = fs::symlink_metadata(destination).is_ok();
+        let err = match try_rename(&self.path, destination, &rename) {
+            Ok(()) => {
+                self.committed = true;
+                return Ok(meta);
+            }
+            Err(err) => err,
+        };
+        if replacing && matches!(fs::symlink_metadata(destination), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return self.finish_missing_destination(destination, err, meta, &rename);
+        }
+        if !replacing || !should_fallback_replace(&err) || !eligible_existing_regular_file(destination) {
+            return Err(err);
+        }
+        match self.try_backup_rename(destination, &rename) {
+            BackupRename::Committed => Ok(meta),
+            BackupRename::Failed(e) => Err(e),
+            BackupRename::DestinationUntouched => {
+                if err.kind() == io::ErrorKind::PermissionDenied || is_windows_sharing_violation(&err) {
+                    self.overwrite_in_place_with(destination, err, write_new)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn finish_missing_destination(
+        &mut self,
+        destination: &Path,
+        err: io::Error,
+        meta: fs::Metadata,
+        rename: &impl Fn(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<fs::Metadata> {
         self.committed = true;
-        Ok(meta)
+        if rename(&self.path, destination).is_ok() {
+            return Ok(meta);
+        }
+        let why = format!("The file is no longer in its folder, and a complete copy is at {}.", self.path.display());
+        Err(guided(err, &why))
+    }
+
+    /// Move `destination` to a backup name, install `self.path`, and remove the backup. Used when
+    /// a network/virtual share refuses overwrite-in-rename (`ReplaceIfExists`) with access denied or
+    /// `AlreadyExists` (#10034).
+    fn try_backup_rename(&mut self, destination: &Path, rename: &impl Fn(&Path, &Path) -> io::Result<()>) -> BackupRename {
+        let Ok(backup) = unused_backup_path(destination) else {
+            return BackupRename::DestinationUntouched;
+        };
+        if try_rename(destination, &backup, rename).is_err() {
+            return BackupRename::DestinationUntouched;
+        }
+        match try_rename(&self.path, destination, rename) {
+            Ok(()) => {
+                self.committed = true;
+                let _ = fs::remove_file(&backup);
+                BackupRename::Committed
+            }
+            Err(install_err) => match try_rename(&backup, destination, rename) {
+                Ok(()) => BackupRename::Failed(install_err),
+                Err(restore_err) => {
+                    self.committed = true;
+                    BackupRename::Failed(both_copies_left_error(install_err, restore_err, &backup, &self.path))
+                }
+            },
+        }
+    }
+
+    /// When a network share refuses both atomic replace and renaming the existing file (e.g. an
+    /// ACL allowing Create + Write without Delete, or an Explorer/indexer handle without
+    /// `FILE_SHARE_DELETE`), back up `destination` first, write from the already-synced temp file,
+    /// and restore from the backup on failure (#10034).
+    fn overwrite_in_place_with(
+        &mut self,
+        destination: &Path,
+        original_err: io::Error,
+        write_new: impl FnOnce(&Path, &mut File) -> io::Result<()>,
+    ) -> io::Result<fs::Metadata> {
+        let Ok(backup_path) = backup_destination(destination) else {
+            return Err(original_err);
+        };
+        let mut dst = match open_regular_for(destination, true) {
+            Ok(dst) => dst,
+            Err(open_err) => {
+                let _ = fs::remove_file(&backup_path);
+                return Err(open_err);
+            }
+        };
+        if let Err(write_err) = write_new(&self.path, &mut dst) {
+            return Err(self.restore_after_in_place_failure(dst, &backup_path, write_err));
+        }
+        drop(dst);
+        let meta = fs::metadata(destination);
+        let _ = fs::remove_file(&backup_path);
+        meta
+    }
+
+    fn restore_after_in_place_failure(&mut self, mut dst: File, backup_path: &Path, write_err: io::Error) -> io::Error {
+        use std::io::Seek;
+        let restore = dst.seek(io::SeekFrom::Start(0)).and_then(|_| {
+            let mut bak = File::open(backup_path)?;
+            copy_and_sync(&mut bak, &mut dst)
+        });
+        drop(dst);
+        match restore {
+            Ok(()) => {
+                let _ = fs::remove_file(backup_path);
+                write_err
+            }
+            Err(restore_err) => {
+                self.committed = true;
+                both_copies_left_error(write_err, restore_err, backup_path, &self.path)
+            }
+        }
     }
 }
 
@@ -561,5 +835,259 @@ mod tests {
         let path = d.0.join("f.bin");
         let file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
         sync_file(&file).unwrap();
+    }
+
+    fn prepared(path: &Path, bytes: &[u8]) -> Temporary {
+        let mut temp = Temporary::create(path, true).unwrap();
+        temp.file().unwrap().write_all(bytes).unwrap();
+        temp
+    }
+
+    fn default_write_new(src_path: &Path, dst: &mut File) -> io::Result<()> {
+        let mut src = File::open(src_path)?;
+        copy_and_sync(&mut src, dst)
+    }
+
+    /// #6924: `kio-fuse` reports an unsupported `fchmod` as `ENOTTY` (25) on Linux.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn enotty_on_linux_is_an_unsupported_mode_change() {
+        assert!(keep_permissions(Err(io::Error::from_raw_os_error(25))).is_ok());
+        assert!(keep_permissions(Err(io::Error::from_raw_os_error(13))).is_err());
+    }
+
+    #[test]
+    fn retry_rename_with_retries_only_transient_errors_until_success() {
+        use std::cell::Cell;
+        let d = Scratch::new();
+        let from = d.0.join("a.tmp");
+        let to = d.target();
+        let attempts = Cell::new(0);
+        let mut slept = Vec::new();
+        retry_rename_with(
+            &from,
+            &to,
+            &[15, 30, 60],
+            |e| e.kind() == io::ErrorKind::PermissionDenied,
+            |_, _| {
+                let n = attempts.get();
+                attempts.set(n + 1);
+                if n < 2 { Err(io::Error::from(io::ErrorKind::PermissionDenied)) } else { Ok(()) }
+            },
+            |ms| slept.push(ms),
+        )
+        .unwrap();
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(slept, [15, 30]);
+
+        let err_attempts = Cell::new(0);
+        let mut err_slept = Vec::new();
+        let err = retry_rename_with(
+            &from,
+            &to,
+            &[15, 30, 60],
+            |e| e.kind() == io::ErrorKind::PermissionDenied,
+            |_, _| {
+                err_attempts.set(err_attempts.get() + 1);
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            },
+            |ms| err_slept.push(ms),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(err_attempts.get(), 1);
+        assert!(err_slept.is_empty());
+    }
+
+    /// #10034: when a network share refuses overwrite-in-rename (`ReplaceIfExists`) with
+    /// `PermissionDenied`, moving the existing file to a backup name and renaming the temp file
+    /// into place succeeds without losing data or leaving leftovers.
+    #[test]
+    fn backup_rename_succeeds_when_overwrite_rename_returns_permission_denied() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original bytes.").unwrap();
+        let meta = prepared(&path, b"Saved over NAS.")
+            .commit_with(
+                &path,
+                |from, to| {
+                    if to == path && to.exists() {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    fs::rename(from, to)
+                },
+                default_write_new,
+            )
+            .unwrap();
+        assert_eq!(meta.len(), b"Saved over NAS.".len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), b"Saved over NAS.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+    }
+
+    /// If moving the destination aside works but installing the new file still fails, the backup
+    /// is moved right back so the original document stays intact.
+    #[test]
+    fn backup_rename_restores_original_when_install_rename_fails() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original bytes.").unwrap();
+        let err = prepared(&path, b"New bytes.")
+            .commit_with(
+                &path,
+                |from, to| {
+                    if to == path && from.file_name().is_some_and(|n| !n.to_string_lossy().contains("backup")) {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    fs::rename(from, to)
+                },
+                default_write_new,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), b"Original bytes.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+    }
+
+    /// If moving the destination aside succeeded and both installing and restoring fail, both
+    /// copies remain on disk and are named in the error.
+    #[test]
+    fn backup_rename_keeps_both_copies_if_restore_fails() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original bytes.").unwrap();
+        let err = prepared(&path, b"New bytes.")
+            .commit_with(
+                &path,
+                |from, to| {
+                    if from == path { fs::rename(from, to) } else { Err(io::Error::from(io::ErrorKind::PermissionDenied)) }
+                },
+                default_write_new,
+            )
+            .unwrap_err();
+        assert!(!path.exists());
+        let mut files: Vec<_> = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        assert_eq!(files.len(), 2, "both backup and temp remain: {files:?}");
+        let msg = err.to_string();
+        for f in &files {
+            assert!(msg.contains(&f.display().to_string()), "{msg}");
+        }
+    }
+
+    /// #10034: when a NAS ACL or open preview handle denies every rename on the existing file
+    /// (`os error 5` / `PermissionDenied`) while writing to the existing file is allowed, safe
+    /// in-place replacement backs up the original, writes and truncates cleanly, and cleans up.
+    #[test]
+    fn in_place_fallback_saves_both_shorter_and_longer_files_when_renames_are_denied() {
+        for (initial, updated) in [
+            (b"Original much longer document bytes.".as_slice(), b"Shorter.".as_slice()),
+            (b"".as_slice(), b"Written into an empty document.".as_slice()),
+        ] {
+            let d = Scratch::new();
+            let path = d.target();
+            fs::write(&path, initial).unwrap();
+            let meta =
+                prepared(&path, updated).commit_with(&path, |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)), default_write_new).unwrap();
+            assert_eq!(meta.len(), updated.len() as u64);
+            assert_eq!(fs::read(&path).unwrap(), updated);
+            assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+        }
+    }
+
+    /// A failed in-place write restores the original bytes from the backup before returning the
+    /// error, and leaves no temporary or backup files behind.
+    #[test]
+    fn in_place_fallback_restores_original_on_partial_write_failure() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original intact bytes.").unwrap();
+        let err = prepared(&path, b"Replacement bytes.")
+            .commit_with(
+                &path,
+                |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                |_, dst| {
+                    dst.write_all(b"CORRUPT")?;
+                    Err(io::Error::other("injected network drop"))
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("injected network drop"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"Original intact bytes.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+    }
+
+    /// A non-writable file or symlink is never overwritten by the fallback; the original stays
+    /// byte-identical and no temporary or backup file is left behind.
+    #[cfg(unix)]
+    #[test]
+    fn fallback_never_overwrites_a_symlink_or_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        // Symlink case.
+        let d = Scratch::new();
+        let real = d.0.join("real.docx");
+        let link = d.target();
+        fs::write(&real, b"Target bytes.").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = prepared(&link, b"New bytes.")
+            .commit_with(&link, |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)), default_write_new)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&real).unwrap(), b"Target bytes.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+
+        // Read-only regular file case (skip when running as root, which bypasses 0444 writes).
+        let ro = d.0.join("readonly.docx");
+        fs::write(&ro, b"Read only.").unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
+        if OpenOptions::new().write(true).open(&ro).is_err() {
+            let err = prepared(&ro, b"New bytes.")
+                .commit_with(&ro, |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)), default_write_new)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(&ro).unwrap(), b"Read only.");
+        }
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    /// #4931: if a replace deletes the destination and fails, retry as a move or preserve the temp
+    /// copy and name it in the error.
+    #[test]
+    fn missing_destination_after_failed_replace_retries_or_keeps_only_copy() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original.").unwrap();
+        prepared(&path, b"Retried.")
+            .commit_with(
+                &path,
+                |from, to| {
+                    if to.exists() {
+                        let _ = fs::remove_file(to);
+                        return Err(io::Error::from_raw_os_error(16));
+                    }
+                    fs::rename(from, to)
+                },
+                default_write_new,
+            )
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"Retried.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+
+        let d2 = Scratch::new();
+        let path2 = d2.target();
+        fs::write(&path2, b"Original.").unwrap();
+        let err = prepared(&path2, b"Only copy.")
+            .commit_with(
+                &path2,
+                |_, to| {
+                    let _ = fs::remove_file(to);
+                    Err(io::Error::from_raw_os_error(16))
+                },
+                default_write_new,
+            )
+            .unwrap_err();
+        assert!(!path2.exists());
+        let [kept]: [PathBuf; 1] = fs::read_dir(&d2.0).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), b"Only copy.");
+        assert!(err.to_string().contains(&kept.display().to_string()), "{err}");
     }
 }
