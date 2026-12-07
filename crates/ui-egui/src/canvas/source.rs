@@ -1,7 +1,7 @@
 //! The document's pages as the page view's source: sizes from the layout, pictures rendered by the raster
 //! renderer and versioned by what the pages show.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -23,8 +23,8 @@ fn dim(v: f32, cap: f32) -> f64 {
 /// The pages of one pass's layout. It owns what it reads (the page view holds it while the body edits the app), so
 /// the document is a copy taken for the pass: its blocks, styles and numbering are shared, not duplicated.
 pub(super) struct WordPages {
-    doc: Arc<Document>,
-    layout: Arc<DocLayout>,
+    doc: RefCell<Arc<Document>>,
+    layout: RefCell<Arc<DocLayout>>,
     keys: RefCell<PageKeys>,
     view: u64,
     options: wordcraft_render::RenderOptions,
@@ -43,7 +43,7 @@ pub(super) struct WordPages {
     screen_text: crate::screen_text::ScreenText,
     /// The page that holds the caret. Its pictures (the whole page and the part in view) are rendered in the pass that
     /// asks for them, so a typed letter shows in the frame of its key, up to `SYNC_PIXELS`; every other page renders on a worker.
-    caret_page: Option<usize>,
+    caret_page: Cell<Option<usize>>,
 }
 
 /// The page view asks for pictures whose longest side is a multiple of this many pixels
@@ -56,6 +56,22 @@ const SIDE_STEP: u32 = 16;
 /// a worker; zoomed past the texture side, the part in view usually fits and the whole page does not.
 // lean: fixed pixel budget; time renders and adapt it if machines differ widely.
 const SYNC_PIXELS: f32 = 4.0e6;
+
+/// The document the pages are drawn from: the table preview's, or a copy of the document (shared by revision).
+fn snapshot(app: &mut WordApp) -> Arc<Document> {
+    if let Some((_, preview, _, _)) = &app.canvas.table_preview_layout {
+        return Arc::new(preview.clone());
+    }
+    let key = (app.session.document_id(), app.session.rev());
+    match &app.canvas.doc_snapshot {
+        Some((k, snap)) if *k == key => Arc::clone(snap),
+        _ => {
+            let snap = Arc::new(app.session.doc.clone());
+            app.canvas.doc_snapshot = Some((key, Arc::clone(&snap)));
+            snap
+        }
+    }
+}
 
 impl WordPages {
     /// The source of `layout` for this pass. The page fingerprints move out of the app for the pass; give them back
@@ -81,26 +97,35 @@ impl WordPages {
         };
         let (smoothing, screen_text) = (app.session.prefs.text_smoothing, crate::screen_text::current());
         let options = page_render_options(app, dim_body);
-        let doc = if let Some((_, preview, _, _)) = &app.canvas.table_preview_layout {
-            Arc::new(preview.clone())
-        } else {
-            let key = (app.session.document_id(), app.session.rev());
-            match &app.canvas.doc_snapshot {
-                Some((k, snap)) if *k == key => Arc::clone(snap),
-                _ => {
-                    let snap = Arc::new(app.session.doc.clone());
-                    app.canvas.doc_snapshot = Some((key, Arc::clone(&snap)));
-                    snap
-                }
-            }
-        };
+        let doc = snapshot(app);
         let keys = RefCell::new(std::mem::take(&mut app.canvas.page_keys));
-        WordPages { doc, layout: layout.clone(), keys, view, options, hidden, view_scale, placed, smoothing, screen_text, caret_page }
+        WordPages {
+            doc: RefCell::new(doc),
+            layout: RefCell::new(layout.clone()),
+            keys,
+            view,
+            options,
+            hidden,
+            view_scale,
+            placed,
+            smoothing,
+            screen_text,
+            caret_page: Cell::new(caret_page),
+        }
     }
 
     /// The pass's document snapshot, shared with the accessibility describer so the pass holds one copy.
     pub(super) fn doc(&self) -> Arc<Document> {
-        Arc::clone(&self.doc)
+        Arc::clone(&self.doc.borrow())
+    }
+
+    /// Shows the document as it is now, for the rest of the pass: the page's keys and press ran inside the pass, after
+    /// the source was made, and the pictures it is asked for next show their edit. `caret_page` is the caret's page in
+    /// `layout`.
+    pub(super) fn refresh(&self, app: &mut WordApp, layout: &Arc<DocLayout>, caret_page: Option<usize>) {
+        *self.doc.borrow_mut() = snapshot(app);
+        *self.layout.borrow_mut() = layout.clone();
+        self.caret_page.set(caret_page);
     }
 
     /// The page fingerprints, to put back into the canvas state.
@@ -128,7 +153,8 @@ impl WordPages {
     /// the area in document points, the pixels per point, whether that is the screen's own scale, and the picture's
     /// size in pixels where it is made to fill its place exactly. `None` for a page the layout doesn't have.
     fn geometry(&self, index: usize, request: &ThumbRequest) -> Option<(bool, wordcraft_geom::Rect, f32, bool, Option<(u32, u32)>)> {
-        let p = self.layout.pages.get(index)?;
+        let layout = self.layout.borrow();
+        let p = layout.pages.get(index)?;
         let (pw, ph) = (dim(p.w, 1e5) as f32, dim(p.h, 1e6) as f32);
         let whole = request.region.is_none();
         let (x0, y0, x1, y1) = match request.region {
@@ -168,7 +194,7 @@ impl WordPages {
 impl ThumbSource<usize> for WordPages {
     fn revision(&self, page: &usize, request: &ThumbRequest) -> Revision {
         let mut h = DefaultHasher::new();
-        page_shows(&mut self.keys.borrow_mut(), &self.layout, *page, self.view).hash(&mut h);
+        page_shows(&mut self.keys.borrow_mut(), &self.layout.borrow(), *page, self.view).hash(&mut h);
         // A picture made for another place's pixel size is not this place's.
         self.geometry(*page, request).and_then(|(.., pixels)| pixels).hash(&mut h);
         Revision::new(h.finish())
@@ -177,7 +203,7 @@ impl ThumbSource<usize> for WordPages {
     fn render(&self, page: &usize, request: &ThumbRequest) -> ThumbRender {
         let index = *page;
         let Some(RasterPlan { whole, area, scale, pixels, options }) = self.plan(index, request) else { return ThumbRender::Blank };
-        let (doc, layout) = (Arc::clone(&self.doc), Arc::clone(&self.layout));
+        let (doc, layout) = (self.doc(), Arc::clone(&self.layout.borrow()));
         // The caret's page renders in the pass that asks for it, so a typed letter shows in the frame of its key,
         // when it is small enough (`SYNC_PIXELS`); everything else renders on a worker.
         let draw = move || -> Option<egui::ColorImage> {
@@ -196,7 +222,7 @@ impl ThumbSource<usize> for WordPages {
             Some(image)
         };
         let (w, h) = pixels.map_or((area.w * scale, area.h * scale), |(w, h)| (w as f32, h as f32));
-        if self.caret_page == Some(index) && w * h <= SYNC_PIXELS {
+        if self.caret_page.get() == Some(index) && w * h <= SYNC_PIXELS {
             return draw().map_or(ThumbRender::Blank, ThumbRender::Ready);
         }
         ThumbRender::Later(Box::new(move |_cancel| Ok(draw().map_or(LoadedPicture::Blank, LoadedPicture::Image))))
@@ -205,11 +231,11 @@ impl ThumbSource<usize> for WordPages {
 
 impl PageSource for WordPages {
     fn page_count(&self) -> usize {
-        self.layout.pages.len()
+        self.layout.borrow().pages.len()
     }
 
     fn page_size(&self, page: usize) -> Size {
-        match self.layout.pages.get(page) {
+        match self.layout.borrow().pages.get(page) {
             Some(p) => Size::new(dim(p.w, 1e5), dim(p.h, 1e6)),
             None => Size::new(72.0, 72.0),
         }

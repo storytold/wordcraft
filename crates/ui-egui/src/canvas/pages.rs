@@ -100,6 +100,12 @@ pub(crate) struct PageKeys {
 }
 
 impl PageKeys {
+    /// Whether these fingerprints are for `layout`: the pictures of the pass were asked for from it.
+    #[cfg(test)]
+    pub(crate) fn is_for(&self, layout: &std::sync::Arc<DocLayout>) -> bool {
+        self.layout.as_ref().is_some_and(|l| std::sync::Arc::ptr_eq(l, layout))
+    }
+
     pub(super) fn content(&mut self, layout: &std::sync::Arc<DocLayout>, i: usize) -> u64 {
         if !self.layout.as_ref().is_some_and(|l| std::sync::Arc::ptr_eq(l, layout)) {
             self.layout = Some(layout.clone());
