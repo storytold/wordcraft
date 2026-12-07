@@ -419,6 +419,33 @@ fn moved_sole_withheld_constructor_is_rejected_by_surface_audit() {
     fs::write(&authority_path, &orig).unwrap();
 }
 
+#[test]
+fn modifier_prefixed_authority_functions_are_rejected_by_visibility_audit() {
+    let tmp = TempCrateCopy::from_current_crate();
+    let authority_path = tmp.root.join("src/package/authority.rs");
+    let orig = fs::read_to_string(&authority_path).unwrap();
+
+    for decl in [
+        "pub(crate) const fn part_bytes() {}",
+        "pub(crate) async fn part_bytes() {}",
+        "pub(crate) unsafe fn part_bytes() {}",
+        "pub(crate) extern \"C\" fn part_bytes() {}",
+        "pub(crate) extern fn part_bytes() {}",
+        "pub(crate) const unsafe extern \"C\" fn r#part_bytes() {}",
+    ] {
+        let mutated = format!("{orig}\n{decl}\n");
+        fs::write(&authority_path, &mutated).unwrap();
+        let err = audit_crate_boundary(&tmp.root).expect_err("modifier-prefixed forbidden fn must fail visibility audit");
+        assert!(err.contains("fn part_bytes must remain private"), "expected part_bytes visibility error for `{decl}`, got: {err}");
+    }
+
+    let const_control = format!("{orig}\npub(crate) const PART_BYTES_CONTROL: usize = 0;\n");
+    fs::write(&authority_path, &const_control).unwrap();
+    audit_crate_boundary(&tmp.root).expect("pub(crate) const item must not trigger fn visibility check");
+
+    fs::write(&authority_path, &orig).unwrap();
+}
+
 struct TempCrateCopy {
     root: PathBuf,
 }
@@ -967,31 +994,56 @@ fn count_withheld_ctors_excluding_nested_fns(tokens: &[TokenTree], count: &mut u
     }
 }
 
+fn skip_fn_modifiers(tokens: &[TokenTree], mut next: usize) -> usize {
+    loop {
+        match tokens.get(next) {
+            Some(TokenTree::Ident(id)) if matches!(id.to_string().as_str(), "const" | "async" | "unsafe") => {
+                next += 1;
+            }
+            Some(TokenTree::Ident(id)) if id == "extern" => {
+                next += 1;
+                if matches!(
+                    tokens.get(next),
+                    Some(TokenTree::Literal(lit)) if matches!(litrs::Literal::parse(lit.to_string()), Ok(litrs::Literal::String(_)))
+                ) {
+                    next += 1;
+                }
+            }
+            _ => return next,
+        }
+    }
+}
+
+fn check_pub_item_at(tokens: &[TokenTree], pub_idx: usize, forbidden_types: &[&str], forbidden_fns: &[&str]) -> Result<(), String> {
+    let mut after_vis = pub_idx + 1;
+    if matches!(tokens.get(after_vis), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+        after_vis += 1;
+    }
+    let kw_idx = skip_fn_modifiers(tokens, after_vis);
+    let (Some(TokenTree::Ident(kw)), Some(TokenTree::Ident(name))) = (tokens.get(kw_idx), tokens.get(kw_idx + 1)) else {
+        return Ok(());
+    };
+    let kw_s = kw.to_string();
+    let name_raw = name.to_string();
+    let name_s = normalize_ident_name(&name_raw);
+    if kw_idx == after_vis && matches!(kw_s.as_str(), "struct" | "enum") && forbidden_types.contains(&name_s) {
+        return Err(format!("{kw_s} {name_s} must remain private to package::authority"));
+    }
+    if kw_s == "fn" && forbidden_fns.contains(&name_s) {
+        return Err(format!("fn {name_s} must remain private to package::authority"));
+    }
+    Ok(())
+}
+
 fn audit_authority_visibility(tokens: &[TokenTree], forbidden_types: &[&str], forbidden_fns: &[&str]) -> Result<(), String> {
-    let mut i = 0;
-    while i < tokens.len() {
-        if let TokenTree::Group(g) = &tokens[i] {
+    for (i, tt) in tokens.iter().enumerate() {
+        if let TokenTree::Group(g) = tt {
             let inner: Vec<TokenTree> = g.stream().into_iter().collect();
             audit_authority_visibility(&inner, forbidden_types, forbidden_fns)?;
         }
-        if matches!(&tokens[i], TokenTree::Ident(id) if id == "pub") {
-            let mut next = i + 1;
-            if matches!(tokens.get(next), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
-                next += 1;
-            }
-            if let (Some(TokenTree::Ident(kw)), Some(TokenTree::Ident(name))) = (tokens.get(next), tokens.get(next + 1)) {
-                let kw_s = kw.to_string();
-                let name_raw = name.to_string();
-                let name_s = normalize_ident_name(&name_raw);
-                if matches!(kw_s.as_str(), "struct" | "enum") && forbidden_types.contains(&name_s) {
-                    return Err(format!("{kw_s} {name_s} must remain private to package::authority"));
-                }
-                if kw_s == "fn" && forbidden_fns.contains(&name_s) {
-                    return Err(format!("fn {name_s} must remain private to package::authority"));
-                }
-            }
+        if matches!(tt, TokenTree::Ident(id) if id == "pub") {
+            check_pub_item_at(tokens, i, forbidden_types, forbidden_fns)?;
         }
-        i += 1;
     }
     Ok(())
 }
