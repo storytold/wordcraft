@@ -176,7 +176,8 @@ pub(super) fn conversion_bytes(pixels: u64, layout: ChannelLayout, sample: Sampl
 
 /// The copy [`Image::oriented`] makes beside a `target`-sized picture when orientation `o` turns it.
 pub(super) fn turn_bytes(target: (u32, u32), o: u16) -> u64 {
-    if (2..=8).contains(&o) { u64::from(target.0) * u64::from(target.1) * 4 } else { 0 }
+    // Saturating: the target is the caller's, and a size past any real one is the charge's to refuse.
+    if (2..=8).contains(&o) { u64::from(target.0).saturating_mul(u64::from(target.1)).saturating_mul(4) } else { 0 }
 }
 
 /// `icc` when the reduced picture keeps the colour model of `layout` (grey or RGB): a CMYK or Lab

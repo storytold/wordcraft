@@ -107,8 +107,7 @@ fn check_scan_data(bytes: &[u8], w: u32, h: u32) -> Result<bool, CodecError> {
         }
         _ => &[],
     };
-    // In the scan data (coded bytes stuff every FF) an FF D9 is the end-of-image marker.
-    let eoi = scan.windows(2).position(|m| m == [0xFF, 0xD9]);
+    let eoi = end_marker(scan);
     let complete = eoi.is_some();
     let scan_bytes = eoi.unwrap_or(scan.len()) as u64;
     if scan_bytes == 0 {
@@ -118,6 +117,23 @@ fn check_scan_data(bytes: &[u8], w: u32, h: u32) -> Result<bool, CodecError> {
         return Err(bad("the truncated scan is too short for the frame it declares"));
     }
     Ok(!complete)
+}
+
+/// Where the end-of-image marker starts in `scan` (the data from the first scan on): coded bytes
+/// stuff every FF, restart markers and fill bytes come inside it, and the marker segments between
+/// scans (tables, comments, the next scan's header) are stepped over by their length, so an FF D9
+/// in one of them isn't taken for it. None when the file ends first.
+fn end_marker(scan: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    loop {
+        let at = i + scan.get(i..)?.iter().position(|&b| b == 0xFF)?;
+        match *scan.get(at + 1)? {
+            0xD9 => return Some(at),
+            0xFF => i = at + 1,
+            0x00 | 0xD0..=0xD7 => i = at + 2,
+            _ => i = at + 2 + usize::from(u16::from_be_bytes([*scan.get(at + 2)?, *scan.get(at + 3)?])),
+        }
+    }
 }
 
 fn craft_jpeg_error(e: craft_jpeg::Error) -> CodecError {
