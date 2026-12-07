@@ -110,6 +110,12 @@ fn write_skeleton(s: &mut Session, profile: &Profile, doc_type: &str) -> Result<
                     "hyperlinks": false,
                 }),
             )?;
+            // The TOC's own title paragraph takes WordCraft's TOC Heading style, which builds on Heading 1 and its
+            // theme font: give it the typeface the profile gives this section, so the title passes the profile's
+            // typeface check like the headings around it.
+            if let Some(font) = sec.style.as_deref().and_then(|st| style_font(spec, st)) {
+                run(s, "styles.modify", json!({"style": "TOC Heading", "chr": {"font": font}}))?;
+            }
         } else {
             run(s, "styles.apply", json!({"style": body_style}))?;
             run(s, "text.insert", json!({"text": "\r"}))?;
@@ -120,6 +126,20 @@ fn write_skeleton(s: &mut Session, profile: &Profile, doc_type: &str) -> Result<
     // A profile without a `contents` section has no TOC and this is a no-op.
     run(s, "references.updateToc", json!({}))?;
     Ok(())
+}
+
+/// The typeface profile style `name` sets, itself or through the styles it builds on.
+fn style_font(spec: &crate::profile::DocSpec, name: &str) -> Option<String> {
+    let mut current = Some(name);
+    // A chain longer than the profile's styles is a loop.
+    for _ in 0..=spec.styles.len() {
+        let st = spec.styles.iter().find(|st| Some(st.name.as_str()) == current)?;
+        if let Some(font) = st.chr.as_ref().and_then(|c| c.font.clone()) {
+            return Some(font);
+        }
+        current = st.based_on.as_deref();
+    }
+    None
 }
 
 /// Run a WordCraft command, naming it in the error when it fails.
