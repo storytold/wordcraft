@@ -434,6 +434,48 @@ pub(crate) const PROTECTION_PASSWORD: RuleSpec =
 /// Batch b6 (Word for the web, 2026-11-07): corruption banner, view-only
 /// — observed.
 pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-PRESENT", severity: Severity::Error, evidence: Evidence::Observed };
+/// `DML-COORDINATE`: an invalid numeric literal in an integer-typed DrawingML
+/// custom geometry coordinate or angle attribute (`ST_PositiveCoordinate`,
+/// `ST_AdjCoordinate`, `ST_AdjAngle`).
+/// Observed (#8231): Word for Windows (census) and Word for Mac 16.114.4
+/// (2026-12-02, fresh instances) on probes derived from `d60c276dc845`
+/// refused decimal-fraction `wR`/`hR` values on `a:arcTo` across all five
+/// refusal forms — plain (`407.666666666667`), minus-sign-prefixed
+/// (`-407.666666666667`), ASCII-space-padded (`" 407.666666666667 "`),
+/// zero-fraction (`407.0`), and Strict-namespace `arcTo`
+/// (`http://purl.oclc.org/ooxml/drawingml/main`) in a Transitional package —
+/// while opening the integer twin (`407`) cleanly.
+/// Follow-up context probes (Word for Mac 16.114.4) narrowed refusal further:
+/// Word refuses fractional radii in the selected `mc:Choice` (first Supported
+/// Choice, including a Choice with no `Requires` attribute — probe `r1`) or
+/// outside any `mc:AlternateContent` (bare `w:drawing` — probe `r2`), while
+/// opening fractional radii in an unselected second `mc:Choice`, in
+/// `mc:Fallback` when a Supported Choice precedes it, or in a Strict part
+/// (`http://purl.oclc.org/ooxml/...` root namespace). The foreign-namespace
+/// `mc:Fallback` probe is confounded (Word refuses that file for its MCE
+/// construction rather than measurably for the geometry), so `mc:Fallback` is
+/// treated as selected only when `mc:AlternateContent` contains no `Choice` at
+/// all.
+/// Error requires ALL of: Transitional part profile (root namespace resolved to
+/// a non-Strict URI) + Supported-selected branch at every enclosing level (bare
+/// drawing, Supported `mc:Choice`, or choice-less `mc:Fallback`, with `Requires`
+/// evaluated against a closed exact-URI allowlist of Word MCE capabilities
+/// including `w` and `wps`) + measured fractional geometry (raw XML attribute
+/// values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable whole
+/// part in `a:arcTo` `wR`/`hR` in Transitional or Strict DrawingML namespace).
+/// Every other invalid geometry finding is graded Warning via
+/// [`Acc::add_graded`]. Warning grade precedence for measured fractional radii:
+/// Strict parts and definitively unselected enclosing `mc:AlternateContent`
+/// branches report `Warning` / `Observed`; unresolved part profiles and
+/// unresolved `AlternateContent` selections (including any `Choice` with an
+/// unlisted, undeclared, empty, or entity-obscured `Requires`, or a `Fallback`
+/// behind any `Choice`) report `Warning` / `MsDocumented` only in a non-Strict
+/// part with no definitively unselected enclosing branch. Unmeasured sibling
+/// attributes and unmeasured invalid lexical classes (`+`-prefixed fractions,
+/// non-space padding, entity/character-reference encodings, exponent forms,
+/// leading/trailing dots, empty/whitespace-only, out-of-schema-range integers,
+/// or out-of-`i64`-range whole parts) emit `Warning` / `MsDocumented`.
+pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: a `w:contentPart` element whose relationship target's
 /// effective content type is not `text/xml`. MS-OI29500 Part 1 §17.3.3.2
 /// note (a): "Word will fail to load the document if the content part's
@@ -522,6 +564,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     NOTE_PR_DANGLING,
     PROTECTION_PASSWORD,
     HEADERSOURCE_PRESENT,
+    DML_COORDINATE,
     CONTENTPART_TYPE,
     REL_DUP_ID,
     REL_DANGLING,
@@ -569,6 +612,9 @@ pub(crate) struct Acc {
     findings: Vec<Finding>,
     coverage: Vec<String>,
     checks: Vec<&'static str>,
+    dml_coordinate_checked: bool,
+    /// Document-wide count of measured `DML-COORDINATE` Error findings seen across all XML parts.
+    dml_coordinate_errors: usize,
     incomplete: bool,
     limits: Limits,
     rule_counts: HashMap<&'static str, usize>,
@@ -595,6 +641,40 @@ impl Acc {
         }
 
         self.checks.push(rule);
+    }
+
+    /// Record that a custom geometry scope was reached, once per package.
+    fn ran_dml_coordinate(&mut self) {
+        observation_contract! {
+            rules: "DML-COORDINATE";
+            collections: "-";
+            scope: "report applicability for custom geometry";
+            loss: "custom geometry may be absent from the scanned XML prefix";
+            fallback: "record the rule once when the scanner reaches custom geometry";
+            package_loss: "independent";
+        }
+        if !self.dml_coordinate_checked {
+            self.ran(DML_COORDINATE.id);
+            self.dml_coordinate_checked = true;
+        }
+    }
+
+    /// Count a measured `DML-COORDINATE` Error across the whole document and emit it via
+    /// [`Acc::add`] at most `findings_per_rule + 1` times so repeated overflow Errors cannot
+    /// append duplicate truncation coverage notes.
+    pub(crate) fn add_dml_coordinate_error(&mut self, part: String, message: String) {
+        observation_contract! {
+            rules: "DML-COORDINATE";
+            collections: "-";
+            scope: "document-wide measured DML-COORDINATE error count and capped emission";
+            loss: "per-rule finding cap";
+            fallback: "count every measured error across all XML parts and emit at most cap + 1 times so truncation is noted once";
+            package_loss: "independent";
+        }
+        self.dml_coordinate_errors = self.dml_coordinate_errors.saturating_add(1);
+        if self.dml_coordinate_errors <= self.limits.findings_per_rule.saturating_add(1) {
+            self.add(DML_COORDINATE.id, Some(part), message);
+        }
     }
 
     /// Record that the archive holds an entry whose identity could not be recovered. Absence
@@ -839,9 +919,9 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.content_types*3,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part or relationships-owner content types";
+        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part content types or a uniquely resolved relationships owner's content type or customXml target membership";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix contains 56 part-role and declaration-form combinations, 47 with an adverse outcome and 9 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships and diagram layout, colors, and quickStyle parts in the internal entity and ATTLIST forms, and XHTML altChunk in external identifier form without an internal subset. These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        fallback: "The probed matrix contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured and remain Warning with ByConstruction evidence under the general unmeasured rule), XHTML altChunk in external identifier form without an internal subset, and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -867,7 +947,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                     || rels_owner
                         .as_ref()
                         .is_some_and(|owner| roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))))
-                || (form == ExternalOnly
+                || (matches!(form, ExternalOnly(_))
                     && pkg.content_types.of(&entry.name) == Some("application/xhtml+xml")
                     && alt_chunk_targets
                         .get_or_insert_with(|| relationship_targets(pkg, "aFChunk"))
@@ -883,32 +963,32 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             };
             let is_measured_adverse = match (form, rels_owner.as_deref()) {
                 (Other, _) => false,
-                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => internal_form,
-                (InternalEntity | InternalAttlist, Some(owner)) => {
+                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => true,
+                (_, Some(owner)) if has_unique_rels_owner(pkg, owner) => {
                     let content_type = pkg.content_types.of(owner);
-                    (form == InternalEntity && is_main_document(owner, content_type))
+                    (form != InternalAttlist && is_main_document(owner, content_type))
                         || content_type == Some(package::CHART_CONTENT_TYPE)
                         || custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner)
-                        || (form == InternalEntity
-                            && matches!(
-                                content_type,
-                                Some(
-                                    package::HEADER_CONTENT_TYPE
-                                        | package::FOOTER_CONTENT_TYPE
-                                        | package::ENDNOTES_CONTENT_TYPE
-                                        | package::COMMENTS_CONTENT_TYPE
-                                )
-                            ))
+                        || matches!(
+                            content_type,
+                            Some(
+                                package::HEADER_CONTENT_TYPE
+                                    | package::FOOTER_CONTENT_TYPE
+                                    | package::ENDNOTES_CONTENT_TYPE
+                                    | package::COMMENTS_CONTENT_TYPE
+                            )
+                        )
+                        || (matches!(form, ExternalOnly(_))
+                            && roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))
                 }
-                (ExternalOnly, Some(_)) => false,
+                (_, Some(_)) => false,
                 (_, None) => {
                     let content_type = pkg.content_types.of(&entry.name);
                     is_main_document(&entry.name, content_type)
                         || is_measured_adverse_doctype(form, content_type)
-                        || (form == InternalEntity
-                            && custom_xml_targets
-                                .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
-                                .contains(entry.name.to_ascii_lowercase().as_str()))
+                        || custom_xml_targets
+                            .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
+                            .contains(entry.name.to_ascii_lowercase().as_str())
                 }
             };
             if is_measured_adverse {
@@ -920,8 +1000,47 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     }
 }
 
-/// The adverse non-relationships roles in the isolated, closure, and forms probe series.
+/// Whether `owner` resolves uniquely to an existing non-directory package entry under complete
+/// archive entry-identity and duplicate discovery.
+fn has_unique_rels_owner(pkg: &Package, owner: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*1,field.entries*1,lookup.canonical_entry*1";
+        scope: "relationships owner part identity; requires complete archive entry-identity and duplicate discovery and an observed entry with no duplicate or case-colliding archive record";
+        loss: "archive entry cap, raw central-directory record cap, or unreadable entry with unrecoverable identity";
+        fallback: "incomplete discovery or absent, unknown, duplicated, or case-colliding owners return false and never supply observed owner evidence";
+        package_loss: "independent";
+    }
+
+    if pkg.entries_truncated || pkg.identity_incomplete || pkg.directory_truncated {
+        return false;
+    }
+    let owner = owner.trim_start_matches('/');
+    let Resolution::One(_) = canonical_entry(pkg, owner) else {
+        return false;
+    };
+    if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(owner)) {
+        return false;
+    }
+    let mut matched = 0usize;
+    for entry in &pkg.entries {
+        if !entry.is_dir && entry.name.eq_ignore_ascii_case(owner) {
+            matched += 1;
+            if matched > 1 {
+                return false;
+            }
+        }
+    }
+    matched == 1
+}
+
+/// The adverse non-relationships roles in the isolated, closure, forms, and #7735 probe series.
 fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&str>) -> bool {
+    use scan::{DoctypeForm, ExternalIdSyntax};
+
+    if form == DoctypeForm::Other {
+        return false;
+    }
     // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
     if content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
         return true;
@@ -932,10 +1051,8 @@ fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&st
             | package::FONT_TABLE_CONTENT_TYPE
             | package::THEME_CONTENT_TYPE
             | package::NUMBERING_CONTENT_TYPE
-            | "application/vnd.ms-word.stylesWithEffects+xml",
-        ) => true,
-        Some(
-            package::HEADER_CONTENT_TYPE
+            | "application/vnd.ms-word.stylesWithEffects+xml"
+            | package::HEADER_CONTENT_TYPE
             | package::FOOTER_CONTENT_TYPE
             | package::FOOTNOTES_CONTENT_TYPE
             | package::ENDNOTES_CONTENT_TYPE
@@ -946,10 +1063,13 @@ fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&st
             | package::COMMENTS_IDS_CONTENT_TYPE
             | package::PEOPLE_CONTENT_TYPE
             | "application/vnd.openxmlformats-package.core-properties+xml"
-            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
-            | "application/vnd.ms-office.classificationlabels+xml"
-            | "application/vnd.ms-office.webextension+xml",
-        ) => form == scan::DoctypeForm::InternalEntity,
+            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
+        ) => true,
+        // Batch 3 (#7735, 2026-11-28): external PUBLIC is tolerated on both Windows and web for
+        // classification labels and web extensions, while external SYSTEM is refused on web.
+        Some("application/vnd.ms-office.classificationlabels+xml" | "application/vnd.ms-office.webextension+xml") => {
+            matches!(form, DoctypeForm::InternalEntity | DoctypeForm::InternalAttlist | DoctypeForm::ExternalOnly(ExternalIdSyntax::System))
+        }
         _ => false,
     }
 }
@@ -1427,8 +1547,8 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
-        rules: "HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*13";
+        rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1443,6 +1563,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
     let roles = story_roles(pkg);
+    report_unknown_story_reachability(pkg, acc);
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {
         acc.note(
@@ -1470,6 +1591,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut pooled_refs = 0usize;
     let mut refs_pooled_capped = false;
     let mut refs_pooled_part: Option<String> = None;
+    let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         if !package::is_xml_part(pkg, &e.name) {
             continue;
@@ -1501,6 +1623,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         let Some(text) = &e.decoded else { continue };
         let mut scanned = scan::scan_part(&e.name, text, role, acc);
+
+        append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
         *note_incomplete_parts.entry(l.clone()).or_default() |= scanned.note_loss;
         if append_note_items(&mut note_listings, &mut special_notes, &e.name, scanned.note_listings, scanned.special_notes, acc.limits.facts) {
@@ -1594,6 +1718,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             acc.add("XML-INVALID-CHAR", Some(e.name.clone()), format!("{} contains {desc}, which is illegal in XML 1.0", e.name));
         }
     }
+    flush_dml_coordinate_warnings(dml_coordinate_warnings, acc);
     if pooled_capped {
         let part = facts_pooled_part.as_deref().unwrap_or("an unknown part");
         acc.note(format!("the pooled story facts exceeded {} entries at {part}; later facts were not recorded", acc.limits.facts));
@@ -1624,6 +1749,47 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, acc.limits.facts);
     store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
     XmlScan { graph, parts, compat }
+}
+
+type DeferredDmlWarning = (String, scan::DmlWarnEvidence, String);
+
+/// Buffer deferred `DML-COORDINATE` Warnings across XML parts up to one past the finding cap
+/// so Warnings can be emitted after all parts have been scanned without crowding out Errors.
+fn append_dml_coordinate_warnings(out: &mut Vec<DeferredDmlWarning>, part: &str, part_warnings: Vec<(scan::DmlWarnEvidence, String)>, cap: usize) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*2";
+        scope: "bounded deferred DML-COORDINATE warnings across XML parts";
+        loss: "per-rule finding cap";
+        fallback: "retain up to one warning past the cap to exercise truncation after measured errors";
+        package_loss: "independent";
+    }
+
+    let budget = cap.saturating_add(1).saturating_sub(out.len());
+    out.extend(part_warnings.into_iter().take(budget).map(|(evidence, message)| (part.to_string(), evidence, message)));
+}
+
+/// Emit deferred `DML-COORDINATE` Warnings after all XML parts have been scanned, keeping at
+/// most one overflow Warning when measured Errors have not already exceeded the cap.
+fn flush_dml_coordinate_warnings(deferred: Vec<DeferredDmlWarning>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "DML-COORDINATE";
+        collections: "type.Observed*1,type.Vec*1";
+        scope: "deferred DML-COORDINATE warnings emitted after all XML parts";
+        loss: "per-rule finding cap";
+        fallback: "emit measured errors ahead of warnings and trigger truncation at most once";
+        package_loss: "independent";
+    }
+
+    let errors_seen = acc.dml_coordinate_errors;
+    let remaining = if errors_seen > acc.limits.findings_per_rule { 0 } else { (acc.limits.findings_per_rule - errors_seen).saturating_add(1) };
+    for (part, evidence, message) in deferred.into_iter().take(remaining) {
+        let evidence = match evidence {
+            scan::DmlWarnEvidence::ObservedContext => Evidence::Observed,
+            scan::DmlWarnEvidence::Unmeasured => Evidence::MsDocumented,
+        };
+        acc.add_graded(DML_COORDINATE.id, Severity::Warning, evidence, Some(part), message);
+    }
 }
 
 /// Attach each relationship fact collection's loss to its contributing source.
@@ -2115,12 +2281,12 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
 }
 
 /// Classify the story parts from their effective content type and the relationships that reach
-/// them, never from their file names or folder. A comments part stored under an unusual name is
-/// still found when a comments relationship or the comments content type names it.
+/// them, never from their file names or folder. Only parts reachable from the package root
+/// receive roles; declarations in orphan relationship sources cannot establish consumption.
 fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.entries*1,field.rels*2,lookup.canonical_entry*1,type.HashMap*2";
+        collections: "field.content_types*1,field.entries*1,field.reachable*2,field.rels*2,lookup.canonical_entry*1,type.HashMap*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2131,12 +2297,20 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
     if let Resolution::One(main) = &pkg.main {
         roles.insert(main.to_ascii_lowercase(), scan::PartRole::Main);
     }
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    for e in pkg.entries.iter().filter(|e| !e.is_dir && pkg.reachable.contains(&e.name.to_ascii_lowercase())) {
         if let Some(role) = content_type_role(pkg.content_types.of(&e.name)) {
             roles.entry(e.name.to_ascii_lowercase()).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
         }
     }
     for rp in &pkg.rels {
+        let source_reachable = match rels_owner_name(&rp.name) {
+            Some(owner) => pkg.reachable.contains(&owner),
+            // Only the package relationships have no owning part; `word/_rels/.rels` belongs to nothing.
+            None => rp.name.eq_ignore_ascii_case("_rels/.rels"),
+        };
+        if !source_reachable {
+            continue;
+        }
         for r in &rp.rels {
             let Some(role) = relationship_role(r.role.kind()) else { continue };
             let Some(target) = &r.target_abs else { continue };
@@ -2146,6 +2320,28 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
         }
     }
     roles
+}
+
+/// Do not silently skip candidate stories when their relationship paths may be unread.
+fn report_unknown_story_reachability(pkg: &Package, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.entries*1,field.reachable*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if ownership_discovery_complete(pkg) {
+        return;
+    }
+    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+        if !pkg.reachable.contains(&e.name.to_ascii_lowercase()) && content_type_role(pkg.content_types.of(&e.name)).is_some() {
+            acc.note(format!("story reachability for {} is unknown; story-scoped checks were not performed for this part", e.name));
+            acc.set_incomplete();
+        }
+    }
 }
 
 /// Classify a part role from its declared content type.
@@ -3810,7 +4006,7 @@ fn report_dups_values(acc: &mut Acc, values: &[DecimalId], part: &str, what: &st
 fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "COMMENTEX-LINK";
-        collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,field.entries*4,type.HashSet*3,type.Observed*3";
+        collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,field.content_types*1,field.entries*4,type.HashSet*3,type.Observed*3";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -3855,11 +4051,17 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 && if selected {
                     contributes(&e.name)
                 } else {
-                    roles.get(&e.name.to_ascii_lowercase()).is_some_and(|r| r.is_comments())
-                        && (contributes(&e.name) || unresolved_fallback_contributor(owner_map, i, &e.name))
+                    // A comments part without a story role is unreachable: its paragraphs were never read,
+                    // so it cannot supply or rule out a paragraph.
+                    (match roles.get(&e.name.to_ascii_lowercase()) {
+                        Some(role) => role.is_comments(),
+                        None => content_type_role(pkg.content_types.of(&e.name)).is_some_and(|r| r.is_comments()),
+                    }) && (contributes(&e.name) || unresolved_fallback_contributor(owner_map, i, &e.name))
                 }
         }) {
+            let entry_role = roles.get(&entry.name.to_ascii_lowercase()).copied();
             if (!selected && unresolved_fallback_contributor(owner_map, i, &entry.name))
+                || (!selected && entry_role.is_none())
                 || !xml.category_complete(&entry.name, |f| &f.comment_para_ids)
             {
                 comments_complete = false;
@@ -4632,6 +4834,17 @@ fn decode_alternate_image_step<'a>(
             return Ok(AlternateStep::Done(AlternateAssessment::Unusable));
         }
     }
+    // `tiff` 0.11 splices `JPEGTables` (tag 347) onto every `ModernJPEG` chunk before handing the
+    // concatenation to `zune-jpeg`, hiding a frame header placed in `JPEGTables` or missing from
+    // the strip. Per TIFF Technical Note #2, `JPEGTables` is a tables-only abbreviated stream and
+    // each strip or tile must carry its own frame header.
+    if let Some(page) = tiff_page.as_ref() {
+        match media_workspace::tiff_jpeg_tables_conforming(bytes, page) {
+            Some(true) => {}
+            Some(false) => return Ok(AlternateStep::Done(AlternateAssessment::Unusable)),
+            None => return Err(CodecError::LimitExceeded("alternate image header inspection limit".into())),
+        }
+    }
     Ok(AlternateStep::Done(AlternateAssessment::Usable))
 }
 
@@ -5392,6 +5605,44 @@ mod budget_tests {
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"));
             assert_eq!(report.verdict == Verdict::Incomplete && report.findings.is_empty(), !admitted, "{chain} edges, back edge {back}: {report:?}");
         }
+        // TIFF 6.0 §2: the main IFD `next` chain is a flat list of peers at depth 0, so a 12-page
+        // chain (> max_depth = 10) never trips the nesting-depth bound and decodes cleanly.
+        let image_node = |sub: Option<usize>, next: Option<usize>| {
+            let mut entries = vec![(256u16, 4u16, None, 1u32), (257, 4, None, 1), (258, 3, None, 8), (259, 3, None, 1), (262, 3, None, 1)];
+            entries.extend([(273, 4, None, 0), (277, 3, None, 1), (278, 4, None, 1), (279, 4, None, 1)]);
+            entries.extend(sub.map(|to| (330, 4, Some(to), 0)));
+            entries.extend(next.map(|to| (0xffff, 4, Some(to), 0)));
+            entries
+        };
+        let build_decodable = |mut directories: Vec<Vec<(u16, u16, Option<usize>, u32)>>| {
+            let pixel = graph_tiff(&directories).len() as u32 - 1;
+            for entry in directories.iter_mut().flatten().filter(|entry| entry.0 == 273) {
+                entry.3 = pixel;
+            }
+            graph_tiff(&directories)
+        };
+        let peer_chain = build_decodable((0..12).map(|i| image_node(None, (i + 1 < 12).then_some(i + 1))).collect());
+        let peer_report = validate_bytes(&media_zip(&[("word/media/drawn.png", &peer_chain)], DRAWN, "png"));
+        assert_eq!(
+            (peer_report.verdict, peer_report.findings.first().map(|f| (f.rule, f.severity))),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "12-page peer chain must stay at depth 0: {peer_report:?}"
+        );
+        // SubIFD depth 6 (> tiff_ifd's MAX_SUB_DEPTH = 4, <= max_depth = 10) still decodes IFD0 cleanly,
+        // while depth 11 stops at the validator depth bound as Incomplete without grading.
+        let sub_tree = |depth: usize| {
+            let mut dirs = vec![image_node(Some(1), None)];
+            dirs.extend((1..=depth).map(|i| node((i < depth).then_some(i + 1), None)));
+            build_decodable(dirs)
+        };
+        let depth6 = validate_bytes(&media_zip(&[("word/media/drawn.png", &sub_tree(6))], DRAWN, "png"));
+        assert_eq!(
+            (depth6.verdict, depth6.findings.first().map(|f| (f.rule, f.severity))),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "valid IFD0 with depth-6 SubIFD tree must decode: {depth6:?}"
+        );
+        let depth11 = validate_bytes(&media_zip(&[("word/media/drawn.png", &sub_tree(11))], DRAWN, "png"));
+        assert_eq!((depth11.verdict, depth11.findings.is_empty()), (Verdict::Incomplete, true), "{depth11:?}");
     }
 
     #[test]
@@ -6414,6 +6665,183 @@ mod budget_tests {
     }
 
     #[test]
+    fn media_magic_tiff_jpegtables_sof_is_charged_from_the_spliced_stream() {
+        // TIFF Technical Note #2 defines JPEGTables (tag 347) as an abbreviated tables-only
+        // datastream (SOI..EOI), but tiff 0.11 strips its last two bytes and prepends them to each
+        // strip after stripping the strip's first two bytes, handing the spliced stream straight
+        // to zune-jpeg. The workspace estimator must therefore walk that spliced stream so an SOF
+        // in JPEGTables (or framing shifted across the splice) cannot undercharge zune-jpeg.
+        let sof = |marker: u8, side: u16| [&[0xff, marker, 0, 11, 8][..], &side.to_be_bytes(), &side.to_be_bytes(), &[1, 1, 0x11, 0]].concat();
+        let sos: &[u8] = &[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0];
+        let wrap = |body: &[u8]| [&[0xff, 0xd8][..], body, &[0xff, 0xd9]].concat();
+        // Build a one-strip Compression=7 8x8 grayscale TIFF carrying JPEGTables (tag 347, UNDEFINED).
+        let tiff_with_tables = |tables: &[u8], strip: &[u8]| {
+            let dir_size = 8u32 + 2 + 12 * 10 + 4;
+            let tables_at = dir_size;
+            let strip_at = tables_at + tables.len() as u32;
+            let mut bytes = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+            for (tag, ty, count, value) in [
+                (256u16, 4u16, 1u32, 8u32),
+                (257, 4, 1, 8),
+                (258, 3, 1, 8),
+                (259, 3, 1, 7),
+                (262, 3, 1, 1),
+                (273, 4, 1, strip_at),
+                (277, 3, 1, 1),
+                (278, 4, 1, 8),
+                (279, 4, 1, strip.len() as u32),
+                (347, 7, tables.len() as u32, tables_at),
+            ] {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(ty.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes());
+            assert_eq!(bytes.len() as u32, tables_at);
+            bytes.extend(tables);
+            assert_eq!(bytes.len() as u32, strip_at);
+            bytes.extend(strip);
+            bytes
+        };
+        let debit = |bytes: &[u8]| {
+            let page = probe_page(bytes);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap()
+                .install(|| media_workspace::decode(Format::Tiff, bytes, page.width, page.height, Some(&page)).unwrap())
+        };
+        let baseline_8 = debit(&tiff_with_tables(&wrap(&[]), &wrap(&[sof(0xc0, 8), sos.to_vec()].concat())));
+        // 1. SOF2 (64x64) lives in JPEGTables while the strip holds only SOS: must charge 64x64 progressive.
+        let sof_in_tables = debit(&tiff_with_tables(&wrap(&sof(0xc2, 64)), &wrap(sos)));
+        assert!(sof_in_tables - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {sof_in_tables}");
+        // 2. SOF2 (64x64) + SOS in JPEGTables ahead of a decoy SOF0 (8x8) in the strip.
+        let sof_and_sos_in_tables =
+            debit(&tiff_with_tables(&wrap(&[sof(0xc2, 64), sos.to_vec()].concat()), &wrap(&[sof(0xc0, 8), sos.to_vec()].concat())));
+        assert!(sof_and_sos_in_tables - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {sof_and_sos_in_tables}");
+        // 3. A COM segment in JPEGTables whose length crosses the splice swallows the decoy SOF0 (8x8)
+        //    in the strip and exposes SOF2 (64x64) right after it.
+        let decoy = sof(0xc0, 8);
+        let com_len = (2 + decoy.len()) as u16;
+        let tables_straddle = wrap(&[&[0xff, 0xfe][..], &com_len.to_be_bytes()].concat());
+        let strip_straddle = wrap(&[decoy, sof(0xc2, 64), sos.to_vec()].concat());
+        let straddled = debit(&tiff_with_tables(&tables_straddle, &strip_straddle));
+        assert!(straddled - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {straddled}");
+        // 4. Valid TIFF Tech Note #2 split: move DQT/DHT from an encoded 8x8 JPEG into JPEGTables and
+        //    keep SOF0+SOS+scan in the strip; validation still decodes cleanly to a Warning.
+        let image = codecs::Image::from_u8(8, 8, codecs::ChannelLayout::Gray, vec![128; 64]).unwrap();
+        let full_jpeg = codecs::encode(&image, Format::Jpeg, &codecs::EncodeOptions::default()).unwrap();
+        let sof_pos = full_jpeg.windows(2).position(|w| w == [0xff, 0xc0]).expect("baseline SOF0");
+        let valid_tables = [&full_jpeg[..sof_pos], &[0xff, 0xd9]].concat();
+        let valid_strip = [&[0xff, 0xd8][..], &full_jpeg[sof_pos..]].concat();
+        let valid_tiff = tiff_with_tables(&valid_tables, &valid_strip);
+        let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &valid_tiff)], DRAWN, "png"));
+        assert_eq!((report.verdict, report.findings.first().map(|f| f.severity)), (Verdict::Pass, Some(Severity::Warning)), "{report:?}");
+    }
+
+    #[test]
+    fn media_magic_tiff_jpegtables_requires_frame_header_in_strip_not_only_in_tables() {
+        // Per TIFF Technical Note #2, JPEGTables (tag 347) is an abbreviated tables-only stream
+        // and each strip or tile must carry its own frame header (SOF). Because `tiff` 0.11
+        // splices tag 347 onto each chunk before handing the concatenation to `zune-jpeg`, an
+        // image whose sole SOF lives in tag 347 decodes unless each stream is checked
+        // independently.
+        let image = codecs::Image::from_u8(8, 8, codecs::ChannelLayout::Gray, vec![128; 64]).unwrap();
+        let full_jpeg = codecs::encode(&image, Format::Jpeg, &codecs::EncodeOptions::default()).unwrap();
+        assert_eq!(&full_jpeg[..2], b"\xff\xd8");
+        assert_eq!(&full_jpeg[full_jpeg.len() - 2..], b"\xff\xd9");
+
+        // Parse JPEG segments by length up to SOS, placing every DQT and DHT in shared tables
+        // and isolating the SOF segment and the SOS..EOI scan tail.
+        let mut tables_body = Vec::new();
+        let mut sof_seg = Vec::new();
+        let mut at = 2usize;
+        let sos_start = loop {
+            assert_eq!(full_jpeg[at], 0xff);
+            let seg_start = at;
+            while full_jpeg[at] == 0xff {
+                at += 1;
+            }
+            let code = full_jpeg[at];
+            at += 1;
+            if code == 0xda {
+                break seg_start;
+            }
+            let len = usize::from(u16::from_be_bytes([full_jpeg[at], full_jpeg[at + 1]]));
+            let end = at + len;
+            match code {
+                0xdb | 0xc4 => tables_body.extend_from_slice(&full_jpeg[seg_start..end]),
+                0xc0..=0xcf if !matches!(code, 0xc4 | 0xc8 | 0xcc) => sof_seg.extend_from_slice(&full_jpeg[seg_start..end]),
+                _ => {}
+            }
+            at = end;
+        };
+        assert!(!tables_body.is_empty(), "encoded JPEG must have DQT/DHT segments");
+        assert!(!sof_seg.is_empty(), "encoded JPEG must have an SOF segment");
+        let scan_to_eoi = &full_jpeg[sos_start..];
+
+        let tiff_with_tables = |tables: &[u8], strip: &[u8]| {
+            let dir_size = 8u32 + 2 + 12 * 10 + 4;
+            let tables_at = dir_size;
+            let strip_at = tables_at + tables.len() as u32;
+            let mut bytes = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+            for (tag, ty, count, value) in [
+                (256u16, 4u16, 1u32, 8u32),
+                (257, 4, 1, 8),
+                (258, 3, 1, 8),
+                (259, 3, 1, 7),
+                (262, 3, 1, 1),
+                (273, 4, 1, strip_at),
+                (277, 3, 1, 1),
+                (278, 4, 1, 8),
+                (279, 4, 1, strip.len() as u32),
+                (347, 7, tables.len() as u32, tables_at),
+            ] {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(ty.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(tables);
+            bytes.extend(strip);
+            bytes
+        };
+        let grade = |tables: &[u8], strip: &[u8]| {
+            let tiff = tiff_with_tables(tables, strip);
+            let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &tiff)], DRAWN, "png"));
+            (report.verdict, report.findings.first().map(|f| (f.rule, f.severity)))
+        };
+
+        // 1. Shared tables only (all DQT/DHT in tag 347), frame and scan in strip -> Pass / Warning.
+        let shared_tables = [&[0xff, 0xd8][..], &tables_body, &[0xff, 0xd9]].concat();
+        let frame_and_scan_strip = [&[0xff, 0xd8][..], &sof_seg, scan_to_eoi].concat();
+        assert_eq!(
+            grade(&shared_tables, &frame_and_scan_strip),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "proper Tech Note #2 split must pass with MEDIA-MAGIC Warning"
+        );
+
+        // 2. Shared tables plus sole SOF in tag 347, scan only in strip -> must NOT earn Warning.
+        let tables_with_sof = [&[0xff, 0xd8][..], &tables_body, &sof_seg, &[0xff, 0xd9]].concat();
+        let scan_only_strip = [&[0xff, 0xd8][..], scan_to_eoi].concat();
+        assert_eq!(
+            grade(&tables_with_sof, &scan_only_strip),
+            (Verdict::Fail, Some(("MEDIA-MAGIC", Severity::Error))),
+            "sole SOF in JPEGTables must not satisfy the structural check"
+        );
+
+        // 3. Shared tables only, strip with no frame or scan -> Fail / Error.
+        let empty_strip = [0xff, 0xd8, 0xff, 0xd9];
+        assert_eq!(
+            grade(&shared_tables, &empty_strip),
+            (Verdict::Fail, Some(("MEDIA-MAGIC", Severity::Error))),
+            "strip with no frame or scan must fail with MEDIA-MAGIC Error"
+        );
+    }
+
+    #[test]
     fn media_magic_tiff_workspace_charges_each_worker_its_decoder_state() {
         // The codec opens one `tiff` decoder per band worker, and each rebuilds the directory and
         // both strip tables (and expands them through 32-byte values on the way). The debit must
@@ -6706,6 +7134,219 @@ mod budget_tests {
         assert_eq!(mixed.verdict, Verdict::Fail);
         assert!(mixed.findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.severity == Severity::Error));
         assert!(mixed.findings.iter().any(|f| f.rule == "MEDIA-MAGIC" && f.severity == Severity::Warning));
+    }
+
+    #[test]
+    fn dml_coordinate_budget_keeps_errors_ahead_of_warnings_across_orderings_and_parts() {
+        let wrap_doc = |arcs: &str| {
+            format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body><w:p><w:r><a:custGeom><a:pathLst><a:path w="100" h="100">{arcs}</a:path></a:pathLst></a:custGeom></w:r></w:p></w:body></w:document>"#
+            )
+            .into_bytes()
+        };
+        let wrap_hdr = |arcs: &str| {
+            format!(
+                r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:p><w:r><a:custGeom><a:pathLst><a:path w="100" h="100">{arcs}</a:path></a:pathLst></a:custGeom></w:r></w:p></w:hdr>"#
+            )
+            .into_bytes()
+        };
+        let zip_doc = |arcs: &str| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", wrap_doc(arcs)),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+        let warn_arc = r#"<a:arcTo wR="+12.5" hR="+12.5" stAng="0" swAng="cd4"/>"#;
+        let err_arc = r#"<a:arcTo wR="12.5" hR="12.5" stAng="0" swAng="cd4"/>"#;
+        let limits = Limits { findings_per_rule: 4, ..Limits::default() };
+
+        // Warnings-first, Errors-first, and interleaved orderings all keep both measured Errors
+        // ahead of Warnings and bound total DML-COORDINATE findings to the cap.
+        for (label, arcs) in [
+            ("warnings then error", format!("{warn_arc}{warn_arc}{warn_arc}{err_arc}")),
+            ("error then warnings", format!("{err_arc}{warn_arc}{warn_arc}{warn_arc}")),
+            ("interleaved", format!("{warn_arc}{err_arc}{warn_arc}{warn_arc}")),
+        ] {
+            let report = validate_bytes_limited(&zip_doc(&arcs), limits);
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+            let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+            assert_eq!(dml.len(), 4, "{label}: {dml:?}");
+            assert_eq!(dml.iter().filter(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed).count(), 2, "{label}: {dml:?}");
+            assert_eq!(dml.iter().filter(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented).count(), 2, "{label}: {dml:?}");
+            assert_eq!(
+                report.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(),
+                1,
+                "{label}: {:?}",
+                report.coverage_notes
+            );
+        }
+
+        // Cross-part: Warnings in word/document.xml exceed the cap before a measured Error in word/header1.xml.
+        let cross_part = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", wrap_doc(&format!("{warn_arc}{warn_arc}{warn_arc}"))),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/header1.xml", wrap_hdr(err_arc)),
+        ]);
+        let cross_report = validate_bytes_limited(&cross_part, limits);
+        assert_eq!(cross_report.verdict, Verdict::Fail, "{cross_report:?}");
+        let cross_dml: Vec<_> = cross_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(cross_dml.len(), 4, "{cross_dml:?}");
+        assert_eq!(
+            cross_dml
+                .iter()
+                .filter(|f| f.part.as_deref() == Some("word/header1.xml") && f.severity == Severity::Error && f.evidence == Evidence::Observed)
+                .count(),
+            2,
+            "{cross_dml:?}"
+        );
+        assert_eq!(cross_report.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(), 1);
+
+        // Warnings-only overflow still yields Incomplete with bounded Warnings and one truncation note.
+        let warn_only = validate_bytes_limited(&zip_doc(&format!("{warn_arc}{warn_arc}{warn_arc}")), limits);
+        assert_eq!(warn_only.verdict, Verdict::Incomplete, "{warn_only:?}");
+        let warn_dml: Vec<_> = warn_only.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(warn_dml.len(), 4, "{warn_dml:?}");
+        assert!(warn_dml.iter().all(|f| f.severity == Severity::Warning));
+        assert_eq!(warn_only.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(), 1);
+
+        // Errors-only overflow with extra Warnings retains only Errors up to the cap and emits
+        // exactly one truncation coverage note.
+        let err_overflow = validate_bytes_limited(&zip_doc(&format!("{warn_arc}{err_arc}{warn_arc}{err_arc}{err_arc}")), limits);
+        assert_eq!(err_overflow.verdict, Verdict::Fail, "{err_overflow:?}");
+        let err_dml: Vec<_> = err_overflow.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(err_dml.len(), 4, "{err_dml:?}");
+        assert!(err_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed));
+        assert_eq!(
+            err_overflow.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(),
+            1,
+            "single-part overflow errors must not duplicate truncation notes: {:?}",
+            err_overflow.coverage_notes
+        );
+
+        // Cross-part error overflow: cap 4, six measured Errors across two parts (2+4, 4+2, and
+        // 6+2 with extra Warnings) must retain four Errors, emit exactly one DML-COORDINATE
+        // truncation coverage note, and Fail.
+        for (label, doc_arcs, hdr_arcs) in [
+            ("2+4 errors across two parts", err_arc.to_string(), format!("{err_arc}{err_arc}")),
+            ("4+2 errors across two parts", format!("{err_arc}{err_arc}"), err_arc.to_string()),
+            ("6+2 errors plus warnings across two parts", format!("{warn_arc}{err_arc}{err_arc}{err_arc}"), format!("{err_arc}{warn_arc}")),
+        ] {
+            let two_part = tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", wrap_doc(&doc_arcs)),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/header1.xml", wrap_hdr(&hdr_arcs)),
+            ]);
+            let report = validate_bytes_limited(&two_part, limits);
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+            let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+            assert_eq!(dml.len(), 4, "{label}: {dml:?}");
+            assert!(dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{label}: {dml:?}");
+            assert_eq!(
+                report.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(),
+                1,
+                "{label}: duplicate truncation notes: {:?}",
+                report.coverage_notes
+            );
+        }
+
+        // Exact cap (2 Warnings + 2 Errors == 4) records all 4 with no truncation note.
+        let exact = validate_bytes_limited(&zip_doc(&format!("{warn_arc}{err_arc}")), limits);
+        assert_eq!(exact.verdict, Verdict::Fail, "{exact:?}");
+        let exact_dml: Vec<_> = exact.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(exact_dml.len(), 4, "{exact_dml:?}");
+        assert!(exact.coverage_notes.is_empty(), "{:?}", exact.coverage_notes);
+    }
+
+    #[test]
+    fn dml_coordinate_deferred_unselected_branch_warnings_preserve_observed_evidence_and_error_priority() {
+        let wrap_doc = |body: &str| {
+            format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body><w:p><w:r>{body}</w:r></w:p></w:body></w:document>"#
+            )
+            .into_bytes()
+        };
+        let wrap_hdr = |body: &str| {
+            format!(
+                r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:p><w:r>{body}</w:r></w:p></w:hdr>"#
+            )
+            .into_bytes()
+        };
+        let geom = |arcs: &str| format!(r#"<a:custGeom><a:pathLst><a:path w="100" h="100">{arcs}</a:path></a:pathLst></a:custGeom>"#);
+        let frac_arc = r#"<a:arcTo wR="12.5" hR="12.5" stAng="0" swAng="cd4"/>"#;
+        let plus_arc = r#"<a:arcTo wR="+12.5" hR="+12.5" stAng="0" swAng="cd4"/>"#;
+        let ok_arc = r#"<a:arcTo wR="12" hR="12" stAng="0" swAng="cd4"/>"#;
+        let limits = Limits { findings_per_rule: 4, ..Limits::default() };
+
+        // Unselected-branch Warnings (Fallback after satisfiable Choice) exceed cap in document.xml,
+        // while a selected-branch Error sits later in header1.xml. Measured Errors must survive
+        // ahead of unselected-branch Warnings, and retained unselected-branch Warnings must keep
+        // Evidence::Observed while emitting a single truncation note.
+        let unselected_six = format!(
+            r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+            geom(ok_arc),
+            geom(&format!("{frac_arc}{frac_arc}{frac_arc}"))
+        );
+        let selected_two =
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#, geom(frac_arc));
+        let cross_part = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", wrap_doc(&unselected_six)),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/header1.xml", wrap_hdr(&selected_two)),
+        ]);
+        let report = validate_bytes_limited(&cross_part, limits);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 4, "{dml:?}");
+        assert_eq!(
+            dml.iter()
+                .filter(|f| f.part.as_deref() == Some("word/header1.xml") && f.severity == Severity::Error && f.evidence == Evidence::Observed)
+                .count(),
+            2,
+            "{dml:?}"
+        );
+        assert_eq!(
+            dml.iter()
+                .filter(|f| f.part.as_deref() == Some("word/document.xml") && f.severity == Severity::Warning && f.evidence == Evidence::Observed)
+                .count(),
+            2,
+            "{dml:?}"
+        );
+        assert_eq!(report.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(), 1, "{:?}", report.coverage_notes);
+
+        // Mixed deferred Warning evidences in one part preserve each finding's own evidence class
+        // (Observed for unselected-branch measured fraction, MsDocumented for unmeasured "+12.5").
+        let mixed_warns = format!(
+            r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+            geom(ok_arc),
+            geom(&format!("{frac_arc}{plus_arc}"))
+        );
+        let mixed_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", wrap_doc(&mixed_warns)),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let mixed = validate_bytes_limited(&mixed_zip, limits);
+        assert_eq!(mixed.verdict, Verdict::Pass, "{mixed:?}");
+        let mixed_dml: Vec<_> = mixed.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(mixed_dml.len(), 4, "{mixed_dml:?}");
+        for (raw, want_evidence) in [("\"12.5\"", Evidence::Observed), ("\"+12.5\"", Evidence::MsDocumented)] {
+            for attr in ["wR", "hR"] {
+                let finding = mixed_dml
+                    .iter()
+                    .find(|f| f.message.contains(attr) && f.message.contains(raw))
+                    .unwrap_or_else(|| panic!("missing {attr}/{raw}: {mixed_dml:?}"));
+                assert_eq!((finding.severity, finding.evidence), (Severity::Warning, want_evidence), "{attr}/{raw}: {finding:?}");
+            }
+        }
     }
 
     #[test]
@@ -7386,7 +8027,10 @@ mod budget_tests {
         assert_eq!(cell(&format!("q:p {q}")).verdict, Verdict::Incomplete);
         let math = |wrapper: &str| story(&format!(r#"<w:p><{wrapper} xmlns:q="urn:&year;"><m:f/></{wrapper}></w:p>"#));
         assert_eq!(rules(&math("q:vendor")), ["MATH-PLACEMENT"]);
+        assert_eq!(rules(&math("q:gc")), ["MATH-PLACEMENT"]);
+        assert_eq!(rules(&math("q:wrap")), ["MATH-PLACEMENT"]);
         assert_eq!(math("q:num").verdict, Verdict::Incomplete);
+        assert_eq!(math("q:deg").verdict, Verdict::Incomplete);
         // The same holds where a block level or a deletion is decided by an ancestor: undecided, never silent.
         let deleted = |wrapper: &str| {
             let name = wrapper.split(' ').next().unwrap_or_default();
@@ -7860,7 +8504,7 @@ mod budget_tests {
             ("[Content_Types].xml", ct.into_bytes()),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", doc),
-            ("word/_rels/document.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rsettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings3.xml"/></Relationships>"#.to_vec()),
+            ("word/_rels/document.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rsettings1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/><Relationship Id="rsettings2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings2.xml"/><Relationship Id="rsettings3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings3.xml"/></Relationships>"#.to_vec()),
             ("word/settings.xml", listing(1, 2)),
             ("word/settings2.xml", listing(3, 4)),
             ("word/settings3.xml", listing(5, 6)),
@@ -8602,7 +9246,7 @@ mod budget_tests {
             ("[Content_Types].xml", content_types_with_override("word/comments.xml", package::COMMENTS_CONTENT_TYPE)),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", document()),
-            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/>"#))),
             ("word/comments.xml", comments),
         ]);
         let report = validate_bytes_limited(&zip, Limits { notes: 1, ..Limits::default() });
@@ -8643,7 +9287,12 @@ mod budget_tests {
             ),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", document()),
-            ("word/_rels/document.xml.rels", doc_rels()),
+            (
+                "word/_rels/document.xml.rels",
+                rels(&format!(
+                    r#"<Relationship Id="rA" Type="{NS_R}/comments" Target="commentsA.xml"/><Relationship Id="rB" Type="{NS_R}/comments" Target="commentsB.xml"/>"#
+                )),
+            ),
             ("word/commentsA.xml", comments_a),
             ("word/commentsB.xml", comments_b),
         ]);
@@ -8755,6 +9404,109 @@ mod budget_tests {
             "the duplicate must still be reported under a generous budget: {:?}",
             full.findings
         );
+    }
+
+    /// Incomplete archive entry or central-directory duplicate discovery must not supply unique-owner
+    /// Error/Observed evidence for relationships-part XML-DOCTYPE findings, even when one header
+    /// entry is visible in the examined prefix.
+    #[test]
+    fn xml_doctype_incomplete_discovery_rels_owner_grades_warning_by_construction() {
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::HEADER_CONTENT_TYPE,
+        )
+        .into_bytes();
+        let header = format!(r#"<w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let header_rels = br#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+        fn doctype_finding(report: &Report) -> &Finding {
+            report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/header1.xml.rels"))
+                .unwrap_or_else(|| panic!("expected XML-DOCTYPE on header1.xml.rels: {report:?}"))
+        }
+
+        // Case 1: entry-count cap (`entries_truncated = true`) leaves a sixth entry unexamined
+        // while one header entry and its rels sit inside the examined prefix.
+        let truncated_entries_zip = tiny_zip(&[
+            ("[Content_Types].xml", ct.clone()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/header1.xml", header.clone()),
+            ("word/_rels/header1.xml.rels", header_rels.clone()),
+            ("word/extra.xml", b"<extra/>".to_vec()),
+        ]);
+        let capped = validate_bytes_limited(&truncated_entries_zip, Limits { entries: 5, ..Limits::default() });
+        assert_eq!(capped.verdict, Verdict::Incomplete, "entry-capped package should be Incomplete: {capped:?}");
+        assert!(
+            capped.coverage_notes.iter().any(|n| n.contains("only the first 5 were examined")),
+            "expected entry-truncation coverage note: {:?}",
+            capped.coverage_notes
+        );
+        let finding = doctype_finding(&capped);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        // Control: the same package under complete discovery grades Error/Observed.
+        let full = validate_bytes_limited(&truncated_entries_zip, Limits::default());
+        assert_eq!(full.verdict, Verdict::Fail, "complete discovery control should Fail: {full:?}");
+        let finding = doctype_finding(&full);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+
+        // Case 2: raw central-directory record cap (`directory_truncated = true`) while `zip.len()`
+        // stays within the entry budget (`entries_truncated = false`). An unrelated duplicate
+        // pushes raw directory records from 6 to 7.
+        let truncated_dir_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/header1.xml", header.clone()),
+                ("word/_rels/header1.xml.rels", header_rels.clone()),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let capped_dir = validate_bytes_limited(&truncated_dir_zip, Limits { entries: 6, ..Limits::default() });
+        assert!(
+            capped_dir.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped_dir.coverage_notes
+        );
+        let finding = doctype_finding(&capped_dir);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        // Control: with complete central-directory discovery, the duplicate is unrelated (`word/pad.xml`),
+        // so `word/header1.xml` is uniquely resolved and grades Error/Observed.
+        let full_dir = validate_bytes_limited(&truncated_dir_zip, Limits::default());
+        assert_eq!(full_dir.verdict, Verdict::Fail, "complete directory control should Fail: {full_dir:?}");
+        let finding = doctype_finding(&full_dir);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+
+        // Case 3: a duplicate of `word/header1.xml` itself hidden past the raw directory cap
+        // (`zip.len() == 5 == limits.entries`, `dir.total == 6`).
+        let hidden_dup_header_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/header1.xml", header.clone()),
+                ("word/_rels/header1.xml.rels", header_rels),
+                ("word/xeader1.xml", header),
+            ]),
+            b"word/xeader1.xml",
+            b"word/header1.xml",
+        );
+        let capped_hidden = validate_bytes_limited(&hidden_dup_header_zip, Limits { entries: 5, ..Limits::default() });
+        assert!(
+            capped_hidden.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped_hidden.coverage_notes
+        );
+        let finding = doctype_finding(&capped_hidden);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]
@@ -9087,7 +9839,9 @@ mod round5_completeness_tests {
         } else {
             &[1, 2, 4, 3]
         };
-        let gloss_rels = rel("comments", "comments.xml") + &rel("commentsExtended", "gloss-ext.xml");
+        // gloss-comments.xml is reached through a generic relationship, so it is reachable and keeps
+        // its content-type role without becoming the glossary's selected comments target.
+        let gloss_rels = rel("comments", "comments.xml") + &rel("commentsExtended", "gloss-ext.xml") + &rel("aFChunk", "gloss-comments.xml");
         package(
             vec![
                 (

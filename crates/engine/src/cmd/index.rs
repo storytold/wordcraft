@@ -9,6 +9,8 @@ use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::props::{CharProps, TabAlign, TabLeader, TabStop};
 use wordcraft_doc::section::SectionStart;
 use wordcraft_doc::{Block, Paragraph, Path, Pos, StoryRef};
+use wordcraft_layout::para::ClKind;
+use wordcraft_layout::{DocLayout, Placed, ViewMode};
 
 use super::references::{FieldCode, field_arg, leader, page_at, page_formats, page_text};
 use super::sel_result;
@@ -136,6 +138,98 @@ fn index_field(s: &Session) -> Option<(usize, String)> {
     })
 }
 
+fn laid_out_leader(layout: &DocLayout, path: Path, offset: usize) -> Option<TabLeader> {
+    layout.index.get(&(StoryRef::Body, path))?.iter().find_map(|&(page, item)| {
+        let Placed::Lines { para, l0, l1, .. } = layout.pages.get(page)?.items.get(item)? else { return None };
+        para.lines.get(*l0..*l1)?.iter().find_map(|line| {
+            let tab = (line.c0..line.c1).find(|&i| para.clusters.get(i).is_some_and(|c| c.start == offset && c.kind == ClKind::Tab))?;
+            Some(line.leaders.iter().find(|&&(i, _)| i == tab).map_or(TabLeader::None, |&(_, leader)| leader))
+        })
+    })
+}
+
+/// Read the leader of the first page-number tab that is laid out. Layout chooses the next
+/// stop after the text, including inherited and non-right stops.
+fn entry_leader(s: &mut Session, tabs: &[(usize, usize)]) -> Option<TabLeader> {
+    if tabs.is_empty() {
+        return None;
+    }
+    let from_layout = |layout: &DocLayout| tabs.iter().find_map(|&(block, offset)| laid_out_leader(layout, Path::top(block), offset));
+    // A screen view can reflow the index to a different width or hide its result.
+    if !s.view.read_mode
+        && s.view.mode == ViewMode::Print
+        && !s.view.field_codes
+        && let Some(leader) = from_layout(&s.layout())
+    {
+        return Some(leader);
+    }
+    if let Some(leader) = from_layout(&s.output_layout_of(&s.doc, false, false)) {
+        return Some(leader);
+    }
+    // Measure hidden separators without revealing other hidden text, which could move the tab
+    // past a different stop. The measurement leaves the document and view unchanged.
+    let mut measurement = s.doc.clone();
+    for &(block, offset) in tabs {
+        if let Ok(p) = measurement.para_mut(StoryRef::Body, &Path::top(block)) {
+            let _ = p.format(offset, offset + 1, &|props| props.hidden = Some(false));
+        }
+    }
+    if let Some(leader) = from_layout(&s.output_layout_of(&measurement, false, false)) {
+        return Some(leader);
+    }
+    // If the tab is still absent, retain an unambiguous saved leader.
+    let mut saved = tabs
+        .iter()
+        .filter_map(|&(block, _)| s.doc.body.get(block)?.as_para())
+        .flat_map(|p| s.doc.styles.resolve_para(&p.props).tabs)
+        .map(|tab| tab.leader);
+    let leader = saved.next()?;
+    saved.all(|other| other == leader).then_some(leader)
+}
+
+fn inline_entry_leader(s: &mut Session, i: usize) -> Option<TabLeader> {
+    let tabs: Vec<_> = s
+        .doc
+        .body
+        .iter()
+        .enumerate()
+        .skip(i + 1)
+        .map_while(|(j, b)| Some((j, b.as_para().filter(|p| super::citations::is_list_entry(p))?)))
+        .filter_map(|(j, p)| p.text.rfind('\t').map(|offset| (j, offset)))
+        .collect();
+    entry_leader(s, &tabs)
+}
+
+/// Read the leader before replacing a wrapped INDEX result, within the field's bounds.
+pub(in crate::cmd) fn wrapped_entry_leader(s: &mut Session, i: usize, start: usize, last: usize, end: usize) -> Option<TabLeader> {
+    let tabs: Vec<_> = (i..=last)
+        .filter_map(|j| {
+            let p = s.doc.body.get(j)?.as_para()?;
+            let from = if j == i { start } else { 0 };
+            let to = if j == last { end } else { p.len() };
+            p.text.get(from..to)?.rfind('\t').map(|offset| (j, from + offset))
+        })
+        .collect();
+    entry_leader(s, &tabs)
+}
+
+/// The index Insert Index will update and the leader its current result shows.
+pub fn index_settings(s: &mut Session) -> Option<(FieldCode, Option<TabLeader>)> {
+    if let Some((i, instr)) = index_field(s) {
+        let leader = inline_entry_leader(s, i);
+        return Some((FieldCode::parse(&instr), leader));
+    }
+
+    (0..s.doc.body.len()).find_map(|i| {
+        let (instr, start, last, end) = super::citations::wrapped_list(s, i)?;
+        let field = FieldCode::parse(&instr);
+        if field.name != "INDEX" {
+            return None;
+        }
+        Some((field, wrapped_entry_leader(s, i, start, last, end)))
+    })
+}
+
 /// Whether an INDEX field (a plain one or a range field, as Word files hold it) sits in the main
 /// text's own paragraphs (`main`), or anywhere else a reader sees: a table cell, a text box, a
 /// header or a footer in use. Stored headers and footers no page shows (a first-page header
@@ -188,10 +282,15 @@ fn range_index_after_text(s: &Session) -> bool {
 fn insert_index(s: &mut Session, v: &Value) -> CmdResult {
     let instr = index_instr(v);
     check_index_reachable(s)?;
-    // An index Word wrote as a range field is rebuilt by Update Index; Insert Index would add a
-    // second one beside it (#8034).
+    let leader = p::str(v, "tabLeader").map(leader).or_else(|| index_settings(s).and_then(|(_, leader)| leader)).unwrap_or(TabLeader::Dot);
+    // An index Word wrote as a range field is first made a plain field in its own paragraph, as
+    // Update Index makes it, so it takes the new settings rather than a second index being added
+    // beside it (#8034).
     if index_field(s).is_none() && has_index(s, true) {
-        return Err(CmdError::Failed("the document already has an index; use Update Index to rebuild it".into()));
+        super::citations::update_generated(s)?;
+        if index_field(s).is_none() {
+            return Err(CmdError::Failed("the document already has an index; use Update Index to rebuild it".into()));
+        }
     }
     match index_field(s) {
         Some((i, _)) => {
@@ -209,7 +308,7 @@ fn insert_index(s: &mut Session, v: &Value) -> CmdResult {
         None => super::citations::generated_list(s, &instr, "Index")?,
     }
     if let Some((i, _)) = index_field(s) {
-        rebuild(s, i, p::str(v, "tabLeader").map(leader))?;
+        rebuild(s, i, Some(leader))?;
     }
     s.clamp_selection();
     sel_result(s)
@@ -335,16 +434,18 @@ pub fn rebuild(s: &mut Session, i: usize, leader: Option<TabLeader>) -> Result<(
 pub fn rebuild_from(s: &mut Session, i: usize, leader: Option<TabLeader>, instr: String) -> Result<(), CmdError> {
     let f = FieldCode::parse(&instr);
     // Old entries go; keep their leader and the section their columns had.
-    let mut old_leader = None;
+    let leader = leader.or_else(|| inline_entry_leader(s, i)).unwrap_or(TabLeader::Dot);
+    let old_len = s.doc.body.len();
     let mut old_sect = None;
-    while let Some(p) = s.doc.body.get(i + 1).and_then(|b| b.as_para()).filter(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)) {
-        old_leader = old_leader.or_else(|| p.props.tabs.as_ref().and_then(|t| t.last()).map(|t| t.leader));
+    while let Some(p) = s.doc.body.get(i + 1).and_then(|b| b.as_para()).filter(|p| super::citations::is_list_entry(p)) {
         if p.section.is_some() {
             old_sect = p.section.clone();
         }
         s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
     }
-    let leader = leader.or(old_leader).unwrap_or(TabLeader::Dot);
+    if s.doc.body.len() != old_len {
+        s.touch();
+    }
     let cols = f.arg('c').and_then(|c| c.trim().parse::<u32>().ok()).unwrap_or(1).clamp(1, 4);
     let sep = f.arg('e').map(str::to_string).unwrap_or_else(|| ", ".into());
     let run_in = f.has('r');
@@ -541,6 +642,86 @@ mod tests {
         assert_eq!(s.doc.body[i + 2].as_para().unwrap().props.tabs.as_ref().unwrap()[0].leader, TabLeader::Hyphen);
     }
 
+    #[test]
+    fn index_keeps_the_leader_used_by_the_page_number_tab() {
+        use std::sync::Arc;
+
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot."));
+        s.run("references.markEntry", &json!({"entry": "Kilns"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.index", &json!({"rightAlign": true, "headings": false, "tabLeader": "hyphen"})).unwrap();
+        let (i, _) = index_field(&s).unwrap();
+        let path = Path::top(i + 1);
+        assert_eq!(s.doc.para(StoryRef::Body, &path).unwrap().plain_text(), "Kilns\t1");
+
+        for (align, leader, inherit_later_stop) in
+            [(TabAlign::Left, TabLeader::Underscore, false), (TabAlign::Right, TabLeader::Hyphen, true), (TabAlign::Left, TabLeader::None, true)]
+        {
+            let generated_pos = s.doc.para(StoryRef::Body, &path).unwrap().props.tabs.as_ref().unwrap()[0].pos;
+            Arc::make_mut(&mut s.doc.styles).get_mut(ENTRY_STYLE).unwrap().para.tabs =
+                inherit_later_stop.then(|| vec![TabStop { pos: generated_pos + 0.75, align: TabAlign::Right, leader: TabLeader::Dot }]);
+            let entry = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+            // The text already runs past the first stop. The next one wins over the later style stop.
+            entry.props.tabs = Some(vec![TabStop { pos: 5.0, align: TabAlign::Right, leader: TabLeader::Dot }, TabStop { pos: 90.0, align, leader }]);
+            entry.touch();
+            s.touch();
+
+            assert_eq!(index_settings(&mut s).unwrap().1, Some(leader), "{align:?}, {inherit_later_stop}");
+            s.run("references.updateIndex", &json!({})).unwrap();
+            assert_eq!(index_settings(&mut s).unwrap().1, Some(leader), "kept on update: {align:?}, {inherit_later_stop}");
+        }
+
+        // Updating an imported field consumes the result, so its tab must be read before conversion.
+        let (_, instr) = index_field(&s).unwrap();
+        let header = s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+        let offset = header.object_offsets()[0];
+        header.delete(0, offset).unwrap();
+        header.objects[0] = InlineObject::FieldStart { instr, locked: false, dirty: false };
+        header.touch();
+        let entry = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+        entry.props.tabs = Some(vec![TabStop { pos: 90.0, align: TabAlign::Center, leader: TabLeader::Hyphen }]);
+        entry.insert_object(entry.len(), InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        s.touch();
+        assert_eq!(index_settings(&mut s).unwrap().1, Some(TabLeader::Hyphen));
+        s.run("references.updateIndex", &json!({})).unwrap();
+        assert!(s.doc.field_ranges(StoryRef::Body).is_empty());
+        assert_eq!(index_settings(&mut s).unwrap().1, Some(TabLeader::Hyphen), "kept through wrapped field conversion");
+    }
+
+    #[test]
+    fn index_keeps_the_page_number_leader_when_the_first_tab_is_hidden() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns and wheels."));
+        s.view.marks = false;
+        s.prefs.marks.hidden = false;
+        for entry in ["Kilns", "Wheels"] {
+            s.run("references.markEntry", &json!({"entry": entry})).unwrap();
+        }
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.index", &json!({"rightAlign": true, "headings": false, "tabLeader": "hyphen"})).unwrap();
+        let (i, _) = index_field(&s).unwrap();
+        assert_eq!(index_lines(&s), ["Kilns\t1", "Wheels\t1"]);
+
+        for (first, second, hide_second, expected) in [
+            (TabLeader::Dot, TabLeader::Hyphen, false, TabLeader::Hyphen),
+            (TabLeader::Hyphen, TabLeader::Hyphen, true, TabLeader::Hyphen),
+            (TabLeader::Hyphen, TabLeader::None, false, TabLeader::None),
+        ] {
+            for (block, leader, hidden) in [(i + 1, first, true), (i + 2, second, hide_second)] {
+                let p = s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap();
+                p.props.tabs.as_mut().unwrap()[0].leader = leader;
+                let tab = p.text.rfind('\t').unwrap();
+                p.format(tab, tab + 1, &|props| props.hidden = Some(hidden)).unwrap();
+            }
+            s.touch();
+            let l = s.layout();
+            assert_eq!(laid_out_leader(&l, Path::top(i + 1), "Kilns".len()), None, "the hidden tab has no layout leader");
+            assert_eq!(laid_out_leader(&l, Path::top(i + 2), "Wheels".len()), (!hide_second).then_some(second));
+            assert_eq!(index_settings(&mut s).unwrap().1, Some(expected));
+            s.run("references.updateIndex", &json!({})).unwrap();
+            assert_eq!(index_settings(&mut s).unwrap().1, Some(expected), "kept on update");
+        }
+    }
+
     /// #3670: an index in a table cell or a text box (as imported documents have it) can't be
     /// rebuilt where it is, so Insert and Update Index say so, and Insert Index doesn't add a
     /// second index at the caret.
@@ -640,10 +821,10 @@ End.",
         assert!(!body_has_index(&s));
     }
 
-    /// An index Word wrote as a range field in the main text is rebuilt by Update Index; Insert
-    /// Index says so instead of adding a second one (#8034).
+    /// An index Word wrote as a range field in the main text takes Insert Index's settings and is
+    /// rebuilt, rather than a second index being added at the caret (#8034).
     #[test]
-    fn insert_index_leaves_a_range_field_index_in_the_main_text_to_update_index() {
+    fn insert_index_gives_a_range_field_index_in_the_main_text_its_settings() {
         let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot."));
         s.run("select.text", &json!({"text": "Kilns"})).unwrap();
         s.run("references.markEntry", &json!({})).unwrap();
@@ -654,10 +835,23 @@ End.",
         para.insert_object(0, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default())
             .unwrap();
         s.doc.insert_block(StoryRef::Body, &Path::top(at), wordcraft_doc::Block::Para(para)).unwrap();
-        let before = s.doc.body.len();
-        assert!(s.run("references.index", &json!({})).is_err());
-        assert_eq!(s.doc.body.len(), before, "no second index was added");
-        s.run("references.updateIndex", &json!({})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.index", &json!({"columns": 2})).unwrap();
+        let instrs: Vec<String> = s
+            .doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .flat_map(|p| p.objects.iter())
+            .filter_map(|o| match o {
+                InlineObject::Field { instr, .. } | InlineObject::FieldStart { instr, .. } if FieldCode::parse(instr).name == "INDEX" => {
+                    Some(instr.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(instrs.len(), 1, "one index, not a second beside it: {instrs:?}");
+        assert!(FieldCode::parse(&instrs[0]).arg('c').is_some(), "the index took the new columns setting: {instrs:?}");
         let text: String =
             s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.replace(wordcraft_doc::para::OBJ, "")).collect::<Vec<_>>().join(
                 "
