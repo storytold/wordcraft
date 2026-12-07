@@ -88,10 +88,15 @@ fn resolve_para(
     Ok(())
 }
 
-/// Collect header and footer part ids referenced by `sec`.
+/// Collect header and footer part ids referenced by `sec` and any pending `fmt_change.old`
+/// snapshots (matching `wordcraft_doc::edit`'s `section_hf_ids`).
 fn collect_section_hf_ids(sec: &wordcraft_doc::SectionProps, out: &mut std::collections::HashSet<u32>) {
-    for set in [&sec.headers, &sec.footers] {
-        out.extend([set.default, set.first, set.even].into_iter().flatten());
+    let mut cur = Some(sec);
+    while let Some(s) = cur {
+        for set in [&s.headers, &s.footers] {
+            out.extend([set.default, set.first, set.even].into_iter().flatten());
+        }
+        cur = s.fmt_change.as_deref().map(|ch| &ch.old);
     }
 }
 

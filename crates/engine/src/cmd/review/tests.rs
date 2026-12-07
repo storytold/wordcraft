@@ -2234,3 +2234,64 @@ fn accept_keeps_hf_parts_referenced_by_document_quick_parts() {
     assert_eq!(s.doc.last_section.headers, HeaderSet::default(), "surviving trailing body section stays headerless");
     assert_eq!(s.doc.last_section.footers, HeaderSet::default(), "surviving trailing body section stays footerless");
 }
+
+/// #8093 (review thread 4824264224): accepting a deleted sectioned paragraph before a table must
+/// keep header/footer parts still referenced by a surviving section's pending `fmt_change.old`
+/// snapshot, while still pruning parts with no surviving reference anywhere.
+#[test]
+fn accept_keeps_hf_parts_referenced_by_pending_section_revision() {
+    use std::sync::Arc;
+    use wordcraft_doc::{
+        Block, CharProps, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, StoryRef,
+        props::PropChange,
+        section::{HeaderSet, SectionProps},
+    };
+
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Format, "Bob", "2026-11-29T00:00:00Z"));
+
+    let hist_hdr = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("Historical header", CharProps::default())))]);
+    let hist_ftr = doc.add_part(PartKind::Footer, vec![Arc::new(Block::Para(Paragraph::with_text("Historical footer", CharProps::default())))]);
+    let orphan_hdr = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("Orphan header", CharProps::default())))]);
+
+    // Deleted section before the table references both the historical parts and an orphan header.
+    let mut dropped_sec = doc.last_section.clone();
+    dropped_sec.headers.default = Some(hist_hdr);
+    dropped_sec.headers.first = Some(orphan_hdr);
+    dropped_sec.footers.default = Some(hist_ftr);
+    let mut middle = Paragraph::new();
+    middle.mark.del = Some(0);
+    middle.section = Some(Box::new(dropped_sec));
+
+    // Surviving section has no current header/footer slots, but its pending `fmt_change.old`
+    // snapshot still references `hist_hdr` and `hist_ftr`.
+    let mut old_sec = SectionProps::default();
+    old_sec.headers.default = Some(hist_hdr);
+    old_sec.footers.default = Some(hist_ftr);
+    doc.last_section.fmt_change = PropChange::boxed(1, old_sec);
+
+    doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Para(middle)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1]), off: 0 });
+    s.run("review.accept", &json!({})).unwrap();
+
+    assert_eq!(block_shapes(&s.doc.body), ["P:Before", "T:2x2", "P:After"]);
+    assert_eq!(s.doc.sections().len(), 1);
+    assert_eq!(s.doc.last_section.headers, HeaderSet::default(), "surviving section keeps its current headerless slots");
+    assert_eq!(s.doc.last_section.footers, HeaderSet::default(), "surviving section keeps its current footerless slots");
+    assert_eq!(
+        s.doc.last_section.fmt_change.as_deref().and_then(|ch| ch.old.headers.default),
+        Some(hist_hdr),
+        "surviving section's pending fmt_change still references hist_hdr"
+    );
+    assert_eq!(s.doc.parts.get(&hist_hdr).map(|p| p.kind), Some(PartKind::Header), "hist_hdr referenced by fmt_change.old must stay live");
+    assert_eq!(s.doc.parts.get(&hist_ftr).map(|p| p.kind), Some(PartKind::Footer), "hist_ftr referenced by fmt_change.old must stay live");
+    assert!(!s.doc.parts.contains_key(&orphan_hdr), "unreferenced orphan_hdr must still be pruned");
+}
