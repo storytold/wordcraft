@@ -759,11 +759,16 @@ mod tests {
         let mut h = harness(app());
         h.state_mut().run("review.trackingOptions", json!({})).unwrap();
         h.run_steps(2);
+        use egui::accesskit::Role;
         use egui_kittest::kittest::Queryable as _;
-        let colours: Vec<_> = h.query_all_by_label("Color:").map(|node| node.rect().min.x).collect();
-        assert_eq!(colours.len(), 5, "every colour row draws its label");
+        assert_eq!(h.query_all_by_role_and_label(Role::Label, "Color:").count(), 5, "every colour row draws its label");
+        // The label describes the picker rather than naming it, so the split button still speaks its colour.
+        assert_eq!(h.query_all_by_role_and_label(Role::Button, "Color:").count(), 0, "no colour button is named just \"Color:\"");
+        assert!(h.query_all_by_role_and_label(Role::Button, "Color: Automatic").next().is_some(), "the Changed lines colour speaks its colour");
+        // The first "By author" picker is the Insertions colour row's.
+        let picker = h.query_all_by_role_and_label(Role::Button, "Color: By author").next().expect("the Insertions colour").rect().min.x;
         let mark = h.get_by_label("Insertions:").rect().min.x;
-        assert!((colours[0] - mark).abs() < 1.0, "the Insertions colour row starts at {}, its drop-down at {mark}", colours[0]);
+        assert!((picker - mark).abs() < 1.0, "the Insertions colour picker starts at {picker}, its drop-down at {mark}");
     }
 
     /// Gap #5: the Moves rows (Moved from / Moved to: mark and colour) start at green double

@@ -12,7 +12,9 @@ use craft::text::ui::ruler::{TabAlign as UiAlign, TabLeader as UiLeader, TabStop
 use craft::text::ui::tabs_dialog::{MAX_STOPS, TabStopsDialog, TabStopsResult};
 use craft::theme::Srgba;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, CollectionEvent, Entry, FieldLayout, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SideLabel};
+use craft::ui::contract::{
+    Bind, CollectionEvent, Entry, FieldLabelRole, FieldLayout, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SideLabel,
+};
 use craft::ui::dialog::DialogId;
 use craft::ui::display::Text;
 use craft::ui::form::Field;
@@ -56,8 +58,13 @@ pub(super) fn color_row(
     palette: &Palette,
     asks: &mut Vec<Asks>,
 ) {
-    // In a Field, as the drop-downs are, so the label shows and the picker lines up with them.
-    let more = Field::new(label.clone()).id_salt(key).show(ui, |ui, _| color_field(ui, label, value, empty, palette).more_colors).inner;
+    // In a Field, as the drop-downs are, so the label shows and the picker lines up with them. The label describes the
+    // split button rather than naming it, so the button keeps the colour it speaks ("Color: By author").
+    let more = Field::new(label.clone())
+        .side(SideLabel::new().role(FieldLabelRole::Describes))
+        .id_salt(key)
+        .show(ui, |ui, _| color_field(ui, label, value, empty, palette).more_colors)
+        .inner;
     if more == Some(true) {
         asks.push(Asks::Color { field: key, current: Rgb::parse(value), tab: ColorPickerTab::Standard });
     }
