@@ -9,7 +9,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Specific destination files where replacement already failed and deleting the sibling staged
+/// temporary file after an in-place commit was denied (`PermissionDenied`, e.g. a Create+Write
+/// without Delete share). Tracked per-destination (never per-folder) so subsequent in-place saves
+/// to that same file do not accumulate undeletable sibling copies, while other files in the same
+/// folder still attempt atomic replacement (#10034).
+static IN_PLACE_UNDELETABLE_DESTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Fallback strategy when atomic rename replacement is refused by a share or filesystem (#10034).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +48,17 @@ pub(super) fn write_checked(
     path: &Path,
     bytes: &[u8],
     policy: FallbackPolicy,
+    check: impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+) -> io::Result<fs::Metadata> {
+    write_checked_with_ops(path, bytes, policy, check, &mut RealOps)
+}
+
+fn write_checked_with_ops(
+    path: &Path,
+    bytes: &[u8],
+    policy: FallbackPolicy,
     mut check: impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    ops: &mut impl SaveOps,
 ) -> io::Result<fs::Metadata> {
     let permissions = match fs::metadata(path) {
         Ok(meta) if meta.is_file() => Some(meta.permissions()),
@@ -56,20 +74,30 @@ pub(super) fn write_checked(
         check(None)?;
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file is read-only"));
     }
+    if policy == FallbackPolicy::AllowInPlace && eligible_existing_regular_file(path) && is_undeletable_in_place_dest(path) {
+        return overwrite_in_place_from_bytes(path, bytes, &mut check, ops).map_err(explain);
+    }
     // A new document gets the usual mode (0666 less the umask); a replaced one keeps its own,
     // and its temporary file stays private until that mode is applied.
     let private = permissions.is_some();
-    let written = replace_with(path, private, policy, &mut check, |file| {
-        file.write_all(bytes)?;
-        if cfg!(unix)
-            && let Some(permissions) = permissions
-        {
-            keep_permissions(file.set_permissions(permissions))?;
-        }
-        // Synchronize the prepared file before replacing the destination. Directory durability
-        // and network-filesystem/power-loss guarantees are outside this operation's contract.
-        sync_file(file)
-    });
+    let written = replace_with_ops(
+        path,
+        private,
+        policy,
+        &mut check,
+        |file| {
+            file.write_all(bytes)?;
+            if cfg!(unix)
+                && let Some(permissions) = permissions
+            {
+                keep_permissions(file.set_permissions(permissions))?;
+            }
+            // Synchronize the prepared file before replacing the destination. Directory durability
+            // and network-filesystem/power-loss guarantees are outside this operation's contract.
+            sync_file(file)
+        },
+        ops,
+    );
     written.map_err(explain)
 }
 
@@ -132,12 +160,24 @@ fn not_supported(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::Unsupported || e.raw_os_error().is_some_and(|code| CODES.contains(&code))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn replace_with(
     path: &Path,
     private: bool,
     policy: FallbackPolicy,
     check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
     prepare: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<fs::Metadata> {
+    replace_with_ops(path, private, policy, check, prepare, &mut RealOps)
+}
+
+fn replace_with_ops(
+    path: &Path,
+    private: bool,
+    policy: FallbackPolicy,
+    check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    prepare: impl FnOnce(&mut File) -> io::Result<()>,
+    ops: &mut impl SaveOps,
 ) -> io::Result<fs::Metadata> {
     let mut temp = match Temporary::create(path, private) {
         Ok(temp) => temp,
@@ -151,9 +191,9 @@ fn replace_with(
         Err(e) => return Err(e),
     };
     if let Err(err) = prepare(temp.file()?).and_then(|()| check(None)) {
-        return Err(temp.discard_reporting(err, &RealOps));
+        return Err(temp.discard_reporting(err, ops));
     }
-    temp.commit_with_ops(path, policy, check, &mut RealOps)
+    temp.commit_with_ops(path, policy, check, ops)
 }
 
 /// No temporary file may be created beside `path` (`refused` says why). A file that doesn't exist
@@ -223,6 +263,34 @@ fn explain(e: io::Error) -> io::Error {
         );
     }
     e
+}
+
+fn dest_key(destination: &Path) -> PathBuf {
+    fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf())
+}
+
+fn is_undeletable_in_place_dest(destination: &Path) -> bool {
+    let key = dest_key(destination);
+    IN_PLACE_UNDELETABLE_DESTS.lock().is_ok_and(|paths| paths.iter().any(|p| p == &key))
+}
+
+fn record_undeletable_in_place_dest(destination: &Path) {
+    let key = dest_key(destination);
+    if let Ok(mut paths) = IN_PLACE_UNDELETABLE_DESTS.lock()
+        && !paths.contains(&key)
+    {
+        if paths.len() >= 64 {
+            paths.remove(0);
+        }
+        paths.push(key);
+    }
+}
+
+fn clear_undeletable_in_place_dest(destination: &Path) {
+    let key = dest_key(destination);
+    if let Ok(mut paths) = IN_PLACE_UNDELETABLE_DESTS.lock() {
+        paths.retain(|p| p != &key);
+    }
 }
 
 fn next_temp_path(destination: &Path, kind: &str) -> PathBuf {
@@ -423,21 +491,106 @@ fn copy_and_sync(src: &mut File, dst: &mut File) -> io::Result<()> {
     sync_file(dst)
 }
 
-fn streams_equal(a: &mut File, b: &mut File) -> io::Result<()> {
-    a.seek(io::SeekFrom::Start(0))?;
-    b.seek(io::SeekFrom::Start(0))?;
+enum WriteNewError {
+    /// Partial or failed I/O while writing the new bytes: safe to restore the pre-save backup.
+    Io(io::Error),
+    /// Post-write content validation detected concurrent modification by another writer:
+    /// do not restore over the external bytes; preserve destination, backup, and staged copy.
+    ConcurrentChange(io::Error),
+}
+
+impl WriteNewError {
+    #[cfg(windows)]
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Io(e) | Self::ConcurrentChange(e) => e,
+        }
+    }
+}
+
+fn streams_equal(a: &mut File, b: &mut File) -> Result<(), WriteNewError> {
+    a.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io)?;
+    b.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io)?;
     let mut buf_a = [0u8; 16 * 1024];
     let mut buf_b = [0u8; 16 * 1024];
     loop {
-        let na = read_full_or_eof(a, &mut buf_a)?;
-        let nb = read_full_or_eof(b, &mut buf_b)?;
+        let na = read_full_or_eof(a, &mut buf_a).map_err(WriteNewError::Io)?;
+        let nb = read_full_or_eof(b, &mut buf_b).map_err(WriteNewError::Io)?;
         if na != nb || buf_a[..na] != buf_b[..nb] {
-            return Err(io::Error::other("destination was modified concurrently during save"));
+            return Err(WriteNewError::ConcurrentChange(io::Error::other("destination was modified concurrently during save")));
         }
         if na == 0 {
             return Ok(());
         }
     }
+}
+
+fn file_equals_bytes(file: &mut File, expected: &[u8]) -> Result<(), WriteNewError> {
+    file.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io)?;
+    let mut buf = [0u8; 16 * 1024];
+    let mut offset = 0;
+    loop {
+        let n = read_full_or_eof(file, &mut buf).map_err(WriteNewError::Io)?;
+        if n == 0 {
+            if offset != expected.len() {
+                return Err(WriteNewError::ConcurrentChange(io::Error::other("destination was modified concurrently during save")));
+            }
+            return Ok(());
+        }
+        let end = offset.saturating_add(n);
+        if end > expected.len() || buf[..n] != expected[offset..end] {
+            return Err(WriteNewError::ConcurrentChange(io::Error::other("destination was modified concurrently during save")));
+        }
+        offset = end;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    h1: u64,
+    h2: u64,
+}
+
+fn fingerprint_open_file(file: &mut File) -> io::Result<FileFingerprint> {
+    let meta = file.metadata()?;
+    file.seek(io::SeekFrom::Start(0))?;
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x9e3779b97f4a7c15;
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = read_full_or_eof(file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        for &b in &buf[..n] {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_add(u64::from(b)).wrapping_mul(0x9e3779b97f4a7c15);
+            h2 ^= h2 >> 30;
+        }
+    }
+    Ok(FileFingerprint { len: total, modified: meta.modified().ok(), h1, h2 })
+}
+
+fn fingerprint_file(path: &Path) -> io::Result<FileFingerprint> {
+    let mut file = File::open(path)?;
+    fingerprint_open_file(&mut file)
+}
+
+fn verify_backup_unchanged(path: &Path, expected: FileFingerprint) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    #[cfg(unix)]
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(e)) if not_supported(&e) => {}
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
+    Ok(fingerprint_open_file(&mut file)? == expected)
 }
 
 fn read_full_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
@@ -453,10 +606,17 @@ fn read_full_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(total)
 }
 
-fn default_write_new(src_path: &Path, dst: &mut File) -> io::Result<()> {
-    let mut src = File::open(src_path)?;
-    copy_and_sync(&mut src, dst)?;
+fn default_write_new(src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+    let mut src = File::open(src_path).map_err(WriteNewError::Io)?;
+    copy_and_sync(&mut src, dst).map_err(WriteNewError::Io)?;
     streams_equal(&mut src, dst)
+}
+
+fn default_write_new_bytes(bytes: &[u8], dst: &mut File) -> Result<(), WriteNewError> {
+    dst.write_all(bytes).map_err(WriteNewError::Io)?;
+    dst.set_len(bytes.len() as u64).map_err(WriteNewError::Io)?;
+    sync_file(dst).map_err(WriteNewError::Io)?;
+    file_equals_bytes(dst, bytes)
 }
 
 struct PrivateBackup {
@@ -489,6 +649,17 @@ impl PrivateBackup {
         result
     }
 
+    fn persist_staged_bytes(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        let staged_path = self.dir.join("staged.bin");
+        let mut file = open_private_file_rw(&staged_path, true)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        sync_file(&file)?;
+        drop(file);
+        let _ = sync_dir(&self.dir);
+        Ok(staged_path)
+    }
+
     fn cleanup(self, ops: &impl SaveOps) -> io::Result<()> {
         if self.backup_path.exists() {
             ops.remove_file(&self.backup_path)?;
@@ -517,6 +688,7 @@ fn create_exclusive_backup_dir(base: &Path) -> io::Result<PathBuf> {
 #[derive(Debug)]
 enum RenameFailure {
     Check { err: io::Error, attempted_rename: bool },
+    DestinationVacant(io::Error),
     Rename(io::Error),
 }
 
@@ -526,8 +698,22 @@ trait SaveOps {
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     fn remove_dir(&self, path: &Path) -> io::Result<()>;
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn os_noreplace_rename(&self, from: &Path, to: &Path) -> Option<io::Result<()>> {
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        {
+            try_os_noreplace_rename(from, to)
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        {
+            let _ = (from, to);
+            None
+        }
+    }
     fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()>;
-    fn write_new(&mut self, src_path: &Path, dst: &mut File) -> io::Result<()>;
+    fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError>;
+    fn write_new_bytes(&mut self, bytes: &[u8], dst: &mut File) -> Result<(), WriteNewError> {
+        default_write_new_bytes(bytes, dst)
+    }
     fn verify_after_close(&self) -> bool;
     fn rename_retry_delays_ms(&self) -> &'static [u64] {
         if cfg!(windows) { &[15, 30, 60] } else { &[] }
@@ -572,7 +758,7 @@ impl SaveOps for RealOps {
         no_replace_move_with(from, to, self)
     }
 
-    fn write_new(&mut self, src_path: &Path, dst: &mut File) -> io::Result<()> {
+    fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
         default_write_new(src_path, dst)
     }
 
@@ -608,8 +794,7 @@ fn no_replace_move_with(from: &Path, to: &Path, ops: &impl SaveOps) -> io::Resul
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
         Err(link_err) => {
-            #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-            if let Some(res) = try_os_noreplace_rename(from, to) {
+            if let Some(res) = ops.os_noreplace_rename(from, to) {
                 return res;
             }
             Err(link_err)
@@ -636,12 +821,14 @@ fn try_os_noreplace_rename(from: &Path, to: &Path) -> Option<io::Result<()>> {
 fn try_rename(
     from: &Path,
     to: &Path,
+    stop_if_vacant: bool,
     check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
     ops: &impl SaveOps,
 ) -> Result<(), RenameFailure> {
     retry_rename_with(
         from,
         to,
+        stop_if_vacant,
         ops.rename_retry_delays_ms(),
         |e| ops.is_retryable_rename_error(e),
         |a, b| ops.rename(a, b),
@@ -672,9 +859,11 @@ fn retry_no_replace_move(from: &Path, to: &Path, ops: &impl SaveOps) -> io::Resu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn retry_rename_with(
     from: &Path,
     to: &Path,
+    stop_if_vacant: bool,
     delays_ms: &[u64],
     should_retry: impl Fn(&io::Error) -> bool,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
@@ -688,11 +877,37 @@ fn retry_rename_with(
         attempted_rename = true;
         match rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if should_retry(&e) => match delays.next() {
-                Some(ms) => sleep_ms(ms),
-                None => return Err(RenameFailure::Rename(e)),
-            },
-            Err(e) => return Err(RenameFailure::Rename(e)),
+            Err(e) => {
+                if stop_if_vacant && matches!(fs::symlink_metadata(to), Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound) {
+                    return Err(RenameFailure::DestinationVacant(e));
+                }
+                if should_retry(&e)
+                    && let Some(ms) = delays.next()
+                {
+                    sleep_ms(ms);
+                    continue;
+                }
+                return Err(RenameFailure::Rename(e));
+            }
+        }
+    }
+}
+
+fn probe_no_replace_move(dir: &Path, ops: &impl SaveOps) -> Result<(), Option<PathBuf>> {
+    let p1 = dir.join("probe-1");
+    let p2 = dir.join("probe-2");
+    if open_private_file_rw(&p1, true).is_err() {
+        return Err(if ops.remove_dir(dir).is_err() { Some(dir.to_path_buf()) } else { None });
+    }
+    match ops.restore_no_replace(&p1, &p2) {
+        Ok(()) => {
+            let cleanup_ok = ops.remove_file(&p2).is_ok() && (!p1.exists() || ops.remove_file(&p1).is_ok());
+            if cleanup_ok { Ok(()) } else { Err(if ops.remove_dir(dir).is_err() { Some(dir.to_path_buf()) } else { None }) }
+        }
+        Err(_) => {
+            let _ = ops.remove_file(&p1);
+            let _ = ops.remove_file(&p2);
+            Err(if ops.remove_dir(dir).is_err() { Some(dir.to_path_buf()) } else { None })
         }
     }
 }
@@ -793,9 +1008,10 @@ impl Temporary {
         drop(self.file.take());
         let meta = fs::metadata(&self.path)?;
         let replacing = fs::symlink_metadata(destination).is_ok();
-        let err = match try_rename(&self.path, destination, check, ops) {
+        let err = match try_rename(&self.path, destination, replacing, check, ops) {
             Ok(()) => {
                 self.committed = true;
+                clear_undeletable_in_place_dest(destination);
                 return Ok(meta);
             }
             Err(RenameFailure::Check { err: check_err, attempted_rename }) => {
@@ -811,16 +1027,38 @@ impl Temporary {
                 }
                 return Err(self.discard_reporting(check_err, ops));
             }
+            Err(RenameFailure::DestinationVacant(err)) => {
+                if let Err(check_err) = check(None) {
+                    // Conditional save (`ifUnchanged`) refused installing over the vacant
+                    // destination: retain the staged copy and include its path in the error.
+                    self.committed = true;
+                    return Err(io::Error::new(
+                        check_err.kind(),
+                        format!("{check_err}; the file is no longer in its folder, and a complete copy was kept at {}", self.path.display()),
+                    ));
+                }
+                return self.finish_missing_destination(destination, err, meta, ops);
+            }
             Err(RenameFailure::Rename(err)) => err,
         };
         if replacing && matches!(fs::symlink_metadata(destination), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            if let Err(check_err) = check(None) {
+                self.committed = true;
+                return Err(io::Error::new(
+                    check_err.kind(),
+                    format!("{check_err}; the file is no longer in its folder, and a complete copy was kept at {}", self.path.display()),
+                ));
+            }
             return self.finish_missing_destination(destination, err, meta, ops);
         }
         if policy == FallbackPolicy::AtomicOnly || !replacing || !should_fallback_replace(&err) || !eligible_existing_regular_file(destination) {
             return Err(self.discard_reporting(err, ops));
         }
         let leftover_dir = match self.try_backup_rename(destination, check, ops) {
-            BackupRename::Committed => return Ok(meta),
+            BackupRename::Committed => {
+                clear_undeletable_in_place_dest(destination);
+                return Ok(meta);
+            }
             BackupRename::Failed(e) => return Err(self.discard_reporting(e, ops)),
             BackupRename::DestinationUntouched { leftover_dir } => leftover_dir,
         };
@@ -873,16 +1111,44 @@ impl Temporary {
             Err(MoveAside::Untouched(leftover_dir)) => return BackupRename::DestinationUntouched { leftover_dir },
             Err(MoveAside::Failed(e)) => return BackupRename::Failed(e),
         };
-        if let Ok(bak_meta) = fs::symlink_metadata(holder.path())
-            && let Err(check_err) = check(Some(&bak_meta))
-        {
+        let bak_meta = match fs::symlink_metadata(holder.path()) {
+            Ok(meta) => meta,
+            Err(meta_err) => return BackupRename::Failed(self.rollback_backup_rename(holder, destination, meta_err, ops)),
+        };
+        if let Err(check_err) = check(Some(&bak_meta)) {
             return BackupRename::Failed(self.rollback_backup_rename(holder, destination, check_err, ops));
         }
+        let bak_fingerprint = match fingerprint_file(holder.path()) {
+            Ok(fp) => fp,
+            Err(fp_err) => return BackupRename::Failed(self.rollback_backup_rename(holder, destination, fp_err, ops)),
+        };
         match retry_no_replace_move(&self.path, destination, ops) {
             Ok(()) => {
                 self.committed = true;
-                if let Err(rm_err) = holder.cleanup(ops) {
-                    log::warn!("saved to {}, but removing the backup at {} failed ({rm_err})", destination.display(), holder.path().display());
+                match verify_backup_unchanged(holder.path(), bak_fingerprint) {
+                    Ok(true) => {
+                        if let Err(rm_err) = holder.cleanup(ops) {
+                            log::warn!(
+                                "saved to {}, but removing the backup at {} failed ({rm_err})",
+                                destination.display(),
+                                holder.path().display()
+                            );
+                        }
+                    }
+                    Ok(false) => {
+                        log::warn!(
+                            "saved to {}, but the previous file at {} changed concurrently, so it was kept",
+                            destination.display(),
+                            holder.path().display()
+                        );
+                    }
+                    Err(verify_err) => {
+                        log::warn!(
+                            "saved to {}, but verifying the backup at {} failed ({verify_err}), so it was kept",
+                            destination.display(),
+                            holder.path().display()
+                        );
+                    }
                 }
                 BackupRename::Committed
             }
@@ -905,14 +1171,19 @@ impl Temporary {
         }) else {
             return Err(MoveAside::Untouched(None));
         };
+        // Verify that non-replacing move + cleanup work on this share before moving `destination`
+        // aside, so shares refusing hard links (e.g. Windows SMB/FAT) never leave `destination` empty.
+        if let Err(leftover) = probe_no_replace_move(&dir, ops) {
+            return Err(MoveAside::Untouched(leftover));
+        }
         let file = dir.join("backup.orig");
-        match try_rename(destination, &file, check, ops) {
+        match try_rename(destination, &file, false, check, ops) {
             Ok(()) => Ok(BackupHolder { dir, file }),
             Err(RenameFailure::Check { err: check_err, .. }) => {
                 let _ = ops.remove_dir(&dir);
                 Err(MoveAside::Failed(check_err))
             }
-            Err(RenameFailure::Rename(_)) => {
+            Err(RenameFailure::Rename(_)) | Err(RenameFailure::DestinationVacant(_)) => {
                 if ops.remove_dir(&dir).is_err() {
                     return Err(MoveAside::Untouched(Some(dir)));
                 }
@@ -961,10 +1232,27 @@ impl Temporary {
                 return Err(self.discard_reporting(err, ops));
             }
         };
-        if let Err(write_err) = dst.seek(io::SeekFrom::Start(0)).and_then(|_| ops.write_new(&self.path, &mut dst)) {
-            return Err(self.restore_after_in_place_failure(dst, backup, destination, original_modified, write_err, ops));
+        match dst.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io).and_then(|_| ops.write_new(&self.path, &mut dst)) {
+            Ok(()) => {}
+            Err(WriteNewError::Io(write_err)) => {
+                return Err(self.restore_after_in_place_failure(dst, backup, destination, original_modified, write_err, ops));
+            }
+            Err(WriteNewError::ConcurrentChange(conflict_err)) => {
+                drop(dst);
+                self.committed = true;
+                let kept_backup = backup.preserve_for_recovery();
+                return Err(io::Error::new(
+                    conflict_err.kind(),
+                    format!(
+                        "{conflict_err}; {} was left as written, the previous copy was kept at {}, and the new copy is at {}",
+                        destination.display(),
+                        kept_backup.display(),
+                        self.path.display()
+                    ),
+                ));
+            }
         }
-        let meta = match capture_protected_stamp(dst, destination, &self.path, ops.verify_after_close()) {
+        let meta = match capture_protected_stamp(dst, destination, ExpectedContent::File(&self.path), ops.verify_after_close()) {
             Ok(meta) => meta,
             Err(stamp_err) => {
                 // Do not restore over a destination that may now belong to another writer, and
@@ -981,6 +1269,9 @@ impl Temporary {
             log::warn!("saved to {}, but removing private backup failed ({b})", destination.display());
         }
         if let Err(t) = self.cleanup_temp(ops) {
+            if t.kind() == io::ErrorKind::PermissionDenied {
+                record_undeletable_in_place_dest(destination);
+            }
             log::warn!("saved to {}, but removing temporary copy at {} failed ({t})", destination.display(), self.path.display());
         }
         Ok(meta)
@@ -995,16 +1286,7 @@ impl Temporary {
         write_err: io::Error,
         ops: &impl SaveOps,
     ) -> io::Error {
-        let restore = dst.seek(io::SeekFrom::Start(0)).and_then(|_| {
-            let mut bak = File::open(&backup.backup_path)?;
-            copy_and_sync(&mut bak, &mut dst)?;
-            if let Some(modified) = original_modified
-                && let Err(e) = dst.set_modified(modified)
-            {
-                log::warn!("restored {}, but preserving its modification time failed ({e})", destination.display());
-            }
-            Ok(())
-        });
+        let restore = restore_destination_from_backup(&mut dst, &backup, destination, original_modified);
         drop(dst);
         match restore {
             Ok(()) => {
@@ -1023,6 +1305,109 @@ impl Temporary {
     }
 }
 
+fn restore_destination_from_backup(
+    dst: &mut File,
+    backup: &PrivateBackup,
+    destination: &Path,
+    original_modified: Option<std::time::SystemTime>,
+) -> io::Result<()> {
+    dst.seek(io::SeekFrom::Start(0))?;
+    let mut bak = File::open(&backup.backup_path)?;
+    copy_and_sync(&mut bak, dst)?;
+    if let Some(modified) = original_modified
+        && let Err(e) = dst.set_modified(modified)
+    {
+        log::warn!("restored {}, but preserving its modification time failed ({e})", destination.display());
+    }
+    Ok(())
+}
+
+/// Direct backed-up in-place save used on subsequent saves to a specific destination whose share
+/// already refused replacement and denied deleting the sibling staged copy, avoiding accumulating
+/// additional undeletable sibling files on the share (#10034).
+fn overwrite_in_place_from_bytes(
+    destination: &Path,
+    bytes: &[u8],
+    check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
+    ops: &mut impl SaveOps,
+) -> io::Result<fs::Metadata> {
+    let (mut dst, original_meta) = open_protected_destination(destination, check)?;
+    let original_modified = original_meta.modified().ok();
+    let backup = PrivateBackup::create_from(&mut dst)?;
+    match dst.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io).and_then(|_| ops.write_new_bytes(bytes, &mut dst)) {
+        Ok(()) => {}
+        Err(WriteNewError::Io(write_err)) => {
+            let restore = restore_destination_from_backup(&mut dst, &backup, destination, original_modified);
+            drop(dst);
+            return match restore {
+                Ok(()) => Err(match backup.cleanup(ops) {
+                    Ok(()) => write_err,
+                    Err(bak_err) => attach_cleanup_error(write_err, &format!("removing private backup also failed ({bak_err})")),
+                }),
+                Err(restore_err) => {
+                    let staged = backup.persist_staged_bytes(bytes);
+                    let kept_backup = backup.preserve_for_recovery();
+                    Err(match staged {
+                        Ok(staged_path) => both_copies_left_error(write_err, restore_err, &kept_backup, &staged_path),
+                        Err(stage_err) => io::Error::new(
+                            write_err.kind(),
+                            format!(
+                                "{write_err}; restoring the previous file from {} also failed ({restore_err}); saving the new copy also failed ({stage_err})",
+                                kept_backup.display()
+                            ),
+                        ),
+                    })
+                }
+            };
+        }
+        Err(WriteNewError::ConcurrentChange(conflict_err)) => {
+            drop(dst);
+            let staged = backup.persist_staged_bytes(bytes);
+            let kept_backup = backup.preserve_for_recovery();
+            return Err(match staged {
+                Ok(staged_path) => io::Error::new(
+                    conflict_err.kind(),
+                    format!(
+                        "{conflict_err}; {} was left as written, the previous copy was kept at {}, and the new copy is at {}",
+                        destination.display(),
+                        kept_backup.display(),
+                        staged_path.display()
+                    ),
+                ),
+                Err(stage_err) => io::Error::new(
+                    conflict_err.kind(),
+                    format!(
+                        "{conflict_err}; {} was left as written, the previous copy was kept at {}, and saving the new copy failed ({stage_err})",
+                        destination.display(),
+                        kept_backup.display()
+                    ),
+                ),
+            });
+        }
+    }
+    let meta = match capture_protected_stamp(dst, destination, ExpectedContent::Bytes(bytes), ops.verify_after_close()) {
+        Ok(meta) => meta,
+        Err(stamp_err) => {
+            let staged = backup.persist_staged_bytes(bytes);
+            let kept_backup = backup.preserve_for_recovery();
+            return Err(match staged {
+                Ok(staged_path) => io::Error::new(
+                    stamp_err.kind(),
+                    format!("{stamp_err}; the previous copy was kept at {} and the new copy is at {}", kept_backup.display(), staged_path.display()),
+                ),
+                Err(stage_err) => io::Error::new(
+                    stamp_err.kind(),
+                    format!("{stamp_err}; the previous copy was kept at {}, and saving the new copy failed ({stage_err})", kept_backup.display()),
+                ),
+            });
+        }
+    };
+    if let Err(b) = backup.cleanup(ops) {
+        log::warn!("saved to {}, but removing private backup failed ({b})", destination.display());
+    }
+    Ok(meta)
+}
+
 enum MoveAside {
     Untouched(Option<PathBuf>),
     Failed(io::Error),
@@ -1035,10 +1420,16 @@ fn attach_leftover_dir(err: io::Error, leftover_dir: Option<&Path>) -> io::Error
     }
 }
 
-fn capture_protected_stamp(dst: File, destination: &Path, src_path: &Path, verify_after_close: bool) -> io::Result<fs::Metadata> {
+#[cfg_attr(not(windows), allow(dead_code))]
+enum ExpectedContent<'a> {
+    File(&'a Path),
+    Bytes(&'a [u8]),
+}
+
+fn capture_protected_stamp(dst: File, destination: &Path, expected: ExpectedContent<'_>, verify_after_close: bool) -> io::Result<fs::Metadata> {
     #[cfg(not(windows))]
     {
-        let _ = (src_path, verify_after_close);
+        let _ = (expected, verify_after_close);
         let meta = dst.metadata()?;
         let path_meta = fs::symlink_metadata(destination)?;
         if !same_unix_file(&meta, &path_meta) {
@@ -1059,8 +1450,15 @@ fn capture_protected_stamp(dst: File, destination: &Path, src_path: &Path, verif
         // Re-exclude external writers while verifying content and reading the settled metadata.
         let _write_lock = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(destination)?;
         if verify_after_close {
-            let mut src = File::open(src_path)?;
-            streams_equal(&mut src, &mut guard)?;
+            match expected {
+                ExpectedContent::File(src_path) => {
+                    let mut src = File::open(src_path)?;
+                    streams_equal(&mut src, &mut guard).map_err(WriteNewError::into_io)?;
+                }
+                ExpectedContent::Bytes(bytes) => {
+                    file_equals_bytes(&mut guard, bytes).map_err(WriteNewError::into_io)?;
+                }
+            }
         }
         guard.metadata()
     }
@@ -1104,7 +1502,7 @@ mod tests {
         temp: Temporary,
         destination: &Path,
         rename: impl Fn(&Path, &Path) -> io::Result<()>,
-        write_new: impl FnOnce(&Path, &mut File) -> io::Result<()>,
+        write_new: impl FnOnce(&Path, &mut File) -> Result<(), WriteNewError>,
     ) -> io::Result<fs::Metadata> {
         commit_for_test_checked(temp, destination, FallbackPolicy::AllowInPlace, &mut |_| Ok(()), rename, write_new)
     }
@@ -1115,7 +1513,7 @@ mod tests {
         policy: FallbackPolicy,
         check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
         rename: impl Fn(&Path, &Path) -> io::Result<()>,
-        write_new: impl FnOnce(&Path, &mut File) -> io::Result<()>,
+        write_new: impl FnOnce(&Path, &mut File) -> Result<(), WriteNewError>,
     ) -> io::Result<fs::Metadata> {
         struct ClosureOps<R, W> {
             rename: R,
@@ -1124,7 +1522,7 @@ mod tests {
         impl<R, W> SaveOps for ClosureOps<R, W>
         where
             R: Fn(&Path, &Path) -> io::Result<()>,
-            W: FnOnce(&Path, &mut File) -> io::Result<()>,
+            W: FnOnce(&Path, &mut File) -> Result<(), WriteNewError>,
         {
             fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
                 (self.rename)(from, to)
@@ -1147,7 +1545,7 @@ mod tests {
                 }
                 (self.rename)(from, to)
             }
-            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> io::Result<()> {
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
                 match self.write_new.take() {
                     Some(w) => w(src_path, dst),
                     None => RealOps.write_new(src_path, dst),
@@ -1432,7 +1830,7 @@ mod tests {
         temp
     }
 
-    fn test_write_new(src_path: &Path, dst: &mut File) -> io::Result<()> {
+    fn test_write_new(src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
         default_write_new(src_path, dst)
     }
 
@@ -1450,11 +1848,13 @@ mod tests {
         let d = Scratch::new();
         let from = d.0.join("a.tmp");
         let to = d.target();
+        fs::write(&to, b"existing").unwrap();
         let attempts = Cell::new(0);
         let mut slept = Vec::new();
         retry_rename_with(
             &from,
             &to,
+            true,
             &[15, 30, 60],
             |e| e.kind() == io::ErrorKind::PermissionDenied,
             |_, _| {
@@ -1474,6 +1874,7 @@ mod tests {
         let Err(RenameFailure::Rename(err)) = retry_rename_with(
             &from,
             &to,
+            true,
             &[15, 30, 60],
             |e| e.kind() == io::ErrorKind::PermissionDenied,
             |_, _| {
@@ -1550,7 +1951,7 @@ mod tests {
             prepared(&path, b"New bytes."),
             &path,
             |from, to| {
-                if from == path { fs::rename(from, to) } else { Err(io::Error::from(io::ErrorKind::PermissionDenied)) }
+                if to == path { Err(io::Error::from(io::ErrorKind::PermissionDenied)) } else { fs::rename(from, to) }
             },
             test_write_new,
         )
@@ -1598,8 +1999,8 @@ mod tests {
             &path,
             |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             |_, dst| {
-                dst.write_all(b"CORRUPT")?;
-                Err(io::Error::other("injected network drop"))
+                dst.write_all(b"CORRUPT").map_err(WriteNewError::Io)?;
+                Err(WriteNewError::Io(io::Error::other("injected network drop")))
             },
         )
         .unwrap_err();
@@ -1808,7 +2209,7 @@ mod tests {
             fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
                 RealOps.restore_no_replace(from, to)
             }
-            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> io::Result<()> {
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
                 RealOps.write_new(src_path, dst)
             }
             fn verify_after_close(&self) -> bool {
@@ -1856,7 +2257,7 @@ mod tests {
                 fs::write(&self.destination, b"New occupant after vanish.")?;
                 RealOps.restore_no_replace(from, to)
             }
-            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> io::Result<()> {
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
                 RealOps.write_new(src_path, dst)
             }
             fn verify_after_close(&self) -> bool {
@@ -1883,11 +2284,13 @@ mod tests {
         let d = Scratch::new();
         let from = d.0.join("a.tmp");
         let to = d.target();
+        fs::write(&to, b"existing").unwrap();
         let checks = Cell::new(0);
         let renames = Cell::new(0);
         let Err(RenameFailure::Check { err, attempted_rename }) = retry_rename_with(
             &from,
             &to,
+            true,
             &[15, 30],
             |e| e.kind() == io::ErrorKind::PermissionDenied,
             |_, _| {
@@ -1957,7 +2360,7 @@ mod tests {
             fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
                 RealOps.restore_no_replace(from, to)
             }
-            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> io::Result<()> {
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
                 RealOps.write_new(src_path, dst)
             }
             fn verify_after_close(&self) -> bool {
@@ -2032,7 +2435,7 @@ mod tests {
             fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
                 RealOps.restore_no_replace(from, to)
             }
-            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> io::Result<()> {
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
                 RealOps.write_new(src_path, dst)
             }
             fn verify_after_close(&self) -> bool {
@@ -2105,7 +2508,7 @@ mod tests {
             fn restore_no_replace(&self, _: &Path, _: &Path) -> io::Result<()> {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             }
-            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> io::Result<()> {
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
                 default_write_new(src_path, dst)
             }
             fn verify_after_close(&self) -> bool {
@@ -2150,7 +2553,7 @@ mod tests {
             fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
                 RealOps.restore_no_replace(from, to)
             }
-            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> io::Result<()> {
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
                 RealOps.write_new(src_path, dst)
             }
             fn verify_after_close(&self) -> bool {
@@ -2184,8 +2587,8 @@ mod tests {
                 // Another program atomically replaces `destination` with a different inode while
                 // `dst` still holds the old inode open.
                 let replacement = d.0.join("concurrent.tmp");
-                fs::write(&replacement, b"Concurrent replacement.")?;
-                fs::rename(&replacement, &path)?;
+                fs::write(&replacement, b"Concurrent replacement.").map_err(WriteNewError::Io)?;
+                fs::rename(&replacement, &path).map_err(WriteNewError::Io)?;
                 Ok(())
             },
         )
@@ -2217,8 +2620,8 @@ mod tests {
             &path,
             |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             |_, dst| {
-                dst.write_all(b"CORRUPT")?;
-                Err(io::Error::other("injected network drop"))
+                dst.write_all(b"CORRUPT").map_err(WriteNewError::Io)?;
+                Err(WriteNewError::Io(io::Error::other("injected network drop")))
             },
         )
         .unwrap_err();
@@ -2229,28 +2632,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn in_place_save_detects_equal_length_concurrent_tampering_and_restores_original() {
+    fn in_place_save_detects_equal_length_concurrent_tampering_and_preserves_all_copies() {
         let d = Scratch::new();
         let path = d.target();
         fs::write(&path, b"Original 16 byte").unwrap();
+        let temp = prepared(&path, b"Updated 16 bytes");
+        let temp_path = temp.path.clone();
         let err = commit_for_test(
-            prepared(&path, b"Updated 16 bytes"),
+            temp,
             &path,
             |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             |src_path, dst| {
                 default_write_new(src_path, dst)?;
                 // Simulate an external non-locking writer overwriting the same length mid-save.
-                let mut ext = OpenOptions::new().write(true).open(&path)?;
-                ext.seek(io::SeekFrom::Start(0))?;
-                ext.write_all(b"Mixed!! 16 bytes")?;
-                ext.flush()?;
-                let mut src = File::open(src_path)?;
+                let mut ext = OpenOptions::new().write(true).open(&path).map_err(WriteNewError::Io)?;
+                ext.seek(io::SeekFrom::Start(0)).map_err(WriteNewError::Io)?;
+                ext.write_all(b"Mixed!! 16 bytes").map_err(WriteNewError::Io)?;
+                ext.flush().map_err(WriteNewError::Io)?;
+                let mut src = File::open(src_path).map_err(WriteNewError::Io)?;
                 streams_equal(&mut src, dst)
             },
         )
         .unwrap_err();
-        assert!(err.to_string().contains("modified concurrently"), "{err}");
-        assert_eq!(fs::read(&path).unwrap(), b"Original 16 byte");
+        let msg = err.to_string();
+        assert!(msg.contains("modified concurrently"), "{msg}");
+        assert!(msg.contains(&temp_path.display().to_string()), "{msg}");
+        // Must NOT overwrite the external writer's bytes with the pre-save backup.
+        assert_eq!(fs::read(&path).unwrap(), b"Mixed!! 16 bytes");
+        assert_eq!(fs::read(&temp_path).unwrap(), b"Updated 16 bytes");
+        let backup_prefix = "the previous copy was kept at ";
+        let start = msg.find(backup_prefix).expect("error must name backup path") + backup_prefix.len();
+        let end = msg[start..].find(", and the new copy is at ").unwrap() + start;
+        let backup_path = PathBuf::from(&msg[start..end]);
+        assert_eq!(fs::read(&backup_path).unwrap(), b"Original 16 byte");
+        let _ = fs::remove_dir_all(backup_path.parent().unwrap());
     }
 
     #[cfg(windows)]
@@ -2299,7 +2714,7 @@ mod tests {
             fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
                 no_replace_move_with(from, to, self)
             }
-            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> io::Result<()> {
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
                 RealOps.write_new(src_path, dst)
             }
             fn verify_after_close(&self) -> bool {
@@ -2321,5 +2736,313 @@ mod tests {
         let err = no_replace_move_with(&src2, &dst, &RealOps).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&dst).unwrap(), b"Installed bytes.");
+    }
+
+    #[test]
+    fn ordinary_save_stops_replacing_when_failed_retry_vacates_destination() {
+        use std::sync::atomic::AtomicUsize;
+        struct VanishingOrdinaryOps {
+            destination: PathBuf,
+            rename_calls: AtomicUsize,
+        }
+        impl SaveOps for VanishingOrdinaryOps {
+            fn rename(&self, _from: &Path, to: &Path) -> io::Result<()> {
+                self.rename_calls.fetch_add(1, Ordering::SeqCst);
+                let _ = fs::remove_file(to);
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                // Another writer creates a file before the non-replacing install runs.
+                fs::write(&self.destination, b"Concurrent file.")?;
+                RealOps.restore_no_replace(from, to)
+            }
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+                RealOps.write_new(src_path, dst)
+            }
+            fn verify_after_close(&self) -> bool {
+                false
+            }
+            fn rename_retry_delays_ms(&self) -> &'static [u64] {
+                &[0, 0]
+            }
+            fn is_retryable_rename_error(&self, e: &io::Error) -> bool {
+                e.kind() == io::ErrorKind::PermissionDenied
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original.").unwrap();
+        let temp = prepared(&path, b"Our save.");
+        let temp_path = temp.path.clone();
+        let mut ops = VanishingOrdinaryOps { destination: path.clone(), rename_calls: AtomicUsize::new(0) };
+        let err = temp.commit_with_ops(&path, FallbackPolicy::AllowInPlace, &mut |_| Ok(()), &mut ops).unwrap_err();
+        assert_eq!(ops.rename_calls.load(Ordering::SeqCst), 1, "must stop replacing immediately once destination becomes vacant");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"Concurrent file.");
+        assert_eq!(fs::read(&temp_path).unwrap(), b"Our save.");
+    }
+
+    #[test]
+    fn backup_rename_rolls_back_when_backup_metadata_is_missing() {
+        struct MissingBackupMetaOps {
+            destination: PathBuf,
+        }
+        impl SaveOps for MissingBackupMetaOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && to.exists() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                if from == self.destination {
+                    // Simulate a move-aside whose backup file disappears before metadata validation.
+                    fs::rename(from, to)?;
+                    fs::remove_file(to)?;
+                    return Ok(());
+                }
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+                RealOps.write_new(src_path, dst)
+            }
+            fn verify_after_close(&self) -> bool {
+                false
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original.").unwrap();
+        let temp = prepared(&path, b"Staged.");
+        let temp_path = temp.path.clone();
+        let mut ops = MissingBackupMetaOps { destination: path.clone() };
+        let err = temp.commit_with_ops(&path, FallbackPolicy::AllowInPlace, &mut |_| Ok(()), &mut ops).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!path.exists(), "must not install staged file when backup metadata cannot be read");
+        assert_eq!(fs::read(&temp_path).unwrap(), b"Staged.");
+    }
+
+    #[test]
+    fn backup_rename_declines_without_moving_destination_when_hard_link_refused() {
+        use std::sync::atomic::AtomicBool;
+        // Exercises the real `no_replace_move_with` path with hard links refused and no OS
+        // noreplace rename fallback (matching Windows SMB/FAT shares).
+        struct HardLinkRefusedOps {
+            destination: PathBuf,
+            moved_dest: AtomicBool,
+        }
+        impl SaveOps for HardLinkRefusedOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && to.exists() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                if from == self.destination {
+                    self.moved_dest.store(true, Ordering::SeqCst);
+                }
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn os_noreplace_rename(&self, _from: &Path, _to: &Path) -> Option<io::Result<()>> {
+                None
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                no_replace_move_with(from, to, self)
+            }
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+                RealOps.write_new(src_path, dst)
+            }
+            fn verify_after_close(&self) -> bool {
+                false
+            }
+        }
+
+        // 1. ReplaceOnly: declines backup-rename without ever moving destination aside.
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original intact.").unwrap();
+        let mut ops = HardLinkRefusedOps { destination: path.clone(), moved_dest: AtomicBool::new(false) };
+        let err = prepared(&path, b"New.").commit_with_ops(&path, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), &mut ops).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!ops.moved_dest.load(Ordering::SeqCst), "must not move destination aside when no-replace install cannot complete");
+        assert_eq!(fs::read(&path).unwrap(), b"Original intact.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+
+        // 2. AllowInPlace: skips backup-rename cleanly without stranding destination, then saves in place.
+        let mut ops2 = HardLinkRefusedOps { destination: path.clone(), moved_dest: AtomicBool::new(false) };
+        let meta = prepared(&path, b"Saved in place.").commit_with_ops(&path, FallbackPolicy::AllowInPlace, &mut |_| Ok(()), &mut ops2).unwrap();
+        assert!(!ops2.moved_dest.load(Ordering::SeqCst));
+        assert_eq!(meta.len(), b"Saved in place.".len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), b"Saved in place.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_rename_retains_moved_original_if_written_concurrently_before_cleanup() {
+        struct ConcurrentHandleWriteOps {
+            destination: PathBuf,
+            open_handle: Mutex<Option<File>>,
+        }
+        impl SaveOps for ConcurrentHandleWriteOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && to.exists() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)?;
+                // Right after install, an earlier writable handle modifies the moved original inode
+                // before `holder.cleanup` runs.
+                if to == self.destination
+                    && let Some(mut handle) = self.open_handle.lock().unwrap().take()
+                {
+                    handle.seek(io::SeekFrom::Start(0))?;
+                    handle.write_all(b"External edit on old inode.")?;
+                    handle.flush()?;
+                }
+                Ok(())
+            }
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+                RealOps.write_new(src_path, dst)
+            }
+            fn verify_after_close(&self) -> bool {
+                false
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original 27 bytes content..").unwrap();
+        let handle = OpenOptions::new().write(true).open(&path).unwrap();
+        let mut ops = ConcurrentHandleWriteOps { destination: path.clone(), open_handle: Mutex::new(Some(handle)) };
+        let meta = prepared(&path, b"New document.").commit_with_ops(&path, FallbackPolicy::ReplaceOnly, &mut |_| Ok(()), &mut ops).unwrap();
+        assert_eq!(meta.len(), b"New document.".len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), b"New document.");
+        // The moved original in backup-dir-.../backup.orig must be retained with the external edit.
+        let backup_dir = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).expect("backup dir should be retained");
+        assert_eq!(fs::read(backup_dir.join("backup.orig")).unwrap(), b"External edit on old inode.");
+    }
+
+    #[test]
+    fn repeated_in_place_saves_on_no_delete_share_do_not_accumulate_staged_copies() {
+        struct PerFileNoDeleteOps {
+            no_delete_dest: PathBuf,
+        }
+        impl SaveOps for PerFileNoDeleteOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.no_delete_dest {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, _path: &Path) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                if path.parent() == self.no_delete_dest.parent()
+                    && path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".wordcraft-save-"))
+                {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+                RealOps.write_new(src_path, dst)
+            }
+            fn verify_after_close(&self) -> bool {
+                false
+            }
+        }
+
+        let d = Scratch::new();
+        let doc_a = d.0.join("doc_a.docx");
+        let doc_b = d.0.join("doc_b.docx");
+        let alias_b = d.0.join("alias_b.docx");
+        fs::write(&doc_a, b"Original A.").unwrap();
+        fs::write(&doc_b, b"Original B.").unwrap();
+        fs::hard_link(&doc_b, &alias_b).unwrap();
+
+        let mut ops = PerFileNoDeleteOps { no_delete_dest: doc_a.clone() };
+        // 1st save to doc_a: tries replacement, falls back to in-place, leaves 1 undeletable temp.
+        let m1 = write_checked_with_ops(&doc_a, b"Saved A 1.", FallbackPolicy::AllowInPlace, |_| Ok(()), &mut ops).unwrap();
+        assert_eq!(m1.len(), b"Saved A 1.".len() as u64);
+        assert_eq!(fs::read(&doc_a).unwrap(), b"Saved A 1.");
+        let count_after_first = fs::read_dir(&d.0).unwrap().count();
+        assert_eq!(count_after_first, 4, "doc_a + doc_b + alias_b + 1 leftover temp from first save");
+
+        // 2nd and 3rd saves to doc_a: succeed and create ZERO additional sibling temp files.
+        let m2 = write_checked_with_ops(&doc_a, b"Saved A 2 longer.", FallbackPolicy::AllowInPlace, |_| Ok(()), &mut ops).unwrap();
+        assert_eq!(m2.len(), b"Saved A 2 longer.".len() as u64);
+        assert_eq!(fs::read(&doc_a).unwrap(), b"Saved A 2 longer.");
+        let m3 = write_checked_with_ops(&doc_a, b"A3.", FallbackPolicy::AllowInPlace, |_| Ok(()), &mut ops).unwrap();
+        assert_eq!(m3.len(), b"A3.".len() as u64);
+        assert_eq!(fs::read(&doc_a).unwrap(), b"A3.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), count_after_first, "later saves must not add more undeletable staged copies");
+
+        // Sibling file doc_b in the SAME folder still uses atomic replacement (hard-link alias preserved).
+        write_checked_with_ops(&doc_b, b"Replaced B.", FallbackPolicy::AllowInPlace, |_| Ok(()), &mut ops).unwrap();
+        assert_eq!(fs::read(&doc_b).unwrap(), b"Replaced B.");
+        assert_eq!(fs::read(&alias_b).unwrap(), b"Original B.", "cleanup failure on doc_a must not skip replacement for doc_b");
+
+        clear_undeletable_in_place_dest(&doc_a);
     }
 }

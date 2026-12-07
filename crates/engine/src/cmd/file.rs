@@ -477,7 +477,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
     let saves_document =
         own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str());
-    let allow_in_place = !as_copy && !encrypted && saves_document;
+    let allow_in_place = !as_copy && !encrypted && saves_document && ext != "pdf";
     let written = match &exact {
         Some(text) => crate::io::save_text_path_checked_for_document(&path, text, unchanged, allow_in_place),
         None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
