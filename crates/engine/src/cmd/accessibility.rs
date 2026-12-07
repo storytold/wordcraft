@@ -430,7 +430,14 @@ mod tests {
     fn hidden_text_box_anchors_do_not_expose_nested_stories() {
         let mut s = Session::new(Document::from_text("Body"));
         let parent = add_text_box(&mut s, StoryRef::Body);
-        let nested = StoryRef::Part(add_text_box(&mut s, StoryRef::Part(parent)));
+        // Nested text boxes can arrive in imported documents; the insertion command disallows making one.
+        let nested_id = s.doc.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Nested text", Default::default()))]);
+        let mut nested_box = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.last().unwrap().clone();
+        let wordcraft_doc::para::InlineObject::Shape { story, .. } = &mut nested_box else { panic!("text box shape") };
+        *story = Some(nested_id);
+        let at = s.doc.end_of(StoryRef::Part(parent));
+        s.doc.insert_object(&at, nested_box, &CharProps::default()).unwrap();
+        let nested = StoryRef::Part(nested_id);
         add_drawing(&mut s, nested);
         let owner = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects.last_mut().unwrap();
         owner.float_mut().unwrap().hidden = true;
