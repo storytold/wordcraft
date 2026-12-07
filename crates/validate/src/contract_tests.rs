@@ -837,8 +837,9 @@ fn check_authority_pub_surface(prod: &[TokenTree]) -> Result<(), String> {
         return Err(format!("sole `Withheld(...)` constructor must reside directly in `CheckCtx::issue_withheld`, found {in_issue_withheld} there"));
     }
 
-    let forbidden_pub_types = ["SealedEntry", "RecordMeta", "RawDirectory", "RawDirectoryView", "UnconditionalArchiveFatalProof"];
-    let forbidden_pub_fns = ["part_bytes", "part_decoded", "part_decode_error", "complete_records_sorted", "raw_directory_view", "set_incomplete"];
+    let forbidden_pub_types = ["RawZip", "SealedEntry", "RecordMeta", "RawDirectory", "RawDirectoryView", "UnconditionalArchiveFatalProof"];
+    let forbidden_pub_fns =
+        ["open", "seal", "part_bytes", "part_decoded", "part_decode_error", "complete_records_sorted", "raw_directory_view", "set_incomplete"];
     audit_authority_visibility(prod, &forbidden_pub_types, &forbidden_pub_fns)?;
 
     let sealed_body = find_struct_body(prod, "SealedPackage").ok_or_else(|| "SealedPackage definition not found".to_string())?;

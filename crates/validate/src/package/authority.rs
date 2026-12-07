@@ -25,14 +25,14 @@ use crate::scan::ParseGuard;
 use crate::{Acc, Evidence, Limits, NS_W, Severity};
 
 /// Raw ZIP archive wrapper consumed by value at seal time.
-pub(crate) struct RawZip<'a> {
+struct RawZip<'a> {
     bytes: &'a [u8],
     archive: zip::ZipArchive<Cursor<&'a [u8]>>,
 }
 
 impl<'a> RawZip<'a> {
     /// Open raw archive bytes into a [`RawZip`] for immediate consumption by [`SealedPackage::seal`].
-    pub(crate) fn open(bytes: &'a [u8]) -> Option<Self> {
+    fn open(bytes: &'a [u8]) -> Option<Self> {
         let archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
         Some(Self { bytes, archive })
     }
@@ -349,7 +349,7 @@ impl SealedPackage {
     }
 
     /// Consume a [`RawZip`] by value and build a [`SealedPackage`] in legacy lookup mode.
-    pub(crate) fn seal(mut raw: RawZip<'_>, acc: &mut Acc) -> Option<Self> {
+    fn seal(mut raw: RawZip<'_>, acc: &mut Acc) -> Option<Self> {
         observation_contract! {
             rules: "-";
             collections: "field.bytes*2,field.entries*3";
