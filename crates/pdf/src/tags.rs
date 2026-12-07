@@ -145,12 +145,16 @@ fn into_tag_group(doc: &Document, node: StructNode) -> TagGroup {
         StructNode::Leaf(g) => g,
         StructNode::Table(t) => {
             let doc_table = doc.table(t.story, &t.path);
+            // Only the unbroken run of header rows at the top of the table are headers, as layout
+            // counts them (`take_while(|r| r.props.header)`); a row marked as a header further down
+            // is a body row, so its cells get TD and not TH.
+            let header_rows = doc_table.map(|dt| dt.rows.iter().take_while(|r| r.props.header).count()).unwrap_or(0);
             let row_nodes = t
                 .rows
                 .into_iter()
                 .map(|r| {
                     let doc_row = doc_table.and_then(|dt| dt.rows.get(r.index));
-                    let is_header = doc_row.is_some_and(|dr| dr.props.header);
+                    let is_header = r.index < header_rows;
                     let cell_nodes = r
                         .cells
                         .into_iter()
