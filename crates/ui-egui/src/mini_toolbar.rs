@@ -165,6 +165,11 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
     };
     let opacity = fade(app, anchor, bar, pointer);
     if opacity == 0.0 {
+        // A preview the faded bar showed is drawn on the page until another frame lays it out again.
+        app.canvas.list_preview = None;
+        if app.canvas.command_previewed.is_some() {
+            ui.ctx().request_repaint();
+        }
         return;
     }
     // The bar centres over the selection's start rather than drifting to the centre of long selections (#7447);
