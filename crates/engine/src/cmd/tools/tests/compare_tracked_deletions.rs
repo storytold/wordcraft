@@ -1537,17 +1537,8 @@ fn compare_compacts_many_alternating_deleted_runs_and_note_separators() {
     assert!(sep_out.mark.del.is_none());
 }
 
-/// Asserts that every revision index referenced anywhere in `doc` — body, all parts (text boxes,
-/// notes, headers, footers, comments), nested tables to full depth, inline objects (`Ruby`,
-/// `ControlStart`, and nested `Group` children), table/row/cell content-control run properties,
-/// chained `fmt_change.old` snapshots, note separators, last section, and styles — resolves within
-/// `doc.revisions`.
-fn assert_all_revision_indices_valid(doc: &Document) {
-    let limit = doc.revisions.len();
-    let check = |ctx: &str, rev: u32| {
-        assert!((rev as usize) < limit, "dangling revision index {rev} (revisions.len() == {limit}) at {ctx}");
-    };
-    let check_char = |ctx: &str, mut c: &CharProps| loop {
+fn check_char_revs(ctx: &str, mut c: &CharProps, check: &impl Fn(&str, u32)) {
+    loop {
         if let Some(id) = c.ins {
             check(&format!("{ctx}.ins"), id);
         }
@@ -1557,14 +1548,80 @@ fn assert_all_revision_indices_valid(doc: &Document) {
         let Some(ch) = c.fmt_change.as_deref() else { break };
         check(&format!("{ctx}.fmt_change"), ch.rev);
         c = &ch.old;
-    };
-    let check_para_props = |ctx: &str, mut p: &wordcraft_doc::ParaProps| loop {
+    }
+}
+
+fn check_para_props_revs(ctx: &str, mut p: &wordcraft_doc::ParaProps, check: &impl Fn(&str, u32)) {
+    loop {
         if let Some(ch) = p.num_change.as_deref() {
             check(&format!("{ctx}.num_change"), ch.rev);
         }
         let Some(ch) = p.fmt_change.as_deref() else { break };
         check(&format!("{ctx}.fmt_change"), ch.rev);
         p = &ch.old;
+    }
+}
+
+fn check_style_sheet_revs(styles: &wordcraft_doc::styles::StyleSheet, check: &impl Fn(&str, u32)) {
+    check_char_revs("styles.default_chr", &styles.default_chr, check);
+    check_para_props_revs("styles.default_para", &styles.default_para, check);
+    for st in &styles.styles {
+        check_para_props_revs(&format!("style({}).para", st.id), &st.para, check);
+        check_char_revs(&format!("style({}).chr", st.id), &st.chr, check);
+        if let Some(ch) = st.para_change.as_deref() {
+            check(&format!("style({}).para_change", st.id), ch.rev);
+            check_para_props_revs(&format!("style({}).para_change.old", st.id), &ch.old, check);
+        }
+        if let Some(ch) = st.chr_change.as_deref() {
+            check(&format!("style({}).chr_change", st.id), ch.rev);
+            check_char_revs(&format!("style({}).chr_change.old", st.id), &ch.old, check);
+        }
+        if let Some(tbl) = &st.table {
+            for (name, c) in [
+                ("header_chr", &tbl.header_chr),
+                ("band_chr", &tbl.band_chr),
+                ("first_col_chr", &tbl.first_col_chr),
+                ("total_chr", &tbl.total_chr),
+                ("last_col_chr", &tbl.last_col_chr),
+                ("col_band_chr", &tbl.col_band_chr),
+            ] {
+                check_char_revs(&format!("style({}).table.{name}", st.id), c, check);
+            }
+            for (part, pf) in &tbl.regions {
+                check_char_revs(&format!("style({}).table.regions[{part:?}].chr", st.id), &pf.chr, check);
+            }
+        }
+    }
+}
+
+fn check_numbering_revs(numbering: &wordcraft_doc::numbering::Numbering, check: &impl Fn(&str, u32)) {
+    for (ai, abs) in numbering.abstracts.iter().enumerate() {
+        for (li, lvl) in abs.levels.iter().enumerate() {
+            check_char_revs(&format!("numbering.abstracts[{ai}].levels[{li}].chr"), &lvl.chr, check);
+        }
+    }
+    for (ni, num) in numbering.nums.iter().enumerate() {
+        for (li, (_, lvl)) in num.level_overrides.iter().enumerate() {
+            check_char_revs(&format!("numbering.nums[{ni}].level_overrides[{li}].chr"), &lvl.chr, check);
+        }
+    }
+}
+
+/// Asserts that every revision index referenced anywhere in `doc` — body, all parts (text boxes,
+/// notes, headers, footers, comments), nested tables to full depth, inline objects (`Ruby`,
+/// `ControlStart`, and nested `Group` children), table/row/cell content-control run properties,
+/// chained `fmt_change.old` snapshots, note separators, glossary building blocks, last section,
+/// style sheet (`default_chr`, `default_para`, style `para`/`chr`/`para_change`/`chr_change` and
+/// table-style region `CharProps`), and numbering level `CharProps` — resolves within
+/// `doc.revisions`.
+///
+/// Validates index bounds only (`rev < doc.revisions.len()`); it cannot verify that a valid
+/// in-bounds index attributes the revision to a particular expected author (tests verify author
+/// attribution directly on surviving revision entries).
+fn assert_all_revision_indices_valid(doc: &Document) {
+    let limit = doc.revisions.len();
+    let check = |ctx: &str, rev: u32| {
+        assert!((rev as usize) < limit, "dangling revision index {rev} (revisions.len() == {limit}) at {ctx}");
     };
     let check_section = |ctx: &str, mut s: &wordcraft_doc::SectionProps| {
         while let Some(ch) = s.fmt_change.as_deref() {
@@ -1595,7 +1652,7 @@ fn assert_all_revision_indices_valid(doc: &Document) {
     let check_controls = |ctx: &str, wrap: &wordcraft_doc::ControlWrap| {
         for (ci, ctrl) in wrap.open.iter().enumerate() {
             if let Some(rp) = &ctrl.run_props {
-                check_char(&format!("{ctx}.controls[{ci}].run_props"), rp);
+                check_char_revs(&format!("{ctx}.controls[{ci}].run_props"), rp, &check);
             }
         }
     };
@@ -1603,10 +1660,10 @@ fn assert_all_revision_indices_valid(doc: &Document) {
         let mut stack = vec![root];
         while let Some(obj) = stack.pop() {
             match obj {
-                InlineObject::Ruby { props, .. } => check_char(&format!("{ctx}.ruby"), props),
+                InlineObject::Ruby { props, .. } => check_char_revs(&format!("{ctx}.ruby"), props, &check),
                 InlineObject::ControlStart { control } => {
                     if let Some(rp) = &control.run_props {
-                        check_char(&format!("{ctx}.control.run_props"), rp);
+                        check_char_revs(&format!("{ctx}.control.run_props"), rp, &check);
                     }
                 }
                 InlineObject::Group { children, .. } => {
@@ -1624,10 +1681,10 @@ fn assert_all_revision_indices_valid(doc: &Document) {
             match blk {
                 Block::Para(p) => {
                     for (ri, r) in p.runs.iter().enumerate() {
-                        check_char(&format!("{label} run[{ri}]"), &r.props);
+                        check_char_revs(&format!("{label} run[{ri}]"), &r.props, &check);
                     }
-                    check_char(&format!("{label} mark"), &p.mark);
-                    check_para_props(&format!("{label} props"), &p.props);
+                    check_char_revs(&format!("{label} mark"), &p.mark, &check);
+                    check_para_props_revs(&format!("{label} props"), &p.props, &check);
                     if let Some(sec) = p.section.as_deref() {
                         check_section(&format!("{label} section"), sec);
                     }
@@ -1661,17 +1718,12 @@ fn assert_all_revision_indices_valid(doc: &Document) {
             check_blocks(name, blocks);
         }
     }
-    check_section("last_section", &doc.last_section);
-    for st in &doc.styles.styles {
-        if let Some(ch) = st.para_change.as_deref() {
-            check(&format!("style({}).para_change", st.id), ch.rev);
-            check_para_props(&format!("style({}).para_change.old", st.id), &ch.old);
-        }
-        if let Some(ch) = st.chr_change.as_deref() {
-            check(&format!("style({}).chr_change", st.id), ch.rev);
-            check_char(&format!("style({}).chr_change.old", st.id), &ch.old);
-        }
+    for bb in &doc.glossary {
+        check_blocks(&format!("glossary({})", bb.name), &bb.blocks);
     }
+    check_section("last_section", &doc.last_section);
+    check_style_sheet_revs(&doc.styles, &check);
+    check_numbering_revs(&doc.numbering, &check);
 }
 
 /// Builds a paragraph containing `discard` deleted by Author D, followed by bold `keep` inserted
