@@ -2596,6 +2596,83 @@ fn accept_all_keeps_caret_in_table_cell_after_removing_deleted_para() {
     assert_eq!(s_rej.sel, crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 1 }));
 }
 
+/// #8093 (#8152): when Accept All or Reject All removes two adjacent tracked empty paragraphs
+/// before a table, an endpoint in the removed paragraph adjacent to the table must move into the
+/// table's first cell and shift with the table through the earlier removal instead of staying at
+/// a stale block index and landing past the table in Tail.
+#[test]
+fn bulk_resolve_two_adjacent_empty_paras_before_table_keeps_endpoint_before_tail() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
+
+    let build_doc = |del: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(if del { RevisionKind::Delete } else { RevisionKind::Insert }, "Alice", "2026-11-29T00:00:00Z"));
+        let make_empty = || {
+            let mut p = Paragraph::new();
+            if del {
+                p.mark.del = Some(0);
+            } else {
+                p.mark.ins = Some(0);
+            }
+            p
+        };
+        doc.body = vec![
+            Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+            Arc::new(Block::Para(make_empty())),
+            Arc::new(Block::Para(make_empty())),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+        ];
+        doc
+    };
+
+    for (del, cmd) in [(true, "review.acceptAll"), (false, "review.rejectAll")] {
+        // Range from P2 [2]@0 into Table cell [3, 0, 0, 0]@1: anchor must not end up past Table in Tail [2]@0.
+        let mut s_range = Session::new(build_doc(del));
+        s_range.sel = crate::Selection {
+            anchor: Pos { story: StoryRef::Body, path: Path(vec![2]), off: 0 },
+            focus: Pos { story: StoryRef::Body, path: Path(vec![3, 0, 0, 0]), off: 1 },
+        };
+        s_range.run(cmd, &json!({})).unwrap();
+        assert_eq!(block_shapes(&s_range.doc.body), ["P:Before", "T:2x2", "P:Tail"], "{cmd}");
+        assert_eq!(
+            s_range.sel,
+            crate::Selection {
+                anchor: Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 },
+                focus: Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 1 },
+            },
+            "{cmd}: range anchor from P2 must land at start of first table cell, before focus"
+        );
+
+        // Caret in P2 [2]@0 must also move into the table's first cell [1, 0, 0, 0]@0, not Tail [2]@0.
+        let mut s_caret = Session::new(build_doc(del));
+        s_caret.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2]), off: 0 });
+        s_caret.run(cmd, &json!({})).unwrap();
+        assert_eq!(
+            s_caret.sel,
+            crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 }),
+            "{cmd}: caret in P2 must land at start of first table cell"
+        );
+
+        // Range from P1 [1]@0 into Table cell [3, 0, 0, 0]@1 stays ordered inside the shifted table.
+        let mut s_p1 = Session::new(build_doc(del));
+        s_p1.sel = crate::Selection {
+            anchor: Pos { story: StoryRef::Body, path: Path(vec![1]), off: 0 },
+            focus: Pos { story: StoryRef::Body, path: Path(vec![3, 0, 0, 0]), off: 1 },
+        };
+        s_p1.run(cmd, &json!({})).unwrap();
+        assert_eq!(
+            s_p1.sel,
+            crate::Selection {
+                anchor: Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 },
+                focus: Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 1 },
+            },
+            "{cmd}: range anchor from P1 must land at start of first table cell"
+        );
+    }
+}
+
 /// Collect every revision reference `(location, idx, expected_kind)` surviving anywhere in `doc`
 /// and assert that each resolves to an existing entry in `doc.revisions` of the expected kind.
 fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {

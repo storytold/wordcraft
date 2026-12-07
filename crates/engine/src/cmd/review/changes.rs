@@ -400,6 +400,15 @@ fn resolved_offset(s: &Session, end: &Pos, accept: bool) -> usize {
     end.off - removed
 }
 
+/// When removing an empty paragraph before a table moved that table into `path`, return the path
+/// of the table's first paragraph so selection endpoints move into the table and shift with it.
+fn first_para_in_table(doc: &wordcraft_doc::Document, story: StoryRef, path: &wordcraft_doc::Path) -> Option<wordcraft_doc::Path> {
+    if !matches!(doc.block(story, path), Some(wordcraft_doc::Block::Table(_))) {
+        return None;
+    }
+    doc.para_paths(story).into_iter().find(|p| p.0.starts_with(&path.0))
+}
+
 /// The next paragraph has moved into `path` (empty removal) or been appended to its surviving
 /// prefix (join). Later siblings, including a table containing an endpoint, shift one block back.
 fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, prefix_len: usize, offsets: &mut [usize; 2]) {
@@ -421,7 +430,12 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
             }
             end.path = dest;
         } else if &end.path == path {
-            *offset = (*offset).min(prefix_len);
+            if let Some(first) = first_para_in_table(&s.doc, story, path) {
+                end.path = first;
+                *offset = 0;
+            } else {
+                *offset = (*offset).min(prefix_len);
+            }
         } else {
             continue;
         }
@@ -1173,9 +1187,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // subsequent paragraph joins remap the anchor with the table instead of leaving it at a stale
     // block index.
     let mut after = a;
-    if matches!(s.doc.block(after.story, &after.path), Some(wordcraft_doc::Block::Table(_)))
-        && let Some(first) = s.doc.para_paths(after.story).into_iter().find(|p| p.0.starts_with(&after.path.0))
-    {
+    if let Some(first) = first_para_in_table(&s.doc, after.story, &after.path) {
         after = Pos { story: after.story, path: first, off: 0 };
     }
     crate::cmd::moves::resolve(s, &moves, accept, Some(&mut after))?;
