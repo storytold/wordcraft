@@ -174,6 +174,7 @@ mod tests {
                     collect_rects(s, out);
                 }
             }
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| collect_rects(&c.shape, out)),
             _ => {}
         }
     }

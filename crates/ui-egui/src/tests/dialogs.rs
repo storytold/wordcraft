@@ -471,18 +471,40 @@ fn find_replace_and_go_to_keys_like_word() {
     assert_eq!(h.state().session.find.results.len(), 2);
 }
 
+/// Inline-jobs Navigation pane harness: deterministic page picture renders without background-thread races.
+fn nav_pane_inline_harness() -> egui_kittest::Harness<'static, WordApp> {
+    let jobs = Arc::new(craft::host::InlineJobs);
+    crate::test_harness::builder_with({
+        let jobs = jobs.clone();
+        move || crate::test_harness::install_spec().jobs(jobs)
+    })
+    .with_size(egui::vec2(800.0, 500.0))
+    .with_max_steps(8)
+    .build_eframe(move |_| {
+        let host = Host::builder(crate::APP).files(Arc::new(ScriptedFiles::new())).jobs(jobs.clone()).build();
+        WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(Arc::new(host))
+    })
+}
+
 /// #8945: clicking a Navigation pane tab shows that view (the tab strip's selection event, not its overflow pick).
 #[test]
 fn nav_pane_tabs_switch_on_click() {
     // A page view that comes to rest draws once more at its exact size, so a switch settles in a few more frames.
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).with_max_steps(8).build_eframe(|_| app());
+    let mut h = nav_pane_inline_harness();
     h.state_mut().session.view.nav_pane = true;
     for _ in 0..2 {
         h.step();
     }
     for (label, key) in [("Pages", "pages"), ("Results", "results"), ("Headings", "headings")] {
         h.get_by_role_and_label(egui::accesskit::Role::Tab, label).click();
-        h.run();
+        // Wait for the tab switch without `h.run()`, since page texture loads can keep requesting repaints (#9658).
+        for _ in 0..8 {
+            h.step();
+            if h.state().ui.nav_tab == key {
+                break;
+            }
+        }
+        h.run_steps(4);
         assert_eq!(h.state().ui.nav_tab, key);
     }
 }
@@ -490,7 +512,9 @@ fn nav_pane_tabs_switch_on_click() {
 /// #9229: switching Navigation pane tabs keeps the active search highlights in the document.
 #[test]
 fn nav_pane_switching_tabs_keeps_search_highlights() {
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app());
+    // A page view that comes to rest draws once more at its exact size, and inline jobs keep page picture
+    // renders deterministic instead of racing the harness's settle loop on a background thread.
+    let mut h = nav_pane_inline_harness();
     h.state_mut().run("document.setText", json!({"text": "Kilns fire clay. Kilns cool."})).unwrap();
     h.state_mut().session.view.nav_pane = true;
     for _ in 0..2 {
@@ -512,8 +536,113 @@ fn nav_pane_switching_tabs_keeps_search_highlights() {
 
     for (label, key) in [("Headings", "headings"), ("Pages", "pages"), ("Results", "results")] {
         h.get_by_role_and_label(egui::accesskit::Role::Tab, label).click();
-        h.run();
+        // Wait for the tab and its marks; page textures can still be requesting repaints.
+        for _ in 0..8 {
+            h.step();
+            if h.state().ui.nav_tab == key && found_count(&mut h) == 2 {
+                break;
+            }
+        }
+        // Step a few more frames so deferred commands or panel redraws cannot drop highlights unnoticed (#9657).
+        h.run_steps(4);
         assert_eq!(h.state().ui.nav_tab, key);
         assert_eq!(found_count(&mut h), 2, "tab `{label}` must keep both search highlights");
+    }
+}
+
+#[test]
+fn find_next_from_dialog_does_not_paint_nav_pane_highlights_when_pane_query_differs() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. Kilns cool.")), Services::default());
+    app.session.view.nav_pane = true;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    for _ in 0..2 {
+        h.step();
+    }
+    let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+        let lay = h.state_mut().session.layout();
+        crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+    };
+
+    // Navigation pane search box is empty: edit.findNext must not paint all matches.
+    h.state_mut().run("edit.findNext", json!({"text": "Kilns"})).unwrap();
+    h.step();
+    assert_eq!(found_count(&mut h), 0, "empty nav pane search box must not highlight Find Next matches");
+
+    // Navigation pane holds a different query ("cool"): edit.findNext for "Kilns" must not paint "Kilns" matches.
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.event(egui::Event::Text("cool".into()));
+    h.step();
+    h.step();
+    assert_eq!(found_count(&mut h), 1, "nav pane search highlights its own query");
+    assert!(h.query_by_label("1 results").is_some(), "Results tab shows the matching count");
+    h.state_mut().run("edit.findNext", json!({"text": "Kilns"})).unwrap();
+    h.step();
+    assert_eq!(found_count(&mut h), 0, "Find Next with a different query must not paint nav pane highlights");
+    assert!(h.query_by_label("0 results").is_some(), "Results tab must not list matches from a different query");
+}
+
+#[test]
+fn advanced_find_with_same_text_but_different_scope_or_options_does_not_repaint_nav_pane_highlights() {
+    let cases = [
+        ("in: selection", true, json!({"text": "Kilns", "in": "selection"})),
+        ("matchCase", false, json!({"text": "Kilns", "matchCase": true})),
+        ("wholeWord", false, json!({"text": "Kilns", "wholeWord": true})),
+    ];
+    for (label, select_first, params) in cases {
+        let mut app =
+            WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. kilns cool. Kilnstones warm.")), Services::default());
+        app.session.view.nav_pane = true;
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+        h.run_steps(2);
+        let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+            let lay = h.state_mut().session.layout();
+            crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+        };
+
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+        h.step();
+        h.event(egui::Event::Text("Kilns".into()));
+        h.run_steps(2);
+        assert_eq!(found_count(&mut h), 3, "{label}: nav pane search highlights all three matches");
+        assert!(h.query_by_label("3 results").is_some(), "{label}: Results tab lists all three matches");
+
+        if select_first {
+            let start = wordcraft_doc::Pos::body(0, 0);
+            let end = wordcraft_doc::Pos::body(0, 10);
+            h.state_mut().run("select.range", json!({"anchor": start, "focus": end})).unwrap();
+        }
+        h.state_mut().run("edit.advancedFind", params).unwrap();
+        h.run_steps(2);
+        assert_eq!(h.state().session.find.query, "Kilns", "{label}: dialog searched the same text");
+        assert!(!h.state().session.find.results.is_empty(), "{label}: dialog produced its own filtered results");
+        assert_eq!(found_count(&mut h), 0, "{label}: dialog results must not replace nav pane highlights");
+        assert!(h.query_by_label("0 results").is_some(), "{label}: Results tab must not show dialog-filtered results");
+    }
+}
+
+#[test]
+fn find_next_after_nav_pane_search_keeps_nav_pane_highlights() {
+    for command in ["edit.findNext", "edit.findPrevious"] {
+        let mut app =
+            WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. kilns cool. Kilnstones warm.")), Services::default());
+        app.session.view.nav_pane = true;
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+        h.run_steps(2);
+        let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+            let lay = h.state_mut().session.layout();
+            crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+        };
+
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+        h.step();
+        h.event(egui::Event::Text("Kilns".into()));
+        h.run_steps(2);
+        assert_eq!(found_count(&mut h), 3, "{command}: nav pane search highlights all three matches");
+
+        h.state_mut().run(command, json!({})).unwrap();
+        h.run_steps(2);
+        assert_eq!(found_count(&mut h), 3, "{command}: stepping through the pane's hits keeps the highlights");
+        assert!(h.query_by_label("3 results").is_some(), "{command}: Results tab still lists the matches");
     }
 }

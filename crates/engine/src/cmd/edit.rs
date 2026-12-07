@@ -212,8 +212,10 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
         None => s.doc.copy_range(&a, &b),
     };
     let text = f.clipboard_text();
-    let r = copy_result(s, &f, &text)?;
-    s.clip_history.push(&f, &text);
+    let r = copy_result(s, f, text)?;
+    if let Some(f) = &s.clipboard {
+        s.clip_history.push(f, &s.clipboard_text);
+    }
     Ok(r)
 }
 
@@ -223,7 +225,7 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 ///
 /// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
 /// is refused, and the clipboard keeps what it held.
-pub(crate) fn copy_result(s: &mut Session, f: &Fragment, text: &str) -> CmdResult {
+pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResult {
     let mut d = f.to_document();
     d.styles = s.doc.styles.clone();
     if d.media.is_empty() {
@@ -246,8 +248,8 @@ pub(crate) fn copy_result(s: &mut Session, f: &Fragment, text: &str) -> CmdResul
     }
     // The copy is on the clipboard now: its text, its fragment and its HTML and RTF flavours,
     // all at once.
-    s.clipboard_text = text.to_string();
-    s.clipboard = Some(f.clone());
+    s.clipboard_text = text;
+    s.clipboard = Some(f);
     s.clipboard_html = html;
     s.clipboard_rtf = rtf;
     Ok(r)
@@ -734,7 +736,7 @@ fn find(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(json!({"count": s.find.results.len()}));
     }
     let story = s.sel.focus.story;
-    s.find.results = search(s, story)?;
+    s.find.set_results(search(s, story)?);
     // Select the first match after the caret.
     let caret = s.sel.focus.clone();
     let idx = s.find.results.iter().position(|(a, _)| *a >= caret).unwrap_or(0);
@@ -773,13 +775,13 @@ fn advanced_find(s: &mut Session, v: &Value) -> CmdResult {
     let n = found.len();
     let matches: Vec<Value> = found.iter().take(200).map(|(a, b)| json!({"start": pos_json(a), "end": pos_json(b)})).collect();
     s.find.current = 0;
-    s.find.results = found;
+    s.find.set_results(found);
     Ok(json!({"count": n, "matches": matches, "highlight": s.find.highlight}))
 }
 
 fn step(s: &mut Session, dir: i64) -> CmdResult {
     let story = s.sel.focus.story;
-    s.find.results = search(s, story)?;
+    s.find.set_results(search(s, story)?);
     let n = s.find.results.len();
     if n == 0 {
         return Err(CmdError::Failed("no matches".into()));

@@ -1439,6 +1439,45 @@ fn the_caret_follows_the_input_method_cursor_in_the_composition() {
     assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("にほん"));
 }
 
+/// #1169: Space and Enter type on the focused canvas without requesting an explicit IME
+/// composition interrupt (`should_interrupt_composition`, e.g. via `ime_interrupt_now`). On X11
+/// an IME interrupt recreates the XIM context and fcitx drops later keys; re-requesting focus on
+/// the already-focused canvas does not change the IME owner and is not what this test guards.
+#[test]
+fn space_and_enter_on_the_canvas_do_not_interrupt_ime() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.run("document.setText", json!({"text": "The"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..8 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&h.ctx.clone()), "the canvas takes focus when the window opens");
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let ime_interrupted = |h: &H| h.output().platform_output.ime.as_ref().map(|ime| ime.should_interrupt_composition);
+
+    // Space and Enter edit the document without interrupting IME.
+    let paras_before = h.state().session.doc.body.len();
+    h.event(key(egui::Key::Space));
+    h.event(egui::Event::Text(" ".into()));
+    h.app_frame();
+    assert_eq!(ime_interrupted(&h), Some(false), "space must not recreate the XIM context");
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.contains("The") && text.contains(' '), "the space is still inserted: {text:?}");
+    assert!(h.state().canvas.focused(&h.ctx.clone()), "the canvas keeps the keyboard");
+    h.event(key(egui::Key::Enter));
+    h.app_frame();
+    assert_eq!(ime_interrupted(&h), Some(false), "enter must not recreate the XIM context");
+    assert!(h.state().session.doc.body.len() > paras_before, "enter inserts a paragraph break");
+    assert!(h.state().canvas.focused(&h.ctx.clone()), "enter leaves the canvas focused");
+}
+
 /// A harness of `app` for the composition tests, past the frames the canvas needs to take focus.
 fn composing_harness(app: WordApp) -> H {
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
@@ -2442,7 +2481,7 @@ fn a_page_picture_never_outgrows_the_largest_texture() {
         for y in [0.0, 0.3, 0.49, 0.6] {
             let scale = (MAX_TEXTURE as f32 + over) / longest;
             a.canvas.settled_pages = vec![(0, Rect::from_min_size(egui::pos2(10.0, y), egui::vec2(w * scale, h * scale)))];
-            let pages = WordPages::new(&mut a, &layout, false, None, Some(scale));
+            let pages = WordPages::new(&mut a, &layout, false, None, Some(scale), None);
             let plan = pages.plan(0, &ThumbRequest::for_cell(longest * scale, 1.0)).unwrap();
             let side = plan.pixels.map_or((longest * plan.scale).ceil() as u32, |(w, h)| w.max(h));
             assert!(side <= MAX_TEXTURE, "{over} at {y}: {side}");
@@ -2495,7 +2534,7 @@ fn page_pictures_fill_the_place_the_view_last_rested_at() {
     let view_scale = 96.0 / 72.0 * 1.1;
     let request = ThumbRequest::for_cell(pw.max(ph) * view_scale, 2.0);
     // Before the view has rested anywhere: one scale, a whole pixel up each way.
-    let fresh = WordPages::new(&mut a, &layout, false, None, Some(view_scale));
+    let fresh = WordPages::new(&mut a, &layout, false, None, Some(view_scale), None);
     let plan = fresh.plan(0, &request).unwrap();
     assert_eq!((plan.pixels, plan.scale), (None, view_scale * 2.0));
     let fresh_revision = fresh.revision(&0, &request);
@@ -2503,7 +2542,7 @@ fn page_pictures_fill_the_place_the_view_last_rested_at() {
     // At rest, a third of a pixel into a pixel: the picture is its place's size, and another picture than before.
     let place = Rect::from_min_size(pos2(321.4615, 178.0), vec2(pw * view_scale, ph * view_scale));
     a.canvas.settled_pages = vec![(0, place)];
-    let rested = WordPages::new(&mut a, &layout, false, None, Some(view_scale));
+    let rested = WordPages::new(&mut a, &layout, false, None, Some(view_scale), None);
     let plan = rested.plan(0, &request).unwrap();
     let (w, h) = plan.pixels.expect("a place to fill");
     assert_eq!(w as f32, (place.max.x * 2.0).round() - (place.min.x * 2.0).round());
@@ -2512,10 +2551,10 @@ fn page_pictures_fill_the_place_the_view_last_rested_at() {
     assert!(rested.plan(1, &request).is_none_or(|plan| plan.pixels.is_none()), "a page with no place");
     a.canvas.page_keys = rested.into_keys();
     // A place from another zoom is not this zoom's; Read Mode's columns use none.
-    let zoomed = WordPages::new(&mut a, &layout, false, None, Some(view_scale * 1.3));
+    let zoomed = WordPages::new(&mut a, &layout, false, None, Some(view_scale * 1.3), None);
     assert_eq!(zoomed.plan(0, &ThumbRequest::for_cell(pw.max(ph) * view_scale * 1.3, 2.0)).unwrap().pixels, None);
     a.canvas.page_keys = zoomed.into_keys();
-    let reading = WordPages::new(&mut a, &layout, false, None, None);
+    let reading = WordPages::new(&mut a, &layout, false, None, None, None);
     assert_eq!(reading.plan(0, &request).unwrap().pixels, None);
     a.canvas.page_keys = reading.into_keys();
 }
@@ -2530,7 +2569,7 @@ fn page_pictures_take_subpixel_text_only_at_the_screens_own_scale() {
     let longest = layout.pages[0].w.max(layout.pages[0].h);
     let view_scale = 96.0 / 72.0 * 1.1;
     let request = |ppp: f32| ThumbRequest::for_cell(longest * view_scale, ppp);
-    let pages = |a: &mut WordApp, scale: Option<f32>| WordPages::new(a, &layout, false, None, scale);
+    let pages = |a: &mut WordApp, scale: Option<f32>| WordPages::new(a, &layout, false, None, scale, None);
     // Greyscale until chosen (tests never ask the system), at the screen's own scale.
     let grey = pages(&mut a, Some(view_scale));
     let plan = grey.plan(0, &request(2.0)).unwrap();
@@ -3154,26 +3193,110 @@ fn the_caret_blinks_only_while_the_window_is_active() {
     assert!(next_frame(&h) <= blink, "active again, the caret blinks again");
 }
 
+/// #8451: when the caret does not animate (software drawing under System, or the caret animation
+/// option off), a blink change schedules only the 530 ms blink timer, never 16 ms fade frames.
+#[test]
+fn non_animating_caret_does_not_request_fade_frames_on_blink() {
+    use std::time::Duration;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    // kittest zeroes egui's animation time, which drops the framework's motion mode to Off; restore
+    // the default so software_drawing and ui.caret_animation control the caret's motion here.
+    h.ctx.all_styles_mut(|style| style.animation_time = egui::Style::default().animation_time);
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page has the keyboard focus");
+
+    let blink = Duration::from_millis(530);
+    let fade_frame = Duration::from_millis(16);
+    let next_frame = |h: &H| h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |viewport| viewport.repaint_delay);
+    let settle = |h: &mut H| {
+        for _ in 0..8 {
+            h.app_frame();
+            if next_frame(h) > Duration::ZERO {
+                break;
+            }
+        }
+    };
+    let delay_during_blink_fade = |h: &mut H| {
+        h.state_mut().canvas.glide.restart(craft::platform::clock::monotonic_ms() - 535.0);
+        h.app_frame();
+        next_frame(h)
+    };
+
+    settle(&mut h);
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay <= fade_frame, "with animations on, a blink fade asks for 16 ms frames: {delay:?}");
+
+    h.state_mut().set_software_drawing(true);
+    settle(&mut h);
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay > fade_frame && delay <= blink, "software drawing under System skips 16 ms fade frames and waits for the 530 ms blink: {delay:?}");
+
+    h.state_mut().ui.animations = crate::theme::Animations::On;
+    settle(&mut h);
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay <= fade_frame, "explicit Animations::On still fades in software: {delay:?}");
+
+    h.state_mut().set_software_drawing(false);
+    h.state_mut().ui.caret_animation = false;
+    settle(&mut h);
+    let delay = delay_during_blink_fade(&mut h);
+    assert!(delay > fade_frame && delay <= blink, "caret_animation off skips 16 ms fade frames and waits for the 530 ms blink: {delay:?}");
+}
+
 #[test]
 fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edit() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
     let layout = app.session.layout();
-    let first = super::source::WordPages::new(&mut app, &layout, false, None, None);
+    let first = super::source::WordPages::new(&mut app, &layout, false, None, None, None);
     let doc1 = first.doc();
     app.canvas.page_keys = first.into_keys();
 
-    let second = super::source::WordPages::new(&mut app, &layout, false, None, None);
+    let second = super::source::WordPages::new(&mut app, &layout, false, None, None, None);
     let doc2 = second.doc();
     app.canvas.page_keys = second.into_keys();
     assert!(std::sync::Arc::ptr_eq(&doc1, &doc2), "unchanged frame reuses cached Arc<Document> snapshot");
 
     app.run("text.insert", json!({"text": " world"})).unwrap();
     let layout2 = app.session.layout();
-    let third = super::source::WordPages::new(&mut app, &layout2, false, None, None);
+    let third = super::source::WordPages::new(&mut app, &layout2, false, None, None, None);
     let doc3 = third.doc();
     app.canvas.page_keys = third.into_keys();
     assert!(!std::sync::Arc::ptr_eq(&doc1, &doc3), "editing document invalidates cached snapshot");
     assert_eq!(doc3.plain_text(wordcraft_doc::StoryRef::Body), " worldhello");
+}
+
+#[test]
+fn word_pages_renders_the_caret_page_in_the_pass() {
+    use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource};
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
+    let layout = app.session.layout();
+    let whole = ThumbRequest::for_cell(32.0, 1.0);
+    let part = whole.region(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(0.5, 0.5)));
+
+    let caret = super::source::WordPages::new(&mut app, &layout, false, None, None, Some(0));
+    assert!(matches!(caret.render(&0, &whole), ThumbRender::Ready(_)), "the caret's page is rendered when asked");
+    assert!(matches!(caret.render(&0, &part), ThumbRender::Ready(_)), "so is the part of it in view");
+    let large = ThumbRequest::for_cell(4096.0, 1.0);
+    assert!(matches!(caret.render(&0, &large), ThumbRender::Later(_)), "a picture too large to render in a frame goes to a worker");
+    app.canvas.page_keys = caret.into_keys();
+
+    let other = super::source::WordPages::new(&mut app, &layout, false, None, None, None);
+    assert!(matches!(other.render(&0, &whole), ThumbRender::Later(_)), "a page without the caret renders on a worker");
+    app.canvas.page_keys = other.into_keys();
 }
 
 /// #5602: clicking a picture that is partly off the window's edge, or taller than a small

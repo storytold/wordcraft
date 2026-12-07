@@ -49,6 +49,35 @@ impl std::fmt::Debug for MediaIndex {
     }
 }
 
+/// Failed text-box part allocations recorded while adopting notes/comments, waiting to be merged
+/// into the body adoption summary of the same paste (#9918).
+#[derive(Clone, Default)]
+pub(crate) struct PendingBoxAlloc {
+    pub(crate) failed: usize,
+    pub(crate) error: Option<String>,
+}
+
+impl PendingBoxAlloc {
+    pub(crate) fn merge(&mut self, other: PendingBoxAlloc) {
+        self.failed = self.failed.saturating_add(other.failed);
+        if self.error.is_none() {
+            self.error = other.error;
+        }
+    }
+}
+
+impl PartialEq for PendingBoxAlloc {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for PendingBoxAlloc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingBoxAlloc")
+    }
+}
+
 impl Default for Document {
     fn default() -> Self {
         Document::new()
@@ -76,6 +105,7 @@ impl Document {
             passthrough: BTreeMap::new(),
             glossary: Vec::new(),
             media_index: MediaIndex::default(),
+            pending_box_alloc: PendingBoxAlloc::default(),
             kept: Default::default(),
             missing_pictures: Default::default(),
             fit_state: None,
@@ -155,6 +185,7 @@ impl Document {
             passthrough,
             glossary,
             media_index: _,
+            pending_box_alloc: _,
             kept: _,
             missing_pictures: _,
             fit_state: _,
@@ -177,6 +208,7 @@ impl Document {
             passthrough: other_passthrough,
             glossary: other_glossary,
             media_index: _,
+            pending_box_alloc: _,
             kept: _,
             missing_pictures: _,
             fit_state: _,
@@ -432,6 +464,7 @@ impl Document {
         }
         let Some(Block::Para(p)) = self.body.get_mut(block).map(Arc::make_mut) else { return false };
         let Some(before) = p.section.take() else { return false };
+        p.touch();
         self.section_mut(block).absorb(&before);
         true
     }
@@ -439,7 +472,10 @@ impl Document {
     /// Allocate a new part id and insert the part. Part ids run out only past `u32::MAX` parts, more
     /// than memory holds; then nothing is added and the id is 0, which [`free_id`] never gives a part.
     pub fn add_part(&mut self, kind: PartKind, blocks: Blocks) -> u32 {
-        self.try_add_part(kind, blocks).unwrap_or(0)
+        self.try_add_part(kind, blocks).unwrap_or_else(|e| {
+            log::error!("add_part: {e}");
+            0
+        })
     }
 
     /// [`Document::add_part`], or an error, adding nothing, when every part id is taken.
