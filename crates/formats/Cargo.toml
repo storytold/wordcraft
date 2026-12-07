@@ -35,6 +35,7 @@ craft-zip = { workspace = true }
 wordcraft-geom = { workspace = true, features = ["image"] }
 craft-metafile = { workspace = true }
 encoding_rs = { workspace = true }
+url = { workspace = true }
 log = { workspace = true }
 chrono = { workspace = true }
 # Password-protected ODT (ODF 1.3 Part 2 §3.4): AES-256-CBC, SHA-1/SHA-256, PBKDF2 (HMAC-SHA-1).

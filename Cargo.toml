@@ -116,6 +116,8 @@ cfb = "0.15"
 encoding_rs = "0.8"
 # chardetng (Apache-2.0 OR MIT): only the formats test oracle for the old detector uses it directly.
 chardetng = "1"
+# Validate HTML base hrefs in MHTML without changing archived MIME lookup keys.
+url = "2.5.8"
 # Password-protected (agile-encrypted) Word documents: pure-Rust RustCrypto primitives.
 aes = "0.9"
 sha1 = "0.11"

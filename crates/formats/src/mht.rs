@@ -68,10 +68,20 @@ fn html_base_location(html: &str, mime_location: &str) -> Option<String> {
     if href.is_empty() {
         return None;
     }
-    let resolved = craft_mime::resolve_location(mime_location, &href);
-    let scheme = resolved.split_once(':').map_or("", |(scheme, _)| scheme);
-    // HTML keeps the fallback when its first base resolves to either of these schemes.
-    (!scheme.eq_ignore_ascii_case("javascript") && !scheme.eq_ignore_ascii_case("data")).then_some(resolved)
+    let parsed = match url::Url::parse(&href) {
+        Ok(absolute) => absolute,
+        Err(url::ParseError::RelativeUrlWithoutBase) => {
+            // Content-Location may itself be relative or absent. Use a placeholder only for validation.
+            let base = url::Url::parse(mime_location).or_else(|_| url::Url::parse("https://mhtml.invalid/")).ok()?;
+            base.join(&href).ok()?
+        }
+        Err(_) => return None,
+    };
+    if matches!(parsed.scheme(), "javascript" | "data") {
+        return None;
+    }
+    // Resolve for MIME lookup without using the parser's canonical spelling as the archive key.
+    Some(craft_mime::resolve_location(mime_location, &href))
 }
 
 /// [`import`] onto `page`.
