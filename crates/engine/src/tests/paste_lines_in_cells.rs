@@ -153,6 +153,28 @@ fn lines_pasted_over_a_block_selection_in_a_cell_replace_only_that_text() {
     s.run("edit.paste", &json!({"text": "a\nb", "privateClipboard": false})).unwrap();
     let g = grid(&s);
     assert_eq!(g.len(), 2);
-    assert!(g[0][0].contains("prefix") && g[0][0].contains("suffix") && !g[0][0].contains("KEEP"), "{g:?}");
+    assert_eq!(g[0][0], "prefix a\nb suffix");
     assert_eq!(g[1][0], "d21");
+}
+
+#[test]
+fn a_clipboard_item_pasted_over_a_block_selection_in_a_cell_replaces_only_that_text() {
+    for id in ["edit.pasteClipboardItem", "edit.pasteAllClipboard"] {
+        let mut s = dest(2, 1, 0, 0);
+        let mut t = s.doc.body[0].as_table().unwrap().clone();
+        t.rows[0].cells[0].blocks = Cell::with_text("prefix KEEP suffix").blocks;
+        s.doc.body[0] = Arc::new(Block::Table(t));
+        let item = wordcraft_doc::edit::Fragment::new(
+            vec![Block::Para(Paragraph::with_text("a", Default::default())), Block::Para(Paragraph::with_text("b", Default::default()))],
+            Default::default(),
+            Default::default(),
+        );
+        s.clip_history.push(&item, "a\nb");
+        let at = |off| Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), off);
+        s.run("select.column", &json!({"anchor": at(7), "focus": at(11)})).unwrap();
+        s.run(id, &json!({"index": 0})).unwrap();
+        let g = grid(&s);
+        assert_eq!(g[0][0], "prefix a\nb suffix", "{id}");
+        assert_eq!(g[1][0], "d21", "{id}");
+    }
 }

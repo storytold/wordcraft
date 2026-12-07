@@ -469,9 +469,14 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 }
 
 /// Paste a collected item through the normal paste path. The clipboard itself stays as it was.
-fn paste_clip(s: &mut Session, f: Fragment) -> CmdResult {
+/// It keeps `v`'s `replacesTextBlock` (a paste over a block selection, see `column::dispatch`).
+fn paste_clip(s: &mut Session, f: Fragment, v: &Value) -> CmdResult {
     let saved = s.clipboard.replace(f);
-    let r = paste(s, &json!({}));
+    let mut opts = json!({});
+    if let Some(b) = v.get("replacesTextBlock") {
+        opts["replacesTextBlock"] = b.clone();
+    }
+    let r = paste(s, &opts);
     s.clipboard = saved;
     r
 }
@@ -479,11 +484,11 @@ fn paste_clip(s: &mut Session, f: Fragment) -> CmdResult {
 fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
     let i = clip_index(s, v)?;
     let f = s.clip_history.items.get(i).map(|x| x.fragment.clone()).ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
-    paste_clip(s, f)
+    paste_clip(s, f, v)
 }
 
 /// Every collected item, in the order they were copied (one undo step).
-fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
+fn paste_all_clips(s: &mut Session, v: &Value) -> CmdResult {
     let all: Vec<Fragment> = s.clip_history.items.iter().rev().map(|x| x.fragment.clone()).collect();
     let multiple = all.len() > 1;
     for f in all {
@@ -492,7 +497,7 @@ fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
             // previous item or insert rows ahead of it.
             super::paste::insert_as_is(s, f)?;
         } else {
-            return paste_clip(s, f);
+            return paste_clip(s, f, v);
         }
     }
     sel_result(s)
