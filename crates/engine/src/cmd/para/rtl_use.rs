@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;
 
 use wordcraft_doc::props::ParaProps;
-use wordcraft_doc::{Block, Blocks, Paragraph, StyleSheet};
+use wordcraft_doc::{Block, Blocks};
 
 use crate::Session;
 
@@ -21,22 +21,23 @@ struct Seen {
     found: bool,
     /// The revision last looked at; `None` before the first look.
     rev: Option<u64>,
-    /// What paragraphs that set no direction themselves took it from then ([`style_directions`]).
-    styles: u64,
-    /// The change counters ([`Paragraph::rev`]) of the paragraphs then, none of them right to left:
-    /// a paragraph that still has one of these hasn't changed since, so it isn't read again.
+    /// The change counters ([`wordcraft_doc::Paragraph::rev`]) of the paragraphs then, none of them with
+    /// right-to-left text: a paragraph that still has one of these hasn't changed since, so its text isn't
+    /// read again.
     clean: HashSet<u64>,
 }
 
-/// Whether the active document has right-to-left content, or has had it since it was opened: a
-/// paragraph that reads right to left (set on it or by its style) or text in a right-to-left script,
-/// in any of its stories. Home › Paragraph shows its text-direction buttons while it does. Once found
-/// it stays found until the document closes, so the buttons don't come and go as it is edited.
+/// Whether the active document has right-to-left content, or had it when this was asked before: a
+/// paragraph that reads right to left (set on it or by its style), text in a right-to-left script or a
+/// table whose table style makes its paragraphs right to left, in any of its stories. Home › Paragraph
+/// shows its text-direction buttons while it does. Once found it stays found until the document closes,
+/// so the buttons don't come and go as it is edited; content that comes and goes between two looks
+/// isn't seen.
 ///
-/// Asked every frame, so at the revision it last looked at it reads nothing. After an edit it reads
-/// only the paragraphs whose change counter it hasn't seen (edited, new, pasted or brought back by an
-/// undo); a change to what the styles give paragraphs as their direction (a style's own direction,
-/// the style it is based on, the document defaults) reads them all again.
+/// Asked every frame, so at the revision it last looked at it reads nothing. After an edit it reads each
+/// paragraph's own direction and style and each table's style, which can change without a paragraph's
+/// change counter moving, but the text only of paragraphs whose change counter it hasn't seen (edited,
+/// new, pasted or brought back by an undo).
 ///
 /// Ask it between commands, as the ribbon does, not inside one: a command that changes nothing or
 /// fails puts the revision back, so a look at the revision it reached would answer for the next edit.
@@ -55,85 +56,74 @@ pub fn uses_rtl(s: &Session) -> bool {
         seen.rev = Some(rev);
         return true;
     }
-    let styles = style_directions(&s.doc.styles);
-    if seen.styles != styles {
-        seen.styles = styles;
-        seen.clean.clear();
-    }
-    let mut by_style = HashMap::new();
-    let mut clean = HashSet::with_capacity(seen.clean.len());
-    // A step for each paragraph looked at and another for each one read (`wordcraft_doc::work`, counted in tests).
-    let mut read = |p: &Paragraph| {
-        wordcraft_doc::work::steps(1);
-        if !seen.clean.contains(&p.rev) {
-            wordcraft_doc::work::steps(1);
-            if reads_rtl(&s.doc.styles, &mut by_style, p) {
-                return true;
-            }
-        }
-        clean.insert(p.rev);
-        false
+    let styles = &s.doc.styles;
+    // What each style gives is worked out again at each look, once for each style.
+    let normal = styles.resolve_para(&ParaProps::default()).bidi;
+    let (mut para_styles, mut table_styles) = (HashMap::new(), HashMap::new());
+    let mut para_style = |style: &str| {
+        style_rtl(&mut para_styles, style, || styles.resolve_para(&ParaProps { style: Some(style.to_string()), ..ParaProps::default() }).bidi)
     };
-    let found = any_para(&s.doc.body, 0, &mut read) || s.doc.parts.values().any(|part| any_para(&part.blocks, 0, &mut read));
+    let mut table_style = |style: &str| style_rtl(&mut table_styles, style, || styles.table_style(style).is_some_and(|t| t.para.bidi == Some(true)));
+    let mut clean = HashSet::with_capacity(seen.clean.len());
+    // A step for each block looked at and another for each paragraph's text read (`wordcraft_doc::work`, counted in tests).
+    let mut read = |block: &Block| {
+        wordcraft_doc::work::steps(1);
+        match block {
+            Block::Para(p) => {
+                let rtl = match (p.props.bidi, p.props.style.as_deref()) {
+                    (Some(rtl), _) => rtl,
+                    (None, None) => normal,
+                    (None, Some(style)) => para_style(style),
+                };
+                if rtl {
+                    return true;
+                }
+                if !seen.clean.contains(&p.rev) {
+                    wordcraft_doc::work::steps(1);
+                    if wordcraft_doc::bidi::has_rtl(&p.text) {
+                        return true;
+                    }
+                }
+                clean.insert(p.rev);
+                false
+            }
+            // A table counts by its style whatever its cells set themselves: the style is right-to-left
+            // formatting in use, and a paragraph added to the table takes it.
+            Block::Table(t) => t.props.style.as_deref().is_some_and(&mut table_style),
+        }
+    };
+    let found = any_block(&s.doc.body, 0, &mut read) || s.doc.parts.values().any(|part| any_block(&part.blocks, 0, &mut read));
     seen.found = found;
     seen.rev = Some(rev);
     seen.clean = if found { HashSet::new() } else { clean };
     found
 }
 
-/// A fingerprint of everything a paragraph that sets no direction itself takes its direction from
-/// ([`StyleSheet::resolve_para`]): the document defaults' direction and, for each style, its id
-/// (which paragraphs and based-on links name), its kind (only paragraph styles give one), the style
-/// it is based on and its own direction. Modifying or deleting a style, Copy Styles and Update
-/// Styles from Template change these without changing any paragraph's change counter.
-fn style_directions(styles: &StyleSheet) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    styles.default_para.bidi.hash(&mut h);
-    for style in &styles.styles {
-        (&style.id, style.kind, &style.based_on, style.para.bidi).hash(&mut h);
+/// Whether `style` gives right to left, from `known` or else by `rtl`, which `known` then keeps.
+fn style_rtl(known: &mut HashMap<String, bool>, style: &str, rtl: impl FnOnce() -> bool) -> bool {
+    if let Some(rtl) = known.get(style) {
+        return *rtl;
     }
-    h.finish()
+    let rtl = rtl();
+    known.insert(style.to_string(), rtl);
+    rtl
 }
 
-/// Whether `p` reads right to left, by its own direction or its style's, or holds right-to-left
-/// text. `by_style` keeps each style's direction once worked out.
-fn reads_rtl(styles: &StyleSheet, by_style: &mut HashMap<String, bool>, p: &Paragraph) -> bool {
-    let rtl = match p.props.bidi {
-        Some(rtl) => rtl,
-        None => {
-            let style = p.props.style.as_deref().unwrap_or("Normal");
-            match by_style.get(style) {
-                Some(rtl) => *rtl,
-                None => {
-                    let rtl = styles.resolve_para(&ParaProps { style: Some(style.to_string()), ..ParaProps::default() }).bidi;
-                    by_style.insert(style.to_string(), rtl);
-                    rtl
-                }
-            }
-        }
-    };
-    rtl || wordcraft_doc::bidi::has_rtl(&p.text)
-}
-
-/// Whether `f` holds for a paragraph of `blocks`, in table cells as deep as
+/// Whether `f` holds for a block of `blocks`, a paragraph or a table, in table cells as deep as
 /// [`wordcraft_doc::PARA_WALK_DEPTH`] (as [`wordcraft_doc::Document::para_paths`] goes).
-fn any_para(blocks: &Blocks, depth: usize, f: &mut impl FnMut(&Paragraph) -> bool) -> bool {
+fn any_block(blocks: &Blocks, depth: usize, f: &mut impl FnMut(&Block) -> bool) -> bool {
     if depth > wordcraft_doc::PARA_WALK_DEPTH {
         return false;
     }
     for block in blocks {
-        match &**block {
-            Block::Para(p) => {
-                if f(p) {
+        let block = &**block;
+        if f(block) {
+            return true;
+        }
+        if let Block::Table(t) = block {
+            for cell in t.rows.iter().flat_map(|row| &row.cells) {
+                if any_block(&cell.blocks, depth + 1, f) {
                     return true;
-                }
-            }
-            Block::Table(t) => {
-                for cell in t.rows.iter().flat_map(|row| &row.cells) {
-                    if any_para(&cell.blocks, depth + 1, f) {
-                        return true;
-                    }
                 }
             }
         }

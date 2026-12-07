@@ -441,12 +441,13 @@ fn arabic_table_header_row_and_modified_styles_carry_complex_script_bold_and_ita
 /// arrives (Home › Paragraph's text-direction buttons come with it): typed text, a direction on left-to-right
 /// text, a comment's story, a direction set by a style (which changes no paragraph), the document defaults'
 /// direction from Update Styles from Template, a style that Copy Styles bases on a right-to-left one (which
-/// changes no paragraph and no style's own direction), and the middle paragraph of a paste, which keeps the
-/// change counter it had in a document made before this one.
+/// changes no paragraph and no style's own direction), a style that Update Style to Match gives an empty
+/// paragraph (which changes no paragraph's change counter and no style's direction), and the middle paragraph
+/// of a paste, which keeps the change counter it had in a document made before this one.
 #[test]
 fn uses_rtl_sees_right_to_left_content_however_it_arrives() {
     use crate::cmd::para::uses_rtl;
-    let routes: [(&str, fn(&mut Session)); 7] = [
+    let routes: [(&str, fn(&mut Session)); 8] = [
         ("typed text", |s| {
             run(s, "caret.docEnd", json!({}));
             run(s, "text.insert", json!({"text": " سلام"}));
@@ -480,6 +481,25 @@ fn uses_rtl_sees_right_to_left_content_however_it_arrives() {
             assert!(!uses_rtl(s), "Body is based on Normal");
             let data = crate::cmd::insert::base64_encode(&wordcraft_docx::write(&template.doc).unwrap());
             run(s, "styles.copyFrom", json!({"path": "Template.dotx", "data": data, "styles": ["Body"]}));
+        }),
+        ("a style that Update Style to Match gives an empty paragraph", |s| {
+            // Target sets no direction of its own and is based on RtlBase, which reads right to left. Updated to match
+            // an empty Normal paragraph, it keeps its own direction unset and the paragraph, with no text to format,
+            // takes it without its change counter moving.
+            run(s, "styles.create", json!({"name": "RtlBase", "fromSelection": false}));
+            run(s, "styles.modify", json!({"style": "RtlBase", "para": {"bidi": true}}));
+            run(s, "styles.create", json!({"name": "Target", "basedOn": "RtlBase", "fromSelection": false}));
+            run(s, "para.style", json!({"style": "Normal"})); // creating a style applies it
+            run(s, "caret.docEnd", json!({}));
+            run(s, "text.newParagraph", json!({}));
+            assert!(!uses_rtl(s), "the new empty paragraph reads left to right");
+            let at = s.sel.focus.clone();
+            let counter = s.doc.para_at(&at).unwrap().rev;
+            run(s, "styles.updateToMatch", json!({"style": "Target"}));
+            let p = s.doc.para_at(&at).unwrap();
+            assert_eq!((p.props.style.as_deref(), p.rev), (Some("Target"), counter), "the paragraph takes Target untouched");
+            assert!(crate::cmd::para::selection_para(s).bidi, "the ribbon reads the paragraph right to left");
+            run(s, "caret.docStart", json!({}));
         }),
         ("the middle paragraph of a paste", |s| {
             s.add_document(wordcraft_doc::Document::from_text("One\nسلام دنیا\nThree"));
@@ -519,6 +539,61 @@ fn uses_rtl_keeps_what_it_found_for_each_document() {
     assert!(!uses_rtl(&s), "a left-to-right document beside it has none");
     s.activate(first).unwrap();
     assert!(uses_rtl(&s), "and the first one still has");
+}
+
+/// A table whose table style makes its paragraphs right to left, its own or through the style it is based on, is
+/// right-to-left content whatever its cells set themselves; a right-to-left table style that no table uses isn't.
+#[test]
+fn uses_rtl_counts_a_table_whose_style_reads_right_to_left() {
+    use crate::cmd::para::uses_rtl;
+    let cases: [(&str, fn(&mut Session), bool); 4] = [
+        (
+            "a right-to-left table style applied to the table",
+            |s| {
+                run(s, "table.newStyle", json!({"name": "RtlGrid", "para": {"bidi": true}, "apply": true}));
+            },
+            true,
+        ),
+        (
+            "a table style based on a right-to-left one",
+            |s| {
+                run(s, "table.newStyle", json!({"name": "RtlGrid", "para": {"bidi": true}, "apply": false}));
+                run(s, "table.newStyle", json!({"name": "Derived", "basedOn": "RtlGrid", "apply": true}));
+            },
+            true,
+        ),
+        (
+            "a right-to-left table style with every paragraph set left to right",
+            |s| {
+                run(s, "table.newStyle", json!({"name": "RtlGrid", "para": {"bidi": true}, "apply": true}));
+                run(s, "select.all", json!({}));
+                run(s, "para.ltr", json!({}));
+                let table = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+                let mut cells = table.rows.iter().flat_map(|row| &row.cells).flat_map(|cell| &cell.blocks);
+                assert!(cells.all(|b| b.as_para().is_some_and(|p| p.props.bidi == Some(false))), "every cell paragraph is left to right");
+            },
+            true,
+        ),
+        (
+            "a right-to-left table style that no table uses",
+            |s| {
+                run(s, "table.newStyle", json!({"name": "RtlGrid", "para": {"bidi": true}, "apply": false}));
+            },
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, arrive, rtl) in cases {
+        let mut s = session("Hello\nWorld", false);
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        assert!(!uses_rtl(&s), "{case}: a left-to-right document with a table has no right-to-left content");
+        arrive(&mut s);
+        run(&mut s, "caret.docStart", json!({}));
+        if uses_rtl(&s) != rtl {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong for: {wrong:?}");
 }
 
 /// Asked every frame: at an unchanged revision it looks at no paragraph. After typing it looks at each paragraph's

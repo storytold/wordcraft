@@ -289,16 +289,18 @@ fn font_size_entries() -> &'static [Entry<String>] {
 }
 
 /// Whether right-to-left is in use, so Home › Paragraph shows its Left-to-Right and Right-to-Left Text Direction
-/// buttons, much as Word shows them only while a right-to-left language is enabled: a right-to-left interface, a
-/// document that has had right-to-left text or paragraphs (kept until it closes, so editing never takes the buttons
-/// away), the caret in a paragraph that reads right to left (`caret_rtl`, which holds whatever the document fact has
-/// seen), or a right-to-left default language (Options › Language). The document fact is asked before the caret, so it
-/// sees the paragraph the caret is in and keeps it. Without the buttons each of the group's two rows holds seven
-/// controls. The commands stay in the Paragraph dialog, Search and the customize dialogs.
+/// buttons, much as Word shows them only while a right-to-left language is enabled: right-to-left content in the
+/// document (text, a paragraph, or a table whose style makes its paragraphs right to left), kept until the document
+/// closes once the group has been drawn with it, so editing never takes the buttons away; a right-to-left interface;
+/// the caret in a paragraph that reads right to left (`caret_rtl`, whatever the document fact has seen); or a
+/// right-to-left default language (Options › Language). The document fact is asked first, whatever else holds, so it
+/// sees what the document holds each time the group is drawn, the caret's paragraph included. Without the buttons each
+/// of the group's two rows holds seven controls. The commands stay in the Paragraph dialog, Search and the customize
+/// dialogs.
 fn rtl_in_use(ui: &Ui, app: &WordApp, caret_rtl: bool) -> bool {
     let language = app.session.prefs.default_language.as_deref().or(app.session.editing_lang.as_deref());
-    craft::ui::runtime::env::Env::of(ui).direction.is_rtl()
-        || wordcraft_engine::cmd::para::uses_rtl(&app.session)
+    wordcraft_engine::cmd::para::uses_rtl(&app.session)
+        || craft::ui::runtime::env::Env::of(ui).direction.is_rtl()
         || caret_rtl
         || language.is_some_and(|tag| craft::i18n::direction(tag).is_rtl())
 }
@@ -736,12 +738,22 @@ mod tests {
 
     /// An English window `width` points wide on `app`, with a right-to-left interface direction when `rtl`, settled.
     /// In a narrow window the collapsed Paragraph group is opened.
-    fn paragraph_window(mut app: WordApp, width: f32, rtl: bool) -> egui_kittest::Harness<'static, WordApp> {
+    fn paragraph_window(app: WordApp, width: f32, rtl: bool) -> egui_kittest::Harness<'static, WordApp> {
+        paragraph_window_switching(app, width, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(rtl)))
+    }
+
+    /// [`paragraph_window`] with a right-to-left interface direction while `rtl` holds, which a test can switch.
+    fn paragraph_window_switching(
+        mut app: WordApp,
+        width: f32,
+        rtl: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> egui_kittest::Harness<'static, WordApp> {
         app.ui.language = "en".into();
         let mut h = crate::test_harness::builder().with_size(vec2(width, 900.0)).build_ui_state(
             move |ui, app: &mut WordApp| {
                 let ctx = ui.ctx().clone();
                 app.logic(&ctx);
+                let rtl = rtl.load(std::sync::atomic::Ordering::Relaxed);
                 ctx.global_style_mut(|style| style.right_to_left = rtl);
                 let direction = if rtl { craft::i18n::Direction::Rtl } else { craft::i18n::Direction::Ltr };
                 craft::ui::runtime::env::with_env(ui, |overrides| overrides.direction = Some(direction), |ui| app.ui(ui));
@@ -822,6 +834,9 @@ mod tests {
         for (sign, session, interface_rtl, caret_rtl) in signs {
             let h = paragraph_window(WordApp::new(session, crate::Services::default()), 1440.0, interface_rtl);
             assert_eq!(directions_shown(&h), [true, true], "{sign}: both text-direction buttons show");
+            if caret_rtl {
+                assert!(!wordcraft_engine::cmd::para::uses_rtl(&h.state().session), "{sign}: the window's frames left the document fact saying no");
+            }
             for (name, selected) in DIRECTIONS.into_iter().zip([!caret_rtl, caret_rtl]) {
                 let on = h.get_by_role_and_label(Role::Button, name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
                 assert_eq!(on, selected, "{sign}: {name} should be selected only for a paragraph in its direction");
@@ -849,6 +864,25 @@ mod tests {
             assert_eq!(direction(&h), Some(rtl), "{command} ran");
             assert_eq!(directions_shown(&h), shown, "after {command}");
         }
+    }
+
+    /// The document fact is asked under every interface: right-to-left text typed and taken away again under a
+    /// right-to-left interface keeps the buttons once the interface turns left to right.
+    #[test]
+    fn content_seen_under_a_right_to_left_interface_keeps_the_buttons_in_a_left_to_right_one() {
+        let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+        let rtl = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut h = paragraph_window_switching(app, 1440.0, rtl.clone());
+        for (command, args) in [("caret.docEnd", json!({})), ("text.insert", json!({"text": " سلام"})), ("edit.undo", json!({}))] {
+            h.state_mut().run(command, args).unwrap();
+            crate::test_harness::frames(&mut h, 2);
+            assert_eq!(directions_shown(&h), [true, true], "a right-to-left interface shows the buttons, after {command}");
+        }
+        let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        assert!(!wordcraft_doc::bidi::has_rtl(&text), "the undo took the text away: {text:?}");
+        rtl.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::test_harness::frames(&mut h, 4);
+        assert_eq!(directions_shown(&h), [true, true], "the buttons stay for the text the group saw");
     }
 
     /// #7317: focusing a real ribbon control (`Bold` -> `Tab`) via keyboard shows its hint only
