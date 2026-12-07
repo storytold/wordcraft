@@ -189,6 +189,118 @@ fn compare_handles_multi_paragraph_tracked_deletions_on_either_side() {
 }
 
 #[test]
+fn compare_collapses_trailing_deleted_paragraphs_like_accept_all() {
+    let mark_para_deleted = |doc: &mut Document, story: StoryRef, path: &wordcraft_doc::Path, rev_id: u32| {
+        let p = doc.para_mut(story, path).unwrap();
+        let len = p.len();
+        if len > 0 {
+            p.format(0, len, &|c| c.del = Some(rev_id)).unwrap();
+        }
+        p.mark.del = Some(rev_id);
+        p.touch();
+    };
+
+    // 1. Single trailing paragraph whose text and mark are both tracked-deleted collapses to match
+    //    Accept All on both base and revised sides.
+    let mut doc_trail = Document::from_text("Keep\nGone");
+    doc_trail.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    mark_para_deleted(&mut doc_trail, StoryRef::Body, &wordcraft_doc::Path::top(1), 0);
+
+    let mut acc_trail = Session::new(doc_trail.clone());
+    acc_trail.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc_trail.doc.body.len(), 1);
+    assert_eq!(acc_trail.doc.plain_text(StoryRef::Body), "Keep");
+
+    let keep_only = Document::from_text("Keep");
+    for (tag, a, b) in [("trail-base", &doc_trail, &keep_only), ("trail-rev", &keep_only, &doc_trail)] {
+        let (cmp, res) = compare_docs(a, b, tag);
+        assert_eq!(res["changes"], 0, "{tag}: trailing deleted para must collapse to match Accept All: {res}");
+        assert_eq!(cmp.doc.body.len(), 1, "{tag}: trailing deleted para must not survive emptied");
+        assert_eq!(cmp.doc.plain_text(StoryRef::Body), "Keep");
+        assert_eq!(accept_all_text(&cmp.doc, StoryRef::Body), "Keep");
+        assert_eq!(reject_all_text(&cmp.doc, StoryRef::Body), "Keep");
+    }
+
+    // 2. Two consecutive trailing deleted paragraphs both collapse.
+    let mut doc_two_trail = Document::from_text("Keep\nGone1\nGone2");
+    doc_two_trail.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    mark_para_deleted(&mut doc_two_trail, StoryRef::Body, &wordcraft_doc::Path::top(1), 0);
+    mark_para_deleted(&mut doc_two_trail, StoryRef::Body, &wordcraft_doc::Path::top(2), 0);
+    let (cmp_two, res_two) = compare_docs(&doc_two_trail, &keep_only, "trail-two-base");
+    assert_eq!(res_two["changes"], 0, "two trailing deleted paras collapse: {res_two}");
+    assert_eq!(cmp_two.doc.body.len(), 1);
+    assert_eq!(cmp_two.doc.plain_text(StoryRef::Body), "Keep");
+
+    // 3. Trailing deleted paragraph inside a table cell collapses too.
+    let make_cell_doc = |paras: Vec<Paragraph>, with_del_rev: bool| {
+        let mut cell = wordcraft_doc::table::Cell::empty();
+        cell.blocks = paras.into_iter().map(para_block).collect();
+        let tbl = wordcraft_doc::table::Table {
+            grid: vec![200.0],
+            rows: vec![wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() }],
+            ..Default::default()
+        };
+        let mut d = Document::new();
+        if with_del_rev {
+            d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+        }
+        d.body = vec![Arc::new(Block::Table(tbl)), para_block(Paragraph::new())];
+        d
+    };
+    let mut cell_del_p = Paragraph::new();
+    cell_del_p.insert_text(0, "Gone", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+    cell_del_p.mark.del = Some(0);
+    let cell_del_doc = make_cell_doc(vec![Paragraph::with_text("Keep", CharProps::default()), cell_del_p], true);
+    let cell_plain_doc = make_cell_doc(vec![Paragraph::with_text("Keep", CharProps::default())], false);
+    let (cmp_cell, res_cell) = compare_docs(&cell_del_doc, &cell_plain_doc, "trail-cell-base");
+    assert_eq!(res_cell["changes"], 0, "trailing deleted cell para must collapse: {res_cell}");
+    let out_cell_blocks = &cmp_cell.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks;
+    assert_eq!(out_cell_blocks.len(), 1, "trailing deleted cell para must be removed");
+    assert_eq!(out_cell_blocks[0].as_para().unwrap().plain_text(), "Keep");
+
+    // 4. Guards matching `remove_trailing_para`:
+    //    (a) Sole paragraph in a story stays (emptied, mark.del cleared).
+    let mut sole = Document::from_text("Gone");
+    sole.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    mark_para_deleted(&mut sole, StoryRef::Body, &wordcraft_doc::Path::top(0), 0);
+    let (cmp_sole, res_sole) = compare_docs(&sole, &Document::new(), "trail-sole");
+    assert_eq!(res_sole["changes"], 0);
+    assert_eq!(cmp_sole.doc.body.len(), 1);
+    assert_eq!(cmp_sole.doc.plain_text(StoryRef::Body), "");
+    assert!(cmp_sole.doc.body[0].as_para().unwrap().mark.del.is_none());
+
+    //    (b) Trailing deleted paragraph carrying a section break stays (matches Accept All).
+    let mut sec_trail = Document::from_text("Keep\nGone");
+    sec_trail.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    sec_trail.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps::default()));
+    mark_para_deleted(&mut sec_trail, StoryRef::Body, &wordcraft_doc::Path::top(1), 0);
+    let mut acc_sec = Session::new(sec_trail.clone());
+    acc_sec.run("review.acceptAll", &json!({})).unwrap();
+    let (cmp_sec, res_sec) = compare_docs(&sec_trail, &acc_sec.doc, "trail-section-guard");
+    assert_eq!(res_sec["changes"], 0);
+    assert_eq!(cmp_sec.doc.body.len(), acc_sec.doc.body.len());
+
+    //    (c) Deleted-mark paragraph immediately followed by a table is not trailing and must stay
+    //        (removing it could make two tables adjacent; matches Accept All).
+    let tbl = Arc::new(Block::Table(wordcraft_doc::table::Table {
+        grid: vec![200.0],
+        rows: vec![wordcraft_doc::table::Row { cells: vec![wordcraft_doc::table::Cell::empty()], ..Default::default() }],
+        ..Default::default()
+    }));
+    let mut before_tbl = Document::new();
+    before_tbl.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let mut del_before = Paragraph::new();
+    del_before.insert_text(0, "Gone", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+    del_before.mark.del = Some(0);
+    before_tbl.body = vec![para_block(del_before), tbl, para_block(Paragraph::with_text("End", CharProps::default()))];
+    let mut acc_tbl = Session::new(before_tbl.clone());
+    acc_tbl.run("review.acceptAll", &json!({})).unwrap();
+    let (cmp_before_tbl, res_before_tbl) = compare_docs(&before_tbl, &acc_tbl.doc, "trail-before-table-guard");
+    assert_eq!(res_before_tbl["changes"], 0);
+    assert_eq!(cmp_before_tbl.doc.body.len(), acc_tbl.doc.body.len());
+}
+
+#[test]
 fn compare_handles_tracked_deletions_in_tables_footnotes_endnotes_and_text_boxes() {
     // 1. Table cell tracked deletion on revised side (and base side).
     let make_table_doc = |cell_text: &str, del_word: Option<&str>| {

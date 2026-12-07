@@ -408,6 +408,13 @@ fn accept_para_deletions(
                 return;
             }
         }
+    } else if is_empty
+        && !has_section
+        && doc.block(story, &path.with_last(path.last().saturating_add(1))).is_none()
+        && doc.container(story, path).is_some_and(|c| c.iter().filter(|b| b.as_para().is_some()).count() > 1)
+        && doc.remove_block(story, path).is_ok()
+    {
+        return;
     }
     if let Ok(para) = doc.para_mut(story, path) {
         para.mark.del = None;
