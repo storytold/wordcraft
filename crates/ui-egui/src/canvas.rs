@@ -143,6 +143,8 @@ pub struct CanvasState {
     /// The object gesture the page tool holds.
     // PLAN: written by canvas-w10's page tool; `ObjectGesture` is canvas-w11's.
     pub(crate) object_gesture: Option<crate::objects::ObjectGesture>,
+    /// A press on selected table cells that may become a drag of them (#6397).
+    pub(crate) cell_drag: Option<input::CellDrag>,
     /// A press on a part of the selected object's frame (a handle to size it, the one to turn it) is open: the
     /// frame is the framework's `TransformBox`, not the page tool's [`ObjectGesture`], so it is recorded here, each
     /// pass, from the box's output.
@@ -443,6 +445,7 @@ impl Default for CanvasState {
             table_resize: None,
             smart_art_run: None,
             object_gesture: None,
+            cell_drag: None,
             frame_held: false,
             turning: None,
             page_keys: PageKeys::default(),

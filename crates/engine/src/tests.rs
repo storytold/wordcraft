@@ -19,6 +19,7 @@ mod font_sizes;
 mod fonts;
 mod home_borders_cells;
 mod ime_noop;
+mod move_cells;
 mod page_number_formats_in_lists;
 mod para_tools;
 mod paste_lines_in_cells;
