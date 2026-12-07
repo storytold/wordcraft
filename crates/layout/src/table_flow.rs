@@ -1,8 +1,8 @@
 use super::boxes::{BoxInput, clear_of_float_tables, layout_box};
 use super::ctx::{Ctx, with_pct_base};
-use super::floats::{WrapArea, align_in, body_wraps};
+use super::floats::{AreaKind, WrapArea, align_in, body_wraps};
 use super::flow::again;
-use super::headers::{header_items_cap, header_table_areas, placed_cost};
+use super::headers::{begins_section, header_items_cap, header_table_areas, placed_cost};
 use super::notes::table_notes;
 use super::page::{PageBuilder, PageFrame, page_frame};
 use super::placed::Placed;
@@ -14,14 +14,14 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
         return Vec::new();
     }
     let Some(page) = pb.pages.last() else { return Vec::new() };
-    let first = pb.pages.iter().rev().nth(1).is_none_or(|prev| prev.section != page.section);
+    let hf = Arc::clone(&ctx.hf);
+    let first = begins_section(&hf.sections, pb.pages.iter().rev().nth(1), page);
     let key = (page.section, page.number, first);
     if let Some(areas) = ctx.footer_wraps.get(&key) {
         return areas.clone();
     }
     ctx.footer_wraps.insert(key, Vec::new());
     let doc = ctx.doc;
-    let hf = Arc::clone(&ctx.hf);
     let Some((_, sect)) = hf.sections.get(page.section) else { return Vec::new() };
     if sect.text_direction.is_turned() {
         return Vec::new();
@@ -51,7 +51,7 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
             let story = StoryRef::Part(id);
             let h = layout_box(ctx, BoxInput::other(story, &blocks, sect.text_width(), 0, None)).height;
             let y = sect.page_h - sect.footer - h;
-            let frame = PageFrame { sect, margin_top: None, origin: (x, y), number: page.number, mirror: ctx.mirror };
+            let frame = PageFrame { sect, margin_area: None, origin: (x, y), number: page.number, mirror: ctx.mirror };
             let mut areas = layout_box(ctx, BoxInput::other(story, &blocks, sect.text_width(), 0, Some(frame))).page_table_wraps;
             for (rect, ..) in &mut areas {
                 rect.x += x;
@@ -68,6 +68,56 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
     ctx.track_totals = track;
     ctx.footer_wraps.insert(key, areas.clone());
     areas
+}
+
+/// The room a table in the text needs to start on a page: its repeated header rows and the least
+/// room its first row can start in (whole, or the part of it that splits off). A paragraph kept
+/// with the table goes over with it when that much is not left, as in Word.
+/// Before Word 2013 layout (compatibility mode 15) the header rows may stay alone at the foot of a
+/// page, so the paragraph keeps with them only.
+pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> f32 {
+    let headers = t.rows.iter().take_while(|r| r.props.header).count();
+    let legacy_headers_only = headers > 0 && ctx.doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT;
+    let prefix = if legacy_headers_only {
+        headers
+    } else if let Some(row) = t.rows.get(headers) {
+        let unsplittable = row.props.cant_split || (row.props.height_rule == HeightRule::Exact && row.props.height.is_some_and(|h| h > 0.0));
+        let extra = if unsplittable { 0 } else { table::merge_rows_after(t, headers) };
+        headers + 1 + extra
+    } else {
+        headers
+    };
+    // A look ahead: list and equation numbers in the cells don't count yet.
+    let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
+    let tl = table::layout_table_prefix(ctx, StoryRef::Body, t, &[block as u32], width, 1, prefix);
+    (ctx.counters, ctx.eq_count) = (counters, eq_count);
+    start_need_from_layout(ctx.doc, t, &tl, headers, legacy_headers_only)
+}
+
+fn start_need_from_layout(
+    doc: &wordcraft_doc::Document,
+    t: &wordcraft_doc::Table,
+    tl: &table::TableLayout,
+    headers: usize,
+    legacy_headers_only: bool,
+) -> f32 {
+    let head: f32 = tl.rows.iter().take(headers).map(|r| r.height).sum();
+    if legacy_headers_only {
+        // With the border below the last of them, as `place_table` places them.
+        return head + tl.rows.get(headers - 1).map_or(0.0, |r| r.edge);
+    }
+    let (Some(row), Some(laid)) = (t.rows.get(headers), tl.rows.get(headers)) else { return head };
+    // ponytail: bisection assumes starting a row gets no harder with more room.
+    let (mut lo, mut hi) = (0.0f32, laid.height + laid.edge);
+    for _ in 0..12 {
+        let mid = (lo + hi) / 2.0;
+        if row_can_start(doc, row, laid, mid, f32::MAX) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    head + hi
 }
 
 fn row_keeps_next(row: &table::RowLayout) -> bool {
@@ -150,7 +200,8 @@ fn split_keeping_nested(doc: &wordcraft_doc::Document, row: &table::RowLayout, r
 }
 
 fn row_can_start(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row, laid: &table::RowLayout, room: f32, page_height: f32) -> bool {
-    if laid.height <= room + 0.01 {
+    // Whole, the row needs the border below it too, as `place_table` places it.
+    if laid.height + laid.edge <= room + 0.01 {
         return true;
     }
     if row.props.header || row.props.cant_split || (row.props.height_rule == HeightRule::Exact && row.props.height.is_some_and(|h| h > 0.0)) {
@@ -176,8 +227,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let mut tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
     if let Some(f) = t.props.float.filter(|_| !pb.web) {
         // Before Word 2013 layout (compatibility mode 15) an offset places the first cell's text,
-        // so the edge sits a cell margin further out.
-        let legacy = if ctx.doc.settings.compat_mode < 15 { table::first_cell_left_margin(ctx, t) } else { 0.0 };
+        // so the edge sits a cell margin further out (and the indent further); from it the edge,
+        // half its border in.
+        let legacy = table::float_offset_shift(ctx, t);
         let h: f32 = tl.rows.iter().map(|r| r.height).sum();
         if h <= pb.uncapped_bottom() - pb.top + 0.01 {
             place_floating_table(ctx, pb, &tl, &f, legacy, block, body_top);
@@ -215,17 +267,82 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         }
     }
     let repeated_height: f32 = header_rows.iter().filter_map(|i| tl.rows.get(*i)).map(|r| r.height).sum();
-    let place = |pb: &mut PageBuilder, row: &table::RowLayout| {
+    // The page of the last body row placed, and the closing borders of its merges that run on
+    // (drawn if the next row starts a new page).
+    let last_page = std::cell::Cell::new((0u32, usize::MAX));
+    // Where the items of this table's rows on the page and column start; none before a row is placed.
+    let page_from = std::cell::Cell::new(None::<usize>);
+    let pending_end: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
+    let pending_spans: std::cell::RefCell<Vec<(f32, f32)>> = std::cell::RefCell::new(Vec::new());
+    let in_spans = |spans: &[(f32, f32)], rect: &Rect| spans.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01);
+    let place = |pb: &mut PageBuilder, row: &table::RowLayout, body: bool| {
         let (x, y) = (pb.col_x() + tl.x, pb.y);
+        let limit = pb.bottom.max(y + row.height);
+        // A merged cell runs over the pages of its rows: on each its area is the rows there.
+        let starts_page = body && last_page.get() != (pb.number, pb.col);
+        if body {
+            last_page.set((pb.number, pb.col));
+            *pending_end.borrow_mut() = row
+                .merge
+                .end
+                .iter()
+                .map(|it| {
+                    let mut it = it.clone();
+                    it.translate(x, y);
+                    it
+                })
+                .collect();
+            *pending_spans.borrow_mut() = row.merge.spans.iter().map(|&(mx, mw)| (x + mx, mw)).collect();
+        }
         if let Some(pg) = pb.page() {
-            for it in &row.items {
+            if starts_page {
+                page_from.set(Some(pg.items.len()));
+            }
+            // Continuing shading and pictures go under the row's content and borders.
+            // The merge's opening border still goes above the row.
+            let top = if starts_page { row.merge.top.as_slice() } else { &[] };
+            let is_background = |it: &&Placed| matches!(it, Placed::Fill { .. } | Placed::Clip { .. });
+            let backgrounds = top.iter().filter(is_background);
+            let rules = top.iter().filter(|it| !is_background(it));
+            for it in backgrounds.chain(&row.items).chain(rules) {
                 let mut it = it.clone();
+                let is_merge = match &it {
+                    Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } => in_spans(&row.merge.spans, rect),
+                    _ => false,
+                };
                 it.translate(x, y);
+                // The merged cell's area ends at this page's bottom, #8872 / #9191.
+                if is_merge
+                    && let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = &mut it
+                    && rect.bottom() > limit
+                {
+                    rect.h = (limit - rect.y).max(0.0);
+                }
                 pg.items.push(it);
             }
         }
         pb.y += row.height;
         pb.content_bottom = pb.content_bottom.max(pb.y);
+    };
+    // The page ends here: close the merges running on to the next one.
+    let close_merges = |pb: &mut PageBuilder| {
+        let end = std::mem::take(&mut *pending_end.borrow_mut());
+        let spans = std::mem::take(&mut *pending_spans.borrow_mut());
+        let bottom = pb.y;
+        if let Some(pg) = pb.page() {
+            // Only the merged cells' areas end with the last row on the page (#9191).
+            for it in pg.items.iter_mut().skip(page_from.get().unwrap_or(usize::MAX)) {
+                if let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = it
+                    && in_spans(&spans, rect)
+                    && rect.y < bottom
+                    && rect.bottom() > bottom
+                {
+                    rect.h = bottom - rect.y;
+                }
+            }
+            pg.items.extend(end);
+        }
+        page_from.set(None);
     };
     // Measured in Word: an at-least row's minimum height is reserved, not split. Where less room
     // than that is left on a page that already holds something, the row starts the next page
@@ -234,9 +351,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::AtLeast && r.props.height.is_some_and(|h| h > room + 0.01))
     };
     // Like Word, repeated header rows don't stay alone at the bottom of a page: when the first row
-    // after them can't start under them there, the table starts on the next page.
+    // after them can't start under them there, the table starts on the next page. Before Word
+    // 2013 layout (compatibility mode 15) they do (measured in modes 12 and 14).
     let first = header_rows.len();
     if !header_rows.is_empty()
+        && ctx.doc.settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT
         && !pb.at_top()
         && let Some(row) = tl.rows.get(first)
     {
@@ -263,13 +382,22 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 .get(ri)
                 .is_some_and(|r| r.props.cant_split && !(r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0)));
         let mut rest: Option<table::RowLayout> = None;
+        // The row laid out again for where it lands, when a merge starting in it runs past the
+        // end of that page (its text is drawn with this row, so it can't be aligned below it).
+        let mut aligned: Option<table::RowLayout> = None;
+        let merge_rows = table::merge_rows_after(t, ri);
+        let merge_h: f32 = tl.rows.iter().skip(ri).take(merge_rows + 1).map(|r| r.height).sum();
         // On a new page holding only the repeated header rows.
         let mut fresh = false;
         // Nothing but this table's header rows above it on a page it started at the top of.
         let under_top_headers = ri == first && table_at_top;
         // Each pass places the part of the row that fits, then breaks the page.
         for _ in 0..1000 {
-            let cur = rest.as_ref().unwrap_or(row);
+            if rest.is_none() && merge_rows > 0 {
+                let room = (pb.bottom - pb.y).max(0.0);
+                aligned = (merge_h > room + 0.01).then(|| table::layout_table_row_in(ctx, t, &[block as u32], width, ri, room)).flatten();
+            }
+            let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
             // A fitting kept row follows the next row when that row cannot start below it.
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
             let defer_kept = pb.y + cur.height <= pb.bottom + 0.01
@@ -307,7 +435,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             };
             match split {
                 Some((a, b)) => {
-                    place(pb, &a);
+                    place(pb, &a, true);
                     table_notes(ctx, pb, &a.items);
                     rest = Some(b);
                 }
@@ -316,18 +444,19 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 None if pb.at_top() || fresh => break,
                 None => {}
             }
+            close_merges(pb);
             pb.advance(block, body_top);
             // Repeat header rows, up to the layout's cap.
             if ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap {
                 ctx.header_repeats = ctx.header_repeats.saturating_add(header_cost);
                 for h in header_rows.iter().filter_map(|hr| tl.rows.get(*hr)) {
-                    place(pb, h);
+                    place(pb, h, false);
                 }
             }
             fresh = true;
         }
-        let last = rest.as_ref().unwrap_or(row);
-        place(pb, last);
+        let last = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
+        place(pb, last, true);
         table_notes(ctx, pb, &last.items);
     }
     // Its own space below (ODT).
@@ -352,17 +481,18 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
         // The text a table anchored to it stands in: where the next paragraph starts.
         let v_area = match f.v_rel {
             Anchor::Page => (0.0, s.page_h),
-            Anchor::Margin => (s.margin_top, s.text_height()),
+            Anchor::Margin => (s.margin_top.abs(), s.text_height()),
             _ => (pb.y, 0.0),
         };
         let x = float_table_x(pb, w, f, legacy, ctx.mirror);
         let mut obstacles = if f.overlap { Vec::new() } else { header_table_areas(ctx, pb) };
         obstacles.extend_from_slice(&pb.float_tables);
+        // Moved below another, it keeps its distance from the text's edge, half its border in.
         let r = clear_of_float_tables(
             Rect::new(x, align_in(v_area, f.y, h, f.v_align), w, h),
             f,
             ctx.doc.settings.compat_mode >= 15,
-            h_area.0,
+            h_area.0 - legacy,
             &obstacles,
         );
         // Like Word, a table that doesn't fit below the text before it moves to the next page with
@@ -391,7 +521,7 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
             pg.float_tables.push(Path::top(block));
         }
         let area = r.inset(-dl, -dt, -dr, -db);
-        pb.excl.push((area, false, None, WrapText::BothSides, true));
+        pb.excl.push((area, false, None, WrapText::BothSides, AreaKind::Table));
         pb.float_tables.push(area);
         return;
     }
@@ -443,8 +573,8 @@ fn float_table_h_area(pb: &PageBuilder, f: &TableFloat, mirror: bool) -> (f32, f
     }
 }
 
-/// A floating table's left edge on the page (`legacy`: the first cell's left margin before Word
-/// 2013 layout, when an offset places the cell's text).
+/// A floating table's left edge on the page (`legacy`: how far left of an offset its edge stands,
+/// [`table::float_offset_shift`]).
 fn float_table_x(pb: &PageBuilder, w: f32, f: &TableFloat, legacy: f32, mirror: bool) -> f32 {
     let align = PageFrame::h_align(Some(&page_frame(pb, mirror)), f.h_align);
     let x = align_in(float_table_h_area(pb, f, mirror), f.x, w, align);
@@ -466,4 +596,109 @@ pub(crate) fn below(excl: &[WrapArea], mut y: f32, x0: f32, x1: f32) -> f32 {
         y = bottom;
     }
     y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Document, Paragraph, work};
+    use wordcraft_doc::Table;
+    use wordcraft_doc::props::{Border, BorderStyle, Borders, VAlign, VMerge};
+
+    fn full_table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> f32 {
+        let headers = t.rows.iter().take_while(|r| r.props.header).count();
+        let legacy_headers_only = headers > 0 && ctx.doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT;
+        let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
+        let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
+        (ctx.counters, ctx.eq_count) = (counters, eq_count);
+        start_need_from_layout(ctx.doc, t, &tl, headers, legacy_headers_only)
+    }
+
+    fn make_long_table(rows: usize, headers: usize, fixed: bool) -> Table {
+        let mut t = Table::new(rows, 1, 468.0);
+        t.props.fixed = fixed;
+        let b = Some(Border { style: BorderStyle::Single, width: 1.0, color: None, space: 0.0 });
+        t.props.borders = Some(Borders { top: b, bottom: b, left: b, right: b, between: b, inside_v: b });
+        for (ri, row) in t.rows.iter_mut().enumerate() {
+            row.props.header = ri < headers;
+            let text = if ri < headers { format!("Header {ri}") } else { format!("Row {ri} {}", "word ".repeat(30)) };
+            row.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&text, Default::default()))];
+        }
+        t
+    }
+
+    /// `table_start_need` lays out only the rows it inspects instead of assembling every row of
+    /// a long table (#8304).
+    #[test]
+    fn table_start_need_lays_out_only_needed_rows() {
+        crate::test_fonts();
+        for fixed in [true, false] {
+            let mut doc = Document::new();
+            let t = make_long_table(200, 1, fixed);
+            doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Heading", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
+            let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
+
+            let (mut need, mut need_steps, mut cached_paras) = (0.0, 0, 0);
+            crate::pass::with_flow_page(&doc, |ctx, _| {
+                need_steps = work::count(|| need = table_start_need(ctx, t, 1, 468.0));
+                cached_paras = ctx.cache.paras.len();
+            });
+            assert_eq!(cached_paras, 2, "fixed={fixed}: expected only header + first body row laid out, cached {cached_paras} paras");
+
+            let (mut full, mut full_steps) = (0.0, 0);
+            crate::pass::with_flow_page(&doc, |ctx, _| {
+                full_steps = work::count(|| full = full_table_start_need(ctx, t, 1, 468.0));
+            });
+            assert!((need - full).abs() < 0.01, "fixed={fixed}: need={need}, full={full}");
+            assert!(need_steps * 5 < full_steps, "fixed={fixed}: prefix look-ahead took {need_steps} steps vs full {full_steps}");
+        }
+    }
+
+    /// Prefix table layout matches full-table layout across header counts, compatibility modes,
+    /// bottom borders, and vertical merges spanning past the first body row.
+    #[test]
+    fn table_start_need_matches_full_layout_on_edge_cases() {
+        crate::test_fonts();
+        let cases: Vec<(u32, Table)> = vec![
+            (wordcraft_doc::COMPAT_MODE_CURRENT, make_long_table(0, 0, true)),
+            (wordcraft_doc::COMPAT_MODE_CURRENT, make_long_table(2, 2, true)),
+            (wordcraft_doc::COMPAT_MODE_CURRENT, make_long_table(6, 0, false)),
+            (wordcraft_doc::COMPAT_MODE_CURRENT, make_long_table(6, 2, false)),
+            (wordcraft_doc::LEGACY_COMPAT_MODE, make_long_table(6, 2, true)),
+            (wordcraft_doc::LEGACY_COMPAT_MODE, make_long_table(6, 0, true)),
+            {
+                // Tall vertical merge starting in a header row and ending past the prefix: must
+                // not inflate the prefix's last row.
+                let mut t = make_long_table(5, 1, true);
+                t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+                t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&"line\n".repeat(12), Default::default()))];
+                t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+                t.rows[2].cells[0].props.vmerge = VMerge::Continue;
+                (wordcraft_doc::COMPAT_MODE_CURRENT, t)
+            },
+            {
+                // First body row starts a bottom-aligned vertical merge across later rows.
+                let mut t = make_long_table(5, 1, true);
+                t.rows[1].cells[0].props.vmerge = VMerge::Restart;
+                t.rows[1].cells[0].props.valign = Some(VAlign::Bottom);
+                t.rows[1].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&"word ".repeat(50), Default::default()))];
+                t.rows[2].cells[0].props.vmerge = VMerge::Continue;
+                t.rows[3].cells[0].props.vmerge = VMerge::Continue;
+                (wordcraft_doc::COMPAT_MODE_CURRENT, t)
+            },
+        ];
+
+        for (i, (compat, t)) in cases.into_iter().enumerate() {
+            let mut doc = Document::new();
+            doc.settings.compat_mode = compat;
+            doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Heading", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
+            let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
+
+            let mut got = 0.0;
+            crate::pass::with_flow_page(&doc, |ctx, _| got = table_start_need(ctx, t, 1, 468.0));
+            let mut want = 0.0;
+            crate::pass::with_flow_page(&doc, |ctx, _| want = full_table_start_need(ctx, t, 1, 468.0));
+            assert!((got - want).abs() < 0.001, "case {i}: got={got}, want={want}");
+        }
+    }
 }
