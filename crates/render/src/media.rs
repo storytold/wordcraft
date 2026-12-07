@@ -633,21 +633,23 @@ pub(crate) fn pixmap_for(doc: &Document, key: &str, fx: wordcraft_doc::picfx::Pi
     let fx = fx.clamped();
     let cache_key =
         if fx.changes_pixels() { std::borrow::Cow::Owned(format!("{key}#fx{},{}", fx.bright, fx.contrast)) } else { std::borrow::Cow::Borrowed(key) };
-    let budget = wordcraft_geom::decode_budget();
-    {
+    let budget = {
         let mut cache = lock(images());
+        let budget = wordcraft_geom::decode_budget();
         forget_past_budget(&mut cache, budget);
         if let Some(v) = cache.get(&cache_key, bytes) {
             return v;
         }
-    }
+        budget
+    };
     let pm = decode_pixmap_checked(bytes, fx, budget).map(|p| Arc::new(cacheable(p)));
     let size = pm.as_ref().map_or(0, |p| p.width() as usize * p.height() as usize * 4);
     let mut cache = lock(images());
-    // Kept only while the limit is the one it was decoded at: a change since then has cleared the
-    // cache, or clears it at the next lookup (`forget_past_budget` runs under this lock), so
-    // nothing decided at an old limit outlives it.
+    // Kept only while the limit is the one it was decoded at. The cache is brought to that limit
+    // first, so everything in it holds at the limit `forget_past_budget` last recorded, and the
+    // next lookup at another limit drops what that one doesn't hold.
     if wordcraft_geom::decode_budget() == budget {
+        forget_past_budget(&mut cache, budget);
         cache.insert(&cache_key, bytes, pm.clone(), size);
     }
     pm
@@ -656,7 +658,8 @@ pub(crate) fn pixmap_for(doc: &Document, key: &str, fx: wordcraft_doc::picfx::Pi
 /// Drops what the picture memory limit decided once it has changed (File › Options › Advanced):
 /// its "too large" refusals, so the pictures they refused are tried again at the new limit, and
 /// below the old limit every picture, so the ones the new limit doesn't hold are refused. Called
-/// with the cache locked, so no lookup sees the new limit before what it decided is gone.
+/// with the cache locked, before every lookup and every insertion, so what the cache holds always
+/// holds at the limit last recorded here.
 fn forget_past_budget(cache: &mut MediaCache<Decoded>, budget: u64) {
     static DECIDED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(wordcraft_geom::MAX_DECODED_BYTES);
     let before = DECIDED_AT.swap(budget, std::sync::atomic::Ordering::Relaxed);
