@@ -84,6 +84,8 @@ pub enum CmdError {
     Params(String),
     #[error("not available: {0}")]
     Disabled(String),
+    #[error("the clipboard is empty")]
+    ClipboardEmpty,
     #[error("{0}")]
     Failed(String),
 }

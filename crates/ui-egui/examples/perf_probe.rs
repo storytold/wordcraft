@@ -86,7 +86,7 @@ fn synthetic_session() -> Session {
     }
     let mut doc = Document::from_text(&text);
     for i in (0..1156).step_by(20) {
-        let _ = doc.format_paragraphs(&Pos::body(i, 0), &Pos::body(i, 0), &|p| p.style = Some("Heading1".into()));
+        doc.format_paragraphs(&Pos::body(i, 0), &Pos::body(i, 0), &|p| p.style = Some("Heading1".into())).expect("synthetic: heading style");
     }
 
     let mut table = Table::new(250, 8, 468.0);
@@ -97,7 +97,7 @@ fn synthetic_session() -> Session {
             cell.props.width = w;
         }
     }
-    let _ = doc.insert_block(StoryRef::Body, &Path::top(50), Block::Table(table));
+    doc.insert_block(StoryRef::Body, &Path::top(50), Block::Table(table)).expect("synthetic: table");
 
     for img_idx in 0..16_u8 {
         let mut rgba = image::RgbaImage::new(256, 256);
@@ -109,31 +109,31 @@ fn synthetic_session() -> Session {
                 255,
             ]);
         }
-        if let Ok(png) = wordcraft_geom::picture::encode_png(&image::DynamicImage::ImageRgba8(rgba)) {
-            let key = doc.add_media(png, "png");
-            let block_idx = 2 + usize::from(img_idx) * 2;
-            let _ = doc.insert_object(
-                &Pos::body(block_idx, 0),
-                InlineObject::Image {
-                    media: key,
-                    w: 144.0,
-                    h: 144.0,
-                    alt: format!("Synthetic image {img_idx}"),
-                    float: Default::default(),
-                    crop: [0.0; 4],
-                    fx: Default::default(),
-                    ole: None,
-                },
-                &Default::default(),
-            );
-        }
+        let png = wordcraft_geom::picture::encode_png(&image::DynamicImage::ImageRgba8(rgba)).expect("synthetic: image encoding");
+        let key = doc.add_media(png, "png");
+        let block_idx = 2 + usize::from(img_idx) * 2;
+        doc.insert_object(
+            &Pos::body(block_idx, 0),
+            InlineObject::Image {
+                media: key,
+                w: 144.0,
+                h: 144.0,
+                alt: format!("Synthetic image {img_idx}"),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &Default::default(),
+        )
+        .expect("synthetic: image");
     }
 
     let mut session = Session::new(doc);
-    let _ = session.run("review.trackChanges", &json!({"enabled": true}));
-    let _ = session.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 0}}));
-    let _ = session.run("text.insert", &json!({"text": "Tracked prefix "}));
-    let _ = session.run("review.trackChanges", &json!({"enabled": false}));
+    session.run("review.trackChanges", &json!({"enabled": true})).expect("synthetic: track changes on");
+    session.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 0}})).expect("synthetic: caret");
+    session.run("text.insert", &json!({"text": "Tracked prefix "})).expect("synthetic: tracked insertion");
+    session.run("review.trackChanges", &json!({"enabled": false})).expect("synthetic: track changes off");
     session
 }
 
@@ -266,7 +266,9 @@ fn main() {
     }
     let mem_after_typing = memory_mb();
 
-    // Edit/Undo burst: 40 discrete paragraph insertions followed by 40 undos.
+    // Edit/Undo burst: 40 discrete short-text insertions (" {k}") at the current caret (the first
+    // table cell when the document has a table, otherwise the target paragraph), each in its own
+    // undo group, followed by 40 undos.
     let mut edit_burst = Vec::new();
     let mut undo_burst = Vec::new();
     for k in 0..40 {
