@@ -18,10 +18,11 @@ const MAX_ISSUES: usize = 500;
 /// This many empty paragraphs in a row look like spacing made with Enter.
 const BLANK_RUN: usize = 3;
 
-/// The checker's findings for `doc`, errors first, then warnings, then tips (each in document order).
+/// The checker's findings for `doc`, errors first, then warnings, then tips.
 pub fn check(doc: &Document) -> Vec<Value> {
     let mut c = Checker { doc, issues: Vec::new() };
     c.run();
+    c.typed_lists();
     let rank = |v: &Value| match v["kind"].as_str() {
         Some("error") => 0,
         Some("warning") => 1,
@@ -239,6 +240,88 @@ fn kind_of(o: &InlineObject) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TypedListMarker {
+    Decimal(char, u16),
+    Bullet(char),
+}
+
+impl TypedListMarker {
+    fn followed_by(self, next: Self) -> bool {
+        match (self, next) {
+            (Self::Decimal(end, number), Self::Decimal(next_end, next_number)) => end == next_end && number + 1 == next_number,
+            (Self::Bullet(bullet), Self::Bullet(next_bullet)) => bullet == next_bullet,
+            _ => false,
+        }
+    }
+}
+
+/// A marker at the start of a paragraph, followed by a word, and the bytes needed to see both.
+/// A compact decimal avoids mistaking consecutive calendar years for an ordered list.
+fn typed_list_prefix(text: &str) -> Option<(TypedListMarker, usize)> {
+    let (token, content) = text.split_once([' ', '\t'])?;
+    let content = content.trim_start_matches([' ', '\t']);
+    let first = content.chars().next().filter(|c| c.is_alphabetic())?;
+    let marker = match token {
+        "-" => TypedListMarker::Bullet('-'),
+        "*" => TypedListMarker::Bullet('*'),
+        "•" => TypedListMarker::Bullet('•'),
+        _ => {
+            let end = token.chars().next_back().filter(|c| matches!(c, '.' | ')'))?;
+            let digits = token.strip_suffix(end)?;
+            if digits.len() > 3 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            TypedListMarker::Decimal(end, digits.parse().ok()?)
+        }
+    };
+    Some((marker, text.len() - content.len() + first.len_utf8()))
+}
+
+fn typed_list_marker(doc: &Document, para: &Paragraph) -> Option<TypedListMarker> {
+    let (marker, visible_prefix) = typed_list_prefix(&para.text)?;
+    let props = doc.styles.resolve_para(&para.props);
+    if props.numbering.is_some_and(|n| n.num != 0) || props.outline_level.is_some() || para.props.list_item.is_some() || para.section.is_some() {
+        return None;
+    }
+    let mut off = 0;
+    for run in &para.runs {
+        if off >= visible_prefix {
+            break;
+        }
+        if run.props.del.is_some() || doc.styles.resolve_char(para.props.style.as_deref(), &run.props).hidden {
+            return None;
+        }
+        off += run.len;
+    }
+    Some(marker)
+}
+
+impl Checker<'_> {
+    /// Look at adjacent top-level body blocks. A table or any other interruption breaks a run.
+    fn typed_lists(&mut self) {
+        let doc = self.doc;
+        let mut run_start = 0;
+        let mut previous: Option<TypedListMarker> = None;
+        for (index, block) in doc.body.iter().enumerate() {
+            let marker = block.as_para().and_then(|p| typed_list_marker(doc, p));
+            if previous.zip(marker).is_some_and(|(previous, marker)| previous.followed_by(marker)) {
+                if index == run_start + 1 {
+                    let pos = Pos::body(run_start, 0);
+                    self.push(json!({
+                        "kind": "warning", "rule": "typedList", "issue": "These paragraphs look like a typed list",
+                        "where": pos.path.0, "pos": pos,
+                        "fix": "Replace the typed markers with Bullets or Numbering (Home › Paragraph)",
+                    }));
+                }
+            } else {
+                run_start = index;
+            }
+            previous = marker;
+        }
+    }
+}
+
 /// WCAG 2 relative luminance of an sRGB colour.
 fn luminance(c: Rgb) -> f64 {
     let ch = |v: u8| {
@@ -318,5 +401,87 @@ mod tests {
         s.run("caret.set", &json!({"pos": i["pos"]})).unwrap();
         s.run(i["action"]["command"].as_str().unwrap(), &i["action"]["params"]).unwrap();
         assert!(!rules(&mut s).iter().any(|(_, r)| r == "tableHeader"));
+    }
+
+    #[test]
+    fn accessibility_warns_once_at_the_start_of_each_typed_list() {
+        let paragraphs = [
+            "Bring to the lab:",
+            "1. Lab coat",
+            "2. Safety glasses",
+            "3. Notebook",
+            "- Closed shoes",
+            "- Long trousers",
+            "• Pen",
+            "• Marker",
+            "* Paper",
+            "* Tape",
+            "1) First",
+            "2) Second",
+            "Running prose.",
+            "4. Later",
+            "5. Last",
+        ];
+        let mut doc = Document::from_text(&paragraphs.join("\n"));
+        doc.core.title = "Lab supplies".into();
+        let mut s = Session::new(doc);
+        let before = s.sel.clone();
+        let report = s.run("file.accessibility", &json!({})).unwrap();
+        let findings: Vec<_> = report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "typedList").collect();
+        let starts: Vec<_> = findings.iter().map(|i| i["where"].clone()).collect();
+        assert_eq!(starts, [json!([1]), json!([4]), json!([6]), json!([8]), json!([10]), json!([13])]);
+        assert!(findings.iter().all(|i| i["kind"] == "warning" && i["action"].is_null()));
+        assert_eq!(findings[0]["pos"], json!({"story": "body", "path": [1], "off": 0}));
+        assert_eq!(s.sel, before);
+    }
+
+    #[test]
+    fn accessibility_skips_other_numbered_text_and_real_lists() {
+        use std::sync::Arc;
+        use wordcraft_doc::numbering::ListKind;
+        use wordcraft_doc::props::NumRef;
+        use wordcraft_doc::{Path, StoryRef};
+
+        let paragraphs = [
+            "1. Real list",
+            "2. Real nested list",
+            "3. Real list again",
+            "• Real bullet",
+            "• Second real bullet",
+            "1. Heading",
+            "2. Heading",
+            "Normal prose.",
+            "2025. Revenue",
+            "2026. Expenses",
+            "-9 kg",
+            "-8 kg",
+            "- 9 kg",
+            "- 8 kg",
+            "1. Isolated heading",
+            "Independent paragraph.",
+            "2. New topic",
+            "Independent paragraph.",
+            "1. Nonconsecutive",
+            "3. Different",
+            "Independent paragraph.",
+            "1. One",
+            "2) Different style",
+            "Independent paragraph.",
+            "1. Hidden marker",
+            "2. Visible marker",
+        ];
+        let mut doc = Document::from_text(&paragraphs.join("\n"));
+        doc.core.title = "Controls".into();
+        let numbered = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Numbered);
+        let bullets = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Bullet);
+        for (index, num, level) in [(0, numbered, 0), (1, numbered, 1), (2, numbered, 0), (3, bullets, 0), (4, bullets, 0)] {
+            doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap().props.numbering = Some(NumRef { num, level });
+        }
+        for index in [5, 6] {
+            doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap().props.outline_level = Some(0);
+        }
+        let hidden = doc.para_mut(StoryRef::Body, &Path::top(24)).unwrap();
+        hidden.format(0, 2, &|props| props.hidden = Some(true)).unwrap();
+        assert!(!rules(&mut Session::new(doc)).iter().any(|(_, rule)| rule == "typedList"));
     }
 }
