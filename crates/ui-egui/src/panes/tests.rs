@@ -534,6 +534,35 @@ mod comment_wrapping {
         assert!(!crate::panes::has_comment_drafts(h.state()));
     }
 
+    /// #9390: a script resolving one thread writes only that thread's drafts. A comment edit and a half-typed reply
+    /// in another thread stay drafts.
+    #[test]
+    fn resolving_a_thread_leaves_another_threads_drafts_alone() {
+        use craft::behavior::Selection;
+        use craft::review::ThreadId;
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        const SECOND: &str = "Second comment.";
+        let mut h = pane(&["First comment.".to_owned(), SECOND.to_owned()]);
+        let ids: Vec<u32> = h.state().session.doc.comments.keys().copied().collect();
+        let field = field_lines(&h, "Comment", SECOND).0.center();
+        click_at(&mut h, field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Typed.");
+        let app = h.state_mut();
+        app.canvas.comments.selected = Selection::single(ThreadId(u64::from(ids[1])));
+        app.canvas.comments.reply = "Half a reply".into();
+
+        app.execute("review.resolveComment", json!({"id": ids[0]})).unwrap();
+        let doc = &app.session.doc;
+        assert!(doc.comments[&ids[0]].resolved);
+        assert_eq!(doc.plain_text(StoryRef::Part(doc.comments[&ids[1]].part)), SECOND);
+        assert!(doc.comments.values().all(|c| c.parent != Some(ids[1])), "no reply was posted to the other thread");
+        assert!(app.canvas.comments.editing.is_some());
+        assert_eq!(app.canvas.comments.reply, "Half a reply");
+    }
+
     /// #9389: a refused `review.resolveComment` (missing comment at caret, bad id, or unknown id)
     /// must not commit pending comment drafts or push undo steps.
     #[test]

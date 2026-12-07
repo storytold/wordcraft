@@ -772,11 +772,7 @@ mod tests {
             wheel_commits: Vec<bool>,
         }
 
-        let entries = vec![
-            craft::ui::contract::Entry::new("14".to_owned(), "14"),
-            craft::ui::contract::Entry::new("15".to_owned(), "15"),
-            craft::ui::contract::Entry::new("16".to_owned(), "16"),
-        ];
+        let entries: Vec<craft::ui::contract::Entry<String>> = Vec::new();
         let mut h = crate::test_harness::builder().with_size(vec2(320.0, 120.0)).build_ui_state(
             move |ui, state: &mut State| {
                 let key = egui::Id::unique("test.wheelRun");
@@ -806,24 +802,33 @@ mod tests {
         h.step();
         h.step();
 
-        // Scroll outside the box in the same pass as typing a draft, then commit with Tab (no Enter).
+        // Type "1" first so the draft gesture is already active, then wheel outside the box in the
+        // same pass as typing "7", then commit by clicking outside (no Enter).
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.step();
         h.step();
-        h.event(egui::Event::PointerMoved(egui::pos2(box_rect.max.x + 80.0, box_rect.max.y + 40.0)));
-        h.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: egui::Modifiers::NONE,
-            source: egui::MouseWheelSource::Wheel,
-        });
-        h.event(egui::Event::Text("15".into()));
+        h.event(egui::Event::Text("1".into()));
         h.step();
-        h.key_press(egui::Key::Tab);
+        let outside = egui::pos2(box_rect.max.x + 80.0, box_rect.max.y + 40.0);
+        h.event(egui::Event::PointerMoved(outside));
+        h.step();
+        h.input_mut().events.extend([
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            },
+            egui::Event::Text("7".into()),
+        ]);
+        h.step();
+        h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
         h.step();
         h.step();
-        assert_eq!(h.state().size, "15");
+        assert_eq!(h.state().size, "17");
         assert_eq!(h.state().wheel_commits, vec![false], "wheel outside box must not start a wheel run");
     }
 }

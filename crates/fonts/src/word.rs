@@ -188,8 +188,23 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
 /// (`dejavusansmono`, `DEJAVUSANSMONO`, `sourcecodepro`), so `Unicode`, `Monotype`, and `Barcode`
 /// do not match `code` or `mono` (#9542, #9694, #9740).
 fn is_mono_name(family: &str) -> bool {
-    const STYLE_SUFFIXES: [&str; 12] =
-        ["pro", "regular", "bold", "italic", "oblique", "light", "medium", "semibold", "demibold", "extrabold", "black", "thin"];
+    const STYLE_SUFFIXES: [&str; 15] = [
+        "pro",
+        "regular",
+        "bold",
+        "italic",
+        "oblique",
+        "light",
+        "extralight",
+        "ultralight",
+        "semilight",
+        "medium",
+        "semibold",
+        "demibold",
+        "extrabold",
+        "black",
+        "thin",
+    ];
     const CODE_PREFIXES: [&str; 7] = ["fira", "source", "cascadia", "jetbrains", "maple", "lilex", "intelone"];
 
     let bytes = family.as_bytes();
@@ -197,7 +212,8 @@ fn is_mono_name(family: &str) -> bool {
     let is_joined_mono = |run: &[u8]| {
         let lower = run.to_ascii_lowercase();
         let mut stem = std::str::from_utf8(&lower).unwrap_or("");
-        while let Some(prefix) = STYLE_SUFFIXES.iter().find_map(|sfx| stem.strip_suffix(sfx)).filter(|p| !p.is_empty()) {
+        // Shortest remaining stem = longest suffix, so `semibold` is stripped whole, not as `bold` (#9838).
+        while let Some(prefix) = STYLE_SUFFIXES.iter().filter_map(|sfx| stem.strip_suffix(sfx)).min_by_key(|p| p.len()).filter(|p| !p.is_empty()) {
             stem = prefix;
         }
         if (stem.ends_with("mono") && !stem.ends_with("kimono")) || stem.ends_with("monospace") || stem.ends_with("monospaced") {
@@ -1388,6 +1404,28 @@ mod tests {
             "FREE 3 OF 9 BARCODE",
         ] {
             assert!(!uses_generic_serif_or_monospace_fallback(sans), "{sans} should not use MONO");
+        }
+    }
+
+    /// #9838: a joined name ending in `semibold`, `demibold` or `extrabold` loses the whole weight,
+    /// not just its trailing `bold`, so the stem still ends in `mono` or `code`.
+    #[test]
+    fn joined_mono_names_with_compound_bold_weights_use_mono() {
+        for mono in ["jetbrainsmonosemibold", "ubuntumonodemibold", "JETBRAINSMONOEXTRABOLD", "sourcecodeprosemibold"] {
+            assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
+        }
+    }
+
+    /// #9843: joined compound-light styles leave the same monospace stem as plain light.
+    #[test]
+    fn joined_mono_names_with_compound_light_weights_use_mono() {
+        for mono in ["jetbrainsmonoextralight", "robotomonoultralight", "UBUNTUMONOSEMILIGHT", "sourcecodeproextralightitalic"] {
+            assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
+        }
+        for sans in
+            ["lucidasansunicodeextralight", "monotypecorsivaultralight", "free3of9barcodesemilight", "kimonosemilight", "paperclipcodeultralight"]
+        {
+            assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
         }
     }
 }
