@@ -40,7 +40,11 @@ fn part_bytes(part: &Part) -> &[u8] {
 
 // Read metadata through the start of the body, stopping at the first body content.
 fn html_base_href(html: &str) -> Option<String> {
-    let options = Options { drop: &["script", "style", "title", "noscript"], raw_text: &["textarea", "xmp", "iframe"], ..Options::default() };
+    let options = Options {
+        drop: &["script", "style", "title", "noscript", "noframes"],
+        raw_text: &["textarea", "xmp", "iframe", "noembed"],
+        ..Options::default()
+    };
     let mut templates = 0;
     for token in Lexer::with(html.trim_start_matches('\u{feff}'), options) {
         match token {
