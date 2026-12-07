@@ -15,10 +15,10 @@ pub fn use_settings_dir(dir: PathBuf) -> Result<(), String> {
 }
 
 /// The app's settings folder (preferences, logs, token files): macOS
-/// `~/Library/Application Support/WordCraft`, Windows `%APPDATA%\WordCraft`, otherwise
-/// `$XDG_CONFIG_HOME/wordcraft` or `~/.config/wordcraft`.
+/// `~/Library/Application Support/SigmaWriter`, Windows `%APPDATA%\SigmaWriter`, otherwise
+/// `$XDG_CONFIG_HOME/sigmawriter` or `~/.config/sigmawriter`.
 /// A folder chosen by the app through [`use_settings_dir`] wins: it is a launch decision, not
-/// an environment variable a child or a wrapper might have inherited. `WORDCRAFT_PROFILE_DIR`
+/// an environment variable a child or a wrapper might have inherited. `SIGMAWRITER_PROFILE_DIR`
 /// overrides the entire folder for isolated runs otherwise.
 pub fn settings_dir() -> Option<PathBuf> {
     settings_dir_with(CHOSEN.get(), |k| std::env::var_os(k))
@@ -28,7 +28,7 @@ fn settings_dir_with(chosen: Option<&PathBuf>, mut env: impl FnMut(&str) -> Opti
     if let Some(path) = chosen {
         return Some(path.clone());
     }
-    if let Some(path) = env("WORDCRAFT_PROFILE_DIR").filter(|p| !p.is_empty()) {
+    if let Some(path) = env("SIGMAWRITER_PROFILE_DIR").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(path));
     }
     platform_settings_dir_for(env)
@@ -42,11 +42,11 @@ fn platform_settings_dir() -> Option<PathBuf> {
 
 fn platform_settings_dir_for(mut env: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
-        env("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/WordCraft"))
+        env("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/SigmaWriter"))
     } else if cfg!(windows) {
-        env("APPDATA").map(|a| PathBuf::from(a).join("WordCraft"))
+        env("APPDATA").map(|a| PathBuf::from(a).join("SigmaWriter"))
     } else {
-        env("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config"))).map(|c| c.join("wordcraft"))
+        env("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config"))).map(|c| c.join("sigmawriter"))
     }
 }
 
@@ -90,7 +90,7 @@ mod tests {
         assert_eq!(parse_instance_id("instance-id=a b\n"), None);
         assert_eq!(parse_instance_id("instance-id=..\n"), None);
         assert_eq!(parse_instance_id("instance-id=\n"), None);
-        assert_eq!(parse_instance_id("app=ai.storyteller.wordcraft\n"), None);
+        assert_eq!(parse_instance_id("app=org.openw4.sigmawriter\n"), None);
     }
 
     #[test]
@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn key_file_per_instance() {
-        let dir = Path::new("/settings/wordcraft");
+        let dir = Path::new("/settings/sigmawriter");
         assert_eq!(key_path_for(dir, Some("1234"), 7981), dir.join("control-key.1234"));
         assert_eq!(key_path_for(dir, None, 7981), dir.join("control-key.local-7981"));
         assert_eq!(key_path_for(dir, None, 7982), dir.join("control-key.local-7982"));
@@ -124,14 +124,14 @@ mod tests {
         })
         .expect("settings_dir should return Some when platform env var is set");
         let default_name = default_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        assert!(default_name == "wordcraft" || default_name == "WordCraft", "{}", default_dir.display());
+        assert!(default_name == "sigmawriter" || default_name == "SigmaWriter", "{}", default_dir.display());
         assert_eq!(settings_dir_with(None, |_| None), None);
 
-        let override_dir = settings_dir_with(None, |key| (key == "WORDCRAFT_PROFILE_DIR").then(|| "/tmp/profile".into()));
+        let override_dir = settings_dir_with(None, |key| (key == "SIGMAWRITER_PROFILE_DIR").then(|| "/tmp/profile".into()));
         assert_eq!(override_dir.as_deref(), Some(Path::new("/tmp/profile")));
 
         let empty_override = settings_dir_with(None, |key| match key {
-            "WORDCRAFT_PROFILE_DIR" => Some("".into()),
+            "SIGMAWRITER_PROFILE_DIR" => Some("".into()),
             "HOME" | "APPDATA" | "XDG_CONFIG_HOME" => Some("/tmp/base".into()),
             _ => None,
         });

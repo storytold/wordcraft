@@ -1,7 +1,7 @@
 //! App-owned nightly profile specification for `craft-nightly`; no stable fallback, migration or
 //! process environment changes.
 //!
-//! WordCraft keeps all of its user state in one settings folder (`wordcraft_control_key::settings_dir`):
+//! SigmaWriter keeps all of its user state in one settings folder (`wordcraft_control_key::settings_dir`):
 //! `config.toml`, `window.json`, `logs/`, `recovery/`, `fonts/`, `Templates/`,
 //! `custom-dictionary.txt` and the control token files. The suite's shared font store
 //! (`Craft Fonts` / `craft-fonts`, which also holds installed Language packs) is the one other
@@ -13,15 +13,15 @@ use std::path::PathBuf;
 
 use craft_nightly::AppProfileSpec;
 
-pub const APP_ID: &str = "wordcraft";
-pub const DISPLAY_NAME: &str = "WordCraft";
-pub const STABLE_PACKAGE_ID: &str = "ai.storyteller.wordcraft";
-pub const NIGHTLY_PACKAGE_ID: &str = "ai.storyteller.wordcraft.nightly";
-pub const STABLE_DIR_NAMES: &[&str] = &["wordcraft", "WordCraft", "craft-fonts", "Craft Fonts"];
-pub const FORBIDDEN_ENV_VARS: &[&str] = &["WORDCRAFT_PROFILE_DIR"];
+pub const APP_ID: &str = "sigmawriter";
+pub const DISPLAY_NAME: &str = "SigmaWriter";
+pub const STABLE_PACKAGE_ID: &str = "org.openw4.sigmawriter";
+pub const NIGHTLY_PACKAGE_ID: &str = "org.openw4.sigmawriter.nightly";
+pub const STABLE_DIR_NAMES: &[&str] = &["sigmawriter", "SigmaWriter", "craft-fonts", "Craft Fonts"];
+pub const FORBIDDEN_ENV_VARS: &[&str] = &["SIGMAWRITER_PROFILE_DIR"];
 pub const FOLDER_ONLY_ENTRIES: &[&str] = &["recovery", "logs", "fonts", "Templates", "FontStore"];
 
-/// Returns WordCraft's `craft-nightly` isolation specification, including OS-specific installation
+/// Returns SigmaWriter's `craft-nightly` isolation specification, including OS-specific installation
 /// and sandbox roots that must never overlap a nightly profile.
 pub fn spec() -> AppProfileSpec {
     spec_with(|key| std::env::var_os(key))
@@ -60,30 +60,30 @@ fn extra_forbidden_roots_with(env: impl Fn(&str) -> Option<OsString>) -> Vec<Pat
         if let Some(local) =
             non_empty_abs(&env, "LOCALAPPDATA").or_else(|| non_empty_abs(&env, "USERPROFILE").map(|p| p.join("AppData").join("Local")))
         {
-            roots.push(local.join("Programs").join("ArtCraft").join("WordCraft"));
+            roots.push(local.join("Programs").join("OpenW4").join("SigmaWriter"));
         }
         for key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(base) = non_empty_abs(&env, key) {
-                roots.push(base.join("ArtCraft").join("WordCraft"));
+                roots.push(base.join("OpenW4").join("SigmaWriter"));
             }
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         // Native packages' locations and the stable Flatpak's per-app data folder.
-        roots.extend(["/usr/bin/wordcraft", "/usr/local/bin/wordcraft", "/opt/wordcraft"].map(PathBuf::from));
+        roots.extend(["/usr/bin/sigmawriter", "/usr/local/bin/sigmawriter", "/opt/sigmawriter"].map(PathBuf::from));
         if let Some(home) = non_empty_abs(&env, "HOME") {
-            roots.push(home.join(".var/app/ai.storyteller.wordcraft"));
+            roots.push(home.join(".var/app/org.openw4.sigmawriter"));
         }
     }
     #[cfg(target_os = "macos")]
     {
-        roots.push(PathBuf::from("/Applications/WordCraft.app"));
+        roots.push(PathBuf::from("/Applications/SigmaWriter.app"));
         if let Some(home) = non_empty_abs(&env, "HOME") {
             let library = home.join("Library");
-            roots.push(library.join("Preferences/ai.storyteller.wordcraft.plist"));
-            roots.push(library.join("Saved Application State/ai.storyteller.wordcraft.savedState"));
-            roots.push(home.join("Applications/WordCraft.app"));
+            roots.push(library.join("Preferences/org.openw4.sigmawriter.plist"));
+            roots.push(library.join("Saved Application State/org.openw4.sigmawriter.savedState"));
+            roots.push(home.join("Applications/SigmaWriter.app"));
         }
     }
     #[cfg(not(any(unix, target_os = "windows")))]
@@ -149,10 +149,10 @@ mod tests {
     fn linux_extra_forbidden_roots_cover_native_packages_and_stable_flatpak() {
         let env = BTreeMap::from([(String::from("HOME"), OsString::from("/home/tester"))]);
         let roots = extra_forbidden_roots_with(|k| env.get(k).cloned());
-        assert!(roots.contains(&PathBuf::from("/usr/bin/wordcraft")));
-        assert!(roots.contains(&PathBuf::from("/usr/local/bin/wordcraft")));
-        assert!(roots.contains(&PathBuf::from("/opt/wordcraft")));
-        assert!(roots.contains(&PathBuf::from("/home/tester/.var/app/ai.storyteller.wordcraft")));
+        assert!(roots.contains(&PathBuf::from("/usr/bin/sigmawriter")));
+        assert!(roots.contains(&PathBuf::from("/usr/local/bin/sigmawriter")));
+        assert!(roots.contains(&PathBuf::from("/opt/sigmawriter")));
+        assert!(roots.contains(&PathBuf::from("/home/tester/.var/app/org.openw4.sigmawriter")));
     }
 
     #[cfg(target_os = "macos")]
@@ -160,10 +160,10 @@ mod tests {
     fn macos_extra_forbidden_roots_cover_bundles_plist_and_saved_state() {
         let env = BTreeMap::from([(String::from("HOME"), OsString::from("/Users/tester"))]);
         let roots = extra_forbidden_roots_with(|k| env.get(k).cloned());
-        assert!(roots.contains(&PathBuf::from("/Applications/WordCraft.app")));
-        assert!(roots.contains(&PathBuf::from("/Users/tester/Applications/WordCraft.app")));
-        assert!(roots.contains(&PathBuf::from("/Users/tester/Library/Preferences/ai.storyteller.wordcraft.plist")));
-        assert!(roots.contains(&PathBuf::from("/Users/tester/Library/Saved Application State/ai.storyteller.wordcraft.savedState")));
+        assert!(roots.contains(&PathBuf::from("/Applications/SigmaWriter.app")));
+        assert!(roots.contains(&PathBuf::from("/Users/tester/Applications/SigmaWriter.app")));
+        assert!(roots.contains(&PathBuf::from("/Users/tester/Library/Preferences/org.openw4.sigmawriter.plist")));
+        assert!(roots.contains(&PathBuf::from("/Users/tester/Library/Saved Application State/org.openw4.sigmawriter.savedState")));
     }
 
     #[cfg(target_os = "windows")]
@@ -175,9 +175,9 @@ mod tests {
             (String::from("ProgramFiles(x86)"), OsString::from(r"C:\Program Files (x86)")),
         ]);
         let roots = extra_forbidden_roots_with(|k| env.get(k).cloned());
-        assert!(roots.contains(&PathBuf::from(r"C:\Users\tester\AppData\Local\Programs\ArtCraft\WordCraft")));
-        assert!(roots.contains(&PathBuf::from(r"C:\Program Files\ArtCraft\WordCraft")));
-        assert!(roots.contains(&PathBuf::from(r"C:\Program Files (x86)\ArtCraft\WordCraft")));
+        assert!(roots.contains(&PathBuf::from(r"C:\Users\tester\AppData\Local\Programs\OpenW4\SigmaWriter")));
+        assert!(roots.contains(&PathBuf::from(r"C:\Program Files\OpenW4\SigmaWriter")));
+        assert!(roots.contains(&PathBuf::from(r"C:\Program Files (x86)\OpenW4\SigmaWriter")));
     }
 
     #[test]

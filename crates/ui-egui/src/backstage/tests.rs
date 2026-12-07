@@ -552,7 +552,7 @@ fn save_as_saves_in_wordcraft_when_the_system_dialog_never_shows() {
     a.run("text.insert", json!({"text": "Saved past a silent portal"})).unwrap();
     let mut h = file_page(a, "saveAs");
     assert!(files.requests().is_empty(), "nothing is asked until a button is pressed");
-    h.get_by_label("Browse in WordCraft…").click();
+    h.get_by_label("Browse in SigmaWriter…").click();
     h.run_steps(6);
     let asked = files.requests();
     assert_eq!(asked.len(), 1, "one pick: {asked:?}");
@@ -573,7 +573,7 @@ fn save_as_saves_in_wordcraft_when_the_system_dialog_never_shows() {
 fn export_page_offers_wordcrafts_own_browser() {
     let files = Arc::new(ScriptedFiles::new());
     let mut h = file_page(app_with_files(&files), "export");
-    h.get_by_label("Browse in WordCraft…").click();
+    h.get_by_label("Browse in SigmaWriter…").click();
     h.run_steps(4);
     let asked = files.requests();
     let request = asked.last().expect("the button asked the file service");

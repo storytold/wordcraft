@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata (software centres, Flathub). Template: package.sh and the Flatpak
+     manifest substitute @VERSION@ and @DATE@ from Cargo.toml and the build date. -->
+<component type="desktop-application">
+  <id>org.openw4.sigmawriter</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>SigmaWriter</name>
+  <summary>Write and design documents; open and save Word files</summary>
+  <developer id="org.openw4">
+    <name>OpenW4</name>
+  </developer>
+  <description>
+    <p>
+      SigmaWriter is a fast, open-source word processor with a familiar ribbon: styles, tables, track changes, references, mail merge, and .docx, PDF, ODT, RTF, HTML and Markdown files. It can be driven by AI agents over MCP.
+    </p>
+  </description>
+  <launchable type="desktop-id">org.openw4.sigmawriter.desktop</launchable>
+  <icon type="stock">org.openw4.sigmawriter</icon>
+  <!-- Only url types known to appstream 0.15 (Ubuntu 22.04, where CI validates): no vcs-browser. -->
+  <url type="homepage">https://github.com/OpenW4/SigmaWriter</url>
+  <url type="bugtracker">https://github.com/OpenW4/SigmaWriter/issues</url>
+  <url type="help">https://github.com/OpenW4/SigmaWriter</url>
+  <url type="contact">https://github.com/OpenW4/SigmaWriter/issues</url>
+  <categories>
+    <category>Office</category>
+    <category>WordProcessor</category>
+  </categories>
+  <keywords>
+    <keyword>word processor</keyword>
+    <keyword>docx</keyword>
+    <keyword>document</keyword>
+    <keyword>writer</keyword>
+  </keywords>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The Open Studio Handbook sample with the Navigation pane</caption>
+      <image>https://raw.githubusercontent.com/OpenW4/SigmaWriter/main/docs/images/hero.png</image>
+    </screenshot>
+  </screenshots>
+  <branding>
+    <color type="primary" scheme_preference="light">#55e0c1</color>
+    <color type="primary" scheme_preference="dark">#14233d</color>
+  </branding>
+  <requires>
+    <display_length compare="ge">760</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>tablet</control>
+  </supports>
+  <!-- Document types SigmaWriter opens (#295), as in the desktop entry's MimeType=. -->
+  <provides>
+    <binary>sigmawriter</binary>
+    <mediatype>application/vnd.openxmlformats-officedocument.wordprocessingml.document</mediatype>
+    <mediatype>application/vnd.ms-word.document.macroEnabled.12</mediatype>
+    <mediatype>application/vnd.openxmlformats-officedocument.wordprocessingml.template</mediatype>
+    <mediatype>application/vnd.ms-word.template.macroEnabled.12</mediatype>
+    <mediatype>application/msword</mediatype>
+    <mediatype>application/msword-template</mediatype>
+    <mediatype>application/vnd.oasis.opendocument.text</mediatype>
+    <mediatype>application/rtf</mediatype>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

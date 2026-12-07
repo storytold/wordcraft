@@ -30,11 +30,11 @@ use crate::backend::{Backend, Remote};
 pub use craft::automation::agents::WhenAppClosed;
 
 /// The id the ArtCraft Launcher's app list names WordCraft by (its catalog id).
-pub const LAUNCHER_APP_ID: &str = "wordcraft";
+pub const LAUNCHER_APP_ID: &str = "sigmawriter";
 /// The app's name in messages and in its default agent folder.
-pub const APP_NAME: &str = "WordCraft";
+pub const APP_NAME: &str = "SigmaWriter";
 /// The desktop app's file name beside the CLI (without `.exe`).
-const APP_EXE: &str = "wordcraft";
+const APP_EXE: &str = "sigmawriter";
 
 /// The part of the app's saved settings `mcp` reads: File › Options › Agents, the `integrations`
 /// section of `config.toml`, read as the app's settings store reads it.
@@ -45,7 +45,7 @@ struct AgentPrefs {
 }
 
 impl Settings for AgentPrefs {
-    const APP_ID: &'static str = "wordcraft";
+    const APP_ID: &'static str = "sigmawriter";
     const SCHEMA_VERSION: u32 = 1;
 }
 
@@ -106,7 +106,7 @@ impl LiveConfig {
         }
     }
 
-    /// [`Self::new`] for the app's own settings folder (`WORDCRAFT_PROFILE_DIR`, otherwise the
+    /// [`Self::new`] for the app's own settings folder (`SIGMAWRITER_PROFILE_DIR`, otherwise the
     /// platform's); `None` without one (no home folder).
     pub fn installed() -> Option<Self> {
         wordcraft_control_key::settings_dir().map(Self::new)
@@ -217,7 +217,8 @@ impl Backend for Live {
 /// How to start the desktop app that ships beside the CLI at `cli` (detached, with no standard
 /// streams: the CLI's carry the MCP protocol, and the app must outlive the MCP client).
 pub fn launcher(cli: &Path) -> Option<LaunchFn> {
-    agents::launcher(cli, APP_EXE)
+    let app_exe = if cli.file_stem().is_some_and(|name| name == "wordcraft-cli") { "wordcraft" } else { APP_EXE };
+    agents::launcher(cli, app_exe)
 }
 
 #[cfg(test)]

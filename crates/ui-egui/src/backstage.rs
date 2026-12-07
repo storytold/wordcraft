@@ -295,7 +295,7 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
 fn footer_links(ui: &mut Ui, show_discord: bool, choice: &MenuChoice) {
     if show_discord
         && clicked(
-            &Button::new(label("Discord community"))
+            &Button::new(label("Support on GitHub"))
                 .id_salt("backstage-discord")
                 .variant(Variant::GHOST)
                 .sizing(Sizing::FillWidth)

@@ -212,7 +212,7 @@ fn autosave_option_reflects_document_opt_out_and_reenables_on_tick() {
     );
     options_frames(&mut h, 3);
 
-    let box_label = "AutoSave documents you have saved in WordCraft";
+    let box_label = "AutoSave documents you have saved in SigmaWriter";
     assert_eq!(
         h.get_by_role_and_label(egui::accesskit::Role::CheckBox, box_label).accesskit_node().toggled(),
         Some(egui::accesskit::Toggled::False),
