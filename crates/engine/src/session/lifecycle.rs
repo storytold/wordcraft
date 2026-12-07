@@ -103,6 +103,7 @@ impl Session {
             default_user_dict_path: None,
             dirty,
             clipboard: None,
+            clipboard_styles: None,
             pending_move,
             clipboard_text: String::new(),
             clipboard_html: String::new(),
