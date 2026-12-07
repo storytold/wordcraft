@@ -5,7 +5,7 @@
 // PLAN: `Cargo.toml` (app-hub) needs `craft-pages`, `craft-ui-canvas`, `craft-review` and `craft-behavior`
 // as dependencies for the paths below.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use craft::pages::ui::reading::{ReadingMetrics, reading_size};
 use craft::pages::ui::{GoTo, MarkArea, MarkKind, PageBody, PageView, PageViewState, PlacedPage, ReadingNav, ReadingState, ReadingView, TextMarks};
 use craft::ui::canvas::{Autoscroll, ContextSource, MiddleButton, NavigationOptions, ToolHost, ToolHostResponse, ToolPass, WheelScheme};
 use craft::ui::contract::Show as _;
+use craft::ui::primitives::PaintSlot;
 
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus::{self, EditSet, FocusTarget};
@@ -756,6 +757,39 @@ fn same_placement(a: &DocLayout, b: &DocLayout) -> bool {
     a.pages.len() == b.pages.len() && a.pages.iter().zip(&b.pages).all(|(x, y)| x.w == y.w && x.h == y.h)
 }
 
+/// The text marks and gridlines of a pass, painted under the canvas controls.
+struct Marks<'a> {
+    /// The marks from before the pass's keys.
+    areas: &'a [MarkArea],
+    /// The layout the pass shows, and the document's before the pass's keys.
+    layout: &'a Arc<DocLayout>,
+    laid_before: &'a Arc<DocLayout>,
+    /// The selection's rects as the pass's edit left them, where that differs from the ones before it.
+    edited: RefCell<Option<Vec<(usize, wordcraft_geom::Rect)>>>,
+}
+
+impl Marks<'_> {
+    /// Paints them into `slot` (reserved under the controls), from the document as the pass's edit left it, or from
+    /// the preview's layout while one is shown.
+    fn paint(&self, app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>, slot: PaintSlot) {
+        let shown = if Arc::ptr_eq(self.layout, self.laid_before) { app.session.layout() } else { self.layout.clone() };
+        let fresh_areas;
+        let mut areas = self.areas;
+        let mut edited = None;
+        if body.pass.is_some() && !Arc::ptr_eq(&shown, self.layout) {
+            let selected = selection_page_rects(app, &shown);
+            fresh_areas = mark_areas(app, &shown, &selected);
+            areas = &fresh_areas;
+            edited = Some(selected);
+        }
+        *self.edited.borrow_mut() = edited;
+        let after = PaintSlot::reserve(&ui.painter_at(body.rect));
+        TextMarks::over(body.pages).areas(areas).show_at(ui, body.rect);
+        gridlines::show(app, ui, &shown, body);
+        slot.extend(ui.ctx(), after.take_after(ui.ctx()));
+    }
+}
+
 /// Runs the one page tool of this pass: the ink or table pen while one is on, else the text tool.
 fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass) -> ToolHostResponse {
     // Page keys reach the page in every tool mode, once per pass, before the host runs.
@@ -883,6 +917,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .cached(&app.canvas.described);
     let regions = crate::table_pen::regions(app, layout);
 
+    let marks = Marks { areas: &areas, layout, laid_before: &laid_before, edited: RefCell::new(None) };
     let mut tool_response: Option<ToolHostResponse> = None;
     let mut strip_click: Option<Pos2> = None;
     let mut caret_after = None;
@@ -916,6 +951,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             |ui, body, app| {
                 // Canvas controls take their presses first, then the tool host runs: before the pictures are asked for,
                 // so a typed key's text is in the pictures of its own pass.
+                // The marks lie under the controls: their place is kept here, and they are painted into it after the tool.
+                let marks_at = PaintSlot::reserve(&ui.painter_at(body.rect));
                 crate::content_controls::show(app, ui, layout, body);
                 strip_click = equation_frame::show(app, ui, layout, body);
                 crate::crop::show(app, ui, layout, body);
@@ -926,7 +963,10 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 crate::table_resize::show(app, ui, layout, body);
                 crate::ink::show(app, ui, layout, body);
                 crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
-                let pass = body.pass?;
+                let Some(pass) = body.pass else {
+                    marks.paint(app, ui, body, marks_at);
+                    return None;
+                };
                 ran = true;
                 let response = run_page_tool(app, ui, layout, body, pass);
                 // A right click the page tool left asks for the menu: what it clicked becomes the selection first, so
@@ -934,12 +974,15 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 if let Some(request) = response.context.filter(|r| !matches!(r.source, ContextSource::Key)) {
                     input::handle_secondary_selection(app, body, layout, request.at);
                 }
-                // The pass's keys and press may have changed the document: the pictures this pass asks for show it.
+                // The pass's keys and press may have changed the document: the pictures this pass asks for show it. Not
+                // with a command preview on (the pass shows another layout than the document's), nor where the edit moved
+                // the pages (the pass is run again).
                 let fresh = app.session.layout();
-                if !Arc::ptr_eq(&laid_before, &fresh) {
+                if !Arc::ptr_eq(&laid_before, &fresh) && Arc::ptr_eq(layout, &laid_before) && same_placement(&laid_before, &fresh) {
                     let at = fresh.caret_on(&preview_sel(app).unwrap_or(app.session.sel_ends()).focus, app.session.page_hint);
                     source.refresh(app, &fresh, at.map(|c| c.page));
                 }
+                marks.paint(app, ui, body, marks_at);
                 let view = response.view;
                 tool_response = Some(response);
                 view
@@ -947,19 +990,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             |ui, body, app| {
                 body_rect = body.rect;
                 body_view = Some(body.view);
-                // What the pass's keys changed shows in the marks: from the layout as it is now.
                 let fresh = app.session.layout();
-                let changed = !Arc::ptr_eq(&laid_before, &fresh);
-                let (selected_now, areas_now);
-                let (selected, areas) = if changed && body.pass.is_some() {
-                    selected_now = selection_page_rects(app, &fresh);
-                    areas_now = mark_areas(app, &fresh, &selected_now);
-                    (&selected_now, &areas_now)
-                } else {
-                    (&selected, &areas)
-                };
-                TextMarks::over(body.pages).areas(areas).show_at(ui, body.rect);
-                gridlines::show(app, ui, layout, body);
+                let edited = marks.edited.borrow();
+                let selected = edited.as_ref().unwrap_or(&selected);
                 if let Some(pass) = body.pass {
                     caret::paint_caret(app, ui, pass, body, Env::of(ui).motion.mode);
                     // This pass's keys and press have moved the caret: follow it, not the one from before the pass.
@@ -1019,7 +1052,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     if ran && !Arc::ptr_eq(&laid_before, &app.session.layout()) {
         // The pictures of this pass show the edit already: the pass is run again only where the edit moved the pages.
         let now = app.session.layout();
-        if same_placement(&laid_before, &now) {
+        if same_placement(&laid_before, &now) && Arc::ptr_eq(layout, &laid_before) {
             ui.ctx().request_repaint();
         } else {
             ui.ctx().request_discard("the page's input moved the pages");
