@@ -38,6 +38,14 @@ const LINE_RATIO: f32 = 1.12;
 /// Points either side of a stroke's vertical extent whose lines still join its map: a stroke on
 /// a line's edge, or just above its text, meets that line.
 const BAND_MARGIN: f32 = 8.0;
+/// How far apart (points, as a share of the stroke's size, within fixed bounds) the way out and
+/// the way back may be and still be the same ground: a cross-out drawn back over itself overlaps
+/// itself within a few points, where a loop's two legs are a line of text apart at least.
+const RETRACE_RATIO: f32 = 0.05;
+const RETRACE_MIN: f32 = 2.0;
+const RETRACE_MAX: f32 = 8.0;
+/// Most points sampled from each leg of a stroke when checking whether it retraces itself.
+const RETRACE_SAMPLES: usize = 48;
 
 /// A gesture recognised in a stroke.
 #[derive(Clone, Debug, PartialEq)]
@@ -346,8 +354,55 @@ fn shoelace(p: &[[f32; 2]]) -> f32 {
     twice
 }
 
-/// Whether a stroke goes around and comes back: its ends meet, it is longer than its bounds, and
-/// it encloses much of those bounds (a doubled-back line doesn't).
+/// `n` points spread evenly along the path `p`, its ends included.
+fn sample(p: &[[f32; 2]], n: usize) -> Vec<[f32; 2]> {
+    let (Some(first), Some(last)) = (p.first().copied(), p.last().copied()) else { return Vec::new() };
+    let total = path_len(p);
+    if n < 2 || total <= 0.0 {
+        return vec![first, last];
+    }
+    let step = total / (n - 1) as f32;
+    let mut out = Vec::with_capacity(n);
+    let (mut want, mut walked) = (0.0f32, 0.0f32);
+    for w in p.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let len = dist(a, b);
+        while out.len() < n - 1 && want <= walked + len {
+            let t = if len > 0.0 { ((want - walked) / len).clamp(0.0, 1.0) } else { 0.0 };
+            out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+            want += step;
+        }
+        walked += len;
+    }
+    out.push(last);
+    out
+}
+
+/// Whether the stroke runs out and comes back over the same ground: a cross-out drawn back over
+/// itself, which a loop never does. The way out is the leg from the start to the stroke's
+/// farthest point from it, the way back the rest; the stroke is doubled back when most of the
+/// way back lies within a few points of the way out.
+fn doubled_back(p: &[[f32; 2]], size: f32) -> bool {
+    let Some(first) = p.first().copied() else { return false };
+    let (mut turn, mut far) = (0usize, 0.0f32);
+    for (i, q) in p.iter().enumerate() {
+        let d = dist(first, *q);
+        if d > far {
+            (turn, far) = (i, d);
+        }
+    }
+    let (Some(way_out), Some(way_back)) = (p.get(..=turn), p.get(turn..)) else { return false };
+    let back = sample(way_back, RETRACE_SAMPLES);
+    let Some(rest) = back.get(1..).filter(|r| !r.is_empty()) else { return false };
+    let tol = (RETRACE_RATIO * size).clamp(RETRACE_MIN, RETRACE_MAX);
+    let out = sample(way_out, RETRACE_SAMPLES);
+    let near = rest.iter().filter(|q| out.windows(2).any(|w| seg_distance(w[0], w[1], **q) <= tol)).count();
+    near * 5 >= rest.len() * 4
+}
+
+/// Whether a stroke goes around and comes back: its ends meet, it is longer than its bounds, it
+/// does not retrace its own path, and it encloses much of those bounds (a doubled-back line
+/// doesn't).
 fn loop_shape(p: &[[f32; 2]]) -> bool {
     let (Some(first), Some(last)) = (p.first(), p.last()) else { return false };
     let [_, _, w, h] = bbox(p);
@@ -358,6 +413,9 @@ fn loop_shape(p: &[[f32; 2]]) -> bool {
     let perim = path_len(p);
     let gap = dist(*first, *last);
     if gap > 0.25 * perim || perim < 2.0 * size {
+        return false;
+    }
+    if doubled_back(p, size) {
         return false;
     }
     shoelace(p).abs() >= 0.18 * w * h
@@ -530,27 +588,27 @@ fn backwards_l(p: &[[f32; 2]]) -> Option<[f32; 2]> {
         return None;
     }
     let s = simplify(p, (0.08 * size).max(0.5));
-    if s.len() != 3 {
+    let [a, corner, b] = s.as_slice() else { return None };
+    let (a, corner, b) = (*a, *corner, *b);
+    // The corner is the middle point whichever way round the L was drawn: one arm rises from it
+    // (the vertical one) and the other runs left from it. Which end is which follows from the
+    // arms' directions, not from which point is lowest, so an arm that slopes a little, or a
+    // stroke drawn from its other end, reads the same.
+    let (la, lb) = (dist(a, corner), dist(b, corner));
+    if la < 10.0 || lb < 10.0 {
         return None;
     }
-    let (Some(top), Some(corner), Some(side)) = (s.first(), s.get(1), s.get(2)) else { return None };
-    // Normalise to the corner being the lowest point, with one arm from above and the other
-    // going left.
-    let (top, corner, side) = if corner[1] >= top[1] && corner[1] >= side[1] {
-        (*top, *corner, *side)
-    } else if top[1] >= corner[1] && top[1] >= side[1] {
-        (*corner, *top, *side)
+    let rises = |end: [f32; 2], len: f32| (end[0] - corner[0]).abs() <= 0.3 * len && corner[1] >= end[1] + 0.6 * len;
+    let left = |end: [f32; 2], len: f32| (end[1] - corner[1]).abs() <= 0.3 * len && end[0] <= corner[0] - 0.6 * len;
+    let (top, lv, lh) = if rises(a, la) && left(b, lb) {
+        (a, la, lb)
+    } else if rises(b, lb) && left(a, la) {
+        (b, lb, la)
     } else {
-        (*top, *side, *corner)
-    };
-    let (lv, lh) = (dist(top, corner), dist(corner, side));
-    if lv < 10.0 || lh < 10.0 {
         return None;
-    }
-    let vertical = (top[0] - corner[0]).abs() <= 0.3 * lv && corner[1] >= top[1] + 0.6 * lv;
-    let left = (side[1] - corner[1]).abs() <= 0.3 * lh && side[0] <= corner[0] - 0.6 * lh;
+    };
     let ratio = lv / lh;
-    (vertical && left && (0.35..=2.8).contains(&ratio) && path_len(p) <= 1.35 * (lv + lh)).then_some(top)
+    ((0.35..=2.8).contains(&ratio) && path_len(p) <= 1.35 * (lv + lh)).then_some(top)
 }
 
 /// Whether the stroke is a single vertical line (so short it couldn't be a backwards L).
@@ -964,6 +1022,43 @@ mod tests {
         let left = across(150.0, 120.0, 120.0);
         l.extend(left.into_iter().skip(1));
         let Some(Gesture::NewLine { at }) = classify(&l, &text) else { panic!("backwards L") };
+        assert_eq!(at.off, 6);
+    }
+
+    #[test]
+    fn a_stroke_drawn_out_and_back_over_text_crosses_it_out_instead_of_looping() {
+        let text = page(&["alpha beta"]);
+        // Out along the line and back a couple of points lower: a cross-out, not a loop.
+        let mut out_and_back = across(105.0, 190.0, 106.0);
+        out_and_back.extend(across(190.0, 105.0, 108.0).into_iter().skip(1));
+        assert_eq!(classify(&out_and_back, &text).map(|g| g.name()), Some("delete"));
+        // Retraced exactly, with no height at all, it is the same cross-out.
+        let mut retraced = across(105.0, 190.0, 106.0);
+        retraced.extend(across(190.0, 105.0, 106.0).into_iter().skip(1));
+        assert_eq!(classify(&retraced, &text).map(|g| g.name()), Some("delete"));
+    }
+
+    #[test]
+    fn a_long_thin_loop_around_a_whole_line_still_selects_it() {
+        let text = page(&["alpha beta gamma"]);
+        let g = classify(&loop_around(Rect::new(100.0, 100.0, 160.0, 12.0)), &text);
+        assert_eq!(g.as_ref().map(|g| g.name()), Some("select"));
+        let Some(Gesture::Select { a, b }) = g else { panic!() };
+        assert_eq!((a.off, b.off), (0, 16), "the whole line");
+    }
+
+    #[test]
+    fn a_backwards_l_is_read_however_its_arm_slopes_or_which_way_it_is_drawn() {
+        let text = page(&["alpha beta"]);
+        // Down, then left with the leftward arm sloping down a little.
+        let mut sloping = down(150.0, 96.0, 120.0);
+        sloping.extend((1..=10).map(|i| [150.0 - 3.0 * i as f32, 120.0 + 0.4 * i as f32]));
+        let Some(Gesture::NewLine { at }) = classify(&sloping, &text) else { panic!("sloping backwards L") };
+        assert_eq!(at.off, 6);
+        // The same shape drawn the other way round: from the left end, to the corner, up.
+        let mut reversed = across(120.0, 150.0, 120.0);
+        reversed.extend(down(150.0, 120.0, 96.0).into_iter().skip(1));
+        let Some(Gesture::NewLine { at }) = classify(&reversed, &text) else { panic!("reversed backwards L") };
         assert_eq!(at.off, 6);
     }
 
