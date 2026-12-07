@@ -10,7 +10,7 @@ use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::overlay::close_popups;
 
 use super::arrange::{align_menu, rotate_menu, rotation_field, wrap_menu};
-use super::common::{menu_button, size_field, two_rows, weight_menu};
+use super::common::{menu_button, object_readout_size, size_field, two_rows, weight_menu};
 use super::{Ui, WordApp, json};
 use crate::colors::Target;
 
@@ -142,8 +142,9 @@ pub(super) fn shape_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
     });
     row.group(RibbonGroup::new("shape.size", tl!("Size"), IconId::new("wordcraft.more").into()), |ui| {
-        let (w0, h0) =
-            wordcraft_engine::cmd::objects::selected(&app.session).and_then(|(_, o)| o.frame().map(|(w, h, _)| (w, h))).unwrap_or((0.0, 0.0));
+        let (w0, h0) = wordcraft_engine::cmd::objects::selected(&app.session)
+            .and_then(|(at, object)| object.frame().map(|frame| object_readout_size(&mut app.session, &at, frame)))
+            .unwrap_or_default();
         // As Picture Format › Size, each side on its own; the two rows spread over the ribbon's height, as Home's Font
         // and Paragraph (`two_rows`).
         two_rows(ui, |ui, at| {

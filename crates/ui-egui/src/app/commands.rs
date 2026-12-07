@@ -157,17 +157,43 @@ impl WordApp {
         self.execute_command(id, params, false)
     }
 
-    /// Resolving a comment saves the text typed in its open edit first. If that write is
-    /// refused, the comment stays unresolved and the draft is kept.
-    fn save_comment_edit_before(&mut self, id: &str) -> Result<(), String> {
-        if id == "review.resolveComment" {
-            panes::commit_open_comment_edit(self)?;
+    /// Resolving a comment saves the text typed in an open edit of its thread first and flushes
+    /// the thread's reply draft, but only after checking that the resolve target is valid (#9389).
+    /// Drafts in other threads stay drafts (#9390). If saving the open edit is refused, the
+    /// comment stays unresolved and the draft is kept.
+    fn save_comment_drafts_before_resolve(&mut self, params: &Value) -> Result<(), String> {
+        if let Ok(target) = wordcraft_engine::cmd::review::resolve_comment_target(&self.session, params) {
+            panes::commit_open_comment_edit(self, target)?;
+            let _ = panes::flush_resolved_reply_draft(self, target);
         }
         Ok(())
     }
 
+    /// The IME state after a command: a composition belongs to the content it began in.
+    fn interrupt_ime_after_replacement(&mut self, body_epoch: u64, math_session: Option<u64>, composing_before: bool) {
+        if self.session.ime_body_epoch() != body_epoch {
+            self.canvas.ime_interrupted_preedit |= composing_before;
+            // The body (or the whole document) was replaced under the same id — setText, a
+            // version restore, compare, Undo/Redo. A composition belongs to the old content:
+            // drop its pre-edit and ask the platform to interrupt it, even when the new bounded
+            // window happens to be identical.
+            self.canvas.ime_preedit.clear();
+            self.canvas.ime_preedit_range = None;
+            self.canvas.ime_window_cache = None;
+            self.canvas.ime_interrupt_now = true;
+        }
+        if self.session.math.as_ref().map(|m| m.session) != math_session {
+            self.canvas.ime_interrupted_preedit |= composing_before;
+            // Entering, leaving or replacing the edited equation changes the IME target's
+            // replacement epoch under the same document id. The old composition belongs to a
+            // tree this session no longer edits.
+            self.canvas.ime_preedit.clear();
+            self.canvas.ime_preedit_range = None;
+            self.canvas.ime_interrupt_now = true;
+        }
+    }
+
     fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
-        self.save_comment_edit_before(id)?;
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
@@ -175,10 +201,8 @@ impl WordApp {
         if let Some(r) = self.ui_command(id, &params) {
             return r;
         }
-        // Resolve takes a whole thread, found from a reply's id or the caret, and its fields turn read-only: every
-        // draft is written first, for scripts and agents too (#9196). A refused draft stays.
         if id == "review.resolveComment" {
-            let _ = panes::flush_comment_drafts(self);
+            self.save_comment_drafts_before_resolve(&params)?;
         }
         if id == "file.close" {
             return self.close_document(&params);
@@ -313,26 +337,7 @@ impl WordApp {
             return paste_picture::insert_bitmap(self, &png);
         }
         let r = r.map_err(|e| e.to_string());
-        if self.session.ime_body_epoch() != body_epoch {
-            self.canvas.ime_interrupted_preedit |= composing_before;
-            // The body (or the whole document) was replaced under the same id — setText, a
-            // version restore, compare, Undo/Redo. A composition belongs to the old content:
-            // drop its pre-edit and ask the platform to interrupt it, even when the new bounded
-            // window happens to be identical.
-            self.canvas.ime_preedit.clear();
-            self.canvas.ime_preedit_range = None;
-            self.canvas.ime_window_cache = None;
-            self.canvas.ime_interrupt_now = true;
-        }
-        if self.session.math.as_ref().map(|m| m.session) != math_session {
-            self.canvas.ime_interrupted_preedit |= composing_before;
-            // Entering, leaving or replacing the edited equation changes the IME target's
-            // replacement epoch under the same document id. The old composition belongs to a
-            // tree this session no longer edits.
-            self.canvas.ime_preedit.clear();
-            self.canvas.ime_preedit_range = None;
-            self.canvas.ime_interrupt_now = true;
-        }
+        self.interrupt_ime_after_replacement(body_epoch, math_session, composing_before);
         // Copy and Cut put what they took on the system clipboard, whichever control ran them
         // (the ribbon, a context menu, the native menu, or the Cmd+C/X event). Only the key event
         // used to write it, so a Cut button deleted the words without copying them.
@@ -379,6 +384,7 @@ impl WordApp {
             self.keep_web_font(id, &params, v);
         }
         self.after_command(id);
+        panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
             self.status(e.clone());
         }

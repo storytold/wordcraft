@@ -3,7 +3,6 @@
 //! ([`ParaLayout::substituted`](crate::ParaLayout::substituted)).
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use wordcraft_fonts::{FaceRef, word::CORE_METRIC_FONTS};
 
@@ -88,7 +87,7 @@ impl DocLayout {
 
     /// As [Self::substituted_fonts], for the selected output pages.
     pub fn substituted_fonts_on(pages: &[Page]) -> Vec<(String, FaceRef)> {
-        let mut w = Walk { paras: HashSet::new(), pairs: HashSet::new(), out: Vec::new() };
+        let mut w = Walk { pairs: HashSet::new(), out: Vec::new() };
         for p in pages {
             for items in [&p.items, &p.header, &p.footer] {
                 w.walk(items);
@@ -120,8 +119,6 @@ fn walk_metric_notices(items: &[Placed], notices: &mut MetricNotices) {
 }
 
 struct Walk<'a> {
-    /// Paragraphs looked at: one split over pages is placed once per piece.
-    paras: HashSet<usize>,
     /// (font, face id) pairs already in `out`.
     pairs: HashSet<(&'a str, u32)>,
     out: Vec<(String, FaceRef)>,
@@ -131,10 +128,28 @@ impl<'a> Walk<'a> {
     fn walk(&mut self, items: &'a [Placed]) {
         for it in items {
             match it {
-                Placed::Lines { para, .. } if self.paras.insert(Arc::as_ptr(para) as usize) => {
-                    for (font, face) in &para.substituted {
-                        if self.out.len() < MAX_SUBSTITUTED && self.pairs.insert((font.as_str(), face.id())) {
-                            self.out.push((font.clone(), *face));
+                Placed::Lines { para, l0, l1, .. } if !para.substituted.is_empty() => {
+                    for (offset, line) in para.lines.get(*l0..*l1).into_iter().flatten().enumerate() {
+                        let mut mask = 0u64;
+                        if *l0 + offset == para.label_line()
+                            && let Some(label) = &para.label
+                        {
+                            mask |= label.substituted_mask;
+                        }
+                        for cluster in para.clusters.get(line.c0..line.c1).into_iter().flatten() {
+                            mask |= cluster.substituted_mask;
+                        }
+                        if mask == 0 {
+                            continue;
+                        }
+                        for (i, (font, face)) in para.substituted.iter().enumerate() {
+                            if i < 64
+                                && (mask & (1u64 << i)) != 0
+                                && self.out.len() < MAX_SUBSTITUTED
+                                && self.pairs.insert((font.as_str(), face.id()))
+                            {
+                                self.out.push((font.clone(), *face));
+                            }
                         }
                     }
                 }

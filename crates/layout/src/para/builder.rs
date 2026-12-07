@@ -318,55 +318,58 @@ impl<'a> Builder<'a> {
     /// fonts (Symbol, Wingdings…) are drawn as their Unicode equivalents on purpose: not worth
     /// reporting (most Word bullets would be). A blank name (a file's `w:ascii=" "`) names no font
     /// to report.
-    fn note_substituted(&mut self, font: &str, drawn: FaceRef) {
+    fn note_substituted(&mut self, font: &str, drawn: FaceRef) -> u64 {
         if font.trim().is_empty() || wordcraft_doc::symbol_fonts::is_symbol_font(font) {
-            return;
+            return 0;
         }
         let font = reported_font_name(font);
-        if !self.substituted.iter().any(|(f, d)| d.id() == drawn.id() && f == font) && self.substituted.len() < 64 {
-            self.substituted.push((font.to_string(), drawn));
+        if let Some(i) = self.substituted.iter().position(|(f, d)| d.id() == drawn.id() && f == font) {
+            return 1u64 << i;
         }
+        if self.substituted.len() < 64 {
+            let i = self.substituted.len();
+            self.substituted.push((font.to_string(), drawn));
+            return 1u64 << i;
+        }
+        0
     }
 
-    /// Record the `missing` fonts the segments of `text` ask for, with the faces they are drawn
-    /// in (`primary`, the complex-script and the East Asian font's faces, or a segment's own).
-    /// Segments that draw nothing ([`draws_something`]) ask for no font.
+    /// Record the `missing` fonts a piece of text asks for, with the faces they are drawn in
+    /// (`primary`, the complex-script and the East Asian font's faces, or a segment's own),
+    /// returning the bitmask into `self.substituted`.
+    /// Text that draws nothing ([`draws_something`]) asks for no font.
     fn note_missing_fonts(
         &mut self,
         text: &str,
-        segs: &[(usize, usize, SegKey)],
+        key: SegKey,
         (primary, primary_cs, primary_ea): (FaceRef, Option<FaceRef>, Option<FaceRef>),
         missing: &MissingFonts,
-    ) {
-        if missing.latin.is_none() && missing.complex.is_none() && missing.east_asian.is_none() {
-            return;
+    ) -> u64 {
+        if (missing.latin.is_none() && missing.complex.is_none() && missing.east_asian.is_none()) || !text.chars().any(draws_something) {
+            return 0;
         }
-        for &(a, b, key) in segs {
-            let Some(sub) = text.get(a..b).filter(|t| t.chars().any(draws_something)) else { continue };
-            let drawn = key.face.unwrap_or(if key.complex { primary_cs.unwrap_or(primary) } else { primary });
-            if key.complex {
-                if let Some(cs) = missing.complex {
-                    self.note_substituted(cs, drawn);
-                }
-                continue;
-            }
-            // The segment's CJK characters drawn in the installed East Asian font ask for nothing
-            // missing; other characters a fallback put in that same face still ask for the Latin
-            // font.
-            let in_ea_font = key.face.zip(primary_ea).is_some_and(|(f, ea)| f.id() == ea.id());
-            let latin_chars = sub.chars().any(|c| draws_something(c) && !east_asian(c));
-            // CJK text asks for the East Asian font when the run names one; the Latin font only
-            // for the other characters, or for CJK text when no East Asian font is named.
-            let asks_latin = latin_chars || (!missing.names_east_asian && !in_ea_font);
-            if let Some(f) = missing.latin.filter(|_| asks_latin) {
-                self.note_substituted(f, drawn);
-            }
-            // A missing East Asian font has no face of its own: CJK text drawn in the East Asian
-            // face is in its font table alternate (#2702) and still asks for it.
-            if let Some(f) = missing.east_asian.filter(|_| sub.chars().any(east_asian)) {
-                self.note_substituted(f, drawn);
-            }
+        let drawn = key.face.unwrap_or(if key.complex { primary_cs.unwrap_or(primary) } else { primary });
+        if key.complex {
+            return missing.complex.map_or(0, |cs| self.note_substituted(cs, drawn));
         }
+        // The segment's CJK characters drawn in the installed East Asian font ask for nothing
+        // missing; other characters a fallback put in that same face still ask for the Latin
+        // font.
+        let in_ea_font = key.face.zip(primary_ea).is_some_and(|(f, ea)| f.id() == ea.id());
+        let latin_chars = text.chars().any(|c| draws_something(c) && !east_asian(c));
+        // CJK text asks for the East Asian font when the run names one; the Latin font only
+        // for the other characters, or for CJK text when no East Asian font is named.
+        let asks_latin = latin_chars || (!missing.names_east_asian && !in_ea_font);
+        let mut mask = 0u64;
+        if let Some(f) = missing.latin.filter(|_| asks_latin) {
+            mask |= self.note_substituted(f, drawn);
+        }
+        // A missing East Asian font has no face of its own: CJK text drawn in the East Asian
+        // face is in its font table alternate (#2702) and still asks for it.
+        if let Some(f) = missing.east_asian.filter(|_| text.chars().any(east_asian)) {
+            mask |= self.note_substituted(f, drawn);
+        }
+        mask
     }
 
     /// Shape `text` (a piece of the paragraph starting at byte `base`) in one style and append clusters.
@@ -476,7 +479,6 @@ impl<'a> Builder<'a> {
             east_asian: wanted_ea.filter(|(_, _, missing, _)| *missing).map(|(f, _, _, _)| f),
             names_east_asian: wanted_ea.is_some(),
         };
-        self.note_missing_fonts(text, &segs, (primary, primary_cs, primary_ea), &missing);
         let metric = MetricRun {
             latin: metric_notice(&rc.font, family, resolved, requested_missing),
             complex: resolved_cs.and_then(|(_, _, notice)| notice),
@@ -619,12 +621,12 @@ impl<'a> Builder<'a> {
                 };
                 // Clusters index the document text, never the displayed text.
                 let (cs, ce) = if substituted { remap_range(&map_starts, &orig_of, sub.len(), gs, ge) } else { (gs, ge) };
-                let metric_notice = metric.as_ref().map_or(0, |metric| {
-                    let source = sub.get(cs..ce).unwrap_or("");
-                    self.metric_notices.insert(metric.notices(source, key.complex, in_ea_font))
-                });
+                let source = sub.get(cs..ce).unwrap_or("");
+                let metric_notice = metric.as_ref().map_or(0, |metric| self.metric_notices.insert(metric.notices(source, key.complex, in_ea_font)));
+                let substituted_mask = self.note_missing_fonts(source, key, (primary, primary_cs, primary_ea), &missing);
                 self.clusters.push(Cluster {
                     metric_notice,
+                    substituted_mask,
                     start: base + a + cs,
                     end: base + a + ce,
                     adv,
@@ -718,6 +720,7 @@ impl<'a> Builder<'a> {
                 dot: false,
                 kern: 0.0,
                 metric_notice: 0,
+                substituted_mask: 0,
             });
             return;
         };
@@ -752,8 +755,10 @@ impl<'a> Builder<'a> {
         let g1 = added.last().map(|c| c.g1).unwrap_or(g0);
         self.shown.push((self.clusters.len(), text.to_string(), ranges));
         let metric_notice = self.merge_metric_notices(added.iter().map(|cluster| cluster.metric_notice));
+        let substituted_mask = added.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
         self.clusters.push(Cluster {
             metric_notice,
+            substituted_mask,
             start,
             end,
             adv: x,
@@ -813,12 +818,14 @@ impl<'a> Builder<'a> {
             None => self.style(rc, None, false),
         };
         let metric_notice = self.merge_metric_notices(added.iter().map(|cluster| cluster.metric_notice));
+        let substituted_mask = added.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
         let k = self.clusters.len();
         if !text.is_empty() {
             self.shown.push((k, text, ranges));
         }
         self.clusters.push(Cluster {
             metric_notice,
+            substituted_mask,
             start,
             end,
             adv,
@@ -983,8 +990,10 @@ impl Builder<'_> {
         let ascent = cl.iter().filter_map(|c| self.styles.get(c.style as usize)).map(|s| s.ascent).fold(0.0f32, f32::max);
         let base_notice = self.clusters.get(ci)?.metric_notice;
         let metric_notice = self.merge_metric_notices(std::iter::once(base_notice).chain(cl.iter().map(|cluster| cluster.metric_notice)));
+        let ruby_mask = cl.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
         let c = self.clusters.get_mut(ci)?;
         c.metric_notice = metric_notice;
+        c.substituted_mask |= ruby_mask;
         for g in self.glyphs.get_mut(c.g0 as usize..c.g1 as usize).into_iter().flatten() {
             g.dx += shift;
         }
