@@ -2950,6 +2950,13 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
     }
 }
 
+/// Segment properties for a revised run under `review.combine`: a pending-deleted revised run keeps
+/// its deletion index and does not also acquire `word_diff`'s insertion index, so matched-paragraph
+/// pending deletions stay pure deletions rather than dual-indexed insert+delete runs.
+fn revised_seg_props(props: &CharProps, src: &CharProps, del: u32) -> CharProps {
+    if src.del.is_some() { CharProps { ins: None, del: Some(del), ..props.clone() } } else { CharProps { del: None, ..props.clone() } }
+}
+
 /// Emit a literal slice `range` of `b.text` at the end of `p`, splitting across `b`'s run
 /// boundaries so each sub-segment keeps its own pending deletion mark.
 fn put_literal_slice(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, range: std::ops::Range<usize>, props: &CharProps, del: u32) {
@@ -2964,7 +2971,7 @@ fn put_literal_slice(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, 
         if seg_start < seg_end
             && let Some(slice) = b.text.get(seg_start..seg_end)
         {
-            let seg_props = CharProps { del: c.del.map(|_| del), ..props.clone() };
+            let seg_props = revised_seg_props(props, c, del);
             let at = p.len();
             let _ = p.insert_text(at, slice, &seg_props);
             cursor = seg_end;
@@ -2973,7 +2980,7 @@ fn put_literal_slice(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, 
     if cursor < range.end
         && let Some(slice) = b.text.get(cursor..range.end)
     {
-        let seg_props = CharProps { del: b_props.mark.del.map(|_| del), ..props.clone() };
+        let seg_props = revised_seg_props(props, b_props.mark, del);
         let at = p.len();
         let _ = p.insert_text(at, slice, &seg_props);
     }
@@ -2996,7 +3003,7 @@ fn put_revised(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, t: Opt
             for span in spans {
                 if span.is_marker {
                     let c = b_props.run_props_at(span.src.start);
-                    let seg_props = CharProps { del: c.del.map(|_| del), ..props.clone() };
+                    let seg_props = revised_seg_props(props, c, del);
                     if let Some(slice) = text.get(span.text.clone()) {
                         let at = p.len();
                         let _ = p.insert_text(at, slice, &seg_props);
@@ -3008,7 +3015,7 @@ fn put_revised(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, t: Opt
         }
         Some(Tok::Obj(o, range)) => {
             let c = b_props.run_props_at(range.start);
-            let seg_props = CharProps { del: c.del.map(|_| del), ..props.clone() };
+            let seg_props = revised_seg_props(props, c, del);
             let at = p.len();
             let _ = p.insert_object(at, (*o).clone(), &seg_props);
         }

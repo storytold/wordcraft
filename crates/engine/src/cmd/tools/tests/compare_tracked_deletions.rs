@@ -452,6 +452,78 @@ fn combine_word_diff_does_not_overmark_expanded_objects_after_deleted_prefix() {
 }
 
 #[test]
+fn combine_matched_paragraph_pending_deletion_does_not_acquire_insertion_index() {
+    // 1. Matched-paragraph shape: revised has pending deletion on "obsolete " inside a paragraph
+    //    matched with "The audit timetable was agreed.". Under Combine, "obsolete " must stay a
+    //    pure deletion (del: Some, ins: None), never dual-indexed as both insert and delete.
+    let orig = Document::from_text("The audit timetable was agreed.");
+    let rev = doc_with_deleted_text("The obsolete audit timetable was agreed.", "obsolete ");
+    let (mut combined, _) = combine_docs(&orig, &rev, "combine-matched-pending-del-no-ins");
+    assert_all_revision_indices_valid(&combined.doc);
+
+    let p0 = combined.doc.body[0].as_para().unwrap();
+    let obs = p0.text.find("obsolete ").unwrap();
+    let obs_props = p0.props_of_char(obs);
+    assert!(obs_props.del.is_some(), "pending deletion must stay marked deleted");
+    assert!(obs_props.ins.is_none(), "matched-paragraph pending deletion must not acquire an insertion index");
+
+    let listed = combined.run("review.changes", &json!({})).unwrap();
+    let entries = listed.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "expected one revision entry, got {listed}");
+    assert_eq!(entries[0]["kind"], "delete", "pending deletion must be listed as delete, not insert: {listed}");
+    assert_eq!(entries[0]["text"], "obsolete ");
+
+    // Step-by-step Next Change -> Accept removes "obsolete "; Next Change -> Reject keeps it.
+    let mut accept_s = Session::new(combined.doc.clone());
+    accept_s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    accept_s.run("review.nextChange", &json!({})).unwrap();
+    accept_s.run("review.accept", &json!({})).unwrap();
+    assert_eq!(accept_s.doc.plain_text(StoryRef::Body), "The audit timetable was agreed.");
+
+    let mut reject_s = Session::new(combined.doc.clone());
+    reject_s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    reject_s.run("review.nextChange", &json!({})).unwrap();
+    reject_s.run("review.reject", &json!({})).unwrap();
+    assert_eq!(reject_s.doc.plain_text(StoryRef::Body), "The obsolete audit timetable was agreed.");
+
+    assert_eq!(accept_all_text(&combined.doc, StoryRef::Body), "The audit timetable was agreed.");
+
+    // 2. Sub-token boundary inside Op::Ins: pending-deleted "obsolete" without trailing space
+    //    must keep del-only on "obsolete" and ins-only on the live inserted trailing space.
+    let orig_sub = Document::from_text("The audit.");
+    let rev_sub = doc_with_deleted_text("The obsolete audit.", "obsolete");
+    let (combined_sub, _) = combine_docs(&orig_sub, &rev_sub, "combine-matched-pending-del-subtok-ins");
+    assert_all_revision_indices_valid(&combined_sub.doc);
+    let sp = combined_sub.doc.body[0].as_para().unwrap();
+    let s_obs = sp.text.find("obsolete ").unwrap();
+    assert!(sp.props_of_char(s_obs).del.is_some());
+    assert!(sp.props_of_char(s_obs).ins.is_none(), "deleted prefix of inserted token must not acquire ins");
+    assert!(sp.props_of_char(s_obs + "obsolete".len()).del.is_none(), "live trailing space of inserted token must stay live");
+    assert!(sp.props_of_char(s_obs + "obsolete".len()).ins.is_some(), "live trailing space of inserted token must keep ins");
+    assert_eq!(accept_all_text(&combined_sub.doc, StoryRef::Body), "The  audit.");
+
+    // 3. Control (pre-existing #10076): inserted-whole-paragraph shape must remain untouched.
+    let orig_ins = Document::from_text("North\nSouth");
+    let mut rev_ins = Document::from_text("North\nInserted then deleted\nSouth");
+    rev_ins.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Reviewer", "2026-10-15T09:30:00Z"));
+    let p1 = rev_ins.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let len = p1.len();
+    p1.format(0, len, &|c| c.del = Some(0)).unwrap();
+    p1.mark.del = Some(0);
+
+    let (mut combined_ins, _) = combine_docs(&orig_ins, &rev_ins, "combine-ins-whole-10076-ctrl");
+    let ins_entries = combined_ins.run("review.changes", &json!({})).unwrap();
+    let ins_arr = ins_entries.as_array().unwrap();
+    assert_eq!(ins_arr.len(), 2, "inserted-whole-paragraph control still lists text and mark: {ins_entries}");
+    assert_eq!(ins_arr[0]["kind"], "insert");
+    assert_eq!(ins_arr[1]["kind"], "insert");
+    combined_ins.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    combined_ins.run("review.nextChange", &json!({})).unwrap();
+    combined_ins.run("review.accept", &json!({})).unwrap();
+    assert_eq!(combined_ins.doc.plain_text(StoryRef::Body), "North\n\nSouth");
+}
+
+#[test]
 fn compare_handles_preexisting_tracked_deletions_in_both_inputs_and_mixed_same_paragraph() {
     // Different pre-existing deletions on each side, identical accept-resolved text.
     let base = doc_with_deleted_text("The draft audit timetable was agreed.", "draft ");
