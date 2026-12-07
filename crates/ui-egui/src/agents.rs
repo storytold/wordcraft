@@ -24,7 +24,7 @@ use craft::automation::control::ControlChannel;
 use craft::automation::ui::agents::{AgentsPage, AgentsWords};
 use craft::theme::variant::Tone;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Props as _, Show as _};
+use craft::ui::contract::{Bind, Politeness, Props as _, Show as _};
 use craft::ui::display::{Shade, Text};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::preferences::SettingsDraft;
@@ -165,11 +165,20 @@ impl WordApp {
 pub(crate) fn page(app: &mut WordApp, ui: &mut egui::Ui) -> bool {
     let status = app.agents.as_ref().map(|agents| agents.link.status().clone()).unwrap_or_default();
     let mcp_flag = app.agents.as_ref().is_some_and(|agents| agents.switch.mcp_flag());
+    // The pass a refused change was last shown in: the notice stays while the page stays open and
+    // goes once the person leaves the page or closes Options.
     let refused_id = egui::Id::unique("wordcraft-agents-page-refused");
-    if ui.ctx().data(|d| d.get_temp::<bool>(refused_id)).unwrap_or(false) {
-        Notice::new(Tone::Bad, Label::from(tl!("Only you can change these settings: a click or key an automation client sends doesn't count.")))
-            .layout(NoticeLayout::Inline)
-            .show(ui);
+    let pass = ui.ctx().cumulative_pass_nr();
+    match ui.ctx().data(|d| d.get_temp::<u64>(refused_id)) {
+        Some(shown) if shown + 1 >= pass => {
+            ui.ctx().data_mut(|d| d.insert_temp(refused_id, pass));
+            Notice::new(Tone::Bad, Label::from(tl!("Only you can change these settings: a click or key an automation client sends doesn't count.")))
+                .layout(NoticeLayout::Inline)
+                .announce(Politeness::Assertive)
+                .show(ui);
+        }
+        Some(_) => ui.ctx().data_mut(|d| d.remove::<u64>(refused_id)),
+        None => {}
     }
     let mut next = app.ui.integrations.clone();
     if !mcp_flag {
@@ -188,10 +197,10 @@ pub(crate) fn page(app: &mut WordApp, ui: &mut egui::Ui) -> bool {
         return false;
     }
     if WindowHost::of(ui.ctx()).injected_pass() {
-        ui.ctx().data_mut(|d| d.insert_temp(refused_id, true));
+        ui.ctx().data_mut(|d| d.insert_temp(refused_id, pass));
         return false;
     }
-    ui.ctx().data_mut(|d| d.remove::<bool>(refused_id));
+    ui.ctx().data_mut(|d| d.remove::<u64>(refused_id));
     app.ui.integrations = next;
     true
 }
@@ -202,7 +211,7 @@ pub(crate) fn page(app: &mut WordApp, ui: &mut egui::Ui) -> bool {
 fn consent_rows(on: &mut bool, ui: &mut egui::Ui, status: &AgentLinkStatus) {
     let saved = *on;
     Checkbox::new(Bind::bound(on)).label(Label::from(tl!("Let AI agents use this window"))).show(ui);
-    Text::new(tl!("AI apps on this computer connect through `wordcraft-cli mcp` and open and save files only in WordCraft's agent folder."))
+    Text::new(tl!("AI apps on this computer connect through `wordcraft-cli mcp` and open and save files only in WordCraft's agent folders (Documents/ArtCraft/Agents/WordCraft, unless WordCraft's settings file names others)."))
         .shade(Shade::Muted)
         .show(ui);
     if !saved {

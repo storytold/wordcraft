@@ -677,7 +677,7 @@ fn agents_page_lets_the_person_turn_on_agents_without_the_flag() {
 fn an_injected_click_never_lets_agents_in() {
     use craft::ui::runtime::windows::WindowHost;
     use egui::accesskit::Role;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT as _, Queryable};
     let mut a = app();
     a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
     let mut h = crate::test_harness::builder().build_ui_state(
@@ -703,7 +703,13 @@ fn an_injected_click_never_lets_agents_in() {
     host.end_injection();
     options_frames(&mut h, 3);
     assert!(!h.state().ui.integrations.connect_agents, "the injected click left agents out");
-    assert!(h.query_by_label_contains("Only you can change these settings").is_some(), "and the page says why");
+    let notice = h.query_by_label_contains("Only you can change these settings").expect("and the page says why");
+    assert_ne!(notice.accesskit_node().live(), egui::accesskit::Live::Off, "announced through a live region");
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    options_frames(&mut h, 3);
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    options_frames(&mut h, 3);
+    assert!(h.query_by_label_contains("Only you can change these settings").is_none(), "gone once the person left the page");
 }
 
 /// #7987: a hint sits under the setting it explains, not in a page footnote at the bottom.

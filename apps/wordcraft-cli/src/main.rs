@@ -56,22 +56,24 @@ USAGE:
   wordcraft-cli validate <file> [--json]      structural integrity check (exit 0 pass, 1 fail, 2 incomplete, 3 usage/IO)
   wordcraft-cli mcp [--automation-read-root DIR --automation-write-root DIR] [--headless]
                     [--when-closed launch|headless|error] [--author NAME]
-                                              MCP server on stdio. While AI agents are on in
-                                              ArtCraft Launcher › Settings › AI agents, each tool
-                                              call goes to the open WordCraft window, working in
-                                              its agent folder (File › Options › Agents); while
-                                              WordCraft is closed, --when-closed or that page's
-                                              choice decides: open it, work without a window, or
-                                              ask to open it. Otherwise, and with --headless, a
-                                              headless session, which needs both roots: the
-                                              agent's commands read files (open, insert text or
-                                              picture, mail-merge data, templates…) only inside
-                                              the read root and write them (save, export, merge
-                                              output…) only inside the write root, links followed;
-                                              the same folder may be both. Given with AI agents
-                                              on, the roots replace the agent folder for headless
-                                              work. --author names the author of a headless
-                                              session's tracked changes and comments.
+                                              MCP server on stdio. While File › Options › Agents
+                                              › Let AI agents use this window is on in WordCraft
+                                              (with the suite's AI-MCP flag: while AI agents are on
+                                              in ArtCraft Launcher › Settings › AI agents), each
+                                              tool call goes to the open WordCraft window, working
+                                              in its agent folders; while WordCraft is closed,
+                                              --when-closed or the Agents page's choice decides:
+                                              open it, work without a window, or ask to open it.
+                                              Otherwise, and with --headless, a headless session,
+                                              which needs both roots: the agent's commands read
+                                              files (open, insert text or picture, mail-merge data,
+                                              templates…) only inside the read root and write them
+                                              (save, export, merge output…) only inside the write
+                                              root, links followed; the same folder may be both.
+                                              Given while agents may use the window, the roots
+                                              replace the agent folders for headless work only.
+                                              --author names the author of a headless session's
+                                              tracked changes and comments.
                                               --connect HOST:PORT is deprecated and ignored.
   wordcraft-cli zotero <command> <file> [--cmd 'id={json}' …] [--save OUT] [--trace] [--port P]
                                               run a Zotero command on a document (Zotero must be
