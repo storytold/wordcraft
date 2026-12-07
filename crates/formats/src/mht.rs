@@ -38,9 +38,9 @@ fn part_bytes(part: &Part) -> &[u8] {
     }
 }
 
-// Read only the head (which can be implicit), using the same lexer as the HTML importer.
+// Read metadata through the start of the body, stopping at the first body content.
 fn html_base_href(html: &str) -> Option<String> {
-    let options = Options { drop: &["script", "style", "title", "noscript"], ..Options::default() };
+    let options = Options { drop: &["script", "style", "title", "noscript"], raw_text: &["textarea"], ..Options::default() };
     let mut templates = 0;
     for token in Lexer::with(html.trim_start_matches('\u{feff}'), options) {
         match token {
@@ -52,12 +52,25 @@ fn html_base_href(html: &str) -> Option<String> {
                     return Some(href);
                 }
             }
-            Token::Start(tag) if matches!(tag.name.as_str(), "html" | "head" | "meta" | "link") => (),
+            Token::Start(tag) if matches!(tag.name.as_str(), "html" | "head" | "body" | "meta" | "link") => (),
+            Token::End(name) if name == "head" => (),
             Token::Text(text) if text.trim().is_empty() => (),
             _ => break,
         }
     }
     None
+}
+
+fn html_base_location(html: &str, mime_location: &str) -> Option<String> {
+    let href = html_base_href(html)?;
+    let href = href.trim();
+    if href.is_empty() {
+        return None;
+    }
+    let resolved = craft_mime::resolve_location(mime_location, href);
+    let scheme = resolved.split_once(':').map_or("", |(scheme, _)| scheme);
+    // HTML keeps the fallback when its first base resolves to either of these schemes.
+    (!scheme.eq_ignore_ascii_case("javascript") && !scheme.eq_ignore_ascii_case("data")).then_some(resolved)
 }
 
 /// [`import`] onto `page`.
@@ -73,7 +86,7 @@ pub fn import_on(bytes: &[u8], page: &SectionProps) -> Result<Document, String> 
     };
     let html = crate::html::decode_as(part_bytes(root), root.content_type.get("charset"));
     let mime_location = root.content_location().unwrap_or("");
-    let html_base = html_base_href(&html).filter(|href| !href.trim().is_empty()).map(|href| craft_mime::resolve_location(mime_location, href.trim()));
+    let html_base = html_base_location(&html, mime_location);
     let base = html_base.as_deref().unwrap_or(mime_location);
     let resources = craft_mime::Resources::of(&msg.root);
     let left = std::cell::Cell::new(PICTURE_BUDGET);

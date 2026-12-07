@@ -16534,12 +16534,27 @@ fn mhtml_uses_the_html_base_to_select_an_embedded_picture() {
         ("content ID", r#"<base href="./">"#, "cid:asset", Some(&asset)),
         ("missing attachment", r#"<base href="../assets/">"#, "not-attached.png", None),
     ];
+    let body_start_cases = [
+        (
+            "textarea in template",
+            r#"<template><textarea></template><base href="../assets/"></textarea></template><base href="./">"#,
+            "",
+            "bands.png",
+            Some(&decoy),
+        ),
+        ("leading body base", "", r#"<base href="../assets/"><base href="./">"#, "bands.png", Some(&asset)),
+        ("head base before body base", r#"<base href="./">"#, r#"<base href="../assets/">"#, "bands.png", Some(&decoy)),
+        ("base after body content", "", r#"<p>Opening</p><base href="../assets/">"#, "bands.png", Some(&decoy)),
+        ("javascript base", r#"<base href="JaVaScRiPt&#58;"><base href="../assets/">"#, "", "bands.png", Some(&decoy)),
+        ("data base", r#"<base href="data:,unused"><base href="../assets/">"#, "", "bands.png", Some(&decoy)),
+    ];
     let body = r#"<w:p><w:r><w:t>Before</w:t></w:r></w:p><w:altChunk r:id="rIdC"/><w:p><w:r><w:t>After</w:t></w:r></w:p>"#;
-    for (case, head, src, expected) in cases {
+    let head_cases = cases.map(|(case, head, src, expected)| (case, head, "", src, expected));
+    for (case, head, body_start, src, expected) in head_cases.into_iter().chain(body_start_cases) {
         let archive = format!(
             "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"B\"\r\n\r\n\
              --B\r\nContent-Location: https://example.invalid/reports/index.html\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
-             <html><head>{head}</head><body><p><img src=\"{src}\" alt=\"Attachment fallback\"></p></body></html>\r\n\
+             <html><head>{head}</head><body>{body_start}<p><img src=\"{src}\" alt=\"Attachment fallback\"></p></body></html>\r\n\
              {attachments}--B--\r\n"
         );
         let chunk = docx_with_chunk(body, "mht", "message/rfc822", archive.as_bytes());
