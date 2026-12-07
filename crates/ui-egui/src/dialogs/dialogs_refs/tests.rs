@@ -4,8 +4,8 @@ use wordcraft_doc::{InlineObject, StoryRef};
 use wordcraft_engine::Session;
 
 use super::*;
-use crate::dialogs::host::{close_all, open_form, FormHost, WordForm};
 use crate::Services;
+use crate::dialogs::host::{FormHost, WordForm, close_all, open_form};
 
 fn app(text: &str) -> WordApp {
     WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), Services::default())
@@ -301,8 +301,8 @@ fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
 
     use egui::accesskit::{Role, Toggled};
     use egui_kittest::kittest::{NodeT, Queryable};
-    use wordcraft_doc::props::{TabAlign, TabLeader};
     use wordcraft_doc::Path;
+    use wordcraft_doc::props::{TabAlign, TabLeader};
 
     let mut a = app("Kilns are hot.");
     a.run("select.text", json!({"text": "Kilns"})).unwrap();
@@ -397,8 +397,8 @@ fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
 fn index_dialog_and_update_preserve_the_leader_for_a_hidden_tab() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
-    use wordcraft_doc::props::{CharProps, TabAlign, TabLeader, TabStop};
     use wordcraft_doc::Path;
+    use wordcraft_doc::props::{CharProps, TabAlign, TabLeader, TabStop};
 
     let mut a = app("Kilns are hot.");
     a.session.view.marks = false;

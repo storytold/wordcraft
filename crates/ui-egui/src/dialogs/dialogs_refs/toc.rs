@@ -1,4 +1,4 @@
-use craft::behavior::{keyed, Mixed, Selection, SelectionChange};
+use craft::behavior::{Mixed, Selection, SelectionChange, keyed};
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
@@ -13,15 +13,15 @@ use craft::ui::runtime::env::Label;
 use craft::ui::text::NumberField;
 use egui::Ui;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use wordcraft_doc::StyleKind;
 use wordcraft_engine::cmd::references::FieldCode;
 
 use super::index::{body_field, leaders};
 use super::labels::caption_labels;
 use super::sample::{leader_char, sample_card};
-use crate::dialogs::host::{open_form, open_form_with, Asks, ChildAnswer, DialogHooks, FormHost, WordForm};
 use crate::WordApp;
+use crate::dialogs::host::{Asks, ChildAnswer, DialogHooks, FormHost, WordForm, open_form, open_form_with};
 
 // ---------------------------------------------------------------------------------------------
 // Table of Contents
