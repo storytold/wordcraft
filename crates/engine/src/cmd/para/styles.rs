@@ -1,7 +1,9 @@
 use super::format::fmt;
 use super::lists::touch_all;
 use super::{CharProps, CmdError, CmdResult, ParaProps, Session, Style, StyleKind, Value, json, p, sel_result};
+use crate::Selection;
 use std::sync::Arc;
+use wordcraft_doc::{Path, StoryRef};
 
 pub(super) fn style_id(s: &Session, name: &str) -> Result<String, CmdError> {
     s.doc.styles.find(name).map(|x| x.id.clone()).ok_or_else(|| CmdError::Params(format!("no style `{name}`")))
@@ -111,22 +113,42 @@ fn clear_resets(para: &mut wordcraft_doc::Paragraph, a: usize, b: usize, mark: b
 /// - A selection inside one paragraph: only the selection loses that formatting. Outside it,
 ///   nothing changes, however much of the paragraph it covers.
 fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
-    let story = s.sel.focus.story;
     let (a, b) = s.sel.ordered();
-    let paths = crate::cmd::selected_paths(s);
-    let Some(first) = paths.first() else { return Ok(()) };
+    // A disjoint selection can span stories (a body table and a header table at the same cell
+    // coordinates). Resolve every paragraph with its own story, never the focus story.
+    let positions = crate::cmd::selected_positions(s);
+    let Some(first) = positions.first() else { return Ok(()) };
+    let first_story = first.story;
     let all: Vec<fn(&mut CharProps)> = RESETS.iter().map(|(_, clear)| *clear).collect();
-    if a != b && a.path == b.path && paths.len() == 1 {
-        let para = s.doc.para_mut(story, first)?;
-        let (from, to) = (para.clamp(a.off), para.clamp(b.off));
-        if from > 0 || to < para.len() {
-            return clear_resets(para, from, to, false, &all);
+    // A disjoint column can hold several ranges of one paragraph (every use of a character style,
+    // or the line pieces of a block). The single-paragraph rule must clear every one of them:
+    // clearing just the first range and returning left the other instances formatted.
+    let segments = s.column_segments().map(<[(wordcraft_doc::Pos, wordcraft_doc::Pos)]>::to_vec);
+    if a != b && a.story == b.story && a.path == b.path && positions.len() == 1 {
+        let ranges: Vec<(usize, usize)> = match &segments {
+            Some(segs) => segs
+                .iter()
+                .filter(|(sa, _)| sa.story == first_story && sa.path == first.path)
+                .map(|(sa, sb)| (sa.off, sb.off))
+                .collect(),
+            None => vec![(a.off, b.off)],
+        };
+        let para = s.doc.para_mut(first_story, &first.path)?;
+        if ranges.iter().any(|&(x, y)| {
+            let (from, to) = (para.clamp(x), para.clamp(y));
+            from > 0 || to < para.len()
+        }) {
+            for (x, y) in ranges {
+                let (from, to) = (para.clamp(x), para.clamp(y));
+                clear_resets(para, from, to, false, &all)?;
+            }
+            return Ok(());
         }
     }
     // Characters of the first paragraph from `start`, the mark included, and how many of them set
     // each property.
-    let para = s.doc.para(story, first).ok_or_else(|| CmdError::Failed("the selected paragraph is gone".into()))?;
-    let start = if a != b && a.path == *first { para.clamp(a.off) } else { 0 };
+    let para = s.doc.para(first_story, &first.path).ok_or_else(|| CmdError::Failed("the selected paragraph is gone".into()))?;
+    let start = if a != b && a.story == first_story && a.path == first.path { para.clamp(a.off) } else { 0 };
     let total = para.text.get(start..).map_or(0, |t| t.chars().count()).saturating_add(1);
     let mut set = [0usize; RESETS.len()];
     let runs = para.run_ranges().map(|(r, c)| (para.text.get(r.start.max(start)..r.end.max(start)).map_or(0, |t| t.chars().count()), c));
@@ -139,12 +161,134 @@ fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
     }
     let reset: Vec<fn(&mut CharProps)> =
         set.iter().zip(RESETS.iter()).filter(|(count, _)| count.saturating_mul(2) >= total).map(|(_, (_, clear))| *clear).collect();
-    for path in &paths {
-        let para = s.doc.para_mut(story, path)?;
+    for at in &positions {
+        let para = s.doc.para_mut(at.story, &at.path)?;
         let len = para.len();
         clear_resets(para, 0, len, true, &reset)?;
     }
     Ok(())
+}
+
+/// Every place that uses `id`: whole paragraphs for paragraph styles, exact runs for character
+/// styles. This walks the body and every part story, matching the stories `style_use_counts()`
+/// counts, so a header/footer use is not reported as used but skipped by Select All / Reapply.
+fn styled_ranges(s: &Session, id: &str, kind: StyleKind) -> Vec<(StoryRef, Path, usize, usize)> {
+    let mut out = Vec::new();
+    // A paragraph with no explicit style is Normal in Word. resolve_para() makes the same
+    // substitution, and style usage counts it as Normal, so Select All / Reapply must too.
+    let default_id = style_id(s, "Normal").unwrap_or_else(|_| "Normal".into());
+    let stories = [StoryRef::Body].into_iter().chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k)));
+    for story in stories {
+        for path in s.doc.para_paths(story) {
+            let Some(p) = s.doc.para(story, &path) else { continue };
+            if kind == StyleKind::Character {
+                let mut at = 0;
+                for run in &p.runs {
+                    if run.len > 0 && run.props.style.as_deref() == Some(id) {
+                        out.push((story, path.clone(), at, at + run.len));
+                    }
+                    at += run.len;
+                }
+            } else if p.props.style.as_deref().unwrap_or(&default_id) == id {
+                out.push((story, path, 0, p.len()));
+            }
+        }
+    }
+    out
+}
+
+/// Word's Styles pane "Select All Instances": select every use of the style, not one continuous
+/// span from the first to the last. WordCraft already carries disjoint line pieces in a
+/// `ColumnBlock`; reuse that path so copying, formatting and the UI highlight see only the actual
+/// paragraph/run instances (V1.13 bug). The ordinary selection is left on the first instance as
+/// the block's anchor.
+pub(super) fn select_all_of_style(s: &mut Session, v: &Value) -> CmdResult {
+    let id = style_id(s, p::req_str(v, "style")?)?;
+    let kind = s.doc.styles.get(&id).map(|x| x.kind).unwrap_or_default();
+    let ranges = styled_ranges(s, &id, kind);
+    // With no instance to select, leave the whole prior selection alone — including a disjoint
+    // column block. Dropping the block here would strand `sel` on its first segment only.
+    if let Some(first) = ranges.first() {
+        s.column = None;
+        s.sel = Selection {
+            anchor: wordcraft_doc::Pos { story: first.0, path: first.1.clone(), off: first.2 },
+            focus: wordcraft_doc::Pos { story: first.0, path: first.1.clone(), off: first.3 },
+        };
+        let segments = ranges
+            .iter()
+            .map(|(story, path, from, to)| {
+                (
+                    wordcraft_doc::Pos { story: *story, path: path.clone(), off: *from },
+                    wordcraft_doc::Pos { story: *story, path: path.clone(), off: *to },
+                )
+            })
+            .collect();
+        s.column = Some(crate::ColumnBlock {
+            sel: s.sel.clone(),
+            anchor_x: 0.0,
+            focus_x: 0.0,
+            segments,
+            cells: None,
+        });
+        s.column_mode = false;
+        s.widened = None;
+        s.goal_x = None;
+        s.pending = None;
+    }
+    let mut out = sel_result(s)?;
+    out["count"] = json!(ranges.len());
+    Ok(out)
+}
+
+/// Word's "Reapply Style": put the style back on every instance and drop the direct font,
+/// size and colour that was layered on top of it. Unlike selecting a span, this changes only the
+/// paragraphs/runs that actually use the style, so other styles in between are left alone.
+pub(super) fn reapply_style(s: &mut Session, v: &Value) -> CmdResult {
+    let id = style_id(s, p::req_str(v, "style")?)?;
+    // Reapplying clears direct formatting, which is forbidden for locked styles under
+    // "Limit formatting to a selection of styles". Check before changing any instance.
+    if s.doc.settings.protect_formatting {
+        crate::cmd::protect::check_formatting(s, "styles.reapply", v)?;
+    }
+    let kind = s.doc.styles.get(&id).map(|x| x.kind).unwrap_or_default();
+    let ranges = styled_ranges(s, &id, kind);
+    let count = ranges.len();
+    for (story, path, from, to) in ranges {
+        let para = s.doc.para_mut(story, &path)?;
+        if kind == StyleKind::Paragraph {
+            // Reapplying a paragraph style puts the paragraph back under that style: direct
+            // indent, spacing, alignment and outline overrides must not survive. Keep the style
+            // reference and tracked-change metadata; numbering and outline come from the style.
+            let style = para.props.style.clone();
+            let num_change = para.props.num_change.clone();
+            let fmt_change = para.props.fmt_change.clone();
+            para.props = ParaProps { style, num_change, fmt_change, ..Default::default() };
+        }
+        para.format(from, to, &|c| {
+            // Reapply clears direct formatting (bold, size, colour, …) but keeps a character
+            // style layered on top of the paragraph style, just as Word does.
+            let style = c.style.clone();
+            let mut cleared = c.cleared();
+            cleared.style = style;
+            *c = cleared;
+        })?;
+        if kind == StyleKind::Paragraph {
+            // A character-style run does not use the paragraph mark: clearing the mark here would
+            // remove direct bold/size/colour the mark never got from the reapplied style.
+            let style = para.mark.style.clone();
+            para.mark = para.mark.cleared();
+            para.mark.style = style;
+        }
+    }
+    if count == 0 {
+        let mut out = sel_result(s)?;
+        out["count"] = json!(0);
+        return Ok(out);
+    }
+    touch_all(s);
+    let mut out = sel_result(s)?;
+    out["count"] = json!(count);
+    Ok(out)
 }
 
 pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
@@ -603,6 +747,7 @@ pub(super) fn set_visibility(s: &mut Session, v: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wordcraft_doc::Pos;
 
     #[test]
     fn nested_type_and_enum_errors_include_full_path() {
@@ -614,5 +759,154 @@ mod tests {
 
         let err = deserialize_strict::<ParaProps>("para", &json!({"tabs": [{"pos": "bad"}]})).unwrap_err();
         assert!(matches!(err, CmdError::Params(ref msg) if msg.contains("`para.tabs[0].pos`")), "{err:?}");
+    }
+
+    #[test]
+    fn select_all_with_no_instance_keeps_the_whole_disjoint_selection() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha\nBody\nGamma"));
+        for block in [0, 2] {
+            s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 0}})).unwrap();
+            s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+        }
+        let picked = s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+        assert_eq!(picked["count"], json!(2), "{picked}");
+        let before = s.column_segments().unwrap().to_vec();
+        assert_eq!(before.len(), 2);
+
+        // Title is a built-in style no paragraph uses: nothing to select.
+        let none = s.run("styles.selectAll", &json!({"style": "Title"})).unwrap();
+        assert_eq!(none["count"], json!(0), "{none}");
+        assert_eq!(s.column_segments(), Some(&before[..]), "no match leaves the whole disjoint selection intact");
+    }
+
+    #[test]
+    fn applying_a_style_clears_direct_bold_on_every_disjoint_range() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("abcdefgh"));
+        // Bold on both instances and on the text between them: only the instances are ranges of the column.
+        for (from, to) in [(0, 2), (4, 6), (2, 4)] {
+            s.run("select.range", &json!({"anchor": {"block": 0, "off": from}, "focus": {"block": 0, "off": to}})).unwrap();
+            s.run("format.bold", &json!({})).unwrap();
+        }
+        let bold = |s: &Session, off: usize| {
+            s.doc.para_at(&wordcraft_doc::Pos::body(0, off)).and_then(|p| p.props_of_char(off).bold).unwrap_or(false)
+        };
+        for off in [0, 2, 4] {
+            assert!(bold(&s, off), "direct bold was set at {off}");
+        }
+
+        // Two disjoint ranges of one paragraph, with `sel` on the first as the block's anchor.
+        let sel = Selection { anchor: wordcraft_doc::Pos::body(0, 0), focus: wordcraft_doc::Pos::body(0, 2) };
+        s.sel = sel.clone();
+        s.column = Some(crate::ColumnBlock {
+            sel,
+            anchor_x: 0.0,
+            focus_x: 0.0,
+            segments: vec![
+                (wordcraft_doc::Pos::body(0, 0), wordcraft_doc::Pos::body(0, 2)),
+                (wordcraft_doc::Pos::body(0, 4), wordcraft_doc::Pos::body(0, 6)),
+            ],
+            cells: None,
+        });
+        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+
+        assert!(!bold(&s, 0) && !bold(&s, 1), "the first range lost its direct bold");
+        assert!(!bold(&s, 4) && !bold(&s, 5), "the second disjoint range lost its direct bold too");
+        assert!(bold(&s, 2) && bold(&s, 3), "text between the ranges was not selected and keeps its bold");
+    }
+
+    #[test]
+    fn select_all_and_reapply_include_a_style_used_only_in_a_header() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Body"));
+        s.run("insert.editHeader", &json!({})).unwrap();
+        let story = s.sel.focus.story;
+        assert!(matches!(story, StoryRef::Part(_)), "the header story is a document part");
+
+        let id = style_id(&s, "Heading1").unwrap();
+        s.doc.para_mut(story, &Path::top(0)).unwrap().props.style = Some(id);
+        s.touch();
+
+        let picked = s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+        assert_eq!(picked["count"], json!(1), "{picked}");
+        assert_eq!(s.sel.focus.story, story, "the selected instance is the header paragraph");
+
+        let reapplied = s.run("styles.reapply", &json!({"style": "Heading1"})).unwrap();
+        assert_eq!(reapplied["count"], json!(1), "{reapplied}");
+    }
+
+    #[test]
+    fn applying_a_style_to_two_stories_clears_each_storys_own_paragraph() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Body"));
+        s.run("insert.editHeader", &json!({})).unwrap();
+        let header = s.sel.focus.story;
+        assert!(matches!(header, StoryRef::Part(_)), "the second story is a header part");
+        s.run("text.insert", &json!({"text": "Header"})).unwrap();
+        s.doc.format_range(&Pos::body(0, 0), &Pos::body(0, 4), &|c| c.bold = Some(true)).unwrap();
+        let at = |off| Pos { story: header, path: Path::top(0), off };
+        s.doc.format_range(&at(0), &at(6), &|c| c.bold = Some(true)).unwrap();
+
+        let sel = Selection { anchor: Pos::body(0, 0), focus: at(6) };
+        s.sel = sel.clone();
+        s.column = Some(crate::ColumnBlock {
+            sel,
+            anchor_x: 0.0,
+            focus_x: 0.0,
+            segments: vec![(Pos::body(0, 0), Pos::body(0, 4)), (at(0), at(6))],
+            cells: None,
+        });
+        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+
+        let bold = |p: &wordcraft_doc::Paragraph| p.runs.iter().any(|r| r.props.bold == Some(true)) || p.mark.bold == Some(true);
+        assert!(!bold(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap()), "body direct bold was cleared");
+        assert!(!bold(s.doc.para(header, &Path::top(0)).unwrap()), "the header paragraph was cleared in its own story");
+    }
+
+    #[test]
+    fn reapply_clears_direct_paragraph_formatting_but_not_a_character_mark() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha"));
+        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.indent_left = Some(72.0);
+        p.props.space_after = Some(18.0);
+        s.touch();
+
+        let out = s.run("styles.reapply", &json!({"style": "Heading1"})).unwrap();
+        assert_eq!(out["count"], json!(1), "{out}");
+        let p = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(p.props.indent_left, None, "direct indent is gone after reapply");
+        assert_eq!(p.props.space_after, None, "direct spacing is gone after reapply");
+        assert_eq!(p.props.style.as_deref(), Some("Heading1"), "the style itself stays");
+    }
+
+    #[test]
+    fn reapplying_a_character_style_does_not_clear_the_paragraph_mark() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Emphasis here"));
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 8}})).unwrap();
+        s.run("para.style", &json!({"style": "Emphasis"})).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.mark.bold = Some(true);
+        s.touch();
+
+        let out = s.run("styles.reapply", &json!({"style": "Emphasis"})).unwrap();
+        assert_eq!(out["count"], json!(1), "{out}");
+        let p = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(p.mark.bold, Some(true), "a character-style run does not own the paragraph mark");
+    }
+
+    #[test]
+    fn reapplying_an_unused_style_reports_zero_count() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha"));
+        let out = s.run("styles.reapply", &json!({"style": "Title"})).unwrap();
+        assert_eq!(out["count"], json!(0), "{out}");
+    }
+
+    #[test]
+    fn reapplying_a_locked_style_is_refused_under_formatting_restriction() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha"));
+        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading1").unwrap().locked = true;
+        s.doc.settings.protect_formatting = true;
+        let err = s.run("styles.reapply", &json!({"style": "Heading1"})).unwrap_err().to_string();
+        assert!(err.contains("locked"), "{err}");
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.style.as_deref(), Some("Heading1"));
     }
 }

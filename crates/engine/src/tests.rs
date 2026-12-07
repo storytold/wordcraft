@@ -6,7 +6,9 @@ mod czech_test_dict;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wordcraft_doc::props::BorderStyle;
+use wordcraft_doc::numbering::{AbstractNum, Num, Numbering};
+use wordcraft_doc::props::{BorderStyle, NumRef, ParaProps};
+use wordcraft_doc::styles::{Style, StyleKind};
 use wordcraft_doc::{Pos, StoryRef};
 
 use crate::{Session, cmd};
@@ -2106,6 +2108,73 @@ fn updating_a_style_to_match_a_symbol_does_not_take_its_font() {
     run(&mut s, "styles.updateToMatch", json!({}));
     assert_eq!(s.doc.styles.get("Normal").unwrap().chr.sym_font, None);
     assert_eq!(drawn_text(&mut s), "ab\u{2713}");
+}
+
+#[test]
+fn selecting_and_reapplying_all_instances_of_a_style() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha\nBody\nGamma\nTail"}));
+    for (i, style) in [(0, "Heading1"), (1, "Normal"), (2, "Heading1"), (3, "Normal")] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}}));
+        run(&mut s, "para.style", json!({"style": style}));
+    }
+
+    for i in [0, 2] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 5}}));
+        run(&mut s, "format.bold", json!({}));
+        assert!(bold_at(&s, i, 0), "direct bold was set on paragraph {i}");
+    }
+
+    let selected = run(&mut s, "styles.selectAll", json!({"style": "Heading1"}));
+    assert_eq!(selected["count"], json!(2), "{selected}");
+    assert_eq!(s.sel.ordered().0, Pos::body(0, 0));
+    assert_eq!(s.sel.ordered().1, Pos::body(0, 5));
+    assert_eq!(
+        s.column_segments(),
+        Some(&[
+            (Pos::body(0, 0), Pos::body(0, 5)),
+            (Pos::body(2, 0), Pos::body(2, 5)),
+        ][..]),
+        "only the Heading1 paragraphs are selected, not the body text between them"
+    );
+    assert_eq!(s.selected_text(), "Alpha\nGamma", "the body paragraph must not be in the selection");
+
+    let reapplied = run(&mut s, "styles.reapply", json!({"style": "Heading1"}));
+    assert_eq!(reapplied["count"], json!(2), "{reapplied}");
+    assert!(!bold_at(&s, 0, 0), "reapplying Heading1 must clear its direct bold");
+    assert!(!bold_at(&s, 2, 0), "reapplying Heading1 must clear its direct bold");
+    assert_eq!(text(&s), "Alpha\nBody\nGamma\nTail");
+}
+
+#[test]
+fn select_all_matches_paragraphs_that_use_normal_implicitly() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "One\nTwo\nHeading"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 2, "off": 0}, "focus": {"block": 2, "off": 0}}));
+    run(&mut s, "para.style", json!({"style": "Heading1"}));
+
+    let selected = run(&mut s, "styles.selectAll", json!({"style": "Normal"}));
+    assert_eq!(selected["count"], json!(2), "{selected}");
+    assert_eq!(s.selected_text(), "One\nTwo", "paragraphs without an explicit style are Normal");
+}
+
+#[test]
+fn applying_a_style_after_select_all_instances_skips_the_text_between() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha\nBody\nGamma\nTail"}));
+    for (i, style) in [(0, "Heading1"), (1, "Normal"), (2, "Heading1"), (3, "Normal")] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}}));
+        run(&mut s, "para.style", json!({"style": style}));
+    }
+
+    run(&mut s, "styles.selectAll", json!({"style": "Heading1"}));
+    run(&mut s, "para.style", json!({"style": "Heading2"}));
+
+    let style_at = |i| s.doc.para_at(&Pos::body(i, 0)).unwrap().props.style.clone();
+    assert_eq!(style_at(0).as_deref(), Some("Heading2"));
+    assert_eq!(style_at(2).as_deref(), Some("Heading2"));
+    assert_eq!(style_at(1).as_deref(), Some("Normal"), "the body between heading instances must stay untouched");
+    assert_eq!(style_at(3).as_deref(), Some("Normal"));
 }
 
 #[test]
@@ -8750,6 +8819,44 @@ fn para_style(s: &Session, i: usize) -> Option<String> {
     s.doc.para_at(&Pos::body(i, 0)).and_then(|p| p.props.style.clone())
 }
 
+/// A WordCraft-to-WordCraft copy carries style ids but not definitions. Pasting a structural
+/// heading into a document that does not define that style must import it, or the fragment is
+/// resolved as Normal and the heading is pasted inline into the destination paragraph.
+#[test]
+fn pasting_a_heading_into_a_document_without_its_style_imports_the_style() {
+    let mut src = s();
+    Arc::make_mut(&mut src.doc.styles).upsert(Style {
+        id: "NavCustomHeading".into(),
+        name: "Nav Custom Heading".into(),
+        kind: StyleKind::Paragraph,
+        para: ParaProps { outline_level: Some(0), ..Default::default() },
+        ..Default::default()
+    });
+    run(&mut src, "text.insert", json!({ "text": "Heading" }));
+    run(&mut src, "styles.apply", json!({ "style": "NavCustomHeading" }));
+    run(&mut src, "select.all", json!({}));
+    run(&mut src, "edit.copy", json!({}));
+
+    let mut dst = s();
+    run(&mut dst, "text.insert", json!({ "text": "target" }));
+    dst.clipboard = src.clipboard.clone();
+    dst.clipboard_styles = src.clipboard_styles.clone();
+    dst.clipboard_numbering = src.clipboard_numbering.clone();
+    dst.clipboard_text = src.clipboard_text.clone();
+    dst.clipboard_html = src.clipboard_html.clone();
+    dst.clipboard_rtf = src.clipboard_rtf.clone();
+    run(&mut dst, "select.range", json!({ "anchor": Pos::body(0, 0), "focus": Pos::body(0, 0) }));
+    run(&mut dst, "edit.paste", json!({}));
+
+    assert_eq!(
+        dst.doc.styles.get("NavCustomHeading").map(|st| st.name.as_str()),
+        Some("Nav Custom Heading"),
+        "the destination must gain the style definition used by the pasted fragment"
+    );
+    assert_eq!(para_style(&dst, 0).as_deref(), Some("NavCustomHeading"));
+    assert!(text(&dst).contains("Heading") && text(&dst).contains("target"));
+}
+
 #[test]
 fn styles_apply_by_name() {
     let mut s = s();
@@ -10758,6 +10865,134 @@ fn asian_typography_sets_flags_on_selected_paragraphs_and_undoes() {
     // Without flags it only reports them.
     let r = run(&mut s, "para.asianTypography", json!({}));
     assert_eq!(r["asianTypography"]["kinsoku"], true);
+}
+
+#[test]
+fn manage_styles_marks_which_styles_are_in_use() {
+    let mut s = s();
+    // Use a custom paragraph style so it is definitely "in use".
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+        id: "MyUsed".into(),
+        name: "My Used".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    });
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+        id: "MyGhost".into(),
+        name: "My Ghost".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    });
+    s.run("document.setText", &json!({"text": "正文\n普通正文"})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+    s.run("para.style", &json!({"style": "My Used"})).unwrap();
+
+    let list = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let list = list.as_array().unwrap();
+    let find = |name: &str| list.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("{name} listed"));
+    assert_eq!(find("My Used")["inUse"], true, "a referenced style is in use");
+    assert_eq!(find("My Used")["custom"], true, "a non-built-in style is custom");
+    assert_eq!(find("My Ghost")["inUse"], false, "an unreferenced style is not in use");
+    assert_eq!(find("My Ghost")["custom"], true);
+    assert_eq!(find("Normal")["inUse"], true, "the default body style is in use");
+    assert_eq!(find("Normal")["custom"], false, "built-in styles are not custom");
+}
+
+#[test]
+fn manage_styles_counts_usage_and_recommended_sort_reorders_custom_styles() {
+    let mut s = s();
+    for id in ["Alpha", "Beta", "Gamma"] {
+        Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+            id: id.into(),
+            name: id.into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            ..Default::default()
+        });
+    }
+    s.run("document.setText", &json!({"text": "一\n二\n三\n四"})).unwrap();
+    let apply = |s: &mut Session, block: u32, style: &str| {
+        s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 0}})).unwrap();
+        s.run("para.style", &json!({"style": style})).unwrap();
+    };
+    apply(&mut s, 0, "Beta");
+    apply(&mut s, 1, "Beta");
+    apply(&mut s, 2, "Gamma");
+
+    let recommended = run(&mut s, "styles.manage", json!({}));
+    let list = recommended.as_array().unwrap();
+    let find = |name: &str| list.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("{name} listed"));
+    assert_eq!(find("Beta")["useCount"], json!(2), "two paragraphs use Beta");
+    assert_eq!(find("Gamma")["useCount"], json!(1));
+    assert_eq!(find("Alpha")["useCount"], json!(0), "unused custom style");
+    assert_eq!(find("Alpha")["inUse"], false, "an unused custom style is filtered out by default");
+    assert!(find("Normal")["useCount"].as_u64().unwrap() >= 1, "implicit Normal paragraphs count too");
+    let pos = |name: &str| list.iter().position(|x| x["name"] == name).unwrap();
+    assert!(pos("Beta") < pos("Gamma") && pos("Gamma") < pos("Alpha"), "recommended sorts by usage: {recommended}");
+
+    let alphabetical = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let a = alphabetical.as_array().unwrap();
+    let pos_a = |name: &str| a.iter().position(|x| x["name"] == name).unwrap();
+    assert!(pos_a("Alpha") < pos_a("Beta") && pos_a("Beta") < pos_a("Gamma"), "the two orders really differ: {alphabetical}");
+}
+
+#[test]
+fn manage_styles_folds_a_linked_character_twin_into_its_paragraph_style() {
+    let mut s = s();
+    let mut para = wordcraft_doc::Style {
+        id: "MyHead".into(),
+        name: "My Head".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    };
+    para.linked = Some("MyHeadChar".into());
+    let mut chr = wordcraft_doc::Style {
+        id: "MyHeadChar".into(),
+        name: "My Head 字符".into(),
+        kind: wordcraft_doc::StyleKind::Character,
+        ..Default::default()
+    };
+    chr.linked = Some("MyHead".into());
+    Arc::make_mut(&mut s.doc.styles).styles.extend([para, chr]);
+
+    let list = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let names: Vec<&str> = list.as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
+    assert!(names.contains(&"My Head"), "the paragraph half stays listed");
+    assert!(!names.contains(&"My Head 字符"), "Word hides a linked char twin; the Styles pane must too");
+}
+
+#[test]
+fn manage_styles_counts_a_linked_character_twin_only_use_after_caching() {
+    let mut s = s();
+    let mut para = wordcraft_doc::Style {
+        id: "MyHead".into(),
+        name: "My Head".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    };
+    para.linked = Some("MyHeadChar".into());
+    let mut chr = wordcraft_doc::Style {
+        id: "MyHeadChar".into(),
+        name: "My Head 字符".into(),
+        kind: wordcraft_doc::StyleKind::Character,
+        ..Default::default()
+    };
+    chr.linked = Some("MyHead".into());
+    Arc::make_mut(&mut s.doc.styles).styles.extend([para, chr]);
+    run(&mut s, "text.insert", json!({"text": "Linked style"}));
+    // Prime the revision-keyed cache before the style is used: the next read must see the edit.
+    let before = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let before = before.as_array().unwrap().iter().find(|x| x["name"] == "My Head").unwrap();
+    assert_eq!(before["useCount"], json!(0), "the linked style starts unused");
+
+    run(&mut s, "select.text", json!({"text": "style"}));
+    run(&mut s, "styles.apply", json!({"style": "MyHeadChar"}));
+    let after = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let after = after.as_array().unwrap();
+    let linked = after.iter().find(|x| x["name"] == "My Head").unwrap();
+    assert_eq!(linked["inUse"], true, "the character half's use belongs to the linked style");
+    assert!(linked["useCount"].as_u64().unwrap() >= 1, "a linked style used only as a character style counts");
+    let names: Vec<&str> = after.iter().filter_map(|x| x["name"].as_str()).collect();
+    assert!(!names.contains(&"My Head 字符"), "the hidden character twin stays folded");
 }
 
 #[test]
@@ -17595,4 +17830,87 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
     let stamp = crate::io::save_text_path_checked(&path, "mine", Some(stamp)).unwrap();
     assert_eq!(crate::io::file_stamp(&path), Some(stamp));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clipboard_history_item_uses_the_stylesheet_captured_when_it_was_copied() {
+    fn styled_session(name: &str, text: &str) -> Session {
+        let mut s = s();
+        Arc::make_mut(&mut s.doc.styles).upsert(Style {
+            id: "HistoryStyle".into(),
+            name: name.into(),
+            kind: StyleKind::Paragraph,
+            para: ParaProps { outline_level: Some(0), ..Default::default() },
+            ..Default::default()
+        });
+        run(&mut s, "text.insert", json!({"text": text}));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "styles.apply", json!({"style": "HistoryStyle"}));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "edit.copy", json!({}));
+        s
+    }
+
+    // Different text keeps both copies in the pane; the clip pane de-duplicates identical fragments.
+    let a = styled_session("History A", "Heading A");
+    let b = styled_session("History B", "Heading B");
+    let mut c = s();
+    run(&mut c, "text.insert", json!({"text": "target"}));
+    c.clip_history = a.clip_history.clone();
+    let frag = b.clipboard.as_ref().unwrap();
+    let styles = b.clipboard_styles.clone().unwrap();
+    let numbering = b.clipboard_numbering.clone().unwrap();
+    c.clip_history.push(frag, &frag.clipboard_text(), styles, numbering);
+    // Index 1 is the older A item; index 0 is the newer B item.
+    run(&mut c, "edit.pasteClipboardItem", json!({"index": 1}));
+    assert_eq!(
+        c.doc.styles.get("HistoryStyle").map(|st| st.name.as_str()),
+        Some("History A"),
+        "the historical item must bring its own stylesheet, not the latest copy's"
+    );
+}
+
+#[test]
+fn pasted_styles_get_fresh_numbering_ids_in_the_destination() {
+    let mut src = s();
+    Arc::make_mut(&mut src.doc.styles).upsert(Style {
+        id: "ListHeading".into(),
+        name: "List Heading".into(),
+        kind: StyleKind::Paragraph,
+        para: ParaProps { numbering: Some(NumRef { num: 7, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    src.doc.numbering = Arc::new(Numbering {
+        abstracts: vec![AbstractNum { id: 7, ..Default::default() }],
+        nums: vec![Num { id: 7, abstract_id: 7, ..Default::default() }],
+    });
+    run(&mut src, "text.insert", json!({"text": "Heading"}));
+    run(&mut src, "select.all", json!({}));
+    run(&mut src, "styles.apply", json!({"style": "ListHeading"}));
+    run(&mut src, "select.all", json!({}));
+    run(&mut src, "edit.copy", json!({}));
+
+    let mut dst = s();
+    run(&mut dst, "text.insert", json!({"text": "target"}));
+    dst.doc.numbering = Arc::new(Numbering {
+        abstracts: vec![AbstractNum { id: 99, ..Default::default() }],
+        nums: vec![Num { id: 7, abstract_id: 99, ..Default::default() }],
+    });
+    dst.clipboard = src.clipboard.clone();
+    dst.clipboard_styles = src.clipboard_styles.clone();
+    dst.clipboard_numbering = src.clipboard_numbering.clone();
+    dst.clipboard_text = src.clipboard_text.clone();
+    run(&mut dst, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}}));
+    run(&mut dst, "edit.paste", json!({}));
+
+    let imported = dst.doc.styles.get("ListHeading").unwrap().para.numbering.unwrap();
+    assert_ne!(imported.num, 7, "the source list id must not collide with the destination's list 7");
+    assert!(
+        dst.doc.numbering.nums.iter().any(|n| n.id == imported.num && n.abstract_id != 99),
+        "the imported style must point at a freshly copied list definition"
+    );
+    assert!(
+        dst.doc.numbering.nums.iter().any(|n| n.id == 7 && n.abstract_id == 99),
+        "the destination's existing list must stay untouched"
+    );
 }

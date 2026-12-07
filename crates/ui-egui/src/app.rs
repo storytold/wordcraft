@@ -460,6 +460,54 @@ impl WordApp {
         }
     }
 
+    /// A left click outside a context menu closes it. The overlay absorbs the primary press, so
+    /// the app only sees its release; on a busy frame the press and release arrive together. The
+    /// old press latch treated that pair as a click on a menu row and left the menu up, which is
+    /// why a plain left click could fail to dismiss it. Decide from the release point alone: if it
+    /// is outside the menu family (rows and the companion toolbar included), clear the app state
+    /// that would otherwise reopen the menu on the next pass.
+    fn dismiss_context_menus_after_primary_release(&mut self, ctx: &egui::Context) {
+        let at = ctx.input(|i| {
+            i.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+        });
+        let Some(at) = at else { return };
+        let inside_menu = [self.window_id("canvas_row_menu"), self.window_id("nav_row_menu")].iter().any(|menu| {
+            craft::ui::runtime::overlay::family(ctx, *menu)
+                .iter()
+                .filter_map(|id| craft::ui::runtime::overlay::entry(ctx, *id))
+                .any(|entry| {
+                    entry.rect.contains(at)
+                        || entry.anchor.is_some_and(|rect| rect.contains(at))
+                        || entry.peers.iter().any(|rect| rect.contains(at))
+                })
+        });
+        if inside_menu {
+            return;
+        }
+        let mut dismissed = false;
+        if self.canvas.context_menu_open {
+            self.canvas.context_menu_open = false;
+            self.canvas.context_menu_at = None;
+            dismissed = true;
+        }
+        let nav_menu = self.window_id("nav_row_menu");
+        if ctx.data(|data| data.get_temp::<(usize, egui::Pos2, bool)>(nav_menu).is_some()) {
+            ctx.data_mut(|data| data.remove::<(usize, egui::Pos2, bool)>(nav_menu));
+            dismissed = true;
+        }
+        if dismissed {
+            ctx.request_repaint();
+        }
+    }
+
     /// Lay out the drawn window. A command that brings another window's state in (New, Open,
     /// Switch Windows) ends this window's drawing for the frame: the rest would be the other
     /// window's.
@@ -481,6 +529,7 @@ impl WordApp {
         let regions = self.paint_window(ui);
         if !moved(self) {
             self.show_overlays(ui, &ctx, &regions);
+            self.dismiss_context_menus_after_primary_release(&ctx);
         }
         // Last in the pass: the Escape that nothing in the window took.
         if !moved(self) {
