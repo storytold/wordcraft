@@ -43,6 +43,54 @@ pub(crate) fn builder_with<S>(spec: impl FnOnce() -> InstallSpec + 'static) -> H
     })
 }
 
+/// Like [`builder`], with custom interface fonts (e.g. a recording `FontCandidates` spy).
+pub(crate) fn builder_with_fonts<S>(fonts: impl FnOnce() -> craft::ui::fonts::UiFonts<'static> + 'static) -> HarnessBuilder<S> {
+    egui_kittest::Harness::builder().with_context_setup(move |ctx| {
+        cjk_stand_in(ctx);
+        craft::ui::shell::embed::install(ctx, install_spec(), &fonts()).expect("the craft runtime installs on a fresh test context");
+    })
+}
+
+/// Recording `FontCandidates` spy that delegates to `SystemCandidates` while capturing the
+/// script tags requested on demand.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct RecordingCandidates {
+    scripts: std::sync::Mutex<Vec<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RecordingCandidates {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { scripts: std::sync::Mutex::new(Vec::new()) })
+    }
+
+    pub(crate) fn scripts(&self) -> Vec<String> {
+        self.scripts.lock().map(|guard| guard.clone()).unwrap_or_default()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl craft::ui::fonts::FontCandidates for RecordingCandidates {
+    fn files(&self, script: &str, han: Option<craft::i18n::Han>) -> Vec<std::path::PathBuf> {
+        if let Ok(mut scripts) = self.scripts.lock() {
+            scripts.push(script.to_owned());
+        }
+        craft::ui::fonts::SystemCandidates.files(script, han)
+    }
+
+    fn covers(&self, data: &[u8], c: char) -> Option<u32> {
+        craft::ui::fonts::SystemCandidates.covers(data, c)
+    }
+
+    fn pending(&self) -> bool {
+        craft::ui::fonts::SystemCandidates.pending()
+    }
+
+    fn wake_when_ready(&self, wake: craft::host::Wake) {
+        craft::ui::fonts::SystemCandidates.wake_when_ready(wake);
+    }
+}
+
 /// A bare egui context with the craft runtime installed (the framework's test spec), for a test that
 /// runs frames by hand (`ctx.run_ui`) instead of through a kittest harness. A frame on a context
 /// without the runtime has no command registry, so the canvas's publish of its view commands

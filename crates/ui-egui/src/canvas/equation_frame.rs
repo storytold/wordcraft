@@ -66,7 +66,7 @@ pub(crate) struct EquationFrameStyle {
     line: StyleColor,
     accent: StyleColor,
     soft: StyleColor,
-    /// Behind the equation's text, so translucent: the argument the caret is in.
+    /// Painted over the equation's text (so must stay translucent): the argument the caret is in.
     shade: StyleColor,
     handle_fill: StyleColor,
     handle_stroke: StyleColor,
@@ -123,7 +123,7 @@ impl Component for EquationFrameControl<'_> {
             line: cx.color(t.color.overlay.line),
             accent: cx.color(t.color.accent.solid),
             soft: cx.color(t.color.accent.soft),
-            shade: cx.color(t.color.accent.solid.with_alpha(40)),
+            shade: cx.color(t.color.state.text_selection),
             handle_fill: cx.color(t.color.overlay.handle_fill),
             handle_stroke: cx.color(t.color.overlay.handle_stroke),
         }

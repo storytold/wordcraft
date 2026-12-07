@@ -94,6 +94,65 @@ fn title_stem_omits_nul_from_each_title_source() {
     }
 }
 
+/// File › Recover draws the recovered documents' names with the interface faces: painting a
+/// recovered row asks the interface font stack for a Han face so a Chinese name does not render
+/// as a row of boxes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn non_latin_names_in_the_recover_list_get_a_face() {
+    use std::sync::Arc;
+
+    use craft::ui::fonts::FontCandidates;
+
+    use crate::test_harness::RecordingCandidates;
+
+    let with_copy = |name: &str| {
+        let root = std::env::temp_dir().join(format!(
+            "wordcraft-recover-fonts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let id = "0123456789abcdef0123456789abcdef";
+        std::fs::create_dir_all(root.join(id)).unwrap();
+        let snapshot = json!({
+            "version": 1, "generation": 1, "info": {"id": id, "name": name, "savedAt": "2026-10-11T10:42:00Z"},
+            "document": wordcraft_doc::Document::from_text("Recovered work")
+        });
+        std::fs::write(root.join(id).join("snapshot-00000000000000000001.json"), serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let mut a = app();
+        a.session.enable_recovery(root.clone(), Arc::new(|| {})).unwrap();
+        let spy = RecordingCandidates::new();
+        let spy_for_fonts = Arc::clone(&spy);
+        let mut h = crate::test_harness::builder_with_fonts(move || {
+            crate::ui_fonts(crate::i18n::Lang::EN).on_demand(spy_for_fonts as Arc<dyn FontCandidates>)
+        })
+        .with_size(egui::vec2(800.0, 600.0))
+        .build_eframe(|_| a);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            h.run_steps(1);
+            if h.state().session.recovery_ready() && !h.state().session.recovery_documents().is_empty() {
+                // One more frame draws the Recover list with the names it found.
+                h.run_steps(2);
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "the recovery copy was never found");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        (h, spy)
+    };
+    let (h_latin, spy_latin) = with_copy("Synthetic draft");
+    assert!(h_latin.query_by_label("Synthetic draft").is_some(), "Latin names are listed");
+    assert!(!spy_latin.scripts().iter().any(|s| s == "Hani"), "Latin recovered name asks for no Hani font: {:?}", spy_latin.scripts());
+    // Include U+3400 (outside the translation catalog subsets) so an embedded Chinese interface
+    // face still asks the on-demand loader for a Hani face (#9507).
+    let cjk_name = "会议记录-草稿\u{3400}";
+    let (h_cjk, spy_cjk) = with_copy(cjk_name);
+    assert!(h_cjk.query_by_label(cjk_name).is_some(), "a CJK name in Recover is listed");
+    assert!(spy_cjk.scripts().iter().any(|s| s == "Hani"), "CJK recovered name asks for a Hani font: {:?}", spy_cjk.scripts());
+}
+
 /// A harness on a document with text whose page has the keyboard.
 fn canvas_harness() -> egui_kittest::Harness<'static, WordApp> {
     let mut a = app();
@@ -2033,13 +2092,16 @@ fn save_prompt_shows_why_the_save_failed() {
     h.run_steps(4);
     // The prompt shows it, and so does the status line the failed save wrote it to (`prompt_message` above is the prompt's own).
     assert!(h.query_all_by_label(reason.as_str()).next().is_some(), "the reason is in the prompt");
-    // The accepting button: the platform's word for Save (the framework asks Yes, No, Cancel off macOS). macOS also
-    // keeps a hidden, greyed Save in the title bar, so ask for the one on screen.
-    let accept = if cfg!(target_os = "macos") { "Save" } else { "Yes" };
+    // The accepting button: Save on every platform (the framework asks Save, Don't Save, Cancel). The title bar
+    // also keeps a hidden, greyed Save, so ask for the one on screen.
     let offered = h
-        .query_all_by_role_and_label(egui::accesskit::Role::Button, accept)
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Save")
         .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
-    assert!(offered, "{accept} again is offered");
+    assert!(offered, "Save again is offered");
+    let dont_save = h
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Don't Save")
+        .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
+    assert!(dont_save, "the prompt itself is up, not just the title bar's Save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4375,6 +4437,32 @@ fn shift_f10_opens_the_context_menu_at_the_caret() {
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire");
 }
 
+#[test]
+fn context_menu_wrap_text_submenu_returns_focus_to_page() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    for _ in 0..6 {
+        h.step();
+    }
+    h.state_mut().run("insert.shape", json!({"shape": "rect"})).unwrap();
+    h.step();
+    h.state_mut().run("ui.contextMenu", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.state().canvas.context_menu_open, "context menu opened");
+
+    h.get_by_role_and_label(Role::MenuItem, "Wrap Text").hover();
+    h.step();
+    h.step();
+    h.get_by_role_and_label(Role::MenuItemRadio, "Square").click();
+    h.step();
+    h.step();
+
+    let ctx = h.ctx.clone();
+    assert!(h.state().canvas.focused(&ctx), "page regains keyboard focus after Wrap Text submenu action");
+}
+
 /// #7673: with nothing selected the text menu greys Cut and Copy, as production did; a selection enables them.
 #[test]
 fn the_context_menu_greys_cut_and_copy_without_a_selection() {
@@ -4578,4 +4666,28 @@ fn touchpad_and_mouse_scroll_speed_scaling_and_preferences() {
     restored.apply_prefs(a.prefs());
     assert_eq!(restored.ui.touchpad_scroll_speed, ScrollSpeed::Fast);
     assert_eq!(restored.ui.scroll_speed, ScrollSpeed::Fast);
+}
+
+/// #7069: AutoSave doesn't write over a file another program changed after it was saved here: it
+/// says so in the status bar and stops until the user saves.
+#[test]
+fn autosave_leaves_a_file_another_program_changed() {
+    let dir = scratch("autosave-theirs");
+    let path = dir.join("shared.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(a.autosaves());
+    let theirs = wordcraft_engine::io::save_bytes("shared.docx", &wordcraft_doc::Document::from_text("Theirs")).unwrap();
+    std::fs::write(&path, &theirs).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    a.run("text.insert", json!({"text": "More "})).unwrap();
+    a.status = None;
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "their changes stay");
+    let msg = status_text(&a).unwrap_or_default().to_string();
+    assert!(msg.contains("AutoSave") && msg.contains("shared.docx"), "{msg:?}");
+    assert!(!a.autosaves(), "AutoSave stops for the file");
+    assert!(a.session.dirty);
+    let _ = std::fs::remove_dir_all(&dir);
 }

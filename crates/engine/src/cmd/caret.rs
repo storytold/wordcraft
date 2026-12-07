@@ -305,7 +305,7 @@ fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) 
     Pos { story, path, off }
 }
 
-fn visible_word_start(para: &Paragraph, off: usize) -> Option<usize> {
+fn visible_word_start(para: &Paragraph, off: usize, hides: impl Fn(Option<u32>) -> bool) -> Option<usize> {
     let off = para.clamp(off);
     let byte = off.checked_sub(1)?;
     let (i, range) = run_at_byte(para, byte)?;
@@ -317,7 +317,7 @@ fn visible_word_start(para: &Paragraph, off: usize) -> Option<usize> {
         let start = end.saturating_sub(run.len);
         let range_end = end.min(off);
         end = start;
-        if run.props.del.is_some() {
+        if hides(run.props.del) {
             continue;
         }
         let Some(slice) = para.text.get(start..range_end) else { continue };
@@ -336,7 +336,7 @@ fn visible_word_start(para: &Paragraph, off: usize) -> Option<usize> {
     seen_visible.then_some(idx)
 }
 
-fn visible_word_end(para: &Paragraph, off: usize) -> Option<usize> {
+fn visible_word_end(para: &Paragraph, off: usize, hides: impl Fn(Option<u32>) -> bool) -> Option<usize> {
     let off = para.clamp(off);
     let (i, range) = run_at_byte(para, off)?;
     let mut first_word = None;
@@ -347,7 +347,7 @@ fn visible_word_end(para: &Paragraph, off: usize) -> Option<usize> {
         let run_end = run_start.saturating_add(run.len);
         let start = run_start.max(off);
         run_start = run_end;
-        if run.props.del.is_some() {
+        if hides(run.props.del) {
             continue;
         }
         let Some(slice) = para.text.get(start..run_end) else { continue };
@@ -370,9 +370,10 @@ fn visible_word_end(para: &Paragraph, off: usize) -> Option<usize> {
 }
 
 fn word_left(s: &mut Session, p: &Pos) -> Pos {
+    let hidden = s.layout_hides_deleted(p.story);
     if let Some(para) = s.doc.para_at(p) {
-        if !s.view.show_markup {
-            if let Some(off) = visible_word_start(para, p.off) {
+        if hidden.any() {
+            if let Some(off) = visible_word_start(para, p.off, |del| hidden.hides(&s.doc, del)) {
                 return Pos { off, ..p.clone() };
             }
         } else if p.off > 0 {
@@ -383,9 +384,10 @@ fn word_left(s: &mut Session, p: &Pos) -> Pos {
 }
 
 fn word_right(s: &mut Session, p: &Pos) -> Pos {
+    let hidden = s.layout_hides_deleted(p.story);
     if let Some(para) = s.doc.para_at(p) {
-        if !s.view.show_markup {
-            if let Some(off) = visible_word_end(para, p.off) {
+        if hidden.any() {
+            if let Some(off) = visible_word_end(para, p.off, |del| hidden.hides(&s.doc, del)) {
                 return Pos { off, ..p.clone() };
             }
         } else if p.off < para.len() {
@@ -434,7 +436,7 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
         }
     };
     if let Some(c) = l.caret_on(&to, s.page_hint) {
-        s.page_hint = c.page;
+        s.set_page_hint(c.page);
     }
     let gx = s.goal_x;
     apply(s, to, ext);
@@ -486,7 +488,7 @@ fn page(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     } else {
         l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from)
     };
-    s.page_hint = np;
+    s.set_page_hint(np);
     apply(s, to, ext);
     sel_result(s)
 }
@@ -509,7 +511,7 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
         let story = super::story_param(s, v);
         let l = s.layout();
         let page = usize::try_from(pg).unwrap_or(usize::MAX);
-        s.page_hint = page;
+        s.set_page_hint(page);
         l.hit(page, x, y, story).ok_or_else(|| CmdError::Params("no text on that page".into()))?
     } else {
         return Err(CmdError::Params("`pos` or `page`/`x`/`y` required".into()));
