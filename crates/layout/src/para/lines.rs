@@ -600,6 +600,7 @@ impl<'e> Breaker<'e> {
         // mixing fonts is as much taller as its runs' extents make it, once (Word for Mac and
         // Windows: 10 pt Times New Roman with 10 pt Courier New at 1.5 and double spacing).
         let run_leading = if single > 0.0 && !pictures_alone { single.min(text_natural) } else { text_natural };
+        let picture_leading = if pictures_alone { font_natural } else { run_leading };
         // Keep the picture floor independent of list-label metrics.
         let natural = asc + desc;
         let pictures = if obj_asc > asc { obj_asc + desc } else { 0.0 };
@@ -609,7 +610,7 @@ impl<'e> Breaker<'e> {
             (LineSpacing::Multiple(m), Some(g)) => ((g.snap_height(natural) * m).max(g.snap_height(pictures)), true),
             (LineSpacing::AtLeast(v), Some(g)) => (g.snap_height(natural.max(pictures)).max(v), true),
             (LineSpacing::Multiple(m), None) => {
-                ((text_natural + (m - 1.0) * run_leading + label_extra).max(text_pictures + (m - 1.0).max(0.0) * font_natural), false)
+                ((text_natural + (m - 1.0) * run_leading + label_extra).max(text_pictures + (m - 1.0).max(0.0) * picture_leading), false)
             }
             (LineSpacing::AtLeast(v), None) => (natural.max(text_pictures).max(v), false),
             (LineSpacing::Exactly(v), _) => (v, false),
@@ -1211,7 +1212,7 @@ const MIN_SPAN_CONTOUR_OLD: f32 = 9.0;
 
 /// The narrowest span text goes into beside `e`, with Word 2013 layout or later (`current`).
 fn min_span(e: &Exclusion, current: bool) -> f32 {
-    match (e.table, e.tight) {
+    match (e.table || e.joint, e.tight) {
         (true, _) => MIN_SPAN,
         (false, true) if !current => MIN_SPAN_CONTOUR_OLD,
         _ => MIN_SPAN_OBJECT,
@@ -1326,7 +1327,18 @@ mod tests {
 
     /// An exclusion from the row's left edge to `right`, 100pt tall.
     fn area(right: f32, table: bool, tight: bool) -> Exclusion {
-        Exclusion { top: 0.0, bottom: 100.0, left: 0.0, right, top_bottom: false, contour: None, side: WrapText::BothSides, table, tight }
+        Exclusion {
+            top: 0.0,
+            bottom: 100.0,
+            left: 0.0,
+            right,
+            top_bottom: false,
+            contour: None,
+            side: WrapText::BothSides,
+            table,
+            tight,
+            joint: false,
+        }
     }
 
     /// Whether a line at the top of a 100pt row finds a span `gap` points wide beside `e`.
@@ -1344,6 +1356,8 @@ mod tests {
             assert!(fits(area(50.0, true, false), 20.0, current) && !fits(area(50.0, true, false), 19.9, current));
         }
         assert!(fits(area(50.0, false, true), 18.0, true) && !fits(area(50.0, false, true), 17.9, true));
+        assert!(fits(Exclusion { joint: true, ..area(50.0, false, false) }, 20.0, true));
+        assert!(!fits(Exclusion { joint: true, ..area(50.0, false, false) }, 19.9, true));
         assert!(fits(area(50.0, false, true), 9.0, false) && !fits(area(50.0, false, true), 8.9, false));
         // A span between a picture and a table needs the table's 20.
         let both = |gap: f32| {

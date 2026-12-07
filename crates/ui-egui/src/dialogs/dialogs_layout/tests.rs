@@ -682,18 +682,78 @@ fn size_dialog_follows_the_selection() {
     a.run("picture.size", json!({})).unwrap();
     let mut f: SizeForm = form(&mut a);
     f.set_width(300.0);
-    assert!(f.follow(&a) && f.width == 300.0, "the same picture keeps the edits");
+    assert!(f.follow(&mut a) && f.width == 300.0, "the same picture keeps the edits");
     // Cropped from the ribbon meanwhile: read again, Reset is what the new crop leaves.
     a.run("picture.crop", json!({"left": 0.25, "right": 0.25})).unwrap();
-    assert!(f.follow(&a));
+    assert!(f.follow(&mut a));
     assert_eq!((f.width, f.original), (30.0, Some((15.0, 15.0))));
     a.run("select.collapse", json!({"end": true})).unwrap();
     a.run("insert.picture", json!({"data": png_data(20, 40)})).unwrap();
-    assert!(f.follow(&a), "another picture selected");
+    assert!(f.follow(&mut a), "another picture selected");
     assert_eq!((f.width, f.height, f.original), (15.0, 30.0, Some((15.0, 30.0))));
     a.run("select.collapse", json!({"end": true})).unwrap();
     a.run("text.insert", json!({"text": " caption"})).unwrap();
-    assert!(!f.follow(&a), "nothing to size");
+    assert!(!f.follow(&mut a), "nothing to size");
+}
+
+/// #9845: opening Size on a share-sized object shows its drawn size and pressing OK untouched
+/// keeps both relative shares; editing one unlocked side clears only that side's share.
+#[test]
+fn size_dialog_unchanged_ok_keeps_relative_shares_and_uses_drawn_size() {
+    use crate::dialogs::host::WordForm as _;
+    use egui_kittest::kittest::Queryable;
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+
+    let mut a = app();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 100.0, "height": 50.0})).unwrap();
+    a.run("arrange.bounds", json!({"page": 0, "x": 72.0, "y": 72.0})).unwrap();
+    let half_w = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+    let full_h = Some(RelSize { from: SizeFrom::Page, pct: 100_000 });
+    let (pos, _) = wordcraft_engine::cmd::objects::selected(&a.session).unwrap();
+    let para = a.session.doc.para_mut(pos.story, &pos.path).unwrap();
+    if let Some(f) = para.objects.first_mut().and_then(|o| o.float_mut()) {
+        f.rel_w = half_w;
+        f.rel_h = full_h;
+    }
+    para.touch();
+    a.session.touch();
+
+    let (page_w, page_h) = (a.session.doc.last_section.page_w, a.session.doc.last_section.page_h);
+    a.run("picture.size", json!({})).unwrap();
+    let mut f: SizeForm = form(&mut a);
+    assert!((f.width - page_w * 0.5).abs() < 0.5, "dialog shows drawn width, not hidden 100: {}", f.width);
+    assert!((f.height - page_h).abs() < 0.5, "dialog shows drawn height, not hidden 50: {}", f.height);
+    assert!(f.commands().is_empty(), "unchanged OK must not send picture.size");
+
+    // Verify end-to-end clicking OK on the untouched dialog leaves shares and drawn size alone.
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    crate::test_harness::frames(&mut h, 4);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().dialog_host.open_dialogs().is_empty(), "OK closes the dialog");
+    let (_, obj) = wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap();
+    let (_, _, fl) = obj.frame().unwrap();
+    assert_eq!((fl.rel_w, fl.rel_h), (half_w, full_h), "untouched OK must preserve both shares");
+
+    // Editing only width (unlocked) sends only width, clearing rel_w while preserving rel_h.
+    f.set_width(200.0);
+    let cmds = f.commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].0, "picture.size");
+    assert_eq!(cmds[0].1.get("width").and_then(Value::as_f64), Some(200.0));
+    assert!(cmds[0].1.get("height").is_none(), "unchanged height must not be sent: {:?}", cmds[0].1);
+    h.state_mut().run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let (_, obj) = wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap();
+    let (w, _, fl) = obj.frame().unwrap();
+    assert!((w - 200.0).abs() < 0.5, "width updated: {w}");
+    assert_eq!((fl.rel_w, fl.rel_h), (None, full_h), "only edited side's share is cleared");
 }
 
 /// Types `text` over the Size section's Height (the Scale section has one too, after it) as a user does: a click
@@ -857,4 +917,133 @@ fn manual_hyphenation_yes_and_no_walk_the_words_by_byte_offsets() {
         press(&mut g, &mut a, 1);
     }
     assert!(g.done, "the walk ends");
+}
+
+#[test]
+fn parse_page_start_rejects_non_finite_and_fractional_input() {
+    use super::page::parse_page_start;
+    assert_eq!(parse_page_start("5", "decimal"), Some(5.0));
+    assert_eq!(parse_page_start(" 42 ", "decimal"), Some(42.0));
+    assert_eq!(parse_page_start("1.9", "decimal"), None);
+    assert_eq!(parse_page_start("inf", "decimal"), None);
+    assert_eq!(parse_page_start("+inf", "decimal"), None);
+    assert_eq!(parse_page_start("-inf", "decimal"), None);
+    assert_eq!(parse_page_start("NaN", "decimal"), None);
+    assert_eq!(parse_page_start("iv", "decimal"), Some(4.0));
+    assert_eq!(parse_page_start("b", "lowerLetter"), Some(2.0));
+}
+
+/// #5855: in Page Number Format, editing the "Start at:" spin box while "Continue from previous
+/// section" is selected switches the radio button to "Start at:" and accepts decimal, Roman or
+/// letter numerals, updating the footer on the current section's page, while focus alone leaves
+/// numbering continuous.
+#[test]
+fn page_numbers_dialog_edits_start_at_and_updates_footer() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let harness = |a: WordApp| {
+        crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        )
+    };
+    let footer_shown = |app: &mut WordApp, page: usize| -> String {
+        app.session.layout().pages[page]
+            .footer
+            .iter()
+            .flat_map(|it| match it {
+                wordcraft_layout::Placed::Lines { para, .. } => para.shown.iter().map(|s| s.1.clone()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    let type_start_at = |h: &mut egui_kittest::Harness<'_, WordApp>, text: &str| {
+        h.get_by_role_and_label(Role::SpinButton, "Start at:").click();
+        crate::test_harness::frames(h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        crate::test_harness::frames(h, 1);
+        h.get_by_role_and_label(Role::SpinButton, "Start at:").type_text(text);
+        crate::test_harness::frames(h, 2);
+    };
+    let click_ok = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+        let ok = h.get_by_role_and_label(Role::Button, "OK").rect().center();
+        h.event(egui::Event::PointerMoved(ok));
+        h.event(egui::Event::PointerButton { pos: ok, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        crate::test_harness::frames(h, 2);
+        h.event(egui::Event::PointerButton { pos: ok, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        crate::test_harness::frames(h, 2);
+    };
+
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Front"})).unwrap();
+    a.run("layout.break", json!({"kind": "nextPage"})).unwrap();
+    a.run("text.insert", json!({"text": "Body"})).unwrap();
+    a.run("insert.editFooter", json!({"page": 1})).unwrap();
+    a.run("insert.pageNumber", json!({"position": "bottom"})).unwrap();
+    assert_eq!(footer_shown(&mut a, 1), "2");
+
+    // Typing "5" into "Start at:" while "Continue from previous section" is chosen switches to
+    // "Start at:" and applies on OK.
+    a.run("ui.dialog", json!({"name": "pageNumbers"})).unwrap();
+    let mut h = harness(a);
+    crate::test_harness::frames(&mut h, 4);
+    type_start_at(&mut h, "5");
+    click_ok(&mut h);
+    assert!(h.state().dialog_host.open_dialogs().is_empty());
+    assert_eq!(h.state().session.doc.last_section.page_num_start, Some(5));
+    assert_eq!(footer_shown(h.state_mut(), 1), "5");
+
+    // Typing a Roman numeral ("iv") into "Start at:" while "Continue from previous section" is
+    // chosen selects "Start at:" and parses the Roman numeral.
+    h.state_mut().run("layout.pageNumberFormat", json!({"format": "lowerRoman", "start": null})).unwrap();
+    assert_eq!(footer_shown(h.state_mut(), 1), "ii");
+    h.state_mut().run("ui.dialog", json!({"name": "pageNumbers"})).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    type_start_at(&mut h, "iv");
+    click_ok(&mut h);
+    assert_eq!(h.state().session.doc.last_section.page_num_start, Some(4));
+    assert_eq!(footer_shown(h.state_mut(), 1), "iv");
+
+    // Focusing the "Start at:" field without editing must not change the radio button: with
+    // "Continue" selected, focus alone leaves numbering continuous.
+    h.state_mut().run("layout.pageNumberFormat", json!({"format": "decimal", "start": null})).unwrap();
+    assert_eq!(footer_shown(h.state_mut(), 1), "2");
+    h.state_mut().run("ui.dialog", json!({"name": "pageNumbers"})).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    h.get_by_role_and_label(Role::SpinButton, "Start at:").focus();
+    crate::test_harness::frames(&mut h, 2);
+    click_ok(&mut h);
+    assert_eq!(h.state().session.doc.last_section.page_num_start, None, "focus alone preserves continue");
+    assert_eq!(footer_shown(h.state_mut(), 1), "2");
+
+    // Pressing Escape while typing "5" into "Start at:" cancels both the typed draft and the
+    // modal dialog in one step, leaving numbering continuous.
+    h.state_mut().run("layout.pageNumberFormat", json!({"format": "decimal", "start": null})).unwrap();
+    assert_eq!(footer_shown(h.state_mut(), 1), "2");
+    h.state_mut().run("ui.dialog", json!({"name": "pageNumbers"})).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    type_start_at(&mut h, "5");
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.state().dialog_host.open_dialogs().is_empty());
+    assert_eq!(h.state().session.doc.last_section.page_num_start, None, "Escape cancels typed Start at and closes the dialog");
+    assert_eq!(footer_shown(h.state_mut(), 1), "2");
+
+    // Clicking "Continue from previous section" while "Start at:" is focused keeps "Continue"
+    // selected even as "Start at:" blurs and commits.
+    h.state_mut().run("layout.pageNumberFormat", json!({"format": "decimal", "start": 7})).unwrap();
+    assert_eq!(footer_shown(h.state_mut(), 1), "7");
+    h.state_mut().run("ui.dialog", json!({"name": "pageNumbers"})).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    type_start_at(&mut h, "9");
+    h.get_by_role_and_label(Role::RadioButton, "Continue from previous section").click();
+    crate::test_harness::frames(&mut h, 2);
+    click_ok(&mut h);
+    assert!(h.state().dialog_host.open_dialogs().is_empty());
+    assert_eq!(h.state().session.doc.last_section.page_num_start, None, "clicking Continue overrides focused Start at blur commit");
+    assert_eq!(footer_shown(h.state_mut(), 1), "2");
 }

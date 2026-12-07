@@ -369,3 +369,52 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
     assert_eq!(requests[0].kind, PickKind::OpenMany);
     assert_eq!(h.state().1, MISSING, "picking Add Font… should leave the family unchanged");
 }
+
+/// #6722: clicking the dropdown arrow in `font_box` opens Recently Used Fonts and All Fonts;
+/// clicking inside the field keeps the dropdown open; clicking the arrow again closes it.
+#[test]
+fn clicking_the_font_arrow_toggles_dropdown_and_field_click_keeps_it_open() {
+    let recent_family = "Source Serif 4".to_string();
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default());
+    app.ui.language = "en".into();
+    app.font_catalog = Some(fixed_catalog());
+    app.ui.font_picker.recent = vec![recent_family.clone()];
+    let mut family = "Source Sans 3".to_string();
+
+    let mut h = crate::test_harness::builder().with_size(vec2(400.0, 600.0)).build_ui(move |ui| {
+        let _ = super::font_box(ui, &mut app, "Font", &mut family);
+    });
+    h.run_steps(2);
+
+    h.get(By::new().role(Role::Button).label("Fonts")).click();
+    h.run_steps(2);
+    assert!(h.query_by_label("Recently Used Fonts").is_some(), "recently used fonts show up on arrow click");
+    assert!(h.query_by_label("All Fonts").is_some(), "all fonts show up on arrow click");
+    assert!(h.query_all_by_label(&recent_family).next().is_some(), "the recent fixed font shows up on arrow click");
+
+    h.get(By::new().role(Role::TextInput)).click();
+    h.run_steps(2);
+    assert!(h.query_by_label("All Fonts").is_some(), "dropdown remains open on click inside field");
+
+    // Scroll to the bottom of the dropdown to verify `font_box` action rows are wired.
+    let list_center = h.get_by_role_and_label(Role::ListBox, "Fonts").rect().center();
+    h.event(egui::Event::PointerMoved(list_center));
+    for _ in 0..30 {
+        if h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some() {
+            break;
+        }
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Page,
+            delta: vec2(0.0, -20.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        h.step();
+    }
+    assert!(h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some(), "font_box action rows show up in dropdown");
+
+    h.get(By::new().role(Role::Button).label("Fonts")).click();
+    h.run_steps(2);
+    assert!(h.query_by_label("All Fonts").is_none(), "dropdown closes on arrow click toggle");
+}
