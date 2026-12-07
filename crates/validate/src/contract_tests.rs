@@ -340,6 +340,12 @@ fn aliased_zip_crate_imports_are_flagged_while_std_iter_zip_passes() {
         "extern crate r#zip as z;",
         "use {std::fmt, zip as z};",
         "use ::{std::fmt, zip as z};",
+        "use {{zip as z}};",
+        "use {{{zip}}};",
+        "use {{{zip as z}}};",
+        "use ::{{zip as z}};",
+        "use {std::fmt, {zip as z}};",
+        "use {std::fmt, {{r#zip as z}}};",
     ] {
         let audit = audit_tokens(&parse_tokens(src, "zip_alias_probe"));
         assert!(audit.zip_and_raw.contains("zip::"), "expected ZIP crate reference for `{src}`, got {:?}", audit.zip_and_raw);
@@ -349,27 +355,44 @@ fn aliased_zip_crate_imports_are_flagged_while_std_iter_zip_passes() {
         use std::iter::zip as z;
         use ::std::iter::zip as z2;
         use std::iter::{zip as z3};
+        use std::{iter::zip, fmt};
+        use {std::{iter::zip, fmt}};
+        use {{crate::local::zip}};
+        use {{{crate::local::zip as z4}}};
+        use {std::fmt, {crate::local::zip}};
     "#;
     let control_audit = audit_tokens(&parse_tokens(std_controls, "std_iter_zip_control"));
     assert!(
         control_audit.zip_and_raw.is_empty(),
-        "std::iter::zip aliases must not be flagged as ZIP crate references, got {:?}",
+        "qualified non-crate zip imports must not be flagged as ZIP crate references, got {:?}",
         control_audit.zip_and_raw
     );
 
     let tmp = TempCrateCopy::from_current_crate();
     let probe = tmp.root.join("tests/it/zip_alias_mutation_probe.rs");
 
-    fs::write(&probe, "use std::iter::zip as z;\n").unwrap();
-    audit_crate_boundary(&tmp.root).expect("std::iter::zip alias control must pass full crate boundary audit");
+    for control in ["use std::iter::zip as z;\n", "use std::{iter::zip, fmt};\n", "use {{crate::local::zip}};\n"] {
+        fs::write(&probe, control).unwrap();
+        audit_crate_boundary(&tmp.root).unwrap_or_else(|e| panic!("control `{control}` must pass full crate boundary audit: {e}"));
+    }
 
-    for src in ["use zip as zip_dep;\n", "extern crate zip as z;\n"] {
+    for src in ["use zip as zip_dep;\n", "extern crate zip as z;\n", "use {{zip as z}};\n", "use {{{zip}}};\n", "use {std::fmt, {zip as z}};\n"] {
         fs::write(&probe, src).unwrap();
         let err = audit_crate_boundary(&tmp.root).expect_err("aliased zip crate import must fail full crate boundary audit");
         assert!(err.contains("tests/it/zip_alias_mutation_probe.rs") && err.contains("zip::"), "expected audit error to flag `{src}`, got: {err}");
     }
 
     fs::remove_file(&probe).unwrap();
+
+    // Production file mutation (Astra Finding 2): `use {{zip as z}};` in `src/` must fail.
+    let prod_probe = tmp.root.join("src/nested_zip_alias_probe.rs");
+    fs::write(&prod_probe, "use {{zip as z}};\n").unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("nested root use group `use {{zip as z}};` in production src/ must fail");
+    assert!(
+        err.contains("src/nested_zip_alias_probe.rs") && err.contains("production") && err.contains("zip::"),
+        "expected production audit error for nested root use group, got: {err}"
+    );
+    fs::remove_file(&prod_probe).unwrap();
 }
 
 #[test]
@@ -643,7 +666,12 @@ fn audit_root_use_group(inner: &[TokenTree], out: &mut TokenAudit) {
             if is_path_colon_colon(inner, i) {
                 i += 2;
             }
-            if is_ident(inner, i, "zip") {
+            if let Some(TokenTree::Group(group)) = inner.get(i)
+                && group.delimiter() == Delimiter::Brace
+            {
+                let nested: Vec<TokenTree> = group.stream().into_iter().collect();
+                audit_root_use_group(&nested, out);
+            } else if is_ident(inner, i, "zip") {
                 out.zip_and_raw.insert("zip::");
             }
             at_entry_start = false;
