@@ -79,3 +79,15 @@ The question "Save changes?" asked when the last document window showing a docum
 changes is about to close. It belongs to that window and appears there; while it is up, the other
 windows wait.
 _Avoid_: Close guard, save dialog, unsaved-changes dialog
+
+## Frames
+
+**Discard pass**:
+A second run of the whole window within one frame, after egui throws the first pass away; only the
+frame's last pass is painted. The framework's term (craft-libs docs/craft-framework.md §3.6).
+_Avoid_: Second layout pass (the document is not laid out again; the window is run again)
+
+**Key frame**:
+The frame that delivers a typed key: the one whose painted page must already show the key's text,
+caret and selection.
+_Avoid_: Keystroke frame, edit frame
