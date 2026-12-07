@@ -396,6 +396,37 @@ fn aliased_zip_crate_imports_are_flagged_while_std_iter_zip_passes() {
 }
 
 #[test]
+fn raw_use_module_identifier_is_not_mistaken_for_use_keyword() {
+    // Astra Finding 3: `r#use` is an ordinary module identifier, never the `use` keyword.
+    let clean_raw_use = r#"
+        mod r#use {
+            pub fn zip() {}
+        }
+        use crate::r#use::zip as z;
+        use crate::r#use::{zip as z2};
+        use crate::r#use::{{zip as z3}};
+    "#;
+    let audit = audit_tokens(&parse_tokens(clean_raw_use, "raw_use_mod_control"));
+    assert!(
+        audit.zip_and_raw.is_empty(),
+        "raw identifier `r#use` before `::zip` must not be mistaken for the `use` keyword, got {:?}",
+        audit.zip_and_raw
+    );
+
+    // Genuine root `zip` crate imports (including raw-identifier crate name `r#zip`) stay rejected.
+    for src in ["use zip as z;", "use ::zip as z;", "use r#zip as z;", "use ::r#zip as z;", "extern crate zip as z;", "extern crate r#zip as z;"] {
+        let audit = audit_tokens(&parse_tokens(src, "genuine_root_zip_probe"));
+        assert!(audit.zip_and_raw.contains("zip::"), "expected ZIP crate reference for `{src}`, got {:?}", audit.zip_and_raw);
+    }
+
+    let tmp = TempCrateCopy::from_current_crate();
+    let prod_probe = tmp.root.join("src/raw_use_mod_probe.rs");
+    fs::write(&prod_probe, "mod r#use { pub fn zip() {} }\nuse crate::r#use::zip as z;\n").unwrap();
+    audit_crate_boundary(&tmp.root).expect("`use crate::r#use::zip as z;` in production src/ must stay clean");
+    fs::remove_file(&prod_probe).unwrap();
+}
+
+#[test]
 fn moved_sole_withheld_constructor_is_rejected_by_surface_audit() {
     let tmp = TempCrateCopy::from_current_crate();
     let authority_path = tmp.root.join("src/package/authority.rs");
@@ -647,15 +678,19 @@ fn is_ident(tokens: &[TokenTree], idx: usize, expected: &str) -> bool {
     matches!(tokens.get(idx), Some(TokenTree::Ident(id)) if ident_eq_normalized(id, expected))
 }
 
+fn is_keyword(tokens: &[TokenTree], idx: usize, kw: &str) -> bool {
+    matches!(tokens.get(idx), Some(TokenTree::Ident(id)) if id == kw)
+}
+
 fn is_zip_crate_root_import(tokens: &[TokenTree], idx: usize) -> bool {
-    (idx >= 1 && is_ident(tokens, idx - 1, "use"))
-        || (idx >= 3 && is_path_colon_colon(tokens, idx - 2) && is_ident(tokens, idx - 3, "use"))
-        || (idx >= 2 && is_ident(tokens, idx - 2, "extern") && is_ident(tokens, idx - 1, "crate"))
+    (idx >= 1 && is_keyword(tokens, idx - 1, "use"))
+        || (idx >= 3 && is_path_colon_colon(tokens, idx - 2) && is_keyword(tokens, idx - 3, "use"))
+        || (idx >= 2 && is_keyword(tokens, idx - 2, "extern") && is_keyword(tokens, idx - 1, "crate"))
 }
 
 fn is_root_use_group(tokens: &[TokenTree], brace_idx: usize) -> bool {
-    (brace_idx >= 1 && is_ident(tokens, brace_idx - 1, "use"))
-        || (brace_idx >= 3 && is_path_colon_colon(tokens, brace_idx - 2) && is_ident(tokens, brace_idx - 3, "use"))
+    (brace_idx >= 1 && is_keyword(tokens, brace_idx - 1, "use"))
+        || (brace_idx >= 3 && is_path_colon_colon(tokens, brace_idx - 2) && is_keyword(tokens, brace_idx - 3, "use"))
 }
 
 fn audit_root_use_group(inner: &[TokenTree], out: &mut TokenAudit) {
@@ -898,7 +933,7 @@ fn count_withheld_ctors_in_method(tokens: &[TokenTree], impl_type: &str, method_
     let mut count = 0usize;
     let mut i = 0;
     while i < tokens.len() {
-        if is_ident(tokens, i, "impl")
+        if is_keyword(tokens, i, "impl")
             && let Some((body, next)) = inherent_impl_body(tokens, i, impl_type)
         {
             for fn_body in find_fn_bodies_in_impl(&body, method_name) {
@@ -981,7 +1016,7 @@ fn find_fn_bodies_in_impl(tokens: &[TokenTree], method_name: &str) -> Vec<Vec<To
     let mut bodies = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
-        if is_ident(tokens, i, "fn") && is_ident(tokens, i + 1, method_name) {
+        if is_keyword(tokens, i, "fn") && is_ident(tokens, i + 1, method_name) {
             let mut j = i + 2;
             while j < tokens.len() {
                 match &tokens[j] {
@@ -1003,7 +1038,7 @@ fn find_fn_bodies_in_impl(tokens: &[TokenTree], method_name: &str) -> Vec<Vec<To
 fn count_withheld_ctors_excluding_nested_fns(tokens: &[TokenTree], count: &mut usize) {
     let mut i = 0;
     while i < tokens.len() {
-        if is_ident(tokens, i, "fn") && matches!(tokens.get(i + 1), Some(TokenTree::Ident(_))) {
+        if is_keyword(tokens, i, "fn") && matches!(tokens.get(i + 1), Some(TokenTree::Ident(_))) {
             i = skip_single_item(tokens, i + 2);
             continue;
         }
