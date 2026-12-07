@@ -408,6 +408,11 @@ pub fn lines_as_cells(s: &mut Session, pasted: &Pasted) -> Option<Fragment> {
                     _ => return None,
                 }
             }
+            // A copy that runs into the start of the next paragraph ends with an empty one: like
+            // the final line break of text, it is not a row. Blank paragraphs before it stay.
+            if v.len() > 1 && v.last().is_some_and(|p| p.text.is_empty()) {
+                v.pop();
+            }
             v
         }
     };

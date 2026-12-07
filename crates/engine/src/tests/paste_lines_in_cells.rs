@@ -120,3 +120,24 @@ fn an_empty_pasted_line_keeps_the_destination_formatting_for_typing() {
     assert!(p.text.is_empty());
     assert_eq!(p.mark.size, want);
 }
+
+#[test]
+fn a_copied_paragraph_with_the_start_of_the_next_stays_in_the_cell() {
+    use crate::cmd::paste::{Pasted, lines_as_cells};
+    use wordcraft_doc::edit::Fragment;
+    let mut s = dest(3, 1, 0, 0);
+    let one = Fragment::new(
+        vec![Block::Para(Paragraph::with_text("a", Default::default())), Block::Para(Paragraph::new())],
+        Default::default(),
+        Default::default(),
+    );
+    assert!(lines_as_cells(&mut s, &Pasted::Fragment(one)).is_none());
+    let two = Fragment::new(
+        vec![Block::Para(Paragraph::with_text("a", Default::default())), Block::Para(Paragraph::new()), Block::Para(Paragraph::new())],
+        Default::default(),
+        Default::default(),
+    );
+    let t = lines_as_cells(&mut s, &Pasted::Fragment(two)).expect("two rows");
+    let Block::Table(t) = &t.blocks[0] else { panic!("a table") };
+    assert_eq!(t.rows.len(), 2);
+}
