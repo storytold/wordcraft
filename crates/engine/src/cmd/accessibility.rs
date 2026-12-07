@@ -7,6 +7,8 @@
 //! "params"}`) that fixes it, run with the caret at `pos` (or the object selected). The rules and
 //! their wording are our own; the contrast rule uses the WCAG 2 contrast ratio.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 use wordcraft_doc::para::{InlineObject, OBJ};
 use wordcraft_doc::props::{Rgb, TextColor, VMerge};
@@ -52,6 +54,9 @@ impl Checker<'_> {
         let doc = self.doc;
         let mut last_level: Option<u8> = None;
         let mut tables: Vec<Path> = Vec::new();
+        // Every table inside a cell, found through any paragraph within it (a table whose cells
+        // hold only other tables has none of its own), with its first own paragraph if it has one.
+        let mut nested: BTreeMap<Path, Option<Path>> = BTreeMap::new();
         let mut blank: Vec<Path> = Vec::new();
         for path in doc.para_paths(StoryRef::Body) {
             let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
@@ -59,6 +64,14 @@ impl Checker<'_> {
                 && !tables.contains(&tp)
             {
                 tables.push(tp);
+            }
+            // A table path is a top-level block, or three more indexes per cell it sits in.
+            for k in (4..path.0.len()).step_by(3) {
+                let Some(tp) = path.0.get(..k) else { break };
+                let first = nested.entry(Path(tp.to_vec())).or_default();
+                if first.is_none() && k + 3 == path.0.len() {
+                    *first = Some(path.clone());
+                }
             }
             self.objects(&path, p);
             // Empty paragraphs in a row (top level, no section break): spacing made with Enter.
@@ -94,6 +107,15 @@ impl Checker<'_> {
             if let Some(t) = doc.table(StoryRef::Body, &tp) {
                 self.table(&tp, t);
             }
+        }
+        for (tp, first) in &nested {
+            // The caret goes in the table's own text, so the fix acts on it and not on a table in
+            // its first cell or around it; a table with no text of its own gets no place.
+            let mut v = json!({"kind": "warning", "rule": "nestedTable", "issue": "Table is inside another table's cell, which screen readers can lose track of", "where": tp.0, "fix": "Move the table out of the cell, or convert it to text (Table Layout › Convert to Text)"});
+            if let Some(p) = first {
+                v["pos"] = json!(at(p, 0));
+            }
+            self.push(v);
         }
         if doc.core.title.trim().is_empty() {
             self.push(json!({"kind": "tip", "rule": "docTitle", "issue": "Document has no title", "fix": "file.properties {title}"}));
@@ -188,10 +210,6 @@ impl Checker<'_> {
             v.extend([r as u32, c as u32, 0]);
             at(&Path(v), 0)
         };
-        // A table path is a top-level block, or three more indexes per cell it sits in.
-        if tp.depth() > 0 {
-            self.push(json!({"kind": "warning", "rule": "nestedTable", "issue": "Table is inside another table's cell, which screen readers can lose track of", "where": tp.0, "pos": cell_pos(0, 0), "fix": "Move the table out of the cell, or convert it to text (Table Layout › Convert to Text)"}));
-        }
         if t.props.caption.as_deref().is_none_or(|s| s.trim().is_empty()) && t.props.description.as_deref().is_none_or(|s| s.trim().is_empty()) {
             self.push(json!({"kind": "warning", "rule": "tableAltText", "issue": "Table has no alternative text", "where": tp.0, "pos": cell_pos(0, 0), "fix": "Give it a title or description (table.altText)"}));
         }
@@ -265,7 +283,7 @@ mod tests {
 
     use serde_json::json;
     use wordcraft_doc::props::Rgb;
-    use wordcraft_doc::{Block, Cell, Document, Paragraph, Table, para_block};
+    use wordcraft_doc::{Block, Cell, Document, Paragraph, Path, StoryRef, Table, para_block};
 
     use crate::Session;
 
@@ -346,50 +364,111 @@ mod tests {
         assert_eq!(wheres(&s.doc, "nestedTable"), nested);
     }
 
+    /// The path of every table in `blocks` (a story's, at `at`), tables in cells included.
+    fn all_tables(blocks: &[Arc<Block>], at: &[u32], out: &mut Vec<Vec<u32>>) {
+        for (i, b) in blocks.iter().enumerate() {
+            let Block::Table(t) = &**b else { continue };
+            let mut tp = at.to_vec();
+            tp.push(i as u32);
+            for (r, row) in t.rows.iter().enumerate() {
+                for (c, cell) in row.cells.iter().enumerate() {
+                    let mut cp = tp.clone();
+                    cp.extend([r as u32, c as u32]);
+                    all_tables(&cell.blocks, &cp, out);
+                }
+            }
+            out.push(tp);
+        }
+    }
+
     #[test]
     fn only_tables_inside_cells_are_nested() {
         let grid = || Table::new(2, 2, 200.0);
         let mut doc = Document::from_text("Intro");
         doc.core.title = "T".into();
-        // [1], [2]: two tables one after the other, nothing between them.
+        // Two tables one after the other, nothing between them.
         doc.body.push(Arc::new(Block::Table(grid())));
         doc.body.push(Arc::new(Block::Table(grid())));
-        // [3]: tables side by side in two cells of a row, and two in a row in one cell.
+        // Tables side by side in two cells of a row, and two in a row in one cell.
         let mut side = grid();
         nest(&mut side, 0, 0, grid());
         nest(&mut side, 0, 1, grid());
         nest(&mut side, 1, 0, grid());
         side.rows[1].cells[0].blocks.insert(2, Arc::new(Block::Table(grid())));
         doc.body.push(Arc::new(Block::Table(side)));
-        // [4]: merged cells above a cell holding a table.
+        // Merged cells above a cell holding a table.
         let mut merged = grid();
         let mut wide = Cell::with_text("Both");
         wide.props.span = 2;
         merged.rows[0].cells = vec![wide];
         nest(&mut merged, 1, 1, grid());
         doc.body.push(Arc::new(Block::Table(merged)));
-        // [5]: three tables deep.
+        // Three tables deep.
         let mut middle = grid();
         nest(&mut middle, 0, 0, grid());
         let mut deep = grid();
         nest(&mut deep, 0, 0, middle);
         doc.body.push(Arc::new(Block::Table(deep)));
+        // A table whose only cell holds nothing but another table: no paragraph of its own.
+        let mut bare = Table::new(1, 1, 200.0);
+        bare.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(grid()))];
+        let mut around = grid();
+        nest(&mut around, 0, 0, bare);
+        doc.body.push(Arc::new(Block::Table(around)));
         doc.body.push(para_block(Paragraph::new()));
 
+        let mut tables = Vec::new();
+        all_tables(&doc.body, &[], &mut tables);
+        let (mut inside, top): (Vec<_>, Vec<_>) = tables.into_iter().partition(|t| t.len() > 1);
+        assert!(top.len() >= 2 && inside.len() >= 8, "the fixture has tables at both levels");
+        // Every table in a cell is reported once, and no table at the top level is.
         let mut nested = wheres(&doc, "nestedTable");
         nested.sort();
-        let want: Vec<Vec<u32>> = vec![
-            vec![3, 0, 0, 1],
-            vec![3, 0, 1, 1],
-            vec![3, 1, 0, 1],
-            vec![3, 1, 0, 2],
-            vec![4, 1, 1, 1],
-            vec![5, 0, 0, 1],
-            vec![5, 0, 0, 1, 0, 0, 1],
-        ];
-        assert_eq!(nested, want);
-        // The merged cells are still reported, on their own table.
-        assert_eq!(wheres(&doc, "mergedCells"), vec![vec![4]]);
+        inside.sort();
+        assert_eq!(nested, inside);
+        // The merged cells are still reported, once, on the table that has them.
+        let merged_at = wheres(&doc, "mergedCells");
+        assert_eq!(merged_at.len(), 1, "{merged_at:?}");
+        let t = doc.table(StoryRef::Body, &Path(merged_at[0].clone())).unwrap();
+        assert!(t.rows.iter().flat_map(|r| &r.cells).any(|c| c.span() > 1));
+    }
+
+    #[test]
+    fn a_nested_table_starting_with_a_table_is_found_and_fixed_by_its_own_paragraph() {
+        // A table A whose cell holds B; B's first cell starts with a table C, then B's own text.
+        let mut b = Table::new(3, 2, 200.0);
+        b.rows[0].cells[0].blocks.insert(0, Arc::new(Block::Table(Table::new(1, 1, 100.0))));
+        let mut a = Table::new(2, 2, 200.0);
+        nest(&mut a, 1, 1, b);
+        let mut doc = Document::from_text("Intro");
+        doc.core.title = "T".into();
+        doc.body.push(Arc::new(Block::Table(a)));
+        doc.body.push(para_block(Paragraph::new()));
+        let mut s = Session::new(doc);
+        let rows_of = |s: &Session| {
+            let mut tables = Vec::new();
+            all_tables(&s.doc.body, &[], &mut tables);
+            let mut rows: Vec<usize> = tables.iter().map(|t| s.doc.table(StoryRef::Body, &Path(t.clone())).unwrap().rows.len()).collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(rows_of(&s), vec![1, 2, 3]);
+
+        let v = s.run("file.accessibility", &json!({})).unwrap();
+        let issues = v["issues"].as_array().unwrap();
+        let b_at = issues
+            .iter()
+            .filter(|i| i["rule"] == "nestedTable")
+            .map(|i| i["where"].clone())
+            .min_by_key(|w| w.as_array().map_or(0, Vec::len))
+            .unwrap();
+        let i = issues.iter().find(|i| i["rule"] == "nestedTable" && i["where"] == b_at).unwrap().clone();
+        s.run("caret.set", &json!({"pos": i["pos"]})).unwrap();
+        let b_path: Vec<u32> = serde_json::from_value(b_at).unwrap();
+        assert_eq!(s.sel.focus.path.cell().map(|c| c.0.0), Some(b_path), "the caret is in B itself, not in C or outside");
+        // The fix it names converts B: A (2 rows) and C (1 row) stay tables.
+        s.run("table.toText", &json!({})).unwrap();
+        assert_eq!(rows_of(&s), vec![1, 2]);
     }
 
     #[test]
