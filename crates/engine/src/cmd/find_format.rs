@@ -317,11 +317,11 @@ pub(crate) fn read_with(s: &Session, v: &Value) -> Result<Option<FormatApply>, C
 
 /// A format-only search with nothing to put in place of the found text would delete it; ask for
 /// replacement text or a `withFormat` instead.
-pub(crate) fn check_replace(s: &Session, with: Option<&FormatApply>) -> Result<(), CmdError> {
+pub(crate) fn check_replace(f: &crate::session::FindState, with: Option<&FormatApply>) -> Result<(), CmdError> {
     // A format-only match has no found text: `^&` and group references would expand to nothing
     // and Replace All would delete the formatted text.
-    if s.find.format.is_some() && s.find.query.is_empty() {
-        let pieces = super::find_pattern::parse_replace(&s.find.replace, &super::edit::find_opts(&s.find));
+    if f.format.is_some() && f.query.is_empty() {
+        let pieces = super::find_pattern::parse_replace(&f.replace, &super::edit::find_opts(f));
         if pieces
             .iter()
             .any(|p| matches!(p, super::find_pattern::Piece::Found | super::find_pattern::Piece::Group(_) | super::find_pattern::Piece::Named(_)))
@@ -329,7 +329,7 @@ pub(crate) fn check_replace(s: &Session, with: Option<&FormatApply>) -> Result<(
             return Err(CmdError::Params("a search by formatting only has no found text for `^&` or a group in `with`".into()));
         }
     }
-    if s.find.format.is_some() && s.find.query.is_empty() && s.find.replace.is_empty() && with.is_none() {
+    if f.format.is_some() && f.query.is_empty() && f.replace.is_empty() && with.is_none() {
         return Err(CmdError::Params("replacing found formatting needs `with` text or a `withFormat`".into()));
     }
     Ok(())
@@ -341,7 +341,7 @@ pub(crate) fn runs(s: &Session, story: StoryRef) -> Vec<Found> {
     let Some(f) = s.find.format.as_ref() else { return Vec::new() };
     let mut out = Vec::new();
     let push = |out: &mut Vec<Found>, path: &Path, (a, b): (usize, usize)| {
-        out.push(Found { a: Pos { story, path: path.clone(), off: a }, b: Pos { story, path: path.clone(), off: b }, rep: None });
+        out.push(Found { a: Pos { story, path: path.clone(), off: a }, b: Pos { story, path: path.clone(), off: b }, rep: None, keep: false });
     };
     for path in s.doc.para_paths(story) {
         let Some(p) = s.doc.para(story, &path) else { continue };

@@ -320,6 +320,57 @@ fn format_only_replacement_with_matched_text_code_is_refused_and_changes_nothing
     assert!(text(&s).contains(" ^& "));
 }
 
+/// A refused Replace or Replace All leaves the search as it was: its text, Replace with text,
+/// options and formatting filter change only when the call is accepted.
+#[test]
+fn a_refused_replace_leaves_the_search_as_it_was() {
+    let mut s = sample();
+    run(&mut s, "edit.find", json!({"text": "alpha", "with": "Y", "matchCase": false}));
+    let before = text(&s);
+    let refused = [
+        // `^&` has no found text in a search by formatting only.
+        json!({"text": "", "format": {"bold": true}, "with": "^&", "matchCase": true}),
+        // Nothing to put in the place of the formatted text.
+        json!({"text": "", "format": {"bold": true}, "with": "", "matchCase": true}),
+    ];
+    for command in ["edit.replace", "edit.replaceAll"] {
+        for params in &refused {
+            assert!(s.run(command, params).is_err(), "{command} {params}");
+            assert_eq!(text(&s), before);
+            assert_eq!((s.find.query.as_str(), s.find.replace.as_str(), s.find.match_case), ("alpha", "Y", false), "{command} {params}");
+            assert!(s.find.format.is_none(), "{command} {params}: the refused filter stays out of the find state");
+        }
+    }
+    // An accepted call changes it.
+    run(&mut s, "edit.replaceAll", json!({"text": "", "format": {"bold": true}, "with": "Z", "matchCase": true}));
+    assert_eq!((s.find.query.as_str(), s.find.replace.as_str(), s.find.match_case), ("", "Z", true));
+    assert!(s.find.format.is_some());
+}
+
+/// Replace All covers every story (#3300), so `withFormat` formats the replacement in a header too.
+#[test]
+fn replace_all_with_a_format_reaches_the_header() {
+    use wordcraft_doc::{Path, Pos, StoryRef};
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Body: [NAME]"}));
+    let header = run(&mut s, "insert.header", json!({"text": "Header: [NAME]"}))["story"].as_u64().unwrap() as u32;
+    run(&mut s, "caret.docStart", json!({}));
+    let r = run(&mut s, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane", "withFormat": {"italic": true}}));
+    assert_eq!(r["replaced"], 2);
+    let p = s.doc.para_at(&Pos::new(StoryRef::Part(header), Path::top(0), 0)).expect("the header has a paragraph");
+    assert_eq!(p.text, "Header: Jane");
+    assert!(p.run_ranges().any(|(r, ch)| p.text.get(r) == Some("Jane") && ch.italic == Some(true)), "Jane is italic in the header");
+}
+
+/// #7307: a quote typed in Replace with curls by the character before the formatted stretch, as
+/// it does for a text match.
+#[test]
+fn a_quote_typed_for_a_format_only_match_is_curled_by_smart_quotes() {
+    let mut s = sample();
+    assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "", "format": {"bold": true}, "with": "\""}))["replaced"], 3);
+    assert!(text(&s).starts_with("alpha “ “ d”a"), "{}", text(&s));
+}
+
 #[test]
 fn a_late_formatted_match_is_found_after_many_unformatted_candidates() {
     let mut s = s();
