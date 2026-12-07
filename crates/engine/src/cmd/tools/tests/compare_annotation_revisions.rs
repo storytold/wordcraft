@@ -3187,3 +3187,87 @@ fn compare_ruby_edited_word_leading_boundary_spaces_not_tracked_in_word_mode() {
     assert_eq!(plain_text_after_review_cmd(&doc_ws_true, "review.acceptAll"), "new A");
     assert_eq!(plain_text_after_review_cmd(&doc_ws_true, "review.rejectAll"), "old   A");
 }
+
+/// #8137: structural scale regression for long interleaved bookmark+space runs beside a Ruby
+/// guide (both matched bookmarks after `Ruby("A ")` and unmatched/deleted bookmarks plus flanking
+/// transparent bookmarks around empty-base `Ruby("")`). Verifies exact tracked runs and Accept/Reject
+/// plain text without wall-clock timing thresholds.
+#[test]
+fn compare_ruby_boundary_interleaved_bookmark_space_scale() {
+    const PAIRS: usize = 8_000;
+    let props = CharProps::default();
+    let push_text = |p: &mut Paragraph, s: &str| {
+        let at = p.len();
+        p.insert_text(at, s, &props).unwrap();
+    };
+    let push_obj = |p: &mut Paragraph, obj: InlineObject| {
+        let at = p.len();
+        p.insert_object(at, obj, &props).unwrap();
+    };
+    let tracked_text_runs = |doc: &Document| -> Vec<(String, bool, bool)> {
+        let p = doc.body[0].as_para().unwrap();
+        p.run_ranges()
+            .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+            .filter_map(|(rng, c)| {
+                let text: String = p.text[rng].chars().filter(|&ch| ch != wordcraft_doc::para::OBJ).collect();
+                (!text.is_empty()).then_some((text, c.ins.is_some(), c.del.is_some()))
+            })
+            .collect()
+    };
+
+    // 1. Matched bookmarks: Ruby("A ") + 8,000 bookmark pairs each enclosing " " + "B old"/"B new".
+    let build_matched = |tail: &str| {
+        let mut p = Paragraph::new();
+        push_obj(&mut p, ruby_with_text("A ", "read", false));
+        for k in 0..PAIRS {
+            let name = format!("bm_{k}");
+            push_obj(&mut p, InlineObject::BookmarkStart { name: name.clone() });
+            push_text(&mut p, " ");
+            push_obj(&mut p, InlineObject::BookmarkEnd { name });
+        }
+        push_text(&mut p, tail);
+        p
+    };
+    let (_, matched_doc) =
+        compare_ruby_docs("ruby-scale-matched-8k", build_matched("B old"), build_matched("B new"), json!({"whiteSpace": false, "level": "word"}));
+    assert_eq!(
+        tracked_text_runs(&matched_doc),
+        vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+        "matched 8k bookmark-space run must track only old->new"
+    );
+    let spaces = " ".repeat(PAIRS);
+    assert_eq!(plain_text_after_review_cmd(&matched_doc, "review.acceptAll"), format!("A {spaces}B new"));
+    assert_eq!(plain_text_after_review_cmd(&matched_doc, "review.rejectAll"), format!("A {spaces}B old"));
+
+    // 2. Unmatched/deleted bookmarks + flanking transparent bookmarks around empty-base Ruby("").
+    let mut unmatched_orig = Paragraph::new();
+    push_text(&mut unmatched_orig, "A ");
+    for k in 0..PAIRS {
+        let name = format!("pre_{k}");
+        push_obj(&mut unmatched_orig, InlineObject::BookmarkStart { name: name.clone() });
+        push_obj(&mut unmatched_orig, InlineObject::BookmarkEnd { name });
+    }
+    push_obj(&mut unmatched_orig, ruby_with_text("", "read", false));
+    for k in 0..PAIRS {
+        let name = format!("del_{k}");
+        push_obj(&mut unmatched_orig, InlineObject::BookmarkStart { name: name.clone() });
+        push_text(&mut unmatched_orig, " ");
+        push_obj(&mut unmatched_orig, InlineObject::BookmarkEnd { name });
+    }
+    push_text(&mut unmatched_orig, "B old");
+
+    let mut unmatched_rev = Paragraph::new();
+    push_text(&mut unmatched_rev, "A ");
+    push_obj(&mut unmatched_rev, ruby_with_text("", "read", false));
+    push_text(&mut unmatched_rev, "B new");
+
+    let (_, unmatched_doc) =
+        compare_ruby_docs("ruby-scale-unmatched-empty-base-8k", unmatched_orig, unmatched_rev, json!({"whiteSpace": false, "level": "word"}));
+    assert_eq!(
+        tracked_text_runs(&unmatched_doc),
+        vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+        "unmatched 8k bookmark-space run beside empty-base Ruby must suppress redundant spaces and track only old->new"
+    );
+    assert_eq!(plain_text_after_review_cmd(&unmatched_doc, "review.acceptAll"), "A B new");
+    assert_eq!(plain_text_after_review_cmd(&unmatched_doc, "review.rejectAll"), "A B old");
+}
