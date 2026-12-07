@@ -22,30 +22,36 @@ pub(crate) struct Runtime {
     /// Pictures too large to show, and whether raising the limit would show them all.
     count: usize,
     raisable: bool,
+    /// Whether any of the document's picture data is too large to show, placed or not (an
+    /// original kept for Reset Picture, a picture deleted that undo can bring back).
+    media_too_large: bool,
     /// Documents whose bar was closed.
     dismissed: HashSet<u64>,
     /// The document and count last announced.
     announced: Option<(u64, usize)>,
 }
 
-/// Counts again when the document, its pictures' data or the limit changed, or, while there is
-/// something to show, after any edit (a deleted or reset picture). Typing in a document with
-/// nothing to show reads no picture.
+/// Counts again when the document, its pictures' data or the limit changed, or, while it holds
+/// picture data too large to show, after any edit (a deleted, reset or restored picture). Typing
+/// in a document with no such data reads no picture.
 fn refresh(app: &mut WordApp) {
     let s = &app.session;
-    let key = (s.document_id(), s.doc.media.len(), wordcraft_geom::decode_budget(), s.rev());
+    let budget = wordcraft_geom::decode_budget();
+    let key = (s.document_id(), s.doc.media.len(), budget, s.rev());
     let rt = &app.too_large_rt;
-    let stale = match rt.key {
-        None => true,
-        Some(k) => (k.0, k.1, k.2) != (key.0, key.1, key.2) || (rt.count > 0 && k.3 != key.3),
-    };
-    if !stale {
+    let data_changed = rt.key.is_none_or(|k| (k.0, k.1, k.2) != (key.0, key.1, key.2));
+    if !data_changed && (!rt.media_too_large || rt.key.is_some_and(|k| k.3 == key.3)) {
         return;
     }
-    let pictures = wordcraft_engine::cmd::objects::too_large_pictures(s);
+    let media_too_large = if data_changed {
+        s.doc.media.values().any(|b| wordcraft_geom::picture::probe(b).is_ok_and(|p| !p.fits(budget)))
+    } else {
+        rt.media_too_large
+    };
+    let pictures = if media_too_large { wordcraft_engine::cmd::objects::too_large_pictures(s) } else { Vec::new() };
     let raisable = pictures.iter().all(|(_, _, f)| f.raisable);
     let rt = &mut app.too_large_rt;
-    (rt.key, rt.count, rt.raisable) = (Some(key), pictures.len(), raisable);
+    (rt.key, rt.count, rt.raisable, rt.media_too_large) = (Some(key), pictures.len(), raisable, media_too_large);
 }
 
 /// Whether the bar shows for the shown document: the `tooLargePictures` slot is visible only then.
@@ -54,7 +60,12 @@ pub(crate) fn offer(app: &mut WordApp) -> bool {
         return false;
     }
     refresh(app);
-    app.too_large_rt.count > 0 && !app.too_large_rt.dismissed.contains(&app.session.document_id())
+    let shown = app.too_large_rt.count > 0 && !app.too_large_rt.dismissed.contains(&app.session.document_id());
+    if !shown {
+        // Gone, the bar is announced again when it comes back.
+        app.too_large_rt.announced = None;
+    }
+    shown
 }
 
 fn message(count: usize) -> String {
@@ -69,18 +80,32 @@ fn message(count: usize) -> String {
 /// (the pictures change away from the focus) and the status bar.
 pub(crate) fn reduce(app: &mut WordApp, params: serde_json::Value) {
     let said = match app.run("picture.reduce", params) {
-        Ok(r) => match r["reduced"].as_array().map(Vec::as_slice) {
-            Some([one]) => {
-                let (w, h) = (one["to"][0].to_string(), one["to"][1].to_string());
-                crate::i18n::fmt(tl!("Picture reduced to {width} × {height} pixels"), &[("width", &w), ("height", &h)]).to_string()
-            }
-            Some(all) if !all.is_empty() => crate::i18n::fmt(tl!("Pictures reduced: {count}"), &[("count", &all.len().to_string())]).to_string(),
-            _ => tl!("No picture needed reducing").to_string(),
-        },
+        Ok(r) => summary(&r),
         Err(e) => e.to_string(),
     };
     app.status(said.clone());
     crate::announce::say(app, said);
+}
+
+/// What a `picture.reduce` result says: the pictures reduced, then those that weren't and why.
+fn summary(r: &serde_json::Value) -> String {
+    let list = |k: &str| r[k].as_array().map_or(&[][..], Vec::as_slice);
+    let done = match list("reduced") {
+        [one] => {
+            let (w, h) = (one["to"][0].to_string(), one["to"][1].to_string());
+            crate::i18n::fmt(tl!("Picture reduced to {width} × {height} pixels"), &[("width", &w), ("height", &h)]).to_string()
+        }
+        [] => tl!("No picture needed reducing").to_string(),
+        all => crate::i18n::fmt(tl!("Pictures reduced: {count}"), &[("count", &all.len().to_string())]).to_string(),
+    };
+    match list("skipped") {
+        [] => done,
+        skipped => {
+            let reason = skipped[0]["reason"].as_str().unwrap_or_default();
+            let count = skipped.len().to_string();
+            crate::i18n::fmt(tl!("{done}. Not reduced: {count} ({reason})"), &[("done", &done), ("count", &count), ("reason", reason)]).to_string()
+        }
+    }
 }
 
 /// The bar.
@@ -144,6 +169,14 @@ mod tests {
         h.query_all(By::new().predicate(|n| n.role() == Role::Label && n.data().live() == Some(Live::Polite)))
             .filter_map(|n| n.accesskit_node().value())
             .collect()
+    }
+
+    /// A reduction that left pictures out says how many and why, after what it did.
+    #[test]
+    fn a_partial_reduction_says_what_it_left_out() {
+        let r = json!({"reduced": [{"to": [800, 600]}], "unchanged": 0, "skipped": [{"reason": "raise the limit first"}]});
+        let said = super::summary(&r);
+        assert!(said.starts_with("Picture reduced to") && said.contains("Not reduced: 1") && said.contains("raise the limit first"), "{said}");
     }
 
     /// The bar appears and is announced, the picture's node says it is too large to show, and

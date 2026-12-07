@@ -215,10 +215,10 @@ fn reduce_button(ui: &mut egui::Ui, app: &WordApp, media: &str) {
 }
 
 /// Whether the picture `media` is too large to show within the picture memory limit: read from
-/// its header once per picture and limit, not every frame.
+/// its header once per document, picture and limit, not every frame.
 pub(crate) fn too_large_to_show(ui: &egui::Ui, app: &WordApp, media: &str) -> bool {
     let budget = wordcraft_geom::decode_budget();
-    let id = egui::Id::unique("picture.tooLargeToShow").with((media, budget));
+    let id = egui::Id::unique("picture.tooLargeToShow").with((app.session.document_id(), media, budget));
     if let Some(known) = ui.data(|d| d.get_temp::<bool>(id)) {
         return known;
     }

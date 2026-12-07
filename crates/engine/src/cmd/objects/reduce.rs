@@ -45,19 +45,41 @@ impl ReduceFit {
 }
 
 /// [`ReduceFit`] of a picture, from its header; None for anything but a raster picture whose
-/// header can be read (a metafile, a damaged file).
+/// header can be read (a metafile, a damaged file). Its print ratio counts its own size; see
+/// [`reduce_fit_shown`] for its size on the page.
 pub fn reduce_fit(s: &Session, o: &InlineObject) -> Option<ReduceFit> {
-    let InlineObject::Image { media, w, h, crop, .. } = o else { return None };
+    let InlineObject::Image { w, h, .. } = o else { return None };
+    reduce_fit_shown(s, o, (*w, *h))
+}
+
+/// [`reduce_fit`] for a picture shown at `shown` points: its laid-out size
+/// ([`super::drawn_frame_size`]), which a picture sized relative to the page has instead of its own.
+pub fn reduce_fit_shown(s: &Session, o: &InlineObject, shown: (f32, f32)) -> Option<ReduceFit> {
+    let InlineObject::Image { media, crop, .. } = o else { return None };
     let probe = picture::probe(s.doc.media.get(media)?).ok()?;
     let budget = wordcraft_geom::decode_budget();
     let pixels = (probe.width, probe.height);
+    let shows = probe.fits(budget);
+    let mut fit = wordcraft_geom::fit_within(pixels.0, pixels.1, budget, wordcraft_layout::MAX_PDF_PICTURE_SIDE);
+    if !shows && fit == pixels {
+        // Too large only for its bit depth or what its decoder holds: the reduced copy is 8-bit,
+        // so the next size down shows.
+        fit = wordcraft_geom::fit_pixels(pixels.0, pixels.1, u64::from(pixels.0) * u64::from(pixels.1) - 1);
+    }
     Some(ReduceFit {
         pixels,
-        shows: probe.fits(budget),
+        shows,
         raisable: probe.fits(wordcraft_geom::MAX_DECODE_BUDGET),
-        fit: wordcraft_geom::fit_within(pixels.0, pixels.1, budget, wordcraft_layout::MAX_PDF_PICTURE_SIDE),
-        print_ratio: wordcraft_geom::ratio_for_ppi(pixels, (*w, *h), *crop, PRINT_PPI),
+        fit,
+        print_ratio: wordcraft_geom::ratio_for_ppi(pixels, shown, visible_share(*crop), PRINT_PPI),
     })
+}
+
+/// The share of each side of a picture with `crop` that its frame shows, as drawing takes it
+/// ([`wordcraft_layout::crop_window`]).
+pub fn visible_share(crop: [f32; 4]) -> (f64, f64) {
+    let [_, _, w, h] = wordcraft_layout::crop_window(crop);
+    (w, h)
 }
 
 fn is_picture(o: &InlineObject) -> bool {
@@ -116,20 +138,18 @@ impl Aim {
         if let Some(r) = number("ratio")? {
             return Ok(Aim::Ratio(r.clamp(0.01, 1.0)));
         }
-        #[expect(clippy::cast_possible_truncation, reason = "A resolution clamped to 1..=10000 ppi.")]
-        Ok(number("ppi")?.map_or(Aim::Start, |n| Aim::Ppi(n.clamp(1.0, 10_000.0) as f32)))
+        #[expect(clippy::cast_possible_truncation, reason = "A resolution of at least 1 ppi, at most what an f32 holds.")]
+        Ok(number("ppi")?.map_or(Aim::Start, |n| Aim::Ppi(n.clamp(1.0, f64::from(f32::MAX)) as f32)))
     }
 
-    fn size(self, o: &InlineObject, f: &ReduceFit) -> (u32, u32) {
+    /// The size for a picture with `crop` shown at `shown` points.
+    fn size(self, f: &ReduceFit, shown: (f32, f32), crop: [f32; 4]) -> (u32, u32) {
         let (w, h) = f.pixels;
         match self {
             Aim::Fit => f.fit,
             Aim::Start => capped(wordcraft_geom::reduced_size(w, h, f.start_ratio()), f),
             Aim::Ratio(r) => wordcraft_geom::reduced_size(w, h, r),
-            Aim::Ppi(ppi) => {
-                let InlineObject::Image { w: pw, h: ph, crop, .. } = o else { return f.pixels };
-                wordcraft_geom::reduced_size(w, h, wordcraft_geom::ratio_for_ppi(f.pixels, (*pw, *ph), *crop, ppi))
-            }
+            Aim::Ppi(ppi) => wordcraft_geom::reduced_size(w, h, wordcraft_geom::ratio_for_ppi(f.pixels, shown, visible_share(crop), ppi)),
         }
     }
 }
@@ -208,16 +228,19 @@ pub(super) fn reduce(s: &mut Session, v: &Value) -> CmdResult {
     if picks.is_empty() {
         return Err(CmdError::Disabled(if target == "tooLarge" { "no picture is too large to show" } else { "no picture" }.into()));
     }
+    // Laid out before any picture changes: a picture sized relative to the page has that size.
+    let shown: Vec<(f32, f32)> = picks.iter().map(|(pos, o)| o.frame().map_or((0.0, 0.0), |frame| super::drawn_frame_size(s, pos, frame))).collect();
     let originals = s.originals.clone();
     let (mut reduced, mut unchanged, mut skipped) = (Vec::new(), 0, Vec::new());
     let mut first_error = None;
-    for (pos, o) in &picks {
-        let Some(f) = reduce_fit(s, o) else {
+    for ((pos, o), &shown) in picks.iter().zip(&shown) {
+        let Some(f) = reduce_fit_shown(s, o, shown) else {
             skipped.push(json!({"pos": crate::cmd::pos_json(pos), "reason": "not a picture that can be reduced"}));
             first_error.get_or_insert_with(|| CmdError::Failed("this picture can't be reduced".into()));
             continue;
         };
-        let to = aim.size(o, &f);
+        let crop = if let InlineObject::Image { crop, .. } = o { *crop } else { [0.0; 4] };
+        let to = aim.size(&f, shown, crop);
         if to == f.pixels {
             unchanged += 1;
             continue;

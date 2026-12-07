@@ -66,24 +66,25 @@ pub fn reduced_size(w: u32, h: u32, ratio: f64) -> (u32, u32) {
     (side(w), side(h))
 }
 
-/// Pixels an inch on the page of a picture of `pixels` shown at `shown` points, with `crop`
-/// (left, top, right, bottom: shares of the picture cut off): the lower of its two sides'. None
-/// when it isn't shown at a size.
-pub fn shown_ppi(pixels: (u32, u32), shown: (f32, f32), crop: [f32; 4]) -> Option<f64> {
-    let along = |px: u32, pt: f32, lo: f32, hi: f32| {
+/// Pixels an inch on the page of a picture of `pixels` shown at `shown` points, `visible` of each
+/// side in its frame (the width and height of its crop window, as drawing takes them: below 1 for
+/// a crop, above for a picture cropped outward): the lower of its two sides'. None when it isn't
+/// shown at a size.
+pub fn shown_ppi(pixels: (u32, u32), shown: (f32, f32), visible: (f64, f64)) -> Option<f64> {
+    let along = |px: u32, pt: f32, share: f64| {
         let inches = f64::from(pt) / 72.0;
-        let visible = f64::from(px) * f64::from((1.0 - lo - hi).clamp(0.05, 1.0));
+        let visible = f64::from(px) * share;
         (inches > 0.0 && visible > 0.0).then(|| visible / inches)
     };
-    let ppi = along(pixels.0, shown.0, crop[0], crop[2])?.min(along(pixels.1, shown.1, crop[1], crop[3])?);
+    let ppi = along(pixels.0, shown.0, visible.0)?.min(along(pixels.1, shown.1, visible.1)?);
     ppi.is_finite().then_some(ppi)
 }
 
 /// The per-side ratio (at most 1) that brings a picture down to `ppi` pixels an inch on the page
 /// ([`shown_ppi`]): the side with fewer pixels an inch decides, so neither falls below `ppi`. 1
 /// when it is already at or below `ppi`, or isn't shown at a size.
-pub fn ratio_for_ppi(pixels: (u32, u32), shown: (f32, f32), crop: [f32; 4], ppi: f32) -> f64 {
-    shown_ppi(pixels, shown, crop).map_or(1.0, |now| (f64::from(ppi) / now).min(1.0))
+pub fn ratio_for_ppi(pixels: (u32, u32), shown: (f32, f32), visible: (f64, f64), ppi: f32) -> f64 {
+    shown_ppi(pixels, shown, visible).map_or(1.0, |now| (f64::from(ppi) / now).min(1.0))
 }
 
 /// Most pixels one page raster may hold (400 MB of RGBA8); larger requests are scaled down.
@@ -198,14 +199,14 @@ mod tests {
     #[test]
     fn the_ratio_for_a_resolution_counts_the_size_shown_and_the_crop() {
         // 4400 pixels across 2 inches: 2200 ppi, ten times 220.
-        let r = ratio_for_ppi((4400, 4400), (144.0, 144.0), [0.0; 4], 220.0);
+        let r = ratio_for_ppi((4400, 4400), (144.0, 144.0), (1.0, 1.0), 220.0);
         assert!((r - 0.1).abs() < 1e-6, "{r}");
-        let cropped = ratio_for_ppi((4400, 4400), (144.0, 144.0), [0.25, 0.0, 0.25, 0.0], 220.0);
+        let cropped = ratio_for_ppi((4400, 4400), (144.0, 144.0), (0.5, 1.0), 220.0);
         assert!(cropped > r, "half the width shown across the same inches holds fewer pixels an inch: {cropped}");
-        let stretched = ratio_for_ppi((4400, 4400), (144.0, 288.0), [0.0; 4], 220.0);
+        let stretched = ratio_for_ppi((4400, 4400), (144.0, 288.0), (1.0, 1.0), 220.0);
         assert!(stretched > r, "the taller side has fewer pixels an inch and decides: {stretched}");
-        assert!((ratio_for_ppi((400, 300), (288.0, 216.0), [0.0; 4], 220.0) - 1.0).abs() < f64::EPSILON, "below 220 ppi already");
-        assert!((ratio_for_ppi((400, 300), (0.0, 0.0), [0.0; 4], 220.0) - 1.0).abs() < f64::EPSILON, "no size shown");
+        assert!((ratio_for_ppi((400, 300), (288.0, 216.0), (1.0, 1.0), 220.0) - 1.0).abs() < f64::EPSILON, "below 220 ppi already");
+        assert!((ratio_for_ppi((400, 300), (0.0, 0.0), (1.0, 1.0), 220.0) - 1.0).abs() < f64::EPSILON, "no size shown");
     }
 
     #[test]

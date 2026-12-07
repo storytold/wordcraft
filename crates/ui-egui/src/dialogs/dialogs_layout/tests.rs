@@ -661,6 +661,20 @@ fn size_dialog_reduce_works_from_the_keyboard_and_is_announced() {
     assert!(live.iter().any(|t| t.starts_with("Picture reduced to")), "{live:?}");
 }
 
+/// A size typed in the dialog survives Reduce, which changes only the picture's data, while the
+/// Picture resolution section reads the reduced picture.
+#[test]
+fn size_dialog_keeps_a_typed_size_through_reduce() {
+    let mut a = picture_app(400, 300);
+    a.run("picture.size", json!({"width": 36.0})).unwrap();
+    let mut f = SizeForm::read(&mut a).unwrap();
+    f.set_width(50.0);
+    a.run("picture.reduce", json!({"ratio": 0.5})).unwrap();
+    assert!(f.follow(&mut a));
+    assert!(f.reduce.as_ref().unwrap().pixels.0 < 400, "{:?}", f.reduce);
+    assert_eq!(f.params()["width"], json!(50.0), "{}", f.params());
+}
+
 /// #2573: a cropped picture's Reset is what the crop leaves of the original; a shape opens the
 /// dialog unlocked with no original size; with nothing selected nothing opens.
 #[test]

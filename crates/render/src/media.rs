@@ -127,17 +127,17 @@ pub fn decode_pixmap(bytes: &[u8]) -> Option<Pixmap> {
 /// [`decode_pixmap`] with a picture's brightness and contrast applied (#1711, #1766), under the
 /// same decode limits.
 pub fn decode_pixmap_fx(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Option<Pixmap> {
-    decode_pixmap_checked(bytes, fx).ok()
+    decode_pixmap_checked(bytes, fx, wordcraft_geom::decode_budget()).ok()
 }
 
-/// [`decode_pixmap_fx`], with why a picture isn't decoded (#5637).
-fn decode_pixmap_checked(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap, Refusal> {
+/// [`decode_pixmap_fx`] within `budget` bytes, with why a picture isn't decoded (#5637).
+fn decode_pixmap_checked(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx, budget: u64) -> Result<Pixmap, Refusal> {
     // The shared probe also charges what the decoder holds beside its output (#3644).
     let probe = wordcraft_geom::picture::probe(bytes)?;
-    if !probe.fits(wordcraft_geom::decode_budget()) {
+    if !probe.fits(budget) {
         return Err(Refusal::TooLarge { width: probe.width, height: probe.height });
     }
-    decode_pixmap_within(bytes, fx, wordcraft_geom::decode_budget()).ok_or_else(|| Refusal::Broken("it could not be decoded".into()))
+    decode_pixmap_within(bytes, fx, budget).ok_or_else(|| Refusal::Broken("it could not be decoded".into()))
 }
 
 /// [`decode_pixmap_fx`] with an explicit RGBA byte budget (a small one in tests).
@@ -633,23 +633,37 @@ pub(crate) fn pixmap_for(doc: &Document, key: &str, fx: wordcraft_doc::picfx::Pi
     let fx = fx.clamped();
     let cache_key =
         if fx.changes_pixels() { std::borrow::Cow::Owned(format!("{key}#fx{},{}", fx.bright, fx.contrast)) } else { std::borrow::Cow::Borrowed(key) };
-    forget_refusals_past_budget();
+    let budget = wordcraft_geom::decode_budget();
+    forget_past_budget(budget);
     if let Some(v) = lock(images()).get(&cache_key, bytes) {
         return v;
     }
-    let pm = decode_pixmap_checked(bytes, fx).map(|p| Arc::new(cacheable(p)));
+    let pm = decode_pixmap_checked(bytes, fx, budget).map(|p| Arc::new(cacheable(p)));
     let size = pm.as_ref().map_or(0, |p| p.width() as usize * p.height() as usize * 4);
-    lock(images()).insert(&cache_key, bytes, pm.clone(), size);
+    let mut cache = lock(images());
+    // Kept only while the limit is the one it was decoded at: a change since then has cleared the
+    // cache, or clears it once this lets go of the lock (`forget_past_budget` takes it after the
+    // change), so nothing decided at an old limit outlives it.
+    if wordcraft_geom::decode_budget() == budget {
+        cache.insert(&cache_key, bytes, pm.clone(), size);
+    }
     pm
 }
 
-/// Drops the cached "too large" refusals once the decode budget has changed (File › Options ›
-/// Advanced), so the pictures they refused are tried again at the new one.
-fn forget_refusals_past_budget() {
-    static REFUSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(wordcraft_geom::MAX_DECODED_BYTES);
-    let budget = wordcraft_geom::decode_budget();
-    if REFUSED_AT.swap(budget, std::sync::atomic::Ordering::Relaxed) != budget {
-        let mut cache = lock(images());
+/// Drops what the picture memory limit decided once it has changed (File › Options › Advanced):
+/// its "too large" refusals, so the pictures they refused are tried again at the new limit, and
+/// below the old limit every picture, so the ones the new limit doesn't hold are refused.
+fn forget_past_budget(budget: u64) {
+    static DECIDED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(wordcraft_geom::MAX_DECODED_BYTES);
+    let before = DECIDED_AT.swap(budget, std::sync::atomic::Ordering::Relaxed);
+    if before == budget {
+        return;
+    }
+    let mut cache = lock(images());
+    if budget < before {
+        cache.map.clear();
+        cache.bytes = 0;
+    } else {
         cache.map.retain(|_, e| !matches!(e.val, Err(Refusal::TooLarge { .. })));
     }
 }

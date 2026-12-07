@@ -50,6 +50,9 @@ pub struct SizeForm {
     /// What the form was read from (see [`seen`]).
     #[serde(skip)]
     seen: Seen,
+    /// The picture memory limit [`Self::reduce`] was read at.
+    #[serde(skip)]
+    budget: u64,
     /// The user's length unit, which only the app knows; read with the form.
     #[serde(skip)]
     lengths: Option<LengthUnits>,
@@ -94,6 +97,7 @@ impl SizeForm {
             pixels: full.and_then(|f| f.pixels),
             reduce,
             seen: seen(&o, (w, h)),
+            budget: wordcraft_geom::decode_budget(),
             lengths: Some(crate::options::lengths(app.session.units())),
             dirty_w: false,
             dirty_h: false,
@@ -104,11 +108,30 @@ impl SizeForm {
     /// and the ribbon or the handles may crop, change or resize this one. The form then starts over
     /// on what is selected, or there is nothing to size (false: close the dialog). OK and Reset
     /// never work from numbers read from another object or an older state of this one.
+    ///
+    /// Two changes keep what was typed: a new picture memory limit reads only the Picture
+    /// resolution section again, and Reduce (only the picture's data changes) keeps the sizes.
     pub fn follow(&mut self, app: &mut WordApp) -> bool {
         match wordcraft_engine::cmd::objects::selected(&app.session) {
             Some((at, o)) => match o.frame().map(|frame| drawn_frame_size(&mut app.session, &at, frame)) {
-                Some(drawn) if at == self.at && seen(&o, drawn) == self.seen => true,
-                _ => SizeForm::read(app).map(|f| *self = f).is_some(),
+                Some(drawn) if at == self.at && seen(&o, drawn) == self.seen => {
+                    if self.budget != wordcraft_geom::decode_budget() {
+                        self.budget = wordcraft_geom::decode_budget();
+                        self.reduce = ReduceForm::read(app, &o, drawn);
+                    }
+                    true
+                }
+                _ => match SizeForm::read(app) {
+                    Some(mut f) => {
+                        if f.at == self.at && (&f.seen.1, &f.seen.2) == (&self.seen.1, &self.seen.2) {
+                            (f.width, f.height, f.lock, f.relative, f.dirty_w, f.dirty_h) =
+                                (self.width, self.height, self.lock, self.relative, self.dirty_w, self.dirty_h);
+                        }
+                        *self = f;
+                        true
+                    }
+                    None => false,
+                },
             },
             None => false,
         }
@@ -268,8 +291,9 @@ pub struct ReduceForm {
     pub pixels: (u32, u32),
     /// Whether it shows within the picture memory limit.
     pub shows: bool,
-    /// The most each side keeps for it to show, percent.
+    /// The most each side keeps for it to show, percent (at least 1), and the size that is.
     pub fit_percent: f64,
+    pub fit: (u32, u32),
     /// Pixels an inch at its size on the page, its crop counted; None when it isn't shown at a size.
     pub ppi: Option<f64>,
     /// Each side kept, percent: the slider.
@@ -281,27 +305,30 @@ pub struct ReduceForm {
 impl ReduceForm {
     fn read(app: &WordApp, o: &wordcraft_doc::para::InlineObject, shown: (f32, f32)) -> Option<ReduceForm> {
         let wordcraft_doc::para::InlineObject::Image { crop, .. } = o else { return None };
-        let fit = wordcraft_engine::cmd::objects::reduce_fit(&app.session, o)?;
+        let fit = wordcraft_engine::cmd::objects::reduce_fit_shown(&app.session, o, shown)?;
         // Whole percents, rounded down, so the starting one never asks for more than shows.
         let percent = |ratio: f64| (ratio * 100.0).floor().clamp(1.0, 100.0);
         Some(ReduceForm {
             pixels: fit.pixels,
             shows: fit.shows,
             fit_percent: percent(fit.fit_ratio()),
-            ppi: wordcraft_geom::shown_ppi(fit.pixels, shown, *crop),
+            fit: fit.fit,
+            ppi: wordcraft_geom::shown_ppi(fit.pixels, shown, wordcraft_engine::cmd::objects::visible_share(*crop)),
             percent: percent(fit.start_ratio()),
             target: "selected".to_string(),
         })
     }
 
-    /// The pixels each side keeps at the slider's percent.
+    /// The pixels each side keeps at the slider's percent; the fit when the slider is at the most
+    /// that shows but whole percents can't come down to it (a fit under 1%).
     fn reduced(&self) -> (u32, u32) {
-        wordcraft_geom::reduced_size(self.pixels.0, self.pixels.1, self.percent / 100.0)
+        let (w, h) = wordcraft_geom::reduced_size(self.pixels.0, self.pixels.1, self.percent / 100.0);
+        if !self.shows && self.percent <= self.fit_percent && (w > self.fit.0 || h > self.fit.1) { self.fit } else { (w, h) }
     }
 
-    /// `picture.reduce` parameters: the slider's ratio for this picture, its resolution for every
-    /// picture (each at its own size on the page), and each one's own fit for the pictures too
-    /// large to show.
+    /// `picture.reduce` parameters: the slider's ratio for this picture (its exact fit at
+    /// [`Self::reduced`]'s), its resolution for every picture (each at its own size on the page),
+    /// and each one's own fit for the pictures too large to show.
     pub fn params(&self) -> Value {
         match self.target.as_str() {
             "tooLarge" => json!({"fit": true, "target": "tooLarge"}),
@@ -309,6 +336,7 @@ impl ReduceForm {
                 Some(ppi) => json!({"ppi": (ppi * self.percent / 100.0).round().max(1.0), "target": "all"}),
                 None => json!({"ratio": self.percent / 100.0, "target": "all"}),
             },
+            _ if !self.shows && self.reduced() == self.fit => json!({"fit": true}),
             _ => json!({"ratio": self.percent / 100.0}),
         }
     }

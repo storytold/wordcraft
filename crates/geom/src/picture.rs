@@ -106,7 +106,8 @@ fn codec_to_dynamic(img: CodecImage) -> Result<DynamicImage, Refusal> {
     let layout = img.layout();
     let st = img.sample_type();
     if st == SampleType::U8 {
-        let raw = img.data().to_vec();
+        // Moved, not copied: the decoded picture is never held twice.
+        let raw = img.into_data();
         return match layout {
             ChannelLayout::Gray => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageLuma8),
             ChannelLayout::GrayA => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageLumaA8),

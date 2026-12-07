@@ -28,7 +28,7 @@ use group::ungroup;
 pub use picture::{OriginalSize, PictureLook, cropped_original_size, drawn_frame_size, fit_size, original_size};
 #[cfg(test)]
 use picture::{clear_background, grown, picture_style};
-pub use reduce::{PRINT_PPI, ReduceFit, reduce_fit, too_large_pictures};
+pub use reduce::{PRINT_PPI, ReduceFit, reduce_fit, reduce_fit_shown, too_large_pictures, visible_share};
 #[cfg(test)]
 pub(crate) use select::all_objects;
 pub(crate) use select::select_object;

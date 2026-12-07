@@ -849,6 +849,7 @@ impl OptionsModel<'_> {
             match event {
                 EditEvent::Update { value, .. } => draft = Some(*value),
                 EditEvent::Commit { after, .. } => committed = Some(*after),
+                EditEvent::Cancel { .. } => draft = None,
                 _ => {}
             }
         }

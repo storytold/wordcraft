@@ -54,6 +54,18 @@ fn a_picture_too_large_to_show_reduces_to_one_that_shows() {
     assert_eq!(too_large_count(&mut s), 1, "Reset Picture brings the original back");
 }
 
+/// A picture too large to show only for its 16 bits a sample (it would show at 8) has a smaller
+/// size to show at, not its own: its reduced copy is 8-bit.
+#[test]
+fn a_picture_too_large_for_its_bit_depth_has_a_smaller_size_that_shows() {
+    let _held = LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = session_with(&crate::picture_memory::header_only_png_with(7000, 7000, 16, 6));
+    let listed = s.run("picture.tooLarge", &json!({})).unwrap();
+    let side = |k: &str, i: usize| u32::try_from(listed["pictures"][0][k][i].as_u64().unwrap()).unwrap();
+    assert!(side("fit", 0) < side("pixels", 0) && side("fit", 1) < side("pixels", 1), "{listed}");
+    assert!(wordcraft_geom::decode_fits(side("fit", 0), side("fit", 1), wordcraft_geom::decode_budget()), "{listed}");
+}
+
 /// A JPEG that shows starts at print resolution at its size on the page, stays a JPEG and takes
 /// fewer bytes; at its own size nothing changes.
 #[test]

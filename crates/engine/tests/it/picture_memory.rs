@@ -15,10 +15,16 @@ pub(crate) static LIMIT: Mutex<()> = Mutex::new(());
 /// A PNG whose header declares `w` × `h` pixels (8-bit RGB) over the data of an 8 × 8 one:
 /// refused from the header when it is over the limit, and failing to decode when it is not.
 fn header_only_png(w: u32, h: u32) -> Vec<u8> {
+    header_only_png_with(w, h, 8, 2)
+}
+
+/// [`header_only_png`] declaring `depth` bits a sample and PNG colour type `colour`.
+pub(crate) fn header_only_png_with(w: u32, h: u32, depth: u8, colour: u8) -> Vec<u8> {
     let small = image::DynamicImage::ImageRgb8(image::RgbImage::new(8, 8));
     let mut b = wordcraft_geom::picture::encode_png(&small).unwrap();
     b[16..20].copy_from_slice(&w.to_be_bytes());
     b[20..24].copy_from_slice(&h.to_be_bytes());
+    b[24..26].copy_from_slice(&[depth, colour]);
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in &b[12..29] {
         crc ^= u32::from(byte);
