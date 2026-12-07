@@ -268,19 +268,91 @@ impl Drop for MaybeWipe {
     }
 }
 
-/// Seekable in-memory byte sink that zeroizes its buffer on drop (including partial ZIP output
-/// when encrypted package repair aborts or falls back to the original decrypted bytes).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WipePhase {
+    BeforeGrowWipe,
+    AfterGrowWipe,
+    BeforeDropWipe,
+    AfterDropWipe,
+}
+
+#[cfg(test)]
+type WipeObserver = Rc<dyn Fn(WipePhase, &[u8])>;
+
+fn wipe_vec_bytes(buf: &mut Vec<u8>) {
+    buf.spare_capacity_mut().zeroize();
+    buf.as_mut_slice().zeroize();
+}
+
+/// Seekable in-memory byte sink that zeroizes its buffer on drop and wipes superseded
+/// allocations before releasing them on buffer growth (including partial ZIP output when
+/// encrypted package repair aborts or falls back to the original decrypted bytes).
 struct ZeroizingCursor {
     inner: std::io::Cursor<Vec<u8>>,
+    #[cfg(test)]
+    observer: Option<WipeObserver>,
 }
 
 impl ZeroizingCursor {
     fn new() -> Self {
-        Self { inner: std::io::Cursor::new(Vec::new()) }
+        Self {
+            inner: std::io::Cursor::new(Vec::new()),
+            #[cfg(test)]
+            observer: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_observer(observer: WipeObserver) -> Self {
+        Self { inner: std::io::Cursor::new(Vec::new()), observer: Some(observer) }
+    }
+
+    #[cfg(test)]
+    fn notify(&self, phase: WipePhase, bytes: &[u8]) {
+        if let Some(obs) = &self.observer {
+            obs(phase, bytes);
+        }
+    }
+
+    fn grow_for(&mut self, required: usize) -> std::io::Result<()> {
+        let vec = self.inner.get_mut();
+        if required <= vec.capacity() {
+            return Ok(());
+        }
+        let new_cap = vec.capacity().saturating_mul(2).max(required).max(64);
+        let mut next = Vec::new();
+        if next.try_reserve_exact(new_cap).is_err() {
+            next.try_reserve_exact(required)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "encrypted ZIP buffer allocation failed"))?;
+        }
+        next.extend_from_slice(vec);
+        let mut old = std::mem::replace(vec, next);
+        if old.capacity() > 0 {
+            #[cfg(test)]
+            self.notify(WipePhase::BeforeGrowWipe, &old);
+            wipe_vec_bytes(&mut old);
+            #[cfg(test)]
+            self.notify(WipePhase::AfterGrowWipe, &old);
+            old.clear();
+        }
+        Ok(())
     }
 
     fn wipe(&mut self) {
-        self.inner.get_mut().zeroize();
+        let buf = self.inner.get_mut();
+        if buf.capacity() > 0 {
+            #[cfg(test)]
+            if let Some(obs) = &self.observer {
+                obs(WipePhase::BeforeDropWipe, buf);
+            }
+            wipe_vec_bytes(buf);
+            #[cfg(test)]
+            if let Some(obs) = &self.observer {
+                obs(WipePhase::AfterDropWipe, buf);
+            }
+            buf.clear();
+        }
     }
 
     fn into_zeroizing(mut self) -> Zeroizing<Vec<u8>> {
@@ -290,6 +362,10 @@ impl ZeroizingCursor {
 
 impl std::io::Write for ZeroizingCursor {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let pos =
+            usize::try_from(self.inner.position()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "cursor position overflow"))?;
+        let end = pos.checked_add(buf.len()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "cursor write overflow"))?;
+        self.grow_for(end)?;
         self.inner.write(buf)
     }
 
@@ -2967,6 +3043,58 @@ mod tests {
         let ok = normalize_package_encrypted_with_limits(&zip, PackageLimits::DEFAULT).expect("roomy budget succeeds");
         let mut archive = Archive::open(&ok, ZipLimits { max_entries: 64, max_total_bytes: MAX_TOTAL }).expect("valid zip");
         assert_eq!(archive.read("word/media/secret.bin", 1024).expect("read secret").as_deref(), Some(sentinel));
+    }
+
+    #[test]
+    fn zeroizing_cursor_wipes_old_buffer_before_write_reallocates() {
+        use std::cell::Cell;
+        use std::io::Write as _;
+
+        let sentinel: &'static [u8] = b"ENCRYPTED_REALLOC_PLAINTEXT_SENTINEL_1234567890";
+        let before_len = Rc::new(Cell::new(0usize));
+        let saw_sentinel_before_grow_wipe = Rc::new(Cell::new(false));
+        let wiped_before_grow_release = Rc::new(Cell::new(false));
+        let grow_wipes = Rc::new(Cell::new(0usize));
+
+        let observer: WipeObserver = {
+            let before_len = Rc::clone(&before_len);
+            let saw_sentinel = Rc::clone(&saw_sentinel_before_grow_wipe);
+            let wiped = Rc::clone(&wiped_before_grow_release);
+            let grow_wipes = Rc::clone(&grow_wipes);
+            Rc::new(move |phase, bytes| match phase {
+                WipePhase::BeforeGrowWipe => {
+                    before_len.set(bytes.len());
+                    if bytes.windows(sentinel.len()).any(|w| w == sentinel) {
+                        saw_sentinel.set(true);
+                    }
+                }
+                WipePhase::AfterGrowWipe => {
+                    grow_wipes.set(grow_wipes.get() + 1);
+                    let expected = before_len.get();
+                    if expected >= sentinel.len() && bytes.len() == expected && bytes.iter().all(|&b| b == 0) {
+                        wiped.set(true);
+                    }
+                }
+                WipePhase::BeforeDropWipe | WipePhase::AfterDropWipe => {}
+            })
+        };
+
+        let mut cursor = ZeroizingCursor::with_observer(observer);
+        cursor.write_all(sentinel).expect("write sentinel");
+        let initial_cap = cursor.inner.get_ref().capacity();
+        let padding = vec![b'P'; initial_cap.saturating_mul(4).max(4096)];
+        cursor.write_all(&padding).expect("write padding forcing growth");
+
+        assert!(cursor.inner.get_ref().capacity() > initial_cap, "second write must grow the buffer");
+        assert!(grow_wipes.get() > 0, "buffer growth must invoke the explicit grow-wipe path");
+        assert!(saw_sentinel_before_grow_wipe.get(), "old allocation must have held sentinel before grow wipe");
+        assert!(wiped_before_grow_release.get(), "old allocation must be overwritten with zeros before release");
+
+        let live_ptr = cursor.inner.get_ref().as_ptr();
+        let final_buf = cursor.into_zeroizing();
+        assert_eq!(final_buf.as_ptr(), live_ptr, "into_zeroizing must transfer final allocation without reallocating");
+        assert_eq!(&final_buf[..sentinel.len()], sentinel);
+        assert_eq!(&final_buf[sentinel.len()..], padding.as_slice());
     }
 
     #[test]
