@@ -2977,42 +2977,6 @@ mod tests {
     fn encrypted_zip_repair_zeroizes_partial_output_on_budget_fallback() {
         use std::cell::Cell;
 
-        struct ObservedZeroizingCursor {
-            inner: ZeroizingCursor,
-            sentinel: &'static [u8],
-            saw_sentinel_before_wipe: Rc<Cell<bool>>,
-            wiped_on_drop: Rc<Cell<bool>>,
-        }
-
-        impl std::io::Write for ObservedZeroizingCursor {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.inner.write(buf)
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                self.inner.flush()
-            }
-        }
-
-        impl std::io::Seek for ObservedZeroizingCursor {
-            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-                self.inner.seek(pos)
-            }
-        }
-
-        impl Drop for ObservedZeroizingCursor {
-            fn drop(&mut self) {
-                let before = self.inner.inner.get_ref();
-                if before.windows(self.sentinel.len()).any(|w| w == self.sentinel) {
-                    self.saw_sentinel_before_wipe.set(true);
-                }
-                self.inner.wipe();
-                if self.inner.inner.get_ref().iter().all(|&b| b == 0) {
-                    self.wiped_on_drop.set(true);
-                }
-            }
-        }
-
         let sentinel: &'static [u8] = b"ENCRYPTED_STORED_PLAINTEXT_SENTINEL";
         let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
         let big_rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "S".repeat(2048));
@@ -3025,19 +2989,40 @@ mod tests {
         let zip = zw.finish().expect("zip");
 
         let tight = PackageLimits { max_added_bytes: 4 * 1024, ..PackageLimits::DEFAULT };
+        let before_len = Rc::new(Cell::new(0usize));
         let saw_sentinel = Rc::new(Cell::new(false));
-        let wiped = Rc::new(Cell::new(false));
-        let res = normalize_package_into(&zip, true, tight, || {
-            ZipWriter::to_writer(ObservedZeroizingCursor {
-                inner: ZeroizingCursor::new(),
-                sentinel,
-                saw_sentinel_before_wipe: Rc::clone(&saw_sentinel),
-                wiped_on_drop: Rc::clone(&wiped),
+        let wiped_on_drop = Rc::new(Cell::new(false));
+        let drop_wipes = Rc::new(Cell::new(0usize));
+        let observer: WipeObserver = {
+            let before_len = Rc::clone(&before_len);
+            let saw_sentinel = Rc::clone(&saw_sentinel);
+            let wiped_on_drop = Rc::clone(&wiped_on_drop);
+            let drop_wipes = Rc::clone(&drop_wipes);
+            Rc::new(move |phase, bytes| match phase {
+                WipePhase::BeforeDropWipe => {
+                    before_len.set(bytes.len());
+                    if bytes.windows(sentinel.len()).any(|w| w == sentinel) {
+                        saw_sentinel.set(true);
+                    }
+                }
+                WipePhase::AfterDropWipe => {
+                    drop_wipes.set(drop_wipes.get() + 1);
+                    let expected = before_len.get();
+                    // Check the full initialized slice before `clear()` resets len to 0, so a
+                    // `Vec::clear()`-only cleanup fails (`bytes.len() == 0 != expected`).
+                    if expected >= sentinel.len() && bytes.len() == expected && bytes.iter().all(|&b| b == 0) {
+                        wiped_on_drop.set(true);
+                    }
+                }
+                WipePhase::BeforeGrowWipe | WipePhase::AfterGrowWipe => {}
             })
-        });
+        };
+
+        let res = normalize_package_into(&zip, true, tight, || ZipWriter::to_writer(ZeroizingCursor::with_observer(observer)));
         assert!(res.is_none(), "budget exhaustion must abort ZIP repair");
+        assert_eq!(drop_wipes.get(), 1, "production ZeroizingCursor::drop must run once on fallback");
         assert!(saw_sentinel.get(), "stored entry plaintext must have been written into the ZIP sink before fallback");
-        assert!(wiped.get(), "dropping the partial encrypted ZIP sink must zeroize its buffer");
+        assert!(wiped_on_drop.get(), "production Drop must overwrite all initialized bytes with zeros before clearing");
 
         assert!(normalize_package_encrypted_with_limits(&zip, tight).is_none());
         let ok = normalize_package_encrypted_with_limits(&zip, PackageLimits::DEFAULT).expect("roomy budget succeeds");
