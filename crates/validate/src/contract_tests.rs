@@ -330,6 +330,48 @@ fn raw_identifier_mutations_are_flagged_by_boundary_and_visibility_audits() {
     audit_crate_boundary(&tmp.root).expect("restored temporary copy must pass full audit");
 }
 
+#[test]
+fn aliased_zip_crate_imports_are_flagged_while_std_iter_zip_passes() {
+    for src in [
+        "use zip as zip_dep;",
+        "use ::zip as zip_dep;",
+        "use r#zip as zip_dep;",
+        "extern crate zip as z;",
+        "extern crate r#zip as z;",
+        "use {std::fmt, zip as z};",
+        "use ::{std::fmt, zip as z};",
+    ] {
+        let audit = audit_tokens(&parse_tokens(src, "zip_alias_probe"));
+        assert!(audit.zip_and_raw.contains("zip::"), "expected ZIP crate reference for `{src}`, got {:?}", audit.zip_and_raw);
+    }
+
+    let std_controls = r#"
+        use std::iter::zip as z;
+        use ::std::iter::zip as z2;
+        use std::iter::{zip as z3};
+    "#;
+    let control_audit = audit_tokens(&parse_tokens(std_controls, "std_iter_zip_control"));
+    assert!(
+        control_audit.zip_and_raw.is_empty(),
+        "std::iter::zip aliases must not be flagged as ZIP crate references, got {:?}",
+        control_audit.zip_and_raw
+    );
+
+    let tmp = TempCrateCopy::from_current_crate();
+    let probe = tmp.root.join("tests/it/zip_alias_mutation_probe.rs");
+
+    fs::write(&probe, "use std::iter::zip as z;\n").unwrap();
+    audit_crate_boundary(&tmp.root).expect("std::iter::zip alias control must pass full crate boundary audit");
+
+    for src in ["use zip as zip_dep;\n", "extern crate zip as z;\n"] {
+        fs::write(&probe, src).unwrap();
+        let err = audit_crate_boundary(&tmp.root).expect_err("aliased zip crate import must fail full crate boundary audit");
+        assert!(err.contains("tests/it/zip_alias_mutation_probe.rs") && err.contains("zip::"), "expected audit error to flag `{src}`, got: {err}");
+    }
+
+    fs::remove_file(&probe).unwrap();
+}
+
 struct TempCrateCopy {
     root: PathBuf,
 }
@@ -470,6 +512,8 @@ fn walk_tokens(tokens: &[TokenTree], sigs: &[ZipSignature; 5], out: &mut TokenAu
                 let inner: Vec<TokenTree> = group.stream().into_iter().collect();
                 if group.delimiter() == Delimiter::Bracket {
                     audit_byte_array_literals(&inner, sigs, out);
+                } else if group.delimiter() == Delimiter::Brace && is_root_use_group(tokens, idx) {
+                    audit_root_use_group(&inner, out);
                 }
                 walk_tokens(&inner, sigs, out);
             }
@@ -480,7 +524,7 @@ fn walk_tokens(tokens: &[TokenTree], sigs: &[ZipSignature; 5], out: &mut TokenAu
 
 fn audit_ident(tokens: &[TokenTree], idx: usize, name: &str, out: &mut TokenAudit) {
     let name = normalize_ident_name(name);
-    if name == "zip" && is_path_colon_colon(tokens, idx + 1) {
+    if name == "zip" && (is_path_colon_colon(tokens, idx + 1) || is_zip_crate_root_import(tokens, idx)) {
         out.zip_and_raw.insert("zip::");
     }
     if let Some(&ty) = ZIP_CRATE_TYPES.iter().find(|&&candidate| candidate == name) {
@@ -499,6 +543,43 @@ fn audit_ident(tokens: &[TokenTree], idx: usize, name: &str, out: &mut TokenAudi
         && let Some(&ty) = FORBIDDEN_STRUCT_LITERALS.iter().find(|&&candidate| candidate == name)
     {
         out.forbidden_struct_literals.insert(ty);
+    }
+}
+
+fn is_ident(tokens: &[TokenTree], idx: usize, expected: &str) -> bool {
+    matches!(tokens.get(idx), Some(TokenTree::Ident(id)) if ident_eq_normalized(id, expected))
+}
+
+fn is_zip_crate_root_import(tokens: &[TokenTree], idx: usize) -> bool {
+    (idx >= 1 && is_ident(tokens, idx - 1, "use"))
+        || (idx >= 3 && is_path_colon_colon(tokens, idx - 2) && is_ident(tokens, idx - 3, "use"))
+        || (idx >= 2 && is_ident(tokens, idx - 2, "extern") && is_ident(tokens, idx - 1, "crate"))
+}
+
+fn is_root_use_group(tokens: &[TokenTree], brace_idx: usize) -> bool {
+    (brace_idx >= 1 && is_ident(tokens, brace_idx - 1, "use"))
+        || (brace_idx >= 3 && is_path_colon_colon(tokens, brace_idx - 2) && is_ident(tokens, brace_idx - 3, "use"))
+}
+
+fn audit_root_use_group(inner: &[TokenTree], out: &mut TokenAudit) {
+    let mut i = 0;
+    let mut at_entry_start = true;
+    while i < inner.len() {
+        if at_entry_start {
+            if is_path_colon_colon(inner, i) {
+                i += 2;
+            }
+            if is_ident(inner, i, "zip") {
+                out.zip_and_raw.insert("zip::");
+            }
+            at_entry_start = false;
+            i += 1;
+            continue;
+        }
+        if matches!(&inner[i], TokenTree::Punct(p) if p.as_char() == ',') {
+            at_entry_start = true;
+        }
+        i += 1;
     }
 }
 
