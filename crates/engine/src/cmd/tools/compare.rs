@@ -28,40 +28,46 @@ impl CompareOptions {
         if self.case { t } else { t.to_lowercase() }
     }
 
-    /// Normalizes text at a Ruby boundary for comparison. When `white_space` is ignored, a single
-    /// leading or trailing space is preserved where that edge touches a Ruby boundary and
-    /// separates non-whitespace text on both sides of the boundary; paragraph-edge whitespace is
-    /// trimmed and repeated whitespace is collapsed, matching [`Self::key`] on ordinary text.
-    fn ruby_boundary_key(&self, text: &str, boundary: TextRubyBoundary) -> String {
-        let core = self.key(text);
+    /// Computes the boundary-whitespace state for a text token touching a Ruby object when
+    /// `white_space` is ignored. A single leading or trailing space is recorded where that edge
+    /// touches a Ruby boundary and separates non-whitespace text on both sides of the boundary,
+    /// along with whether the immediately adjacent element across that Ruby boundary also carries
+    /// interior whitespace so redundant spaces spanning the boundary can collapse during matching.
+    fn text_boundary_ws(&self, text: &str, core: &str, boundary: TextRubyBoundary) -> BoundaryWs {
         if self.white_space || (!boundary.ruby_left && !boundary.ruby_right) {
-            return core;
+            return BoundaryWs::default();
         }
         if core.is_empty() {
-            return if !text.is_empty() && boundary.before_non_ws && boundary.after_non_ws { " ".to_string() } else { core };
+            return BoundaryWs {
+                ws_only: !text.is_empty() && boundary.before_non_ws && boundary.after_non_ws,
+                adj_before: boundary.ruby_left && boundary.adj_ws_before,
+                adj_after: boundary.ruby_right && boundary.adj_ws_after,
+                ..BoundaryWs::default()
+            };
         }
-        let lead = boundary.ruby_left && boundary.before_non_ws && text.chars().next().is_some_and(char::is_whitespace);
-        let trail = boundary.ruby_right && boundary.after_non_ws && text.chars().next_back().is_some_and(char::is_whitespace);
-        if !lead && !trail {
-            return core;
+        BoundaryWs {
+            lead: boundary.ruby_left && boundary.before_non_ws && text.chars().next().is_some_and(char::is_whitespace),
+            trail: boundary.ruby_right && boundary.after_non_ws && text.chars().next_back().is_some_and(char::is_whitespace),
+            ws_only: false,
+            adj_before: boundary.ruby_left && boundary.adj_ws_before,
+            adj_after: boundary.ruby_right && boundary.adj_ws_after,
         }
-        let mut out = String::with_capacity(core.len() + usize::from(lead) + usize::from(trail));
-        if lead {
-            out.push(' ');
-        }
-        out.push_str(&core);
-        if trail {
-            out.push(' ');
-        }
-        out
     }
 
-    /// Normalizes a Ruby object's base text for comparison (both edges of the base sit on the Ruby
-    /// boundary).
-    fn ruby_base_key(&self, base: &str, boundary: RubyBoundary) -> String {
-        self.ruby_boundary_key(
+    /// Computes the boundary-whitespace state for a Ruby object's base text (both edges of the
+    /// base sit on the Ruby boundary).
+    fn ruby_base_ws(&self, base: &str, core: &str, boundary: RubyBoundary) -> BoundaryWs {
+        self.text_boundary_ws(
             base,
-            TextRubyBoundary { before_non_ws: boundary.before, after_non_ws: boundary.after, ruby_left: true, ruby_right: true },
+            core,
+            TextRubyBoundary {
+                before_non_ws: boundary.before,
+                after_non_ws: boundary.after,
+                ruby_left: true,
+                ruby_right: true,
+                adj_ws_before: boundary.adj_ws_before,
+                adj_ws_after: boundary.adj_ws_after,
+            },
         )
     }
 }
@@ -1841,15 +1847,21 @@ const MAX_COMPARE_CELLS: u64 = 50_000_000;
 /// are trimmed to re-anchor alignment without table allocations. When the remaining cells
 /// exceed `budget`, the unaligned tail degrades honestly as whole deletions and insertions.
 pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> Vec<Op> {
-    let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    lcs_ops_by(a, b, budget, |x, y| x == y)
+}
+
+/// Computes the longest common subsequence (LCS) edit script using a custom pairwise match
+/// predicate `eq`.
+fn lcs_ops_by<T>(a: &[T], b: &[T], budget: &mut u64, mut eq: impl FnMut(&T, &T) -> bool) -> Vec<Op> {
+    let pre = a.iter().zip(b).take_while(|(x, y)| eq(x, y)).count();
     let (ra, rb) = (a.get(pre..).unwrap_or_default(), b.get(pre..).unwrap_or_default());
-    let suf = ra.iter().rev().zip(rb.iter().rev()).take_while(|(x, y)| x == y).count();
+    let suf = ra.iter().rev().zip(rb.iter().rev()).take_while(|(x, y)| eq(x, y)).count();
     let mut rem_a = ra.get(..ra.len().saturating_sub(suf)).unwrap_or_default();
     let mut rem_b = rb.get(..rb.len().saturating_sub(suf)).unwrap_or_default();
     let mut ops = vec![Op::Same; pre];
 
     while !rem_a.is_empty() && !rem_b.is_empty() {
-        let p = rem_a.iter().zip(rem_b).take_while(|(x, y)| x == y).count();
+        let p = rem_a.iter().zip(rem_b).take_while(|(x, y)| eq(x, y)).count();
         if p > 0 {
             ops.extend(std::iter::repeat_n(Op::Same, p));
             rem_a = rem_a.get(p..).unwrap_or_default();
@@ -1875,7 +1887,7 @@ pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> Vec<O
             let row = i.saturating_mul(stride);
             let next_row = i.saturating_add(1).saturating_mul(stride);
             for j in (0..m).rev() {
-                let v = if rem_a.get(i) == rem_b.get(j) {
+                let v = if rem_a.get(i).zip(rem_b.get(j)).is_some_and(|(x, y)| eq(x, y)) {
                     t.get(next_row.saturating_add(j).saturating_add(1)).copied().unwrap_or(0).saturating_add(1)
                 } else {
                     let down = t.get(next_row.saturating_add(j)).copied().unwrap_or(0);
@@ -1892,7 +1904,7 @@ pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> Vec<O
         while i < n && j < m {
             let row = i.saturating_mul(stride);
             let next_row = i.saturating_add(1).saturating_mul(stride);
-            if rem_a.get(i) == rem_b.get(j) {
+            if rem_a.get(i).zip(rem_b.get(j)).is_some_and(|(x, y)| eq(x, y)) {
                 ops.push(Op::Same);
                 i = i.saturating_add(1);
                 j = j.saturating_add(1);
@@ -2010,74 +2022,151 @@ enum Tok<'a> {
     Obj(&'a InlineObject, std::ops::Range<usize>),
 }
 
-/// What a comparison sees of a token: the text as the options say, an object with the text of
-/// the text boxes it shows instead of their story ids (each document numbers its own stories).
-#[derive(PartialEq)]
-enum Key {
-    Text(String),
-    Obj(Box<InlineObject>, Vec<String>),
+/// Normalized boundary-whitespace state for a Ruby base or Ruby-adjacent text token when
+/// `whiteSpace` is false.
+#[derive(Clone, Copy, Default)]
+struct BoundaryWs {
+    /// Whether this token carries a significant interior leading space on a Ruby edge.
+    lead: bool,
+    /// Whether this token carries a significant interior trailing space on a Ruby edge.
+    trail: bool,
+    /// Whether this token is a whitespace-only interior separator (empty core text).
+    ws_only: bool,
+    /// Whether the adjacent element immediately before this Ruby edge ends with interior
+    /// whitespace.
+    adj_before: bool,
+    /// Whether the adjacent element immediately after this Ruby edge starts with interior
+    /// whitespace.
+    adj_after: bool,
 }
 
-/// Whether non-whitespace plain text appears before or after a Ruby object in its paragraph.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+impl BoundaryWs {
+    /// Pairwise boundary-whitespace match. An edge space difference is ignored only when both
+    /// sides already carry interior whitespace immediately across that same edge, so redundant
+    /// whitespace spanning a Ruby boundary collapses while a single separator moved across the
+    /// boundary still diffs.
+    fn matches(self, other: Self, core_empty: bool) -> bool {
+        if core_empty {
+            self.ws_only == other.ws_only || (self.adj_before && other.adj_before) || (self.adj_after && other.adj_after)
+        } else {
+            let lead_ok = self.lead == other.lead || (self.adj_before && other.adj_before);
+            let trail_ok = self.trail == other.trail || (self.adj_after && other.adj_after);
+            lead_ok && trail_ok
+        }
+    }
+}
+
+/// What a comparison sees of a token: the text as the options say, an object with the text of
+/// the text boxes it shows instead of their story ids (each document numbers its own stories),
+/// and any Ruby-boundary whitespace context needed when `whiteSpace` is false.
+enum Key {
+    Text(String, BoundaryWs),
+    Obj(Box<InlineObject>, Vec<String>, BoundaryWs),
+}
+
+impl Key {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Key::Text(a, wa), Key::Text(b, wb)) => a == b && wa.matches(*wb, a.is_empty()),
+            (Key::Obj(oa, ta, wa), Key::Obj(ob, tb, wb)) => {
+                let core_empty = matches!(&**oa, InlineObject::Ruby { base, .. } if base.is_empty());
+                oa == ob && ta == tb && wa.matches(*wb, core_empty)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Interior non-whitespace and adjacent-whitespace context around an element in its paragraph.
+#[derive(Clone, Copy, Default)]
 struct RubyBoundary {
     before: bool,
     after: bool,
+    adj_ws_before: bool,
+    adj_ws_after: bool,
 }
 
 /// Boundary context for a text segment touching a Ruby object: whether non-whitespace plain text
-/// appears before/after it in the paragraph, and whether its left/right edge touches a Ruby object.
+/// appears before/after it in the paragraph, whether its left/right edge touches a Ruby object,
+/// and whether the immediately adjacent plain-text character on each side is interior whitespace.
 #[derive(Clone, Copy, Default)]
 struct TextRubyBoundary {
     before_non_ws: bool,
     after_non_ws: bool,
     ruby_left: bool,
     ruby_right: bool,
+    adj_ws_before: bool,
+    adj_ws_after: bool,
 }
 
-/// Byte offsets of the first and last non-whitespace plain-text positions in a paragraph, used to
-/// distinguish interior Ruby boundary spaces (which separate the base from neighbouring text) from
-/// paragraph-edge spaces (which [`CompareOptions::key`] trims for ordinary text).
-#[derive(Clone, Copy)]
-struct ParaTextSpan {
-    first_non_ws: Option<usize>,
-    last_non_ws: Option<usize>,
+/// Returns true when `opts` ignores white space and `p` contains at least one Ruby object.
+fn has_ruby_ws_boundary(p: &Paragraph, opts: &CompareOptions) -> bool {
+    !opts.white_space && p.objects.iter().any(|o| matches!(o, InlineObject::Ruby { .. }))
 }
 
-impl ParaTextSpan {
-    fn of(p: &Paragraph) -> Self {
-        let mut first = None;
-        let mut last = None;
-        let mut objects = p.objects.iter();
-        for (i, c) in p.text.char_indices() {
-            let has_non_ws =
-                if c == OBJ { objects.next().is_some_and(|o| o.plain_text().chars().any(|ch| !ch.is_whitespace())) } else { !c.is_whitespace() };
-            if has_non_ws {
-                first.get_or_insert(i);
-                last = Some(i);
+/// Computes [`RubyBoundary`] for every object in `p` in two linear passes over `p.text` and
+/// `p.objects`, skipping empty-plain-text objects when checking adjacent whitespace.
+fn ruby_boundaries_of_para(p: &Paragraph) -> Vec<RubyBoundary> {
+    let mut out = vec![RubyBoundary::default(); p.objects.len()];
+    let mut seen_non_ws = false;
+    let mut last_ws = false;
+    let mut obj_count = 0usize;
+    for c in p.text.chars() {
+        if c == OBJ {
+            if let Some(o) = p.objects.get(obj_count) {
+                if let Some(b) = out.get_mut(obj_count) {
+                    b.before = seen_non_ws;
+                    b.adj_ws_before = seen_non_ws && last_ws;
+                }
+                let text = o.plain_text();
+                if let Some(last_c) = text.chars().next_back() {
+                    if text.chars().any(|ch| !ch.is_whitespace()) {
+                        seen_non_ws = true;
+                    }
+                    last_ws = last_c.is_whitespace();
+                }
             }
-        }
-        Self { first_non_ws: first, last_non_ws: last }
-    }
-
-    fn boundary(self, obj_offset: usize) -> RubyBoundary {
-        RubyBoundary {
-            before: self.first_non_ws.is_some_and(|first| first < obj_offset),
-            after: self.last_non_ws.is_some_and(|last| last > obj_offset),
+            obj_count = obj_count.saturating_add(1);
+        } else {
+            if !c.is_whitespace() {
+                seen_non_ws = true;
+            }
+            last_ws = c.is_whitespace();
         }
     }
-}
-
-/// Computes `ParaTextSpan` only when `opts` ignores white space and `p` contains a Ruby object.
-fn ruby_text_span(p: &Paragraph, opts: &CompareOptions) -> Option<ParaTextSpan> {
-    (!opts.white_space && p.objects.iter().any(|o| matches!(o, InlineObject::Ruby { .. }))).then(|| ParaTextSpan::of(p))
+    let mut seen_non_ws = false;
+    let mut next_ws = false;
+    let mut obj_idx = obj_count;
+    for c in p.text.chars().rev() {
+        if c == OBJ {
+            obj_idx = obj_idx.saturating_sub(1);
+            if let Some(o) = p.objects.get(obj_idx) {
+                if let Some(b) = out.get_mut(obj_idx) {
+                    b.after = seen_non_ws;
+                    b.adj_ws_after = seen_non_ws && next_ws;
+                }
+                let text = o.plain_text();
+                if let Some(first_c) = text.chars().next() {
+                    if text.chars().any(|ch| !ch.is_whitespace()) {
+                        seen_non_ws = true;
+                    }
+                    next_ws = first_c.is_whitespace();
+                }
+            }
+        } else {
+            if !c.is_whitespace() {
+                seen_non_ws = true;
+            }
+            next_ws = c.is_whitespace();
+        }
+    }
+    out
 }
 
 /// Computes a comparison key for an inline object, taking text box content from `parts` into
 /// account, ignoring source-only revision metadata carried in annotation properties, normalizing
-/// Ruby base text through `opts` while preserving a single boundary space where it separates the
-/// base from adjacent text, and excluding Ruby guide formatting properties when `opts.formatting`
-/// is disabled.
+/// Ruby base text through `opts` while tracking boundary-whitespace context for pairwise matching,
+/// and excluding Ruby guide formatting properties when `opts.formatting` is disabled.
 fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, o: &InlineObject, boundary: RubyBoundary) -> Key {
     let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
     let mut o = o.clone();
@@ -2085,8 +2174,11 @@ fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &
         *story = None;
     }
     strip_object_revisions_with(&mut o, true);
+    let mut ws = BoundaryWs::default();
     if let InlineObject::Ruby { base, align, size, raise, base_size, lang, props, .. } = &mut o {
-        *base = opts.ruby_base_key(base, boundary);
+        let core = opts.key(base);
+        ws = opts.ruby_base_ws(base, &core, boundary);
+        *base = core;
         if !opts.formatting {
             *align = wordcraft_doc::para::RubyAlign::default();
             *size = 0.0;
@@ -2096,7 +2188,7 @@ fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &
             **props = CharProps::default();
         }
     }
-    Key::Obj(Box::new(o), texts)
+    Key::Obj(Box::new(o), texts, ws)
 }
 
 /// Normalized plain-text prefixes immediately preceding each `NoteRef` in `p`.
@@ -2129,14 +2221,13 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
     if a.objects.is_empty() {
         return true;
     }
-    let (span_a, span_b) = (ruby_text_span(a, opts), ruby_text_span(b, opts));
-    let mut offs_a = span_a.map(|_| a.text.match_indices(OBJ).map(|(i, _)| i));
-    let mut offs_b = span_b.map(|_| b.text.match_indices(OBJ).map(|(i, _)| i));
-    for (x, y) in a.objects.iter().zip(&b.objects) {
-        let ba = span_a.zip(offs_a.as_mut().and_then(Iterator::next)).map(|(s, off)| s.boundary(off)).unwrap_or_default();
-        let bb = span_b.zip(offs_b.as_mut().and_then(Iterator::next)).map(|(s, off)| s.boundary(off)).unwrap_or_default();
-        let identical = x == y && (opts.white_space || !matches!(x, InlineObject::Ruby { .. }) || ba == bb);
-        if !identical && obj_key(parts, opts, x, ba) != obj_key(parts, opts, y, bb) {
+    let bounds_a = has_ruby_ws_boundary(a, opts).then(|| ruby_boundaries_of_para(a));
+    let bounds_b = has_ruby_ws_boundary(b, opts).then(|| ruby_boundaries_of_para(b));
+    for (idx, (x, y)) in a.objects.iter().zip(&b.objects).enumerate() {
+        let ba = bounds_a.as_ref().and_then(|v| v.get(idx).copied()).unwrap_or_default();
+        let bb = bounds_b.as_ref().and_then(|v| v.get(idx).copied()).unwrap_or_default();
+        let identical = x == y && (opts.white_space || !matches!(x, InlineObject::Ruby { .. }) || (ba.before == bb.before && ba.after == bb.after));
+        if !identical && !obj_key(parts, opts, x, ba).matches(&obj_key(parts, opts, y, bb)) {
             return false;
         }
     }
@@ -2248,10 +2339,10 @@ fn is_ws_only_tok(t: &Tok<'_>) -> bool {
     matches!(t, Tok::Text(s, _) if !s.is_empty() && s.chars().all(char::is_whitespace))
 }
 
-fn tok_has_non_ws(t: &Tok<'_>) -> bool {
+fn tok_plain<'a>(t: &'a Tok<'a>) -> &'a str {
     match t {
-        Tok::Text(s, _) => s.chars().any(|c| !c.is_whitespace()),
-        Tok::Obj(o, _) => o.plain_text().chars().any(|c| !c.is_whitespace()),
+        Tok::Text(s, _) => s.as_str(),
+        Tok::Obj(o, _) => o.plain_text(),
     }
 }
 
@@ -2306,45 +2397,76 @@ fn touches_ruby_right(toks: &[Tok<'_>], idx: usize) -> bool {
     toks.get(j).is_some_and(is_ruby_tok)
 }
 
-/// Builds comparison keys for a token stream, preserving a single interior separator space at Ruby
-/// boundaries on both Ruby bases and adjacent text tokens when `opts.white_space` is false.
+/// Builds comparison keys for a token stream, recording Ruby-boundary whitespace context on both
+/// Ruby bases and adjacent text tokens when `ruby_boundary` is true (`whiteSpace=false` with a
+/// Ruby object in the paragraph).
 fn word_diff_keys(
     parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
     opts: &CompareOptions,
     toks: &[Tok<'_>],
-    span: Option<ParaTextSpan>,
+    ruby_boundary: bool,
 ) -> Vec<Key> {
-    let (first_non_ws, last_non_ws) = if span.is_some() {
-        let mut first = None;
-        let mut last = None;
+    let bounds = if ruby_boundary {
+        let mut bounds = vec![RubyBoundary::default(); toks.len()];
+        let mut seen_non_ws = false;
+        let mut last_ws = false;
         for (i, t) in toks.iter().enumerate() {
-            if tok_has_non_ws(t) {
-                first.get_or_insert(i);
-                last = Some(i);
+            if let Some(b) = bounds.get_mut(i) {
+                b.before = seen_non_ws;
+                b.adj_ws_before = seen_non_ws && last_ws;
+            }
+            let text = tok_plain(t);
+            if let Some(last_c) = text.chars().next_back() {
+                if text.chars().any(|c| !c.is_whitespace()) {
+                    seen_non_ws = true;
+                }
+                last_ws = last_c.is_whitespace();
             }
         }
-        (first, last)
+        let mut seen_non_ws = false;
+        let mut next_ws = false;
+        for (i, t) in toks.iter().enumerate().rev() {
+            if let Some(b) = bounds.get_mut(i) {
+                b.after = seen_non_ws;
+                b.adj_ws_after = seen_non_ws && next_ws;
+            }
+            let text = tok_plain(t);
+            if let Some(first_c) = text.chars().next() {
+                if text.chars().any(|c| !c.is_whitespace()) {
+                    seen_non_ws = true;
+                }
+                next_ws = first_c.is_whitespace();
+            }
+        }
+        bounds
     } else {
-        (None, None)
+        Vec::new()
     };
     toks.iter()
         .enumerate()
         .map(|(i, t)| match t {
             Tok::Text(text, _) => {
-                let key = if span.is_some() {
+                let core = opts.key(text);
+                let ws = if ruby_boundary {
+                    let b = bounds.get(i).copied().unwrap_or_default();
                     let boundary = TextRubyBoundary {
-                        before_non_ws: first_non_ws.is_some_and(|f| f < i),
-                        after_non_ws: last_non_ws.is_some_and(|l| l > i),
+                        before_non_ws: b.before,
+                        after_non_ws: b.after,
                         ruby_left: touches_ruby_left(toks, i),
                         ruby_right: touches_ruby_right(toks, i),
+                        adj_ws_before: b.adj_ws_before,
+                        adj_ws_after: b.adj_ws_after,
                     };
-                    opts.ruby_boundary_key(text, boundary)
+                    opts.text_boundary_ws(text, &core, boundary)
                 } else {
-                    opts.key(text)
+                    BoundaryWs::default()
                 };
-                Key::Text(key)
+                Key::Text(core, ws)
             }
-            Tok::Obj(o, range) => obj_key(parts, opts, o, span.map(|s| s.boundary(range.start)).unwrap_or_default()),
+            Tok::Obj(o, _) => {
+                let b = if ruby_boundary { bounds.get(i).copied().unwrap_or_default() } else { RubyBoundary::default() };
+                obj_key(parts, opts, o, b)
+            }
         })
         .collect()
 }
@@ -2454,11 +2576,11 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         false
     };
     let plain_revised = ctx.plain_revised;
-    let (span_a, span_b) = (ruby_text_span(a, ctx.opts), ruby_text_span(b, ctx.opts));
-    let (ta, tb) = (tokens(a, chars, span_a.is_some()), tokens(b, chars, span_b.is_some()));
+    let (ruby_a, ruby_b) = (has_ruby_ws_boundary(a, ctx.opts), has_ruby_ws_boundary(b, ctx.opts));
+    let (ta, tb) = (tokens(a, chars, ruby_a), tokens(b, chars, ruby_b));
     let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
-    let (ka, kb) = (word_diff_keys(&doc.parts, ctx.opts, &ta, span_a), word_diff_keys(&doc.parts, ctx.opts, &tb, span_b));
-    let ops = lcs_ops(&ka, &kb, ctx.budget);
+    let (ka, kb) = (word_diff_keys(&doc.parts, ctx.opts, &ta, ruby_a), word_diff_keys(&doc.parts, ctx.opts, &tb, ruby_b));
+    let ops = lcs_ops_by(&ka, &kb, ctx.budget, Key::matches);
     // Only at character granularity: a matched whole word almost never happens by coincidence,
     // but a matched single character very often does (digits, punctuation), so only there does
     // a short interior match need folding back into its surrounding edit. Matched atomic objects

@@ -2311,3 +2311,238 @@ fn compare_ruby_boundary_long_whitespace_run_collapses_after_ruby() {
     assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), "new A After");
     assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), "old A After");
 }
+
+/// #8049 CodeRabbit 4819332929: under `whiteSpace: false`, redundant whitespace spanning a Ruby
+/// boundary (e.g. `Ruby("A ")` + `" B"` vs `Ruby("A")` + `" B"`, and the left-boundary / adjacent-
+/// Ruby mirrors) collapses without replacing the Ruby guide, while moving a single separator
+/// between the Ruby base and adjacent text continues to diff cleanly.
+#[test]
+fn compare_ruby_redundant_whitespace_across_boundary_keeps_guide_untracked() {
+    let tracked_runs = |doc: &Document| -> Vec<(String, bool, bool)> {
+        let p = doc.body[0].as_para().unwrap();
+        p.run_ranges()
+            .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+            .map(|(rng, c)| (p.text[rng].to_string(), c.ins.is_some(), c.del.is_some()))
+            .collect()
+    };
+    let para_two_rubies = |r1: InlineObject, r2: InlineObject, tail: &str| {
+        let mut p = Paragraph::new();
+        p.insert_object(0, r1, &CharProps::default()).unwrap();
+        let at = p.len();
+        p.insert_object(at, r2, &CharProps::default()).unwrap();
+        if !tail.is_empty() {
+            let at = p.len();
+            p.insert_text(at, tail, &CharProps::default()).unwrap();
+        }
+        p
+    };
+
+    // 1. Solo (same_objects path): redundant space across right/left/both/adjacent/ws-only boundaries.
+    for (tag, orig_p, rev_p, want_objs, want_text) in [
+        (
+            "ruby-cross-trail-drop",
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), " B"),
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A", "read", false), " B"),
+            1usize,
+            "A B",
+        ),
+        (
+            "ruby-cross-trail-add",
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A", "read", false), " B"),
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), " B"),
+            1usize,
+            "A  B",
+        ),
+        (
+            "ruby-cross-trail-text-drop",
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), " B"),
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), "B"),
+            1usize,
+            "A B",
+        ),
+        (
+            "ruby-cross-lead-drop",
+            para_with_prefix_and_ruby("Before ", ruby_with_text(" A", "read", false)),
+            para_with_prefix_and_ruby("Before ", ruby_with_text("A", "read", false)),
+            1usize,
+            "Before A",
+        ),
+        (
+            "ruby-cross-lead-add",
+            para_with_prefix_and_ruby("Before ", ruby_with_text("A", "read", false)),
+            para_with_prefix_and_ruby("Before ", ruby_with_text(" A", "read", false)),
+            1usize,
+            "Before  A",
+        ),
+        (
+            "ruby-cross-lead-text-drop",
+            para_with_prefix_and_ruby("Before ", ruby_with_text(" A", "read", false)),
+            para_with_prefix_and_ruby("Before", ruby_with_text(" A", "read", false)),
+            1usize,
+            "Before A",
+        ),
+        (
+            "ruby-cross-both-edges",
+            para_with_surrounding_text_and_ruby("Before ", ruby_with_text(" A ", "read", false), " After"),
+            para_with_surrounding_text_and_ruby("Before ", ruby_with_text("A", "read", false), " After"),
+            1usize,
+            "Before A After",
+        ),
+        (
+            "ruby-cross-adjacent-left-drop",
+            para_two_rubies(ruby_with_text("A ", "r1", false), ruby_with_text(" B", "r2", false), ""),
+            para_two_rubies(ruby_with_text("A", "r1", false), ruby_with_text(" B", "r2", false), ""),
+            2usize,
+            "A B",
+        ),
+        (
+            "ruby-cross-adjacent-right-drop",
+            para_two_rubies(ruby_with_text("A ", "r1", false), ruby_with_text(" B", "r2", false), ""),
+            para_two_rubies(ruby_with_text("A ", "r1", false), ruby_with_text("B", "r2", false), ""),
+            2usize,
+            "A B",
+        ),
+        (
+            "ruby-cross-ws-only-base",
+            para_with_surrounding_text_and_ruby("Before ", ruby_with_text(" ", "read", false), "After"),
+            para_with_surrounding_text_and_ruby("Before ", ruby_with_text("", "read", false), "After"),
+            1usize,
+            "Before After",
+        ),
+    ] {
+        let (r, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false}));
+        assert_eq!(r["changes"], 0, "{tag}: redundant cross-boundary whitespace must report zero changes: {r}");
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.objects.len(), want_objs, "{tag}: Ruby must not be replaced");
+        assert!(tracked_runs(&doc).is_empty(), "{tag}: must have no tracked runs");
+        assert_eq!(p.plain_text(), want_text, "{tag}: revised text must be kept");
+    }
+
+    // 2. word_diff path (word and character levels): an unrelated edit ("old" -> "new") forces
+    //    word_diff; the Ruby guide stays untracked and only the real edit is tracked.
+    for (tag, orig_p, rev_p, level, want_objs, want_acc, want_rej) in [
+        (
+            "ruby-cross-trail-wd-word",
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), " B old"),
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A", "read", false), " B new"),
+            "word",
+            1usize,
+            "A B new",
+            "A B old",
+        ),
+        (
+            "ruby-cross-trail-wd-char",
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), " B old"),
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A", "read", false), " B new"),
+            "character",
+            1usize,
+            "A B new",
+            "A B old",
+        ),
+        (
+            "ruby-cross-trail-wd-rev-word",
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A", "read", false), " B old"),
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), " B new"),
+            "word",
+            1usize,
+            "A  B new",
+            "A  B old",
+        ),
+        (
+            "ruby-cross-lead-wd-word",
+            para_with_surrounding_text_and_ruby("Before ", ruby_with_text(" A", "read", false), " old"),
+            para_with_surrounding_text_and_ruby("Before ", ruby_with_text("A", "read", false), " new"),
+            "word",
+            1usize,
+            "Before A new",
+            "Before A old",
+        ),
+        (
+            "ruby-cross-lead-wd-char",
+            para_with_surrounding_text_and_ruby("Before ", ruby_with_text(" A", "read", false), " old"),
+            para_with_surrounding_text_and_ruby("Before ", ruby_with_text("A", "read", false), " new"),
+            "character",
+            1usize,
+            "Before A new",
+            "Before A old",
+        ),
+        (
+            "ruby-cross-lead-text-drop-wd",
+            para_with_surrounding_text_and_ruby("Before ", ruby_with_text(" A", "read", false), " old"),
+            para_with_surrounding_text_and_ruby("Before", ruby_with_text(" A", "read", false), " new"),
+            "word",
+            1usize,
+            "Before A new",
+            "Before A old",
+        ),
+        (
+            "ruby-cross-adjacent-wd",
+            para_two_rubies(ruby_with_text("A ", "r1", false), ruby_with_text(" B", "r2", false), " old"),
+            para_two_rubies(ruby_with_text("A", "r1", false), ruby_with_text(" B", "r2", false), " new"),
+            "word",
+            2usize,
+            "A B new",
+            "A B old",
+        ),
+    ] {
+        let (_, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false, "level": level}));
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.objects.len(), want_objs, "{tag}: Ruby must stay matched in word_diff");
+        for (i, c) in p.text.char_indices() {
+            if c == wordcraft_doc::para::OBJ {
+                let props = p.props_of_char(i);
+                assert!(props.ins.is_none() && props.del.is_none(), "{tag}: Ruby at {i} must not carry ins/del");
+            }
+        }
+        assert_eq!(
+            tracked_runs(&doc),
+            vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+            "{tag}: only old->new should be tracked"
+        );
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), want_acc, "{tag}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), want_rej, "{tag}: Reject mismatch");
+    }
+
+    // 3. Control: a single separator moved across the Ruby boundary MUST still diff in both
+    //    directions on both edges so Accept and Reject both preserve the single space.
+    for (tag, orig_p, rev_p, want_objs, want_text) in [
+        (
+            "ruby-moved-trail-to-text",
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), "B"),
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A", "read", false), " B"),
+            2usize,
+            "A B",
+        ),
+        (
+            "ruby-moved-text-to-trail",
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A", "read", false), " B"),
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), "B"),
+            2usize,
+            "A B",
+        ),
+        (
+            "ruby-moved-adjacent",
+            para_two_rubies(ruby_with_text("A ", "r1", false), ruby_with_text("B", "r2", false), ""),
+            para_two_rubies(ruby_with_text("A", "r1", false), ruby_with_text(" B", "r2", false), ""),
+            4usize,
+            "A B",
+        ),
+    ] {
+        let (r, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false}));
+        assert!(r["changes"].as_u64().unwrap_or(0) >= 1, "{tag}: single moved separator must register");
+        assert_eq!(doc.body[0].as_para().unwrap().objects.len(), want_objs, "{tag}: moved separator must diff Ruby");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), want_text, "{tag}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), want_text, "{tag}: Reject mismatch");
+    }
+
+    // 4. Control under whiteSpace=true: redundant space across Ruby boundary is still tracked.
+    let (_, doc_ws_true) = compare_ruby_docs(
+        "ruby-cross-trail-ws-true",
+        para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), " B"),
+        para_with_surrounding_text_and_ruby("", ruby_with_text("A", "read", false), " B"),
+        json!({"whiteSpace": true}),
+    );
+    assert_eq!(doc_ws_true.body[0].as_para().unwrap().objects.len(), 2, "whiteSpace=true must track Ruby space removal");
+    assert_eq!(plain_text_after_review_cmd(&doc_ws_true, "review.acceptAll"), "A B");
+    assert_eq!(plain_text_after_review_cmd(&doc_ws_true, "review.rejectAll"), "A  B");
+}
