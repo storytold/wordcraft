@@ -250,7 +250,9 @@ pub fn parse_number(text: &str, lang: Option<&str>) -> Option<f64> {
         let mantissa = mantissa.trim();
         let mantissa = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
         let mantissa = mantissa.trim_matches(|c: char| c == '৳' || c.is_whitespace());
-        wordcraft_doc::locale_number::parse_number(mantissa, None)?;
+        if wordcraft_doc::locale_number::parse_number(mantissa, None).is_none() && !lakh_grouped(mantissa) {
+            return None;
+        }
     }
     let cleaned: String = t.chars().filter(|c| !matches!(c, ',' | '$' | '€' | '£' | '¥' | '৳' | '%') && !c.is_whitespace()).collect();
     if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')) {
@@ -259,6 +261,26 @@ pub fn parse_number(text: &str, lang: Option<&str>) -> Option<f64> {
     let x = cleaned.parse::<f64>().ok()?;
     let x = if negative { -x } else { x };
     x.is_finite().then_some(x)
+}
+
+/// Whether `s` is grouped the Indian and Bangladeshi way (`1,23,456.50`): a last group of three
+/// digits, every earlier one of two and the first of one or two, then an optional point decimal.
+fn lakh_grouped(s: &str) -> bool {
+    let s = s.trim_matches(|c: char| matches!(c, '$' | '€' | '£' | '¥' | '৳' | '%') || c.is_whitespace());
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    let digits = |g: &str, n: usize| g.len() == n && g.bytes().all(|b| b.is_ascii_digit());
+    let mut groups = int.rsplit(',');
+    if !groups.next().is_some_and(|g| digits(g, 3)) {
+        return false;
+    }
+    let earlier: Vec<&str> = groups.collect();
+    let Some((first, middle)) = earlier.split_last() else {
+        return false;
+    };
+    (digits(first, 1) || digits(first, 2))
+        && !first.starts_with('0')
+        && middle.iter().all(|g| digits(g, 2))
+        && frac.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The number in a cell, if its text is one.
@@ -946,6 +968,9 @@ mod tests {
         assert_eq!(parse_number("1,234e2", en), Some(123400.0), "valid grouping before an exponent");
         assert_eq!(parse_number("৳1,234", en), Some(1234.0), "legacy currency prefix");
         assert_eq!(parse_number("-৳1,234", en), Some(-1234.0), "a sign before the legacy currency prefix");
+        assert_eq!(parse_number("1,23,456", Some("en-IN")), Some(123456.0), "lakh grouping");
+        assert_eq!(parse_number("৳12,34,567.50", en), Some(1234567.5), "lakh grouping after the taka sign");
+        assert_eq!(parse_number("1,2,345", en), None, "a lakh group needs two digits");
         assert_eq!(parse_number("1,5", de), Some(1.5));
         assert_eq!(parse_number("190,00", de), Some(190.0));
         assert_eq!(parse_number("1,234", de), Some(1.234));
