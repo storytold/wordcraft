@@ -2295,3 +2295,67 @@ fn accept_keeps_hf_parts_referenced_by_pending_section_revision() {
     assert_eq!(s.doc.parts.get(&hist_ftr).map(|p| p.kind), Some(PartKind::Footer), "hist_ftr referenced by fmt_change.old must stay live");
     assert!(!s.doc.parts.contains_key(&orphan_hdr), "unreferenced orphan_hdr must still be pruned");
 }
+
+/// #8093 (review thread 4824264195): when Accept All (or Reject All) removes a tracked-deleted
+/// (or tracked-inserted) empty paragraph before a table, a caret or selection endpoint inside the
+/// shifted table cell must remap with the table instead of clamping into the trailing paragraph,
+/// while positions before the removed block stay unchanged.
+#[test]
+fn accept_all_keeps_caret_in_table_cell_after_removing_deleted_para() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
+
+    let build_doc = |del: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(if del { RevisionKind::Delete } else { RevisionKind::Insert }, "Alice", "2026-11-29T00:00:00Z"));
+        let mut middle = Paragraph::new();
+        if del {
+            middle.mark.del = Some(0);
+        } else {
+            middle.mark.ins = Some(0);
+        }
+        doc.body = vec![
+            Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+            Arc::new(Block::Para(middle)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+        ];
+        doc
+    };
+
+    // Caret in first table cell [2, 0, 0, 0] remaps to [1, 0, 0, 0] instead of clamping to Tail.
+    let mut s_acc = Session::new(build_doc(true));
+    s_acc.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 1 });
+    s_acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_acc.doc.body), ["P:Before", "T:2x2", "P:Tail"]);
+    assert_eq!(s_acc.sel, crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 1 }));
+
+    // Range selection spanning from Before [0] into the table cell [2, 0, 0, 0]: anchor before
+    // the removed block stays unchanged while focus in the table cell remaps to [1, 0, 0, 0].
+    let mut s_range = Session::new(build_doc(true));
+    s_range.sel = crate::Selection {
+        anchor: Pos { story: StoryRef::Body, path: Path(vec![0]), off: 3 },
+        focus: Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 1 },
+    };
+    s_range.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(
+        s_range.sel,
+        crate::Selection {
+            anchor: Pos { story: StoryRef::Body, path: Path(vec![0]), off: 3 },
+            focus: Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 1 },
+        }
+    );
+
+    // Caret before the removed block stays completely unchanged.
+    let mut s_before = Session::new(build_doc(true));
+    s_before.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![0]), off: 4 });
+    s_before.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s_before.sel, crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![0]), off: 4 }));
+
+    // Symmetric Reject All on an empty tracked-inserted paragraph before the table.
+    let mut s_rej = Session::new(build_doc(false));
+    s_rej.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 1 });
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_rej.doc.body), ["P:Before", "T:2x2", "P:Tail"]);
+    assert_eq!(s_rej.sel, crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 1 }));
+}

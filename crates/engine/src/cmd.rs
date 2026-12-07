@@ -254,16 +254,33 @@ pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Pa
     Ok(true)
 }
 
+/// Update `pos` after the block at `path` in `story` was removed from its container. Positions
+/// before the removed block (or in other stories/containers) are left unchanged; positions in
+/// later sibling blocks shift down by one at the removed block's depth.
+fn remap_after_block_removal(pos: &mut Pos, story: StoryRef, path: &wordcraft_doc::Path) {
+    if pos.story != story {
+        return;
+    }
+    let Some((&idx, parent)) = path.0.split_last() else { return };
+    let depth = parent.len();
+    if pos.path.0.len() > depth && &pos.path.0[..depth] == parent && pos.path.0[depth] > idx {
+        pos.path.0[depth] -= 1;
+    }
+}
+
 /// Remove the paragraph at `path` when it is empty, carries no section break and another block
 /// (a paragraph or a table) follows in the same container: a following paragraph keeps its own
-/// properties, and a following table is an independent block. Returns `false`, changing nothing,
-/// otherwise (a story's or cell's last paragraph stays).
+/// properties, and a following table is an independent block. Remaps both selection endpoints
+/// through the removal so positions in later blocks (such as a following table) stay put. Returns
+/// `false`, changing nothing, otherwise (a story's or cell's last paragraph stays).
 pub fn remove_empty_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
     let empty = s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none());
     if !empty || !has_next_block(s, story, path) {
         return Ok(false);
     }
     s.doc.remove_block(story, path)?;
+    remap_after_block_removal(&mut s.sel.anchor, story, path);
+    remap_after_block_removal(&mut s.sel.focus, story, path);
     Ok(true)
 }
 
