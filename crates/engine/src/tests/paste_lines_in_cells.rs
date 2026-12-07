@@ -178,3 +178,20 @@ fn a_clipboard_item_pasted_over_a_block_selection_in_a_cell_replaces_only_that_t
         assert_eq!(g[1][0], "d21", "{id}");
     }
 }
+
+#[test]
+fn a_clipboard_item_of_lines_over_selected_cells_fills_them() {
+    for id in ["edit.pasteClipboardItem", "edit.pasteAllClipboard"] {
+        let mut s = dest(2, 2, 0, 0);
+        crate::cmd::table::extend_selection(&mut s, Pos::new(StoryRef::Body, Path(vec![0, 1, 0, 0]), 0));
+        assert!(s.cell_range().is_some());
+        let item = wordcraft_doc::edit::Fragment::new(
+            vec![Block::Para(Paragraph::with_text("a", Default::default())), Block::Para(Paragraph::with_text("b", Default::default()))],
+            Default::default(),
+            Default::default(),
+        );
+        s.clip_history.push(&item, "a\nb");
+        s.run(id, &json!({"index": 0})).unwrap();
+        assert_eq!(grid(&s), vec![vec!["a", "d12"], vec!["b", "d22"]], "{id}");
+    }
+}

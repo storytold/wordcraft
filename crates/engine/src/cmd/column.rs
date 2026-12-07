@@ -184,7 +184,9 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         "edit.copy" | "edit.cut" if cells => run(s, v),
         // Paste can lay a copied table over the selected cells. Let it inspect the selection
         // before the ordinary column replacement deletes it.
-        "edit.paste" if cells => run(s, v),
+        // The same for an item from the clipboard history (#6397).
+        "edit.paste" | "edit.pasteClipboardItem" if cells => run(s, v),
+        "edit.pasteAllClipboard" if cells && s.clip_history.len() == 1 => run(s, v),
         "edit.copy" => copy(s, &segs),
         "edit.cut" => {
             let r = copy(s, &segs)?;
