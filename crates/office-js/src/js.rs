@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
 use serde_json::{Map, Value as Json, json};
+use wasm_bindgen::convert::TryFromJsValue;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 
@@ -786,15 +787,10 @@ fn word_run(a: JsValue, b: JsValue) -> Promise {
     let rc = if a.is_function() {
         RequestContext::new()
     } else {
-        // A page's `RequestContext` is a JS object only in the wasm build; elsewhere the object overload starts fresh.
-        #[cfg(target_arch = "wasm32")]
-        {
-            Reflect::get(&a, &"context".into()).ok().and_then(|c| c.dyn_into::<RequestContext>().ok()).unwrap_or_else(RequestContext::new)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            RequestContext::new()
-        }
+        // The object's `context` is one of our exported `RequestContext` classes; the conversion
+        // wasm-bindgen generates for an exported struct hands back the Rust value sharing its
+        // `Ctx` (an exported struct doesn't implement `JsCast`). Anything else starts fresh.
+        Reflect::get(&a, &"context".into()).ok().and_then(|c| RequestContext::try_from_js_value(c).ok()).unwrap_or_default()
     };
     future_to_promise(async move {
         let batch = batch.map_err(|_| js_error(&OfficeError::invalid("Word.run needs a function")))?;

@@ -818,6 +818,28 @@ async fn a_failing_sync_rejects_with_the_code_and_changes_nothing() {
 }
 
 #[wasm_bindgen_test]
+async fn word_run_on_an_object_runs_on_and_syncs_its_context() {
+    setup();
+    let ctor: Function = word(&["RequestContext"]).dyn_into().unwrap();
+    let ctx = Reflect::construct(&ctor, &Array::new()).unwrap();
+    // Queued on the object's own context before the run: `Word.run(object, batch)` syncs that
+    // context, so the edit is sent when the run resolves (a fresh context would send nothing).
+    let object = body(&ctx);
+    call_js(&object, "insertParagraph", &[s("Queued before Word.run"), word(&["InsertLocation", "end"])]);
+    let batch = Closure::once_into_js(|ctx: JsValue| -> Promise {
+        future_to_promise(async move {
+            assert!(ctx.is_object(), "the batch gets the object's context");
+            Ok(JsValue::from(7))
+        })
+    });
+    let run = g(&global("Word"), "run").dyn_into::<Function>().unwrap();
+    let out = JsFuture::from(run.call2(&JsValue::UNDEFINED, &object, &batch).unwrap().dyn_into::<Promise>().unwrap()).await.unwrap();
+    assert_eq!(out.as_f64(), Some(7.0), "Word.run resolves with the batch's value");
+    assert_eq!(syncs().len(), 1, "Word.run sent what the object's context had queued");
+    assert_eq!(doc(|d| d.paras.last().map(|p| p.text.clone())), Some("Queued before Word.run".to_string()));
+}
+
+#[wasm_bindgen_test]
 async fn document_properties_and_the_common_api() {
     setup();
     let out = word_run(|ctx| async move {
