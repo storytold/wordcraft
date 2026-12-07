@@ -930,19 +930,32 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 // This pass's keys and press have moved the caret: follow it, not the one from before the pass.
                 let fresh = app.session.layout();
                 caret_after = fresh.caret_on(&preview_sel(app).unwrap_or(app.session.sel_ends()).focus, app.session.page_hint);
+                // A selected floating object is drawn where it is placed, which can be far from the paragraph that
+                // anchors it and holds the caret: the follow goes to the object (#9954).
+                let floating = wordcraft_engine::cmd::objects::selected(&app.session)
+                    .and_then(|(pos, _)| fresh.object(&pos, app.session.page_hint))
+                    .filter(|o| o.floating())
+                    .map(|o| wordcraft_layout::hit::Caret { page: o.page, x: o.rect.x, top: o.rect.y, height: o.rect.h, width: o.rect.w });
                 if app.canvas.scroll_to_caret
                     && !held
-                    && let Some(c) = &caret_after
+                    && let Some(c) = &floating.or(caret_after)
                 {
                     match body.pages.iter().find(|p| p.page == c.page) {
                         Some(placed) => {
                             let s = placed.scale as f32;
                             let top_left = placed.to_screen(Point::new(f64::from(c.x), f64::from(c.top)));
-                            let r = Rect::from_min_size(top_left, vec2((c.width * s).max(2.0), c.height * s)).expand2(vec2(40.0, 60.0));
-                            fix.delta = (
-                                overshoot((r.min.x, r.max.x), (body.rect.min.x, body.rect.max.x)),
-                                overshoot((r.min.y, r.max.y), (body.rect.min.y, body.rect.max.y)),
-                            );
+                            let shown = Rect::from_min_size(top_left, vec2((c.width * s).max(2.0), c.height * s));
+                            let r = shown.expand2(vec2(40.0, 60.0));
+                            // An object that shows at all stays where the user has it: one larger than the window
+                            // never fits, and moving the view to its top would take it from under the pointer.
+                            fix.delta = if floating.is_some() && shown.intersects(body.rect) {
+                                (0.0, 0.0)
+                            } else {
+                                (
+                                    overshoot((r.min.x, r.max.x), (body.rect.min.x, body.rect.max.x)),
+                                    overshoot((r.min.y, r.max.y), (body.rect.min.y, body.rect.max.y)),
+                                )
+                            };
                         }
                         None => {
                             let h = fresh.pages.get(c.page).map_or(1.0, |p| p.h.max(1.0));
