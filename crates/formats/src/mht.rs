@@ -40,7 +40,7 @@ fn part_bytes(part: &Part) -> &[u8] {
 
 // Read metadata through the start of the body, stopping at the first body content.
 fn html_base_href(html: &str) -> Option<String> {
-    let options = Options { drop: &["script", "style", "title", "noscript"], raw_text: &["textarea"], ..Options::default() };
+    let options = Options { drop: &["script", "style", "title", "noscript"], raw_text: &["textarea", "xmp"], ..Options::default() };
     let mut templates = 0;
     for token in Lexer::with(html.trim_start_matches('\u{feff}'), options) {
         match token {
@@ -63,11 +63,12 @@ fn html_base_href(html: &str) -> Option<String> {
 
 fn html_base_location(html: &str, mime_location: &str) -> Option<String> {
     let href = html_base_href(html)?;
-    let href = href.trim();
+    // HTML URL preprocessing removes internal ASCII tabs and line endings.
+    let href = href.trim().replace(['\t', '\n', '\r'], "");
     if href.is_empty() {
         return None;
     }
-    let resolved = craft_mime::resolve_location(mime_location, href);
+    let resolved = craft_mime::resolve_location(mime_location, &href);
     let scheme = resolved.split_once(':').map_or("", |(scheme, _)| scheme);
     // HTML keeps the fallback when its first base resolves to either of these schemes.
     (!scheme.eq_ignore_ascii_case("javascript") && !scheme.eq_ignore_ascii_case("data")).then_some(resolved)
