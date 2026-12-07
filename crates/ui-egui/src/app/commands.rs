@@ -1261,6 +1261,8 @@ fn input_dialog_insert(id: &str, params: &Value) -> Option<&'static str> {
         "insert.chart" if !has_value(params, "type") && !has_value(params, "data") => Some("insertChart"),
         "chart.type" if !has_value(params, "type") => Some("changeChartType"),
         "chart.editData" if !["data", "categories", "series"].into_iter().any(|key| has_value(params, key)) => Some("chartData"),
+        "chart.axis" if no_settings(params) => Some("formatAxis"),
+        "chart.series" if no_settings(params) => Some("formatSeries"),
         "insert.bookmark" | "insert.deleteBookmark" if !has_value(params, "name") => Some("bookmark"),
         "format.enclose" if params.get("shape").is_none() => Some("enclose"),
         "insert.crossReference" if !has_value(params, "target") => Some("crossReference"),

@@ -4689,6 +4689,17 @@ fn chart_series_dialog_distinguishes_untouched_and_cleared_number_format() {
     assert!(ChartSeriesForm::new(&a).unwrap().fmt.is_empty());
 }
 
+/// Format Axis and Format Series from Search Commands or a key (no params) open their dialogs
+/// instead of running with nothing to set; with settings they still apply directly (#2705).
+#[test]
+fn chart_axis_and_series_without_params_open_their_dialog() {
+    let mut a = app();
+    a.run("insert.chart", json!({"type": "line"})).unwrap();
+    assert_eq!(a.run("chart.axis", json!({})).unwrap(), json!({"pending": "formatAxis"}));
+    assert_eq!(a.run("chart.series", json!({})).unwrap(), json!({"pending": "formatSeries"}));
+    assert_ne!(a.run("chart.axis", json!({"min": 1})).unwrap(), json!({"pending": "formatAxis"}));
+}
+
 /// Format Axis / Format Series dialogs (gap 13): clearing a field or leaving a box alone does
 /// what it says. An emptied minimum goes back to Auto, an untouched dialog keeps a series
 /// following the chart-wide data labels, and No fill / Smooth lines can be turned off again.

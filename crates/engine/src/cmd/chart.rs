@@ -133,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"on"?: bool} (no value: switch the data labels on or off)"#)
         .when(has_chart),
-        CommandSpec::new("chart.axis", "Axis", "Chart Design › Chart Layouts › Add Chart Element", |s, v| {
+        CommandSpec::new("chart.axis", "Format Axis", "Chart Design › Current Selection › Format Axis", |s, v| {
             let side = side(v)?;
             let axis = axis_of(v)?;
             edit(s, move |c| {
@@ -169,7 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .when(|s| {
             has_chart(s).or_else(|| selected_chart(s).filter(|c| c.kind.is_round()).map(|_| "pie and doughnut charts have no axes"))
         }),
-        CommandSpec::new("chart.series", "Format Series", "Chart Design › Format Selection", |s, v| {
+        CommandSpec::new("chart.series", "Format Series", "Chart Design › Current Selection › Format Series", |s, v| {
             let i = p::u64(v, "index").unwrap_or(0) as usize;
             let mut set = ChartSeries::default();
             let mut fill_auto = false;
