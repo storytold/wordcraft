@@ -72,3 +72,21 @@ fn a_drop_outside_a_table_is_refused_and_changes_nothing() {
     assert!(s.run("table.moveCells", &json!({"to": Pos::new(StoryRef::Body, Path(vec![1]), 0)})).is_err());
     assert_eq!(grid(&s), before);
 }
+
+#[test]
+fn a_drop_in_a_table_nested_in_a_selected_cell_is_refused_and_changes_nothing() {
+    let mut s = selected(0, 0, 1);
+    // A one-cell table nested in cell (0, 1), and the two cells of row 0 selected.
+    let mut outer = s.doc.body[0].as_table().unwrap().clone();
+    outer.rows[0].cells[1].blocks.push(Arc::new(Block::Table(Table::new(1, 1, 50.0))));
+    outer.rows[0].cells[1].blocks.push(para_block(Paragraph::new()));
+    s.doc.body[0] = Arc::new(Block::Table(outer));
+    s.sel = Selection::caret(cell(0, 0));
+    crate::cmd::table::extend_selection(&mut s, cell(0, 1));
+    assert!(s.cell_range().is_some());
+    let before = grid(&s);
+    let inner = Pos::new(StoryRef::Body, Path(vec![0, 0, 1, 1, 0, 0, 0]), 0);
+    let res = s.run("table.moveCells", &json!({"to": inner}));
+    assert!(res.is_err(), "{res:?}");
+    assert_eq!(grid(&s), before);
+}

@@ -24,6 +24,16 @@ fn move_cells(s: &mut Session, v: &Value) -> CmdResult {
     if tp == r.table && (row, cell) == (r.rows.0, r.cols.0) {
         return sel_result(s);
     }
+    // A drop in a table nested inside a selected cell: moving would empty the cell holding the
+    // drop target, so the cells could land somewhere the user did not choose.
+    let n = r.table.0.len();
+    if tp != r.table
+        && to.path.0.starts_with(&r.table.0)
+        && let Some(inner) = to.path.0.get(n..n + 2)
+        && s.doc.table(r.story, &r.table).is_some_and(|t| r.cells(t).contains(&(inner[0] as usize, inner[1] as usize)))
+    {
+        return Err(CmdError::Disabled("cells can't be dropped into a table inside themselves".into()));
+    }
     let frag = s.doc.copy_table_cells(r.story, &r.table, r.rows, r.cols).ok_or_else(|| CmdError::Disabled("these cells can't be moved".into()))?;
     s.forget_carried();
     s.pending_move = None;
