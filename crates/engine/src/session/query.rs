@@ -1,7 +1,50 @@
 use super::doc_state::{CellRange, EDIT_MARKS, Selection};
 use super::{CharProps, Document, PartKind, Path, Pos, Session, StoryRef, ViewMode, untitled_name};
 
+use std::sync::{Arc, Mutex, PoisonError};
+
+#[derive(Default)]
+pub(super) struct TextBoxAnchorReads {
+    last: Option<((u64, u64, u32), Pos)>,
+}
+
+struct TextBoxAnchorScope {
+    reads: Arc<Mutex<Option<TextBoxAnchorReads>>>,
+    previous: Option<TextBoxAnchorReads>,
+}
+
+impl Drop for TextBoxAnchorScope {
+    fn drop(&mut self) {
+        *self.reads.lock().unwrap_or_else(PoisonError::into_inner) = self.previous.take();
+    }
+}
+
 impl Session {
+    /// Share successful anchor reads during one UI pass. The document and revision still gate
+    /// reuse because a control can run a command before the rest of the ribbon is drawn.
+    pub fn reuse_text_box_anchors(&self) -> impl Drop + use<> {
+        let reads = Arc::clone(&self.text_box_anchor_reads);
+        let previous = reads.lock().unwrap_or_else(PoisonError::into_inner).replace(TextBoxAnchorReads::default());
+        TextBoxAnchorScope { reads, previous }
+    }
+
+    pub(crate) fn text_box_anchor(&self, part: u32) -> Option<Pos> {
+        let key = (self.document_id(), self.rev(), part);
+        let mut reads = self.text_box_anchor_reads.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(cache) = reads.as_mut() else {
+            drop(reads);
+            return self.doc.text_box_anchor(part);
+        };
+        if let Some((cached, pos)) = &cache.last
+            && *cached == key
+        {
+            return Some(pos.clone());
+        }
+        let pos = self.doc.text_box_anchor(part)?;
+        cache.last = Some((key, pos.clone()));
+        Some(pos)
+    }
+
     /// Remember the caret as the place of an edit, for Go Back. Edits in the same paragraph as
     /// the last one (typing on) update that place rather than adding one.
     pub(super) fn note_edit(&mut self) {

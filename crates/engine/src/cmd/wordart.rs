@@ -227,7 +227,7 @@ fn warp_target(s: &Session) -> Option<Pos> {
         return Some(pos);
     }
     let StoryRef::Part(id) = s.sel.focus.story else { return None };
-    let at = s.doc.text_box_anchor(id)?;
+    let at = s.text_box_anchor(id)?;
     Some(Pos { off: at.off.checked_sub(OBJ.len_utf8())?, ..at })
 }
 
