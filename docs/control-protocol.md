@@ -1,6 +1,6 @@
 # Control protocol
 
-> **Last updated:** 2026-12-06 · The agent link serves without the suite's `AI-MCP` flag while File › Options › Agents › Let AI agents use this window is on; agents are set up with `wordcraft-cli mcp` ([MCP server](mcp.md)). Earlier: the window's agent link (#8415); `--connect` is deprecated. Earlier: The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` was refused (#7124). Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
+> **Last updated:** 2026-12-07 · `wordcraft-cli mcp` reaches the agent link with the agent folders as both roots. Earlier: the agent link serves without the suite's `AI-MCP` flag while File › Options › Agents › Let AI agents use this window is on; agents are set up with `wordcraft-cli mcp` ([MCP server](mcp.md)). Earlier: the window's agent link (#8415); `--connect` is deprecated. Earlier: The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` was refused (#7124). Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
 
 Start the app with a control port: `wordcraft --control 7981` (or `WORDCRAFT_CONTROL_PORT=7981`).
 A missing or invalid port after `--control` (not 1–65535) prints an error and exits with status 2.
@@ -64,8 +64,8 @@ While File › Options › Agents › *Let AI agents use this window* is on (sav
 `integrations.connectAgents`, off by default), the window serves this channel for agents without
 `--control`, and stops when it goes off, with no restart. With the suite's `AI-MCP` flag, ArtCraft
 Launcher › Settings › AI agents › *Let AI agents use Craft apps* decides instead. Agents reach it
-through plain `wordcraft-cli mcp` ([MCP server](mcp.md#in-the-open-window)); nothing else needs
-setting up. File › Options › Agents shows where it stands; its Control Port is 0 (any free port)
+through `wordcraft-cli mcp` given the agent folders as both roots ([MCP server](mcp.md#in-the-open-window));
+nothing else needs setting up. File › Options › Agents shows where it stands; its Control Port is 0 (any free port)
 unless set there. Allow Agent Control off refuses it, as it refuses `--control`. A settings file
 without `connectAgents` reads as off, whatever its Control Port: only the person turns it on.
 Only the person changes these settings: no command writes them, and on the Agents page a click or

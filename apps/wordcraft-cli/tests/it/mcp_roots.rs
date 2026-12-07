@@ -167,32 +167,60 @@ fn with_the_flag_the_launcher_switch_lets_plain_mcp_start() {
     assert!(call.to_string().contains("isn't running"), "the closed-app choice answers: {call}");
 }
 
-/// Without the suite's AI-MCP flag, File › Options › Agents › Let AI agents use this window
-/// (`connectAgents`) lets plain `mcp` start without roots and go to the window, as the launcher's
-/// switch does with the flag (here the app is closed, so the closed-app choice answers).
+/// Without the suite's AI-MCP flag, plain `mcp` needs both roots also while File › Options › Agents
+/// › Let AI agents use this window (`connectAgents`) is on (shared rule 18), and goes to the window
+/// only when the roots are its agent folders (RFC-0015 §6; here the app is closed, so the closed-app
+/// choice answers); other roots keep their headless session.
 #[test]
-fn without_the_flag_the_persons_consent_lets_plain_mcp_start() {
+fn without_the_flag_plain_mcp_reaches_the_window_only_with_its_agent_folders_as_roots() {
     let folders = Folders::new("consent");
     let settings = folders.0.join("settings");
-    std::fs::create_dir_all(&settings).unwrap();
+    let agent = folders.0.join("agent");
+    let elsewhere = folders.0.join("elsewhere");
+    for dir in [&settings, &agent, &elsewhere] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
     let env = [("CRAFT_FLAGS", std::ffi::OsString::from("-AI-MCP")), ("WORDCRAFT_PROFILE_DIR", settings.clone().into_os_string())];
     let ping: Value = serde_json::from_str(PING).unwrap();
-    std::fs::write(settings.join("config.toml"), "schema_version = 1\n[integrations]\nwhenAppClosed = \"error\"\n").unwrap();
-    let off = mcp_with(&[], std::slice::from_ref(&ping), &env);
-    let stderr = String::from_utf8_lossy(&off.stderr);
-    assert!(!off.status.success() && off.stdout.is_empty(), "started without consent: {stderr}");
-    assert!(stderr.contains("File › Options › Agents") && stderr.contains("--automation-read-root"), "{stderr}");
+    let saved = |connect: bool| {
+        let config = format!(
+            "schema_version = 1
+[integrations]
+connectAgents = {connect}
+whenAppClosed = \"error\"
+readRoot = '{0}'
+writeRoot = '{0}'
+",
+            agent.display()
+        );
+        std::fs::write(settings.join("config.toml"), config).unwrap();
+    };
+    let roots = |dir: &std::path::Path| ["--automation-read-root".to_string(), s(dir), "--automation-write-root".to_string(), s(dir)];
+    let replies = |out: &std::process::Output| -> Vec<Value> {
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+    for connect in [false, true] {
+        saved(connect);
+        let rootless = mcp_with(&[], std::slice::from_ref(&ping), &env);
+        let stderr = String::from_utf8_lossy(&rootless.stderr);
+        assert!(!rootless.status.success() && rootless.stdout.is_empty(), "started without roots (consent {connect}): {stderr}");
+        assert!(stderr.contains("File › Options › Agents") && stderr.contains("--automation-read-root"), "{stderr}");
+    }
 
-    std::fs::write(settings.join("config.toml"), "schema_version = 1\n[integrations]\nconnectAgents = true\nwhenAppClosed = \"error\"\n").unwrap();
-    let on = mcp_with(&[], &[ping, tool(2, "list_documents", json!({}))], &env);
-    let stderr = String::from_utf8_lossy(&on.stderr);
-    assert!(on.status.success(), "stderr: {stderr}");
-    let replies: Vec<Value> =
-        String::from_utf8_lossy(&on.stdout).lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert!(replies.iter().any(|r| r["id"] == 1 && r.get("error").is_none()), "{replies:?}");
-    let call = replies.iter().find(|r| r["id"] == 2).expect("the tool call is answered");
-    assert_eq!(call["result"]["isError"], true, "{call}");
-    assert!(call.to_string().contains("isn't running"), "the closed-app choice answers: {call}");
+    let window = mcp_with(&roots(&agent), &[ping.clone(), tool(2, "list_documents", json!({}))], &env);
+    let stderr = String::from_utf8_lossy(&window.stderr);
+    assert!(window.status.success(), "stderr: {stderr}");
+    let answers = replies(&window);
+    assert!(answers.iter().any(|r| r["id"] == 1 && r.get("error").is_none()), "{answers:?}");
+    let call = answers.iter().find(|r| r["id"] == 2).expect("the tool call is answered");
+    assert!(call.to_string().contains("isn't running"), "its agent folders: the closed-app choice answers: {call}");
+
+    let other = mcp_with(&roots(&elsewhere), &[ping, tool(2, "list_documents", json!({}))], &env);
+    let stderr = String::from_utf8_lossy(&other.stderr);
+    assert!(other.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("aren't the open window's agent folders"), "{stderr}");
+    let call = replies(&other).into_iter().find(|r| r["id"] == 2).expect("the tool call is answered");
+    assert!(!call.to_string().contains("isn't running"), "other roots: headless, not the app: {call}");
 }
 
 /// `tools/call` request `id` for `name` with `arguments`.

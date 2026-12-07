@@ -1,4 +1,4 @@
-//! Plain `wordcraft-cli mcp`: each tool call goes to the open WordCraft window while the person
+//! `wordcraft-cli mcp` without `--headless`: each tool call goes to the open WordCraft window while the person
 //! lets agents use it (File › Options › Agents › Let AI agents use this window; with the suite's
 //! `AI-MCP` flag, the ArtCraft Launcher's switch), found through the connection file its
 //! agent link publishes, and otherwise to a session without a window. The file is read again
@@ -29,6 +29,7 @@ use crate::Headless;
 use crate::backend::{Backend, Remote};
 
 pub use craft::automation::agents::WhenAppClosed;
+pub use craft::control::agents::AgentFolders;
 
 /// The id the ArtCraft Launcher's app list names WordCraft by (its catalog id).
 pub const LAUNCHER_APP_ID: &str = "wordcraft";
@@ -96,6 +97,17 @@ pub fn how_to_let_agents_in() -> &'static str {
     } else {
         "turn on File › Options › Agents › Let AI agents use this window in WordCraft"
     }
+}
+
+/// Whether `folders` (the window's agent folders) are `read` and `write`, compared as resolved paths:
+/// only then does the window enforce the same roots as a CLI given them (RFC-0015 §6). A folder
+/// that is missing or can't be resolved matches nothing.
+pub fn same_folders(folders: &AgentFolders, read: Option<&Path>, write: Option<&Path>) -> bool {
+    let same = |a: Option<&Path>, b: Option<&Path>| match (a.map(std::fs::canonicalize), b.map(std::fs::canonicalize)) {
+        (Some(Ok(a)), Some(Ok(b))) => a == b,
+        _ => false,
+    };
+    same(folders.read.as_deref(), read) && same(folders.write.as_deref(), write)
 }
 
 /// What `mcp` needs to find the window, and to work without one.
@@ -197,7 +209,21 @@ impl Live {
 impl Backend for Live {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match self.shared.resolve()? {
-            Route::Window(window) => window.lock().unwrap_or_else(PoisonError::into_inner).call(method, params),
+            Route::Window(window) => {
+                // Given roots, the window takes the call only while its agent folders are those roots
+                // (RFC-0015 §6): the person may have chosen other folders since `mcp` started.
+                if let (Some(read), Some(write)) = (&self.read_root, &self.write_root) {
+                    let folders = read_agent_settings(&self.config_dir).folders_with(self.default_folder.as_deref());
+                    if !same_folders(&folders, Some(read), Some(write)) {
+                        return Err(format!(
+                            "{APP_NAME}'s agent folders are no longer the roots this server was started with ({}, {}): restart it with the folders in File › Options › Agents as the roots",
+                            read.display(),
+                            write.display()
+                        ));
+                    }
+                }
+                window.lock().unwrap_or_else(PoisonError::into_inner).call(method, params)
+            }
             Route::Headless(session) => session.lock().unwrap_or_else(PoisonError::into_inner).call(method, params),
         }
     }

@@ -143,6 +143,29 @@ fn without_the_flag_the_saved_consent_lets_calls_reach_the_window() {
     assert!(live.has_ui());
 }
 
+/// Given roots, the window takes a call only while its agent folders are those roots (RFC-0015 §6):
+/// other roots are refused, never served in the window's own folders.
+#[test]
+fn the_window_takes_calls_only_from_roots_that_are_its_agent_folders() {
+    let dir = Folder::new("same-roots");
+    let elsewhere = dir.sub("elsewhere");
+    let mut cfg = config(&dir, |_| true);
+    let agent_folder = cfg.default_folder.clone().unwrap();
+    std::fs::create_dir_all(&agent_folder).unwrap();
+    let settings = cfg.config_dir.clone();
+    cfg.read_root = Some(elsewhere.clone());
+    cfg.write_root = Some(elsewhere);
+    let mut other = Live::new(cfg);
+    let mut cfg = config(&dir, |_| true);
+    cfg.read_root = Some(agent_folder.clone());
+    cfg.write_root = Some(agent_folder);
+    let mut same = Live::new(cfg);
+    let _frames = serve_window(&settings);
+    let refused = other.call("document.inspect", json!({})).unwrap_err();
+    assert!(refused.contains("agent folders"), "other roots: {refused}");
+    assert_eq!(same.call("document.inspect", json!({})).unwrap()["window"], "document.inspect", "its agent folders: the window answers");
+}
+
 /// Without the launcher's switch (the app then publishes no window) a call runs headless in the
 /// folders given to the command; with no folders at all it is refused rather than run unconfined.
 #[test]

@@ -211,7 +211,7 @@ pub(crate) fn page(app: &mut WordApp, ui: &mut egui::Ui) -> bool {
 fn consent_rows(on: &mut bool, ui: &mut egui::Ui, status: &AgentLinkStatus) {
     let saved = *on;
     Checkbox::new(Bind::bound(on)).label(Label::from(tl!("Let AI agents use this window"))).show(ui);
-    Text::new(tl!("AI apps on this computer connect through `wordcraft-cli mcp` and open and save files only in WordCraft's agent folders (Documents/ArtCraft/Agents/WordCraft, unless WordCraft's settings file names others)."))
+    Text::new(tl!("AI apps on this computer connect through `wordcraft-cli mcp` given WordCraft's agent folders as its roots (Documents/ArtCraft/Agents/WordCraft, unless WordCraft's settings file names others), and open and save files only there."))
         .shade(Shade::Muted)
         .show(ui);
     if !saved {
