@@ -2951,6 +2951,101 @@ fn clicking_inside_a_text_box_opens_shape_format_and_keeps_typing_in_the_box() {
 }
 
 #[test]
+fn shape_wrap_menu_marks_the_floating_text_box_at_the_caret() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use wordcraft_doc::para::{Wrap, WrapText};
+
+    let mut source = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Ordinary body text"));
+    source.run("caret.docEnd", &json!({})).unwrap();
+    source.run("insert.textBox", &json!({"text": "Inside the box", "width": 170, "height": 75})).unwrap();
+    source.run("arrange.position", &json!({"x": 185.0, "y": 45.0})).unwrap();
+    source.run("arrange.wrapText", &json!({"side": "left"})).unwrap();
+    let bytes = wordcraft_engine::io::save_bytes("floating.docx", &source.doc).unwrap();
+    let doc = wordcraft_engine::io::open_bytes("floating.docx", &bytes).unwrap();
+    let body = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let (offset, story) = body
+        .objects_with_offsets()
+        .find_map(|(offset, object)| match object {
+            wordcraft_doc::InlineObject::Shape { story: Some(story), .. } => Some((offset, StoryRef::Part(*story))),
+            _ => None,
+        })
+        .expect("the imported floating text box");
+    let body_text = body.text.clone();
+    let anchor = Pos::body(0, offset);
+    let box_wrap = |h: &H| {
+        let object = h.state().session.doc.para_at(&anchor).unwrap().object_at(anchor.off).unwrap();
+        let (_, _, float) = object.frame().unwrap();
+        (float.wrap, float.wrap_text)
+    };
+
+    let app = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    steps(&mut h, 6);
+    assert_eq!(box_wrap(&h), (Wrap::Square, WrapText::Left));
+    let layout = h.state_mut().session.layout();
+    let caret = layout.caret(&Pos::new(story, wordcraft_doc::Path::top(0), 3)).expect("caret in the imported text box");
+    let rect = layout.find_object(caret.page, |o| o.text_box.is_some()).expect("laid-out text box").rect;
+    let inside = page_to_screen(h.state_mut(), caret.page, caret.x, caret.top + caret.height / 2.0).unwrap();
+    let border = page_to_screen(h.state_mut(), caret.page, rect.x + rect.w / 2.0, rect.y).unwrap();
+
+    let click = |h: &mut H, at| {
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.app_frame();
+        }
+        steps(h, 3);
+    };
+    let open_wrap = |h: &mut H| {
+        h.query_by_role_and_label(Role::Button, "Wrap\nText").unwrap_or_else(|| h.get_by_role_and_label(Role::Button, "Wrap Text")).click();
+        steps(h, 3);
+    };
+    let marked = |h: &H, name: &str| h.get_by_role_and_label(Role::MenuItemRadio, name).accesskit_node().toggled() == Some(Toggled::True);
+
+    click(&mut h, border);
+    assert_eq!(wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap().0, anchor);
+    h.get_by_role_and_label(Role::Tab, "Shape Format").click();
+    steps(&mut h, 3);
+    open_wrap(&mut h);
+    assert!(marked(&h, "Square"), "the ordinary object selection reports its wrap");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+
+    click(&mut h, inside);
+    assert_eq!(h.state().session.sel.focus.story, story);
+    assert!(h.state().session.sel.is_collapsed());
+    assert!(wordcraft_engine::cmd::objects::selected(&h.state().session).is_none());
+    open_wrap(&mut h);
+    assert!(marked(&h, "Square"), "the caret inside the box reports the box's wrap");
+    assert!(!marked(&h, "In Line with Text"));
+    h.get_by_role_and_label(Role::MenuItem, "Wrap Text Sides").hover();
+    steps(&mut h, 3);
+    assert!(marked(&h, "Left Only"));
+    assert!(!marked(&h, "Both Sides"));
+
+    h.get_by_role_and_label(Role::MenuItemRadio, "In Line with Text").click();
+    steps(&mut h, 3);
+    assert_eq!(box_wrap(&h).0, Wrap::Inline, "the ribbon command changes the same text box");
+    open_wrap(&mut h);
+    assert!(marked(&h, "In Line with Text"));
+    assert!(!marked(&h, "Square"));
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(box_wrap(&h), (Wrap::Square, WrapText::Left));
+    assert_eq!(h.state().session.doc.plain_text(story), "Inside the box");
+    assert_eq!(h.state().session.doc.para_at(&anchor).unwrap().text, body_text);
+}
+
+#[test]
 fn entering_a_text_box_beside_an_inline_picture_keeps_review_open() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
