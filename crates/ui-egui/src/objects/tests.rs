@@ -1015,6 +1015,16 @@ fn a_shape_dragged_onto_the_next_page_is_dropped_there() {
 
 /// A settled canvas for the rotation regressions, without taking focus on the desktop.
 fn rotation_window(app: WordApp) -> crate::table_resize::tests::H {
+    rotation_window_with_jobs(app).0
+}
+
+/// [`rotation_window`] with the queue of the host's jobs. The page pictures render on those jobs only when the test runs
+/// the queue (`ManualJobs`), on the test thread, so when a picture uploads never depends on the runner's load. Setup
+/// runs the queue after each frame and takes a last frame to upload what it rendered.
+fn rotation_window_with_jobs(app: WordApp) -> (crate::table_resize::tests::H, std::sync::Arc<craft::host::ManualJobs>) {
+    let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+    let host = craft::host::Host::builder(crate::APP).i18n(crate::i18n::catalogs()).lang(craft::i18n::Lang::EN).jobs(jobs.clone()).build();
+    let app = app.with_host(std::sync::Arc::new(host));
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(0.25).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
@@ -1023,8 +1033,12 @@ fn rotation_window(app: WordApp) -> crate::table_resize::tests::H {
         },
         app,
     );
-    crate::table_resize::tests::steps(&mut h, 6);
-    h
+    for _ in 0..6 {
+        crate::table_resize::tests::steps(&mut h, 1);
+        jobs.run_all();
+    }
+    crate::table_resize::tests::steps(&mut h, 1);
+    (h, jobs)
 }
 
 /// A dragged object's snap lines include the page margins and a neighbouring object's edges:
@@ -1465,7 +1479,7 @@ fn rotation_drag_keeps_text_boxes_outline_only_until_their_text_can_rotate() {
     let bx = app.session.layout().find_object(0, |o| o.text_box.is_some()).unwrap();
     app.run("select.range", json!({"anchor": bx.pos(), "focus": Pos { off: bx.off + OBJ.len_utf8(), ..bx.pos() }})).unwrap();
     app.run("arrange.bounds", json!({"page": 0, "x": 150, "y": 180, "width": 200, "height": 100})).unwrap();
-    let mut h = rotation_window(app);
+    let (mut h, jobs) = rotation_window_with_jobs(app);
     let original = serde_json::to_value(&h.state().session.doc).unwrap();
     let depth = h.state().session.undo_depth();
     let bx = h.state_mut().session.layout().find_object(0, |o| o.text_box.is_some()).unwrap();
@@ -1474,8 +1488,11 @@ fn rotation_drag_keeps_text_boxes_outline_only_until_their_text_can_rotate() {
     let top = crate::canvas::page_to_screen(h.state_mut(), 0, cx, bx.rect.y).unwrap();
     let radius = center.distance(top) + 22.0;
     let (start, end) = (center - egui::vec2(0.0, radius), center + egui::vec2(radius, 0.0));
-    // The frame's textured meshes at rest: a preview texture would add one.
+    // The frame's textured meshes at rest: a preview texture would add one. The pictures of the pages render on the
+    // host's jobs, so run the queue and take a frame to upload them before sampling (#9821).
     let meshes = |h: &crate::table_resize::tests::H| h.output().shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
+    jobs.run_all();
+    steps(&mut h, 1);
     let at_rest = meshes(&h);
     h.event(egui::Event::PointerMoved(start));
     button(&h, start, true);

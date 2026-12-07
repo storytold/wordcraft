@@ -959,6 +959,25 @@ fn normalize_runs_reconciles_objects_with_markers() {
     // Deleting the first marker keeps B on the second.
     p.delete(1, 4).unwrap();
     assert_eq!(p.objects, vec![fs("B")]);
+
+    let mut d = build();
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.objects.push(fs("Surplus"));
+    p.runs[0].len = 1;
+    d.footnote_separators.continuation_notice = Some(d.body.clone());
+    d.endnote_separators.separator = Some(d.body.clone());
+    d.glossary.push(BuildingBlock { name: "Quick Parts example".into(), blocks: d.body.clone(), ..Default::default() });
+    d.normalize_runs();
+    for (name, blocks) in [
+        ("footnote continuation notice", d.footnote_separators.continuation_notice.as_ref().unwrap()),
+        ("endnote separator", d.endnote_separators.separator.as_ref().unwrap()),
+        ("Quick Parts entry", &d.glossary[0].blocks),
+    ] {
+        edit::each_para(&blocks[0], 0, &mut |p| {
+            assert_eq!(p.objects, vec![fs("A"), fs("B")], "{name} drops the surplus object");
+            assert_eq!(p.runs.iter().map(|r| r.len).sum::<usize>(), p.text.len(), "{name} repairs its runs");
+        });
+    }
     // The cost is linear: the markers and runs `reconcile_objects` walks (`crate::work`), not a
     // timing. 8x the unmatched markers cost about 8x the steps, far more if each removal rescans.
     let reconcile = |extra: usize| {

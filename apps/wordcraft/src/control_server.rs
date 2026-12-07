@@ -4,7 +4,8 @@
 //! A connection authenticates once with the token (`docs/control-protocol.md`, Token). When no
 //! token or token file is supplied, the app generates a token and writes it to
 //! `<settings>/control-key.<instance>` (mode 0600) after the port is bound, and removes the file
-//! when the window closes.
+//! when the window closes. The server itself goes to the agent link for the run
+//! (`AgentLink::from_launch`), so File › Options › Agents says the launch options manage it.
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -25,17 +26,37 @@ pub struct Control {
 }
 
 impl Control {
+    /// The server, for the agent link to keep for the whole run (`AgentLink::from_launch`), and the
+    /// token file this run wrote, which the app removes when the window closes.
+    pub fn split(self) -> (Listening, TokenFile) {
+        (self.listening, TokenFile(self.created))
+    }
+
     /// Stop accepting connections and remove the token file this run wrote, if any.
+    #[cfg(test)]
     pub fn shut_down(self) {
-        let Self { listening, created } = self;
+        let (listening, file) = self.split();
         drop(listening);
-        remove(created.as_deref());
+        file.remove();
+    }
+}
+
+/// The default token file a run wrote, if any; a token file the user supplied is never removed.
+pub struct TokenFile(Option<PathBuf>);
+
+impl TokenFile {
+    /// Removes the file this run wrote.
+    pub fn remove(self) {
+        remove(self.0.as_deref());
     }
 }
 
 fn remove(path: Option<&Path>) {
-    if let Some(path) = path {
-        let _ = std::fs::remove_file(path);
+    if let Some(path) = path
+        && let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("couldn't remove {}: {e}", path.display());
     }
 }
 
@@ -62,7 +83,7 @@ impl StartError {
 /// `port` in `settings`; a file left by a run that did not exit cleanly is replaced. Without a
 /// settings folder a fresh token is generated and reported by the log.
 pub fn start(options: &ControlOptions, port: u16, host: WindowHost, settings: Option<&Path>) -> Option<(Receiver<ControlRequest>, Control)> {
-    match start_with(options, port, host, settings, ControlOptions::server_token) {
+    match start_with(options, port, host, settings, ControlOptions::server_token, serve) {
         Ok(started) => Some(started),
         Err(err) => {
             log::error!("{}", err.message());
@@ -77,6 +98,7 @@ fn start_with(
     host: WindowHost,
     settings: Option<&Path>,
     token_for: impl FnOnce(&ControlOptions) -> Result<String, AutomationError>,
+    serve: impl FnOnce(TcpListener, String, WindowHost) -> std::io::Result<(Receiver<ControlRequest>, Listening)>,
 ) -> Result<(Receiver<ControlRequest>, Control), StartError> {
     let listener =
         TcpListener::bind(("127.0.0.1", port)).map_err(|e| StartError::Other(format!("control server failed to bind 127.0.0.1:{port}: {e}")))?;
@@ -122,16 +144,17 @@ mod tests {
     /// a busy CI runner (#8556). Non-timeout failures stop on the first attempt.
     const TOKEN_TIMEOUT_ATTEMPTS: usize = 3;
 
-    fn try_start_retrying_token_timeout(
+    fn try_start_retrying_token_timeout_with(
         options: &ControlOptions,
         port: u16,
         host: WindowHost,
         settings: Option<&Path>,
         mut token_for: impl FnMut(&ControlOptions) -> Result<String, AutomationError>,
+        mut serve: impl FnMut(TcpListener, String, WindowHost) -> std::io::Result<(Receiver<ControlRequest>, Listening)>,
     ) -> Result<(Receiver<ControlRequest>, Control), (usize, StartError)> {
         let mut attempt = 1;
         loop {
-            match start_with(options, port, host.clone(), settings, &mut token_for) {
+            match start_with(options, port, host.clone(), settings, &mut token_for, &mut serve) {
                 Ok(started) => return Ok(started),
                 Err(StartError::TokenTimeout(msg)) if attempt < TOKEN_TIMEOUT_ATTEMPTS => {
                     log::warn!("retrying control server start after Windows token-file timeout ({attempt}/{TOKEN_TIMEOUT_ATTEMPTS}): {msg}");
@@ -140,6 +163,16 @@ mod tests {
                 Err(err) => return Err((attempt, err)),
             }
         }
+    }
+
+    fn try_start_retrying_token_timeout(
+        options: &ControlOptions,
+        port: u16,
+        host: WindowHost,
+        settings: Option<&Path>,
+        token_for: impl FnMut(&ControlOptions) -> Result<String, AutomationError>,
+    ) -> Result<(Receiver<ControlRequest>, Control), (usize, StartError)> {
+        try_start_retrying_token_timeout_with(options, port, host, settings, token_for, serve)
     }
 
     fn start_retrying_token_timeout(
@@ -399,5 +432,53 @@ mod tests {
         }
         assert!(rx.try_recv().is_err(), "refused auth attempts must not reach the UI");
         control.shut_down();
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_stale_key_file_is_replaced() {
+        let dir = TempDir::new("wordcraft-control-stale");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let p = wordcraft_control_key::key_path(&dir.0, 0);
+        std::fs::write(&p, "old").unwrap();
+
+        let options = ControlOptions::default();
+        let (_rx, control) = start_retrying_token_timeout(&options, 0, host(), Some(&dir.0), ControlOptions::server_token);
+        let token = std::fs::read_to_string(&p).unwrap();
+        assert_ne!(token.trim(), "old");
+        assert!(ControlClient::connect(control.listening.addr, token.trim()).is_ok());
+        control.shut_down();
+    }
+
+    #[test]
+    fn an_accept_thread_spawn_failure_aborts_start_and_removes_the_key() {
+        let dir = TempDir::new("wordcraft-control-spawn-fail");
+        let path = wordcraft_control_key::key_path(&dir.0, 0);
+        let options = ControlOptions::default();
+        let result =
+            try_start_retrying_token_timeout_with(&options, 0, host(), Some(&dir.0), ControlOptions::server_token, |_listener, _token, _host| {
+                assert!(path.exists(), "startup wrote the token file before spawning");
+                Err(std::io::Error::other("injected accept thread spawn failure"))
+            });
+        assert!(
+            matches!(result, Err((_, StartError::Other(ref msg))) if msg.contains("cannot start the accept thread")),
+            "a server without its accept thread must not report success"
+        );
+        assert!(!path.exists(), "failed startup must remove its published key");
     }
 }
