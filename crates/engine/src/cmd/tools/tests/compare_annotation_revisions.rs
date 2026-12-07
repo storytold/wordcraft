@@ -3085,3 +3085,105 @@ fn compare_ruby_bookmark_boundary_whitespace_resolves_at_both_granularities() {
         assert_eq!(plain_text_after_review_cmd(&doc_edit, "review.rejectAll"), "A  old", "{level}: Reject mismatch");
     }
 }
+
+/// #8137: in word mode with `whiteSpace: false`, redundant trailing spaces attached to an edited
+/// word immediately before a matched Ruby whose base already supplies leading whitespace must not
+/// be tracked as part of the deletion or insertion (matching character mode), while controls where
+/// the Ruby base has no leading space or `whiteSpace: true` is set still track the spaces.
+#[test]
+fn compare_ruby_edited_word_leading_boundary_spaces_not_tracked_in_word_mode() {
+    let tracked_runs = |doc: &Document| -> Vec<(String, bool, bool)> {
+        let p = doc.body[0].as_para().unwrap();
+        p.run_ranges()
+            .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+            .map(|(rng, c)| (p.text[rng].to_string(), c.ins.is_some(), c.del.is_some()))
+            .collect()
+    };
+
+    for (tag, orig_p, rev_p, level, want_del, want_ins, want_acc, want_rej) in [
+        (
+            "edited-word-drop-2sp-word",
+            para_with_surrounding_text_and_ruby("old  ", ruby_with_text(" A", "read", false), ""),
+            para_with_surrounding_text_and_ruby("new", ruby_with_text(" A", "read", false), ""),
+            "word",
+            "old",
+            "new",
+            "new A",
+            "old A",
+        ),
+        (
+            "edited-word-drop-2sp-char",
+            para_with_surrounding_text_and_ruby("old  ", ruby_with_text(" A", "read", false), ""),
+            para_with_surrounding_text_and_ruby("new", ruby_with_text(" A", "read", false), ""),
+            "character",
+            "old",
+            "new",
+            "new A",
+            "old A",
+        ),
+        (
+            "edited-word-add-2sp-word",
+            para_with_surrounding_text_and_ruby("new", ruby_with_text(" A", "read", false), ""),
+            para_with_surrounding_text_and_ruby("old  ", ruby_with_text(" A", "read", false), ""),
+            "word",
+            "new",
+            "old",
+            "old   A",
+            "new   A",
+        ),
+        (
+            "edited-word-add-2sp-char",
+            para_with_surrounding_text_and_ruby("new", ruby_with_text(" A", "read", false), ""),
+            para_with_surrounding_text_and_ruby("old  ", ruby_with_text(" A", "read", false), ""),
+            "character",
+            "new",
+            "old",
+            "old   A",
+            "new   A",
+        ),
+        (
+            "edited-word-drop-1sp-word",
+            para_with_surrounding_text_and_ruby("old ", ruby_with_text(" A", "read", false), ""),
+            para_with_surrounding_text_and_ruby("new", ruby_with_text(" A", "read", false), ""),
+            "word",
+            "old",
+            "new",
+            "new A",
+            "old A",
+        ),
+    ] {
+        let (_, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false, "level": level}));
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.objects.len(), 1, "{tag}: Ruby must stay matched");
+        assert_eq!(
+            tracked_runs(&doc),
+            vec![(want_del.to_string(), false, true), (want_ins.to_string(), true, false)],
+            "{tag}: redundant boundary spaces must not be tracked"
+        );
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), want_acc, "{tag}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), want_rej, "{tag}: Reject mismatch");
+    }
+
+    // Control 1: Ruby base has no leading space, so dropping "  " removes the sole separator and
+    // must remain tracked.
+    let (_, doc_no_ws_base) = compare_ruby_docs(
+        "edited-word-sole-sep-dropped",
+        para_with_surrounding_text_and_ruby("old  ", ruby_with_text("A", "read", false), ""),
+        para_with_surrounding_text_and_ruby("new", ruby_with_text("A", "read", false), ""),
+        json!({"whiteSpace": false, "level": "word"}),
+    );
+    assert_eq!(tracked_runs(&doc_no_ws_base), vec![("old  ".to_string(), false, true), ("new".to_string(), true, false)]);
+    assert_eq!(plain_text_after_review_cmd(&doc_no_ws_base, "review.acceptAll"), "newA");
+    assert_eq!(plain_text_after_review_cmd(&doc_no_ws_base, "review.rejectAll"), "old  A");
+
+    // Control 2: whiteSpace=true still tracks the spaces.
+    let (_, doc_ws_true) = compare_ruby_docs(
+        "edited-word-ws-true",
+        para_with_surrounding_text_and_ruby("old  ", ruby_with_text(" A", "read", false), ""),
+        para_with_surrounding_text_and_ruby("new", ruby_with_text(" A", "read", false), ""),
+        json!({"whiteSpace": true, "level": "word"}),
+    );
+    assert_eq!(tracked_runs(&doc_ws_true), vec![("old  ".to_string(), false, true), ("new".to_string(), true, false)]);
+    assert_eq!(plain_text_after_review_cmd(&doc_ws_true, "review.acceptAll"), "new A");
+    assert_eq!(plain_text_after_review_cmd(&doc_ws_true, "review.rejectAll"), "old   A");
+}

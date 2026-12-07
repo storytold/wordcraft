@@ -1964,6 +1964,14 @@ enum DiffOp {
     /// false: advances `tb` and emits the revised whitespace untracked so Accept All reproduces
     /// the revised paragraph verbatim.
     KeepIns,
+    /// Original-side word token before a matched Ruby whose redundant trailing whitespace is
+    /// omitted when `whiteSpace` is false: advances `ta` and emits only the non-whitespace prefix
+    /// as a tracked deletion.
+    DelTrimTrailWs,
+    /// Revised-side word token before a matched Ruby whose redundant trailing whitespace is kept
+    /// untracked when `whiteSpace` is false: advances `tb`, emits the non-whitespace prefix as a
+    /// tracked insertion, and emits the trailing whitespace untracked.
+    InsKeepTrailWs,
 }
 
 impl DiffOp {
@@ -1980,11 +1988,11 @@ impl DiffOp {
     }
 
     fn consumes_a(self) -> bool {
-        matches!(self, Self::Same | Self::Del | Self::IgnoreDel)
+        matches!(self, Self::Same | Self::Del | Self::IgnoreDel | Self::DelTrimTrailWs)
     }
 
     fn consumes_b(self) -> bool {
-        matches!(self, Self::Same | Self::Ins | Self::KeepIns)
+        matches!(self, Self::Same | Self::Ins | Self::KeepIns | Self::InsKeepTrailWs)
     }
 }
 
@@ -1995,8 +2003,8 @@ pub(super) fn collapse_noise_matches(ops: &[Op]) -> Vec<Op> {
         .into_iter()
         .map(|op| match op {
             DiffOp::Same => Op::Same,
-            DiffOp::Del | DiffOp::IgnoreDel => Op::Del,
-            DiffOp::Ins | DiffOp::KeepIns => Op::Ins,
+            DiffOp::Del | DiffOp::IgnoreDel | DiffOp::DelTrimTrailWs => Op::Del,
+            DiffOp::Ins | DiffOp::KeepIns | DiffOp::InsKeepTrailWs => Op::Ins,
         })
         .collect()
 }
@@ -2076,9 +2084,9 @@ fn flatten_diff_region(out: &mut Vec<DiffOp>, ops: &[DiffOp], region: &[(usize, 
         if kind == Kind::Fold {
             dels += len;
             inss += len;
-        } else if ops.get(start_k) == Some(&DiffOp::Del) {
+        } else if ops.get(start_k).is_some_and(|op| op.consumes_a()) {
             dels += len;
-        } else if ops.get(start_k) == Some(&DiffOp::Ins) {
+        } else if ops.get(start_k).is_some_and(|op| op.consumes_b()) {
             inss += len;
         }
     }
@@ -2412,6 +2420,12 @@ fn is_ws_only_tok(t: &Tok<'_>) -> bool {
     matches!(t, Tok::Text(s, _) if !s.is_empty() && s.chars().all(char::is_whitespace))
 }
 
+fn text_trail_ws_split(t: &Tok<'_>) -> Option<usize> {
+    let Tok::Text(s, _) = t else { return None };
+    let split = s.trim_end_matches(char::is_whitespace).len();
+    (split > 0 && split < s.len()).then_some(split)
+}
+
 fn tok_plain<'a>(t: &'a Tok<'a>) -> &'a str {
     match t {
         Tok::Text(s, _) => s.as_str(),
@@ -2478,6 +2492,7 @@ struct RubyWsCtx<'a> {
     match_a: Vec<Option<usize>>,
     match_b: Vec<Option<usize>>,
     ignored_a: Vec<bool>,
+    trimmed_a: Vec<bool>,
 }
 
 impl<'a> RubyWsCtx<'a> {
@@ -2485,6 +2500,7 @@ impl<'a> RubyWsCtx<'a> {
         let mut match_a = vec![None; ta.len()];
         let mut match_b = vec![None; tb.len()];
         let mut ignored_a = vec![false; ta.len()];
+        let mut trimmed_a = vec![false; ta.len()];
         let (mut i, mut j) = (0usize, 0usize);
         for &op in ops {
             if op == DiffOp::Same {
@@ -2498,6 +2514,10 @@ impl<'a> RubyWsCtx<'a> {
                 && let Some(slot) = ignored_a.get_mut(i)
             {
                 *slot = true;
+            } else if op == DiffOp::DelTrimTrailWs
+                && let Some(slot) = trimmed_a.get_mut(i)
+            {
+                *slot = true;
             }
             if op.consumes_a() {
                 i += 1;
@@ -2506,11 +2526,12 @@ impl<'a> RubyWsCtx<'a> {
                 j += 1;
             }
         }
-        Self { ta, bounds_a, tb, bounds_b, match_a, match_b, ignored_a }
+        Self { ta, bounds_a, tb, bounds_b, match_a, match_b, ignored_a, trimmed_a }
     }
 
     /// Whether Reject All still has interior whitespace immediately before `ta[ra]` after
-    /// accounting for omitted `IgnoreDel` tokens and matched tokens emitted from `tb`.
+    /// accounting for omitted `IgnoreDel` tokens, trimmed trailing whitespace, and matched tokens
+    /// emitted from `tb`.
     fn surviving_ws_before_a(&self, ra: usize) -> bool {
         if !self.bounds_a.get(ra).is_some_and(|b| b.before) {
             return false;
@@ -2522,6 +2543,9 @@ impl<'a> RubyWsCtx<'a> {
             let Some(tok) = self.ta.get(k) else { continue };
             if is_transparent_obj_tok(tok) || tok_plain(tok).is_empty() {
                 continue;
+            }
+            if self.trimmed_a.get(k).copied().unwrap_or(false) {
+                return false;
             }
             let emitted = self.match_a.get(k).copied().flatten().and_then(|bk| self.tb.get(bk)).unwrap_or(tok);
             return tok_plain(emitted).chars().next_back().is_some_and(char::is_whitespace);
@@ -2567,6 +2591,75 @@ impl<'a> RubyWsCtx<'a> {
         base_ws || (self.bounds_a.get(ra).is_some_and(|b| !b.before) && self.bounds_b.get(rb).is_some_and(|b| !b.before))
     }
 
+    fn resolve_gap_a(&mut self, a_ops: &mut [(DiffOp, usize)]) {
+        for (op, a_idx) in a_ops {
+            if *op != DiffOp::Del {
+                continue;
+            }
+            if self.ta.get(*a_idx).is_some_and(is_ws_only_tok) {
+                let left_red = ruby_left_idx(self.ta, *a_idx)
+                    .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_after_redundant(ra, rb, true));
+                let right_red = ruby_right_idx(self.ta, *a_idx)
+                    .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, true));
+                if left_red || right_red {
+                    *op = DiffOp::IgnoreDel;
+                    if let Some(slot) = self.ignored_a.get_mut(*a_idx) {
+                        *slot = true;
+                    }
+                }
+            } else if self.ta.get(*a_idx).and_then(text_trail_ws_split).is_some() {
+                let right_red = ruby_right_idx(self.ta, *a_idx)
+                    .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, true));
+                if right_red {
+                    *op = DiffOp::DelTrimTrailWs;
+                    if let Some(slot) = self.trimmed_a.get_mut(*a_idx) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_gap_b(&self, b_ops: &mut [(DiffOp, usize)]) -> (usize, usize, bool) {
+        let mut b_lead_end = 0usize;
+        let mut b_trail_start = b_ops.len();
+        let mut has_trail_keep = false;
+        for (b_pos, (op, b_idx)) in b_ops.iter_mut().enumerate() {
+            if *op != DiffOp::Ins {
+                continue;
+            }
+            if self.tb.get(*b_idx).is_some_and(is_ws_only_tok) {
+                let left_red = ruby_left_idx(self.tb, *b_idx)
+                    .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_after_redundant(ra, rb, false));
+                let right_red = ruby_right_idx(self.tb, *b_idx)
+                    .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, false));
+                if left_red {
+                    *op = DiffOp::KeepIns;
+                    b_lead_end = b_pos + 1;
+                } else if right_red {
+                    *op = DiffOp::KeepIns;
+                    b_trail_start = b_trail_start.min(b_pos);
+                    has_trail_keep = true;
+                }
+            } else if self.tb.get(*b_idx).and_then(text_trail_ws_split).is_some() {
+                let right_red = ruby_right_idx(self.tb, *b_idx)
+                    .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
+                    .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, false));
+                if right_red {
+                    *op = DiffOp::InsKeepTrailWs;
+                    b_trail_start = b_trail_start.min(b_pos + 1);
+                    has_trail_keep = true;
+                }
+            }
+        }
+        (b_lead_end, b_trail_start, has_trail_keep)
+    }
+
     fn resolve_gap(&mut self, gap: &[DiffOp], i: &mut usize, j: &mut usize, out: &mut Vec<DiffOp>) {
         enum GapSide {
             A(usize),
@@ -2590,46 +2683,9 @@ impl<'a> RubyWsCtx<'a> {
             }
         }
 
-        for (op, a_idx) in &mut a_ops {
-            if *op == DiffOp::Del && self.ta.get(*a_idx).is_some_and(is_ws_only_tok) {
-                let left_red = ruby_left_idx(self.ta, *a_idx)
-                    .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
-                    .is_some_and(|(ra, rb)| self.edge_after_redundant(ra, rb, true));
-                let right_red = ruby_right_idx(self.ta, *a_idx)
-                    .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
-                    .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, true));
-                if left_red || right_red {
-                    *op = DiffOp::IgnoreDel;
-                    if let Some(slot) = self.ignored_a.get_mut(*a_idx) {
-                        *slot = true;
-                    }
-                }
-            }
-        }
-
-        let mut b_lead_end = 0usize;
-        let mut b_trail_start = b_ops.len();
-        for (b_pos, (op, b_idx)) in b_ops.iter_mut().enumerate() {
-            if *op != DiffOp::Ins || !self.tb.get(*b_idx).is_some_and(is_ws_only_tok) {
-                continue;
-            }
-            let left_red = ruby_left_idx(self.tb, *b_idx)
-                .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
-                .is_some_and(|(ra, rb)| self.edge_after_redundant(ra, rb, false));
-            let right_red = ruby_right_idx(self.tb, *b_idx)
-                .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
-                .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, false));
-            if left_red {
-                *op = DiffOp::KeepIns;
-                b_lead_end = b_pos + 1;
-            } else if right_red {
-                *op = DiffOp::KeepIns;
-                b_trail_start = b_trail_start.min(b_pos);
-            }
-        }
-
+        self.resolve_gap_a(&mut a_ops);
+        let (b_lead_end, b_trail_start, has_trail) = self.resolve_gap_b(&mut b_ops);
         let has_lead = b_lead_end > 0;
-        let has_trail = b_trail_start < b_ops.len();
         if !has_lead && !has_trail {
             for item in order {
                 match item {
@@ -2954,6 +3010,43 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             DiffOp::KeepIns => {
                 let props = if plain_revised { fallback.clone() } else { output_props(&mut b_props, tb.get(j), &fallback_b) };
                 put(&mut p, tb.get(j), &props);
+                j += 1;
+            }
+            DiffOp::DelTrimTrailWs => {
+                let props = output_props(&mut a_props, ta.get(i), &fallback);
+                let del_props = CharProps { del: Some(ctx.del), ..props };
+                if let Some(tok) = ta.get(i)
+                    && let Tok::Text(text, _) = tok
+                    && let Some(split) = text_trail_ws_split(tok)
+                {
+                    let at = p.len();
+                    let _ = p.insert_text(at, &text[..split], &del_props);
+                } else {
+                    put(&mut p, ta.get(i), &del_props);
+                }
+                i += 1;
+            }
+            DiffOp::InsKeepTrailWs => {
+                let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
+                let ins_props = CharProps { ins: Some(ctx.ins), ..props };
+                if let Some(tok) = tb.get(j)
+                    && let Tok::Text(text, range) = tok
+                    && let Some(split) = text_trail_ws_split(tok)
+                {
+                    let at = p.len();
+                    let _ = p.insert_text(at, &text[..split], &ins_props);
+                    let trail_props = if plain_revised {
+                        fallback.clone()
+                    } else {
+                        let trail_off = if range.len() == text.len() { range.start + split } else { range.start };
+                        let c = b_props.run_props(trail_off);
+                        CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+                    };
+                    let at = p.len();
+                    let _ = p.insert_text(at, &text[split..], &trail_props);
+                } else {
+                    put(&mut p, tb.get(j), &ins_props);
+                }
                 j += 1;
             }
         }
