@@ -272,7 +272,8 @@ fn compare_collapses_trailing_deleted_paragraphs_like_accept_all() {
     //    (b) Trailing deleted paragraph carrying a section break stays (matches Accept All).
     let mut sec_trail = Document::from_text("Keep\nGone");
     sec_trail.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
-    sec_trail.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps::default()));
+    sec_trail.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().section =
+        Some(Box::new(wordcraft_doc::section::SectionProps::default()));
     mark_para_deleted(&mut sec_trail, StoryRef::Body, &wordcraft_doc::Path::top(1), 0);
     let mut acc_sec = Session::new(sec_trail.clone());
     acc_sec.run("review.acceptAll", &json!({})).unwrap();
