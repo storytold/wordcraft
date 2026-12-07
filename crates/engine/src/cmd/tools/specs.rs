@@ -131,7 +131,13 @@ pub fn specs() -> Vec<CommandSpec> {
             let path = p::req_str(v, "path")?;
             // A .dotm keeps its name (#2852); anything else becomes a .dotx.
             let path = if crate::cmd::user_templates::is_template_name(path) { path.to_string() } else { format!("{path}.dotx") };
-            crate::io::save_path(std::path::Path::new(&path), &s.doc).map_err(CmdError::Failed)?;
+            let written = std::path::Path::new(&path);
+            let stamp = crate::io::save_path_checked(written, &s.doc, None, &Default::default(), None).map_err(CmdError::Failed)?;
+            // A template over the document's own file is the file now: what AutoSave checks against
+            // (#9865), as for a copy saved there.
+            if s.path.as_deref() == Some(written) {
+                s.disk_stamp = Some(stamp);
+            }
             Ok(json!({"path": path}))
         })
         .params(r#"{"path": string}"#)
@@ -199,10 +205,10 @@ pub fn specs() -> Vec<CommandSpec> {
             if !title.is_empty() {
                 lines.push(title);
             }
-            let frag = wordcraft_doc::edit::Fragment {
-                blocks: lines.iter().map(|l| Block::Para(Paragraph::with_text(l, CharProps::default()).styled("NoSpacing"))).collect(),
-                ..Default::default()
-            };
+            let frag = wordcraft_doc::edit::Fragment::new(
+                lines.iter().map(|l| Block::Para(Paragraph::with_text(l, CharProps::default()).styled("NoSpacing"))).collect(),
+                Default::default(), Default::default(),
+            );
             let end = s.doc.insert_fragment(&at, &frag)?;
             s.sel = Selection::caret(end);
             sel_result(s)
@@ -237,7 +243,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"csv"?: string, "values"?: [[cell, …], …] (rows of equal length, at most 1000 rows × 63 columns; wins over csv), "header"?: bool (first row repeats on each page), "style"?: table style name (default GridTable1Light)}"#),
         CommandSpec::new("layout.linkToPrevious", "Link to Previous", "Header & Footer › Navigation", |s, v| {
             let header = p::bool(v, "footer").map(|f| !f).unwrap_or(true);
-            let block = s.sel.focus.path.0.first().copied().unwrap_or(0) as usize;
+            let block = crate::cmd::page::section_end_of_focus(s);
             let sect = s.doc.section_mut(block);
             if header {
                 sect.headers = Default::default();
@@ -252,7 +258,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("hf.previous", "Previous Section", "Header & Footer › Navigation", |s, _| hf_nav(s, -1)).pure(),
         CommandSpec::new("hf.position", "Header/Footer Position", "Header & Footer › Position", |s, v| {
             let (h, f) = (p::f32(v, "header"), p::f32(v, "footer"));
-            let block = s.sel.focus.path.0.first().copied().unwrap_or(0) as usize;
+            let block = crate::cmd::page::section_end_of_focus(s);
             let sect = s.doc.section_mut(block);
             if let Some(h) = h {
                 sect.header = h.clamp(0.0, 300.0);

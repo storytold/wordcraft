@@ -28,9 +28,11 @@ mod proof;
 mod tabs;
 
 pub use bidi::{bidi_levels, visual_order};
-pub(crate) use builder::left_out;
+pub(crate) use builder::{cluster_face, draws_all, left_out};
 #[cfg(test)]
 use chars::{MISSING_ROMAN_FONT, lookup_family};
+#[cfg(test)]
+use chars::{MISSING_SANS_FONT, lookup_script_family};
 pub(crate) use chars::{caps_char, push_caps};
 pub use chars::{draws_something, east_asian_substitute_face, reported_font_name, substitute_face};
 #[cfg(test)]
@@ -45,6 +47,12 @@ pub use paragraph::layout_para;
 pub(crate) use paragraph::word_widths;
 pub use proof::{ProofRun, is_list_item, paragraph_issues, proof_runs, proof_text};
 
+/// The East Asian family requested by layout for this run, before installed-font substitution.
+/// A theme slot takes precedence over the inherited name and can have no resolved face.
+pub fn east_asian_font<'a>(doc: &'a Document, run: &'a ResolvedChar) -> Option<&'a str> {
+    chars::east_asian_font(doc, run)
+}
+
 /// A laid-out paragraph.
 #[derive(Clone, Debug)]
 pub struct ParaLayout {
@@ -52,6 +60,7 @@ pub struct ParaLayout {
     /// Fonts the shown text (and list label) asks for that aren't installed, each with a face
     /// it was drawn in instead: a substitute or a fallback face covering its characters.
     pub substituted: Vec<(String, FaceRef)>,
+    pub(crate) metric_notices: Vec<crate::substituted::MetricNotices>,
     pub styles: Vec<StyleRun>,
     pub glyphs: Vec<Glyph>,
     pub clusters: Vec<Cluster>,
@@ -367,6 +376,7 @@ mod label_spacing_tests {
             field_codes: false,
             grid: Grid::default(),
             exclusions: &[],
+            space_before: 0.0,
             eq_number: 0,
             numeral: crate::NumeralMode::default(),
             read_line_spacing: None,
@@ -491,6 +501,77 @@ mod tests {
         assert_eq!(lookup_family(&d, "No Such Roman Font"), MISSING_ROMAN_FONT);
     }
 
+    #[test]
+    fn a_missing_font_not_classed_roman_is_looked_up_as_calibri() {
+        // Measured in Word for Windows 16.0.20625: a run font that isn't installed and has no
+        // alternate it can draw is drawn in Calibri whether the font table classes it as swiss,
+        // modern, auto, decorative or script. The generic sans substitutes don't start with
+        // Calibri (Carlito first, then Arial), so on Windows such a run came out in Arial.
+        crate::test_fonts();
+        let mut d = Document::new();
+        assert_eq!(lookup_family(&d, "No Such Swiss Font"), MISSING_SANS_FONT);
+        d.settings.modern_fonts = vec!["No Such Modern Font".into()];
+        assert_eq!(lookup_family(&d, "No Such Modern Font"), MISSING_SANS_FONT);
+        // An alternate that can't be drawn leaves a font that isn't roman in Calibri too.
+        d.settings.font_alt_names = vec![("No Such Brand Font".into(), "No Such Alternate".into())];
+        assert_eq!(lookup_family(&d, "No Such Brand Font"), MISSING_SANS_FONT);
+        // The other rules still come first, and these fonts keep their name.
+        d.settings.font_alt_names.push(("No Such Mono Brand".into(), "Courier New".into()));
+        assert_eq!(lookup_family(&d, "No Such Mono Brand"), "Courier New");
+        d.settings.roman_fonts = vec!["No Such Roman Font".into()];
+        assert_eq!(lookup_family(&d, "No Such Roman Font"), MISSING_ROMAN_FONT);
+        let installed = wordcraft_fonts::FALLBACK_FAMILY;
+        assert_eq!(lookup_family(&d, installed), installed);
+        for kept in ["Wingdings", "Angsana New", "Times New Roman", "Liberation Sans;Arial"] {
+            assert_eq!(lookup_family(&d, kept), kept, "{kept}");
+        }
+    }
+
+    #[test]
+    fn a_missing_font_named_after_a_core_font_is_drawn_in_that_font() {
+        // Measured in Word for Windows 16.0.20625: a missing font whose name starts with Arial or
+        // Helv is drawn in Arial, with Times in Times New Roman, with Courier in Courier New, with
+        // Segoe UI in Segoe UI, whatever its family class; its font table alternate still comes
+        // first. Other names (Verdana MT, Georgia Foo, Foo Arial) are drawn in Calibri.
+        crate::test_fonts();
+        let mut d = Document::new();
+        d.settings.roman_fonts = vec!["Arial Foo".into(), "Times MT Missing".into()];
+        d.settings.modern_fonts = vec!["Helvetica Foo".into()];
+        for (font, drawn) in [
+            ("Arial MT", "Arial"),
+            ("ArialFoo", "Arial"),
+            ("Arial Foo", "Arial"),
+            ("Helvetica Foo", "Arial"),
+            ("Helv Foo", "Arial"),
+            ("Times MT Missing", "Times New Roman"),
+            ("Times New Roman Foo", "Times New Roman"),
+            ("Courier Foo", "Courier New"),
+            ("Segoe UI Foo", "Segoe UI"),
+            ("Verdana MT", MISSING_SANS_FONT),
+            ("Georgia Foo", MISSING_SANS_FONT),
+            ("Foo Arial", MISSING_SANS_FONT),
+        ] {
+            assert_eq!(lookup_family(&d, font), drawn, "{font}");
+        }
+        d.settings.font_alt_names = vec![("Arial Foo".into(), "Courier New".into())];
+        assert_eq!(lookup_family(&d, "Arial Foo"), "Courier New");
+    }
+
+    #[test]
+    fn a_missing_east_asian_or_complex_script_font_keeps_its_name() {
+        // Calibri has no CJK, Arabic or Hebrew: a missing East Asian or complex-script font with no
+        // alternate keeps its name, so the script's own fallback draws it (Word: MS Mincho for
+        // Chinese text in a missing `w:eastAsia` font).
+        crate::test_fonts();
+        let mut d = Document::new();
+        assert_eq!(lookup_script_family(&d, "No Such East Asian Font"), "No Such East Asian Font");
+        // Its alternate and the roman rule still apply.
+        d.settings.font_alt_names = vec![("No Such East Asian Font".into(), "Courier New".into())];
+        assert_eq!(lookup_script_family(&d, "No Such East Asian Font"), "Courier New");
+        d.settings.roman_fonts = vec!["No Such Arabic Font".into()];
+        assert_eq!(lookup_script_family(&d, "No Such Arabic Font"), MISSING_ROMAN_FONT);
+    }
+
     /// #5847: shrink_line_spaces is a no-op when there are no spaces after the line's last tab,
     /// guarding against division by zero, negative room, or shifting pre-tab clusters.
     #[test]
@@ -513,6 +594,7 @@ mod tests {
             field_codes: false,
             grid: Grid::default(),
             exclusions: &[],
+            space_before: 0.0,
             eq_number: 0,
             numeral: Default::default(),
             read_line_spacing: None,
