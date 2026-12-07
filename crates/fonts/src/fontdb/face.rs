@@ -386,12 +386,13 @@ impl FontFace {
         v.dedup_by_key(|x| x.0);
         v
     }
+    /// Unscaled glyph metrics for repeated advance lookups on this face.
+    pub fn unscaled_metrics(&self) -> UnscaledMetrics<'_> {
+        UnscaledMetrics { metrics: self.skrifa().map(|f| f.glyph_metrics(Size::unscaled(), self.location())), fallback: self.upem * 0.5 }
+    }
     /// Advance width of glyph `gid` in font units.
     pub fn advance(&self, gid: u32) -> f64 {
-        self.skrifa()
-            .and_then(|f| f.glyph_metrics(Size::unscaled(), self.location()).advance_width(GlyphId::new(gid)))
-            .map(|a| a as f64)
-            .unwrap_or(self.upem * 0.5)
+        self.unscaled_metrics().advance(gid)
     }
     /// Glyph id for `c` (0 = .notdef).
     pub fn glyph_for(&self, c: char) -> u32 {
@@ -435,6 +436,19 @@ impl FontFace {
             }
         }
         false
+    }
+}
+
+/// Unscaled glyph metrics for a [`FontFace`], built once and reused across glyph lookups.
+pub struct UnscaledMetrics<'a> {
+    metrics: Option<skrifa::metrics::GlyphMetrics<'a>>,
+    fallback: f64,
+}
+
+impl UnscaledMetrics<'_> {
+    /// Advance width of glyph `gid` in font units.
+    pub fn advance(&self, gid: u32) -> f64 {
+        self.metrics.as_ref().and_then(|gm| gm.advance_width(GlyphId::new(gid))).map(|a| a as f64).unwrap_or(self.fallback)
     }
 }
 

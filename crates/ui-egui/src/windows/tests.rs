@@ -131,6 +131,37 @@ fn text(a: &WordApp) -> String {
 }
 
 #[test]
+fn a_reply_draft_keeps_its_target_in_another_window_on_the_same_document() {
+    let mut a = app("Shared document");
+    let doc = a.session.document_id();
+    let first = a.windows.shown();
+    let root = a.run("review.newComment", json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap();
+    let reply = |a: &mut WordApp, text: &str| {
+        u32::try_from(a.run("review.reply", json!({"id": root, "text": text})).unwrap()["id"].as_u64().unwrap()).unwrap()
+    };
+    let earlier = reply(&mut a, "Earlier reply");
+    let target = reply(&mut a, "Target reply");
+    crate::panes::set_comment_draft(&mut a, target, "Target draft".into());
+
+    a.new_window();
+    assert_ne!(a.windows.shown(), first);
+    assert_eq!(a.session.document_id(), doc);
+    assert_eq!(a.canvas.comment_draft_id, Some(target));
+    assert_eq!(a.canvas.comments.editing.as_ref().unwrap().2, "Target draft");
+    a.run("review.resolveComment", json!({"id": root})).unwrap();
+
+    a.show_window(first);
+    assert_eq!(a.session.document_id(), doc);
+    assert!(a.canvas.comment_draft_id.is_none());
+    assert!(a.canvas.comments.editing.is_none());
+    let read = |id| a.session.doc.plain_text(StoryRef::Part(a.session.doc.comments[&id].part));
+    assert_eq!(read(u32::try_from(root).unwrap()), "Original");
+    assert_eq!(read(earlier), "Earlier reply");
+    assert_eq!(read(target), "Target draft");
+    assert!(a.session.doc.comments.values().all(|comment| comment.resolved));
+}
+
+#[test]
 fn closing_a_shared_document_window_returns_to_its_peer_not_an_unrelated_document() {
     let mut a = app("Shared draft");
     let doc = a.session.document_id();
@@ -1089,13 +1120,19 @@ fn new_document_cascade_skips_ineligible_recent_window_to_earlier_predecessor() 
     let root_client = egui::vec2(800.0, 600.0);
     let root_outer = egui::Rect::from_min_size(root_origin, root_client + egui::vec2(16.0, 38.0));
     let root_inner = egui::Rect::from_min_size(root_origin + egui::vec2(8.0, 30.0), root_client);
-    let valid = egui::Rect::from_min_size(egui::pos2(200.0, 220.0), egui::vec2(500.0, 400.0));
-    let zero = egui::Rect::from_min_size(egui::pos2(200.0, 220.0), egui::Vec2::ZERO);
-    let infinite_size = egui::Rect::from_min_size(egui::pos2(200.0, 220.0), egui::vec2(f32::INFINITY, 400.0));
+    let child_origin = egui::pos2(200.0, 220.0);
+    let child_client = egui::vec2(700.0, 520.0);
+    let child_outer = egui::Rect::from_min_size(child_origin, child_client + egui::vec2(12.0, 34.0));
+    let child_inner = egui::Rect::from_min_size(child_origin + egui::vec2(6.0, 28.0), child_client);
+    let zero = egui::Rect::from_min_size(child_origin, egui::Vec2::ZERO);
+    let infinite_size = egui::Rect::from_min_size(child_origin, egui::vec2(f32::INFINITY, 400.0));
 
-    for (label, child_inner, child_outer) in
-        [("zero outer", Some(valid), Some(zero)), ("zero inner", Some(zero), Some(valid)), ("infinite outer size", Some(valid), Some(infinite_size))]
-    {
+    for (label, inner, outer, expected_client, expected_origin) in [
+        ("valid child", Some(child_inner), Some(child_outer), child_client, child_origin),
+        ("zero outer", Some(child_inner), Some(zero), root_client, root_origin),
+        ("zero inner", Some(zero), Some(child_outer), root_client, root_origin),
+        ("infinite outer size", Some(child_inner), Some(infinite_size), root_client, root_origin),
+    ] {
         let mut rig = Rig::new();
         let mut a = app("First draft");
         rig.kit.root_info(ViewportInfo { inner_rect: Some(root_inner), outer_rect: Some(root_outer), focused: Some(true), ..Default::default() });
@@ -1108,7 +1145,7 @@ fn new_document_cascade_skips_ineligible_recent_window_to_earlier_predecessor() 
         a.run("file.new", json!({})).unwrap();
         assert_eq!(a.window_count(), 2);
         rig.kit.root_info(ViewportInfo { inner_rect: Some(root_inner), outer_rect: Some(root_outer), focused: Some(false), ..Default::default() });
-        rig.kit.child_info(ViewportInfo { inner_rect: child_inner, outer_rect: child_outer, focused: Some(true), ..Default::default() });
+        rig.kit.child_info(ViewportInfo { inner_rect: inner, outer_rect: outer, focused: Some(true), ..Default::default() });
         for _ in 0..3 {
             rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
         }
@@ -1118,8 +1155,8 @@ fn new_document_cascade_skips_ineligible_recent_window_to_earlier_predecessor() 
         let third_title = a.window_title();
         rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
         let builder = rig.builders.into_iter().find(|b| b.title.as_ref() == Some(&third_title)).expect("the third document opened a native window");
-        assert_eq!(builder.inner_size, Some(root_client), "{label}: skipped ineligible child to earlier root client size");
-        assert_eq!(builder.position, Some(root_origin + egui::Vec2::splat(step)), "{label}: skipped ineligible child to earlier root origin");
+        assert_eq!(builder.inner_size, Some(expected_client), "{label}: third window client size");
+        assert_eq!(builder.position, Some(expected_origin + egui::Vec2::splat(step)), "{label}: third window origin");
     }
 }
 
@@ -1416,4 +1453,33 @@ fn ui_closewindow_reports_not_requested_while_a_prompt_is_up() {
     assert!(a.closing.is_some());
     let r = ctl(&mut a, &rig, "ui.closeWindow", json!({}));
     assert_eq!(r["result"]["requested"], false, "{r}");
+}
+
+/// #9128: a desktop that keeps focus on the first window when New opens a second (GNOME on Wayland) sends the first
+/// no focus change when it is clicked again. The click still makes it the active window, so the command it fires
+/// (View › New Window) runs there and copies its document, not the blank one.
+#[test]
+fn a_click_in_a_window_that_kept_focus_runs_its_command_there() {
+    use craft::ui::runtime::commands::{CommandRef, FirePhase, FireSource, Fired};
+    use craft::ui::runtime::frame::FrameOutput;
+    let mut rig = Rig::new();
+    let mut a = app("Typed");
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    let typed = a.windows.shown();
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    let blank = a.windows.shown();
+    assert_ne!(blank, typed);
+    assert_eq!(a.windows.active(), Some(blank), "New makes the blank window active while the desktop keeps focus on the first");
+
+    let at = egui::pos2(100.0, 100.0);
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    rig.frame_events(&mut a, vec![egui::Event::PointerMoved(at), press(true), press(false)], Vec::new());
+    let mut out = FrameOutput::default();
+    out.fired.push(Fired::new(CommandRef::new("view.newWindow"), FireSource::Pointer, FirePhase::Press, 0.0));
+    a.run_fired(&rig.ctx(), &out);
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 3);
+    assert_eq!(text(&a), "Typed", "the new window shows the clicked window's document");
 }

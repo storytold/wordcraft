@@ -681,9 +681,32 @@ mod tests {
         let cradle_stroke = attr(cradle, "stroke-width");
         let half_strokes = (cap_stroke + cradle_stroke) / 2.0;
 
+        // The cradle is one open polyline in the fixture: an absolute move followed by absolute lines.
+        let cradle_points: Vec<_> = attr_str(cradle, "d")
+            .trim()
+            .strip_prefix('M')
+            .expect("the cradle starts with an absolute move")
+            .split('L')
+            .map(|point| {
+                let (x, y) = point.trim().split_once(|ch: char| ch == ',' || ch.is_ascii_whitespace()).expect("a cradle vertex has two coordinates");
+                (
+                    x.parse::<f32>().expect("cradle x"),
+                    y.trim_start_matches(|ch: char| ch == ',' || ch.is_ascii_whitespace()).parse::<f32>().expect("cradle y"),
+                )
+            })
+            .collect();
+        let [first, .., last] = cradle_points.as_slice() else { panic!("the cradle needs two arms") };
+        let (left, right) = (first.0.min(last.0), first.0.max(last.0));
+        let bottom = cradle_points.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+
         assert!(rx >= width / 2.0, "capsule corner radius ({rx}) must be at least half the width ({width})");
-        assert!(cap_y + height < 15.0, "capsule bottom ({}) must stay clear of the cradle bottom (15.0)", cap_y + height);
-        assert!(cap_x > 5.0 && cap_x + width < 15.0, "capsule x-span ({}..{}) must stay inside the cradle arms (5..15)", cap_x, cap_x + width);
+        assert!(cap_y + height < bottom, "capsule bottom ({}) must stay clear of the cradle bottom ({bottom})", cap_y + height);
+        assert!(
+            cap_x > left && cap_x + width < right,
+            "capsule x-span ({}..{}) must stay inside the cradle arms ({left}..{right})",
+            cap_x,
+            cap_x + width
+        );
 
         fn dist_point_to_seg(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
             let (vx, vy) = (b.0 - a.0, b.1 - a.1);
@@ -692,15 +715,15 @@ mod tests {
             let (dx, dy) = (p.0 - (a.0 + t * vx), p.1 - (a.1 + t * vy));
             (dx * dx + dy * dy).sqrt()
         }
-        let cradle_segs = [((5.0_f32, 9.5_f32), (5.0, 11.0)), ((5.0, 11.0), (10.0, 15.0)), ((10.0, 15.0), (15.0, 11.0)), ((15.0, 11.0), (15.0, 9.5))];
-        let mut cap_points = vec![(cap_x, 9.5_f32), (cap_x + width, 9.5_f32), (cap_x + width / 2.0, cap_y + height)];
         let (arc_cx, arc_cy, arc_r) = (cap_x + width / 2.0, cap_y + height - rx, rx);
+        let arm_top = first.1.min(last.1).max(cap_y + rx).min(arc_cy);
+        let mut cap_points = vec![(cap_x, arm_top), (cap_x + width, arm_top), (arc_cx, cap_y + height)];
         for step in 0..=8 {
             let angle = std::f32::consts::PI * (step as f32) / 8.0;
             cap_points.push((arc_cx - arc_r * angle.cos(), arc_cy + arc_r * angle.sin()));
         }
         let min_clearance =
-            cap_points.iter().flat_map(|&p| cradle_segs.iter().map(move |&(a, b)| dist_point_to_seg(p, a, b))).fold(f32::INFINITY, f32::min);
+            cradle_points.windows(2).flat_map(|s| cap_points.iter().map(move |&p| dist_point_to_seg(p, s[0], s[1]))).fold(f32::INFINITY, f32::min);
         assert!(min_clearance > half_strokes, "capsule outline clearance ({min_clearance:.2}) must exceed combined half-strokes ({half_strokes:.2})");
 
         register();
