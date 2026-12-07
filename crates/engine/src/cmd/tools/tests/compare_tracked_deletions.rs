@@ -461,7 +461,9 @@ fn compare_equal_path_strips_foreign_insertions_across_adjacent_authors_tables_a
     assert_eq!(accept_all_text(&cmp_mark.doc, StoryRef::Body), "Alpha\nBeta");
     assert_eq!(reject_all_text(&cmp_mark.doc, StoryRef::Body), "Alpha\nBeta");
 
-    // 5. Whole-paragraph pre-existing insertion in base removed in revised: Reject All restores it.
+    // 5. Whole-paragraph pre-existing insertion in base removed in revised: Compare preserves the
+    //    base's pending `ins` alongside Compare's `del`, so neither Accept All nor Reject All
+    //    leaves unaccepted base text behind.
     let mut base_whole_ins = Document::from_text("Extra\nKeep");
     base_whole_ins.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Author I", "2026-10-15T09:30:00Z"));
     let p0 = base_whole_ins.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
@@ -471,8 +473,33 @@ fn compare_equal_path_strips_foreign_insertions_across_adjacent_authors_tables_a
     let rev_only_keep = Document::from_text("Keep");
     let (cmp_whole, res_whole) = compare_docs(&base_whole_ins, &rev_only_keep, "base-whole-ins");
     assert!(res_whole["changes"].as_u64().unwrap() >= 1);
+    assert_all_revision_indices_valid(&cmp_whole.doc);
+    let del_p0 = cmp_whole.doc.body[0].as_para().unwrap();
+    assert_eq!(del_p0.plain_text(), "Extra");
+    assert_eq!(del_p0.props_of_char(0).ins, Some(0), "whole-block delete must preserve base pending ins on runs");
+    assert_eq!(del_p0.mark.ins, Some(0), "whole-block delete must preserve base pending ins on paragraph mark");
+    assert!(del_p0.props_of_char(0).del.is_some(), "whole-block delete must still mark runs deleted by Compare");
+    assert!(del_p0.mark.del.is_some(), "whole-block delete must still mark paragraph mark deleted by Compare");
+    assert_eq!(cmp_whole.doc.revisions[0].author, "Author I");
     assert_eq!(accept_all_text(&cmp_whole.doc, StoryRef::Body), "Keep");
-    assert_eq!(reject_all_text(&cmp_whole.doc, StoryRef::Body), "Extra\nKeep");
+    assert_eq!(reject_all_text(&cmp_whole.doc, StoryRef::Body), "Keep");
+
+    // 6. Deleted base footnote carrying another author's pending insertion also preserves base `ins`.
+    let mut base_fn_ins = session_with_note("Keep", "Draft note.", false).doc;
+    let base_fn_id = base_fn_ins.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::Footnote).map(|(&id, _)| id).unwrap();
+    let ins_rev = base_fn_ins.revisions.len() as u32;
+    base_fn_ins.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Author I", "2026-10-15T09:30:00Z"));
+    let fn_p = base_fn_ins.para_mut(StoryRef::Part(base_fn_id), &wordcraft_doc::Path::top(0)).unwrap();
+    let draft_start = fn_p.text.find("Draft note.").unwrap();
+    fn_p.format(draft_start, draft_start + "Draft note.".len(), &|c| c.ins = Some(ins_rev)).unwrap();
+    let (cmp_fn_ins, _) = compare_docs(&base_fn_ins, &rev_only_keep, "base-fn-whole-ins");
+    assert_all_revision_indices_valid(&cmp_fn_ins.doc);
+    let out_fn_p = cmp_fn_ins.doc.para(StoryRef::Part(base_fn_id), &wordcraft_doc::Path::top(0)).unwrap();
+    let out_draft_start = out_fn_p.text.find("Draft note.").unwrap();
+    let out_draft_props = out_fn_p.props_of_char(out_draft_start);
+    assert_eq!(out_draft_props.ins, Some(ins_rev), "deleted base note must preserve base pending ins");
+    assert!(out_draft_props.del.is_some(), "deleted base note must carry Compare's del");
+    assert!(!reject_all_text(&cmp_fn_ins.doc, StoryRef::Part(base_fn_id)).contains("Draft note."));
 }
 
 /// Builds a document containing a chain of `depth` nested 1x1 tables whose innermost cell holds
