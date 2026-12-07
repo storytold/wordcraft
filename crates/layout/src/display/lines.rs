@@ -28,8 +28,9 @@ pub(super) struct LineRender<'a, 'authors, 'author_doc> {
     pub authors: &'authors Authors<'author_doc>,
     pub alpha: f32,
     pub down: bool,
-    /// The fills drawn before these lines, newest last: what automatic text is drawn against.
-    pub behind: &'a [(Rect, Rgb)],
+    /// The fills drawn before these lines, newest last: what automatic text is drawn against
+    /// (`None`: a shape whose colour there isn't known, see [`super::ground`]).
+    pub behind: &'a [(Rect, Option<Rgb>)],
 }
 
 struct LineContext<'a, 'authors, 'author_doc> {
@@ -63,9 +64,9 @@ impl LineContext<'_, '_, '_> {
     }
 }
 
-/// The colour of the newest fill in `fills` that covers `p`, if any.
-fn fill_at(fills: &[(Rect, Rgb)], p: Point) -> Option<Rgb> {
-    fills.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, c)| *c)
+/// The colour of the newest fill in `fills` that covers `p`, if any and if known.
+fn fill_at(fills: &[(Rect, Option<Rgb>)], p: Point) -> Option<Rgb> {
+    fills.iter().rev().find(|(r, _)| r.contains(p)).and_then(|(_, c)| *c)
 }
 
 pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {

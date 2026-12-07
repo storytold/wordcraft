@@ -50,14 +50,18 @@ pub struct ItemDisplay<'a> {
     clips: Clips,
     /// The page's text boxes (see [`text_frames`]): a turned one's lines are drawn turned.
     turned: Vec<(u32, Rect, Spin)>,
+    /// The stories of the page's warped text boxes (see [`warped_boxes`]).
+    warped: Vec<u32>,
 }
 
 impl<'a> ItemDisplay<'a> {
     pub fn new(doc: &'a Document, page: &'a Page) -> Self {
         let cells: Vec<Placed> =
             page.header.iter().chain(&page.footer).chain(&page.items).filter(|c| matches!(c, Placed::Cell { clip: true, .. })).cloned().collect();
-        let turned = [&page.items, &page.header, &page.footer].into_iter().flat_map(|items| text_frames(items)).collect();
-        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), turned }
+        let lists = [&page.items, &page.header, &page.footer];
+        let turned = lists.into_iter().flat_map(|items| text_frames(items)).collect();
+        let warped = lists.into_iter().flat_map(|items| warped_boxes(doc, items)).map(|(id, ..)| id).collect();
+        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), turned, warped }
     }
 
     /// The draw items of `it` alone, as [`page_display`] gives them for a page holding just it
@@ -67,8 +71,12 @@ impl<'a> ItemDisplay<'a> {
     }
 
     /// [`ItemDisplay::draws`] over `behind`: the backgrounds its list draws before it (each
-    /// [`ground`] so far), which its automatic text is drawn against (#3585).
-    pub fn draws_over(&self, it: &Placed, opts: &DisplayOptions, behind: &[(Rect, Rgb)]) -> Vec<Draw> {
+    /// [`ground`] so far), which its automatic text is drawn against (#3585). A line of a turned
+    /// or warped text box is drawn with its box, not over them, as [`page_display`] draws it.
+    pub fn draws_over(&self, it: &Placed, opts: &DisplayOptions, behind: &[(Rect, Option<Rgb>)]) -> Vec<Draw> {
+        let with_box =
+            turned_frame(&self.turned, it).is_some() || matches!(it, Placed::Lines { story: StoryRef::Part(id), .. } if self.warped.contains(id));
+        let behind = if with_box { &[] } else { behind };
         let mut out = Vec::new();
         let items = std::slice::from_ref(it);
         let (_, ba) = dimming(opts);
@@ -114,7 +122,7 @@ fn body_change_bars(doc: &Document, page: &Page, items: &[Placed], opts: &Displa
 #[derive(Clone, Copy)]
 struct Shared<'a> {
     clips: &'a Clips,
-    behind: &'a [(Rect, Rgb)],
+    behind: &'a [(Rect, Option<Rgb>)],
 }
 
 /// Draw items for the placed items of `stories`, faded by `a`.
@@ -144,7 +152,7 @@ fn stories_display(
         };
         let mut done: Vec<u32> = Vec::new();
         // The cell and paragraph fills drawn so far, newest last: the background under later lines.
-        let mut fills: Vec<(Rect, Rgb)> = shared.map_or_else(Vec::new, |s| s.behind.to_vec());
+        let mut fills: Vec<(Rect, Option<Rgb>)> = shared.map_or_else(Vec::new, |s| s.behind.to_vec());
         for it in items.iter() {
             // The object being dragged is drawn by its preview instead: leave it out here.
             if hidden.as_ref().is_some_and(|h| h.hides(it)) {
@@ -266,25 +274,23 @@ fn turned_frame(frames: &[(u32, Rect, Spin)], it: &Placed) -> Option<usize> {
 /// The background `it` paints for the text drawn over it: a cell or paragraph fill, or the mostly
 /// opaque fill (transparency, in percent, under 50) of an unturned rectangle or text box, whose frame
 /// is the area it paints, so a white text box over a dark cell keeps its automatic text black. A
-/// gradient counts as its average colour over the shape ([`gradient_average`]). Turned, round and
-/// freeform shapes, and shapes without a fill, leave what is under them.
-pub fn ground(it: &Placed) -> Option<(Rect, Rgb)> {
+/// gradient counts as its average colour over the shape ([`gradient_average`]). Any other shape
+/// with a mostly opaque fill (turned, round, freeform) doesn't paint its whole frame, so its colour
+/// is `None` over the box it covers: automatic text there keeps the colour it has without a
+/// background (as before #3585), rather than taking the shading under the shape. Shapes without
+/// a fill leave what is under them.
+pub fn ground(it: &Placed) -> Option<(Rect, Option<Rgb>)> {
     use wordcraft_doc::para::ShapeKind;
     match it {
-        Placed::Fill { rect, color } => Some((*rect, *color)),
-        Placed::Shape {
-            rect,
-            fill: Some(fill),
-            kind: ShapeKind::Rectangle | ShapeKind::RoundedRectangle | ShapeKind::TextBox,
-            spin,
-            freeform: None,
-            ..
-        } if spin.is_identity() => {
+        Placed::Fill { rect, color } => Some((*rect, Some(*color))),
+        Placed::Shape { rect, fill: Some(fill), kind, spin, freeform, .. } => {
             let color = match fill {
                 wordcraft_doc::fill::Fill::Solid { color, transparency } => (*transparency < 50.0).then_some(*color),
                 wordcraft_doc::fill::Fill::Gradient(g) => gradient_average(&g.stops),
             }?;
-            Some((*rect, color))
+            let whole =
+                matches!(kind, ShapeKind::Rectangle | ShapeKind::RoundedRectangle | ShapeKind::TextBox) && freeform.is_none() && spin.is_identity();
+            Some(if whole { (*rect, Some(color)) } else { (spin.bounds(*rect), None) })
         }
         _ => None,
     }

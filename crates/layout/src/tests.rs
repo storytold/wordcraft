@@ -8278,8 +8278,9 @@ fn automatic_text_in_a_filled_text_box_reads_the_box_s_fill() {
 }
 
 /// Issue #3585 (review): only an unturned rectangle or text box paints its whole frame, so only those
-/// count as the background under text; a gradient counts as its average colour weighted by stop
-/// positions, not its stops' plain average.
+/// count as the background under text; another filled shape covers what is under it with no known
+/// colour. A gradient counts as its average colour weighted by stop positions, not its stops' plain
+/// average.
 #[test]
 fn a_shape_counts_as_background_only_where_its_frame_is_what_it_paints() {
     use wordcraft_doc::para::ShapeKind;
@@ -8300,9 +8301,9 @@ fn a_shape_counts_as_background_only_where_its_frame_is_what_it_paints() {
     let white = Fill::solid(Rgb::WHITE);
     let flat = wordcraft_geom::Spin::default();
     let turned = wordcraft_geom::Spin::new(30.0, false, false);
-    assert_eq!(display::ground(&shape(ShapeKind::TextBox, flat, white.clone())).map(|g| g.1), Some(Rgb::WHITE));
-    assert_eq!(display::ground(&shape(ShapeKind::Rectangle, turned, white.clone())), None);
-    assert_eq!(display::ground(&shape(ShapeKind::Ellipse, flat, white)), None);
+    assert_eq!(display::ground(&shape(ShapeKind::TextBox, flat, white.clone())).and_then(|g| g.1), Some(Rgb::WHITE));
+    assert_eq!(display::ground(&shape(ShapeKind::Rectangle, turned, white.clone())).map(|g| g.1), Some(None));
+    assert_eq!(display::ground(&shape(ShapeKind::Ellipse, flat, white)).map(|g| g.1), Some(None));
     // Black over most of its length (0-80%), then fading to white: dark on average (about 26 grey),
     // where the stops' plain average would be mid grey (128).
     let stops = vec![
@@ -8317,7 +8318,117 @@ fn a_shape_counts_as_background_only_where_its_frame_is_what_it_paints() {
         rot_with_shape: false,
         flip: Default::default(),
     }));
-    assert_eq!(display::ground(&shape(ShapeKind::TextBox, flat, g)).map(|g| g.1), Some(Rgb(26, 26, 26)));
+    assert_eq!(display::ground(&shape(ShapeKind::TextBox, flat, g)).and_then(|g| g.1), Some(Rgb(26, 26, 26)));
+}
+
+/// The colour of the first glyph run whose text holds `want`, looking inside turned, rotated,
+/// clipped and figure draws.
+fn glyph_color_in(items: &[display::Draw], want: &str) -> Option<Rgb> {
+    use display::Draw;
+    items.iter().find_map(|i| match i {
+        Draw::Glyphs { text, color, .. } => text.contains(want).then_some(*color),
+        Draw::Rotated { items, .. } | Draw::Clip { items, .. } | Draw::Turned { items, .. } => glyph_color_in(items, want),
+        Draw::Figure { draws, .. } => glyph_color_in(draws, want),
+        _ => None,
+    })
+}
+
+/// A black-shaded page of body text with `shapes` (kind, fill, freeform, turn, warp, text) floated
+/// over it, laid out, then the colour of each shape's text on the whole page (screen, PNG) and
+/// drawn item by item over the backgrounds before it (PDF export).
+#[allow(clippy::type_complexity)]
+fn auto_text_over_dark_shading(
+    shapes: Vec<(wordcraft_doc::para::ShapeKind, Option<Fill>, Option<std::sync::Arc<wordcraft_doc::freeform::Freeform>>, f32, Option<&str>, &str)>,
+) -> Vec<(String, Option<Rgb>, Option<Rgb>)> {
+    let mut d = Document::from_text(&"Shaded body text. ".repeat(300));
+    if let Some(wordcraft_doc::Block::Para(p)) = d.body.first_mut().map(std::sync::Arc::make_mut) {
+        p.props.shading = Some(Rgb::BLACK);
+    }
+    let texts: Vec<String> = shapes.iter().map(|s| s.5.to_string()).collect();
+    for (i, (kind, fill, freeform, rot, warp, text)) in shapes.into_iter().enumerate() {
+        let id = d.add_part(
+            wordcraft_doc::PartKind::TextBox,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(text, Default::default()))],
+        );
+        let extra = wordcraft_doc::connector::ShapeExtra { warp: warp.and_then(wordcraft_doc::wordart::TextWarp::new), ..Default::default() };
+        let shape = InlineObject::Shape {
+            kind,
+            w: 200.0,
+            h: 80.0,
+            fill,
+            stroke: None,
+            stroke_width: 0.75,
+            float: wordcraft_doc::para::Float { rot, ..page_float(100.0, 150.0 + 110.0 * i as f32) },
+            story: Some(id),
+            freeform,
+            effects: Default::default(),
+            extra,
+        };
+        d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+    }
+    let l = lay(&d);
+    let page = &l.pages[0];
+    let opts = display::DisplayOptions::default();
+    let all = display::page_display(&d, page, &opts);
+    let shown = display::ItemDisplay::new(&d, page);
+    let mut alone = Vec::new();
+    let mut behind = Vec::new();
+    for it in &page.items {
+        alone.extend(shown.draws_over(it, &opts, &behind));
+        behind.extend(display::ground(it));
+    }
+    texts.into_iter().map(|t| (t.clone(), glyph_color_in(&all, &t), glyph_color_in(&alone, &t))).collect()
+}
+
+/// Issue #3585 (review): a turned or warped text box's lines are drawn with the box, not over the
+/// shading drawn before them, so their automatic text keeps its colour; PDF export, which draws
+/// each line alone, gives them the same colour as the screen, filled box or not. A white turned or
+/// warped box over a dark paragraph keeps black text, not white text on the white box.
+#[test]
+fn automatic_text_in_a_turned_or_warped_box_is_the_same_on_screen_and_in_pdf() {
+    use wordcraft_doc::para::ShapeKind;
+    let white = || Some(Fill::solid(Rgb::WHITE));
+    let got = auto_text_over_dark_shading(vec![
+        (ShapeKind::TextBox, white(), None, 30.0, None, "TurnedBox"),
+        (ShapeKind::TextBox, white(), None, 0.0, Some("textArchUp"), "WarpedBox"),
+        (ShapeKind::TextBox, white(), None, 30.0, Some("textArchUp"), "TurnedWarpedBox"),
+        (ShapeKind::TextBox, None, None, 30.0, None, "ClearTurnedBox"),
+        (ShapeKind::TextBox, None, None, 0.0, Some("textArchUp"), "ClearWarpedBox"),
+    ]);
+    let wrong: Vec<_> = got.iter().filter(|(_, screen, pdf)| pdf != screen).collect();
+    assert!(wrong.is_empty(), "(text, screen, PDF) differ: {wrong:?}");
+    for (text, screen, _) in got.iter().filter(|(t, ..)| !t.starts_with("Clear")) {
+        assert_eq!(*screen, Some(Rgb::BLACK), "{text} on the page");
+    }
+}
+
+/// Issue #3585 (review): only an unturned rectangle or text box is read as the background under
+/// text, so a light shape of another kind (an ellipse, a freeform, a triangle) or a turned one, over
+/// dark shading, mustn't let the shading below turn the automatic text in it white, white on the
+/// light shape: it keeps the colour it had before #3585 (black). An unfilled shape still shows the
+/// dark shading through it.
+#[test]
+fn automatic_text_in_a_light_ellipse_or_freeform_over_dark_shading_stays_black() {
+    use wordcraft_doc::freeform::{FreePath, Freeform};
+    use wordcraft_doc::para::ShapeKind;
+    let white = || Some(Fill::solid(Rgb::WHITE));
+    let blob = std::sync::Arc::new(Freeform {
+        w: 200.0,
+        h: 80.0,
+        paths: vec![FreePath { pts: vec![[0.0, 40.0], [100.0, 0.0], [200.0, 40.0], [100.0, 80.0]], closed: true }],
+        alpha: 1.0,
+        ..Default::default()
+    });
+    let got = auto_text_over_dark_shading(vec![
+        (ShapeKind::Ellipse, white(), None, 0.0, None, "WhiteEllipse"),
+        (ShapeKind::Freeform, white(), Some(blob), 0.0, None, "WhiteFreeform"),
+        (ShapeKind::Triangle, white(), None, 0.0, None, "WhiteTriangle"),
+        (ShapeKind::Rectangle, white(), None, 30.0, None, "TurnedRectangle"),
+        (ShapeKind::Ellipse, None, None, 0.0, None, "ClearEllipse"),
+    ]);
+    let want = |text: &str| Some(if text == "ClearEllipse" { Rgb::WHITE } else { Rgb::BLACK });
+    let wrong: Vec<_> = got.iter().filter(|(text, screen, pdf)| *screen != want(text) || *pdf != want(text)).collect();
+    assert!(wrong.is_empty(), "(text, screen, PDF) not as expected: {wrong:?}");
 }
 
 /// Issue #1775: a picture watermark anchored in a header that starts with a table sits in a cell;
