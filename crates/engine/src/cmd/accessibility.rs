@@ -1,4 +1,4 @@
-//! The accessibility checker (Review › Check Accessibility): what makes the body hard to use with
+//! The accessibility checker (Review › Check Accessibility): what makes the document hard to use with
 //! a screen reader or hard to read, as `{"kind": "error|warning|tip", "rule", "issue", "where",
 //! "pos"?, "select"?, "fix"?, "action"?}` items.
 //!
@@ -37,8 +37,8 @@ struct Checker<'a> {
     issues: Vec<Value>,
 }
 
-fn at(path: &Path, off: usize) -> Pos {
-    Pos { story: StoryRef::Body, path: path.clone(), off }
+fn at(story: StoryRef, path: &Path, off: usize) -> Pos {
+    Pos { story, path: path.clone(), off }
 }
 
 impl Checker<'_> {
@@ -49,54 +49,65 @@ impl Checker<'_> {
     }
 
     fn run(&mut self) {
+        for story in self.doc.shown_stories() {
+            self.story(story);
+        }
+        if self.doc.core.title.trim().is_empty() {
+            self.push(json!({"kind": "tip", "rule": "docTitle", "issue": "Document has no title", "fix": "file.properties {title}"}));
+        }
+    }
+
+    fn story(&mut self, story: StoryRef) {
         let doc = self.doc;
-        let mut last_level: Option<u8> = None;
-        let mut tables: Vec<Path> = Vec::new();
-        let mut blank: Vec<Path> = Vec::new();
-        for path in doc.para_paths(StoryRef::Body) {
-            let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
+        let mut last_level = None;
+        let mut tables = Vec::new();
+        let mut blank = Vec::new();
+        for path in doc.para_paths(story) {
+            let Some(p) = doc.para(story, &path) else { continue };
             if let Some((tp, _, _)) = path.cell()
                 && !tables.contains(&tp)
             {
                 tables.push(tp);
             }
-            self.objects(&path, p);
-            // Empty paragraphs in a row (top level, no section break): spacing made with Enter.
-            let consecutive = blank.last().is_none_or(|b| b.0.len() == 1 && path.0.len() == 1 && b.last() + 1 == path.last());
-            if path.0.len() == 1 && p.text.trim().is_empty() && p.section.is_none() && consecutive {
-                blank.push(path.clone());
-            } else {
-                self.blank_run(&blank);
-                blank.clear();
-                if path.0.len() == 1 && p.text.trim().is_empty() && p.section.is_none() {
-                    blank.push(path.clone());
-                }
-            }
+            self.objects(story, &path, p);
             let rp = doc.styles.resolve_para(&p.props);
-            if let Some(l) = rp.outline_level.filter(|_| !p.plain_text().trim().is_empty()) {
-                if let Some(prev) = last_level
-                    && l > prev + 1
-                {
-                    self.push(json!({"kind": "warning", "rule": "headingOrder", "issue": format!("Heading level skipped (Heading {} after Heading {})", l + 1, prev + 1), "where": path.0, "pos": at(&path, 0), "fix": "Use the next heading level down, so the outline has no gaps"}));
-                }
-                last_level = Some(l);
+            if story == StoryRef::Body {
+                self.body_structure(&path, p, rp.outline_level, &mut last_level, &mut blank);
             }
             if p.runs.iter().any(|r| r.props.link.is_some()) {
                 let txt = p.plain_text().to_lowercase();
                 if txt.contains("click here") {
-                    self.push(json!({"kind": "tip", "rule": "linkText", "issue": "Link text \"click here\" isn't descriptive", "where": path.0, "pos": at(&path, 0)}));
+                    self.push(json!({"kind": "tip", "rule": "linkText", "issue": "Link text \"click here\" isn't descriptive", "where": path.0, "pos": at(story, &path, 0)}));
                 }
             }
-            self.contrast(&path, p, rp.shading);
+            self.contrast(story, &path, p, rp.shading);
         }
         self.blank_run(&blank);
         for tp in tables {
-            if let Some(t) = doc.table(StoryRef::Body, &tp) {
-                self.table(&tp, t);
+            if let Some(t) = doc.table(story, &tp) {
+                self.table(story, &tp, t);
             }
         }
-        if doc.core.title.trim().is_empty() {
-            self.push(json!({"kind": "tip", "rule": "docTitle", "issue": "Document has no title", "fix": "file.properties {title}"}));
+    }
+
+    fn body_structure(&mut self, path: &Path, p: &Paragraph, level: Option<u8>, last_level: &mut Option<u8>, blank: &mut Vec<Path>) {
+        // Empty paragraphs in a row (top level, no section break): spacing made with Enter.
+        let empty = path.0.len() == 1 && p.text.trim().is_empty() && p.section.is_none();
+        let consecutive = blank.last().is_none_or(|b| b.last() + 1 == path.last());
+        if !empty || !consecutive {
+            self.blank_run(blank);
+            blank.clear();
+        }
+        if empty {
+            blank.push(path.clone());
+        }
+        if let Some(l) = level.filter(|_| !p.plain_text().trim().is_empty()) {
+            if let Some(prev) = *last_level
+                && l > prev + 1
+            {
+                self.push(json!({"kind": "warning", "rule": "headingOrder", "issue": format!("Heading level skipped (Heading {} after Heading {})", l + 1, prev + 1), "where": path.0, "pos": at(StoryRef::Body, path, 0), "fix": "Use the next heading level down, so the outline has no gaps"}));
+            }
+            *last_level = Some(l);
         }
     }
 
@@ -104,16 +115,16 @@ impl Checker<'_> {
         if blank.len() >= BLANK_RUN
             && let Some(first) = blank.first()
         {
-            self.push(json!({"kind": "tip", "rule": "blankParagraphs", "issue": format!("{} empty paragraphs in a row", blank.len()), "where": first.0, "pos": at(first, 0), "fix": "Use Space Before/After (Layout › Paragraph) or a page break instead of empty paragraphs"}));
+            self.push(json!({"kind": "tip", "rule": "blankParagraphs", "issue": format!("{} empty paragraphs in a row", blank.len()), "where": first.0, "pos": at(StoryRef::Body, first, 0), "fix": "Use Space Before/After (Layout › Paragraph) or a page break instead of empty paragraphs"}));
         }
     }
 
     /// Alt text and reading order of the drawings in paragraph `p`.
-    fn objects(&mut self, path: &Path, p: &Paragraph) {
+    fn objects(&mut self, story: StoryRef, path: &Path, p: &Paragraph) {
         for off in p.object_offsets() {
             let Some(o) = p.object_at(off).filter(|o| o.is_drawing()) else { continue };
-            let pos = at(path, off);
-            let select = json!({"anchor": pos, "focus": at(path, off + OBJ.len_utf8())});
+            let pos = at(story, path, off);
+            let select = json!({"anchor": pos, "focus": at(story, path, off + OBJ.len_utf8())});
             // Ink: every stroke is its own object, so asking about each would bury the report. A
             // hidden drawing isn't shown, so nobody reads it.
             if o.is_decorative() || o.ink().is_some() || o.frame().is_some_and(|(_, _, f)| f.hidden) {
@@ -154,10 +165,10 @@ impl Checker<'_> {
     }
 
     /// Text whose colour is too close to what it's drawn on (WCAG 2: 4.5:1, 3:1 for large text).
-    fn contrast(&mut self, path: &Path, p: &Paragraph, para_shading: Option<Rgb>) {
+    fn contrast(&mut self, story: StoryRef, path: &Path, p: &Paragraph, para_shading: Option<Rgb>) {
         let doc = self.doc;
         let cell = path.cell().and_then(|(tp, r, c)| {
-            let t = doc.table(StoryRef::Body, &tp)?;
+            let t = doc.table(story, &tp)?;
             t.rows.get(r).and_then(|row| row.cells.get(c)).and_then(|c| c.props.shading).or(t.props.shading)
         });
         let page = doc.settings.page_color.unwrap_or(Rgb::WHITE);
@@ -176,17 +187,17 @@ impl Checker<'_> {
             let need = if large { 3.0 } else { 4.5 };
             if ratio < need {
                 let kind = if ratio < 3.0 { "warning" } else { "tip" };
-                self.push(json!({"kind": kind, "rule": "contrast", "issue": format!("Text is hard to read: contrast {:.1}:1, {need}:1 needed", ratio), "where": path.0, "pos": at(path, 0), "fix": "Use a darker or lighter text colour, or change the shading behind it"}));
+                self.push(json!({"kind": kind, "rule": "contrast", "issue": format!("Text is hard to read: contrast {:.1}:1, {need}:1 needed", ratio), "where": path.0, "pos": at(story, path, 0), "fix": "Use a darker or lighter text colour, or change the shading behind it"}));
                 return;
             }
         }
     }
 
-    fn table(&mut self, tp: &Path, t: &Table) {
+    fn table(&mut self, story: StoryRef, tp: &Path, t: &Table) {
         let cell_pos = |r: usize, c: usize| {
             let mut v = tp.0.clone();
             v.extend([r as u32, c as u32, 0]);
-            at(&Path(v), 0)
+            at(story, &Path(v), 0)
         };
         if t.props.caption.as_deref().is_none_or(|s| s.trim().is_empty()) && t.props.description.as_deref().is_none_or(|s| s.trim().is_empty()) {
             self.push(json!({"kind": "warning", "rule": "tableAltText", "issue": "Table has no alternative text", "where": tp.0, "pos": cell_pos(0, 0), "fix": "Give it a title or description (table.altText)"}));
@@ -258,8 +269,9 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use wordcraft_doc::Document;
-    use wordcraft_doc::props::Rgb;
+    use wordcraft_doc::props::{Rgb, TextColor};
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{CharProps, Document, Paragraph, PartKind, Path, StoryRef, para_block};
 
     use crate::Session;
 
@@ -291,6 +303,93 @@ mod tests {
         s.run("select.range", &i["select"]).unwrap();
         s.run(i["action"]["command"].as_str().unwrap(), &i["action"]["params"]).unwrap();
         assert!(!rules(&mut s).iter().any(|(_, r)| r == "altText"));
+    }
+
+    fn add_drawing(s: &mut Session, story: StoryRef) {
+        s.run("caret.set", &json!({"pos": s.doc.end_of(story)})).unwrap();
+        s.run("insert.shape", &json!({"kind": "ellipse"})).unwrap();
+    }
+
+    #[test]
+    fn accessibility_uses_real_stories_and_checks_shared_headers_once() {
+        let mut s = Session::new(Document::from_text("Body\nSecond section"));
+        s.doc.core.title = "T".into();
+        let header = s.doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header é ", Default::default()))]);
+        let footer = s.doc.add_part(PartKind::Footer, vec![]);
+        let unused = s.doc.add_part(PartKind::Header, vec![]);
+        s.doc.last_section.headers.default = Some(header);
+        s.doc.last_section.footers.default = Some(footer);
+        s.doc.last_section.headers.even = Some(unused);
+        let first = s.doc.last_section.clone();
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(first);
+        add_drawing(&mut s, StoryRef::Part(unused));
+
+        add_drawing(&mut s, StoryRef::Body);
+        s.run("caret.set", &json!({"pos": s.doc.end_of(StoryRef::Body)})).unwrap();
+        let note = s.run("references.footnote", &json!({"text": "Note body"})).unwrap()["id"].as_u64().unwrap() as u32;
+        s.run("caret.set", &json!({"pos": s.doc.end_of(StoryRef::Body)})).unwrap();
+        let endnote = s.run("references.endnote", &json!({"text": "Endnote body"})).unwrap()["id"].as_u64().unwrap() as u32;
+        s.run("caret.set", &json!({"pos": s.doc.end_of(StoryRef::Body)})).unwrap();
+        let text_box = s.run("insert.textBox", &json!({"text": "Box body"})).unwrap()["story"].as_u64().unwrap() as u32;
+        let secondaries = [header, footer, note, endnote, text_box];
+        for id in secondaries {
+            add_drawing(&mut s, StoryRef::Part(id));
+        }
+        let header_story = StoryRef::Part(header);
+        add_drawing(&mut s, header_story);
+        s.run("object.altText", &json!({"text": "Described drawing"})).unwrap();
+        add_drawing(&mut s, header_story);
+        s.run("object.altText", &json!({"decorative": true})).unwrap();
+        add_drawing(&mut s, header_story);
+        s.doc.para_mut(header_story, &Path::top(0)).unwrap().objects.last_mut().unwrap().float_mut().unwrap().hidden = true;
+
+        let report = s.run("file.accessibility", &json!({})).unwrap();
+        let alt: Vec<_> = report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "altText").collect();
+        assert_eq!(alt.len(), 1 + secondaries.len());
+        for story in std::iter::once(StoryRef::Body).chain(secondaries.into_iter().map(StoryRef::Part)) {
+            let matches: Vec<_> = alt.iter().filter(|i| i["pos"]["story"] == json!(story)).collect();
+            assert_eq!(matches.len(), 1, "{story:?}");
+        }
+        let finding = alt.into_iter().find(|i| i["pos"]["story"] == json!(header_story)).unwrap();
+        assert_eq!(finding["pos"]["off"], "Header é ".len());
+        let selection = s.run("select.range", &finding["select"]).unwrap();
+        assert_eq!(selection["anchor"], finding["select"]["anchor"]);
+        assert_eq!(selection["focus"], finding["select"]["focus"]);
+        s.run(finding["action"]["command"].as_str().unwrap(), &finding["action"]["params"]).unwrap();
+        let next = s.run("file.accessibility", &json!({})).unwrap();
+        let remaining: Vec<_> = next["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "altText").collect();
+        assert_eq!(remaining.len(), secondaries.len(), "the action only fixes the selected header object");
+        assert!(remaining.iter().all(|i| i["pos"]["story"] != json!(header_story)));
+    }
+
+    #[test]
+    fn secondary_story_tables_and_text_have_story_local_positions() {
+        let mut doc = Document::from_text("Heading one\nHeading three");
+        doc.core.title = "T".into();
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.outline_level = Some(0);
+        doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.outline_level = Some(2);
+        let make = |text: &str, level, props| {
+            let mut p = Paragraph::with_text(text, props);
+            p.props.outline_level = level;
+            para_block(p)
+        };
+        let low_contrast_link =
+            CharProps { color: Some(TextColor::Rgb(Rgb(0xbb, 0xbb, 0xbb))), link: Some("https://example.com".into()), ..Default::default() };
+        let mut blocks = vec![make("Header heading one", Some(0), CharProps::default()), make("click here", Some(2), low_contrast_link)];
+        blocks.extend((0..4).map(|_| para_block(Paragraph::new())));
+        blocks.push(std::sync::Arc::new(wordcraft_doc::Block::Table(Table::new(2, 1, 80.0))));
+        let header = doc.add_part(PartKind::Header, blocks);
+        doc.last_section.headers.default = Some(header);
+        let issues = super::check(&doc);
+        let story = json!(StoryRef::Part(header));
+        for rule in ["linkText", "contrast", "tableAltText", "tableHeader"] {
+            let issue = issues.iter().find(|i| i["rule"] == rule).unwrap_or_else(|| panic!("{rule}: {issues:?}"));
+            assert_eq!(issue["pos"]["story"], story, "{rule}");
+        }
+        let headings: Vec<_> = issues.iter().filter(|i| i["rule"] == "headingOrder").collect();
+        assert_eq!(headings.len(), 1);
+        assert_eq!(headings[0]["pos"]["story"], "body");
+        assert!(!issues.iter().any(|i| i["rule"] == "blankParagraphs"));
     }
 
     #[test]
