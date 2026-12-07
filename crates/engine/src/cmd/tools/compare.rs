@@ -616,7 +616,7 @@ fn prune_deleted_story_parts(doc: &mut Document, deleted_notes: std::collections
 /// Accepts all pre-existing tracked deletions across every story and note separator in `doc`,
 /// leaving pre-existing insertions, formatting revisions, and `doc.revisions` indices intact.
 ///
-/// Word evaluates Compare against deletion-accepted input text so deleted runs never re-enter
+/// Compare diffs deletion-accepted input text so pre-existing deleted runs never re-enter
 /// the comparison output as live text or spurious insertions/deletions.
 fn accept_tracked_deletions(doc: &mut Document) {
     let mut deleted_notes = std::collections::HashSet::new();
@@ -1835,7 +1835,7 @@ fn remap_note_refs(b: &Block, map: &std::collections::HashMap<u32, u32>, depth: 
 }
 
 /// Emit a matched (`Op::Same`) table pair into `out`. Layout-only or media-identical matches keep
-/// the revised table as on `main` while preserving destination-side base `fmt_change` records
+/// the revised table while preserving destination-side base `fmt_change` records
 /// wherever visible properties match; tables with media differences are diffed cell by cell when
 /// compatible and within [`wordcraft_doc::table::MAX_TABLE_DEPTH`], or otherwise preserve the
 /// original table and its media and record a `"tables"` fallback in `notHonoured` without

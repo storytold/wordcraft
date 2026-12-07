@@ -116,11 +116,10 @@ fn compare_marks_an_empty_paragraphs_mark() {
 
 #[test]
 fn compare_accept_resolves_another_authors_preexisting_deletion() {
-    // Replaces #5505's `compare_keeps_another_authors_deletion_stamp` per the #8051 merge
-    // disposition: Compare accept-resolves pre-existing tracked deletions in both inputs before
-    // diffing (#5920), so a paragraph whole-marked as another author's deletion in the original
-    // is already gone when diffed against a revised document that omits it and Reject All cannot
-    // resurrect it.
+    // Compare accepts pre-existing tracked deletions in both inputs before diffing: a paragraph
+    // whole-marked as another author's deletion in the original is already gone when diffed
+    // against a revised document that omits it, leaving zero pending revisions so Reject All
+    // cannot resurrect it.
     let mut doc = Document::from_text("A\nOLD\nB");
     doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
     let p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
@@ -1841,12 +1840,10 @@ fn compare_mark_block_records_paragraph_mark_revisions_on_whole_block_changes() 
     assert_whole_block_mark_compare(rev_empty, orig_empty, "", false, false);
 }
 
-/// Supersedes #6974's `compare_inserted_paragraph_mark_drops_a_foreign_del` under the
-/// Word-measured accept-resolve semantics (#5920, #8051 merge disposition): when the revised
-/// document's paragraph mark already carries another author's pending deletion (with no run-level
-/// deletion), Compare accept-resolves pre-existing tracked deletions in both inputs before diffing.
-/// The deleted paragraph break joins "New line." onto "Keep end.", no foreign deletion or "Other"
-/// revision survives anywhere in the compared document, and `acceptAll` yields the joined text.
+/// When the revised document's paragraph mark carries a pre-existing tracked deletion (with no
+/// run-level deletion), Compare accepts tracked deletions in both inputs before diffing: the
+/// deleted paragraph break joins "New line." onto "Keep end.", no foreign deletion or "Other"
+/// revision survives in the compared document, and `acceptAll` yields the joined text.
 #[test]
 fn compare_accept_resolves_a_foreign_del_on_an_inserted_paragraphs_mark() {
     use wordcraft_doc::{Revision, RevisionKind};
