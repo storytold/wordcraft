@@ -114,7 +114,11 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
             .tooltip(tl!("Open a file with WordCraft's own browser when the system file dialog doesn't appear.").to_owned())
             .show(ui),
     ) {
-        let _ = app.run("ui.fileBrowser", json!({}));
+        let _ = app.run("ui.fileBrowser", json!({"purpose": "open"}));
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+    if app.object_pick_pending() && clicked(&Button::new(label("Continue Insert Object…")).id_salt("open-recover-object").show(ui)) {
+        let _ = app.run("ui.fileBrowser", json!({"purpose": "object"}));
     }
     if let Some(error) = app.backstage_state.open_error.clone() {
         error_line(ui, &error);

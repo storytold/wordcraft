@@ -6,13 +6,15 @@ use std::borrow::Cow;
 
 use craft::behavior::{Mixed, SelectionChange, keyed};
 use craft::color_ui::ui::ColorPickerTab;
-use craft::pages::ui::table::{BorderEdges, EdgeKey, EdgeLook, EdgePicker, SampleArea};
+use craft::pages::ui::table::{BorderEdges, EdgeKey, EdgeLook, EdgePicker, EdgeSize, SampleArea};
 use craft::text::ui::DocUnit;
 use craft::text::ui::ruler::{TabAlign as UiAlign, TabLeader as UiLeader, TabStop as UiStop};
 use craft::text::ui::tabs_dialog::{MAX_STOPS, TabStopsDialog, TabStopsResult};
 use craft::theme::Srgba;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, CollectionEvent, Entry, FieldLayout, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SideLabel};
+use craft::ui::contract::{
+    Bind, CollectionEvent, Entry, FieldLabelRole, FieldLayout, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SideLabel,
+};
 use craft::ui::dialog::DialogId;
 use craft::ui::display::Text;
 use craft::ui::form::Field;
@@ -56,7 +58,14 @@ pub(super) fn color_row(
     palette: &Palette,
     asks: &mut Vec<Asks>,
 ) {
-    if color_field(ui, label, value, empty, palette).more_colors {
+    // In a Field, as the drop-downs are, so the label shows and the picker lines up with them. The label describes the
+    // split button rather than naming it, so the button keeps the colour it speaks ("Color: By author").
+    let more = Field::new(label.clone())
+        .side(SideLabel::new().role(FieldLabelRole::Describes))
+        .id_salt(key)
+        .show(ui, |ui, _| color_field(ui, label, value, empty, palette).more_colors)
+        .inner;
+    if more == Some(true) {
         asks.push(Asks::Color { field: key, current: Rgb::parse(value), tab: ColorPickerTab::Standard });
     }
 }
@@ -74,7 +83,10 @@ fn captioned_color_row(
 ) {
     Row::new().show(ui, |ui, _| {
         Text::new(label.clone()).show(ui);
-        color_row(ui, key, &label, value, empty, palette, asks);
+        // The caption is drawn here, so the picker goes in bare, not in color_row's captioned Field.
+        if color_field(ui, &label, value, empty, palette).more_colors {
+            asks.push(Asks::Color { field: key, current: Rgb::parse(value), tab: ColorPickerTab::Standard });
+        }
     });
 }
 
@@ -518,7 +530,7 @@ fn lines(ui: &mut Ui, key: &'static str, l: &mut LineForm, area: SampleArea, fil
         Stack::new().show(ui, |ui, _| {
             let mut edges = l.edges(between);
             let sample = EdgeLook::sample(area, fill.map(srgba));
-            let picker = EdgePicker::new(word(tl!("Preview")), Bind::bound(&mut edges)).look(sample);
+            let picker = EdgePicker::new(word(tl!("Preview")), Bind::bound(&mut edges)).look(sample).preview(EdgeSize::Sample);
             let picker = if between { picker.paragraph() } else { picker };
             picker.show(ui);
             l.take_edges(edges, between);
@@ -572,7 +584,7 @@ impl WordForm for BordersForm {
                 let mut none = BorderEdges::default();
                 let area = if self.fill_to_text { SampleArea::Text } else { SampleArea::Paragraph };
                 let sample = EdgeLook::sample(area, Rgb::parse(&self.fill).map(srgba));
-                EdgePicker::new(word(tl!("Preview")), Bind::bound(&mut none)).look(sample).enabled(false).show(ui);
+                EdgePicker::new(word(tl!("Preview")), Bind::bound(&mut none)).look(sample).preview(EdgeSize::Sample).enabled(false).show(ui);
                 Self::apply_to(ui, &mut self.fill_to_text, word(tl!("Paragraph")), word(tl!("Text")));
             }
         }

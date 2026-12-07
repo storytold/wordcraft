@@ -10,6 +10,8 @@
 //! zenity, #576) the service opens the framework's fallback chooser itself; the app only asks
 //! for it by name with [`PickRequest::fallback`].
 
+use std::collections::VecDeque;
+
 use craft::host::{PickId, PickRequest, Picked};
 use serde_json::{Value, json};
 
@@ -60,6 +62,9 @@ pub(crate) enum AfterPick {
     OpenDocument { document: u64 },
     /// Insert the picked picture, or replace the pending Change Picture target.
     Picture,
+    /// Insert the contents of the picked file at the caret.
+    #[cfg(not(target_arch = "wasm32"))]
+    Object { document: u64 },
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
@@ -86,10 +91,26 @@ pub(crate) enum AfterSave {
     Closing,
 }
 
-/// A dialog the file service is showing; its answer is taken by `id`.
+/// Holds requests in their opening order until the desktop can show each on its owner's window.
+#[derive(Default)]
+pub(crate) struct FilePanelQueue {
+    waiting: VecDeque<u64>,
+    active: Option<u64>,
+}
+
+enum FilePick {
+    Queued(PickRequest),
+    Submitted(PickId),
+}
+
+/// A dialog queued for, or submitted to, the file service.
 pub(crate) struct PendingDialog {
-    id: PickId,
+    pick: FilePick,
     after: AfterPick,
+    /// The folders in force when it opened: an agent's, when its input or request asked
+    /// ([`crate::agents`]). Its answer arrives on a later frame and is handled inside them, so a
+    /// path an agent typed into the fallback chooser can't reach outside them.
+    roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
 }
 
 /// How asking for a file went.
@@ -103,6 +124,46 @@ pub(crate) enum Asked {
 }
 
 impl WordApp {
+    /// Queue picks locally for a desktop host that parents panels by window.
+    pub fn with_window_file_panels(mut self) -> Self {
+        self.file_panel_queue = Some(FilePanelQueue::default());
+        self
+    }
+
+    /// The owner of the current panel, or of the oldest request waiting to show.
+    pub fn file_panel_owner(&mut self) -> Option<u64> {
+        let queue = self.file_panel_queue.as_mut()?;
+        if self.host.files().pending_pick().is_some() {
+            return queue.active;
+        }
+        queue.active = None;
+        while let Some(&owner) = self.file_panel_queue.as_ref()?.waiting.front() {
+            if self.window_file_dialog_mut(owner).is_some_and(|dialog| matches!(dialog.pick, FilePick::Queued(_))) {
+                return Some(owner);
+            }
+            self.file_panel_queue.as_mut()?.waiting.pop_front();
+        }
+        None
+    }
+
+    /// Submit the oldest queued pick once its owner has a native window.
+    pub fn submit_file_panel(&mut self, owner: u64) {
+        let Some(queue) = self.file_panel_queue.as_mut() else { return };
+        if queue.active.is_some() || queue.waiting.front() != Some(&owner) {
+            return;
+        }
+        let Some(FilePick::Queued(request)) = self.window_file_dialog_mut(owner).map(|dialog| &dialog.pick) else { return };
+        let request = request.clone();
+        let id = self.host.files().pick(request);
+        if let Some(dialog) = self.window_file_dialog_mut(owner) {
+            dialog.pick = FilePick::Submitted(id);
+        }
+        if let Some(queue) = self.file_panel_queue.as_mut() {
+            queue.waiting.pop_front();
+            queue.active = Some(owner);
+        }
+    }
+
     /// Whether a file dialog is open (its answer hasn't arrived yet).
     pub fn file_dialog_open(&self) -> bool {
         self.file_dialog.is_some()
@@ -124,8 +185,14 @@ impl WordApp {
             return Asked::Busy;
         }
         let fallback = req.fallback || self.fallback_chooser;
-        let id = self.host.files().pick(req.fallback(fallback));
-        self.file_dialog = Some(PendingDialog { id, after });
+        let request = req.fallback(fallback);
+        let pick = if let Some(queue) = &mut self.file_panel_queue {
+            queue.waiting.push_back(self.windows.shown());
+            FilePick::Queued(request)
+        } else {
+            FilePick::Submitted(self.host.files().pick(request))
+        };
+        self.file_dialog = Some(PendingDialog { pick, after, roots: wordcraft_engine::file_access::current() });
         // A service that answered at once is handled right away.
         self.poll_file_dialog().map_or(Asked::Pending, Asked::Done)
     }
@@ -133,12 +200,18 @@ impl WordApp {
     /// Pick up the answer of an open file dialog, if it has arrived (every frame, from `logic`),
     /// and finish what it was for. `None` while there is nothing to finish.
     pub(crate) fn poll_file_dialog(&mut self) -> Option<Result<Value, String>> {
-        let id = self.file_dialog.as_ref()?.id;
+        let FilePick::Submitted(id) = self.file_dialog.as_ref()?.pick else { return None };
         let picked = self.host.files().take_answer(id)?;
         let d = self.file_dialog.take()?;
         if matches!(d.after, AfterPick::Recipients) {
             self.recipient_list_pending = false;
         }
+        let roots = d.roots.clone();
+        wordcraft_engine::file_access::confine(roots.as_ref(), || self.finish_dialog(d, picked))
+    }
+
+    /// Finishes what the dialog `d` was for with its answer `picked`.
+    fn finish_dialog(&mut self, d: PendingDialog, picked: Picked) -> Option<Result<Value, String>> {
         match picked {
             Picked::Cancelled => Some(self.finish_pick(d.after, None)),
             Picked::Unavailable(cause) => {
@@ -175,10 +248,50 @@ impl WordApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn give_up_file_dialog(&mut self) -> Option<String> {
         let d = self.file_dialog.take()?;
-        self.host.files().forget(d.id);
+        self.forget_file_pick(d.pick);
         let export = if let AfterPick::Export { ext } = &d.after { Some(ext.clone()) } else { None };
         let _ = self.finish_pick(d.after, None);
         export
+    }
+
+    /// Whether the system picker is waiting for a file to insert with Insert Object.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn object_pick_pending(&self) -> bool {
+        self.file_dialog.as_ref().is_some_and(|pending| matches!(pending.after, AfterPick::Object { .. }))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn forget_file_pick(&mut self, pick: FilePick) {
+        match pick {
+            FilePick::Submitted(id) => self.host.files().forget(id),
+            FilePick::Queued(_) => {
+                if let Some(queue) = &mut self.file_panel_queue {
+                    queue.waiting.retain(|&owner| owner != self.windows.shown());
+                }
+            }
+        }
+    }
+
+    /// Use the built-in chooser for the same insertion if the system picker is unavailable.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn recover_object_picker(&mut self, folder: Option<&str>) -> Option<Result<Value, String>> {
+        if !self.object_pick_pending() {
+            return None;
+        }
+        let pending = self.file_dialog.take()?;
+        self.forget_file_pick(pending.pick);
+        self.ui.backstage = false;
+        let folder = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok());
+        Some(wordcraft_engine::file_access::confine(pending.roots.as_ref(), || {
+            let mut request = with_open_filters(PickRequest::open("object"), "document").fallback(true);
+            if let Some(folder) = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok()) {
+                request = request.directory(folder);
+            }
+            if let Asked::Done(Err(err)) = self.ask_file(request, pending.after) {
+                return Err(err);
+            }
+            Ok(json!({"open": self.file_dialog_open()}))
+        }))
     }
 
     /// Do what the dialog was for with the picked paths (none: the user cancelled). Only Add Font
@@ -274,6 +387,17 @@ impl WordApp {
                 };
                 self.insert_or_change_picture(json!({"path": path}))
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::Object { document } => {
+                self.canvas.focus_page_after_pass();
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if document != self.session.document_id() {
+                    let error = tl!("The document changed while the file dialog was open.").to_string();
+                    self.status(error.clone());
+                    return Err(error);
+                }
+                self.run("insert.object", json!({"path": path}))
+            }
             AfterPick::Font => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.add_fonts(vec![(path.clone(), json!({"path": path}))])
@@ -321,9 +445,11 @@ impl WordApp {
                     }
                     // Word XML even over a Word 2003 XML file, which a save by path would keep.
                     let format = if ext == "xml" { wordcraft_engine::cmd::file::FORMAT_FLAT_OPC } else { crate::print_page::EXPORT_WORD_2003 };
-                    self.run("file.saveAs", json!({"path": path, "format": format}))
+                    // An export is a copy: the document keeps its own file and changes (#6131).
+                    self.run("file.saveAs", json!({"path": path, "format": format, "copy": true}))
                 } else {
-                    self.run("file.saveAs", json!({"path": path}))
+                    // An export is a copy: the document keeps its own file and changes (#6131).
+                    self.run("file.saveAs", json!({"path": path, "copy": true}))
                 };
                 match &r {
                     Ok(_) => {
@@ -377,7 +503,9 @@ impl WordApp {
                     }
                     AfterSave::AutoSave => {
                         if saved {
+                            self.autosave_choice = None;
                             self.autosave = true;
+                            self.session.autosave = true;
                         } else if let Some(Err(error)) = &result {
                             self.fail_save_as(error);
                         }
@@ -512,6 +640,16 @@ impl WordApp {
     pub(crate) fn pick_picture(&mut self) {
         let req = with_open_filters(PickRequest::open("picture"), "picture");
         let _ = self.ask_file(req, AfterPick::Picture);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pick_object(&mut self) -> Result<Value, String> {
+        let req = with_open_filters(PickRequest::open("object"), "document");
+        match self.ask_file(req, AfterPick::Object { document: self.session.document_id() }) {
+            Asked::Pending => Ok(json!({"pending": "insertObject"})),
+            Asked::Done(result) => result,
+            Asked::Busy => Err(tl!("A file dialog is already open.").to_string()),
+        }
     }
 
     /// Pick one or more font files to add (Add Font…).
