@@ -530,6 +530,21 @@ impl Document {
             .chain(self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(id, _)| StoryRef::Part(*id)))
             .collect();
         let mut live: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for sep in [&self.footnote_separators, &self.endnote_separators] {
+            for blocks in [&sep.separator, &sep.continuation_separator, &sep.continuation_notice].into_iter().flatten() {
+                for b in blocks {
+                    edit::each_para(b, 0, &mut |p| {
+                        for o in &p.objects {
+                            for id in o.text_boxes() {
+                                if self.parts.get(&id).is_some_and(|part| part.kind == PartKind::TextBox) && live.insert(id) {
+                                    queue.push(StoryRef::Part(id));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
         let mut i = 0;
         while let Some(s) = queue.get(i).copied() {
             i += 1;

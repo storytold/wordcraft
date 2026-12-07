@@ -1052,6 +1052,95 @@ fn compare_prunes_notes_orphaned_by_deleted_text_box_anchors_and_preserves_share
 }
 
 #[test]
+fn compare_agrees_with_prune_text_boxes_on_separator_anchored_boxes() {
+    let plain = Document::from_text("Body.");
+
+    // 1. Live text box anchored in footnote separator holds the sole surviving NoteRef to a
+    //    footnote whose body NoteRef was tracked-deleted: both reachability and `prune_text_boxes`
+    //    traverse note separators, so both the box and the footnote survive with no dangling
+    //    anchor — both directly and through `Session::run`.
+    let mut doc = Document::from_text("Body.");
+    let fn_id =
+        doc.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("Separator-retained footnote.", CharProps::default()))]);
+    let mut tb_para = Paragraph::with_text("Sep box ", CharProps::default());
+    let at_tb = tb_para.len();
+    tb_para
+        .insert_object(
+            at_tb,
+            InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: fn_id, custom: String::new() },
+            &CharProps::default(),
+        )
+        .unwrap();
+    let tb_id = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(tb_para)]);
+
+    let mut sep_para = Paragraph::with_text("---", CharProps::default());
+    let at_sep = sep_para.len();
+    sep_para.insert_object(at_sep, text_box_shape(tb_id), &CharProps::default()).unwrap();
+    doc.footnote_separators.separator = Some(vec![para_block(sep_para)]);
+
+    let del_rev = doc.revisions.len() as u32;
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let bp = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let at_body = bp.len();
+    bp.insert_object(
+        at_body,
+        InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: fn_id, custom: String::new() },
+        &CharProps { del: Some(del_rev), ..Default::default() },
+    )
+    .unwrap();
+
+    for (cmp, res, label) in [
+        {
+            let (s, r) = compare_docs_direct(&doc, &plain, "sep-tb-fn-direct");
+            (s, r, "direct")
+        },
+        {
+            let (s, r) = compare_docs(&doc, &plain, "sep-tb-fn-session");
+            (s, r, "Session::run")
+        },
+    ] {
+        assert_eq!(res["changes"], 0, "{label}: {res}");
+        let sep_out = cmp.doc.footnote_separators.separator.as_ref().unwrap()[0].as_para().unwrap();
+        let anchored_box = sep_out.objects.iter().find_map(|o| o.text_box()).expect("separator box anchor must stay");
+        assert_eq!(anchored_box, tb_id, "{label}: separator anchor must still target surviving box");
+        assert!(
+            cmp.doc.parts.get(&tb_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox),
+            "{label}: separator-anchored text box must not be pruned (no dangling anchor)"
+        );
+        assert!(
+            cmp.doc.parts.get(&fn_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote),
+            "{label}: footnote referenced by live separator text box must survive"
+        );
+        assert!(cmp.doc.plain_text(StoryRef::Part(fn_id)).contains("Separator-retained footnote."));
+    }
+
+    // 2. Control: when the separator's text-box anchor is ALSO tracked-deleted, both the box and
+    //    its footnote are pruned with no dangling anchor left in the separator.
+    let mut del_sep_doc = doc.clone();
+    let mut del_sep_para = Paragraph::with_text("---", CharProps::default());
+    let at_del_sep = del_sep_para.len();
+    del_sep_para.insert_object(at_del_sep, text_box_shape(tb_id), &CharProps { del: Some(del_rev), ..Default::default() }).unwrap();
+    del_sep_doc.footnote_separators.separator = Some(vec![para_block(del_sep_para)]);
+
+    for (cmp, res, label) in [
+        {
+            let (s, r) = compare_docs_direct(&del_sep_doc, &plain, "sep-tb-del-direct");
+            (s, r, "direct")
+        },
+        {
+            let (s, r) = compare_docs(&del_sep_doc, &plain, "sep-tb-del-session");
+            (s, r, "Session::run")
+        },
+    ] {
+        assert_eq!(res["changes"], 0, "{label}: {res}");
+        let sep_out = cmp.doc.footnote_separators.separator.as_ref().unwrap()[0].as_para().unwrap();
+        assert!(sep_out.objects.is_empty(), "{label}: deleted separator box anchor must be removed");
+        assert!(!cmp.doc.parts.contains_key(&tb_id), "{label}: deleted separator box must be pruned");
+        assert!(!cmp.doc.parts.contains_key(&fn_id), "{label}: footnote orphaned by deleted separator box must be pruned");
+    }
+}
+
+#[test]
 fn compare_pruning_respects_text_box_chain_links() {
     let plain = Document::from_text("Body.");
 

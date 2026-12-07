@@ -497,6 +497,32 @@ fn prune_text_boxes_clears_dangling_link_when_nothing_pruned() {
     assert_eq!(d.parts[&head].body.next, Some(tail), "valid link untouched");
 }
 
+#[test]
+fn prune_text_boxes_keeps_separator_anchored_boxes_and_chains() {
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let sep_box = d.add_part(PartKind::TextBox, para_of("in footnote separator"));
+    let sep_chain = d.add_part(PartKind::TextBox, para_of("chained from separator box"));
+    let notice_box = d.add_part(PartKind::TextBox, para_of("in endnote notice"));
+    let orphan = d.add_part(PartKind::TextBox, para_of("unshown"));
+
+    d.parts.get_mut(&sep_box).unwrap().body.next = Some(sep_chain);
+    let mut sep_p = Paragraph::new();
+    sep_p.insert_object(0, test_shape(Some(sep_box)), &CharProps::default()).unwrap();
+    d.footnote_separators.separator = Some(vec![para_block(sep_p)]);
+
+    let mut notice_p = Paragraph::new();
+    notice_p.insert_object(0, test_shape(Some(notice_box)), &CharProps::default()).unwrap();
+    d.endnote_separators.continuation_notice = Some(vec![para_block(notice_p)]);
+
+    assert_eq!(d.prune_text_boxes(), 1);
+    let kept: Vec<u32> = d.parts.keys().copied().collect();
+    assert_eq!(kept, vec![sep_box, sep_chain, notice_box]);
+    assert!(!d.parts.contains_key(&orphan));
+    assert_eq!(d.parts[&sep_box].body.next, Some(sep_chain));
+    assert_eq!(d.prune_text_boxes(), 0);
+}
+
 /// A text-box shape (`story: Some(id)`) or plain shape (`story: None`) for nested-group tests.
 fn test_shape(story: Option<u32>) -> InlineObject {
     InlineObject::Shape {
