@@ -254,6 +254,12 @@ impl WordApp {
         export
     }
 
+    /// Whether the system picker is waiting for a file to insert with Insert Object.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn object_pick_pending(&self) -> bool {
+        self.file_dialog.as_ref().is_some_and(|pending| matches!(pending.after, AfterPick::Object { .. }))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn forget_file_pick(&mut self, pick: FilePick) {
         match pick {
@@ -269,7 +275,7 @@ impl WordApp {
     /// Use the built-in chooser for the same insertion if the system picker is unavailable.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn recover_object_picker(&mut self, folder: Option<&str>) -> Option<Result<Value, String>> {
-        if !matches!(self.file_dialog.as_ref()?.after, AfterPick::Object { .. }) {
+        if !self.object_pick_pending() {
             return None;
         }
         let pending = self.file_dialog.take()?;
