@@ -178,6 +178,121 @@ fn combine_preserves_preexisting_deletion_author_in_deleted_footnote() {
     assert_eq!(out_p.mark.del, Some(new_del), "unmarked paragraph mark in deleted footnote must get Combine Study's deletion index");
 }
 
+fn combine_docs(orig: &Document, rev: &Document, tag: &str) -> (Session, Value) {
+    let rev_path = save_temp_docx(rev, tag);
+    let mut s = Session::new(orig.clone());
+    let res = s.run("review.combine", &json!({"path": rev_path.to_string_lossy(), "author": "Combine Study", "showIn": "new"})).unwrap();
+    let _ = std::fs::remove_file(&rev_path);
+    (s, res)
+}
+
+#[test]
+fn combine_preserves_revised_pending_deletions_on_matched_paragraphs() {
+    // 1. Whole-paragraph pending deletion in revised on a matched paragraph.
+    let base_whole = Document::from_text("North\nReview deletion\nSouth");
+    let mut rev_whole = base_whole.clone();
+    rev_whole.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Reviewer", "2026-10-15T09:30:00Z"));
+    let p1 = rev_whole.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let len = p1.len();
+    p1.format(0, len, &|c| c.del = Some(0)).unwrap();
+    p1.mark.del = Some(0);
+
+    let (combined_whole, _) = combine_docs(&base_whole, &rev_whole, "combine-rev-matched-whole");
+    assert_all_revision_indices_valid(&combined_whole.doc);
+    assert_eq!(combined_whole.doc.body.len(), 3);
+    let out_p1 = combined_whole.doc.body[1].as_para().unwrap();
+    assert_eq!(out_p1.plain_text(), "Review deletion");
+    assert!(!out_p1.runs.is_empty());
+    for r in &out_p1.runs {
+        let del = r.props.del.expect("matched revised deleted paragraph run must remain marked deleted under combine");
+        assert_eq!(combined_whole.doc.revisions[del as usize].kind, RevisionKind::Delete);
+    }
+    let mark_del = out_p1.mark.del.expect("matched revised deleted paragraph mark must remain marked deleted under combine");
+    assert_eq!(combined_whole.doc.revisions[mark_del as usize].kind, RevisionKind::Delete);
+    assert_eq!(accept_all_text(&combined_whole.doc, StoryRef::Body), "North\nSouth");
+    assert_eq!(reject_all_text(&combined_whole.doc, StoryRef::Body), "North\nReview deletion\nSouth");
+
+    // 2. Run-level pending deletion inside a matched paragraph in revised.
+    let base_run = Document::from_text("The draft audit timetable was agreed.");
+    let rev_run = doc_with_deleted_text("The draft audit timetable was agreed.", "draft ");
+    let (combined_run, _) = combine_docs(&base_run, &rev_run, "combine-rev-matched-run");
+    assert_all_revision_indices_valid(&combined_run.doc);
+    let out_p0 = combined_run.doc.body[0].as_para().unwrap();
+    let draft_start = out_p0.text.find("draft ").unwrap();
+    let del_idx = out_p0.props_of_char(draft_start).del.expect("pending deleted run in matched paragraph must remain marked deleted under combine");
+    assert_eq!(combined_run.doc.revisions[del_idx as usize].kind, RevisionKind::Delete);
+    assert!(out_p0.props_of_char(0).del.is_none(), "live prefix run must stay unmarked");
+    assert!(out_p0.props_of_char(draft_start + "draft ".len()).del.is_none(), "live suffix run must stay unmarked");
+    assert_eq!(accept_all_text(&combined_run.doc, StoryRef::Body), "The audit timetable was agreed.");
+    assert_eq!(reject_all_text(&combined_run.doc, StoryRef::Body), "The draft audit timetable was agreed.");
+
+    // Control: Compare still accepts revised-side pending deletions before diffing.
+    let base_clean = Document::from_text("The audit timetable was agreed.");
+    let (compared_ctrl, cmp_res) = compare_docs(&base_clean, &rev_run, "compare-rev-del-ctrl");
+    assert_eq!(cmp_res["changes"], 0, "compare accepts revised deletion before diffing: {cmp_res}");
+    assert!(!compared_ctrl.doc.plain_text(StoryRef::Body).contains("draft"));
+    assert_eq!(accept_all_text(&compared_ctrl.doc, StoryRef::Body), "The audit timetable was agreed.");
+    assert_eq!(reject_all_text(&compared_ctrl.doc, StoryRef::Body), "The audit timetable was agreed.");
+}
+
+#[test]
+fn combine_preserves_revised_pending_deletions_on_inserted_blocks() {
+    let base = Document::from_text("North\nSouth");
+
+    // 1. Whole inserted paragraph with pending deletion in revised.
+    let mut rev_whole = Document::from_text("North\nInserted then deleted\nSouth");
+    rev_whole.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Reviewer", "2026-10-15T09:30:00Z"));
+    let p1 = rev_whole.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    let len = p1.len();
+    p1.format(0, len, &|c| c.del = Some(0)).unwrap();
+    p1.mark.del = Some(0);
+
+    let (combined_whole, res_whole) = combine_docs(&base, &rev_whole, "combine-rev-ins-whole");
+    assert!(res_whole["changes"].as_u64().unwrap() >= 1);
+    assert_all_revision_indices_valid(&combined_whole.doc);
+    assert_eq!(combined_whole.doc.body.len(), 3);
+    let out_p1 = combined_whole.doc.body[1].as_para().unwrap();
+    assert_eq!(out_p1.plain_text(), "Inserted then deleted");
+    for r in &out_p1.runs {
+        let del = r.props.del.expect("inserted revised deleted paragraph run must remain marked deleted under combine");
+        assert_eq!(combined_whole.doc.revisions[del as usize].kind, RevisionKind::Delete);
+        assert!(r.props.ins.is_some());
+    }
+    let mark_del = out_p1.mark.del.expect("inserted revised deleted paragraph mark must remain marked deleted under combine");
+    assert_eq!(combined_whole.doc.revisions[mark_del as usize].kind, RevisionKind::Delete);
+    assert_eq!(accept_all_text(&combined_whole.doc, StoryRef::Body), "North\nSouth");
+    assert_eq!(reject_all_text(&combined_whole.doc, StoryRef::Body), "North\nSouth");
+
+    // Control: Compare accepts the revised pending deletion before diffing, so no inserted block appears.
+    let (cmp_whole, cmp_whole_res) = compare_docs(&base, &rev_whole, "compare-rev-ins-whole-ctrl");
+    assert_eq!(cmp_whole_res["changes"], 0, "compare accepts revised whole-para deletion before diffing: {cmp_whole_res}");
+    assert_eq!(cmp_whole.doc.body.len(), 2);
+    assert!(!cmp_whole.doc.plain_text(StoryRef::Body).contains("Inserted then deleted"));
+
+    // 2. Run-level pending deletion inside an inserted paragraph in revised.
+    let rev_run = doc_with_deleted_text("North\nNew old line\nSouth", "old ");
+    let (combined_run, res_run) = combine_docs(&base, &rev_run, "combine-rev-ins-run");
+    assert!(res_run["changes"].as_u64().unwrap() >= 1);
+    assert_all_revision_indices_valid(&combined_run.doc);
+    let out_run_p = combined_run.doc.body[1].as_para().unwrap();
+    let old_start = out_run_p.text.find("old ").unwrap();
+    let del_idx = out_run_p.props_of_char(old_start).del.expect("deleted run in inserted paragraph must remain marked deleted under combine");
+    assert_eq!(combined_run.doc.revisions[del_idx as usize].kind, RevisionKind::Delete);
+    assert!(out_run_p.props_of_char(0).del.is_none());
+    assert!(out_run_p.props_of_char(0).ins.is_some());
+    assert!(out_run_p.props_of_char(old_start + "old ".len()).del.is_none());
+    assert!(out_run_p.props_of_char(old_start + "old ".len()).ins.is_some());
+    assert_eq!(accept_all_text(&combined_run.doc, StoryRef::Body), "North\nNew line\nSouth");
+    assert_eq!(reject_all_text(&combined_run.doc, StoryRef::Body), "North\nSouth");
+
+    // Control: Compare drops the deleted run before diffing so only the live inserted text appears.
+    let (cmp_run, cmp_run_res) = compare_docs(&base, &rev_run, "compare-rev-ins-run-ctrl");
+    assert!(cmp_run_res["changes"].as_u64().unwrap() >= 1);
+    assert!(!cmp_run.doc.plain_text(StoryRef::Body).contains("old"));
+    assert_eq!(accept_all_text(&cmp_run.doc, StoryRef::Body), "North\nNew line\nSouth");
+    assert_eq!(reject_all_text(&cmp_run.doc, StoryRef::Body), "North\nSouth");
+}
+
 #[test]
 fn compare_handles_preexisting_tracked_deletions_in_both_inputs_and_mixed_same_paragraph() {
     // Different pre-existing deletions on each side, identical accept-resolved text.
