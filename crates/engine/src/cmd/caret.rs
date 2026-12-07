@@ -322,7 +322,7 @@ fn around_merge(s: &Session, l: &wordcraft_layout::DocLayout, from: &Pos, to: Po
             // Nothing below the merge: leave the table, to the first paragraph after it.
             None => {
                 let last = all.iter().rev().find(|q| q.0.starts_with(&prefix));
-                last.and_then(|last| all.iter().find(|q| *q > last && !q.0.starts_with(&prefix)).cloned())
+                last.and_then(|last| all.iter().find(|q| *q > last && !q.0.starts_with(&prefix) && !s.doc.in_covered_cell(from.story, q)).cloned())
             }
         }
     } else {

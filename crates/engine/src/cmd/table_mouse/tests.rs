@@ -862,3 +862,25 @@ fn up_into_a_merged_cell_that_ends_with_a_merged_nested_table_lands_in_a_visible
     assert!(focus.0.starts_with(&cell.0[..3]), "in the merged cell: {focus:?}");
     assert!(!s.doc.in_covered_cell(StoryRef::Body, focus), "in a cell that shows: {focus:?}");
 }
+
+#[test]
+fn down_from_a_nested_merge_at_its_last_row_skips_the_cells_an_outer_merge_covers() {
+    // An outer table of two rows, merged, whose first cell ends with a nested table; the next
+    // paragraph in document order is in the outer cell the merge covers.
+    let mut s = table_session(2, 1);
+    let at = table_path(&s);
+    let mut nested = Table::new(3, 2, 50.0);
+    nested.merge(1, 2, 0, 0);
+    {
+        let outer = s.doc.table_mut(StoryRef::Body, &at).unwrap();
+        outer.merge(0, 1, 0, 0);
+        outer.rows[0].cells[0].blocks = vec![std::sync::Arc::new(Block::Table(nested))];
+    }
+    let mut inner = at.0.clone();
+    inner.extend([0, 0, 0, 1, 0, 0]);
+    assert!(s.doc.para(StoryRef::Body, &Path(inner.clone())).is_some(), "the start is a paragraph: {inner:?}");
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path(inner), off: 0 });
+    s.run("caret.down", &json!({})).unwrap();
+    let focus = &s.sel.focus.path;
+    assert!(!s.doc.in_covered_cell(StoryRef::Body, focus), "in a cell that shows: {focus:?}");
+}
