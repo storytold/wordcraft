@@ -409,8 +409,10 @@ fn compare_handles_tracked_deletions_in_tables_footnotes_endnotes_and_text_boxes
         !cmp_orphan.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::Footnote),
         "deleted footnote reference must not adopt an orphaned footnote part"
     );
+}
 
-    // 5. Text box tracked deletion on both sides.
+#[test]
+fn compare_handles_tracked_deletions_in_text_boxes() {
     let make_tb_doc = |tb_text: &str, del_word: Option<&str>| {
         let mut s = Session::new(Document::from_text("Main body."));
         s.run("insert.textBox", &json!({"text": tb_text})).unwrap();
@@ -581,8 +583,11 @@ fn compare_equal_path_strips_foreign_insertions_across_adjacent_authors_tables_a
     assert!(cmp_mark.doc.body[0].as_para().unwrap().mark.ins.is_none(), "foreign mark ins must be stripped on equal paragraph");
     assert_eq!(accept_all_text(&cmp_mark.doc, StoryRef::Body), "Alpha\nBeta");
     assert_eq!(reject_all_text(&cmp_mark.doc, StoryRef::Body), "Alpha\nBeta");
+}
 
-    // 5. Whole-paragraph pre-existing insertion in base removed in revised: Compare preserves the
+#[test]
+fn compare_whole_block_delete_preserves_base_pending_insertions() {
+    // 1. Whole-paragraph pre-existing insertion in base removed in revised: Compare preserves the
     //    base's pending `ins` alongside Compare's `del`, so neither Accept All nor Reject All
     //    leaves unaccepted base text behind.
     let mut base_whole_ins = Document::from_text("Extra\nKeep");
@@ -605,7 +610,7 @@ fn compare_equal_path_strips_foreign_insertions_across_adjacent_authors_tables_a
     assert_eq!(accept_all_text(&cmp_whole.doc, StoryRef::Body), "Keep");
     assert_eq!(reject_all_text(&cmp_whole.doc, StoryRef::Body), "Keep");
 
-    // 6. Deleted base footnote carrying another author's pending insertion also preserves base `ins`.
+    // 2. Deleted base footnote carrying another author's pending insertion also preserves base `ins`.
     let mut base_fn_ins = session_with_note("Keep", "Draft note.", false).doc;
     let base_fn_id = base_fn_ins.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::Footnote).map(|(&id, _)| id).unwrap();
     let ins_rev = base_fn_ins.revisions.len() as u32;
