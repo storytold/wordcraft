@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use craft::ui::primitives::textures::MAX_TEXTURE;
 
-use super::{DocLayout, Hash, Hasher, Page, Placed, Pos, Rect, WordApp, json};
+use super::{DocLayout, Hash, Hasher, Page, Placed, Rect, WordApp, json};
 
 /// Streams `Debug` formatting directly into a [`Hasher`] without intermediate `String` allocations.
 struct HashFmt<'a>(&'a mut std::collections::hash_map::DefaultHasher);
