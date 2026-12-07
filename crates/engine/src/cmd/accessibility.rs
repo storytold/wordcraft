@@ -236,7 +236,7 @@ impl Checker<'_> {
 /// Flag a bare image file name, while allowing descriptions that mention one.
 fn looks_like_image_filename(description: &str) -> bool {
     let Some((stem, extension)) = description.rsplit_once('.') else { return false };
-    stem.chars().next().is_some_and(char::is_alphanumeric)
+    stem.trim_start_matches('_').chars().next().is_some_and(char::is_alphanumeric)
         && stem.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
         && matches!(
             extension.to_ascii_lowercase().as_str(),
@@ -307,6 +307,8 @@ mod tests {
             ("", "Red square", false, false),
             ("DECORATIVE.png", "", true, false),
             ("HIDDEN.png", "", false, true),
+            ("_DSC2041.JPG", "", false, false),
+            ("__--.JPG", "", false, false),
         ];
         let body = cases.map(|_| "Drawing").join("\n");
         let mut doc = Document::from_text(&body);
@@ -339,6 +341,7 @@ mod tests {
                 (&json!([0]), &json!("error"), &json!("Missing alternative text")),
                 (&json!([1]), &json!("error"), &json!("Alternative text is a file name")),
                 (&json!([2]), &json!("error"), &json!("Alternative text is a file name")),
+                (&json!([11]), &json!("error"), &json!("Alternative text is a file name")),
             ]
         );
     }
