@@ -191,14 +191,20 @@ impl Checker<'_> {
                 continue;
             }
             let titled = o.frame().is_some_and(|(_, _, f)| !f.alt.title.trim().is_empty());
-            let described = !o.alt_text().trim().is_empty() || titled;
-            if !described && !self.speaks_for_itself(o) {
-                let (rule, issue) = match o {
-                    InlineObject::Graphic { .. } => ("altText", "Chart or diagram has no alternative text"),
-                    _ => ("altText", "Missing alternative text"),
-                };
+            let description = o.alt_text().trim();
+            let issue = if matches!(o, InlineObject::Image { ole: None, .. }) && looks_like_image_filename(description) {
+                Some("Alternative text is a file name")
+            } else if description.is_empty() && !titled && !self.speaks_for_itself(o) {
+                Some(match o {
+                    InlineObject::Graphic { .. } => "Chart or diagram has no alternative text",
+                    _ => "Missing alternative text",
+                })
+            } else {
+                None
+            };
+            if let Some(issue) = issue {
                 self.push(json!({
-                    "kind": "error", "rule": rule, "issue": issue, "what": kind_of(o), "where": path.0, "pos": pos, "select": select,
+                    "kind": "error", "rule": "altText", "issue": issue, "what": kind_of(o), "where": path.0, "pos": pos, "select": select,
                     "fix": "Describe it in the Alt Text pane (object.altText), or mark it decorative",
                     "action": {"label": "Mark as decorative", "command": "object.altText", "params": {"decorative": true}},
                 }));
@@ -297,6 +303,17 @@ impl Checker<'_> {
     }
 }
 
+/// Flag a bare image file name, while allowing descriptions that mention one.
+fn looks_like_image_filename(description: &str) -> bool {
+    let Some((stem, extension)) = description.rsplit_once('.') else { return false };
+    stem.trim_start_matches('_').chars().next().is_some_and(char::is_alphanumeric)
+        && stem.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "avif" | "bmp" | "emf" | "gif" | "heic" | "heif" | "ico" | "jpeg" | "jpg" | "png" | "svg" | "tif" | "tiff" | "webp" | "wmf"
+        )
+}
+
 fn kind_of(o: &InlineObject) -> &'static str {
     match o {
         InlineObject::Image { ole: Some(_), .. } => "object",
@@ -342,6 +359,62 @@ mod tests {
             .iter()
             .map(|i| (i["kind"].as_str().unwrap().to_string(), i["rule"].as_str().unwrap_or("").to_string()))
             .collect()
+    }
+
+    #[test]
+    fn picture_alt_text_reports_standalone_filenames_only() {
+        use wordcraft_doc::para::{AltText, Float, InlineObject};
+        use wordcraft_doc::{Path, StoryRef};
+
+        let cases = [
+            ("", "", false, false),
+            ("IMG_2041.png", "", false, false),
+            (" scanned-v2.JPEG ", "", false, false),
+            ("Red square in the upper left", "", false, false),
+            ("Map of the town reproduced from IMG_2041.png", "", false, false),
+            ("X", "", false, false),
+            ("picture", "", false, false),
+            ("v2.1", "", false, false),
+            ("", "Red square", false, false),
+            ("DECORATIVE.png", "", true, false),
+            ("HIDDEN.png", "", false, true),
+            ("_DSC2041.JPG", "", false, false),
+            ("__--.JPG", "", false, false),
+        ];
+        let body = cases.map(|_| "Drawing").join("\n");
+        let mut doc = Document::from_text(&body);
+        doc.core.title = "Accessibility fixture".into();
+        for (index, (description, title, decorative, hidden)) in cases.into_iter().enumerate() {
+            let picture = InlineObject::Image {
+                media: "fixture.png".into(),
+                w: 20.0,
+                h: 20.0,
+                alt: description.into(),
+                float: Float { alt: AltText { title: title.into(), decorative, ..Default::default() }, hidden, ..Default::default() },
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            };
+            let para = doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+            para.insert_object(para.text.len(), picture, &Default::default()).unwrap();
+        }
+        let report = Session::new(doc).run("file.accessibility", &json!({})).unwrap();
+        let issues: Vec<_> = report["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|issue| issue["rule"] == "altText")
+            .map(|issue| (&issue["where"], &issue["kind"], &issue["issue"]))
+            .collect();
+        assert_eq!(
+            issues,
+            [
+                (&json!([0]), &json!("error"), &json!("Missing alternative text")),
+                (&json!([1]), &json!("error"), &json!("Alternative text is a file name")),
+                (&json!([2]), &json!("error"), &json!("Alternative text is a file name")),
+                (&json!([11]), &json!("error"), &json!("Alternative text is a file name")),
+            ]
+        );
     }
 
     #[test]
