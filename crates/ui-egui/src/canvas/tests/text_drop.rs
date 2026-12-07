@@ -33,6 +33,11 @@ fn at_off(h: &mut H, off: usize) -> Pos2 {
 
 /// Press at `from`, move to `to` in four steps (running `mid` there), release.
 fn press_drag(h: &mut H, from: Pos2, to: Pos2, mods: egui::Modifiers, mid: impl FnOnce(&mut H)) {
+    press_drag_release(h, from, to, to, mods, mid);
+}
+
+/// [`press_drag`], letting go at `release` (where `mid` left the pointer).
+fn press_drag_release(h: &mut H, from: Pos2, to: Pos2, release: Pos2, mods: egui::Modifiers, mid: impl FnOnce(&mut H)) {
     use egui::{Event, PointerButton};
     h.event(Event::ModifiersChanged(mods));
     h.event(Event::PointerMoved(from));
@@ -44,7 +49,7 @@ fn press_drag(h: &mut H, from: Pos2, to: Pos2, mods: egui::Modifiers, mid: impl 
         h.app_frame();
     }
     mid(h);
-    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: mods });
+    h.event(Event::PointerButton { pos: release, button: PointerButton::Primary, pressed: false, modifiers: mods });
     steps(h, 3);
     h.event(Event::ModifiersChanged(egui::Modifiers::NONE));
     // Past the double-click time, so the next press starts a new run of clicks.
@@ -116,7 +121,7 @@ fn escape_or_a_click_leaves_selected_text_in_place() {
     assert_eq!(selection(&h), (Pos::body(0, 4), Pos::body(0, 10)), "and the selection stays");
     // Dragged away and back onto the selection: nothing moves, the caret is put there.
     let back = at_off(&mut h, 8);
-    press_drag(&mut h, from, to, egui::Modifiers::NONE, |h| {
+    press_drag_release(&mut h, from, to, back, egui::Modifiers::NONE, |h| {
         for _ in 0..4 {
             h.event(egui::Event::PointerMoved(back));
             h.app_frame();
@@ -153,6 +158,86 @@ fn a_press_off_the_selection_still_selects() {
     press_drag(&mut h, from, to, egui::Modifiers::NONE, |_| {});
     assert_eq!(body(&h), "The quick brown fox jumps");
     assert_eq!(selection(&h), (Pos::body(0, 6), Pos::body(0, 16)));
+}
+
+/// On a Mac (the browser build on one included) Option is the copy key: the platform is the
+/// window's, not the build's.
+#[test]
+fn option_copies_dragged_text_on_a_mac() {
+    let mut h = window();
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Mac);
+    steps(&mut h, 2);
+    let (from, to) = (at_off(&mut h, 6), at_off(&mut h, 16));
+    press_drag(&mut h, from, to, egui::Modifiers::ALT, |h| {
+        assert_eq!(cursor(h), egui::CursorIcon::Copy);
+    });
+    assert_eq!(body(&h), "The quick brown quick fox jumps");
+}
+
+/// The selection changed during the drag (Shift+arrow): the release moves nothing, since the text
+/// that was picked up is no longer the selection.
+#[test]
+fn a_selection_changed_during_the_drag_is_not_moved() {
+    let mut h = window();
+    let (from, to) = (at_off(&mut h, 6), at_off(&mut h, 16));
+    press_drag(&mut h, from, to, egui::Modifiers::NONE, |h| {
+        h.state_mut().run("select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 11)})).unwrap();
+        h.app_frame();
+    });
+    assert_eq!(body(&h), "The quick brown fox jumps");
+}
+
+/// Selected text over a Behind Text picture: a click there without a drag still puts the caret
+/// where it was pressed.
+#[test]
+fn a_click_on_selected_text_over_a_behind_text_picture_puts_the_caret() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "The picture overlaps this line of text."})).unwrap();
+    let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+    a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 400})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "behindText"})).unwrap();
+    let pic = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    let c = a.session.layout().caret(&Pos::body(0, 6)).expect("caret");
+    a.run("arrange.bounds", json!({"page": c.page, "x": c.x - 30.0, "y": c.top - 5.0})).unwrap();
+    let text_start = if pic.off == 0 { pic.off + wordcraft_doc::para::OBJ.len_utf8() } else { 0 };
+    a.run("select.range", json!({"anchor": Pos::body(0, text_start + 4), "focus": Pos::body(0, text_start + 11)})).unwrap();
+    let mut h = harness(a, egui::vec2(1440.0, 900.0));
+    let from = at_off(&mut h, text_start + 6);
+    let r = h.state_mut().session.layout().object(&pic, 0).expect("the picture is laid out").rect;
+    let p = h.state_mut().session.layout().caret(&Pos::body(0, text_start + 6)).unwrap();
+    assert!(r.x < p.x && p.x < r.x + r.w && r.y < p.top && p.top < r.y + r.h, "the picture is under the press: {r:?}");
+    press_drag(&mut h, from, from, egui::Modifiers::NONE, |_| {});
+    assert_eq!(selection(&h), (Pos::body(0, text_start + 6), Pos::body(0, text_start + 6)), "the caret is where the click was");
+}
+
+/// Text dragged out of a header text box lands in another header text box under the pointer
+/// (header and footer objects are found apart from the body's).
+#[test]
+fn text_dragged_between_header_text_boxes_lands_in_the_other_box() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body")), Default::default());
+    a.run("insert.editHeader", json!({})).unwrap();
+    let header = a.session.sel.focus.clone();
+    let boxed = |a: &mut WordApp, text: &str, x: f32| {
+        a.run("caret.set", json!({"pos": header})).unwrap();
+        let id = a.run("insert.textBox", json!({"text": text})).unwrap()["story"].as_u64().unwrap() as u32;
+        a.run("arrange.bounds", json!({"page": 0, "x": x, "y": 20, "width": 120, "height": 40})).unwrap();
+        id
+    };
+    let (first, second) = (boxed(&mut a, "Alpha", 100.0), boxed(&mut a, "Beta", 320.0));
+    let in_box = |id: u32, off: usize| Pos { story: StoryRef::Part(id), path: wordcraft_doc::Path::top(0), off };
+    a.run("select.range", json!({"anchor": in_box(first, 0), "focus": in_box(first, 5)})).unwrap();
+    let mut h = harness(a, egui::vec2(1440.0, 900.0));
+    let screen = |h: &mut H, p: Pos| {
+        let c = h.state_mut().session.layout().caret(&p).expect("caret");
+        page_to_screen(h.state_mut(), c.page, c.x + 1.0, c.top + c.height / 2.0).expect("on screen")
+    };
+    let (from, to) = (screen(&mut h, in_box(first, 2)), screen(&mut h, in_box(second, 2)));
+    press_drag(&mut h, from, to, egui::Modifiers::NONE, |h| {
+        let d = h.state().canvas.text_drop.as_ref().expect("the press held the text");
+        assert_eq!(d.to.as_ref().map(|t| t.0.story), Some(StoryRef::Part(second)), "the drop caret is in the other box");
+    });
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Part(second)), "BeAlphata");
 }
 
 /// In a document protected as read only every drop is refused, so a press on the selection drags

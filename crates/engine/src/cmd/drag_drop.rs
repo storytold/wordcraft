@@ -42,7 +42,7 @@ pub fn why_not(s: &Session) -> Option<&'static str> {
 
 /// The text boxes and notes the text `a..b` carries: dropping it into one of them is refused.
 pub fn carried_stories(doc: &Document, a: &Pos, b: &Pos) -> BTreeSet<u32> {
-    carried(&doc.copy_range(a, b))
+    carried(doc, &doc.copy_range(a, b))
 }
 
 /// The drop point: a position, or a point on a page hit-tested in the selection's story (or
@@ -63,31 +63,47 @@ fn target(s: &mut Session, v: &Value) -> Result<Pos, CmdError> {
     Ok(s.doc.clamp(&to))
 }
 
-/// The text boxes and notes `frag` carries (their stories go wherever the text goes).
-fn carried(frag: &Fragment) -> BTreeSet<u32> {
+/// The text boxes and notes `frag` carries (their stories go wherever the text goes), with the
+/// boxes and notes inside those, followed through `doc`'s parts: a note's body is not in `frag`.
+fn carried(doc: &Document, frag: &Fragment) -> BTreeSet<u32> {
     let mut out: BTreeSet<u32> = frag.parts.keys().copied().collect();
     let blocks = frag.blocks.iter().chain(frag.parts.values().flat_map(|p| p.blocks.iter().map(|b| &**b)));
     for b in blocks {
-        notes_in(b, 0, &mut out);
+        stories_in(b, 0, &mut out);
+    }
+    // Each story is looked at once, so a chain of references that loops ends.
+    let mut todo: Vec<u32> = out.iter().copied().collect();
+    while let Some(id) = todo.pop() {
+        let Some(part) = doc.parts.get(&id) else { continue };
+        let mut found = BTreeSet::new();
+        for b in &part.blocks {
+            stories_in(b, 0, &mut found);
+        }
+        todo.extend(found.into_iter().filter(|f| out.insert(*f)));
     }
     out
 }
 
-fn notes_in(b: &wordcraft_doc::Block, depth: usize, out: &mut BTreeSet<u32>) {
+/// The notes and text boxes `b` refers to.
+fn stories_in(b: &wordcraft_doc::Block, depth: usize, out: &mut BTreeSet<u32>) {
     if depth > MAX_DEPTH {
         return;
     }
     match b {
         wordcraft_doc::Block::Para(p) => {
-            out.extend(p.objects.iter().filter_map(|o| match o {
-                InlineObject::NoteRef { id, .. } => Some(*id),
-                _ => None,
-            }));
+            for o in &p.objects {
+                match o {
+                    InlineObject::NoteRef { id, .. } => {
+                        out.insert(*id);
+                    }
+                    o => out.extend(o.text_boxes()),
+                }
+            }
         }
         wordcraft_doc::Block::Table(t) => {
             for cell in t.rows.iter().flat_map(|r| r.cells.iter()) {
                 for cb in &cell.blocks {
-                    notes_in(cb, depth.saturating_add(1), out);
+                    stories_in(cb, depth.saturating_add(1), out);
                 }
             }
         }
@@ -129,7 +145,7 @@ fn move_text(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Failed("nothing to move".into()));
     }
     if let StoryRef::Part(id) = to.story {
-        if carried(&frag).contains(&id) {
+        if carried(&s.doc, &frag).contains(&id) {
             return Err(CmdError::Failed("text can't be dropped into a text box or note it carries".into()));
         }
         // A comment's text is edited in its balloon; its anchor may be in the dragged text.
@@ -162,7 +178,8 @@ fn drop_fragment(s: &mut Session, frag: Fragment, a: Pos, b: Pos, to: Pos, copy:
         s.sel = Selection { anchor: a.clone(), focus: b.clone() };
         super::controls::check_delete(s, &a, &b)?;
         // With Track Changes on, a sentence or paragraph is recorded as moved, as cut and paste do.
-        if !super::moves::take_tracked(s, &a, &b, &frag.clipboard_text())? {
+        // The fragment's own characters, as the paste below compares them (`moves::take_paste`).
+        if !super::moves::take_tracked(s, &a, &b, &frag.plain_text())? {
             delete_selection(s)?;
         }
         super::controls::restore_placeholder(s)?;
@@ -339,6 +356,14 @@ mod tests {
         s.run("caret.set", &json!({"pos": {"block": 0, "off": 3}})).unwrap();
         s.run("review.reject", &json!({})).unwrap();
         assert_eq!(texts(&s), ["First one.", "Second one.", "Third one."]);
+        // A paragraph in a symbol font, whose shown text differs from its characters, is a move too.
+        let mut s = session("First one.\nSecond one.\nThird one.");
+        select(&mut s, (1, 0), (2, 0));
+        s.run("format.font", &json!({"name": "Wingdings"})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        drop_at(&mut s, 0, 0, false).unwrap();
+        let k = kinds(&mut s);
+        assert!(!k.is_empty() && k.iter().all(|k| k.starts_with("move")), "{k:?}");
     }
 
     #[test]
@@ -363,6 +388,18 @@ mod tests {
         assert!(s.run("edit.moveText", &json!({"to": in_box})).is_err());
         assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text, body);
         assert_eq!(s.doc.plain_text(boxed), "afterBox");
+        // Nor into a box inside a note the text refers to: the note would hold its own reference.
+        let mut s = session("Noted text.\nEnd.");
+        s.run("caret.set", &json!({"pos": {"block": 0, "off": 5}})).unwrap();
+        s.run("references.footnote", &json!({})).unwrap();
+        let note = s.sel.focus.story;
+        assert!(matches!(note, StoryRef::Part(_)), "the caret is in the note");
+        let id = s.run("insert.textBox", &json!({"text": "Box"})).unwrap()["story"].as_u64().unwrap() as u32;
+        assert!(s.doc.parts.contains_key(&id), "a box in the note");
+        s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 0)})).unwrap();
+        let in_box = json!({"story": {"part": id}, "path": [0], "off": 0});
+        assert!(s.run("edit.moveText", &json!({"to": in_box})).is_err(), "refused");
+        assert_eq!(s.doc.plain_text(StoryRef::Part(id)), "Box");
     }
 
     /// "Intro", a 2×2 table with "r0c0"… in its cells, "After", "End".

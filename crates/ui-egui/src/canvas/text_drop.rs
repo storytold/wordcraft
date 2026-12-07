@@ -2,7 +2,8 @@
 //! click distance the page's text tool drags it, showing a dashed drop caret where it would land
 //! (the view scrolls at its edges), and the release runs `edit.moveText` there, copying with Ctrl
 //! (Option on a Mac). A release without a drag, or back on the selection, is a click there; a
-//! release off the page area, or Escape, leaves everything as it was.
+//! release outside the page area, a selection changed during the drag, or Escape leaves everything
+//! as it was.
 
 use std::collections::BTreeSet;
 
@@ -31,6 +32,8 @@ pub(crate) struct TextDrop {
     pub(super) copy: bool,
     /// The text boxes and notes the dragged text carries: it can't land in them.
     carried: BTreeSet<u32>,
+    /// The selection that was picked up: a release moves it only while it is still the selection.
+    held: (Pos, Pos),
 }
 
 impl CanvasState {
@@ -40,15 +43,21 @@ impl CanvasState {
     }
 }
 
+/// Whether the window runs on a Mac, the browser build on one included: the platform the copy key
+/// follows.
+pub(super) fn mac(app: &WordApp) -> bool {
+    app.ctx.as_ref().map_or(cfg!(target_os = "macos"), |ctx| craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac)
+}
+
 /// Whether `m` holds the key that turns a text drag into a copy: Ctrl, or Option on a Mac.
-pub(super) fn copy_key(m: egui::Modifiers) -> bool {
-    if cfg!(target_os = "macos") { m.alt } else { m.command }
+pub(super) fn copy_key(m: egui::Modifiers, mac: bool) -> bool {
+    if mac { m.alt } else { m.command }
 }
 
 /// Whether a press with `m` held may pick up selected text: not Shift (extend), nor Alt (column
 /// select) or ⌘ (sentence) where those keys mean that. The copy key is allowed.
-pub(super) fn picks_up(m: egui::Modifiers) -> bool {
-    let other = if cfg!(target_os = "macos") { m.command || m.ctrl } else { m.alt };
+pub(super) fn picks_up(m: egui::Modifiers, mac: bool) -> bool {
+    let other = if mac { m.command || m.ctrl } else { m.alt };
     !m.shift && !other
 }
 
@@ -69,14 +78,16 @@ pub(super) fn on_selected_text(app: &WordApp, layout: &DocLayout, page: usize, x
 /// Holds the selected text under a press at `at` on `page` (#2449).
 pub(super) fn hold(app: &mut WordApp, at: Pos, page: usize, mods: egui::Modifiers) {
     app.canvas.column_drag = None;
+    let mac = mac(app);
     app.canvas.text_drop = Some(TextDrop {
         at,
         page,
-        sentence: !cfg!(target_os = "macos") && mods.command,
+        sentence: !mac && mods.command,
         started: false,
         to: None,
-        copy: copy_key(mods),
+        copy: copy_key(mods, mac),
         carried: BTreeSet::new(),
+        held: app.session.sel.ordered(),
     });
     app.session.set_page_hint(page);
 }
@@ -85,11 +96,12 @@ pub(super) fn hold(app: &mut WordApp, at: Pos, page: usize, mods: egui::Modifier
 /// box or a note when the text comes from one of those (but not one it carries).
 fn drop_point(app: &WordApp, layout: &DocLayout, carried: &BTreeSet<u32>, page: usize, x: f32, y: f32) -> Option<Pos> {
     let from = app.session.sel.focus.story;
+    let under = super::input::header_footer_box_under(app, layout, page, x, y, from).or_else(|| layout.story_at(page, x, y));
     let open = |s: StoryRef| {
         let carried = matches!(s, StoryRef::Part(id) if carried.contains(&id));
         (s == StoryRef::Body || matches!(part_kind(app, s), Some(PartKind::TextBox | PartKind::Footnote | PartKind::Endnote))) && !carried
     };
-    let story = match layout.story_at(page, x, y) {
+    let story = match under {
         Some(s) if s == from || (open(s) && open(from)) => s,
         _ => from,
     };
@@ -113,12 +125,13 @@ pub(super) fn drag(app: &mut WordApp, layout: &DocLayout, pages: &[PlacedPage], 
     };
     let carried_now = carried.as_ref().unwrap_or(&d.carried);
     let to = page_of(pages, p).and_then(|(page, x, y)| Some((drop_point(app, layout, carried_now, page, x, y)?, page)));
+    let mac = mac(app);
     let Some(d) = app.canvas.text_drop.as_mut() else { return };
     if let Some(c) = carried {
         d.started = true;
         d.carried = c;
     }
-    d.copy = copy_key(mods);
+    d.copy = copy_key(mods, mac);
     // Over a margin with no text to hit, the caret stays where it last was.
     if to.is_some() {
         d.to = to;
@@ -140,14 +153,16 @@ pub(super) fn release(app: &mut WordApp, p: Pos2, mods: egui::Modifiers, view: e
         }
         return true;
     }
-    // Let go over the ruler, the ribbon, a pane or outside the window: nothing moves.
-    if !view.contains(p) {
+    // Let go over the ruler, the ribbon, a pane or outside the window: nothing moves. Nor does it
+    // when the selection changed during the drag (Shift+arrow): the text picked up is not selected.
+    if !view.contains(p) || app.session.sel.ordered() != d.held {
         return true;
     }
     match d.to {
         Some((to, page)) if on_selection(app, &to) => click(app, &to, page),
         Some((to, page)) => {
-            let _ = app.run("edit.moveText", json!({ "to": to, "copy": copy_key(mods) }));
+            let copy = copy_key(mods, mac(app));
+            let _ = app.run("edit.moveText", json!({ "to": to, "copy": copy }));
             app.session.set_page_hint(page);
             app.canvas.glide.restart(craft::platform::clock::monotonic_ms());
         }

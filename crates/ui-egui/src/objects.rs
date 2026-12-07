@@ -681,8 +681,11 @@ impl ObjectGesture {
     /// object that never became a drag, which is a click on the text under it.
     pub(crate) fn release(mut self, app: &mut WordApp, layout: &DocLayout, body: &PageBody, p: &ToolPointer, cx: &mut ToolContext) -> bool {
         if self.pending_behind {
-            // No drag threshold was crossed: let the text click finish normally.
+            // No drag threshold was crossed: let the text click finish normally, a press that held
+            // selected text included (its release puts the caret there, #2449).
+            let held = app.canvas.text_drop.take();
             app.canvas.cancel_text_drag();
+            app.canvas.text_drop = held;
             return false;
         }
         // The canvas calls `drag` only when the pointer moves, so a modifier changed since then (Shift up

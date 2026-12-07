@@ -314,7 +314,7 @@ impl CanvasTool for PageTextTool<'_> {
         }
         // Dragged text shows Move, or Copy with the copy key held (#2449).
         if self.app.canvas.dragging_text() {
-            let copy = super::text_drop::copy_key(egui_mods(cx.mods));
+            let copy = super::text_drop::copy_key(egui_mods(cx.mods), super::text_drop::mac(&*self.app));
             return Cursor::System(if copy { CursorIcon::Copy } else { CursorIcon::Move });
         }
         // Off the paper the arrow shows, except while a drag that began on the page is still held.
@@ -506,7 +506,7 @@ fn handle_primary_press(
     // A press on the selected text holds it: a drag moves it, a click puts the caret there (#2449).
     if clicks == 1
         && story == app.session.sel.focus.story
-        && super::text_drop::picks_up(mods)
+        && super::text_drop::picks_up(mods, super::text_drop::mac(app))
         && super::text_drop::on_selected_text(app, layout, page, x, y)
     {
         super::text_drop::hold(app, pos, page, mods);
@@ -543,12 +543,20 @@ fn handle_primary_press(
     false
 }
 
+/// The header or footer text box under the point, when `story` is in a header or footer (or a text
+/// box there): `DocLayout::story_at` leaves header and footer objects out.
+pub(super) fn header_footer_box_under(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32, story: StoryRef) -> Option<StoryRef> {
+    let host = if part_kind(app, story) == Some(PartKind::TextBox) { text_box_host(app, layout).unwrap_or(StoryRef::Body) } else { story };
+    let in_hf = matches!(part_kind(app, host), Some(PartKind::Header | PartKind::Footer));
+    if in_hf { layout.header_footer_text_box_at(page, x, y).map(StoryRef::Part) } else { None }
+}
+
 fn pointer_story(app: &WordApp, layout: &DocLayout, page: usize, x: f32, y: f32, story: StoryRef) -> StoryRef {
     let is_note = |s| matches!(part_kind(app, s), Some(PartKind::Footnote | PartKind::Endnote));
     let is_box = |s| part_kind(app, s) == Some(PartKind::TextBox);
     let host = if is_box(story) { text_box_host(app, layout).unwrap_or(StoryRef::Body) } else { story };
     let in_hf = matches!(part_kind(app, host), Some(PartKind::Header | PartKind::Footer));
-    let hf_box = if in_hf { layout.header_footer_text_box_at(page, x, y).map(StoryRef::Part) } else { None };
+    let hf_box = header_footer_box_under(app, layout, page, x, y, story);
     match (hf_box, layout.story_at(page, x, y)) {
         (Some(b), _) => b,
         (None, Some(s)) if is_note(s) => s,
