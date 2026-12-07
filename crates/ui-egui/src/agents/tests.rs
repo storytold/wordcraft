@@ -10,6 +10,7 @@ use craft::automation::agents::{AgentLink, AgentSwitch, CONNECTION_FILE, find_wi
 use craft::automation::client::ControlClient;
 use craft::automation::control::{ControlRequest, Reply};
 use serde_json::json;
+use wordcraft_engine::file_access::AutomationRoots;
 
 use super::Agents;
 use crate::{Services, WordApp, control};
@@ -196,4 +197,37 @@ fn an_agents_shortcut_saves_only_inside_its_folder() {
 
     h.state_mut().run("file.save", json!({})).unwrap();
     assert!(outside.is_file(), "the person's own save writes it");
+}
+
+/// A request `wordcraft-cli mcp` sent for its roots runs only while they are the roots the window
+/// confines agents to now, whatever the settings file says (RFC-0015 §6): other roots, or a window
+/// with none, refuse it before it runs. The roots are taken out of the parameters either way, and a
+/// request without them (a `--control` script, the launcher's route) is left as it is.
+#[test]
+fn a_request_runs_only_for_the_roots_the_window_confines_agents_to() {
+    use crate::app::bind_agent_roots;
+    let base = std::env::temp_dir().join(format!("wordcraft-bound-roots-{}", std::process::id()));
+    let (mine, other) = (base.join("mine"), base.join("other"));
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let active = AutomationRoots::new(Some(&mine), Some(&mine)).unwrap().unwrap();
+    let shown = |p: Option<&Path>| p.unwrap().to_string_lossy().into_owned();
+    let (read, write) = (shown(active.read_root()), shown(active.write_root()));
+    let other = AutomationRoots::new(Some(&other), Some(&other)).unwrap().unwrap();
+    let elsewhere = shown(other.write_root());
+
+    let mut params = serde_json::json!({"command": "file.save", "agentRoots": {"read": read, "write": write}});
+    assert!(bind_agent_roots(&mut params, Some(&active)).is_ok(), "its own roots");
+    assert_eq!(params, serde_json::json!({"command": "file.save"}), "taken out before the request runs");
+    for (r, w) in [(&read, &elsewhere), (&elsewhere, &write), (&elsewhere, &elsewhere)] {
+        let mut params = serde_json::json!({"agentRoots": {"read": r, "write": w}});
+        assert!(bind_agent_roots(&mut params, Some(&active)).is_err(), "read {r}, write {w}");
+    }
+    let mut params = serde_json::json!({"agentRoots": {"read": read}});
+    assert!(bind_agent_roots(&mut params, Some(&active)).is_err(), "a root left out");
+    let mut params = serde_json::json!({"agentRoots": {"read": read, "write": write}});
+    assert!(bind_agent_roots(&mut params, None).is_err(), "a window with no agent folders");
+    let mut params = serde_json::json!({"command": "file.save"});
+    assert!(bind_agent_roots(&mut params, None).is_ok() && params == serde_json::json!({"command": "file.save"}), "no roots sent");
+    let _ = std::fs::remove_dir_all(&base);
 }

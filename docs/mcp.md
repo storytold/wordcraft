@@ -40,9 +40,11 @@ Agents work in the WordCraft window you have open: you see the document change, 
 
    `mcp` never starts without both roots (shared rule 18), and it sends calls to the window only
    when the roots are the window's agent folders, so the window enforces the same roots as the CLI
-   (RFC-0015 §6). With other roots it says so on standard error and works headless in them. If you
-   choose other agent folders later, calls to the window are refused until `mcp` is restarted with
-   the new folders.
+   (RFC-0015 §6). With other roots it says so on standard error and works headless in them. Each
+   call carries the roots, and the window runs it only while they are the folders it confines
+   agents to at that moment; otherwise it refuses the call. So if you choose other agent folders
+   later, calls are refused until `mcp` is restarted with the new folders. Saved agent folders must
+   be absolute paths for this route.
 
 While agents may use the window:
 

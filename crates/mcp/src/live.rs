@@ -99,15 +99,32 @@ pub fn how_to_let_agents_in() -> &'static str {
     }
 }
 
-/// Whether `folders` (the window's agent folders) are `read` and `write`, compared as resolved paths:
-/// only then does the window enforce the same roots as a CLI given them (RFC-0015 §6). A folder
-/// that is missing or can't be resolved matches nothing.
+/// Whether `folders` (the window's saved agent folders) are `read` and `write`, compared as
+/// resolved paths: then `mcp` sends its calls to the window, which checks each against the roots it
+/// confines agents to now ([`AGENT_ROOTS`]). A saved folder that is relative (the window resolves it
+/// in its own working folder, not this one), missing or can't be resolved matches nothing.
 pub fn same_folders(folders: &AgentFolders, read: Option<&Path>, write: Option<&Path>) -> bool {
-    let same = |a: Option<&Path>, b: Option<&Path>| match (a.map(std::fs::canonicalize), b.map(std::fs::canonicalize)) {
+    let same = |a: Option<&Path>, b: Option<&Path>| match (a.filter(|a| a.is_absolute()).map(std::fs::canonicalize), b.map(std::fs::canonicalize)) {
         (Some(Ok(a)), Some(Ok(b))) => a == b,
         _ => false,
     };
     same(folders.read.as_deref(), read) && same(folders.write.as_deref(), write)
+}
+
+/// The request parameter that carries the roots `mcp` was started with to the window, which runs
+/// the request only while they are the roots it confines agents to (RFC-0015 §6).
+pub const AGENT_ROOTS: &str = "agentRoots";
+
+/// `params` with [`AGENT_ROOTS`] set to `read` and `write`, so the window checks them against its
+/// own roots when it runs the request rather than this process reading its settings file.
+fn bound_to_roots(params: Value, read: &Path, write: &Path) -> Result<Value, String> {
+    let mut params = match params {
+        Value::Object(map) => map,
+        Value::Null => serde_json::Map::new(),
+        _ => return Err("a request to the window must take named parameters, so it can carry this server's roots".into()),
+    };
+    params.insert(AGENT_ROOTS.into(), serde_json::json!({"read": read.to_string_lossy(), "write": write.to_string_lossy()}));
+    Ok(Value::Object(params))
 }
 
 /// What `mcp` needs to find the window, and to work without one.
@@ -210,18 +227,10 @@ impl Backend for Live {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match self.shared.resolve()? {
             Route::Window(window) => {
-                // Given roots, the window takes the call only while its agent folders are those roots
-                // (RFC-0015 §6): the person may have chosen other folders since `mcp` started.
-                if let (Some(read), Some(write)) = (&self.read_root, &self.write_root) {
-                    let folders = read_agent_settings(&self.config_dir).folders_with(self.default_folder.as_deref());
-                    if !same_folders(&folders, Some(read), Some(write)) {
-                        return Err(format!(
-                            "{APP_NAME}'s agent folders are no longer the roots this server was started with ({}, {}): restart it with the folders in File › Options › Agents as the roots",
-                            read.display(),
-                            write.display()
-                        ));
-                    }
-                }
+                let params = match (&self.read_root, &self.write_root) {
+                    (Some(read), Some(write)) => bound_to_roots(params, read, write)?,
+                    _ => params,
+                };
                 window.lock().unwrap_or_else(PoisonError::into_inner).call(method, params)
             }
             Route::Headless(session) => session.lock().unwrap_or_else(PoisonError::into_inner).call(method, params),

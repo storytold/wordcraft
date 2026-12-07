@@ -101,6 +101,11 @@ an agent sends, with the commands those keys fire. What the person does in the w
 confined. `ui.inspect` reports the link as `agentLink`: `port`, `launchFlags` (a `--control` server
 runs instead), `error`, `mcpFlag` and `launcher` (the switch names WordCraft).
 
+A request may carry `"agentRoots": {"read": DIR, "write": DIR}` in its params; `wordcraft-cli mcp`
+adds the roots it was started with to every request. The window takes it out and runs the request
+only while those are exactly the roots it confines agents to at that moment (resolved paths), and
+otherwise refuses it before it runs (RFC-0015 §6). A request without it is handled as before.
+
 ## Delivery and startup failures
 
 If the accept thread cannot start, startup reports that the control server is off and removes

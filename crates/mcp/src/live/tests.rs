@@ -81,7 +81,7 @@ fn serve_window(settings: &std::path::Path) -> mpsc::Receiver<Value> {
                 while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
                     let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                     let reply = if authenticated {
-                        json!({"id": request["id"], "ok": true, "result": {"window": request["method"]}})
+                        json!({"id": request["id"], "ok": true, "result": {"window": request["method"], "agentRoots": request["params"][AGENT_ROOTS]}})
                     } else {
                         if request["id"] == json!(0) || request["method"] == "auth" && request["id"] == json!(1) {
                             let _ = first.send(request.clone());
@@ -143,27 +143,45 @@ fn without_the_flag_the_saved_consent_lets_calls_reach_the_window() {
     assert!(live.has_ui());
 }
 
-/// Given roots, the window takes a call only while its agent folders are those roots (RFC-0015 §6):
-/// other roots are refused, never served in the window's own folders.
+/// Given roots, every call to the window carries them, so the window checks them against the roots
+/// it confines agents to when it runs the call (RFC-0015 §6) instead of this process trusting the
+/// settings file; without roots (the launcher's route with the flag) calls carry none.
 #[test]
-fn the_window_takes_calls_only_from_roots_that_are_its_agent_folders() {
-    let dir = Folder::new("same-roots");
-    let elsewhere = dir.sub("elsewhere");
+fn calls_to_the_window_carry_the_servers_roots() {
+    let dir = Folder::new("bound-roots");
+    let work = dir.sub("work");
     let mut cfg = config(&dir, |_| true);
-    let agent_folder = cfg.default_folder.clone().unwrap();
-    std::fs::create_dir_all(&agent_folder).unwrap();
     let settings = cfg.config_dir.clone();
-    cfg.read_root = Some(elsewhere.clone());
-    cfg.write_root = Some(elsewhere);
-    let mut other = Live::new(cfg);
-    let mut cfg = config(&dir, |_| true);
-    cfg.read_root = Some(agent_folder.clone());
-    cfg.write_root = Some(agent_folder);
-    let mut same = Live::new(cfg);
+    cfg.read_root = Some(work.clone());
+    cfg.write_root = Some(work.clone());
+    let mut bound = Live::new(cfg);
+    let mut unbound = Live::new(config(&dir, |_| true));
     let _frames = serve_window(&settings);
-    let refused = other.call("document.inspect", json!({})).unwrap_err();
-    assert!(refused.contains("agent folders"), "other roots: {refused}");
-    assert_eq!(same.call("document.inspect", json!({})).unwrap()["window"], "document.inspect", "its agent folders: the window answers");
+    let reply = bound.call("document.inspect", json!({"x": 1})).unwrap();
+    assert_eq!(reply["window"], "document.inspect");
+    let sent = &reply["agentRoots"];
+    assert_eq!(sent["read"].as_str().map(PathBuf::from), Some(work.clone()), "{reply}");
+    assert_eq!(sent["write"].as_str().map(PathBuf::from), Some(work), "{reply}");
+    assert!(bound.call("document.inspect", Value::Null).unwrap()["agentRoots"].is_object(), "no params: the roots still go");
+    assert!(unbound.call("document.inspect", json!({})).unwrap()["agentRoots"].is_null(), "no roots given: none sent");
+}
+
+/// A saved agent folder that is relative matches no root: the window resolves it in its own working
+/// folder, which isn't this process's.
+#[test]
+fn a_relative_saved_folder_matches_no_root() {
+    let dir = Folder::new("relative");
+    let work = dir.sub("work");
+    let folders = |read: PathBuf, write: PathBuf| {
+        let mut folders = AgentFolders::default();
+        (folders.read, folders.write) = (Some(read), Some(write));
+        folders
+    };
+    let absolute = folders(work.clone(), work.clone());
+    assert!(same_folders(&absolute, Some(&work), Some(&work)));
+    let cwd = std::env::current_dir().unwrap();
+    let relative = folders(PathBuf::from("."), PathBuf::from("."));
+    assert!(!same_folders(&relative, Some(&cwd), Some(&cwd)), "\".\" is the window's working folder, not this one");
 }
 
 /// Without the launcher's switch (the app then publishes no window) a call runs headless in the
