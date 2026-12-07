@@ -481,6 +481,23 @@ fn failed_web_saves_restore_the_save_stamps() {
     }
 }
 
+/// #7593: a web save to a format that can't be encrypted is refused while Encrypt with Password
+/// is set, so no download hands the browser the document in the clear.
+#[test]
+fn a_web_save_that_cannot_keep_the_password_downloads_nothing() {
+    let files = Arc::new(ScriptedFiles::new().in_browser());
+    let mut a = app_over(&files, wordcraft_doc::Document::from_text(UNSAVED));
+    a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
+    for id in ["file.save", "file.saveAs"] {
+        for name in ["memo.rtf", "memo.txt"] {
+            let result = a.run(id, json!({"path": name}));
+            assert!(result.as_ref().is_err_and(|e| e.contains("password")), "{id}: {name}: {result:?}");
+        }
+    }
+    assert!(files.requests().is_empty(), "nothing was handed to the browser");
+    assert!(a.session.dirty && a.session.password.is_some());
+}
+
 /// An explicit web PDF export keeps an existing PDF suffix regardless of ASCII case.
 #[test]
 fn web_pdf_export_keeps_an_existing_suffix_in_any_case() {

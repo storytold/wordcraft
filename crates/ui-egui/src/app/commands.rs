@@ -249,6 +249,9 @@ impl WordApp {
                 }
                 self.session.run("file.encrypt", &json!({"password": pw})).map_err(|e| e.to_string())?;
             }
+            if matches!(id, "file.save" | "file.saveAs") && !as_copy {
+                wordcraft_engine::cmd::file::check_keeps_password(&self.session, &name)?;
+            }
             // Like a failed native save, a failed serialization or delivery keeps the save stamps.
             let dirty_before = self.session.dirty;
             let before_stamp = (
