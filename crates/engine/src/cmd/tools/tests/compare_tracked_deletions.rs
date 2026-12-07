@@ -320,9 +320,15 @@ fn compare_handles_tracked_deletions_in_tables_footnotes_endnotes_and_text_boxes
     let (cmp_tbl_rev, res_tbl_rev) = compare_docs(&tbl_plain, &tbl_del, "table-rev-del");
     assert_eq!(res_tbl_rev["changes"], 0);
     assert!(!cmp_tbl_rev.doc.plain_text(StoryRef::Body).contains("draft"));
+    assert_eq!(cmp_tbl_rev.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "Cell value");
+    assert_eq!(accept_all_text(&cmp_tbl_rev.doc, StoryRef::Body).trim(), "Cell value");
+    assert_eq!(reject_all_text(&cmp_tbl_rev.doc, StoryRef::Body).trim(), "Cell value");
     let (cmp_tbl_base, res_tbl_base) = compare_docs(&tbl_del, &tbl_plain, "table-base-del");
     assert_eq!(res_tbl_base["changes"], 0);
     assert!(!cmp_tbl_base.doc.plain_text(StoryRef::Body).contains("draft"));
+    assert_eq!(cmp_tbl_base.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "Cell value");
+    assert_eq!(accept_all_text(&cmp_tbl_base.doc, StoryRef::Body).trim(), "Cell value");
+    assert_eq!(reject_all_text(&cmp_tbl_base.doc, StoryRef::Body).trim(), "Cell value");
 
     // 2. Footnote & endnote tracked deletions (both paired and newly inserted notes).
     let make_note_doc = |note_text: &str, del_word: Option<&str>, endnote: bool| {
@@ -570,6 +576,8 @@ fn compare_equal_path_strips_foreign_insertions_across_adjacent_authors_tables_a
     rev_multi.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.ins = Some(0);
     let (cmp_mark, res_mark) = compare_docs(&base_multi, &rev_multi, "adj-mark-ins");
     assert_eq!(res_mark["changes"], 0);
+    assert_all_revision_indices_valid(&cmp_mark.doc);
+    assert!(cmp_mark.doc.body[0].as_para().unwrap().mark.ins.is_none(), "foreign mark ins must be stripped on equal paragraph");
     assert_eq!(accept_all_text(&cmp_mark.doc, StoryRef::Body), "Alpha\nBeta");
     assert_eq!(reject_all_text(&cmp_mark.doc, StoryRef::Body), "Alpha\nBeta");
 
@@ -789,6 +797,10 @@ fn compare_prunes_notes_orphaned_by_deleted_text_box_anchors_and_preserves_share
         !cmp_rev.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::Footnote),
         "revised deleted text-box anchor must not adopt orphan footnote"
     );
+    assert!(
+        !cmp_rev.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox),
+        "revised deleted text-box anchor must not adopt orphan text box"
+    );
 
     // 3. Nested text box inside deleted text box holding a footnote (transitive reachability).
     let mut nested_doc = Document::from_text("Body.");
@@ -815,6 +827,10 @@ fn compare_prunes_notes_orphaned_by_deleted_text_box_anchors_and_preserves_share
     let (cmp_nested, res_nested) = compare_docs(&nested_doc, &plain, "del-nested-tb-fn");
     assert_eq!(res_nested["changes"], 0);
     assert!(!cmp_nested.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::Footnote));
+    assert!(
+        !cmp_nested.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox),
+        "both outer and inner deleted text-box parts must be pruned"
+    );
 
     // 4. Shared footnote: referenced inside deleted text box AND by a surviving body NoteRef.
     let clean_shared = session_with_note("Body.", "Shared note.", false).doc;
@@ -838,12 +854,26 @@ fn compare_prunes_notes_orphaned_by_deleted_text_box_anchors_and_preserves_share
     let (cmp_shared, res_shared) = compare_docs(&shared_doc, &clean_shared, "del-tb-shared-fn");
     assert_eq!(res_shared["changes"], 0, "shared footnote must survive deleted box anchor: {res_shared}");
     assert!(
+        !cmp_shared.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox),
+        "deleted text-box part must be pruned even when its footnote is shared"
+    );
+    let body_fn_id = cmp_shared.doc.body[0]
+        .as_para()
+        .unwrap()
+        .objects
+        .iter()
+        .find_map(|o| match o {
+            InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("surviving body NoteRef must remain");
+    assert!(
         cmp_shared
             .doc
             .parts
-            .values()
-            .any(|p| p.kind == wordcraft_doc::PartKind::Footnote && p.blocks[0].as_para().unwrap().plain_text().contains("Shared note.")),
-        "genuinely shared footnote must be preserved"
+            .get(&body_fn_id)
+            .is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote && p.blocks[0].as_para().unwrap().plain_text().contains("Shared note.")),
+        "genuinely shared footnote must be preserved and targeted by body NoteRef"
     );
 
     // 5. Unrelated previously unreferenced footnote part is preserved when another deleted text
@@ -864,16 +894,52 @@ fn compare_prunes_notes_orphaned_by_deleted_text_box_anchors_and_preserves_share
         .map(|p| p.blocks[0].as_para().unwrap().plain_text())
         .collect();
     assert_eq!(surviving_notes, vec!["Unrelated pre-existing note."]);
+    assert!(
+        !cmp_unrel.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox),
+        "deleted text-box part must be pruned while unrelated footnote survives"
+    );
 
     // 6. Shared text box: two anchors point to the same box, only one is deleted -> box and note survive.
-    let (mut shared_tb, tb_id, _) = doc_with_deleted_text_box_holding_footnote("Shared box note.");
-    shared_tb.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(0, text_box_shape(tb_id), &CharProps::default()).unwrap();
-    let shared_tb = roundtrip_docx(&shared_tb, "shared-tb-rt");
+    let (mut shared_tb_inmem, shared_tb_id, shared_tb_fn_id) = doc_with_deleted_text_box_holding_footnote("Shared box note.");
+    shared_tb_inmem
+        .para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .insert_object(0, text_box_shape(shared_tb_id), &CharProps::default())
+        .unwrap();
+    let assert_shared_box_and_note = |doc: &Document, ctx: &str| {
+        let anchors: Vec<u32> = doc.body[0].as_para().unwrap().objects.iter().filter_map(InlineObject::text_box).collect();
+        assert_eq!(anchors.len(), 1, "{ctx}: exactly one surviving text-box anchor must remain");
+        let tb_part = doc.parts.get(&anchors[0]).unwrap_or_else(|| panic!("{ctx}: surviving anchor must resolve to TextBox part"));
+        assert_eq!(tb_part.kind, wordcraft_doc::PartKind::TextBox, "{ctx}: anchored part must be a TextBox");
+        assert!(doc.plain_text(StoryRef::Part(anchors[0])).contains("Box"), "{ctx}: surviving text box keeps its text");
+        let note_id = tb_part
+            .blocks
+            .iter()
+            .filter_map(|b| b.as_para())
+            .flat_map(|p| p.objects.iter())
+            .find_map(|o| match o {
+                InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, .. } => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{ctx}: surviving text box must keep its Footnote NoteRef"));
+        assert!(
+            doc.parts.get(&note_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote),
+            "{ctx}: NoteRef inside surviving text box must resolve to Footnote part"
+        );
+        assert!(doc.plain_text(StoryRef::Part(note_id)).contains("Shared box note."), "{ctx}: surviving footnote keeps its text");
+    };
+    let (cmp_inmem_tb, res_inmem_tb) = compare_docs(&shared_tb_inmem, &plain, "shared-tb-inmem");
+    assert!(res_inmem_tb["changes"].as_u64().unwrap() >= 1);
+    assert!(cmp_inmem_tb.doc.parts.contains_key(&shared_tb_id), "in-memory shared text box part must survive");
+    assert!(cmp_inmem_tb.doc.parts.contains_key(&shared_tb_fn_id), "in-memory shared text box footnote must survive");
+    assert_shared_box_and_note(&cmp_inmem_tb.doc, "in-memory shared text box");
+
+    let shared_tb = roundtrip_docx(&shared_tb_inmem, "shared-tb-rt");
     let mut accepted_shared_tb = Session::new(shared_tb.clone());
     accepted_shared_tb.run("review.acceptAll", &json!({})).unwrap();
     let (cmp_shared_tb, res_shared_tb) = compare_docs(&shared_tb, &accepted_shared_tb.doc, "shared-tb-anchor");
     assert_eq!(res_shared_tb["changes"], 0, "shared text box must match accepted counterpart: {res_shared_tb}");
-    assert!(cmp_shared_tb.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::Footnote));
+    assert_shared_box_and_note(&cmp_shared_tb.doc, "round-tripped shared text box");
 
     // 7. Unreferenced (unshown) text box holding a NoteRef to a footnote whose body NoteRef was
     //    tracked-deleted: an unshown text box is not a live root (and `prune_text_boxes` drops it),
@@ -1238,7 +1304,12 @@ fn compare_compacts_many_alternating_deleted_runs_and_note_separators() {
     assert_eq!(res["changes"], 0, "compacted document must match expected: {res}");
     let out_p0 = cmp.doc.body[0].as_para().unwrap();
     assert_eq!(out_p0.plain_text(), "k0 k50 k100 k150 k200 ");
+    assert!(out_p0.runs.iter().all(|r| r.props.del.is_none()), "no deleted runs may survive compaction");
     assert_eq!(out_p0.objects.len(), 1, "only the surviving NoteRef remains");
+    assert!(
+        matches!(out_p0.objects.first(), Some(InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, .. }) if *id == kept_fn),
+        "surviving NoteRef must target the kept footnote"
+    );
     assert!(cmp.doc.parts.contains_key(&kept_fn), "surviving footnote must stay");
     assert!(!cmp.doc.parts.contains_key(&dropped_fn), "deleted footnote must be pruned");
     assert_eq!(cmp.doc.body[1].as_para().unwrap().mark.bold, Some(true), "emptied paragraph must keep first deleted run's formatting on mark");
@@ -1432,6 +1503,11 @@ fn compare_equal_paragraph_strips_foreign_formatting_and_preserves_base_record()
     assert_eq!(kept_ch.rev, 0);
     assert_eq!(cmp_base_fmt.doc.revisions[kept_ch.rev as usize].author, "Prior Author");
     assert_eq!(kept_ch.old.italic, None, "foreign old=italic must not survive");
+    let mut rej_base_fmt = Session::new(cmp_base_fmt.doc.clone());
+    rej_base_fmt.run("review.rejectAll", &json!({})).unwrap();
+    let rej_bf_props = rej_base_fmt.doc.body[0].as_para().unwrap().props_of_char(0);
+    assert_eq!(rej_bf_props.bold, None, "Reject All reverts base bold formatting");
+    assert_eq!(rej_bf_props.italic, None, "Reject All must not apply foreign italic");
 
     // 3. Equal-paragraph path when formatting comparison is skipped (`formatting: false` and
     //    `caseChanges: false` with different case): foreign fmt_change must still be stripped.
@@ -2507,6 +2583,12 @@ fn compare_equal_paragraph_preserves_matching_section_format_revision() {
     assert_eq!(kept_ch.rev, 0);
     assert_eq!(cmp_same.doc.revisions[kept_ch.rev as usize].author, "Prior");
     assert_eq!(kept_ch.old.margin_left, 72.0, "foreign old margin must not leak");
+    let mut rej_same = Session::new(cmp_same.doc.clone());
+    rej_same.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej_same.doc.body[0].as_para().unwrap().section.as_deref().unwrap().margin_left, 72.0, "Reject All restores base old margin");
+    let mut acc_same = Session::new(cmp_same.doc.clone());
+    acc_same.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc_same.doc.body[0].as_para().unwrap().section.as_deref().unwrap().margin_left, 50.0, "Accept All keeps matching margin");
 
     // 3. Differing visible section properties: Compare does not currently track section-property
     //    differences on equal paragraphs (pre-existing gap, so `changes == 0`); revised's foreign
