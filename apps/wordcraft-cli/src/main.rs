@@ -631,6 +631,12 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
         if to_pdf {
             params["metricFontNotices"] = json!(true);
         }
+        // `convert` writes a separate file and never re-saves the input, so an output that can't
+        // carry the password (pdf, html, txt) is a copy and stays plain, as the help says; one
+        // that can is still written with it.
+        if s.password.is_some() && !wordcraft_engine::io::can_encrypt(&o) {
+            params["copy"] = json!(true);
+        }
         s.run("file.save", &params)
     };
     let saved = r.map_err(|e| if strict { refusal(&mut s, e, markup, to_png.then_some(1)) } else { engine_error(e) })?;
