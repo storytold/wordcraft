@@ -856,6 +856,8 @@ fn an_imported_sources_file_adds_its_sources() {
 /// A workbook with several sheets (#334) shows Select Table; its answer loads that sheet.
 #[test]
 fn a_workbook_with_several_sheets_asks_which_one() {
+    use egui_kittest::kittest::Queryable;
+
     let dir = scratch("workbook");
     let book = dir.join("people.ods");
     let table = |name: &str, cells: &[&str]| {
@@ -886,7 +888,14 @@ fn a_workbook_with_several_sheets_asks_which_one() {
     assert_eq!(fields["sheets"], json!(["Notes", "Guests"]));
     assert_eq!(fields["headers"], json!(true));
     assert!(a.session.merge.headers.is_empty(), "nothing loads before a sheet is chosen");
-    a.load_recipients(json!({"path": book.to_string_lossy(), "headers": true, "sheet": 2})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1000.0, 750.0)).build_eframe(|_| a);
+    h.run_steps(4);
+    h.get_by_label("Guests").click();
+    h.run_steps(4);
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    let a = h.state();
+    assert!(a.dialog_host.open_dialogs().is_empty(), "choosing a worksheet closes Select Table");
     assert_eq!(a.session.merge.headers, vec!["Name"]);
     assert_eq!(a.session.merge.rows.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
