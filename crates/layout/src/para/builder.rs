@@ -313,6 +313,22 @@ impl<'a> Builder<'a> {
         self.font_notices.insert(notices)
     }
 
+    fn insert_cluster_font_notice(
+        &mut self,
+        substituted_mask: u64,
+        metric: Option<&MetricRun>,
+        source: &str,
+        complex: bool,
+        in_ea_font: bool,
+    ) -> u32 {
+        if substituted_mask == 0 && metric.is_none() {
+            0
+        } else {
+            let metric = metric.map(|run| run.notices(source, complex, in_ea_font)).unwrap_or_default();
+            self.font_notices.insert(FontNotices { metric, substituted_mask })
+        }
+    }
+
     /// Record that text asking for `font` (not installed) was drawn in `drawn`, once per pair;
     /// at most 64 pairs a paragraph, so a hostile file can't grow the list without bound. Symbol
     /// fonts (Symbol, Wingdings…) are drawn as their Unicode equivalents on purpose: not worth
@@ -623,12 +639,7 @@ impl<'a> Builder<'a> {
                 let (cs, ce) = if substituted { remap_range(&map_starts, &orig_of, sub.len(), gs, ge) } else { (gs, ge) };
                 let source = sub.get(cs..ce).unwrap_or("");
                 let substituted_mask = self.note_missing_fonts(source, key, (primary, primary_cs, primary_ea), &missing);
-                let font_notice = if substituted_mask == 0 && metric.is_none() {
-                    0
-                } else {
-                    let metric = metric.as_ref().map(|run| run.notices(source, key.complex, in_ea_font)).unwrap_or_default();
-                    self.font_notices.insert(FontNotices { metric, substituted_mask })
-                };
+                let font_notice = self.insert_cluster_font_notice(substituted_mask, metric.as_ref(), source, key.complex, in_ea_font);
                 self.clusters.push(Cluster {
                     font_notice,
                     start: base + a + cs,
