@@ -126,8 +126,10 @@ fn box_pass(px: &mut [[f32; 3]], w: usize, h: usize, along_x: bool) {
     let (lines, len, radius) = if along_x { (h, w, RADIUS_X) } else { (w, h, RADIUS_Y) };
     let at = |l: usize, i: usize| if along_x { l * w + i } else { i * w + l };
     let width = (2 * radius + 1) as f32;
+    let mut src: Vec<[f32; 3]> = Vec::with_capacity(len);
     for l in 0..lines {
-        let src: Vec<[f32; 3]> = (0..len).map(|i| px.get(at(l, i)).copied().unwrap_or([0.0; 3])).collect();
+        src.clear();
+        src.extend((0..len).map(|i| px.get(at(l, i)).copied().unwrap_or([0.0; 3])));
         for i in 0..len {
             let mut sum = [0.0_f32; 3];
             for k in 0..=2 * radius {
@@ -201,6 +203,7 @@ pub fn update(app: &mut WordApp, ctx: &Context) {
     let slot = app.canvas.blur.slot.take();
     if !app.ribbon_glass() {
         app.canvas.blur.thumbs.clear();
+        app.canvas.blur.layout = None;
         return;
     }
     let Some(view) = app.canvas.view_rect() else { return };
