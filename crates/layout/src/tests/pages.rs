@@ -607,7 +607,7 @@ fn outputs_first_pass_shows_stored_page_references() {
         &d,
         &mut LayoutCache::new(),
         &output,
-        (&std::collections::HashMap::new(), None),
+        (&std::collections::HashMap::new(), None, &Default::default()),
         &totals,
         true,
         (&crate::floats::EarlyFloats::new(), true),

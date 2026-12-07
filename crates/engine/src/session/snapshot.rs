@@ -19,6 +19,8 @@ impl Session {
         self.doc.ensure_nonempty();
         self.password = None;
         self.file_name = None;
+        // The file the old document was read from or saved to is not this one's (file.open stamps its own).
+        self.disk_stamp = None;
         // The old document's equation is gone: its editing session cannot carry over.
         self.math = None;
         self.sel = Selection::caret(self.doc.start_of(StoryRef::Body));
@@ -77,12 +79,15 @@ impl Session {
             pending_at,
             last_highlight: _,
             path: _,
+            // How the file looked when read or saved: like the file path, not an edit.
+            disk_stamp: _,
             file_name: _,
             // The custom dictionary file, like the file path: host wiring, not an edit.
             user_dict_path: _,
             default_user_dict_path: _,
             dirty,
             clipboard: _,
+            clipboard_styles: _,
             // Like the clipboard: what the next paste can make a move of.
             pending_move: _,
             clipboard_text: _,
@@ -103,7 +108,7 @@ impl Session {
             hf_return: _,
             hf_section: _,
             // Which navigated style change Accept/Reject acts on: it checks the selection itself.
-            review_style: _,
+            review_target: _,
             history,
             undo_evicted,
             redo,

@@ -157,13 +157,14 @@ impl WordApp {
         self.execute_command(id, params, false)
     }
 
-    /// Resolving a comment saves the text typed in its open edit first and flushes any reply
-    /// draft, but only after checking that the resolve target is valid (#9389). If saving the
-    /// open edit is refused, the comment stays unresolved and the draft is kept.
+    /// Resolving a comment saves the text typed in an open edit of its thread first and flushes
+    /// the thread's reply draft, but only after checking that the resolve target is valid (#9389).
+    /// Drafts in other threads stay drafts (#9390). If saving the open edit is refused, the
+    /// comment stays unresolved and the draft is kept.
     fn save_comment_drafts_before_resolve(&mut self, params: &Value) -> Result<(), String> {
-        if wordcraft_engine::cmd::review::resolve_comment_target(&self.session, params).is_ok() {
-            panes::commit_open_comment_edit(self)?;
-            let _ = panes::flush_reply_draft(self);
+        if let Ok(target) = wordcraft_engine::cmd::review::resolve_comment_target(&self.session, params) {
+            panes::commit_open_comment_edit(self, target)?;
+            let _ = panes::flush_resolved_reply_draft(self, target);
         }
         Ok(())
     }

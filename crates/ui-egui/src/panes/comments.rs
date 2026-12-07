@@ -246,13 +246,29 @@ pub(crate) fn commit_comment(app: &mut WordApp, id: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Write an editable draft before Resolve. A draft already waiting for Reopen must not
-/// block Reopen itself or a different thread's Resolve.
-pub(crate) fn commit_open_comment_edit(app: &mut WordApp) -> Result<(), String> {
-    if resolved_comment_draft(app).is_some() {
+/// Write an editable draft before Resolve of comment `target`. A draft already waiting for Reopen must not
+/// block Reopen itself or a different thread's Resolve, and a draft in another thread stays a draft (#9390).
+pub(crate) fn commit_open_comment_edit(app: &mut WordApp, target: u32) -> Result<(), String> {
+    if resolved_comment_draft(app).is_some() || app.canvas.comment_draft_id.is_some_and(|id| !same_discussion(&app.session.doc, id, target)) {
         return Ok(());
     }
     flush_edit_draft(app)
+}
+
+/// Whether comments `a` and `b` are in one discussion: `review.resolveComment` on either resolves both.
+fn same_discussion(doc: &Document, a: u32, b: u32) -> bool {
+    let root = |id: u32| {
+        let mut root = id;
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(root) {
+            match doc.comments.get(&root).and_then(|c| c.parent).filter(|p| doc.comments.contains_key(p)) {
+                Some(parent) => root = parent,
+                None => break,
+            }
+        }
+        root
+    };
+    root(a) == root(b)
 }
 
 fn edit_params(doc: &Document, id: u32, text: &str) -> Result<Option<Value>, String> {
@@ -356,23 +372,34 @@ fn flush_edit_draft(app: &mut WordApp) -> Result<(), String> {
     app.canvas.comment_draft_id.map_or(Ok(()), |id| commit_comment(app, id))
 }
 
-pub(crate) fn flush_reply_draft(app: &mut WordApp) -> Result<(), String> {
+fn flush_reply_draft(app: &mut WordApp) -> Result<(), String> {
     let selected = drafts(app).selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok());
     selected.map_or(Ok(()), |id| commit_reply(app, id))
 }
 
-/// Write a parked document's drafts while its session is temporarily addressed by the control
-/// channel. Like a resolve in the window, try both drafts and keep any the document refuses.
-pub(crate) fn flush_parked_comment_drafts(session: &mut Session, state: &mut CommentsPanelState, draft_id: &mut Option<u32>) {
+/// Post the reply draft before Resolve of comment `target`, when the reply is to that discussion (#9390).
+pub(crate) fn flush_resolved_reply_draft(app: &mut WordApp, target: u32) -> Result<(), String> {
+    let selected = drafts(app).selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok());
+    selected.filter(|id| same_discussion(&app.session.doc, *id, target)).map_or(Ok(()), |id| commit_reply(app, id))
+}
+
+/// Write a parked document's drafts in the discussion of comment `target` before the control channel
+/// resolves it. Like a resolve in the window, try both drafts, keep any the document refuses and
+/// leave other threads' drafts alone (#9390).
+pub(crate) fn flush_parked_comment_drafts(session: &mut Session, state: &mut CommentsPanelState, draft_id: &mut Option<u32>, target: u32) {
     reconcile_comment_draft(&session.doc, state, draft_id);
-    if let (Some(id), Some((_, _, text))) = (*draft_id, &state.editing) {
+    if let (Some(id), Some((_, _, text))) = (*draft_id, &state.editing)
+        && same_discussion(&session.doc, id, target)
+    {
         let params = edit_params(&session.doc, id, text);
         if params.is_ok_and(|params| params.is_none_or(|params| session.run("review.editComment", &params).is_ok())) {
             state.editing = None;
             *draft_id = None;
         }
     }
-    if let Some(id) = state.selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok()) {
+    if let Some(id) = state.selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok())
+        && same_discussion(&session.doc, id, target)
+    {
         let params = reply_params(&session.doc, id, &state.reply);
         if params.is_none_or(|params| session.run("review.reply", &params).is_ok()) {
             state.reply.clear();
