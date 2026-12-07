@@ -571,8 +571,8 @@ impl Document {
         let before = self.parts.len();
         self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(id));
         let gone = before - self.parts.len();
-        // A link to a missing part ends the chain there (its id may be reused).
-        if self.parts.values().any(|p| p.body.next.is_some_and(|n| !self.parts.contains_key(&n))) {
+        if gone > 0 {
+            // A link to a box that went ends the chain there (its id may be reused).
             let ids: std::collections::BTreeSet<u32> = self.parts.keys().copied().collect();
             for p in self.parts.values_mut() {
                 if p.body.next.is_some_and(|n| !ids.contains(&n)) {

@@ -477,7 +477,7 @@ fn prune_text_boxes_follows_chain_links_transitively() {
 }
 
 #[test]
-fn prune_text_boxes_clears_dangling_link_when_nothing_pruned() {
+fn prune_text_boxes_preserves_preexisting_dangling_link_when_nothing_pruned() {
     let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
     let mut d = Document::from_text("body");
     let head = d.add_part(PartKind::TextBox, para_of("head"));
@@ -493,7 +493,7 @@ fn prune_text_boxes_clears_dangling_link_when_nothing_pruned() {
     assert_eq!(d.prune_text_boxes(), 0);
     let kept: Vec<u32> = d.parts.keys().copied().collect();
     assert_eq!(kept, vec![head, tail, dangling]);
-    assert_eq!(d.parts[&dangling].body.next, None, "pre-existing dangling link cleared even when no boxes prune");
+    assert_eq!(d.parts[&dangling].body.next, Some(9999), "pre-existing dangling link left alone when no boxes prune");
     assert_eq!(d.parts[&head].body.next, Some(tail), "valid link untouched");
 }
 
