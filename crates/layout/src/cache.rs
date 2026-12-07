@@ -26,6 +26,7 @@ pub(crate) struct Key {
     /// Heights of the paragraph's inline boxes that resize to fit their text.
     pub(crate) fitted: u64,
     pub(crate) hide_deleted: HideDeleted,
+    pub(crate) section_end: bool,
     /// STYLEREF results in headers and footers ([`FieldCtx::styleref_key`]).
     pub(crate) sref: u64,
     /// The word being typed in this paragraph, left without a spelling squiggle.
@@ -156,6 +157,7 @@ pub(crate) fn env_hash(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOpt
     doc.settings.major_font.hash(&mut h);
     doc.settings.minor_font.hash(&mut h);
     doc.passthrough.get("wordcraft:theme.fonts").hash(&mut h);
+    doc.passthrough.get("wordcraft:settings.orig").hash(&mut h);
     // The compatibility mode changes paragraph layout too (widow control in table cells).
     doc.settings.compat_mode.hash(&mut h);
     opts.show_hidden.hash(&mut h);

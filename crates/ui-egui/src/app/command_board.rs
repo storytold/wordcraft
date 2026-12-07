@@ -54,17 +54,19 @@ const GATED_UI_COMMANDS: &[(&str, &str)] = &[
 ];
 
 /// Word feature catalog entries whose command is not yet registered in `registry`: each gets a
-/// catalog entry without a chord (preventing unregistered-command warnings) and a disabled state
-/// until an engine command takes its id.
-fn unimplemented_catalog_commands(registry: &wordcraft_engine::Registry) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+/// catalog entry with its ribbon path and no default chord, plus a disabled state until an engine
+/// command takes its id.
+fn unimplemented_catalog_commands(
+    registry: &wordcraft_engine::Registry,
+) -> impl Iterator<Item = (&'static str, &'static str, [&'static str; 2])> + '_ {
     let mut seen = HashSet::new();
     wordcraft_engine::catalog::CATALOG.lines().filter_map(move |line| {
         let mut parts = line.split('|');
-        let _tab = parts.next()?;
-        let _group = parts.next()?;
+        let tab = parts.next()?;
+        let group = parts.next()?;
         let feature = parts.next()?;
         let id = parts.next()?;
-        (registry.get(id).is_none() && seen.insert(id)).then_some((id, feature))
+        (registry.get(id).is_none() && seen.insert(id)).then_some((id, feature, [tab, group]))
     })
 }
 
@@ -116,7 +118,7 @@ impl CommandStatesCache {
             .chain(GATED_UI_COMMANDS.iter().map(|(id, _)| *id))
             .map(|id| (id, CommandRef::new(id), None))
             .collect();
-        let unimplemented = unimplemented_catalog_commands(&registry).map(|(id, _)| (id, CommandRef::new(id), None)).collect();
+        let unimplemented = unimplemented_catalog_commands(&registry).map(|(id, ..)| (id, CommandRef::new(id), None)).collect();
         let commands_dialog = (CommandRef::with_params("ui.dialog", json!({"name": "commands"})), None);
         let unavailable_hint = crate::widgets::command_hint("", "", Some("")).map(Arc::from);
         CommandStatesCache { registry, lang, registered, ui_commands, unimplemented, commands_dialog, unavailable_hint, hints: HashMap::new() }
@@ -146,6 +148,28 @@ const LINKED_EDIT: [craft::ui::runtime::commands::EditCommands; 5] = {
     use craft::ui::runtime::commands::EditCommands::{Copy, Cut, Paste, Redo, Undo};
     [Cut, Copy, Paste, Undo, Redo]
 };
+
+/// Customize Keyboard's path fallback for commands defined by the framework, looking up `id` in `registry`.
+pub(crate) fn linked_command_tab_in(id: &str, registry: &wordcraft_engine::Registry) -> Option<&'static str> {
+    LINKED_EDIT
+        .iter()
+        .any(|command| command.id() == id)
+        .then(|| registry.get(id).and_then(|spec| location_path(spec.location)).and_then(|path| path.first().copied()))
+        .flatten()
+}
+
+/// Customize Keyboard's path fallback for commands defined by the framework. Its category
+/// filters are function pointers, so keep only the built-in registry's linked tab names.
+pub(crate) fn linked_command_tab(id: &str) -> Option<&'static str> {
+    static TABS: std::sync::LazyLock<[(&'static str, Option<&'static str>); LINKED_EDIT.len()]> = std::sync::LazyLock::new(|| {
+        let registry = wordcraft_engine::cmd::registry();
+        LINKED_EDIT.map(|command| {
+            let id = command.id();
+            (id, linked_command_tab_in(id, &registry))
+        })
+    });
+    TABS.iter().find(|(linked, _)| *linked == id).and_then(|(_, tab)| *tab)
+}
 
 /// The English parts of a registry `location` (`Home › Font`, split as `i18n::location` does); `None` for no place.
 pub(crate) fn location_path(location: &str) -> Option<Vec<&str>> {
@@ -217,9 +241,9 @@ impl WordApp {
             for (id, label) in GATED_UI_COMMANDS {
                 defs.push(CommandDef::new(CommandRef::new(*id), tl!(*label), Scope::app()));
             }
-            for (id, feature) in unimplemented_catalog_commands(&registry) {
+            for (id, feature, path) in unimplemented_catalog_commands(&registry) {
                 if seen.insert(id) {
-                    defs.push(CommandDef::new(CommandRef::new(id), tl!(feature), Scope::app()));
+                    defs.push(CommandDef::new(CommandRef::new(id), tl!(feature), Scope::app()).with_path(path.map(str::to_owned).into()));
                 }
             }
             // Word's Alt chords (Alt+Q, Alt+F7, Ctrl+Alt+1â€¦) fire while the person types in the page:

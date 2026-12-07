@@ -83,6 +83,13 @@ impl WordApp {
                         self.cancel_closing();
                         return Err(e);
                     }
+                    if let Some(comment) = panes::resolved_comment_draft(self)
+                        && let Err(error) = panes::commit_comment(self, comment)
+                    {
+                        // Save cannot write the draft. Leave the window open so the comment can be reopened.
+                        self.cancel_closing();
+                        return Err(error);
+                    }
                     // A new document or an import-only Word file: ask where through Save As. The
                     // guard goes on once that has saved, on a later frame (#94).
                     if (self.session.path.is_none() || self.legacy_word_path()) && !self.browser_saves() {
@@ -534,7 +541,12 @@ impl WordApp {
             return false;
         }
         if self.quit_requested {
-            return true;
+            // A quit that found nothing unsaved: the close that ends it has committed the focused field's typed text,
+            // which is asked about like any other change (#8790). Once only, so an answered prompt is not asked again.
+            if !(std::mem::take(&mut self.quit_recheck) && self.has_unsaved_documents()) {
+                return true;
+            }
+            self.quit_requested = false;
         }
         // Nothing to save, also with no document open in this window (#1129) and none elsewhere.
         if !self.has_unsaved_documents() {
@@ -775,11 +787,13 @@ impl WordApp {
 
     /// AutoSave: write a saved document a couple of seconds after the last change. A failure is
     /// shown in the status bar and turns AutoSave off for the file until the user saves it again.
+    /// It never writes over the file once another program has changed it (#7069): that is such a
+    /// failure, and the user decides by saving (or reopening the file).
     pub(crate) fn autosave_tick(&mut self, now: f64) {
         if self.autosaves() && self.session.dirty && now - self.last_autosave > 2500.0 && self.canvas.glide.since_restart_ms(now) > 1500.0 {
             self.last_autosave = now;
             // AutoSave's writes aren't saves add-ins hear of (`autosave`).
-            if let Err(e) = self.session.run("file.save", &json!({"autosave": true})) {
+            if let Err(e) = self.session.run("file.save", &json!({"autosave": true, "ifUnchanged": true})) {
                 log::warn!("AutoSave failed: {e}");
                 self.autosave_path = None;
                 self.autosave_choice = None;

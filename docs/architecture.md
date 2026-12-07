@@ -1,6 +1,6 @@
 # WordCraft architecture
 
-> **Last reviewed:** 2026-10-28 · **Last updated:** 2026-11-05 · **Change:** minor (`collab` crate: live sessions, plugin protocol 2; previously minor (`plugin` crate: add-ins; previously trivial (the hostile-parameter test now has a sibling for `file.*`, `insert.picture` and `insert.textFromFile`; previously trivial: craft-proof's row says what a build without the Language data keeps: English spelling from an installed Hunspell English or the built-in list, rule hyphenation for Bulgarian, Turkish and Russian; previously minor: proofing moved out: `wordcraft-proof` is craft-libs' `craft-proof`, its Language data craft-i18n's `language-data/` embedded from `CRAFT_I18N_DIR`; previously major: crate and layer inventory, source counts, proofing languages and module boundaries re-measured from this checkout; previously minor: `proof` is per language: English and Polish; previously major: first committed version; `plan/architecture.md` is local-only) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
+> **Last reviewed:** 2026-10-28 · **Last updated:** 2026-12-05 · **Change:** trivial (document the layering rules enforced by `cargo xtask layers`, including `craft-ui`, `craft-ui-test-kit`, `craft-window` and `craft-update` staying at L6+; previously minor (`collab` crate: live sessions, plugin protocol 2; previously minor (`plugin` crate: add-ins; previously trivial: the hostile-parameter test now has a sibling for `file.*`, `insert.picture` and `insert.textFromFile`; previously trivial: craft-proof's row says what a build without the Language data keeps: English spelling from an installed Hunspell English or the built-in list, rule hyphenation for Bulgarian, Turkish and Russian; previously minor: proofing moved out: `wordcraft-proof` is craft-libs' `craft-proof`, its Language data craft-i18n's `language-data/` embedded from `CRAFT_I18N_DIR`; previously major: crate and layer inventory, source counts, proofing languages and module boundaries re-measured from this checkout; previously minor: `proof` is per language: English and Polish; previously major: first committed version; `plan/architecture.md` is local-only) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
 
 How WordCraft is built today. The longer design notes in
 `plan/architecture.md` are gitignored and local to the original author's machine; this file is the
@@ -39,6 +39,14 @@ crate name links to its source tree.
 | apps | [`wordcraft-cli`](../apps/wordcraft-cli/src) | 1,901 | `convert`, `text`, `inspect`, `run`, `commands`, `parity`, `mcp` and `zotero` |
 | apps | [`wordcraft-web`](../apps/wordcraft-web/src) | 1,159 | Browser build (eframe web runner, WebGPU with WebGL2 fallback) |
 | tooling | [`xtask`](../xtask/src) | 1,488 | Workspace maintenance and quality-gate commands, including `layers` |
+
+`cargo xtask layers` (`xtask/src/layers.rs`) enforces these rules across all workspace crates:
+
+- Every workspace crate must be listed in `TABLE` (`apps`, `xtask` and `testkit` are exempt or special-cased).
+- `Standalone` L0 crates (`control-key`, `validate`) may not depend on any workspace crate.
+- Normal, dev and build dependencies between layered crates must point strictly to lower layers, except the explicit intra-layer orderings (`doc` → `fonts` in L1, `docx` → `formats` in L2).
+- `testkit` may only be used as a dev-dependency, and itself may not depend on L6 crates.
+- Crates below L6 (`ui-egui`) may not depend on UI toolkit or windowing crates (`egui`, `eframe`, `winit`, `egui_kittest`, `rfd`, `bevy*`, `craft-ui`, `craft-ui-test-kit`, `craft-window`, `craft-update`).
 
 ## Data flow
 
@@ -80,6 +88,7 @@ crate name links to its source tree.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-05 | trivial | Documented the dependency layering rules enforced by `cargo xtask layers` and added `craft-ui`, `craft-ui-test-kit`, `craft-window` and `craft-update` to the below-L6 UI check (#6057) |
 | 2026-11-05 | trivial | `hostile_file_params_never_panic` runs `file.*`, `insert.picture` and `insert.textFromFile` with junk params and unusable paths (#3719) |
 | 2026-11-04 | minor | `collab` (L2): live sessions (plugin protocol 2); `plugin` reads add-ins' output all the time (the push channel); `engine` has the room, `collab.*` and per-user undo |
 | 2026-11-04 | minor | `plugin` (L3): out-of-process add-ins; `plugins.run` runs their answers as one undo step |

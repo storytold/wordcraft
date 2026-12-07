@@ -21,6 +21,8 @@ impl Session {
         self.macros_enabled = false;
         self.location_label = None;
         self.file_name = None;
+        // The file the old document was read from or saved to is not this one's (file.open stamps its own).
+        self.disk_stamp = None;
         // The old document's equation is gone: its editing session cannot carry over.
         self.math = None;
         self.sel = Selection::caret(self.doc.start_of(StoryRef::Body));
@@ -35,6 +37,7 @@ impl Session {
         self.edit_marks.clear();
         self.new_header_parts.clear();
         self.hf_return = None;
+        self.hf_section = None;
         self.go_back_step = 0;
         self.view.outline.collapsed.clear();
         self.view.follow_prefs(&self.prefs);
@@ -78,6 +81,8 @@ impl Session {
             pending_at,
             last_highlight: _,
             path: _,
+            // How the file looked when read or saved: like the file path, not an edit.
+            disk_stamp: _,
             file_name: _,
             // The custom dictionary file, like the file path: host wiring, not an edit.
             user_dict_path: _,
@@ -102,8 +107,9 @@ impl Session {
             // Headers just created to edit: closing checks they still exist and are empty.
             new_header_parts: _,
             hf_return: _,
+            hf_section: _,
             // Which navigated style change Accept/Reject acts on: it checks the selection itself.
-            review_style: _,
+            review_target: _,
             history,
             undo_evicted,
             redo,

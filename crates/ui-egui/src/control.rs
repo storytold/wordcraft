@@ -21,7 +21,7 @@
 mod handler;
 mod screenshots;
 
-pub(crate) use handler::close_refused;
+pub(crate) use handler::{close_refused, quit_refused};
 pub use handler::{handle, inspect};
 #[cfg(test)]
 mod doc_tests;

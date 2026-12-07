@@ -47,6 +47,34 @@ fn read_markup(clip: &ClipboardHandle, mime: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&flavor.data).into_owned()).filter(|t| !t.trim().is_empty())
 }
 
+/// The image URLs in a srcset, following its candidate URL and descriptor syntax.
+///
+/// A candidate URL ends at ASCII whitespace, as that syntax says; any other space is part of the
+/// URL (#8940).
+fn srcset_urls(srcset: &str) -> impl Iterator<Item = &str> {
+    let mut rest = srcset;
+    std::iter::from_fn(move || {
+        loop {
+            rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+            if rest.is_empty() {
+                return None;
+            }
+            let end = rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len());
+            let (raw_url, tail) = rest.split_at(end);
+            let url = raw_url.trim_end_matches(',');
+            rest = tail;
+            if url.is_empty() {
+                continue;
+            }
+            if !raw_url.ends_with(',') {
+                let descriptor_end = rest.find(',').unwrap_or(rest.len());
+                rest = if descriptor_end < rest.len() { &rest[descriptor_end + 1..] } else { "" };
+            }
+            return Some(url);
+        }
+    })
+}
+
 /// A browser image copy can carry a source address or the image's alt text alongside the bitmap.
 fn single_image_offer(html: &str, text: Option<&str>) -> bool {
     use craft_html::{Lexer, Token, unescape};
@@ -61,7 +89,12 @@ fn single_image_offer(html: &str, text: Option<&str>) -> bool {
     for token in Lexer::new(fragment) {
         match token {
             Token::Start(tag) if tag.name == "img" && image.is_none() => {
-                image = Some((tag.attr("src").unwrap_or_default(), tag.attr("alt").unwrap_or_default()));
+                image = Some((
+                    tag.attr("src").unwrap_or_default(),
+                    tag.attr("alt").unwrap_or_default(),
+                    tag.attr("title").unwrap_or_default(),
+                    tag.attr("srcset").unwrap_or_default(),
+                ));
             }
             Token::Start(tag) if wrapper(&tag.name) && tag.attrs.is_empty() => {}
             Token::Start(tag) if tag.name == "meta" && tag.attrs.len() == 1 && tag.has("charset") => {}
@@ -75,25 +108,35 @@ fn single_image_offer(html: &str, text: Option<&str>) -> bool {
             _ => return false,
         }
     }
-    let Some((src, alt)) = image else { return false };
+    let Some((src, alt, title, srcset)) = image else { return false };
     let text = text.unwrap_or_default().trim();
     let alt = alt.trim();
     let src = src.trim();
+    let title = title.trim();
+    let srcset = srcset.trim();
     text.is_empty()
         || text == alt
+        || text == title
         || text == src
+        || srcset_urls(srcset).any(|url| url.trim() == text)
         || text.split_once('\n').is_some_and(|(address, description)| address.trim() == src && description.trim() == alt)
+}
+
+pub(crate) enum PasteFill {
+    Continue,
+    BitmapIfEmpty,
+    Handled(Result<Value, String>),
 }
 
 /// Add what the system clipboard holds to a paste command's params: its text (the ribbon and
 /// context-menu Paste send none), its HTML and RTF, and for Paste Special its picture. Params a
-/// caller already gave are kept. `Some` when a picture paste was handled here.
-pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Result<Value, String>> {
+/// caller already gave are kept. For ordinary desktop Paste, unusable rich formats may leave
+/// a bitmap to try after the engine checks the content.
+pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill {
     if !is_paste(id) {
-        return None;
+        return PasteFill::Continue;
     }
-    let clip = handle(app)?;
-    let o = params.as_object_mut()?;
+    let (Some(clip), Some(o)) = (handle(app), params.as_object_mut()) else { return PasteFill::Continue };
     let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
     // A caller that captured ownership already (Paste Special's dialog) keeps that value.
     if !o.contains_key("privateClipboard") {
@@ -110,14 +153,14 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
             && paste_picture::names_picture_files(&text)
             && let Some(r) = paste_picture::paste(app, true)
         {
-            return Some(r);
+            return PasteFill::Handled(r);
         }
         o.insert("text".into(), Value::String(text));
     }
     // Keep Text Only needs nothing more; a caller that passed formats of its own (an agent, Paste
     // Special's OK) has them already.
     if id == "edit.pasteText" || ["html", "rtf", "picture"].iter().any(|k| o.contains_key(*k)) {
-        return None;
+        return PasteFill::Continue;
     }
     if let Some(html) = read_markup(&clip, HTML) {
         o.insert("html".into(), Value::String(html));
@@ -129,20 +172,23 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
         let text = o.get("text").and_then(Value::as_str);
         let html = o.get("html").and_then(Value::as_str);
         if text.is_none() && html.is_none() && !o.contains_key("rtf") {
-            return paste_picture::paste(app, true);
+            return paste_picture::paste(app, true).map_or(PasteFill::Continue, PasteFill::Handled);
         }
         if text.is_none()
             && app.session.math.is_none()
             && let Some(r) = paste_picture::paste(app, false)
         {
-            return Some(r);
+            return PasteFill::Handled(r);
         }
         if app.session.math.is_none()
             && !cfg!(target_arch = "wasm32")
             && html.is_some_and(|html| single_image_offer(html, text))
             && let Ok(Some(png)) = paste_picture::bitmap_png(&clip)
         {
-            return Some(paste_picture::insert_bitmap(app, &png));
+            return PasteFill::Handled(paste_picture::insert_bitmap(app, &png));
+        }
+        if text.is_none() && app.session.math.is_none() && !cfg!(target_arch = "wasm32") {
+            return PasteFill::BitmapIfEmpty;
         }
     }
     // Native bitmap/image formats are for other programs. Our own paste keeps the original
@@ -158,7 +204,7 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
             o.insert("picture".into(), Value::String(data));
         }
     }
-    None
+    PasteFill::Continue
 }
 
 /// Return whether the command result `r` contains any copied payload (text, HTML, RTF, or MathML).
@@ -313,8 +359,7 @@ pub(crate) mod testing {
     /// [`MemoryClipboard`] that also answers `read_files` from a held `text/uri-list`, as the system and event
     /// clipboards do (the framework's memory clipboard answers none, so a test of copied files would find the
     /// clipboard holding only the list's text).
-    #[derive(Default)]
-    struct FilesClipboard(MemoryClipboard);
+    struct FilesClipboard(MemoryClipboard, Option<&'static str>);
 
     impl ClipboardBackend for FilesClipboard {
         fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
@@ -326,6 +371,9 @@ pub(crate) mod testing {
         }
 
         fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+            if let Some(error) = self.1 {
+                return Err(ClipboardError::Other(error.into()));
+            }
             self.0.read_image(limit)
         }
 
@@ -350,7 +398,12 @@ pub(crate) mod testing {
 
     /// An empty document whose window's clipboard holds `flavors`.
     pub(crate) fn app_holding(flavors: &[Flavor]) -> WordApp {
-        let mut clipboard = Clipboard::new(FilesClipboard::default());
+        app_holding_with_image_error(flavors, None)
+    }
+
+    /// Supply a backend read error for bitmap offers the memory clipboard would treat as absent.
+    pub(crate) fn app_holding_with_image_error(flavors: &[Flavor], image_error: Option<&'static str>) -> WordApp {
+        let mut clipboard = Clipboard::new(FilesClipboard(MemoryClipboard::default(), image_error));
         if !flavors.is_empty() {
             let _ = clipboard.write(flavors).unwrap();
         }
@@ -550,5 +603,25 @@ mod tests {
         assert!(!a2.clipboard_published);
         assert!(a2.run("edit.copy", json!({})).is_err(), "Copy with nothing selected is refused");
         assert!(!a2.clipboard_published, "empty copy must not change published-copy state when false");
+    }
+
+    /// A srcset candidate URL ends at ASCII whitespace, so a space of another kind stays in the
+    /// URL, and a candidate that starts with one is read instead of looped over forever (#8940).
+    #[test]
+    fn srcset_candidate_urls_end_at_ascii_whitespace() {
+        // A candidate that starts with a non-breaking space used to spin in the parser forever, so
+        // the reading happens on its own thread and the test waits for it.
+        let urls = |srcset: &str| {
+            let srcset = srcset.to_string();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(srcset_urls(&srcset).map(str::to_string).collect::<Vec<_>>());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(10)).expect("reading a srcset should finish")
+        };
+        assert_eq!(urls("a.png,\u{a0}b.png"), ["a.png,\u{a0}b.png"]);
+        assert_eq!(urls("https://ex.test/a\u{a0}b.png"), ["https://ex.test/a\u{a0}b.png"]);
+        assert_eq!(urls("a.png 1x,\u{a0}b.png 2x"), ["a.png", "\u{a0}b.png"]);
+        assert_eq!(urls("a.png 1x, b.png 2x"), ["a.png", "b.png"]);
     }
 }
