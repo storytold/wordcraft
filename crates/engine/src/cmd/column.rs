@@ -200,6 +200,13 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
             delete(s, &segs)?;
+            // The paste replaces a block of text: it goes in at the caret left there, never
+            // spread over the cells as lines pasted at a caret in a table are (#6397).
+            if id.starts_with("edit.paste") {
+                let mut v = if v.is_object() { v.clone() } else { json!({}) };
+                v["replacesTextBlock"] = true.into();
+                return run(s, &v);
+            }
             run(s, v)
         }
         _ if mutates => {

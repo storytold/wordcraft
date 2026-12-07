@@ -141,3 +141,18 @@ fn a_copied_paragraph_with_the_start_of_the_next_stays_in_the_cell() {
     let Block::Table(t) = &t.blocks[0] else { panic!("a table") };
     assert_eq!(t.rows.len(), 2);
 }
+
+#[test]
+fn lines_pasted_over_a_block_selection_in_a_cell_replace_only_that_text() {
+    let mut s = dest(2, 1, 0, 0);
+    let mut t = s.doc.body[0].as_table().unwrap().clone();
+    t.rows[0].cells[0].blocks = Cell::with_text("prefix KEEP suffix").blocks;
+    s.doc.body[0] = Arc::new(Block::Table(t));
+    let at = |off| Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), off);
+    s.run("select.column", &json!({"anchor": at(7), "focus": at(11)})).unwrap();
+    s.run("edit.paste", &json!({"text": "a\nb", "privateClipboard": false})).unwrap();
+    let g = grid(&s);
+    assert_eq!(g.len(), 2);
+    assert!(g[0][0].contains("prefix") && g[0][0].contains("suffix") && !g[0][0].contains("KEEP"), "{g:?}");
+    assert_eq!(g[1][0], "d21");
+}

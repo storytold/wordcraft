@@ -319,7 +319,10 @@ fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
 fn paste(s: &mut Session, v: &Value) -> CmdResult {
     let pasted = super::paste::paste_content(s, v)?;
     // Several lines pasted in a table cell go one per cell down the column.
-    if let Some(cells) = super::paste::lines_as_cells(s, &pasted)
+    // Lines pasted over a block (column) selection replace that text, as before.
+    let replaces_text_block = v.get("replacesTextBlock").and_then(Value::as_bool).unwrap_or(false);
+    if !replaces_text_block
+        && let Some(cells) = super::paste::lines_as_cells(s, &pasted)
         && (super::paste_cells::paste_over_selection(s, &cells)? || super::paste_cells::overwrite_from_caret(s, &cells)?)
     {
         return sel_result(s);
