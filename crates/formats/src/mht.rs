@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use craft_html::{Lexer, Options, Token};
 use craft_mime::{Body, Part};
 use wordcraft_doc::{Document, SectionProps};
 
@@ -37,6 +38,28 @@ fn part_bytes(part: &Part) -> &[u8] {
     }
 }
 
+// Read only the head (which can be implicit), using the same lexer as the HTML importer.
+fn html_base_href(html: &str) -> Option<String> {
+    let options = Options { drop: &["script", "style", "title", "noscript"], ..Options::default() };
+    let mut templates = 0;
+    for token in Lexer::with(html.trim_start_matches('\u{feff}'), options) {
+        match token {
+            Token::Start(tag) if tag.name == "template" => templates += 1,
+            Token::End(name) if templates > 0 && name == "template" => templates -= 1,
+            _ if templates > 0 => (),
+            Token::Start(tag) if tag.name == "base" => {
+                if let Some(href) = tag.attr("href") {
+                    return Some(href);
+                }
+            }
+            Token::Start(tag) if matches!(tag.name.as_str(), "html" | "head" | "meta" | "link") => (),
+            Token::Text(text) if text.trim().is_empty() => (),
+            _ => break,
+        }
+    }
+    None
+}
+
 /// [`import`] onto `page`.
 pub fn import_on(bytes: &[u8], page: &SectionProps) -> Result<Document, String> {
     let msg = craft_mime::parse(bytes, &craft_mime::Limits::DEFAULT);
@@ -49,7 +72,9 @@ pub fn import_on(bytes: &[u8], page: &SectionProps) -> Result<Document, String> 
         return Ok(crate::txt::import_on(text, page));
     };
     let html = crate::html::decode_as(part_bytes(root), root.content_type.get("charset"));
-    let base = root.content_location().unwrap_or("");
+    let mime_location = root.content_location().unwrap_or("");
+    let html_base = html_base_href(&html).filter(|href| !href.trim().is_empty()).map(|href| craft_mime::resolve_location(mime_location, href.trim()));
+    let base = html_base.as_deref().unwrap_or(mime_location);
     let resources = craft_mime::Resources::of(&msg.root);
     let left = std::cell::Cell::new(PICTURE_BUDGET);
     let loader = |src: &str| -> Option<Arc<Vec<u8>>> {

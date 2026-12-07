@@ -16503,6 +16503,74 @@ fn a_single_file_web_page_saved_as_doc_opens_by_content() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn mhtml_uses_the_html_base_to_select_an_embedded_picture() {
+    let asset = tiny_png();
+    let decoy = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbaImage::from_pixel(2, 2, image::Rgba([30, 30, 200, 255]))),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let part = |folder: &str, id: &str, bytes: &[u8]| {
+        let encoded = wordcraft_formats::model::base64_encode(bytes);
+        format!(
+            "--B\r\nContent-Location: https://example.invalid/{folder}/bands.png\r\nContent-ID: <{id}>\r\n\
+             Content-Transfer-Encoding: base64\r\nContent-Type: image/png\r\n\r\n{encoded}\r\n"
+        )
+    };
+    let attachments = part("reports", "decoy", &decoy) + &part("assets", "asset", &asset);
+    let cases = [
+        ("absolute base", r#"<base href="https://example.invalid/assets/">"#, "bands.png", Some(&asset)),
+        ("relative base", r#"<base href="../assets/">"#, "bands.png", Some(&asset)),
+        (
+            "inert and later bases",
+            r#"<!-- <base href="./"> --><script>"<base href='./'>"</script><template><base href="./"></template>
+               <base target="_blank"><base HREF="..&#47;assets&#47;"><base href="./">"#,
+            "bands.png",
+            Some(&asset),
+        ),
+        ("no base", "", "bands.png", Some(&decoy)),
+        ("empty first base", r#"<base href=""><base href="../assets/">"#, "bands.png", Some(&decoy)),
+        ("absolute src", r#"<base href="./">"#, "https://example.invalid/assets/bands.png", Some(&asset)),
+        ("content ID", r#"<base href="./">"#, "cid:asset", Some(&asset)),
+        ("missing attachment", r#"<base href="../assets/">"#, "not-attached.png", None),
+    ];
+    let body = r#"<w:p><w:r><w:t>Before</w:t></w:r></w:p><w:altChunk r:id="rIdC"/><w:p><w:r><w:t>After</w:t></w:r></w:p>"#;
+    for (case, head, src, expected) in cases {
+        let archive = format!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"B\"\r\n\r\n\
+             --B\r\nContent-Location: https://example.invalid/reports/index.html\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+             <html><head>{head}</head><body><p><img src=\"{src}\" alt=\"Attachment fallback\"></p></body></html>\r\n\
+             {attachments}--B--\r\n"
+        );
+        let chunk = docx_with_chunk(body, "mht", "message/rfc822", archive.as_bytes());
+        for (name, input) in [("archive.mht", archive.as_bytes()), ("chunk.docx", chunk.as_slice())] {
+            let doc = crate::io::open_bytes(name, input).unwrap();
+            let saved = crate::io::save_bytes("reopened.docx", &doc).unwrap();
+            let reopened = crate::io::open_bytes("reopened.docx", &saved).unwrap();
+            let pictures: Vec<_> = reopened
+                .body
+                .iter()
+                .filter_map(|block| match &**block {
+                    wordcraft_doc::Block::Para(para) => Some(para),
+                    _ => None,
+                })
+                .flat_map(|para| &para.objects)
+                .filter_map(|obj| match obj {
+                    wordcraft_doc::InlineObject::Image { media, .. } => Some(reopened.media.get(media).unwrap().to_vec()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(pictures, expected.cloned().into_iter().collect::<Vec<_>>(), "{case} in {name}");
+            let text = reopened.plain_text(StoryRef::Body);
+            assert_eq!(text.contains("Attachment fallback"), expected.is_none(), "{case} in {name}");
+            if name == "chunk.docx" {
+                assert!(text.starts_with("Before\n") && text.ends_with("After"), "{case}: {text:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn alt_chunks_open_in_place_as_word_brings_them_in() {
     let png = wordcraft_formats::model::base64_encode(&tiny_png());
     let mht = format!(
