@@ -35,6 +35,12 @@ fn observation_contracts_are_current_and_reject_undeclared_consumption() {
 #[test]
 fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
     let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Err(err) = audit_crate_boundary(crate_root) {
+        panic!("{err}");
+    }
+}
+
+fn audit_crate_boundary(crate_root: &Path) -> Result<(), String> {
     let src_root = crate_root.join("src");
     let tests_root = crate_root.join("tests");
 
@@ -128,7 +134,7 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
         if rel == "src/package/authority.rs" {
             saw_authority = true;
             let prod_tokens = strip_cfg_test_items(&all_tokens);
-            assert_authority_pub_surface(&prod_tokens);
+            check_authority_pub_surface(&prod_tokens)?;
             continue;
         }
 
@@ -137,36 +143,41 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
         if rel.starts_with("src/") && !rel.ends_with("_tests.rs") {
             let prod_tokens = strip_cfg_test_items(&all_tokens);
             let prod_audit = audit_tokens(&prod_tokens);
-            assert!(
-                prod_audit.forbidden_authority.is_empty(),
-                "authority boundary violation in {rel} (production): forbidden tokens {:?} found outside package::authority",
-                prod_audit.forbidden_authority
-            );
-            assert!(
-                prod_audit.forbidden_struct_literals.is_empty(),
-                "authority boundary violation in {rel} (production): forbidden struct literals {:?} found outside package::authority",
-                prod_audit.forbidden_struct_literals
-            );
-            assert!(
-                prod_audit.zip_and_raw.is_empty(),
-                "authority boundary violation in {rel} (production): forbidden ZIP/raw-header tokens {:?} found outside package::authority",
-                prod_audit.zip_and_raw
-            );
+            if !prod_audit.forbidden_authority.is_empty() {
+                return Err(format!(
+                    "authority boundary violation in {rel} (production): forbidden tokens {:?} found outside package::authority",
+                    prod_audit.forbidden_authority
+                ));
+            }
+            if !prod_audit.forbidden_struct_literals.is_empty() {
+                return Err(format!(
+                    "authority boundary violation in {rel} (production): forbidden struct literals {:?} found outside package::authority",
+                    prod_audit.forbidden_struct_literals
+                ));
+            }
+            if !prod_audit.zip_and_raw.is_empty() {
+                return Err(format!(
+                    "authority boundary violation in {rel} (production): forbidden ZIP/raw-header tokens {:?} found outside package::authority",
+                    prod_audit.zip_and_raw
+                ));
+            }
         }
 
         // 2. Full file (including `#[cfg(test)]`, `*_tests.rs`, and `tests/**`):
         //    - Authority-internal and capability tokens have ZERO exceptions.
         let full_audit = audit_tokens(&all_tokens);
-        assert!(
-            full_audit.forbidden_authority.is_empty(),
-            "authority boundary violation in {rel}: forbidden tokens {:?} found outside package::authority",
-            full_audit.forbidden_authority
-        );
-        assert!(
-            full_audit.forbidden_struct_literals.is_empty(),
-            "authority boundary violation in {rel}: forbidden struct literals {:?} found outside package::authority",
-            full_audit.forbidden_struct_literals
-        );
+        if !full_audit.forbidden_authority.is_empty() {
+            return Err(format!(
+                "authority boundary violation in {rel}: forbidden tokens {:?} found outside package::authority",
+                full_audit.forbidden_authority
+            ));
+        }
+        if !full_audit.forbidden_struct_literals.is_empty() {
+            return Err(format!(
+                "authority boundary violation in {rel}: forbidden struct literals {:?} found outside package::authority",
+                full_audit.forbidden_struct_literals
+            ));
+        }
 
         //    - ZIP reader/writer identifiers and decoded raw-header signatures require an exact
         //      token-precise entry in `reviewed_exceptions`.
@@ -175,18 +186,26 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
             visited_exception_files.insert(rel.clone());
         }
         let unpermitted: Vec<&str> = full_audit.zip_and_raw.difference(&permitted_tokens).copied().collect();
-        assert!(
-            unpermitted.is_empty(),
-            "authority boundary violation in {rel}: unpermitted ZIP/raw-header tokens {unpermitted:?} outside reviewed exception list"
-        );
+        if !unpermitted.is_empty() {
+            return Err(format!(
+                "authority boundary violation in {rel}: unpermitted ZIP/raw-header tokens {unpermitted:?} outside reviewed exception list"
+            ));
+        }
         let stale: Vec<&str> = permitted_tokens.difference(&full_audit.zip_and_raw).copied().collect();
-        assert!(stale.is_empty(), "stale exception tokens in reviewed_exceptions for {rel}: {stale:?} are no longer present in the file");
+        if !stale.is_empty() {
+            return Err(format!("stale exception tokens in reviewed_exceptions for {rel}: {stale:?} are no longer present in the file"));
+        }
     }
 
-    assert!(saw_authority, "expected src/package/authority.rs to exist");
-    for exc in reviewed_exceptions.keys() {
-        assert!(visited_exception_files.contains(*exc), "stale file entry in reviewed_exceptions: {exc}");
+    if !saw_authority {
+        return Err("expected src/package/authority.rs to exist".to_string());
     }
+    for exc in reviewed_exceptions.keys() {
+        if !visited_exception_files.contains(*exc) {
+            return Err(format!("stale file entry in reviewed_exceptions: {exc}"));
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -237,6 +256,101 @@ fn lexical_boundary_scanner_decodes_escaped_byte_strings_and_ignores_ordinary_st
         string_audit.forbidden_authority,
         string_audit.forbidden_struct_literals
     );
+}
+
+#[test]
+fn raw_identifier_mutations_are_flagged_by_boundary_and_visibility_audits() {
+    // Direct scanner check: raw identifier spellings (`r#...`) must normalize to their plain
+    // identifiers for ZIP access, authority-internal names, calls, and struct literals.
+    let raw_zip_src = r#"
+        use r#zip::r#ZipArchive as ReviewZipArchive;
+        fn probe(_a: r#CentralDirectory) {
+            let _ = r#part_bytes();
+            let _ = r#SealedPackage { x: 1 };
+        }
+    "#;
+    let raw_audit = audit_tokens(&parse_tokens(raw_zip_src, "raw_ident_probe"));
+    assert_eq!(raw_audit.zip_and_raw, BTreeSet::from(["zip::", "ZipArchive"]));
+    assert_eq!(raw_audit.forbidden_authority, BTreeSet::from(["CentralDirectory", "part_bytes("]));
+    assert_eq!(raw_audit.forbidden_struct_literals, BTreeSet::from(["SealedPackage"]));
+
+    // Full temporary-copy audit covering Astra's raw-identifier mutation in an unlisted test file
+    // and raw spellings of private authority identifiers in the visibility audit.
+    let tmp = TempCrateCopy::from_current_crate();
+    audit_crate_boundary(&tmp.root).expect("unmodified temporary copy must pass full audit");
+
+    // Mutation 1: unlisted test file with `use r#zip::r#ZipArchive as ReviewZipArchive;`.
+    let unlisted_test = tmp.root.join("tests/it/raw_ident_mutation_probe.rs");
+    fs::write(&unlisted_test, "use r#zip::r#ZipArchive as ReviewZipArchive;\n").unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("raw-identifier ZIP import in unlisted test file must fail audit");
+    assert!(
+        err.contains("tests/it/raw_ident_mutation_probe.rs") && err.contains("zip::") && err.contains("ZipArchive"),
+        "expected audit error to flag raw ZIP import, got: {err}"
+    );
+    fs::remove_file(&unlisted_test).unwrap();
+
+    // Mutation 2: raw private authority type, function, and Withheld constructor in `authority.rs`.
+    let authority_path = tmp.root.join("src/package/authority.rs");
+    let orig_authority = fs::read_to_string(&authority_path).unwrap();
+
+    let pub_raw_type = format!("{orig_authority}\npub struct r#SealedEntry;\n");
+    fs::write(&authority_path, &pub_raw_type).unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("pub struct r#SealedEntry must fail visibility audit");
+    assert!(err.contains("SealedEntry"), "expected visibility error for SealedEntry, got: {err}");
+
+    let pub_raw_fn = format!("{orig_authority}\npub(crate) fn r#part_bytes() {{}}\n");
+    fs::write(&authority_path, &pub_raw_fn).unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("pub(crate) fn r#part_bytes must fail visibility audit");
+    assert!(err.contains("part_bytes"), "expected visibility error for part_bytes, got: {err}");
+
+    let raw_withheld_ctor = format!("{orig_authority}\nfn extra_withheld() {{ let _ = r#Withheld(()); }}\n");
+    fs::write(&authority_path, &raw_withheld_ctor).unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("extra r#Withheld(...) constructor must fail authority surface audit");
+    assert!(err.contains("Withheld"), "expected Withheld constructor count error, got: {err}");
+
+    let raw_sealed_pub_field = orig_authority.replacen("pub struct SealedPackage {", "pub struct r#SealedPackage {\n    pub leak: u8,", 1);
+    assert_ne!(raw_sealed_pub_field, orig_authority, "expected SealedPackage definition in authority.rs");
+    fs::write(&authority_path, &raw_sealed_pub_field).unwrap();
+    let err = audit_crate_boundary(&tmp.root).expect_err("pub field on r#SealedPackage must fail authority surface audit");
+    assert!(err.contains("SealedPackage"), "expected SealedPackage pub-field error, got: {err}");
+
+    fs::write(&authority_path, &orig_authority).unwrap();
+    audit_crate_boundary(&tmp.root).expect("restored temporary copy must pass full audit");
+}
+
+struct TempCrateCopy {
+    root: PathBuf,
+}
+
+impl TempCrateCopy {
+    fn from_current_crate() -> Self {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("wordcraft-validate-audit-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for sub in ["src", "tests"] {
+            let mut files = Vec::new();
+            collect_rs_files(&crate_root.join(sub), &mut files);
+            for src_path in files {
+                let rel = src_path.strip_prefix(crate_root).unwrap();
+                let dst_path = root.join(rel);
+                if let Some(parent) = dst_path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::copy(&src_path, &dst_path).unwrap();
+            }
+        }
+        Self { root }
+    }
+}
+
+impl Drop for TempCrateCopy {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 #[derive(Default)]
@@ -323,10 +437,22 @@ fn audit_tokens(tokens: &[TokenTree]) -> TokenAudit {
     out
 }
 
+fn normalize_ident_name(raw: &str) -> &str {
+    raw.strip_prefix("r#").unwrap_or(raw)
+}
+
+fn ident_eq_normalized(ident: &proc_macro2::Ident, expected: &str) -> bool {
+    let raw = ident.to_string();
+    normalize_ident_name(&raw) == expected
+}
+
 fn walk_tokens(tokens: &[TokenTree], sigs: &[ZipSignature; 5], out: &mut TokenAudit) {
     for (idx, tt) in tokens.iter().enumerate() {
         match tt {
-            TokenTree::Ident(ident) => audit_ident(tokens, idx, &ident.to_string(), out),
+            TokenTree::Ident(ident) => {
+                let raw = ident.to_string();
+                audit_ident(tokens, idx, normalize_ident_name(&raw), out);
+            }
             TokenTree::Literal(lit) => audit_literal(&lit.to_string(), sigs, out),
             TokenTree::Group(group) => {
                 let inner: Vec<TokenTree> = group.stream().into_iter().collect();
@@ -341,6 +467,7 @@ fn walk_tokens(tokens: &[TokenTree], sigs: &[ZipSignature; 5], out: &mut TokenAu
 }
 
 fn audit_ident(tokens: &[TokenTree], idx: usize, name: &str, out: &mut TokenAudit) {
+    let name = normalize_ident_name(name);
     if name == "zip" && is_path_colon_colon(tokens, idx + 1) {
         out.zip_and_raw.insert("zip::");
     }
@@ -530,29 +657,30 @@ fn is_mod_body(tokens: &[TokenTree], brace_idx: usize) -> bool {
 /// production stream. Module visibility and type privacy are the capability boundary; this check
 /// verifies that private internals stay private, `Withheld` has one constructor choke point, and
 /// `SealedPackage` exposes zero `pub` fields.
-fn assert_authority_pub_surface(prod: &[TokenTree]) {
+fn check_authority_pub_surface(prod: &[TokenTree]) -> Result<(), String> {
     let mut withheld_ctor_count = 0usize;
     count_withheld_ctors(prod, &mut withheld_ctor_count);
-    assert_eq!(
-        withheld_ctor_count, 1,
-        "expected exactly 1 constructor call site `Withheld(...)` in package/authority.rs (`CheckCtx::issue_withheld`), found {withheld_ctor_count}"
-    );
+    if withheld_ctor_count != 1 {
+        return Err(format!(
+            "expected exactly 1 constructor call site `Withheld(...)` in package/authority.rs (`CheckCtx::issue_withheld`), found {withheld_ctor_count}"
+        ));
+    }
 
     let forbidden_pub_types = ["SealedEntry", "RecordMeta", "RawDirectory", "RawDirectoryView", "UnconditionalArchiveFatalProof"];
     let forbidden_pub_fns = ["part_bytes", "part_decoded", "part_decode_error", "complete_records_sorted", "raw_directory_view", "set_incomplete"];
-    audit_authority_visibility(prod, &forbidden_pub_types, &forbidden_pub_fns);
+    audit_authority_visibility(prod, &forbidden_pub_types, &forbidden_pub_fns)?;
 
-    let sealed_body = find_struct_body(prod, "SealedPackage").expect("SealedPackage definition");
-    assert!(
-        !sealed_body.iter().any(|tt| matches!(tt, TokenTree::Ident(id) if id == "pub")),
-        "SealedPackage must not expose any pub or pub(...) fields"
-    );
+    let sealed_body = find_struct_body(prod, "SealedPackage").ok_or_else(|| "SealedPackage definition not found".to_string())?;
+    if sealed_body.iter().any(|tt| matches!(tt, TokenTree::Ident(id) if id == "pub")) {
+        return Err("SealedPackage must not expose any pub or pub(...) fields".to_string());
+    }
+    Ok(())
 }
 
 fn count_withheld_ctors(tokens: &[TokenTree], count: &mut usize) {
     for (idx, tt) in tokens.iter().enumerate() {
         match tt {
-            TokenTree::Ident(id) if id == "Withheld" => {
+            TokenTree::Ident(id) if ident_eq_normalized(id, "Withheld") => {
                 if matches!(tokens.get(idx + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
                     *count += 1;
                 }
@@ -566,12 +694,12 @@ fn count_withheld_ctors(tokens: &[TokenTree], count: &mut usize) {
     }
 }
 
-fn audit_authority_visibility(tokens: &[TokenTree], forbidden_types: &[&str], forbidden_fns: &[&str]) {
+fn audit_authority_visibility(tokens: &[TokenTree], forbidden_types: &[&str], forbidden_fns: &[&str]) -> Result<(), String> {
     let mut i = 0;
     while i < tokens.len() {
         if let TokenTree::Group(g) = &tokens[i] {
             let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-            audit_authority_visibility(&inner, forbidden_types, forbidden_fns);
+            audit_authority_visibility(&inner, forbidden_types, forbidden_fns)?;
         }
         if matches!(&tokens[i], TokenTree::Ident(id) if id == "pub") {
             let mut next = i + 1;
@@ -580,23 +708,25 @@ fn audit_authority_visibility(tokens: &[TokenTree], forbidden_types: &[&str], fo
             }
             if let (Some(TokenTree::Ident(kw)), Some(TokenTree::Ident(name))) = (tokens.get(next), tokens.get(next + 1)) {
                 let kw_s = kw.to_string();
-                let name_s = name.to_string();
-                if matches!(kw_s.as_str(), "struct" | "enum") && forbidden_types.contains(&name_s.as_str()) {
-                    panic!("{kw_s} {name_s} must remain private to package::authority");
+                let name_raw = name.to_string();
+                let name_s = normalize_ident_name(&name_raw);
+                if matches!(kw_s.as_str(), "struct" | "enum") && forbidden_types.contains(&name_s) {
+                    return Err(format!("{kw_s} {name_s} must remain private to package::authority"));
                 }
-                if kw_s == "fn" && forbidden_fns.contains(&name_s.as_str()) {
-                    panic!("fn {name_s} must remain private to package::authority");
+                if kw_s == "fn" && forbidden_fns.contains(&name_s) {
+                    return Err(format!("fn {name_s} must remain private to package::authority"));
                 }
             }
         }
         i += 1;
     }
+    Ok(())
 }
 
 fn find_struct_body(tokens: &[TokenTree], struct_name: &str) -> Option<Vec<TokenTree>> {
     for i in 0..tokens.len() {
         if matches!(&tokens[i], TokenTree::Ident(id) if id == "struct")
-            && matches!(tokens.get(i + 1), Some(TokenTree::Ident(name)) if name == struct_name)
+            && matches!(tokens.get(i + 1), Some(TokenTree::Ident(name)) if ident_eq_normalized(name, struct_name))
         {
             for tt in &tokens[i + 2..] {
                 if let TokenTree::Group(g) = tt
