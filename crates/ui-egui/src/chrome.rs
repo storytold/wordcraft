@@ -328,6 +328,10 @@ impl WordApp {
         self.ui.quick_access_toolbar.hash(&mut h);
         self.ui.show_discord.hash(&mut h);
         self.ui.backstage.hash(&mut h);
+        // The chat button comes and goes with the document's chat and its unread count: a new
+        // message must rebuild the memoized title bar.
+        crate::chat_ui::has_button(self).hash(&mut h);
+        self.collab.chat.unread.hash(&mut h);
         self.chrome.title_fit.step().hash(&mut h);
         self.chrome.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);
