@@ -2309,6 +2309,80 @@ fn paste_merge_formatting_keeps_a_character_styles_emphasis_not_a_paragraph_styl
     }
 }
 #[test]
+fn paste_merge_keeps_emphasis_only_in_scripts_the_source_shows() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+    use wordcraft_doc::{CharProps, Document, Path};
+
+    let latin = CharProps { bold: Some(true), italic: Some(true), ..Default::default() };
+    let split = CharProps { bold_cs: Some(false), italic_cs: Some(false), ..latin.clone() };
+    let complex = CharProps { bold: Some(false), italic: Some(false), bold_cs: Some(true), italic_cs: Some(true), ..Default::default() };
+    let inherited = CharProps { bold_cs: Some(true), italic_cs: Some(true), ..latin.clone() };
+    for (label, source_style, direct, expected) in [
+        ("marked complex", CharProps { cs: Some(true), ..Default::default() }, latin.clone(), (false, false)),
+        ("marked rtl", CharProps { rtl: Some(true), ..Default::default() }, split.clone(), (false, false)),
+        ("\u{e44}\u{e17}\u{e22} ", CharProps::default(), split.clone(), (false, false)),
+        ("\u{e44}\u{e17}\u{e22} Latin", CharProps::default(), split, (true, true)),
+        ("latin only", CharProps::default(), complex.clone(), (false, false)),
+        ("\u{e2a}\u{e2d}\u{e07}", CharProps::default(), complex, (true, true)),
+        ("explicit script off", CharProps { cs: Some(true), ..Default::default() }, CharProps { cs: Some(false), ..latin.clone() }, (true, true)),
+        ("paragraph only", inherited.clone(), CharProps::default(), (false, false)),
+        ("\u{e2a}\u{e32}\u{e21}", inherited.clone(), latin, (false, false)),
+        ("off", inherited, CharProps { bold: Some(false), italic: Some(false), ..Default::default() }, (false, false)),
+    ] {
+        let mut doc = Document::from_text(&format!("{label}\nTarget "));
+        Arc::make_mut(&mut doc.styles).upsert(Style { id: "Source".into(), kind: StyleKind::Paragraph, chr: source_style, ..Default::default() });
+        Arc::make_mut(&mut doc.styles).upsert(Style { id: "Target".into(), kind: StyleKind::Paragraph, ..Default::default() });
+        let source = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        source.props.style = Some("Source".into());
+        source.runs[0].props = direct;
+        doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Target".into());
+        let before = doc.body.clone();
+
+        let mut s = Session::new(doc);
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, label.len())}));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        let depth = s.undo_depth();
+        run(&mut s, "edit.pasteMerge", json!({}));
+        let p = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        assert_eq!(p.text, format!("Target {label}"));
+        assert_eq!(p.props.style.as_deref(), Some("Target"));
+        let pasted = p.props_of_char("Target ".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
+        assert_eq!((pasted.bold_cs == Some(true), pasted.italic_cs == Some(true)), expected, "{label}");
+        assert_eq!(s.undo_depth(), depth + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body, before);
+    }
+}
+
+#[test]
+fn paste_merge_uses_the_copied_documents_paragraph_style() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+    use wordcraft_doc::{CharProps, Document, Path};
+
+    let mut source = Document::from_text("Copied");
+    let mut target = Document::from_text("Target ");
+    let style =
+        Style { id: "SameName".into(), kind: StyleKind::Paragraph, chr: CharProps { cs: Some(true), ..Default::default() }, ..Default::default() };
+    Arc::make_mut(&mut source.styles).upsert(style.clone());
+    Arc::make_mut(&mut target.styles).upsert(Style { chr: CharProps::default(), ..style });
+    let p = source.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.style = Some("SameName".into());
+    p.runs[0].props.bold = Some(true);
+    let mut s = Session::new(source);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    s.add_document(target);
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.pasteMerge", json!({}));
+    let pasted = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(pasted.text, "Target Copied");
+    assert_ne!(pasted.props_of_char("Target ".len()).bold, Some(true));
+    assert_ne!(pasted.props_of_char("Target ".len()).bold_cs, Some(true));
+}
+
+#[test]
 fn pasted_rtf_sections_link_their_headers_to_the_previous() {
     // #1378: the RTF's own header part ids mean nothing in this document; a pasted section
     // break keeps its page but links its headers and footers to the previous section.
