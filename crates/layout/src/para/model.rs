@@ -178,7 +178,7 @@ pub struct Line {
     pub text_asc: f32,
     pub text_desc: f32,
     /// Room at the bottom of the line below its text or picture: multiple spacing's extra
-    /// leading, which Word lets a page's last line run into the bottom margin.
+    /// leading (none on a document grid), which Word lets a page's last line run into the bottom margin.
     pub leading: f32,
     /// Cluster index range.
     pub c0: usize,

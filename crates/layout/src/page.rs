@@ -60,8 +60,14 @@ pub(crate) struct PageBuilder<'a> {
     pub(crate) page_valign: wordcraft_doc::section::PageVAlign,
     /// The document's own footnote separators, laid out for the section's text width.
     pub(crate) seps: NoteSeps,
-    /// Where the last paragraph's lines ended: page count, column and y.
+    /// Where the last paragraph's lines ended: page count, column and y (none after one that drew
+    /// no box, all on a line it shares: the next member of its border group doesn't join it).
     pub(crate) para_end: Option<(usize, usize, f32)>,
+    /// The end of a border group whose member placed last ends this page or column so far
+    /// ([`group_end`]): put on the page as it is left, the next member then starting the next
+    /// page or column with a top border of its own (Word ends a group there); and how far down it
+    /// reaches.
+    pub(crate) group_close: (Vec<Placed>, f32),
     /// Per page: how many items were inserted at the front of its list (behind the text), so a
     /// [`Snap`] can take them out again.
     pub(crate) behind: Vec<usize>,
@@ -363,6 +369,7 @@ impl PageBuilder<'_> {
     /// footnotes, placed with the section state in effect (margins, gutter, separators).
     /// `new_page` starts with this; after it has run, `new_page` finds nothing left to finish.
     pub(crate) fn finish_page(&mut self) {
+        self.close_group();
         self.close_column_lines();
         self.apply_valign();
         // The page is aligned once: finishing it again before it is left moves nothing twice.
@@ -476,7 +483,7 @@ impl PageBuilder<'_> {
         }
     }
     /// Whether the body ends at the bottom margin, or at the top of a footer that reaches above
-    /// it: the page's last multiple-spaced line may leave its leading there (see `fit_height`).
+    /// it: the page's last multiple-spaced line may leave its leading there (see `hang_room`).
     /// Word lets it run past the footer's top as into the margin, whatever the footer holds (a
     /// page number, several lines of text, an empty paragraph): only the text has to end above it.
     pub(crate) fn at_margin(&self) -> bool {
@@ -504,6 +511,16 @@ impl PageBuilder<'_> {
         } else {
             self.body_bottom(body_top) - self.stack_h(&self.carry) - body_top
         }
+    }
+    /// How far a last line's leading may hang below the body: where [`Self::at_margin`] lets it,
+    /// into the bottom margin and past the top of a footer (#8345), but not past the page edge.
+    /// None in balanced columns shorter than the page (`at_margin` is false there): a pass fits
+    /// only when every line's whole box does. Columns as tall as the page keep it.
+    pub(crate) fn hang_room(&self) -> f32 {
+        if !self.at_margin() {
+            return 0.0;
+        }
+        (self.sect.page_h - self.bottom).max(0.0)
     }
     /// The bottom of the columns without balancing: above the footnotes.
     pub(crate) fn uncapped_bottom(&self) -> f32 {
@@ -544,12 +561,29 @@ impl PageBuilder<'_> {
     /// Move to the next column or page.
     pub(crate) fn advance(&mut self, block: usize, body_top: f32) {
         if self.col + 1 < self.cols.len() {
+            self.close_group();
             self.max_y = self.max_y.max(self.y);
             self.col += 1;
             self.y = self.top;
         } else {
             self.new_page(block, body_top);
         }
+    }
+    /// Ends a border group left open on the page or column being left (see `group_close`).
+    pub(crate) fn close_group(&mut self) {
+        let (close, reach) = std::mem::take(&mut self.group_close);
+        if !close.is_empty() {
+            // The column ends below the closing band: vertical alignment and the next section's
+            // start count it.
+            self.y = self.y.max(reach);
+        }
+        let behind = self.behind.last().copied().unwrap_or(0);
+        let Some(pg) = self.pages.last_mut() else { return };
+        let (end, n) = (pg.items.len().saturating_sub(behind), close.len());
+        pg.items.extend(close);
+        // A block that moved on whole left its mark at the end: it stays there, not a gap for
+        // justified vertical alignment.
+        self.block_marks.iter_mut().filter(|m| **m == end).for_each(|m| *m = m.saturating_add(n));
     }
     pub(crate) fn page(&mut self) -> Option<&mut Page> {
         self.pages.last_mut()

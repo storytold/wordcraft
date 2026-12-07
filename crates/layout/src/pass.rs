@@ -245,6 +245,7 @@ fn new_page_builder<'p>(
         page_valign: wordcraft_doc::section::PageVAlign::Top,
         seps: NoteSeps::default(),
         para_end: None,
+        group_close: (Vec::new(), 0.0),
         behind: Vec::new(),
         front: Vec::new(),
         max_y: 0.0,
@@ -669,6 +670,7 @@ pub(crate) fn layout_pass(
     // The rest of the endnotes after the last paragraph.
     let rest: Vec<u32> = endnotes.into_iter().map(|(id, _)| id).collect();
     place_endnotes(&mut ctx, &mut pb, rest, block);
+    pb.close_group();
     let mut pages = finish_pages(pb, doc, sections, mode.web);
     if mode.web {
         fit_web_page(&mut pages);
@@ -783,9 +785,12 @@ fn balance_pass<'a>(
             break;
         }
     }
+    // Columns as tall as the page let a last line's leading hang below them (`hang_room`, none
+    // with notes): that is no overflow, or the full pass would fail and be laid out relaxed.
+    let hang = if pb.notes.is_empty() { pb.hang_room() } else { 0.0 };
     pb.balance = None;
     pb.cap_columns();
-    pb.pages.len() == page + 1 && pb.content_bottom <= top + h + 0.5
+    pb.pages.len() == page + 1 && pb.content_bottom <= top + h + hang + 0.5
 }
 
 /// Balancing lays out at most this many pages again per pass (a block reaching the last page

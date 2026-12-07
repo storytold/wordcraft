@@ -416,7 +416,7 @@ impl<'e> Breaker<'e> {
             sc.end = LineEnd::Para;
         }
         let (c1, j, hyphen) = self.settle_clusters(pl, &mut sc);
-        let v = self.measure(pl, (sc.c0, c1));
+        let v = self.measure(pl, (sc.c0, c1), sc.end);
         self.align(pl, &mut sc, c1);
         let start = pl.clusters.get(sc.c0).map(|c| c.start).unwrap_or(pl.text_len);
         let stop = if c1 > sc.c0 { pl.clusters.get(c1 - 1).map(|c| c.end).unwrap_or(pl.text_len) } else { start };
@@ -543,7 +543,7 @@ impl<'e> Breaker<'e> {
     }
 
     /// The line's height, baseline and text extent.
-    fn measure(&self, pl: &ParaLayout, range: (usize, usize)) -> Measure {
+    fn measure(&self, pl: &ParaLayout, range: (usize, usize), end: LineEnd) -> Measure {
         let rp = &self.rp;
         let Extents { mut asc, mut desc, obj_asc, obj_desc, text, single } = self.extents(pl, range);
         let mut text_natural = asc + desc;
@@ -563,7 +563,14 @@ impl<'e> Breaker<'e> {
         let spacing = if let LineSpacing::Multiple(m) = rp.line_spacing { Some(m) } else { None };
         let pictures_alone = !text && obj_asc + obj_desc > 0.0 && spacing.is_some();
         let below = if pictures_alone { obj_desc } else { desc };
-        let text_pictures = if pictures_alone {
+        // At-least spacing below the pictures' height keeps no descent under a paragraph's last
+        // line of only pictures either (Word 365 probes on #1172: at least 12pt under 100–140pt
+        // pictures adds nothing); a list label is text there. Exact spacing has its own baseline (below).
+        // The label is on the first line, or on the next after an opening page break (`label_line`).
+        let label_here = self.first || (self.lines.len() == 1 && self.lines.first().is_some_and(|l| pl.only_page_break(l)));
+        let labelled = label_here && pl.label.is_some();
+        let at_least_alone = matches!(rp.line_spacing, LineSpacing::AtLeast(_)) && !text && !labelled && end == LineEnd::Para;
+        let text_pictures = if pictures_alone || (at_least_alone && obj_asc > asc) {
             obj_asc + obj_desc
         } else if obj_asc > asc || obj_desc > font_desc {
             asc.max(obj_asc) + desc
@@ -620,11 +627,21 @@ impl<'e> Breaker<'e> {
             self.top + ((height - up - desc) / 2.0).max(0.0) + up
         } else if let Some(m) = spacing.filter(|_| pictures_alone) {
             self.top + (text_natural * m.min(1.0) - text_pictures).max(0.0) + obj_asc
+        } else if obj_asc > asc && matches!(rp.line_spacing, LineSpacing::Exactly(_)) {
+            // A picture taller than the text sits on a baseline four fifths down an exact line,
+            // with text beside it or not (Word 365 probes on #1172: 32pt below it at exactly 160pt,
+            // 2.4pt at exactly 12pt).
+            self.top + height * 0.8
+        } else if obj_asc > asc && at_least_alone {
+            // An at-least line taller than its pictures has them on its bottom edge (ibid.).
+            self.top + height - obj_desc
         } else {
             self.top + baseline_offset(rp.line_spacing, asc, height, below).max(obj_asc.min(height - below))
         };
-        // A picture alone on its line ends at its own bottom, text at its descent.
-        let leading = (self.top + height - baseline - below).max(0.0);
+        // A picture alone on its line ends at its own bottom, text at its descent. On a grid the
+        // text is centred in its pitches: no evidence that the slack may hang; nor is there any
+        // below at-least or exact spacing's text.
+        let leading = if centred || spacing.is_none() { 0.0 } else { (self.top + height - baseline - below).max(0.0) };
         Measure { height, baseline, text_asc, text_desc, leading }
     }
 
