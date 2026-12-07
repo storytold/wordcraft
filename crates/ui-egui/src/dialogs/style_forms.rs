@@ -277,6 +277,19 @@ fn modify_hooks() -> DialogHooks {
     DialogHooks { prepare: Some(modify_prepare), settle: modify_settle }
 }
 
+/// Alignment choices on the Paragraph tab of Modify Style, preserving `"distribute"` (as
+/// `"Distributed"`) or any unknown alignment already on the style.
+pub(super) fn alignment_entries(current: &str) -> Vec<Entry<String>> {
+    let aligns = [("left", tl!("Left")), ("center", tl!("Center")), ("right", tl!("Right")), ("justify", tl!("Justify"))];
+    let mut entries: Vec<Entry<String>> = aligns.iter().map(|(k, l)| Entry::new((*k).to_string(), label(*l))).collect();
+    if current == "distribute" {
+        entries.push(Entry::new("distribute".to_string(), label(tl!("Distributed"))));
+    } else if !aligns.iter().any(|(k, _)| *k == current) && !current.is_empty() {
+        entries.push(Entry::new(current.to_string(), label(current)));
+    }
+    entries
+}
+
 /// Draws the Modify Style dialog body: Name, Font/Paragraph tabs for paragraph styles, and formatting fields.
 fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, settings: &mut FontPickerSettings, requests: &mut Vec<Request>) {
     Field::new(label(tl!("Name:"))).show(ui, |ui, _| TextField::new(label(tl!("Name:")), Bind::bound(&mut form.name)).show(ui));
@@ -319,13 +332,7 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
         }
         1 => {
             Field::new(label(tl!("Alignment:"))).show(ui, |ui, _| {
-                let aligns = [("left", tl!("Left")), ("center", tl!("Center")), ("right", tl!("Right")), ("justify", tl!("Justify"))];
-                let mut entries: Vec<Entry<String>> = aligns.iter().map(|(k, l)| Entry::new((*k).to_string(), label(*l))).collect();
-                if form.align == "distribute" {
-                    entries.push(Entry::new("distribute".to_string(), label(tl!("Distributed"))));
-                } else if !aligns.iter().any(|(k, _)| *k == form.align) && !form.align.is_empty() {
-                    entries.push(Entry::new(form.align.clone(), label(&form.align)));
-                }
+                let entries = alignment_entries(&form.align);
                 if let Some(a) = Select::new(label(tl!("Alignment:")), Bind::given(form.align.clone()), &entries).show(ui).value().cloned() {
                     form.align = a;
                 }

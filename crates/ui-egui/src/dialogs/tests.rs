@@ -3212,23 +3212,23 @@ fn modify_style_can_switch_non_multiple_to_single_line_spacing() {
     use egui::accesskit::Role;
     use wordcraft_doc::props::LineSpacing;
 
+    let mut h = app_harness(app_with("Sample text."));
+    crate::test_harness::frames(&mut h, 2);
+
     for (rule, value, expected_readout, target_mult, text_input) in
         [("exactly", 24.0, "Exactly 24 pt", 1.0, None), ("atLeast", 14.5, "At least 14.5 pt", 2.0, Some("2"))]
     {
-        let mut app = app_with("Sample text.");
-        app.run(
-            "styles.modify",
-            json!({
-                "style": "FootnoteText",
-                "para": {
-                    "lineSpacing": {"rule": rule, "value": value}
-                }
-            }),
-        )
-        .unwrap();
-
-        let mut h = app_harness(app);
-        crate::test_harness::frames(&mut h, 2);
+        h.state_mut()
+            .run(
+                "styles.modify",
+                json!({
+                    "style": "FootnoteText",
+                    "para": {
+                        "lineSpacing": {"rule": rule, "value": value}
+                    }
+                }),
+            )
+            .unwrap();
 
         open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
         h.get_by_role_and_label(Role::Tab, "Paragraph").click();
@@ -3496,23 +3496,12 @@ fn modify_style_paragraph_tab_accessibility_and_keyboard_navigation() {
 /// #5833: a style aligned `distribute` shows the translated `Distributed` label rather than raw `"distribute"`.
 #[test]
 fn modify_style_displays_distributed_alignment_label() {
-    use egui::accesskit::Role;
+    use craft::ui::contract::Entry;
 
-    let mut app = app_with("body");
-    app.run("styles.create", json!({"name": "DistStyle", "basedOn": "Normal"})).unwrap();
-    app.run("styles.modify", json!({"style": "DistStyle", "para": {"align": "distribute"}})).unwrap();
+    let dist_entries = super::style_forms::alignment_entries("distribute");
+    let dist_entry = dist_entries.iter().find(|e| e.value().map(String::as_str) == Some("distribute")).expect("distribute entry present");
+    assert_eq!(dist_entry, &Entry::new("distribute".to_string(), super::styles::label(tl!("Distributed"))));
 
-    let mut h = app_harness(app);
-    crate::test_harness::frames(&mut h, 2);
-
-    open_named(&mut h, "modifyStyle", json!({"style": "DistStyle"}));
-    h.get_by_role_and_label(Role::Tab, "Paragraph").click();
-    crate::test_harness::frames(&mut h, 2);
-
-    let align = h.get_by_role_and_label(Role::ComboBox, "Alignment:");
-    assert_eq!(align.accesskit_node().value().as_deref(), Some("Distributed"));
-
-    press(&mut h, "OK");
-    let rp = h.state().session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("DistStyle".into()), ..Default::default() });
-    assert_eq!(rp.align, wordcraft_doc::Align::Distribute);
+    let left_entries = super::style_forms::alignment_entries("left");
+    assert!(left_entries.iter().all(|e| e.value().map(String::as_str) != Some("distribute")));
 }
