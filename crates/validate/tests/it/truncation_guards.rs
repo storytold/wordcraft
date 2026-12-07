@@ -2752,3 +2752,221 @@ fn cr8303_r4_finding2_complete_duplicate_roots_scope_doctype_withholding_to_cand
         );
     }
 }
+
+/// PR #8303 round-3 review (Astra finding 1): `_rels/.rels` and `/_rels/.rels` are distinct ZIP
+/// reader keys whose bodies are both read and parsed. When no exact reader-key duplicate or body
+/// suffix hides a root record, `word/secondary.xml` (unselected main-typed) must warn in all three
+/// ordinary DOCTYPE forms and its `.rels` must warn for internal entity and ATTLIST (plus external),
+/// in both the uncapped and capped-directory variants, while candidate targets (`word/document.xml`
+/// and `word/alt.xml`) keep candidate-scoped withholding. An exact-name duplicate alongside the
+/// slash variants really can hide a body and must retain type-wide withholding.
+#[test]
+fn cr8303_r5_finding1_complete_slash_variant_roots_scope_doctype_withholding_to_candidates() {
+    let ct = common::content_types_xml(
+        &[("bin", "application/octet-stream")],
+        &[("/word/alt.xml", common::CT_MAIN), ("/word/secondary.xml", common::CT_MAIN)],
+    );
+    let root_doc = common::package_rels_xml();
+    let root_alt = common::rels_xml(&format!(r#"<Relationship Id="rId1" Type="{R_NS}/officeDocument" Target="word/alt.xml"/>"#));
+
+    let ordinary_forms = [
+        ("InternalEntity", r#"<!DOCTYPE w:document [<!ENTITY greeting "hello">]>"#),
+        ("InternalAttlist", r#"<!DOCTYPE w:document [<!ATTLIST w:document probe CDATA "x">]>"#),
+        ("ExternalOnly", r#"<!DOCTYPE w:document SYSTEM "http://example.invalid/doc.dtd">"#),
+    ];
+    let rels_forms = [
+        ("rels-InternalEntity", r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#, true),
+        ("rels-InternalAttlist", r#"<!DOCTYPE Relationships [<!ATTLIST Relationships probe CDATA "x">]>"#, false),
+        ("rels-ExternalOnly", r#"<!DOCTYPE Relationships SYSTEM "http://example.invalid/rels.dtd">"#, false),
+    ];
+    let make_doc = |dtd: &str| {
+        format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{dtd}<w:document {NS}><w:body><w:p/></w:body></w:document>"#).into_bytes()
+    };
+    let make_rels_dtd = |dtd: &str| {
+        format!(r#"<?xml version="1.0"?>{dtd}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#).into_bytes()
+    };
+
+    let assert_warns = |report: &wordcraft_validate::Report, label: &str, part: &str| {
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE Warning on {part}: {report:?}"));
+        assert_eq!(
+            (finding.severity, finding.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "{label}: {part} must warn by construction: {finding:?}"
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
+            "{label}: unexpected XML-DOCTYPE withholding note for {part}: {:?}",
+            report.coverage_notes
+        );
+    };
+    let assert_withheld = |report: &wordcraft_validate::Report, label: &str, part: &str| {
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)),
+            "{label}: {part} must withhold XML-DOCTYPE: {:?}",
+            report.findings
+        );
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains(part)),
+            "{label}: expected XML-DOCTYPE withholding note for {part}: {:?}",
+            report.coverage_notes
+        );
+    };
+
+    // 1. Uncapped slash variants: `_rels/.rels` -> `word/document.xml`, `/_rels/.rels` -> `word/alt.xml`.
+    for ((ord_label, ord_dtd), (rels_label, rels_dtd, candidate_rels_withheld)) in ordinary_forms.into_iter().zip(rels_forms) {
+        let doc_bytes = make_doc(ord_dtd);
+        let rels_bytes = make_rels_dtd(rels_dtd);
+        let zip_bytes = common::replace_all(
+            &stored_zip(&[
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), root_doc.clone()),
+                ("X_rels/.rels".to_string(), root_alt.clone()),
+                ("word/document.xml".to_string(), doc_bytes.clone()),
+                ("word/_rels/document.xml.rels".to_string(), rels_bytes.clone()),
+                ("word/alt.xml".to_string(), doc_bytes.clone()),
+                ("word/_rels/alt.xml.rels".to_string(), rels_bytes.clone()),
+                ("word/secondary.xml".to_string(), doc_bytes),
+                ("word/_rels/secondary.xml.rels".to_string(), rels_bytes),
+            ]),
+            b"X_rels/.rels",
+            b"/_rels/.rels",
+        );
+        let report = validate_bytes(&zip_bytes);
+
+        // Candidates withhold all three ordinary forms; candidate `.rels` withholds only entity, warns ATTLIST/external.
+        for cand in ["word/document.xml", "word/alt.xml"] {
+            assert_withheld(&report, ord_label, cand);
+        }
+        for cand_rels in ["word/_rels/document.xml.rels", "word/_rels/alt.xml.rels"] {
+            if candidate_rels_withheld {
+                assert_withheld(&report, rels_label, cand_rels);
+            } else {
+                assert_warns(&report, rels_label, cand_rels);
+            }
+        }
+        // Unselected main-typed part and its `.rels` warn across all forms.
+        assert_warns(&report, ord_label, "word/secondary.xml");
+        assert_warns(&report, rels_label, "word/_rels/secondary.xml.rels");
+    }
+
+    // 2a. Capped-directory variant (20,001 unique entries; both slash roots in prefix, filler at 20,001).
+    for (ord_label, ord_dtd) in ordinary_forms {
+        let doc_bytes = make_doc(ord_dtd);
+        let sec_rels = make_rels_dtd(if ord_label == "InternalAttlist" {
+            r#"<!DOCTYPE Relationships [<!ATTLIST Relationships probe CDATA "x">]>"#
+        } else {
+            r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#
+        });
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), root_doc.clone()),
+            ("X_rels/.rels".to_string(), root_alt.clone()),
+            ("word/document.xml".to_string(), doc_bytes.clone()),
+            ("word/alt.xml".to_string(), doc_bytes.clone()),
+            ("word/secondary.xml".to_string(), doc_bytes),
+            ("word/_rels/secondary.xml.rels".to_string(), sec_rels),
+        ];
+        let fillers = ENTRY_LIMIT + 1 - entries.len();
+        push_bin_fillers(&mut entries, fillers);
+        let zip_bytes = common::replace_all(&stored_zip(&entries), b"X_rels/.rels", b"/_rels/.rels");
+        let report = validate_bytes(&zip_bytes);
+
+        for cand in ["word/document.xml", "word/alt.xml"] {
+            assert_withheld(&report, &format!("capped-unique/{ord_label}"), cand);
+        }
+        assert_warns(&report, &format!("capped-unique/{ord_label}"), "word/secondary.xml");
+        assert_warns(&report, &format!("capped-unique/{ord_label}"), "word/_rels/secondary.xml.rels");
+    }
+
+    // 2b. Capped-directory variant where `/_rels/.rels` is record 20,001 in raw CD (past the raw prefix)
+    //     while an unrelated prefix duplicate collapses unique count to 20,000 so both root bodies are loaded.
+    {
+        let doc_bytes = make_doc(r#"<!DOCTYPE w:document SYSTEM "http://example.invalid/doc.dtd">"#);
+        let sec_rels_attlist = make_rels_dtd(r#"<!DOCTYPE Relationships [<!ATTLIST Relationships probe CDATA "x">]>"#);
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), root_doc.clone()),
+            ("word/document.xml".to_string(), doc_bytes.clone()),
+            ("word/alt.xml".to_string(), doc_bytes.clone()),
+            ("word/secondary.xml".to_string(), doc_bytes),
+            ("word/_rels/secondary.xml.rels".to_string(), sec_rels_attlist),
+            ("pad/first.bin".to_string(), Vec::new()),
+            ("pad/other.bin".to_string(), Vec::new()),
+        ];
+        let fillers = ENTRY_LIMIT - entries.len();
+        push_bin_fillers(&mut entries, fillers);
+        entries.push(("X_rels/.rels".to_string(), root_alt.clone()));
+        let zip_bytes =
+            common::replace_all(&common::replace_all(&stored_zip(&entries), b"pad/other.bin", b"pad/first.bin"), b"X_rels/.rels", b"/_rels/.rels");
+        let report = validate_bytes(&zip_bytes);
+
+        for cand in ["word/document.xml", "word/alt.xml"] {
+            assert_withheld(&report, "capped-loaded-slash", cand);
+        }
+        assert_warns(&report, "capped-loaded-slash", "word/secondary.xml");
+        assert_warns(&report, "capped-loaded-slash", "word/_rels/secondary.xml.rels");
+    }
+
+    // 3. Controls: an exact-name duplicate alongside the slash variants can hide a body and must
+    //    keep type-wide withholding (ordinary all three + rels entity & ATTLIST withheld; rels external warns).
+    for (ctrl_label, placeholder, dup_target) in
+        [("exact-dup-unslashed", "_rels/.xels", b"_rels/.rels" as &[u8]), ("exact-dup-slashed", "Y_rels/.rels", b"/_rels/.rels" as &[u8])]
+    {
+        for ((ord_label, ord_dtd), (rels_label, rels_dtd, _)) in ordinary_forms.into_iter().zip(rels_forms) {
+            let doc_bytes = make_doc(ord_dtd);
+            let rels_bytes = make_rels_dtd(rels_dtd);
+            let zip_bytes = common::replace_all(
+                &common::replace_all(
+                    &stored_zip(&[
+                        ("[Content_Types].xml".to_string(), ct.clone()),
+                        ("_rels/.rels".to_string(), root_doc.clone()),
+                        (placeholder.to_string(), root_doc.clone()),
+                        ("X_rels/.rels".to_string(), root_alt.clone()),
+                        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+                        ("word/alt.xml".to_string(), common::document_xml("<w:p/>")),
+                        ("word/secondary.xml".to_string(), doc_bytes),
+                        ("word/_rels/secondary.xml.rels".to_string(), rels_bytes),
+                    ]),
+                    b"X_rels/.rels",
+                    b"/_rels/.rels",
+                ),
+                placeholder.as_bytes(),
+                dup_target,
+            );
+            let report = validate_bytes(&zip_bytes);
+            assert_withheld(&report, &format!("{ctrl_label}/{ord_label}"), "word/secondary.xml");
+            if rels_label == "rels-ExternalOnly" {
+                assert_warns(&report, &format!("{ctrl_label}/{rels_label}"), "word/_rels/secondary.xml.rels");
+            } else {
+                assert_withheld(&report, &format!("{ctrl_label}/{rels_label}"), "word/_rels/secondary.xml.rels");
+            }
+        }
+    }
+
+    // 3c. Capped-directory control: exact-name duplicate `_rels/.rels` in raw suffix alongside slash variants.
+    {
+        let doc_bytes = make_doc(r#"<!DOCTYPE w:document SYSTEM "http://example.invalid/doc.dtd">"#);
+        let rels_attlist = make_rels_dtd(r#"<!DOCTYPE Relationships [<!ATTLIST Relationships probe CDATA "x">]>"#);
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("_rels/.rels".to_string(), root_doc.clone()),
+            ("X_rels/.rels".to_string(), root_alt),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/alt.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/secondary.xml".to_string(), doc_bytes),
+            ("word/_rels/secondary.xml.rels".to_string(), rels_attlist),
+        ];
+        let fillers = ENTRY_LIMIT - entries.len();
+        push_bin_fillers(&mut entries, fillers);
+        entries.push(("_rels/.xels".to_string(), root_doc));
+        let zip_bytes =
+            common::replace_all(&common::replace_all(&stored_zip(&entries), b"X_rels/.rels", b"/_rels/.rels"), b"_rels/.xels", b"_rels/.rels");
+        let report = validate_bytes(&zip_bytes);
+        assert_withheld(&report, "capped-exact-dup-suffix", "word/secondary.xml");
+        assert_withheld(&report, "capped-exact-dup-suffix", "word/_rels/secondary.xml.rels");
+    }
+}
