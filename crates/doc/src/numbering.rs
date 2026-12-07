@@ -570,7 +570,11 @@ fn render_label<'a>(level_def: impl Fn(usize) -> Option<&'a Level>, def: &Level,
                 _ if def.legal => NumFormat::Decimal,
                 f => f,
             };
-            label.push_str(&fmt.format(val));
+            // Word's list formats omit the number above 999,999 for these two formats
+            // (MS-OI29500 §2.1.548(j)). Keep the counter and the rest of the label template.
+            if val <= 999_999 || !matches!(fmt, NumFormat::CardinalText | NumFormat::OrdinalText) {
+                label.push_str(&fmt.format(val));
+            }
             if label.len() > MAX_LABEL_BYTES {
                 break;
             }
@@ -589,6 +593,28 @@ const MAX_LABEL_BYTES: usize = 256;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spelled_out_list_numbers_stop_after_999999() {
+        for (format, legal, text, below, above) in [
+            (NumFormat::CardinalText, false, "%1", "Nine Hundred Ninety-Nine Thousand Nine Hundred Ninety-Nine", ""),
+            (NumFormat::OrdinalText, false, "%1", "Nine Hundred Ninety-Nine Thousand Nine Hundred Ninety-Ninth", ""),
+            (NumFormat::Decimal, false, "%1", "999999", "1000000"),
+            (NumFormat::CardinalText, true, "%1", "999999", "1000000"),
+            (NumFormat::OrdinalText, false, "[%1]", "[Nine Hundred Ninety-Nine Thousand Nine Hundred Ninety-Ninth]", "[]"),
+        ] {
+            let mut numbering = Numbering::default();
+            let list = numbering.add_list(ListKind::Numbered);
+            let level = &mut numbering.abstracts[0].levels[0];
+            *level = Level { format, legal, text: text.into(), start: 999_999, ..Level::default() };
+            let mut counters = Counters::default();
+
+            assert_eq!(counters.next_label(&numbering, list, 0).unwrap().0, below, "{format:?}");
+            assert_eq!(counters.next_label(&numbering, list, 0).unwrap().0, above, "{format:?}");
+            assert_eq!(counters.current_label(&numbering, list, 0).as_deref(), Some(above));
+            assert_eq!(counters.values(&numbering, list).unwrap()[0], 1_000_000);
+        }
+    }
 
     /// Read-only counter APIs retain the renderer's bounds and never advance a list.
     #[test]

@@ -239,6 +239,7 @@ impl Exporter<'_> {
         }
         let continues = self.links.last().is_some_and(|prev| prev.at == self.at && self.link_run_continues(prev.tag));
         if let Some(prev) = self.links.last_mut()
+            && !prev.picture
             && prev.target == link
             && (prev.y0 - y0).abs() < 0.5
             && x0 - prev.x1 < size
@@ -250,7 +251,7 @@ impl Exporter<'_> {
             return;
         }
         if self.links.len() < 10_000 {
-            self.links.push(super::LinkRect { x0, y0, x1, y1, target: link.to_string(), tag: None, at: self.at });
+            self.links.push(super::LinkRect { x0, y0, x1, y1, target: link.to_string(), picture: false, tag: None, at: self.at });
             self.last_link = Some(self.links.len() - 1);
         }
     }

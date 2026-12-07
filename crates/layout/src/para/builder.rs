@@ -106,7 +106,7 @@ struct SegmentInput<'a> {
 /// Whether `face` draws `cluster`, a character and its combining marks, with no missing glyph.
 /// The shaper composes a pair the face has a precomposed glyph for (`=` and U+0338 as `≠`), so a
 /// face without the mark itself can still draw the pair.
-fn draws_all(face: FaceRef, cluster: &str) -> bool {
+pub(crate) fn draws_all(face: FaceRef, cluster: &str) -> bool {
     let glyphs = wordcraft_fonts::shape_in(&face, cluster, &[], |c| c, ShapeContext::default());
     !glyphs.is_empty() && glyphs.iter().all(|g| g.gid != 0)
 }
@@ -114,7 +114,14 @@ fn draws_all(face: FaceRef, cluster: &str) -> bool {
 /// A face other than `current` that draws all of `cluster` (CSS Fonts 4 §5.3, cluster matching):
 /// the run's Thai face or its own font when one does, else the first face in fallback order with
 /// every character of it that draws something.
-fn cluster_face(cluster: &str, current: FaceRef, run_face: Option<FaceRef>, primary: FaceRef, bold: bool, italic: bool) -> Option<FaceRef> {
+pub(crate) fn cluster_face(
+    cluster: &str,
+    current: FaceRef,
+    run_face: Option<FaceRef>,
+    primary: FaceRef,
+    bold: bool,
+    italic: bool,
+) -> Option<FaceRef> {
     if let Some(f) = run_face.into_iter().chain([primary]).filter(|f| f.id() != current.id()).find(|f| draws_all(*f, cluster)) {
         return Some(f);
     }

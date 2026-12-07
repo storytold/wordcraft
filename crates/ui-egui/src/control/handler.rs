@@ -252,8 +252,10 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
 /// Apply the same draft identity rules when the addressed document isn't on screen.
 fn run_parked_command(session: &mut Session, parked: Option<&mut Parked>, command: &str, params: &Value) -> CmdResult {
     let Some(parked) = parked else { return session.run(command, params) };
-    if command == "review.resolveComment" && wordcraft_engine::cmd::review::resolve_comment_target(session, params).is_ok() {
-        crate::panes::flush_parked_comment_drafts(session, &mut parked.comments, &mut parked.comment_draft_id);
+    if command == "review.resolveComment"
+        && let Ok(target) = wordcraft_engine::cmd::review::resolve_comment_target(session, params)
+    {
+        crate::panes::flush_parked_comment_drafts(session, &mut parked.comments, &mut parked.comment_draft_id, target);
     }
     let result = session.run(command, params);
     crate::panes::reconcile_comment_draft(&session.doc, &mut parked.comments, &mut parked.comment_draft_id);
