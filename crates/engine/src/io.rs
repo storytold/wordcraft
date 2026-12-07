@@ -968,13 +968,28 @@ impl std::error::Error for ChangedOnDisk {}
 /// `unchanged`, only while the file at `path` still has that stamp, checked once the new bytes
 /// are ready, just before they replace it (AutoSave, #7069): otherwise nothing is written.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
+fn write_checked(
+    path: &std::path::Path,
+    bytes: &[u8],
+    unchanged: Option<FileStamp>,
+    recovery_root: Option<&std::path::Path>,
+) -> Result<FileStamp, String> {
     let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
-    let check = || match unchanged {
-        Some(stamp) if file_stamp(path) != Some(stamp) => Err(std::io::Error::other(ChangedOnDisk(name()))),
-        _ => Ok(()),
+    let check = |meta: Option<&std::fs::Metadata>| match unchanged {
+        Some(stamp) => {
+            let current = match meta {
+                Some(meta) if meta.is_file() => Some(FileStamp::of(meta)),
+                Some(_) => None,
+                None => file_stamp(path),
+            };
+            if current != Some(stamp) {
+                return Err(std::io::Error::other(ChangedOnDisk(name())));
+            }
+            Ok(())
+        }
+        None => Ok(()),
     };
-    match safe_save::write_checked(path, bytes, check) {
+    match safe_save::write_checked(path, bytes, recovery_root, check) {
         Ok(meta) => Ok(FileStamp::of(&meta)),
         Err(e) if e.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>()) => Err(e.to_string()),
         Err(e) => Err(format!("{}: {e}", path.display())),
@@ -1095,7 +1110,19 @@ pub fn save_path_checked(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
 ) -> Result<FileStamp, String> {
-    save_generated_path(path, unchanged, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
+    save_path_checked_in_recovery(path, doc, password, opts, unchanged, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_path_checked_in_recovery(
+    path: &std::path::Path,
+    doc: &Document,
+    password: Option<&str>,
+    opts: &ExportOptions,
+    unchanged: Option<FileStamp>,
+    recovery_root: Option<&std::path::Path>,
+) -> Result<FileStamp, String> {
+    save_generated_path(path, unchanged, recovery_root, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
 }
 
 /// Write a PDF and report the non-metric substitutions used in that output.
@@ -1104,9 +1131,10 @@ pub(crate) fn save_pdf_with_font_notices(
     doc: &Document,
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
+    recovery_root: Option<&std::path::Path>,
 ) -> Result<(FileStamp, Vec<(&'static str, String)>), String> {
     let mut notices = Vec::new();
-    let stamp = save_generated_path(path, unchanged, || {
+    let stamp = save_generated_path(path, unchanged, recovery_root, || {
         crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
     })?;
     Ok((stamp, notices))
@@ -1116,17 +1144,19 @@ pub(crate) fn save_pdf_with_font_notices(
 fn save_generated_path(
     path: &std::path::Path,
     unchanged: Option<FileStamp>,
+    recovery_root: Option<&std::path::Path>,
     generate: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
     let bytes = generate()?;
-    write_checked(path, &bytes, unchanged)
+    write_checked(path, &bytes, unchanged, recovery_root)
 }
 
 #[cfg(target_arch = "wasm32")]
 fn save_generated_path(
     path: &std::path::Path,
     _unchanged: Option<FileStamp>,
+    _recovery_root: Option<&std::path::Path>,
     _generate: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<FileStamp, String> {
     Err(format!("{}: files are saved through the browser on the web", path.display()))
@@ -1148,8 +1178,18 @@ pub fn save_text_path(path: &std::path::Path, text: &str) -> Result<(), String> 
 /// file that still has that stamp (see [`write_checked`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_text_path_checked(path: &std::path::Path, text: &str, unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
+    save_text_path_checked_in_recovery(path, text, unchanged, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_text_path_checked_in_recovery(
+    path: &std::path::Path,
+    text: &str,
+    unchanged: Option<FileStamp>,
+    recovery_root: Option<&std::path::Path>,
+) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
-    write_checked(path, text.as_bytes(), unchanged)
+    write_checked(path, text.as_bytes(), unchanged, recovery_root)
 }
 
 /// Write `text` to `path` as it is (a Markdown file's own text), as safely as [`save_path_with`].

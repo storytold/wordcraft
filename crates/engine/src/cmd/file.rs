@@ -469,10 +469,24 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
     let doc = copy.as_ref().unwrap_or(&s.doc);
     let mut metric_font_notices = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let recovery_root = s.recovery_root().map(std::path::Path::to_path_buf);
+    #[cfg(not(target_arch = "wasm32"))]
+    let written = match &exact {
+        Some(text) => crate::io::save_text_path_checked_in_recovery(&path, text, unchanged, recovery_root.as_deref()),
+        None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
+            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged, recovery_root.as_deref()).map(|(stamp, notices)| {
+                metric_font_notices = Some(notices);
+                stamp
+            })
+        }
+        None => crate::io::save_path_checked_in_recovery(&path, doc, password, &opts, unchanged, recovery_root.as_deref()),
+    };
+    #[cfg(target_arch = "wasm32")]
     let written = match &exact {
         Some(text) => crate::io::save_text_path_checked(&path, text, unchanged),
         None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
-            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
+            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged, None).map(|(stamp, notices)| {
                 metric_font_notices = Some(notices);
                 stamp
             })

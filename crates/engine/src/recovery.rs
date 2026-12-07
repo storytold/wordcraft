@@ -16,9 +16,14 @@ mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
 use desktop::{Applied, Request};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use desktop::{DocRecovery, Recovery, Slot};
+pub(crate) use desktop::{DocRecovery, InPlaceBackupManifest, Recovery, Slot, in_place_dir, new_record_id};
 
 impl Session {
+    /// The recovery store folder when desktop recovery is enabled.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn recovery_root(&self) -> Option<&std::path::Path> {
+        self.recovery.as_ref().map(|r| r.root())
+    }
     /// The desktop host supplies the profile folder and a thread-safe wakeup.
     /// Headless sessions and the browser never write recovery files implicitly.
     #[cfg(not(target_arch = "wasm32"))]
