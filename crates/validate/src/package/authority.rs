@@ -320,6 +320,8 @@ pub struct SealedPackage {
     /// The raw central directory held more records than the entry budget (or was unavailable),
     /// so duplicate entry checking stopped early and later archive records were not checked.
     directory_truncated: bool,
+    /// Entry limit applied when reading the central directory at seal time.
+    directory_entry_limit: usize,
     /// Count of seal queries for media alternate-raster payload extraction (audited in unit tests
     /// to verify non-consumption shortcuts never query the seal).
     #[cfg(test)]
@@ -362,7 +364,8 @@ impl SealedPackage {
         let limits = acc.limits;
         let unique_count = raw.archive.len();
         let (mut entries, entries_truncated, mut unknown_unreadable, first_unnamed_unreadable) = read_zip_entries(&mut raw.archive, limits, acc);
-        let (cd, directory_disagreement) = reader_checked_directory(raw.bytes, &raw.archive, limits.entries, acc);
+        let directory_entry_limit = limits.entries;
+        let (cd, directory_disagreement) = reader_checked_directory(raw.bytes, &raw.archive, directory_entry_limit, acc);
 
         unknown_unreadable |= directory_disagreement;
         if directory_disagreement {
@@ -440,6 +443,7 @@ impl SealedPackage {
             seal_loss,
             seal_acc_id: acc.id(),
             directory_truncated,
+            directory_entry_limit,
             #[cfg(test)]
             media_seal_queries: AtomicUsize::new(0),
         })
@@ -1642,7 +1646,7 @@ impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
     pub(crate) fn audit_complete_archive_records(&mut self, _scope: TransitionalScope<'scope>) -> CheckResult<'scope> {
         observation_contract! {
             rules: "-";
-            collections: "field.entries*1";
+            collections: "-";
             scope: "authority-internal complete central-directory audit gated on non-truncation";
             loss: "central-directory unavailable or exceeds entry cap";
             fallback: "atomically records coverage note and returns Withheld";
@@ -1650,8 +1654,7 @@ impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
         }
 
         if self.pkg.directory_truncated || self.pkg.directory_total.is_none() {
-            let limit = self.acc.limits.entries;
-            return Err(self.withhold(CoverageReason::IncompleteDirectory(self.pkg.directory_total, limit)));
+            return Err(self.withhold(CoverageReason::IncompleteDirectory(self.pkg.directory_total, self.pkg.directory_entry_limit)));
         }
         Ok(())
     }
@@ -3611,6 +3614,43 @@ mod tests {
         let capped_report = capped_acc.finish();
         assert_eq!(capped_report.verdict, crate::Verdict::Incomplete);
         assert_eq!(capped_report.coverage_notes, vec!["coverage-note budget exhausted; additional explanations omitted"]);
+    }
+
+    #[test]
+    fn directory_loss_note_uses_seal_time_entry_limit_across_accumulators() {
+        let bytes = build_minimal_transitional_zip(&[(
+            "word/_rels/document.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
+        )]);
+        let expected_note = "the zip central directory holds 4 records, more than the 2 examined; duplicate entry checking stopped early and later names were not checked";
+
+        // Seal with entry limit 2 (archive has 4 entries -> central directory is truncated).
+        let mut seal_acc = Acc::with_limits(Limits { entries: 2, ..Limits::default() });
+        let pkg = SealedPackage::open_and_seal(&bytes, &mut seal_acc).expect("archive must seal");
+        assert!(pkg.directory_truncated);
+        assert_eq!(pkg.directory_total, Some(4));
+
+        // Single-accumulator (production) path emits the exact seal-time limit (2).
+        let same_withheld = pkg.with_context(&mut seal_acc, |ctx| {
+            let scope = ctx.transitional_scope().ok().unwrap();
+            ctx.audit_complete_archive_records(scope).is_err()
+        });
+        assert!(same_withheld);
+        let same_report = seal_acc.finish();
+        assert!(same_report.coverage_notes.iter().any(|n| n == expected_note), "{:?}", same_report.coverage_notes);
+
+        // Split-accumulator replay with default Limits (entries = 10_000) must still state the
+        // seal-time limit (2), not the checking accumulator's higher entry limit.
+        let mut fresh_acc = Acc::with_limits(Limits::default());
+        assert_ne!(fresh_acc.limits.entries, 2);
+        let fresh_withheld = pkg.with_context(&mut fresh_acc, |ctx| {
+            let scope = ctx.transitional_scope().ok().unwrap();
+            ctx.audit_complete_archive_records(scope).is_err()
+        });
+        assert!(fresh_withheld);
+        let fresh_report = fresh_acc.finish();
+        assert_eq!(fresh_report.verdict, crate::Verdict::Incomplete);
+        assert_eq!(fresh_report.coverage_notes, vec![expected_note]);
     }
 
     #[test]
