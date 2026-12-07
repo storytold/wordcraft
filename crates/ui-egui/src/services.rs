@@ -28,4 +28,11 @@ pub struct Services {
     pub templates_dir: Option<std::path::PathBuf>,
     /// Files the system asked the app to open, and files dropped on a window, read once per frame.
     pub intake: Option<craft::platform::open::FileIntake>,
+    /// Desktop: the text in the primary selection (the Linux mouse selection, shared by the
+    /// programs of the session), if any. A middle click pastes it when the option is on (#1934).
+    pub primary_selection_text: Option<Box<dyn Fn() -> Option<String>>>,
+    /// Desktop: put `text` on the primary selection — what a middle click pastes on Linux
+    /// (#1934) — so a copy here can be pasted with the middle button, as browsers do. `true` when
+    /// it was set; the copy still reaches the ordinary clipboard either way.
+    pub set_primary_text: Option<Box<dyn Fn(&str) -> bool>>,
 }

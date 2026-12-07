@@ -473,6 +473,10 @@ pub struct WordApp {
     pub(crate) nav_query: String,
     /// The `FindState::results_gen` produced by the Navigation pane's last search (#9698).
     pub(crate) nav_results_gen: Option<u64>,
+    /// The document's selection last put on the primary selection (#1934), so the same selection
+    /// isn't put there again. App-wide: the primary selection is one for the whole screen, so
+    /// every window shares the one record of what was put there.
+    pub(crate) shared_selection: Option<system_clipboard::SharedSelection>,
     /// The display scale (native pixels per point) seen in the last frame, 1.0 before the first;
     /// `ui.interfaceSize` reports the size Auto draws at with it.
     native_scale: f32,

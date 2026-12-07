@@ -124,6 +124,7 @@ impl WordApp {
             agents: None,
             pass_roots: None,
             capture_token: 0,
+            shared_selection: None,
             native_scale: 1.0,
             software_drawing: false,
             auto_scale_limit: f32::INFINITY,
@@ -486,6 +487,10 @@ impl WordApp {
             crate::keys::window_cancel(self, &ctx);
         }
         if !moved(self) {
+            // The document's selection goes on the primary selection, so a middle click elsewhere
+            // pastes it (#1934). It is done here, after the canvas has handled the mouse and the
+            // keys have been read, so the selection has settled.
+            crate::system_clipboard::share_selection(self, &ctx);
             self.frame_ms = monotonic_ms() - t0;
             // Typing and formatting land here, after `logic` has reported.
             self.report_dirty();

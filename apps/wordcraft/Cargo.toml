@@ -67,6 +67,9 @@ winit = { version = "0.30", default-features = false, features = ["x11"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # Retain X11 fallback; draw Wayland client-side controls without bundled title fonts.
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland-csd-adwaita-notitle"] }
+# The primary selection — the mouse selection a middle click pastes on Linux (#1934). arboard
+# reads and writes it over the display server.
+arboard = { workspace = true }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 # Check that the libraries winit's X11 backend opens are installed before choosing XWayland (see

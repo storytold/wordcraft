@@ -24,6 +24,8 @@ mod launch_profile;
 mod native_menu;
 mod nightly_session;
 mod prefs;
+#[cfg(target_os = "linux")]
+mod primary;
 mod process_identity;
 mod profile_root;
 mod region;
@@ -261,6 +263,11 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
+        // The primary selection, the mouse selection a middle click pastes on Linux (#1934).
+        #[cfg(target_os = "linux")]
+        primary_selection_text: Some(Box::new(primary::text)),
+        #[cfg(target_os = "linux")]
+        set_primary_text: Some(Box::new(primary::set)),
         ..Default::default()
     }
 }

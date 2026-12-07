@@ -729,3 +729,15 @@ fn empty_initials_box_paints_the_default_initials() {
     };
     assert!(shown().iter().any(|t| t == "ZQ"), "empty box paints the default initials");
 }
+
+/// #1934: "Use the middle mouse button to paste instead of autoscroll" belongs to Linux alone —
+/// the primary selection is a Unix idea, and Word for Mac and Windows have no such setting to
+/// find. This runs on every platform, so the box is checked for in CI wherever it builds.
+#[test]
+fn the_middle_click_paste_option_is_offered_on_linux_only() {
+    let mut a = app();
+    let offered = with_model(&mut a, false, |model| {
+        model.pages().iter().flat_map(|p| p.groups.iter()).flat_map(|g| g.rows.iter()).any(|r| r.key == "advanced.middleClickPaste")
+    });
+    assert_eq!(offered, cfg!(target_os = "linux"), "the middle-click paste option is a Linux setting only");
+}

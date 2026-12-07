@@ -9253,6 +9253,7 @@ dependencies = [
 name = "wordcraft"
 version = "0.20.2"
 dependencies = [
+ "arboard",
  "craft",
  "craft-nightly",
  "craft-proof",

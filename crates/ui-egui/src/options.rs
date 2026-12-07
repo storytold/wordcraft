@@ -291,6 +291,8 @@ impl<'a> OptionsModel<'a> {
                 ("advanced.typingReplacesSelection", Bool(prefs.typing_replaces_selection)),
                 ("advanced.insertKeyOvertype", Bool(prefs.insert_key_overtype)),
                 ("advanced.overtype", Bool(prefs.overtype)),
+                #[cfg(target_os = "linux")]
+                ("advanced.middleClickPaste", Bool(prefs.middle_click_paste)),
                 ("advanced.alignmentGuides", Bool(ui.alignment_guides)),
                 ("advanced.recentCount", Int(ui.recent_shown() as i64)),
                 ("advanced.units", Choice("auto".to_string())),
@@ -558,18 +560,22 @@ impl PreferencesModel for OptionsModel<'_> {
             b("advanced.keytips", tl!("Show KeyTips (Alt or F10)"), app.ui.keytips_enabled),
         ];
 
+        // The middle-click row is Linux-only: the primary selection is what a middle click
+        // pastes there (#1934), and other platforms have no such selection.
+        let mut editing = vec![
+            b("advanced.typingReplacesSelection", tl!("Typing replaces selected text"), prefs.typing_replaces_selection),
+            b("advanced.insertKeyOvertype", tl!("Use the Insert key to switch overtype on and off"), prefs.insert_key_overtype),
+            b("advanced.overtype", tl!("Overtype (typing replaces the characters after the caret)"), prefs.overtype),
+        ];
+        #[cfg(target_os = "linux")]
+        editing.push(b("advanced.middleClickPaste", tl!("Use the middle mouse button to paste instead of autoscroll"), prefs.middle_click_paste));
+        editing.push(
+            b("advanced.alignmentGuides", tl!("Show alignment guides when moving pictures and shapes"), app.ui.alignment_guides)
+                .help(tl!("Moved objects snap to the page's edges and centre, the margins and other objects. Hold Alt to move freely.")),
+        );
+
         let mut groups = vec![
-            GroupSpec::new(
-                Some(tl!("Editing")),
-                vec![
-                    b("advanced.typingReplacesSelection", tl!("Typing replaces selected text"), prefs.typing_replaces_selection),
-                    b("advanced.insertKeyOvertype", tl!("Use the Insert key to switch overtype on and off"), prefs.insert_key_overtype),
-                    b("advanced.overtype", tl!("Overtype (typing replaces the characters after the caret)"), prefs.overtype),
-                    b("advanced.alignmentGuides", tl!("Show alignment guides when moving pictures and shapes"), app.ui.alignment_guides).help(tl!(
-                        "Moved objects snap to the page's edges and centre, the margins and other objects. Hold Alt to move freely."
-                    )),
-                ],
-            ),
+            GroupSpec::new(Some(tl!("Editing")), editing),
             GroupSpec::new(Some(tl!("Display")), display_group),
             GroupSpec::new(
                 Some(tl!("Animation")),
@@ -702,6 +708,7 @@ impl PreferencesModel for OptionsModel<'_> {
             ("advanced.typingReplacesSelection", Bool(v)) => self.options(json!({"typingReplacesSelection": v})),
             ("advanced.insertKeyOvertype", Bool(v)) => self.options(json!({"insertKeyOvertype": v})),
             ("advanced.overtype", Bool(v)) => self.options(json!({"overtype": v})),
+            ("advanced.middleClickPaste", Bool(v)) => self.options(json!({"middleClickPaste": v})),
             ("advanced.alignmentGuides", Bool(v)) => self.run("ui.alignmentGuides", json!({"value": v})),
             ("advanced.recentCount", Int(n)) => self.app.ui.recent_count = n.clamp(0, crate::MAX_RECENT as i64) as _,
             ("advanced.units", Choice(c)) => self.options(json!({"units": c})),

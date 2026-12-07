@@ -281,6 +281,9 @@ pub struct CanvasState {
     /// The paired browser paste arrived and was dropped in the same frame as Mod+Shift+V, before
     /// `run_fired` runs in the next frame.
     pub(crate) paste_event_consumed_same_frame: bool,
+    /// Where a middle press on the canvas started, for the middle-click paste (#1934): a middle
+    /// click pastes the primary selection, and a middle drag pans the view instead.
+    pub(crate) middle_press: Option<Pos2>,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -461,6 +464,7 @@ impl Default for CanvasState {
             column_drag: None,
             hf_press_switched: false,
             unit_drag: None,
+            middle_press: None,
             last_highlight: "yellow".into(),
             last_font_color: "C00000".into(),
             last_shading: "FFF2CC".into(),
@@ -674,10 +678,18 @@ pub(crate) fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usi
 /// The navigation options of WordCraft's canvas: the document wheel scheme, the document wheel notch
 /// ([`crate::scroll::NOTCH_PX`]), eased wheel scrolling when animations are enabled, and middle-click autoscroll
 /// where the platform has the gesture (not macOS, iOS or the web, whose middle button has its own meaning).
-fn navigation_options(animations: bool) -> NavigationOptions {
+fn navigation_options(animations: bool, middle_click_paste: bool) -> NavigationOptions {
     let mut options = NavigationOptions::default();
-    options.middle_button =
-        if cfg!(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")) { MiddleButton::Pan } else { MiddleButton::AutoScroll };
+    options.middle_button = if cfg!(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")) {
+        MiddleButton::Pan
+    } else if middle_click_paste {
+        // With "Use the middle mouse button to paste instead of autoscroll" on (#1934), the middle
+        // click pastes the primary selection: the button doesn't latch an autoscroll. A middle
+        // drag still pans the view, as `Pan` does.
+        MiddleButton::Pan
+    } else {
+        MiddleButton::AutoScroll
+    };
     options.wheel = WheelScheme::Document;
     // Browsers report three lines per notch where native platforms report one.
     options.wheel_line = if cfg!(target_arch = "wasm32") { crate::scroll::NOTCH_PX / 3.0 } else { crate::scroll::NOTCH_PX };
@@ -826,6 +838,51 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     }
 }
 
+/// The primary selection goes in at the caret on a middle click, with "Use the middle mouse
+/// button to paste instead of autoscroll" on (#1934): the middle click pastes what the mouse
+/// selection of the session holds, as it does in X11 and GTK, instead of starting the autoscroll
+/// gesture.
+///
+/// A middle drag pans the view (the navigation option is `Pan` while the option is on), so only a
+/// click pastes: the press and the release are within a few points of each other.
+fn paste_primary_selection(app: &mut WordApp, ui: &Ui, body: Rect) {
+    if !app.session.prefs.middle_click_paste {
+        app.canvas.middle_press = None;
+        return;
+    }
+    let ctx = ui.ctx();
+    let pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
+    let released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Middle));
+    let pos = ctx.input(|i| i.pointer.latest_pos());
+    if pressed {
+        // The press must be on the pages: a middle press elsewhere (the ribbon, a pane) is not the
+        // canvas's.
+        app.canvas.middle_press = pos.filter(|p| body.contains(*p));
+        return;
+    }
+    if !released {
+        return;
+    }
+    let Some(start) = app.canvas.middle_press.take() else { return };
+    // A drag is a pan, not a click: the pointer stayed put for a click.
+    if pos.is_none_or(|p| (p - start).length() > 4.0) {
+        return;
+    }
+    // The paste goes in at the caret, as a middle click does in X11 and GTK: text selected here is
+    // not replaced by what another program's selection holds.
+    if !app.session.sel.is_collapsed() {
+        let end = app.session.sel.anchor <= app.session.sel.focus;
+        let _ = app.run("select.collapse", json!({"end": end}));
+    }
+    // Plain text, and only plain text: the primary selection carries no formatting, and it carries
+    // no owner either — another program's selection that merely reads like our copy cannot be
+    // told apart from ours, so no copy's formatting may be applied to it (#1934).
+    let text = app.services.primary_selection_text.as_ref().and_then(|f| f());
+    if let Some(text) = text {
+        let _ = app.run("edit.pasteText", json!({"text": text}));
+    }
+}
+
 /// The page view and everything shown over it.
 fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rect) {
     // The document's layout the pages are drawn from: the pass's keys and press run inside the page view, after the
@@ -890,11 +947,17 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .filter(|(_, id)| !crate::app::command_board::command_enabled(app, id))
         .fold(EditSet::NONE, |set, (command, _)| set.with(command));
     let animations = app.animations_on();
+    // The middle click pastes the primary selection instead of starting the autoscroll gesture,
+    // with the option on (#1934). Only Linux has the primary selection to paste.
+    #[cfg(target_os = "linux")]
+    let middle_click_paste = app.session.prefs.middle_click_paste;
+    #[cfg(not(target_os = "linux"))]
+    let middle_click_paste = false;
     let out = PageView::new(tl!("Document"), &source, &mut state, paper)
         .options(options)
         // Hide White Space cuts each page to its text area: without the bodies the pages show whole.
         .bodies(&bodies)
-        .navigation(navigation_options(animations))
+        .navigation(navigation_options(animations, middle_click_paste))
         .editor(craft::ui::primitives::EditorPurpose::Text)
         .inactive_edits(inactive_edits)
         .rulers(show_rulers)
@@ -963,6 +1026,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 crate::mini_toolbar::show(app, ui, body);
             }
         });
+    // The middle click pastes the primary selection (#1934), after the page has had the press.
+    paste_primary_selection(app, ui, body_rect);
     let caret = caret_after.or(caret);
     app.canvas.page_keys = source.into_keys();
     let side = out.spacing.side as f32;

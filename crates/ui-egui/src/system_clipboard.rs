@@ -247,6 +247,84 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
         log::warn!("clipboard: {e}");
     }
     app.clipboard_published = matches!(result, Ok(Written::Written));
+    // The text also goes on the primary selection where the platform has one (Linux), and only
+    // with "Use the middle mouse button to paste instead of autoscroll" on (#1934): a middle click
+    // then pastes a copy from here, as it can from a browser. Without the option WordCraft never
+    // reads it, so it leaves the mouse selection other programs keep to them. It is plain text
+    // either way — the primary selection carries no formatting — and the ordinary clipboard is set
+    // whether or not this succeeds.
+    if app.session.prefs.middle_click_paste
+        && let Some(set) = &app.services.set_primary_text
+    {
+        let _ = set(s("text"));
+    }
+}
+
+/// The document's selection last put on the primary selection (#1934): which document held it,
+/// its revision and the range it covered, so the same selection isn't put there again while an
+/// edit under the same range is.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SharedSelection {
+    /// Which document the selection was in ([`wordcraft_engine::Session::document_id`]).
+    pub doc: u64,
+    /// The document's revision then ([`wordcraft_engine::Session::rev`]): an edit or a reformat
+    /// under the same range changes the text, so it is published again.
+    pub rev: u64,
+    /// The selection's range, as the session orders it.
+    pub range: (wordcraft_doc::Pos, wordcraft_doc::Pos),
+}
+
+/// Put the document's selection on the primary selection (#1934).
+///
+/// The primary selection is the mouse selection programs share on Linux, and it is what a middle
+/// click pastes. The freedesktop clipboard spec makes it "the current selection": selecting text
+/// here puts it there, so a middle click in another program pastes what is selected here, as it
+/// does with a browser's selection. A copy puts it there too (see [`put_result`]), but that is not
+/// enough: a selection made without a copy is the current selection all the same.
+///
+/// Only with "Use the middle mouse button to paste instead of autoscroll" on: without it
+/// WordCraft never reads the primary selection, so it leaves the mouse selection to the programs
+/// that share it. The text is plain (a selection carries no formatting) and bounded by
+/// [`MAX_PASTE_BYTES`], as a paste from another program is.
+///
+/// A selection that is still moving isn't published: while a button is down it changes with the
+/// pointer, and it settles when the pointer comes up, which is when it is published. The same
+/// selection isn't published twice — but a different document, an edit or a reformat under the
+/// same range is, since the text changed, and a collapsed selection forgets the record, so a
+/// selection made again after another program took the primary selection is published again. A
+/// selection too large to paste isn't published at all, and is remembered as skipped so it isn't
+/// read afresh on every frame.
+pub(crate) fn share_selection(app: &mut WordApp, ctx: &egui::Context) {
+    if !app.session.prefs.middle_click_paste {
+        return;
+    }
+    if ctx.input(|i| i.pointer.any_down()) {
+        // The selection is still moving.
+        return;
+    }
+    if app.session.sel.is_collapsed() {
+        // Nothing is selected: what is on the primary selection stays until the next selection,
+        // and the record goes so selecting the same range again publishes it again.
+        app.shared_selection = None;
+        return;
+    }
+    let Some(set) = &app.services.set_primary_text else {
+        return;
+    };
+    let doc = app.session.document_id();
+    let rev = app.session.rev();
+    let range = app.session.sel.ordered();
+    if app.shared_selection.as_ref().is_some_and(|s| s.doc == doc && s.rev == rev && s.range == range) {
+        return;
+    }
+    // Recorded before the text is read: a selection too large to publish is not rebuilt on every
+    // frame while it stays selected.
+    app.shared_selection = Some(SharedSelection { doc, rev, range });
+    let text = app.session.selected_text();
+    if text.is_empty() || text.len() > MAX_PASTE_BYTES {
+        return;
+    }
+    let _ = set(&text);
 }
 
 /// RGBA8 pixels as an egui image, refused when the length doesn't match the size.
@@ -441,6 +519,86 @@ mod tests {
     fn first_para(a: &WordApp) -> String {
         let focus = a.session.sel.focus.clone();
         a.session.doc.para_at(&focus).map(|p| p.text.clone()).unwrap_or_default()
+    }
+
+    /// #1934: a copy also reaches the primary selection, so a middle click pastes what was
+    /// copied here — here or in another program, as it does from a browser — rather than only
+    /// what another program left there. It is plain text: the primary selection carries no
+    /// formatting.
+    #[test]
+    fn copying_also_puts_the_text_on_the_primary_selection() {
+        let primary = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let recorder = |primary: std::rc::Rc<std::cell::RefCell<Vec<String>>>| {
+            Some(Box::new(move |t: &str| {
+                primary.borrow_mut().push(t.to_string());
+                true
+            }) as Box<dyn Fn(&str) -> bool>)
+        };
+
+        let mut a = app_holding(&[]);
+        a.services.set_primary_text = recorder(primary.clone());
+        a.session.prefs.middle_click_paste = true;
+        a.run("document.setText", json!({"text": "Studio"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        // The copy command publishes it (the app's command path calls put_result).
+        a.run("edit.copy", json!({})).unwrap();
+        assert_eq!(primary.borrow().as_slice(), ["Studio"], "the copy reached the primary selection");
+
+        // With the option off a copy leaves the primary selection alone, so the mouse selection
+        // other programs keep stays theirs.
+        let mut b = app_holding(&[]);
+        b.services.set_primary_text = recorder(primary.clone());
+        b.run("document.setText", json!({"text": "Studio"})).unwrap();
+        b.run("select.all", json!({})).unwrap();
+        b.run("edit.copy", json!({})).unwrap();
+        assert_eq!(primary.borrow().len(), 1, "with the option off the copy left the primary selection alone");
+    }
+
+    /// #1934: the document's selection goes on the primary selection, so a middle click in
+    /// another program pastes what is selected here — no copy needed, as the freedesktop
+    /// clipboard spec asks ("the current selection"). With the option off the mouse selection
+    /// other programs keep stays theirs.
+    #[test]
+    fn a_selection_goes_on_the_primary_selection_without_a_copy() {
+        let primary = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let mut a = app_holding(&[]);
+        a.services.set_primary_text = Some(Box::new({
+            let s = primary.clone();
+            move |t: &str| {
+                s.borrow_mut().push(t.to_string());
+                true
+            }
+        }));
+        a.session.prefs.middle_click_paste = true;
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "Studio of text"})).unwrap();
+
+        // No selection yet: nothing to share.
+        share_selection(&mut a, &ctx);
+        assert!(primary.borrow().is_empty(), "no selection, nothing on the primary selection");
+
+        // A selection, and no copy: it goes on the primary selection all the same.
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 6}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["Studio"], "the selection is on the primary selection");
+
+        // The same selection isn't put there again.
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "the same selection isn't put there twice");
+
+        // A different selection replaces it.
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 7}, "focus": {"block": 0, "off": 9}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().last().map(String::as_str), Some("of"), "the new selection is on it");
+
+        // A collapsed selection forgets the record, so the same range selected again is published
+        // again, even when another program took the primary selection in between.
+        a.run("select.collapse", json!({})).unwrap();
+        share_selection(&mut a, &ctx);
+        let after_collapse = primary.borrow().len();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 6}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), after_collapse + 1, "a selection made again after a collapse is published again");
     }
 
     /// Which flavours each paste command sends: HTML formatting for Paste and Merge Formatting,
