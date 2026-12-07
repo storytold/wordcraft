@@ -266,52 +266,99 @@ fn is_visual_heading_label(text: &str) -> bool {
         && !text.ends_with(['.', '!', '?', ':', ';'])
 }
 
-fn visual_heading_size(doc: &Document, label: &Paragraph, prose: &Paragraph) -> Option<f32> {
-    if label.props.style.as_deref().is_some_and(|style| style != "Normal")
-        || label.props.list_item.is_some()
-        || label.section.is_some()
-        || !label.objects.is_empty()
-        || !is_visual_heading_label(label.text.trim())
-        || prose.text.trim().chars().take(VISUAL_HEADING_LENGTH + 1).count() <= VISUAL_HEADING_LENGTH
-    {
-        return None;
-    }
-    let para = doc.styles.resolve_para(&label.props);
-    if para.outline_level.is_some()
+enum VisualParagraph {
+    Label(f32),
+    Prose { size: f32, substantial: bool },
+}
+
+fn visual_heading_paragraph(doc: &Document, paragraph: &Paragraph) -> Option<VisualParagraph> {
+    let para = doc.styles.resolve_para(&paragraph.props);
+    if matches!(paragraph.props.style.as_deref(), Some("Title" | "Subtitle"))
+        || para.outline_level.is_some()
         || para.numbering.is_some_and(|list| list.num != 0)
-        || doc.styles.resolve_para(&prose.props).outline_level.is_some()
+        || paragraph.props.list_item.is_some()
+        || paragraph.section.is_some()
+        || !paragraph.objects.is_empty()
     {
         return None;
     }
-    let label_size = label.runs.iter().try_fold(f32::INFINITY, |size, run| {
-        let style = doc.styles.resolve_char(label.props.style.as_deref(), &run.props);
-        (style.bold && !style.hidden && run.props.del.is_none()).then_some(size.min(style.size))
-    })?;
-    let prose_size = prose.runs.iter().try_fold(0.0_f32, |size, run| {
-        let style = doc.styles.resolve_char(prose.props.style.as_deref(), &run.props);
-        (!style.hidden && run.props.del.is_none()).then_some(size.max(style.size))
-    })?;
-    (label_size.is_finite() && prose_size > 0.0 && label_size >= prose_size * 1.25).then_some(label_size)
+    // Measure content as read, omitting hidden text and tracked deletions from both size and text.
+    let mut label = String::new();
+    let mut chars = 0;
+    let mut visible_chars = 0;
+    let mut smallest = f32::INFINITY;
+    let mut largest = 0.0_f32;
+    let mut bold = true;
+    for (range, props) in paragraph.run_ranges() {
+        let style = doc.styles.resolve_char(paragraph.props.style.as_deref(), props);
+        if style.hidden || props.del.is_some() {
+            continue;
+        }
+        let text = paragraph.text.get(range)?;
+        if !text.trim().is_empty() {
+            smallest = smallest.min(style.size);
+            largest = largest.max(style.size);
+            bold &= style.bold;
+        }
+        // Only a possible short label needs its text retained.
+        for ch in text.chars() {
+            if chars == 0 && ch.is_whitespace() {
+                continue;
+            }
+            if chars <= VISUAL_HEADING_LENGTH {
+                chars += 1;
+                label.push(ch);
+            }
+            if !ch.is_whitespace() {
+                visible_chars = chars;
+            }
+        }
+    }
+    let substantial = visible_chars > VISUAL_HEADING_LENGTH;
+    let label = label.trim();
+    let short_prose = label.ends_with(['.', '!', '?']) && label.split_whitespace().nth(1).is_some();
+    if largest > 0.0 && (substantial || short_prose) {
+        Some(VisualParagraph::Prose { size: largest, substantial })
+    } else if bold && smallest.is_finite() && is_visual_heading_label(label) {
+        Some(VisualParagraph::Label(smallest))
+    } else {
+        None
+    }
 }
 
 impl Checker<'_> {
     /// A repeated label/prose pattern provides stronger evidence than a single prominent line.
     fn visual_headings(&mut self) {
         let doc = self.doc;
-        let mut previous: Option<(usize, f32)> = None;
-        let mut in_group = false;
-        for (index, (label, prose)) in doc.body.iter().zip(doc.body.iter().skip(1)).enumerate() {
-            let Some((label, prose)) = label.as_para().zip(prose.as_para()) else { continue };
-            let Some(size) = visual_heading_size(doc, label, prose) else { continue };
-            let matched = previous.filter(|(last, last_size)| index == last + 2 && (size - last_size).abs() < 0.1);
-            if let Some((last, _)) = matched {
-                if !in_group {
-                    self.visual_heading_at(last);
+        let mut pending = None;
+        let mut previous: Option<(usize, f32, bool)> = None;
+        for (index, block) in doc.body.iter().enumerate() {
+            match block.as_para().and_then(|para| visual_heading_paragraph(doc, para)) {
+                Some(VisualParagraph::Label(size)) => {
+                    if pending.replace((index, size)).is_some() {
+                        previous = None;
+                    }
                 }
-                self.visual_heading_at(index);
+                Some(VisualParagraph::Prose { size: prose_size, substantial }) => {
+                    let Some((at, size)) = pending.take() else { continue };
+                    if !substantial || size < prose_size * 1.25 {
+                        previous = None;
+                        continue;
+                    }
+                    let matched = previous.filter(|&(_, last_size, _)| (size - last_size).abs() < 0.1);
+                    if let Some((last, _, reported)) = matched {
+                        if !reported {
+                            self.visual_heading_at(last);
+                        }
+                        self.visual_heading_at(at);
+                    }
+                    previous = Some((at, size, matched.is_some()));
+                }
+                None => {
+                    pending = None;
+                    previous = None;
+                }
             }
-            in_group = matched.is_some();
-            previous = Some((index, size));
         }
     }
 
@@ -423,6 +470,96 @@ mod tests {
         ] {
             assert!(!rules(&mut Session::new(doc)).iter().any(|(_, rule)| rule == "visualHeading"));
         }
+    }
+
+    fn visual_heading_paths(doc: Document) -> Vec<serde_json::Value> {
+        let report = Session::new(doc).run("file.accessibility", &json!({})).unwrap();
+        report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "visualHeading").map(|i| i["where"].clone()).collect()
+    }
+
+    #[test]
+    fn accessibility_measures_labels_with_non_outline_styles() {
+        use std::sync::Arc;
+        use wordcraft_doc::{Path, StoryRef};
+
+        let mut doc = heading_fixture(&["Week one overview", "Reading list"]);
+        let mut body = doc.styles.get("Normal").unwrap().clone();
+        body.id = "BodyText".into();
+        body.name = "Body Text".into();
+        body.based_on = Some("Normal".into());
+        body.chr.size = Some(20.0);
+        body.chr.bold = Some(true);
+        Arc::make_mut(&mut doc.styles).styles.push(body);
+        for index in [0, 2] {
+            doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap().props.style = Some("BodyText".into());
+        }
+        assert_eq!(visual_heading_paths(doc.clone()), [json!([0]), json!([2])]);
+
+        for title_style in ["Title", "Subtitle"] {
+            let mut front = doc.clone();
+            front.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some(title_style.into());
+            style_heading_labels(&mut front, &[0], 20.0);
+            assert!(visual_heading_paths(front).is_empty(), "{title_style}");
+        }
+    }
+
+    #[test]
+    fn accessibility_compares_only_visible_heading_and_prose_runs() {
+        use wordcraft_doc::{Path, StoryRef};
+
+        let text = [".Week one overview!", PROSE, ".Reading list!", PROSE].join("\n");
+        let mut doc = Document::from_text(&text);
+        doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Reviewer", ""));
+        style_heading_labels(&mut doc, &[0, 2], 20.0);
+        for index in [0, 2] {
+            let p = doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+            p.format(0, 1, &|run| {
+                run.hidden = Some(true);
+                run.bold = Some(false);
+            })
+            .unwrap();
+            p.format(p.text.len() - 1, p.text.len(), &|run| {
+                run.del = Some(0);
+                run.bold = Some(false);
+            })
+            .unwrap();
+        }
+        for index in [1, 3] {
+            let p = doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+            p.format(0, 4, &|run| {
+                run.del = Some(0);
+                run.size = Some(72.0);
+            })
+            .unwrap();
+            p.format(5, 8, &|run| {
+                run.hidden = Some(true);
+                run.size = Some(72.0);
+            })
+            .unwrap();
+        }
+        assert_eq!(visual_heading_paths(doc.clone()), [json!([0]), json!([2])]);
+
+        let mut hidden = doc.clone();
+        let prose = hidden.para_mut(StoryRef::Body, &Path::top(3)).unwrap();
+        prose.format(0, prose.text.len(), &|run| run.hidden = Some(true)).unwrap();
+        assert!(visual_heading_paths(hidden).is_empty(), "stored text cannot qualify as prose when hidden");
+
+        let label = doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+        label.format(1, 5, &|run| run.bold = Some(false)).unwrap();
+        assert!(visual_heading_paths(doc).is_empty(), "a visible plain run defeats the label");
+    }
+
+    #[test]
+    fn accessibility_groups_repeated_labels_across_multiple_prose_paragraphs() {
+        let text = ["Week one overview", PROSE, "The discussion follows.", "Reading list", PROSE, PROSE, "Assignment", PROSE].join("\n");
+        let mut doc = Document::from_text(&text);
+        style_heading_labels(&mut doc, &[0, 3, 6], 20.0);
+        assert_eq!(visual_heading_paths(doc), [json!([0]), json!([3]), json!([6])]);
+
+        let text = ["Week one overview", PROSE, "", "Reading list", PROSE].join("\n");
+        let mut interrupted = Document::from_text(&text);
+        style_heading_labels(&mut interrupted, &[0, 3], 20.0);
+        assert!(visual_heading_paths(interrupted).is_empty(), "blank paragraphs break the repeated pattern");
     }
 
     #[test]
