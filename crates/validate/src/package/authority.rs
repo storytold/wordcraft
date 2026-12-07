@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::marker::PhantomData;
+#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ownership::{OwnerContext, PartGraph, owner_scopes};
@@ -238,8 +239,9 @@ struct SealedEntry {
     /// that failed strict decoding). Cross-part checks that would conclude *absence* from this
     /// part's content must skip instead: absence is not established from unavailable content.
     content_unavailable: bool,
-    /// When set (test hook / future PR 1B seal withholding), querying this media slot's payload
-    /// through [`CheckCtx::media_alternate_raster`] withholds with an explanation.
+    /// Test hook: when set, querying this media slot's payload through
+    /// [`CheckCtx::media_alternate_raster`] withholds with an explanation.
+    #[cfg(test)]
     media_slot_withheld: bool,
 }
 
@@ -318,6 +320,7 @@ pub struct SealedPackage {
     directory_truncated: bool,
     /// Count of seal queries for media alternate-raster payload extraction (audited in unit tests
     /// to verify non-consumption shortcuts never query the seal).
+    #[cfg(test)]
     media_seal_queries: AtomicUsize,
 }
 
@@ -435,6 +438,7 @@ impl SealedPackage {
             seal_loss,
             seal_acc_id: acc.id(),
             directory_truncated,
+            #[cfg(test)]
             media_seal_queries: AtomicUsize::new(0),
         })
     }
@@ -1573,12 +1577,15 @@ impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
         _scope: TransitionalScope<'scope>,
         consumed: ConsumedMedia<'pkg, 'scope>,
     ) -> Result<MediaAlternate<'pkg>, Withheld<'scope>> {
-        self.pkg.media_seal_queries.fetch_add(1, Ordering::Relaxed);
-        let Some(entry) = self.pkg.slot(consumed.mismatch.part) else {
-            return Ok(MediaAlternate::Unrecognized);
-        };
-        if entry.media_slot_withheld {
-            return Err(self.withhold(CoverageReason::UnresolvedPart(entry.name.clone(), "media slot withheld by seal")));
+        #[cfg(test)]
+        {
+            self.pkg.media_seal_queries.fetch_add(1, Ordering::Relaxed);
+            let Some(entry) = self.pkg.slot(consumed.mismatch.part) else {
+                return Ok(MediaAlternate::Unrecognized);
+            };
+            if entry.media_slot_withheld {
+                return Err(self.withhold(CoverageReason::UnresolvedPart(entry.name.clone(), "media slot withheld by seal")));
+            }
         }
         let Some(bytes) = self.pkg.part_bytes(consumed.mismatch.part) else {
             return Ok(MediaAlternate::Unrecognized);
@@ -2269,7 +2276,16 @@ fn glossary_part(entries: &[SealedEntry], ct: &ContentTypes, rels: &[RelsPart], 
 
 /// A directory entry, or one whose bytes were skipped.
 fn blank_entry(name: String, is_dir: bool) -> SealedEntry {
-    SealedEntry { name, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir, media_slot_withheld: false }
+    SealedEntry {
+        name,
+        bytes: None,
+        is_dir,
+        decoded: None,
+        decode_error: None,
+        content_unavailable: !is_dir,
+        #[cfg(test)]
+        media_slot_withheld: false,
+    }
 }
 
 /// A file entry whose bytes are held: text parts are decoded once, strictly.
@@ -2292,7 +2308,16 @@ fn text_entry(name: String, bytes: Vec<u8>) -> SealedEntry {
         (None, None)
     };
     let content_unavailable = decode_error.is_some();
-    SealedEntry { name, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable, media_slot_withheld: false }
+    SealedEntry {
+        name,
+        bytes: Some(bytes),
+        is_dir: false,
+        decoded,
+        decode_error,
+        content_unavailable,
+        #[cfg(test)]
+        media_slot_withheld: false,
+    }
 }
 
 /// Decode a part identified as XML by its effective content type, whichever its file name (H5).
