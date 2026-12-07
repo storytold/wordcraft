@@ -705,6 +705,7 @@ fn draw(ctx: &mut RenderContext, doc: &Document, it: &Draw, view: Affine, visibl
         Draw::Glyphs { .. } => draw_glyphs(ctx, &fr, it),
         Draw::Mark { .. } => draw_mark(ctx, &fr, it),
         Draw::MarkText { .. } => draw_mark_text(ctx, &fr, it),
+        Draw::Link { .. } => {}
         Draw::Image { .. } => draw_image(ctx, &fr, it),
         Draw::Path { .. } => draw_path(ctx, &fr, it),
         Draw::Art { .. } => draw_art(ctx, &fr, it),

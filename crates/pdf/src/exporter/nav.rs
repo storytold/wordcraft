@@ -79,14 +79,14 @@ impl Exporter<'_> {
         }
     }
 
-    /// Collect picture links from the same drawing and clips the PDF surface uses.
-    pub(super) fn picture_links(&mut self, draws: &[Draw], page_bounds: kurbo::Rect) {
+    /// Collect inline object links from the same drawing and clips the PDF surface uses.
+    pub(super) fn object_links(&mut self, draws: &[Draw], page_bounds: kurbo::Rect) {
         if self.opts.links {
-            self.picture_links_in(draws, kurbo::Affine::IDENTITY, page_bounds);
+            self.object_links_in(draws, kurbo::Affine::IDENTITY, page_bounds);
         }
     }
 
-    fn picture_links_in(&mut self, draws: &[Draw], transform: kurbo::Affine, clip: kurbo::Rect) {
+    fn object_links_in(&mut self, draws: &[Draw], transform: kurbo::Affine, clip: kurbo::Rect) {
         let affine = |row: [f32; 6]| kurbo::Affine::new(row.map(f64::from));
         let bounds = |r: &wordcraft_geom::Rect| {
             let [x0, y0, x1, y1] = [r.x, r.y, r.right(), r.bottom()].map(f64::from);
@@ -94,7 +94,7 @@ impl Exporter<'_> {
         };
         for draw in draws {
             match draw {
-                Draw::Image { rect, link: Some(target), .. } => {
+                Draw::Link { rect, target } => {
                     let r = bounds(rect).intersect(clip);
                     let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32);
                     if self.links.len() < 10_000
@@ -103,18 +103,21 @@ impl Exporter<'_> {
                         && y0 < y1
                         && self.link_target(target).is_some()
                     {
-                        self.links.push(LinkRect { x0, y0, x1, y1, target: target.clone(), picture: true, tag: None, at: self.at });
+                        self.links.push(LinkRect { x0, y0, x1, y1, target: target.clone(), object: true, tag: None, at: self.at });
                     }
+                }
+                Draw::Figure { draws, .. } => {
+                    self.object_links_in(draws, transform, clip);
                 }
                 Draw::Clip { rect, items } => {
                     let clipped = clip.intersect(bounds(rect));
-                    self.picture_links_in(items, transform, clipped);
+                    self.object_links_in(items, transform, clipped);
                 }
                 Draw::Rotated { cx, cy, spin, items } => {
-                    self.picture_links_in(items, transform * affine(spin.matrix(*cx, *cy)), clip);
+                    self.object_links_in(items, transform * affine(spin.matrix(*cx, *cy)), clip);
                 }
                 Draw::Turned { x, y, turn, items } => {
-                    self.picture_links_in(items, transform * affine(Draw::turn_matrix(*turn, *x, *y)), clip);
+                    self.object_links_in(items, transform * affine(Draw::turn_matrix(*turn, *x, *y)), clip);
                 }
                 _ => {}
             }

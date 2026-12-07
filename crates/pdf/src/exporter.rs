@@ -35,8 +35,8 @@ pub(crate) struct LinkRect {
     pub(crate) x1: f32,
     pub(crate) y1: f32,
     pub(crate) target: String,
-    /// A picture has its own rectangle even if adjacent linked text uses the same address.
-    pub(crate) picture: bool,
+    /// An inline object has its own rectangle even if adjacent linked text uses the same address.
+    pub(crate) object: bool,
     /// `(para_idx, child_idx)` in `Exporter::tags` for this link's `Tag::Link` group.
     pub(crate) tag: Option<(usize, usize)>,
     /// Reading-order position ([`TagEntry::at`]) where this link was drawn.
@@ -217,6 +217,7 @@ impl Exporter<'_> {
                     me.draw(s, d);
                 }
             }),
+            Draw::Link { .. } => {}
             _ => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
         }
     }
@@ -300,6 +301,7 @@ impl Exporter<'_> {
                     me.draw(s, d);
                 }
             }),
+            Draw::Link { .. } => {}
             _ => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
         }
     }
@@ -336,7 +338,7 @@ impl Exporter<'_> {
         self.at.1 = 0;
         for it in &page.header {
             let draws = shown.draws(it, &dopts);
-            self.picture_links(&draws, page_bounds);
+            self.object_links(&draws, page_bounds);
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
                 for d in &draws {
                     me.draw(s, d);
@@ -346,7 +348,7 @@ impl Exporter<'_> {
         self.at.1 = usize::MAX;
         for it in &page.footer {
             let draws = shown.draws(it, &dopts);
-            self.picture_links(&draws, page_bounds);
+            self.object_links(&draws, page_bounds);
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
                 for d in &draws {
                     me.draw(s, d);
@@ -356,7 +358,7 @@ impl Exporter<'_> {
         for (i, it) in page.items.iter().enumerate() {
             self.at.1 = page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1);
             let draws = shown.draws(it, &dopts);
-            self.picture_links(&draws, page_bounds);
+            self.object_links(&draws, page_bounds);
             match it {
                 Placed::Lines { story, path, para, l0, l1, .. } => {
                     let idx = self.entry(*story, path, para, *l0..*l1);

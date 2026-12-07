@@ -459,16 +459,7 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             spun(
                 *spin,
                 *rect,
-                vec![Draw::Image {
-                    rect: *rect,
-                    media: media.clone(),
-                    crop: *crop,
-                    link: None,
-                    alpha,
-                    alt: String::new(),
-                    fx: *fx,
-                    decorative: false,
-                }],
+                vec![Draw::Image { rect: *rect, media: media.clone(), crop: *crop, alpha, alt: String::new(), fx: *fx, decorative: false }],
                 out,
             )
         }

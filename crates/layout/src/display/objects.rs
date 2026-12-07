@@ -112,7 +112,6 @@ pub fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32) -> Vec
                 rect: inside(r),
                 media: media.clone(),
                 crop: [0.0; 4],
-                link: None,
                 alpha,
                 alt: String::new(),
                 fx: Default::default(),
@@ -613,6 +612,16 @@ pub(super) fn spun(spin: Spin, rect: Rect, items: Vec<Draw>, out: &mut Vec<Draw>
     }
 }
 
+/// Attach a link marker inside the current coordinate frame when `items` drew something.
+fn with_link(mut items: Vec<Draw>, rect: Rect, link: Option<&str>) -> Vec<Draw> {
+    if let Some(target) = link
+        && !items.is_empty()
+    {
+        items.push(Draw::Link { rect, target: target.to_string() });
+    }
+    items
+}
+
 /// A picture, shape or group drawn in `rect` (its unturned frame), turned by its own spin about
 /// the rect's centre; a group's members are turned inside it. `outer` is the spin it is already
 /// drawn inside (its group's). Nothing for anything else.
@@ -622,21 +631,9 @@ pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32
         InlineObject::Image { media, crop, alt, fx, .. } => {
             let alpha = alpha * fx.opacity();
             let decorative = o.is_decorative();
-            spun(
-                own,
-                rect,
-                vec![Draw::Image {
-                    rect,
-                    media: media.clone(),
-                    crop: *crop,
-                    link: link.map(str::to_owned),
-                    alpha,
-                    alt: alt.clone(),
-                    fx: *fx,
-                    decorative,
-                }],
-                out,
-            )
+            let items =
+                with_link(vec![Draw::Image { rect, media: media.clone(), crop: *crop, alpha, alt: alt.clone(), fx: *fx, decorative }], rect, link);
+            spun(own, rect, items, out)
         }
         InlineObject::Shape { kind, fill, stroke, stroke_width, effects, freeform, extra, .. } => {
             let effects = effects_in(*effects, own.within(outer));
@@ -655,6 +652,7 @@ pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32
                 opts,
                 &mut items,
             );
+            let items = with_link(items, rect, link);
             match crate::shape_figure_alt(o) {
                 // A described shape is one figure with its description (tagged PDF).
                 Some(alt) => {
@@ -673,12 +671,13 @@ pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32
                 }
                 object_draws(c, Rect::new(x, y, w, h), own.within(outer), alpha, opts, None, &mut members);
             }
-            match o.canvas_style() {
+            let items = match o.canvas_style() {
                 // A Drawing Canvas: its background and outline, then its members clipped to its
                 // frame, all inside its turn.
-                Some(c) => spun(own, rect, vec![canvas_background(rect, c), Draw::Clip { rect, items: members }], out),
-                None => spun(own, rect, members, out),
-            }
+                Some(c) => vec![canvas_background(rect, c), Draw::Clip { rect, items: members }],
+                None => members,
+            };
+            spun(own, rect, with_link(items, rect, link), out)
         }
         // Native ink in a group (kept opaque): drawn as drawing-level ink is, from its pictures.
         InlineObject::Graphic { graphic, .. } if graphic.kind == GraphicKind::Ink => {
@@ -691,7 +690,6 @@ pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32
                         rect: Rect::new(rect.x + r[0] * sx, rect.y + r[1] * sy, r[2] * sx, r[3] * sy),
                         media: media.clone(),
                         crop: [0.0; 4],
-                        link: None,
                         alpha,
                         alt: String::new(),
                         fx: Default::default(),
@@ -700,7 +698,7 @@ pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32
                     _ => None,
                 })
                 .collect();
-            spun(own, rect, items, out)
+            spun(own, rect, with_link(items, rect, link), out)
         }
         _ => {}
     }

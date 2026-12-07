@@ -3583,6 +3583,231 @@ fn pdf_inline_picture_links_use_the_drawn_rectangles() {
     assert!(no_links.pages()[0].raw().get::<Array>(b"Annots").is_none_or(|a| a.iter::<Dict>().next().is_none()));
 }
 
+/// All painted path boxes across the PDF's pages, in PDF space (points, y up).
+fn pdf_drawn_paths(bytes: &[u8]) -> Vec<kurbo::Rect> {
+    use hayro_interpret::font::Glyph;
+    use hayro_interpret::{
+        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
+        interpret_page,
+    };
+    use kurbo::Shape;
+    struct Ex(Vec<kurbo::Rect>);
+    impl Device<'_> for Ex {
+        fn set_soft_mask(&mut self, _: Option<SoftMask<'_>>) {}
+        fn set_blend_mode(&mut self, _: BlendMode) {}
+        fn draw_path(&mut self, path: &kurbo::BezPath, t: kurbo::Affine, _: &Paint<'_>, _: &PathDrawMode) {
+            self.0.push((t * path).bounding_box());
+        }
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
+        fn draw_glyph(&mut self, _: &Glyph<'_>, _: kurbo::Affine, _: kurbo::Affine, _: &Paint<'_>, _: &GlyphDrawMode) {}
+        fn draw_image(&mut self, _: Image<'_, '_>, _: kurbo::Affine) {}
+        fn pop_clip_path(&mut self) {}
+        fn pop_transparency_group(&mut self) {}
+    }
+    let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).expect("parse");
+    let cache = InterpreterCache::new();
+    let mut ex = Ex(Vec::new());
+    for page in pdf.pages().iter() {
+        let mut ctx = Context::new(kurbo::Affine::IDENTITY, kurbo::Rect::new(0.0, 0.0, 1.0, 1.0), &cache, pdf.xref(), InterpreterSettings::default());
+        interpret_page(page, &mut ctx, &mut ex);
+    }
+    ex.0
+}
+
+#[test]
+fn pdf_inline_shape_group_and_chart_links_use_their_drawn_frames() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::freeform::{FreePath, Freeform};
+    use wordcraft_doc::graphic::{Graphic, GraphicItem, GraphicKind, PathSeg, TextAlign};
+    use wordcraft_doc::para::{AltText, CanvasStyle, Float, GroupChild, ShapeKind};
+    use wordcraft_doc::props::Rgb;
+
+    let mut doc = Document::new();
+    let media = doc.add_media(png(), "png");
+    let object_para = |obj: InlineObject, link: Option<&str>| {
+        let mut p = Paragraph::new();
+        p.insert_object(0, obj, &CharProps { link: link.map(str::to_owned), ..Default::default() }).unwrap();
+        para_block(p)
+    };
+    let rect_shape = |w, h, float| InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w,
+        h,
+        fill: Some(Fill::solid(Rgb(40, 100, 180))),
+        stroke: None,
+        stroke_width: 0.0,
+        float,
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let freeform = InlineObject::Shape {
+        kind: ShapeKind::Freeform,
+        w: 60.0,
+        h: 30.0,
+        fill: Some(Fill::solid(Rgb(60, 140, 80))),
+        stroke: Some(Rgb::BLACK),
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: None,
+        freeform: Some(Arc::new(Freeform {
+            w: 60.0,
+            h: 30.0,
+            paths: vec![
+                FreePath { pts: vec![[0.0, 0.0], [20.0, 0.0], [20.0, 30.0]], closed: true },
+                FreePath { pts: vec![[40.0, 0.0], [60.0, 0.0], [60.0, 30.0]], closed: true },
+            ],
+            ..Default::default()
+        })),
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let image = |w, h| InlineObject::Image {
+        media: media.clone(),
+        w,
+        h,
+        alt: "Member".into(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let group = |w, h, float, canvas| InlineObject::Group {
+        w,
+        h,
+        float,
+        ch_w: w,
+        ch_h: h,
+        children: vec![
+            GroupChild { x: 0.0, y: 0.0, obj: image(w * 0.25, h) },
+            GroupChild { x: w * 0.75, y: 0.0, obj: rect_shape(w * 0.25, h, Default::default()) },
+        ],
+        canvas,
+    };
+    let chart = |w, h, float| {
+        let items = vec![
+            GraphicItem::Shape {
+                rect: [0.0, 0.0, w, h],
+                kind: ShapeKind::Rectangle,
+                fill: Some(Rgb(240, 240, 240)),
+                stroke: Some(Rgb::BLACK),
+                stroke_width: 1.0,
+            },
+            GraphicItem::Path {
+                segs: vec![PathSeg::Move(10.0, h - 10.0), PathSeg::Line(w - 10.0, h - 10.0)],
+                fill: None,
+                stroke: Some(Rgb::BLACK),
+                stroke_width: 1.0,
+            },
+            GraphicItem::Text {
+                rect: [10.0, 5.0, w - 20.0, 16.0],
+                text: "Q1".into(),
+                size: 10.0,
+                color: Rgb::BLACK,
+                bold: false,
+                align: TextAlign::Center,
+                font: None,
+                angle: 0.0,
+            },
+        ];
+        InlineObject::Graphic {
+            w,
+            h,
+            alt: "Sales chart".into(),
+            float,
+            graphic: Arc::new(Graphic { kind: GraphicKind::Chart, w, h, items, ..Default::default() }),
+        }
+    };
+
+    let u_shape = "https://example.com/shape";
+    let u_described = "https://example.com/described-shape";
+    let u_rot_shape = "https://example.com/rotated-shape";
+    let u_freeform = "https://example.com/freeform";
+    let u_group = "https://example.com/group";
+    let u_canvas = "https://example.com/canvas";
+    let u_rot_group = "https://example.com/rotated-group";
+    let u_chart = "https://example.com/chart";
+    let u_rot_chart = "https://example.com/rotated-chart";
+    let u_text = "https://example.com/text-control";
+
+    let described = Float { alt: AltText { text: "Badge".into(), ..Default::default() }, ..Default::default() };
+    let rot90 = Float { rot: 90.0, ..Default::default() };
+    let canvas_style = Some(CanvasStyle { fill: Some(Fill::solid(Rgb(230, 230, 250))), stroke: Some(Rgb::BLACK), stroke_width: 1.0 });
+
+    doc.body = vec![
+        object_para(rect_shape(100.0, 40.0, Default::default()), Some(u_shape)),
+        object_para(rect_shape(80.0, 30.0, described), Some(u_described)),
+        object_para(rect_shape(100.0, 20.0, rot90.clone()), Some(u_rot_shape)),
+        object_para(freeform.clone(), Some(u_freeform)),
+        object_para(group(120.0, 48.0, Default::default(), None), Some(u_group)),
+        object_para(group(90.0, 36.0, Default::default(), canvas_style), Some(u_canvas)),
+        object_para(group(80.0, 20.0, rot90.clone(), None), Some(u_rot_group)),
+        object_para(chart(140.0, 60.0, Default::default()), Some(u_chart)),
+        object_para(chart(90.0, 24.0, rot90), Some(u_rot_chart)),
+        para_block(Paragraph::with_text("Ordinary text link", CharProps { link: Some(u_text.into()), ..Default::default() })),
+        // Unlinked and unsafe-target controls produce no annotations.
+        object_para(rect_shape(40.0, 20.0, Default::default()), None),
+        object_para(group(40.0, 20.0, Default::default(), None), Some("file:///refused-group")),
+        object_para(chart(40.0, 20.0, Default::default()), Some("javascript:alert(1)")),
+    ];
+
+    let read_links = |bytes: &[u8]| {
+        let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).unwrap();
+        let mut out = Vec::new();
+        for page in pdf.pages().iter() {
+            let Some(annotations) = page.raw().get::<Array>(b"Annots") else { continue };
+            for annot in annotations.iter::<Dict>() {
+                let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+                let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
+                out.push((String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3])));
+            }
+        }
+        out
+    };
+
+    let bytes = export(&doc, &PdfOptions::default()).unwrap();
+    let drawn_images = pdf_drawn_images(&bytes);
+    let drawn_paths = pdf_drawn_paths(&bytes);
+    let links = read_links(&bytes);
+
+    assert_eq!(
+        links.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+        [u_shape, u_described, u_rot_shape, u_freeform, u_group, u_canvas, u_rot_group, u_chart, u_rot_chart, u_text]
+    );
+    // Shape, described shape, rotated shape
+    assert!(same_box(links[0].1, drawn_paths[0]), "{:?} {:?}", links[0], drawn_paths[0]);
+    assert!(same_box(links[1].1, drawn_paths[1]), "{:?} {:?}", links[1], drawn_paths[1]);
+    assert!(same_box(links[2].1, drawn_paths[2]), "{:?} {:?}", links[2], drawn_paths[2]);
+    assert!(links[2].1.height() > links[2].1.width(), "rotated shape box should be upright: {:?}", links[2].1);
+    // Freeform: union of its two subpaths (each drawn with fill and stroke)
+    assert!(same_box(links[3].1, drawn_paths[3].union(drawn_paths[5])), "{:?}", links[3]);
+    // Group: union of member image (drawn_images[0]) and member shape (drawn_paths[7])
+    assert!(same_box(links[4].1, drawn_images[0].2.union(drawn_paths[7])), "{:?}", links[4]);
+    // Drawing canvas: canvas background (drawn_paths[8])
+    assert!(same_box(links[5].1, drawn_paths[8]), "{:?} {:?}", links[5], drawn_paths[8]);
+    // Rotated group: union of member image (drawn_images[2]) and member shape (drawn_paths[11])
+    assert!(same_box(links[6].1, drawn_images[2].2.union(drawn_paths[11])), "{:?}", links[6]);
+    assert!(links[6].1.height() > links[6].1.width(), "rotated group box should be upright: {:?}", links[6].1);
+    // Chart: chart background box (drawn_paths[12])
+    assert!(same_box(links[7].1, drawn_paths[12]), "{:?} {:?}", links[7], drawn_paths[12]);
+    // Rotated chart: chart background box (drawn_paths[15])
+    assert!(same_box(links[8].1, drawn_paths[15]), "{:?} {:?}", links[8], drawn_paths[15]);
+    assert!(links[8].1.height() > links[8].1.width(), "rotated chart box should be upright: {:?}", links[8].1);
+
+    // Tagged PDF preserves the exact same link annotations.
+    let tagged = export(&doc, &PdfOptions { tagged: true, ..Default::default() }).unwrap();
+    assert_eq!(read_links(&tagged), links);
+
+    // Disabling links leaves drawn visuals unchanged and emits no annotations.
+    let without_links = export(&doc, &PdfOptions { links: false, ..Default::default() }).unwrap();
+    assert_eq!(pdf_drawn_images(&without_links), drawn_images);
+    assert_eq!(pdf_drawn_paths(&without_links), drawn_paths);
+    assert!(read_links(&without_links).is_empty());
+}
+
 #[test]
 fn only_safe_link_targets_become_annotations() {
     use hayro_syntax::object::{Array, Dict, String as PdfString};
