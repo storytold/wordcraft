@@ -180,6 +180,19 @@ pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups: 
     }
 }
 
+/// The size a drawing's ribbon fields show. Resolve a page or margin share on the selected page.
+pub(super) fn object_readout_size(
+    session: &mut wordcraft_engine::Session,
+    at: &wordcraft_doc::Pos,
+    (w, h, float): (f32, f32, &wordcraft_doc::para::Float),
+) -> (f32, f32) {
+    if float.rel_w.is_some() || float.rel_h.is_some() {
+        session.layout().object(at, session.page_hint).map_or((w, h), |placed| (placed.rect.w, placed.rect.h))
+    } else {
+        (w, h)
+    }
+}
+
 /// A W or H field of Picture, Shape, Chart or SmartArt Format › Size, `pt` shown in the interface unit.
 /// A size typed in any unit applies once typed, never per keystroke; a drag is one undo step and
 /// Esc cancels. A value outside `range` (points) is shown and writes nothing. `lock_aspect` false

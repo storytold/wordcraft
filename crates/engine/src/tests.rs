@@ -10075,6 +10075,77 @@ fn password_protected_documents_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pdf_save_with_metric_notices_respects_password_policy() {
+    let dir = scratch_dir("pdf-notices-password");
+    let source = dir.join("source.docx");
+    let pdf = dir.join(".PDF");
+    let path = pdf.to_string_lossy();
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "Protected source"}));
+    let saved = run(&mut a, "file.save", json!({"path": source.to_string_lossy(), "password": "fixture-original"}));
+    assert_eq!(saved["encrypted"], true);
+    run(&mut a, "text.insert", json!({"text": "Unsaved text"}));
+    assert!(a.dirty);
+    let stamp = a.disk_stamp;
+    std::fs::write(&pdf, b"existing destination").unwrap();
+
+    let result = a.run("file.save", &json!({"path": path, "password": "fixture-rejected", "metricFontNotices": true}));
+    assert!(matches!(result, Err(crate::CmdError::Params(message)) if message.contains("can be saved with a password")));
+    assert_eq!(std::fs::read(&pdf).unwrap(), b"existing destination");
+    assert_eq!(a.password.as_ref().map(crate::io::Password::as_str), Some("fixture-original"));
+    assert_eq!(a.path.as_deref(), Some(source.as_path()));
+    assert_eq!(a.disk_stamp, stamp);
+    assert!(a.dirty);
+
+    let exported = run(&mut a, "file.save", json!({"path": path, "copy": true, "metricFontNotices": true}));
+    assert_eq!(exported["saved"], true);
+    assert_eq!(exported["copy"], true);
+    assert_eq!(exported["encrypted"], false);
+    assert!(exported["metricFontNotices"].is_array());
+    let bytes = std::fs::read(&pdf).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+    assert!(!bytes.windows(b"/Encrypt".len()).any(|part| part == b"/Encrypt"));
+    assert_eq!(a.password.as_ref().map(crate::io::Password::as_str), Some("fixture-original"));
+    assert_eq!(a.path.as_deref(), Some(source.as_path()));
+    assert_eq!(a.disk_stamp, stamp);
+    assert!(a.dirty);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_conditional_pdf_save_with_metric_notices_updates_the_written_stamp() {
+    let dir = scratch_dir("pdf-notices-unchanged");
+    let path = dir.join("document.pdf");
+    std::fs::write(&path, b"existing destination").unwrap();
+    let initial_stamp = crate::io::file_stamp(&path);
+    assert!(initial_stamp.is_some());
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "New PDF contents"}));
+    a.path = Some(path.clone());
+    a.disk_stamp = initial_stamp;
+    let params = json!({"ifUnchanged": true, "metricFontNotices": true});
+    let saved = a.run("file.save", &params).unwrap();
+    assert_eq!(saved["saved"], true);
+    assert!(saved["metricFontNotices"].is_array());
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF-"));
+    let saved_stamp = crate::io::file_stamp(&path);
+    assert_ne!(saved_stamp, initial_stamp);
+    assert_eq!(a.disk_stamp, saved_stamp);
+    assert!(!a.dirty);
+
+    std::fs::write(&path, b"another program's contents").unwrap();
+    run(&mut a, "text.insert", json!({"text": "Another edit"}));
+    let error = a.run("file.save", &params).unwrap_err().to_string();
+    assert!(error.contains("another program"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"another program's contents");
+    assert_eq!(a.disk_stamp, saved_stamp);
+    assert!(a.dirty);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn changing_a_shape_drops_the_geometry_kept_from_a_file() {
     // An ODT custom shape keeps its geometry as read, to save back; made another shape, it isn't
