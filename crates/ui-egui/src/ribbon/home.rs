@@ -14,7 +14,7 @@ use craft::ui::primitives::{HAlign, TextRun};
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use wordcraft_doc::props::Align;
 
-use super::common::{icon_only, menu_button, two_rows};
+use super::common::{icon_only, menu_button, painted_ibeam_over, two_rows};
 use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
@@ -170,8 +170,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         };
         let face = Button::new(tl!("Paste").to_string()).icon(IconId::new("paste")).tooltip(paste_tip).arrangement(Arrangement::Stacked);
         menu_button(ui, face, tl!("Paste").to_string(), Some("edit.paste"), |ui, _| {
+            crate::canvas::context_menu::paste_menu_item(app, ui);
             for (label, id) in [
-                ("Paste", "edit.paste"),
                 ("Keep Text Only", "edit.pasteText"),
                 ("Merge Formatting", "edit.pasteMerge"),
                 ("Paste as Nested Table", "edit.pasteNestedTable"),
@@ -200,13 +200,16 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 if at == 0 {
                     let mut family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
                     let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), &mut family);
+                    painted_ibeam_over(ui, &out.edit.response);
                     if let Some(f) = out.picked {
                         let _ = app.run("format.font", json!({"name": f}));
                     }
-                    let mut size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
-                    let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut size), font_size_entries())
+                    // Given, not bound: a bound local rebuilt from the engine each frame cancels the typed draft (#8921).
+                    let size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
+                    let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size), font_size_entries())
                         .tooltip(tl!("Font Size").to_string())
                         .show(ui);
+                    painted_ibeam_over(ui, &out.edit.response);
                     if let Some(v) = out.edit.events.committed()
                         && let Ok(x) = v.trim().parse::<f64>()
                     {
@@ -310,6 +313,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                                 ("I. II. III.", "outline"),
                                 ("A. B. C.", "upperLetter"),
                                 ("a) b) c)", "lowerLetter"),
+                                ("a. b. c.", "lowerLetterDot"),
                                 ("i. ii. iii.", "lowerRoman"),
                             ] {
                                 MenuItem::command(CommandRef::with_params("para.numbering", json!({"kind": k}))).label(tl!(l).to_string()).show(ui);
@@ -353,7 +357,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             Divider::horizontal().show(ui);
                             for lv in 0..9u64 {
                                 MenuItem::command(CommandRef::with_params("para.listLevel", json!({"level": lv})))
-                                    .label(format!("Change to Level {}", lv + 1))
+                                    .label(crate::i18n::fmt(tl!("Change to Level {n}"), &[("n", &(lv + 1).to_string())]))
                                     .show(ui);
                             }
                         })),
@@ -551,7 +555,9 @@ mod tests {
         h.app_frame();
         assert!(!tooltip_visible(&h), "just focused: hint should not show before tooltip delay");
 
-        let delay_frames = (craft::ui::contract::tooltip::DELAY / 0.25).ceil() as usize + 3;
+        let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+        assert!(step_dt > 0.0, "harness step_dt must be positive, got {step_dt}");
+        let delay_frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
         for _ in 0..delay_frames {
             h.step();
         }

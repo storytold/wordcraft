@@ -4,7 +4,8 @@
 //! A connection authenticates once with the token (`docs/control-protocol.md`, Token). When no
 //! token or token file is supplied, the app generates a token and writes it to
 //! `<settings>/control-key.<instance>` (mode 0600) after the port is bound, and removes the file
-//! when the window closes.
+//! when the window closes. The server itself goes to the agent link for the run
+//! (`AgentLink::from_launch`), so File › Options › Agents says the launch options manage it.
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -25,11 +26,28 @@ pub struct Control {
 }
 
 impl Control {
+    /// The server, for the agent link to keep for the whole run (`AgentLink::from_launch`), and the
+    /// token file this run wrote, which the app removes when the window closes.
+    pub fn split(self) -> (Listening, TokenFile) {
+        (self.listening, TokenFile(self.created))
+    }
+
     /// Stop accepting connections and remove the token file this run wrote, if any.
+    #[cfg(test)]
     pub fn shut_down(self) {
-        let Self { listening, created } = self;
+        let (listening, file) = self.split();
         drop(listening);
-        remove(created.as_deref());
+        file.remove();
+    }
+}
+
+/// The default token file a run wrote, if any; a token file the user supplied is never removed.
+pub struct TokenFile(Option<PathBuf>);
+
+impl TokenFile {
+    /// Removes the file this run wrote.
+    pub fn remove(self) {
+        remove(self.0.as_deref());
     }
 }
 

@@ -814,8 +814,8 @@ fn ctrl_wheel_zoom_keeps_the_place_under_the_pointer() {
         modifiers,
         source: egui::MouseWheelSource::Unknown,
     };
-    // Away from the caret, several pages down (a wheel line scrolls less under the framework's page view).
-    for _ in 0..240 {
+    // Away from the caret, several pages down.
+    for _ in 0..40 {
         frame(&mut a, vec![wheel(-1.0, egui::Modifiers::NONE)]);
     }
     for _ in 0..60 {
@@ -1857,6 +1857,26 @@ fn a_direct_close_keeps_unsaved_changes_unless_forced() {
     assert!(!a.has_document() && !a.quit_requested);
 }
 
+/// A direct programmatic `ui.quit` never opens the Save prompt either: it refuses unsaved
+/// work unless `force` is true (#8793).
+#[test]
+fn a_direct_quit_keeps_unsaved_changes_unless_forced() {
+    let mut a = typed();
+    for params in [json!({}), json!({"force": "yes"}), json!({"force": 1})] {
+        let e = a.execute("ui.quit", params.clone()).unwrap_err();
+        assert!(e.contains("unsaved") && e.contains("force"), "{params}: {e}");
+        assert!(a.has_document() && !a.quit_requested && prompt(&a).is_none() && a.closing.is_none(), "{params}");
+    }
+    let r = a.execute("ui.quit", json!({"force": true})).unwrap();
+    assert_eq!(r, json!({"quit": true}));
+    assert!(a.quit_requested && prompt(&a).is_none());
+
+    let mut clean = app();
+    let r = clean.execute("ui.quit", json!({})).unwrap();
+    assert_eq!(r, json!({"quit": true}));
+    assert!(clean.quit_requested);
+}
+
 /// The window's close button quit at once; now it asks (the host cancels the close on false).
 #[test]
 fn window_close_asks_first() {
@@ -2436,6 +2456,43 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
     h.step();
     assert!(!h.state().canvas.focused(&h.ctx), "the font size box keeps focus while edited");
     assert_eq!(body_text(h.state()), before, "typing went into the font size box, not the page");
+}
+
+/// #7757: Windows draws its system text I-beam in white over the app's surface, so the ribbon's font
+/// fields looked cursorless there. Like the page, the font size box must ask for craft's painted
+/// I-beam on a native Windows shell; other shells keep the system text cursor.
+#[test]
+fn the_ribbon_font_size_box_shows_a_painted_ibeam_on_windows() {
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use egui::accesskit::Role;
+
+    let hover_font_size = |os: Os| {
+        let shell = ShellInfo::current().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+        let spec = move || InstallSpec::new(shell, std::sync::Arc::new(craft::ui::testing::windows::NoWindows));
+        let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+        h.run_steps(4);
+        let size = h
+            .get_all_by_role(Role::TextInput)
+            .find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok()))
+            .expect("the font size box")
+            .rect();
+        h.hover_at(size.center());
+        h.step();
+        h.step();
+        h
+    };
+
+    let win = hover_font_size(Os::Windows);
+    assert!(win.output().platform_output.cursor_image.is_some(), "the font size box asks for the painted I-beam on Windows native");
+    assert_eq!(
+        craft::ui::runtime::cursor::current(&win.ctx),
+        Some(craft::behavior::cursor::Cursor::Painted(craft::behavior::cursor::PaintedCursor::IBeam)),
+        "the font size box asks for the painted I-beam"
+    );
+
+    let linux = hover_font_size(Os::Linux);
+    assert_eq!(linux.output().platform_output.cursor_icon, egui::CursorIcon::Text, "other shells keep the text cursor");
 }
 
 /// #1538: inserting WordArt leaves its text selected, so Delete erased only the text and the

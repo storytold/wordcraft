@@ -668,6 +668,18 @@ fn recipient_lists_in_legacy_and_utf16_encodings() {
     assert_eq!(s.merge.rows, [["José"]]);
 }
 
+#[test]
+fn recipient_list_with_generic_utf32_uses_its_big_endian_bom() {
+    let mut data = vec![0x00, 0x00, 0xFE, 0xFF];
+    for c in "Name,City\nAda,A🌍\n".chars() {
+        data.extend_from_slice(&(c as u32).to_be_bytes());
+    }
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"path": "list.csv", "data": b64(&data), "encoding": "utf-32"})).unwrap();
+    assert_eq!(s.merge.headers, ["Name", "City"]);
+    assert_eq!(s.merge.rows, [["Ada", "A🌍"]]);
+}
+
 /// #778: legacy Excel 97–2003 workbooks are recipient lists; a CSV named .xls reads as text.
 #[test]
 fn recipients_from_an_xls_workbook() {

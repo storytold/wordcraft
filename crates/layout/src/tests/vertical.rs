@@ -171,3 +171,46 @@ fn a_click_outside_a_floating_table_in_a_vertical_section_skips_its_cells() {
     // Inside the table a click still lands in a cell.
     assert!(l.hit(0, cx, cy, StoryRef::Body).unwrap().path.0.len() > 1);
 }
+
+/// #8986: in vertical text the next line is the next paragraph's, left of this one, at the same
+/// distance along it; the first and last lines have no previous/next.
+#[test]
+fn turned_line_steps_to_the_adjacent_column() {
+    crate::test_fonts();
+    let mut d = Document::from_text("abc\ndef\nghi");
+    d.last_section.text_direction = TextDirection::Down;
+    let l = lay(&d);
+    let p = Pos::body(1, 1);
+    assert_eq!(l.turn_at(&p, 0), Some(TextDirection::Down));
+    let (next, g) = l.turned_line(&p, None, true, 0).unwrap();
+    assert_eq!((next.path, next.off), (Path::top(2), 1));
+    let (prev, _) = l.turned_line(&p, Some(g), false, 0).unwrap();
+    assert_eq!((prev.path, prev.off), (Path::top(0), 1));
+    assert!(l.turned_line(&Pos::body(2, 0), None, true, 0).is_none());
+    assert_eq!(lay(&Document::from_text("abc")).turn_at(&Pos::body(0, 0), 0), None);
+}
+
+/// #8986: in a table whose cells run vertical text, the next line is one of the same cell, never
+/// another cell's (a cell's only line has no previous/next).
+#[test]
+fn turned_line_stays_in_its_table_cell() {
+    crate::test_fonts();
+    let mut d = Document::from_text("before");
+    let mut t = wordcraft_doc::Table::new(1, 3, 468.0);
+    for (i, c) in t.rows[0].cells.iter_mut().enumerate() {
+        c.props.text_direction = TextDirection::Down;
+        let paras = if i == 1 { ["abc", "def"].as_slice() } else { ["xyz"].as_slice() };
+        c.blocks = paras.iter().map(|s| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()))).collect();
+    }
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let at = |cell: u32, para: u32, off: usize| Pos { story: StoryRef::Body, path: Path(vec![1, 0, cell, para]), off };
+    let (next, _) = l.turned_line(&at(1, 0, 1), None, true, 0).unwrap();
+    assert_eq!((next.path, next.off), (Path(vec![1, 0, 1, 1]), 1));
+    assert!(l.turned_line(&at(1, 1, 1), None, true, 0).is_none());
+    assert!(l.turned_line(&at(1, 0, 1), None, false, 0).is_none());
+    for cell in [0, 2] {
+        assert!(l.turned_line(&at(cell, 0, 1), None, true, 0).is_none());
+        assert!(l.turned_line(&at(cell, 0, 1), None, false, 0).is_none());
+    }
+}

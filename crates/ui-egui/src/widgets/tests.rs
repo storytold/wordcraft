@@ -1,35 +1,17 @@
-use craft::font_manager::Catalog;
-use craft::font_manager::craft_font_catalog::{Limits, Source};
+use std::sync::Arc;
+
+use craft::font_manager::missing::MissingFontsWords;
+use craft::host::{Host, PickKind, ScriptedFiles};
 use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::contract::{Props as _, Show as _, tooltip};
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::kittest::{By, NodeT, Queryable};
 use serde_json::{Value, json};
 use wordcraft_engine::Session;
 
+use crate::test_harness::fixed_catalog;
 use crate::{Services, WordApp};
-
-fn ensure_catalog_ready() {
-    let catalog = Catalog::global();
-    catalog.scan_in_background();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !catalog.is_ready() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(catalog.is_ready(), "font catalog finished scanning");
-
-    let families = catalog.families();
-    for (family, bytes) in [
-        ("Inter", include_bytes!("../../../../assets/fonts/Inter-Regular.ttf").as_slice()),
-        ("JetBrains Mono", include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf").as_slice()),
-        ("Source Serif 4", include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf").as_slice()),
-    ] {
-        if !families.iter().any(|f| f == family) {
-            let _ = catalog.add_bytes(bytes.to_vec(), Source::Bundled, &Limits::default());
-        }
-    }
-}
 
 fn open_ribbon_font_box(h: &mut egui_kittest::Harness<'static, WordApp>) {
     h.get_by_role_and_label(Role::ComboBox, "Font").click();
@@ -59,10 +41,11 @@ fn current_font(h: &mut egui_kittest::Harness<'static, WordApp>) -> Option<Strin
 /// when recent fonts exist, and Arrow-Down skips section headings rather than landing on them.
 #[test]
 fn font_list_sections_skip_their_headings() {
-    ensure_catalog_ready();
+    let catalog = fixed_catalog();
 
     let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default());
     app.ui.language = "en".into();
+    app.font_catalog = Some(Arc::clone(&catalog));
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app);
     h.run_steps(4);
 
@@ -89,6 +72,7 @@ fn font_list_sections_skip_their_headings() {
     // heading and land on `first_all`, so Enter switches the document font to `first_all`.
     let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default());
     app.ui.language = "en".into();
+    app.font_catalog = Some(catalog);
     app.run("format.font", json!({"name": chosen_recent})).unwrap();
     assert_eq!(app.ui.font_picker.recent, [chosen_recent.as_str()]);
     assert_eq!(app.session.run("format.state", &json!({})).unwrap().get("font").and_then(Value::as_str), Some(chosen_recent.as_str()));
@@ -231,23 +215,50 @@ fn drawn_buttons_fade_in_on_hover_and_darken_while_pressed() {
     assert_eq!(fill_after, None, "Save button must clear hover fill after unhovering");
 }
 
-/// #7317 / #8447: typing in WordCraft's `font_box` updates the popup list on the same frame as
-/// the keystroke, shows the Recently Used Fonts section (and WordCraft's `Add Font…` action row)
-/// again when cleared, and narrows immediately on subsequent typing.
+/// #7317 / #8447 / #8778: WordCraft's `font_box` warns with `MissingAdvice::AddFont` for an
+/// uninstalled family, updates the popup list on the same frame as each keystroke, shows the
+/// Recently Used Fonts section again when cleared, places `Add Font…` last, and picking `Add Font…`
+/// runs `font.add` without changing the family.
 #[test]
 fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
     const RECENT: &str = "Source Serif 4";
-    ensure_catalog_ready();
+    const MISSING: &str = "Wordcraft Missing Face";
 
-    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default());
+    let files = Arc::new(ScriptedFiles::held());
+    let host = Host::builder(crate::APP).files(files.clone()).build();
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default()).with_host(Arc::new(host));
     app.ui.language = "en".into();
+    app.font_catalog = Some(fixed_catalog());
     app.ui.font_picker.recent = vec![RECENT.to_string()];
-    let mut family = String::new();
+    let substitute = app.font_box_warning(MISSING).expect("missing family produces a substitute warning");
+    let words = MissingFontsWords::default();
+    let expected_note = format!("{} {}", words.shown_as.fill(&[("family", MISSING), ("face", &substitute)]), words.add_font.as_str());
 
-    let mut h = crate::test_harness::builder().with_size(vec2(400.0, 900.0)).build_ui(move |ui| {
-        let _ = super::font_box(ui, &mut app, "Font", &mut family);
-    });
+    let mut h = crate::test_harness::builder().with_size(vec2(400.0, 900.0)).build_ui_state(
+        |ui, (app, family): &mut (WordApp, String)| {
+            let _ = super::font_box(ui, app, "Font", family);
+        },
+        (app, MISSING.to_string()),
+    );
     h.run_steps(2);
+
+    // Resting on the warning mark shows the missing-font note together with MissingAdvice::AddFont.
+    let input_rect = h.get(By::new().role(Role::TextInput)).rect();
+    let chevron_rect = h.get_by_role_and_label(Role::Button, "Fonts").rect();
+    let warning_pos = egui::pos2((input_rect.max.x + chevron_rect.min.x) * 0.5, chevron_rect.center().y);
+    assert!(
+        h.query_by_label_contains(words.add_font.as_str()).is_none(),
+        "missing-font advice should wait until the pointer rests on the warning mark"
+    );
+    h.event(egui::Event::PointerMoved(warning_pos));
+    let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+    assert!(step_dt > 0.0, "harness step_dt must be positive, got {step_dt}");
+    let delay_frames = (tooltip::DELAY / step_dt).ceil() as usize + 3;
+    h.run_steps(delay_frames);
+    assert!(
+        h.query_by_label(expected_note.as_str()).is_some(),
+        "expected missing-font note with MissingAdvice::AddFont when hovering the warning mark; substitute={substitute:?}"
+    );
 
     h.get(By::new().role(Role::TextInput)).click();
     h.run_steps(2);
@@ -258,7 +269,7 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
             egui::Event::Key { key: Key::Backspace, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
         ]
     };
-    let send = |h: &mut egui_kittest::Harness<'static, ()>, events: Vec<egui::Event>| {
+    let send = |h: &mut egui_kittest::Harness<'static, (WordApp, String)>, events: Vec<egui::Event>| {
         for ev in events {
             h.event(ev);
         }
@@ -268,12 +279,12 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
     let frames: [(Vec<egui::Event>, &[&str], &[&str], bool); 7] = [
         // Typing an unmatched query clears the list; one Backspace restores recents + all fonts on that frame.
         (vec![egui::Event::Text("!".into())], &[], &[RECENT, "Inter", "JetBrains Mono"], false),
-        (erase(), &[RECENT], &[], true),
+        (erase(), &[RECENT, "Inter", "JetBrains Mono"], &[], true),
         // Typing narrows immediately on the keystroke frame and excludes non-matching families.
         (vec![egui::Event::Text("jet".into())], &["JetBrains Mono"], &["Inter", RECENT], false),
         (erase(), &["JetBrains Mono"], &["Inter"], false),
         (erase(), &["JetBrains Mono"], &["Inter"], false),
-        (erase(), &[RECENT], &[], true),
+        (erase(), &[RECENT, "Inter", "JetBrains Mono"], &[], true),
         (vec![egui::Event::Text("int".into())], &["Inter"], &["JetBrains Mono"], false),
     ];
 
@@ -302,40 +313,25 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
             assert!(texts.iter().all(|t| t != label), "keystroke {n}: expected {label:?} to be filtered out on the frame, got texts: {texts:?}");
         }
         if restores_recents {
-            let jetbrains_y = h.query_all_by_role_and_label(Role::TreeItem, "JetBrains Mono").map(|row| row.rect().min.y).next();
-            if let (Some(recent_heading), Some(all_heading)) = (h.query_by_label("Recently Used Fonts"), h.query_by_label("All Fonts")) {
-                let recent_y = recent_heading.rect().min.y;
-                let all_y = all_heading.rect().min.y;
-                assert!(
-                    h.query_all_by_role_and_label(Role::TreeItem, RECENT).any(|row| {
-                        let y = row.rect().min.y;
-                        recent_y < y && y < all_y
-                    }),
-                    "keystroke {n}: expected {RECENT:?} between Recently Used Fonts and All Fonts on the clearing frame"
-                );
-            } else if let Some(jb_y) = jetbrains_y {
-                // When system fonts push `JetBrains Mono` down the catalog and `List` keeps that
-                // prior lead in view on clear, the restored recent row still sits above `All Fonts`.
-                assert!(
-                    h.query_all_by_role_and_label(Role::TreeItem, RECENT).any(|row| row.rect().min.y < jb_y),
-                    "keystroke {n}: expected restored recent {RECENT:?} above JetBrains Mono on the clearing frame"
-                );
-            } else {
-                panic!("keystroke {n}: expected Recently Used Fonts and All Fonts headings on the clearing frame");
-            }
+            let recent_y = h.get_by_label("Recently Used Fonts").rect().min.y;
+            let all_y = h.get_by_label("All Fonts").rect().min.y;
+            assert!(
+                h.query_all_by_role_and_label(Role::TreeItem, RECENT).any(|row| {
+                    let y = row.rect().min.y;
+                    recent_y < y && y < all_y
+                }),
+                "keystroke {n}: expected {RECENT:?} between Recently Used Fonts and All Fonts on the clearing frame"
+            );
         }
     }
 
-    // Clearing `"int"` restores the full list with WordCraft's `Add Font…` action row at the end.
+    // Clearing `"int"` restores the full list with WordCraft's `Add Font…` action row last.
     for _ in 0..3 {
         send(&mut h, erase());
     }
     let list_center = h.get_by_role_and_label(Role::ListBox, "Fonts").rect().center();
     h.event(egui::Event::PointerMoved(list_center));
-    for _ in 0..20 {
-        if h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some() {
-            break;
-        }
+    let scroll_down = |h: &mut egui_kittest::Harness<'static, (WordApp, String)>| {
         h.event(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Page,
             delta: vec2(0.0, -20.0),
@@ -344,9 +340,32 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
             source: egui::MouseWheelSource::Unknown,
         });
         h.step();
+    };
+    let visible_rows = |h: &egui_kittest::Harness<'static, (WordApp, String)>| -> Vec<(String, f32)> {
+        let mut rows: Vec<(String, f32)> =
+            h.query_all_by_role(Role::TreeItem).filter_map(|n| Some((n.accesskit_node().label()?, n.rect().min.y))).collect();
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        rows
+    };
+    for _ in 0..50 {
+        if h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some() {
+            break;
+        }
+        scroll_down(&mut h);
     }
-    assert!(
-        h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some(),
-        "expected WordCraft's Add Font… action row at the end of font_box's cleared list"
-    );
+    assert!(h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some(), "expected WordCraft's Add Font… action row in font_box's cleared list");
+    scroll_down(&mut h);
+    let rows = visible_rows(&h);
+    assert!(rows.len() >= 2, "expected font families above Add Font… in the list, got {rows:?}");
+    assert_eq!(rows.last().map(|(label, _)| label.as_str()), Some("Add Font…"), "expected Add Font… to be the last row, got {rows:?}");
+
+    // Picking Add Font… runs `font.add` without changing `family`.
+    assert!(files.requests().is_empty(), "no file picker request before picking Add Font…");
+    h.get_by_role_and_label(Role::TreeItem, "Add Font…").click();
+    h.run_steps(2);
+    let requests = files.requests();
+    assert_eq!(requests.len(), 1, "picking Add Font… should run font.add");
+    assert_eq!(requests[0].purpose, "font");
+    assert_eq!(requests[0].kind, PickKind::OpenMany);
+    assert_eq!(h.state().1, MISSING, "picking Add Font… should leave the family unchanged");
 }

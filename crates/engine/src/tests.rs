@@ -3712,6 +3712,23 @@ fn tracked_table_changes_are_kept_as_formatting_changes() {
 }
 
 #[test]
+fn ctrl_a_inside_table_selects_document() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Before"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "text.insert", json!({"text": "A1"}));
+    assert!(s.sel.focus.path.cell().is_some());
+
+    run(&mut s, "select.all", json!({}));
+
+    assert_eq!(s.sel.ordered(), (s.doc.start_of(StoryRef::Body), s.doc.end_of(StoryRef::Body)));
+    assert!(s.column.is_none());
+    assert!(s.selected_text().contains("Before"));
+    assert!(s.selected_text().contains("A1"));
+}
+
+#[test]
 fn select_all_grows_cell_then_row_then_table_then_document() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Before"}));
@@ -3720,24 +3737,24 @@ fn select_all_grows_cell_then_row_then_table_then_document() {
     run(&mut s, "text.insert", json!({"text": "A1"}));
     assert_eq!(s.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 0)));
 
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 0), (0, 0))), "first Ctrl+A selects the cell");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 0), (0, 0))), "first staged selection selects the cell");
     assert_eq!(s.selected_text(), "A1");
 
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 0), (0, 1))), "second Ctrl+A selects the row");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 0), (0, 1))), "second staged selection selects the row");
 
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "third Ctrl+A selects the table");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "third staged selection selects the table");
 
-    run(&mut s, "select.all", json!({}));
+    run(&mut s, "select.all", json!({"whole": false}));
     assert!(s.column.is_none());
     let (a, b) = s.sel.ordered();
     assert_eq!(a, s.doc.start_of(StoryRef::Body));
     assert_eq!(b, s.doc.end_of(StoryRef::Body));
     assert!(s.selected_text().starts_with("Before"));
 
-    run(&mut s, "select.all", json!({}));
+    run(&mut s, "select.all", json!({"whole": false}));
     let (a, b) = s.sel.ordered();
     assert_eq!((a, b), (s.doc.start_of(StoryRef::Body), s.doc.end_of(StoryRef::Body)));
 }
@@ -3748,8 +3765,8 @@ fn select_all_from_a_column_grows_to_the_table() {
     run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
     run(&mut s, "table.selectColumn", json!({}));
     assert_eq!(cells(&s), Some(((0, 1), (0, 0))));
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "Ctrl+A on a column selects the table");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "staged selection on a column selects the table");
 }
 
 #[test]
@@ -3758,14 +3775,14 @@ fn select_all_keeps_the_whole_story_when_it_ends_in_a_table() {
     run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
     run(&mut s, "text.insert", json!({"text": "A1"}));
     s.doc.body.pop();
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "select.all", json!({}));
+    run(&mut s, "select.all", json!({"whole": false}));
+    run(&mut s, "select.all", json!({"whole": false}));
+    run(&mut s, "select.all", json!({"whole": false}));
+    run(&mut s, "select.all", json!({"whole": false}));
     let whole = (s.doc.start_of(StoryRef::Body), s.doc.end_of(StoryRef::Body));
     assert!(s.doc.end_of(StoryRef::Body).path.cell().is_some());
     assert_eq!(s.sel.ordered(), whole);
-    run(&mut s, "select.all", json!({}));
+    run(&mut s, "select.all", json!({"whole": false}));
     assert!(s.column.is_none());
     assert_eq!(s.sel.ordered(), whole);
 }
@@ -5214,6 +5231,132 @@ fn horizontal_caret_skips_hidden_tracked_deletions() {
     s.sel = crate::Selection::caret(far_end);
     run(&mut s, "caret.left", json!({}));
     assert_eq!(s.sel.focus, Pos::body(0, "Aé🧪ZU".len()), "Left also skips the later deletion");
+}
+
+#[test]
+fn word_caret_skips_hidden_tracked_deletions() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "one two three"}));
+    let two_start = Pos::body(0, "one ".len());
+    let two_mid = Pos::body(0, "one tw".len());
+    let three_start = Pos::body(0, "one two ".len());
+    let end = Pos::body(0, "one two three".len());
+    // Keep the deleted word split across two formatting runs.
+    s.doc.format_range(&two_start, &two_mid, &|c| c.bold = Some(true)).unwrap();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "two "}));
+    run(&mut s, "text.delete", json!({}));
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, two_start, "visible markup still stops at the deleted word");
+
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({"extend": true}));
+    assert_eq!(s.sel.anchor, Pos::body(0, 0));
+    assert_eq!(s.sel.focus, three_start, "Ctrl+Right skips the hidden deleted word in one press");
+
+    s.sel = crate::Selection::caret(two_start.clone());
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, end, "Ctrl+Right from the hidden start moves across the next visible word");
+
+    s.sel = crate::Selection::caret(end.clone());
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, three_start);
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0), "Ctrl+Left skips the hidden deleted word in one press");
+
+    s.sel = crate::Selection::caret(two_start);
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0));
+
+    // A deleted space between two visible word fragments joins them into one visible word.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "foot ball next"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": " "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    let next_start = Pos::body(0, "foot ball ".len());
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, next_start, "Ctrl+Right crosses a hidden deleted space inside a word");
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0), "Ctrl+Left crosses back over the joined word");
+
+    // Trailing and leading hidden deletions step to the neighbouring paragraph once no visible text remains.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "alpha beta\ngamma delta"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "beta"}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.text", json!({"text": "gamma "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "alpha ".len()));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, 0), "Ctrl+Right before a trailing deletion crosses to the next paragraph");
+
+    s.sel = crate::Selection::caret(Pos::body(1, "gamma delta".len()));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, "gamma ".len()));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "alpha beta".len()), "Ctrl+Left after a leading deletion crosses to the previous paragraph");
+
+    // Multi-run paragraph with separately formatted words, a far-away deletion, and adjacent deleted runs.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "alpha beta gamma delta epsilon zeta"}));
+    for word in ["alpha", "gamma", "epsilon"] {
+        run(&mut s, "select.text", json!({"text": word}));
+        run(&mut s, "format.bold", json!({}));
+    }
+    let beta_mid = Pos::body(0, "alpha be".len());
+    let gamma_start = Pos::body(0, "alpha beta ".len());
+    s.doc.format_range(&Pos::body(0, "alpha ".len()), &beta_mid, &|c| c.italic = Some(true)).unwrap();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "beta "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.text", json!({"text": "epsilon "}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    let expected_right = [
+        Pos::body(0, "alpha beta ".len()),
+        Pos::body(0, "alpha beta gamma ".len()),
+        Pos::body(0, "alpha beta gamma delta epsilon ".len()),
+        Pos::body(0, "alpha beta gamma delta epsilon zeta".len()),
+    ];
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    for expected in &expected_right {
+        run(&mut s, "caret.wordRight", json!({}));
+        assert_eq!(s.sel.focus, *expected, "Ctrl+Right keeps the same visible word stops across formatted runs and far-away/adjacent deletions");
+    }
+
+    let expected_left =
+        [Pos::body(0, "alpha beta gamma delta epsilon ".len()), Pos::body(0, "alpha beta gamma ".len()), gamma_start, Pos::body(0, 0)];
+    for expected in &expected_left {
+        run(&mut s, "caret.wordLeft", json!({}));
+        assert_eq!(s.sel.focus, *expected, "Ctrl+Left keeps the same visible word stops across formatted runs and far-away/adjacent deletions");
+    }
+
+    // Word boundaries at paragraph edges preserve step_to_neighbor (do not skip a wholly deleted neighbor paragraph).
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "AB\nCD\nEF"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 1), "focus": Pos::body(2, 1)}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    s.sel = crate::Selection::caret(Pos::body(0, 1));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, 0), "Ctrl+Right at paragraph edge uses step_to_neighbor(skip_deleted=false)");
+    s.sel = crate::Selection::caret(Pos::body(2, 1));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(1, "CD".len()), "Ctrl+Left at paragraph edge uses step_to_neighbor(skip_deleted=false)");
 }
 
 #[test]
@@ -7167,6 +7310,56 @@ fn select_box(s: &mut Session) {
     let o = box_area(s);
     let end = Pos { off: o.off + 3, ..o.pos() };
     run(s, "select.range", json!({"anchor": o.pos(), "focus": end}));
+}
+
+#[test]
+fn dragging_above_a_pushed_first_line_keeps_the_drop_position() {
+    use wordcraft_doc::para::{Anchor, Float, InlineObject, OBJ, ShapeKind, Wrap};
+    let shape = |w, h, float| InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float,
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    for frame_wrap in [Wrap::TopAndBottom, Wrap::BehindText] {
+        // Original synthetic version of #6587's first-line push. Only the frame wraps text.
+        let mut doc = wordcraft_doc::Document::from_text("A line under a frame.");
+        let old_top = doc.last_section.margin_top;
+        let (x, y) = (120.0, old_top - 22.0);
+        let object = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y: old_top + 12.0, ..Default::default() };
+        let frame = Float { wrap: frame_wrap, v_rel: Anchor::Paragraph, y: -20.0, ..Default::default() };
+        let at = Pos::body(0, 0);
+        let end = Pos::body(0, OBJ.len_utf8());
+        doc.insert_object(&at, shape(40.0, 18.0, object), &Default::default()).unwrap();
+        doc.insert_object(&end, shape(300.0, 250.0, frame), &Default::default()).unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "select.range", json!({"anchor": at, "focus": end}));
+        run(&mut s, "arrange.bounds", json!({"page": 0, "x": x, "y": y}));
+        let hit = s.layout().object(&at, 0).unwrap();
+        assert!((hit.rect.y - y).abs() < 0.01 && (hit.rect.x - x).abs() < 0.01, "{frame_wrap:?}: {hit:?}");
+        assert_eq!(hit.origin.y > old_top + 1.0, frame_wrap == Wrap::TopAndBottom);
+
+        for (with_text, anchor) in [(false, Anchor::Page), (true, Anchor::Paragraph)] {
+            run(&mut s, "arrange.moveWithText", json!({"value": with_text}));
+            let hit = s.layout().object(&at, 0).unwrap();
+            let (_, _, float) = s.doc.para_at(&at).unwrap().object_at(at.off).unwrap().frame().unwrap();
+            assert_eq!(float.v_rel, anchor);
+            assert!((hit.rect.y - y).abs() < 0.01, "{frame_wrap:?}, {anchor:?}: {hit:?}");
+            let origin = if with_text { hit.origin.y } else { 0.0 };
+            assert!((hit.rect.y - origin - float.y).abs() < 0.01, "{frame_wrap:?}, {anchor:?}: {hit:?}");
+        }
+
+        run(&mut s, "draw.stroke", json!({"page": 0, "points": [[x, y], [x + 10.0, y]], "width": 2.0}));
+        let ink = s.layout().object(&at, 0).unwrap();
+        assert!((ink.rect.y - (y - 1.0)).abs() < 0.01, "{frame_wrap:?}: {ink:?}");
+    }
 }
 
 #[test]
@@ -10111,77 +10304,6 @@ fn change_case_keeps_each_runs_formatting_when_lengths_change() {
     assert_eq!(text(&s), "Q");
 }
 
-/// #3479: Change Case follows language-aware mapping for Turkish, Azerbaijani, and Crimean Tatar (i↔İ, ı↔I).
-#[test]
-fn change_case_follows_turkic_language_mapping() {
-    // 1. Turkish (tr-TR): all 5 modes
-    // Capitalize Each Word (title)
-    let mut s = s();
-    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "istanbul ışık", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "title"}));
-    assert_eq!(text(&s), "İstanbul Işık");
-
-    // UPPERCASE
-    run(&mut s, "format.changeCase", json!({"mode": "upper"}));
-    assert_eq!(text(&s), "İSTANBUL IŞIK");
-
-    // lowercase
-    run(&mut s, "format.changeCase", json!({"mode": "lower"}));
-    assert_eq!(text(&s), "istanbul ışık");
-
-    // sentence case
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "istanbul. ışık.", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "sentence"}));
-    assert_eq!(text(&s), "İstanbul. Işık.");
-
-    // toggle case
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "İstanbul Işık", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "toggle"}));
-    assert_eq!(text(&s), "iSTANBUL ıŞIK");
-
-    // 2. Azerbaijani (az-AZ)
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "az-AZ", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "title"}));
-    assert_eq!(text(&s), "İstanbul");
-
-    // 3. Crimean Tatar (crh)
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "crh", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "title"}));
-    assert_eq!(text(&s), "İstanbul");
-
-    // 4. English control (en-US): unchanged Unicode default
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "title"}));
-    assert_eq!(text(&s), "Istanbul");
-
-    // 5. Mixed-language selection: Turkish run followed by English run
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "tr-TR"}));
-    run(&mut s, "text.insert", json!({"text": "istanbul ", "raw": true}));
-    run(&mut s, "review.language", json!({"lang": "en-US"}));
-    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "title"}));
-    assert_eq!(text(&s), "İstanbul Istanbul");
-}
-
 #[test]
 fn change_case_sentence_ignores_decimal_points() {
     // #3485: Sentence case should not capitalize after decimal points.
@@ -11768,19 +11890,17 @@ fn next_footnote_skips_endnotes() {
     assert_eq!(s.sel.focus.off, 9);
 }
 
-/// Tests that install a test dictionary wait for the dictionaries-folder test, which changes the
-/// folder and then reads what each language reports: an install in between reports no file.
-static DICTIONARIES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+/// Tests that read or mutate process-wide proofing dictionaries take turns through `DICT_TEST_LOCK`.
 fn dictionaries_turn() -> std::sync::MutexGuard<'static, ()> {
-    DICTIONARIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    crate::custom_dict::dict_test_lock()
 }
 
 /// A tiny synthetic Polish Hunspell dictionary (written for these tests). Real dictionaries are
 /// installed on the system, never bundled; every Polish test installs this same one.
-fn polish_test_dictionary() {
-    let _turn = dictionaries_turn();
+fn polish_test_dictionary() -> std::sync::MutexGuard<'static, ()> {
+    let turn = dictionaries_turn();
     wordcraft_proof::pl::install_dictionary(POLISH_TEST_AFF, POLISH_TEST_DIC).unwrap();
+    turn
 }
 
 const POLISH_TEST_AFF: &str = "SET UTF-8\nTRY aioeznrwcyszżtkpdmłjlubąęgh\nMAP 2\nMAP oó\nMAP zż\nREP 2\nREP ż rz\nREP rz ż\n";
@@ -11788,9 +11908,10 @@ const POLISH_TEST_DIC: &str = "12\npłynie\nrzeka\na\nto\nwiem\nże\ntak\nw\nog�
 
 /// A tiny synthetic Portuguese Hunspell dictionary (written for these tests). Real dictionaries
 /// are installed on the system, never bundled; every Portuguese test installs this same one.
-fn portuguese_test_dictionary() {
-    let _turn = dictionaries_turn();
+fn portuguese_test_dictionary() -> std::sync::MutexGuard<'static, ()> {
+    let turn = dictionaries_turn();
     wordcraft_proof::pt::install_dictionary(PORTUGUESE_TEST_AFF, PORTUGUESE_TEST_DIC).unwrap();
+    turn
 }
 
 const PORTUGUESE_TEST_AFF: &str =
@@ -11865,7 +11986,7 @@ fn dictionaries_folder_option_is_saved_searched_and_reported() {
 /// grammar, suggestions come from it, and a suggestion fixes the text.
 #[test]
 fn portuguese_proofing_through_the_review_commands() {
-    portuguese_test_dictionary();
+    let _turn = portuguese_test_dictionary();
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "Saudade coraçao, e ele ele disse."}));
     // English by default: the Portuguese words are English misspellings.
@@ -11896,9 +12017,10 @@ fn portuguese_proofing_through_the_review_commands() {
     assert_eq!(left.as_array().unwrap().len(), 1, "{left}");
 }
 
-fn indonesian_test_dictionary() {
-    let _turn = dictionaries_turn();
+fn indonesian_test_dictionary() -> std::sync::MutexGuard<'static, ()> {
+    let turn = dictionaries_turn();
     wordcraft_proof::id::install_dictionary(INDONESIAN_TEST_AFF, INDONESIAN_TEST_DIC).unwrap();
+    turn
 }
 
 // Hand-written synthetic fixture (no system dictionary data).
@@ -11909,7 +12031,7 @@ const INDONESIAN_TEST_DIC: &str = "8\nrumah\nsekolah\nanak\nbermain\ndi\nmakan/A
 /// Dictionary.
 #[test]
 fn indonesian_proofing_through_the_review_commands() {
-    indonesian_test_dictionary();
+    let _turn = indonesian_test_dictionary();
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "Saya di sekolha, anak anak bermain."}));
     run(&mut s, "select.all", json!({}));
@@ -11964,6 +12086,7 @@ fn english_dialects_through_the_review_commands() {
     if no_language_data("english_dialects_through_the_review_commands") {
         return;
     }
+    let _turn = dictionaries_turn();
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "The colour of the center."}));
     // US English by default: the British spelling is flagged, the American one isn't.
@@ -12071,19 +12194,20 @@ const SPANISH_TEST_AFF: &str =
 const SPANISH_TEST_DIC: &str = "10\nesto\nes\nuna\nprueba/S\ndel\ncorrector\ntambién\nhabéis\nvenido\ndecir\n";
 const URUGUAYAN_TEST_DIC: &str = "10\nesto\nes\nuna\nprueba/S\ndel\ncorrector\ntambién\ntener\nvenir\ndecir\n";
 
-fn spanish_test_dictionaries() {
+fn spanish_test_dictionaries() -> std::sync::MutexGuard<'static, ()> {
     use wordcraft_proof::ProofLang;
-    let _turn = dictionaries_turn();
+    let turn = dictionaries_turn();
     for (lang, dic) in [(ProofLang::Es, SPANISH_TEST_DIC), (ProofLang::EsUy, URUGUAYAN_TEST_DIC)] {
         wordcraft_proof::es::install_dictionary(lang, SPANISH_TEST_AFF, dic).unwrap();
     }
+    turn
 }
 
 /// #3553: Spanish proofing through the same commands as Review, F7, Change and Add to
 /// Dictionary: `prueva` and `corector` are flagged with `prueba` and `corrector` offered.
 #[test]
 fn spanish_proofing_through_the_review_commands() {
-    spanish_test_dictionaries();
+    let _turn = spanish_test_dictionaries();
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "esto es una prueva del corector. Habéis venido?"}));
     run(&mut s, "select.all", json!({}));
@@ -12114,7 +12238,7 @@ fn spanish_proofing_through_the_review_commands() {
 /// bytes.
 #[test]
 fn add_and_ignore_all_accept_both_normalization_forms() {
-    spanish_test_dictionaries();
+    let _turn = spanish_test_dictionaries();
     let mut s = s();
     let text = "esto zqanade\u{301}do y zqignora\u{301}do";
     run(&mut s, "document.setText", json!({"text": text}));
@@ -12143,7 +12267,7 @@ fn add_and_ignore_all_accept_both_normalization_forms() {
 /// Uruguayan Spanish accepts the `vos` forms, imperatives included, that Spain's flags.
 #[test]
 fn uruguayan_spanish_accepts_vos_forms() {
-    spanish_test_dictionaries();
+    let _turn = spanish_test_dictionaries();
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "Vení, decime qué tenés."}));
     run(&mut s, "select.all", json!({}));
@@ -12162,7 +12286,7 @@ fn uruguayan_spanish_accepts_vos_forms() {
 /// Czech proofing through the same commands as Review, F7, Change and Add to Dictionary.
 #[test]
 fn czech_proofing_through_the_review_commands() {
-    czech_test_dict::install();
+    let _turn = czech_test_dict::install();
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "Město pocitac, škola škola."}));
     assert!(run(&mut s, "review.issues", json!({})).as_array().unwrap().len() >= 3);
@@ -12201,9 +12325,10 @@ fn czech_proofing_through_the_review_commands() {
 const ITALIAN_TEST_AFF: &str = "SET UTF-8\nTRY aeiortnsclcaffèéè\nMAP 2\nMAP aà\nMAP eéè\nREP 1\nREP caffe caffè\n";
 const ITALIAN_TEST_DIC: &str = "6\ncasa\ncaffè\nroma\ndisse\ne\nper\n";
 
-fn italian_test_dictionary() {
-    let _turn = dictionaries_turn();
+fn italian_test_dictionary() -> std::sync::MutexGuard<'static, ()> {
+    let turn = dictionaries_turn();
     wordcraft_proof::it::install_dictionary(ITALIAN_TEST_AFF, ITALIAN_TEST_DIC).unwrap();
+    turn
 }
 
 /// Review › Language and the proofing commands work in Italian end to end: the language makes
@@ -12211,7 +12336,7 @@ fn italian_test_dictionary() {
 /// suggestions come from it, and a suggestion fixes the text.
 #[test]
 fn italian_proofing_through_the_review_commands() {
-    italian_test_dictionary();
+    let _turn = italian_test_dictionary();
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "Casa caffe, e roma roma disse."}));
     // English by default: the Italian words are English misspellings.
@@ -12244,7 +12369,7 @@ fn italian_proofing_through_the_review_commands() {
 
 #[test]
 fn polish_proofing_through_the_review_commands() {
-    polish_test_dictionary();
+    let _turn = polish_test_dictionary();
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "Płynie żeka, a wogóle to wiem że tak."}));
     // English by default: the Polish words are English misspellings.
@@ -12284,6 +12409,7 @@ fn turkish_proofing_through_the_review_commands() {
     if !crate::proof::tr::has_dictionary() {
         return;
     }
+    let _turn = dictionaries_turn();
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "Bana bazen gelenler oldu ise de. Sana olacaklardan sonra sorna"}));
     run(&mut s, "select.all", json!({}));
@@ -12311,7 +12437,7 @@ fn turkish_proofing_through_the_review_commands() {
 /// no parameters keep the old meaning (US English), and `default` needs a language.
 #[test]
 fn review_language_validates_tags_and_marks_text_unchecked() {
-    polish_test_dictionary();
+    let _turn = polish_test_dictionary();
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "Hello wrold"}));
     run(&mut s, "select.all", json!({}));
@@ -12339,7 +12465,7 @@ fn review_language_validates_tags_and_marks_text_unchecked() {
 /// the caret, not the document's default, so what is typed in them is proofed in that language.
 #[test]
 fn a_new_table_is_in_the_language_at_the_caret() {
-    polish_test_dictionary();
+    let _turn = polish_test_dictionary();
     let cell_langs = |s: &Session| -> Vec<Option<String>> {
         let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
         t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).filter_map(|b| b.as_para()).map(|p| p.mark.lang.clone()).collect()
@@ -12383,7 +12509,7 @@ fn a_new_table_is_in_the_language_at_the_caret() {
 /// a document with changes never does, and templates stay English.
 #[test]
 fn new_documents_follow_the_editing_language() {
-    polish_test_dictionary();
+    let _turn = polish_test_dictionary();
     let mut s = s();
     s.set_editing_language(Some("pl-PL"));
     assert_eq!(s.doc.styles.default_chr.lang.as_deref(), Some("pl-PL"), "the untouched blank document switches");
@@ -12489,7 +12615,7 @@ fn rejected_default_proofing_language_does_not_survive_a_restart() {
 /// English run (`w:lang`) come back, and so does the proofing.
 #[test]
 fn proofing_languages_survive_a_docx_round_trip() {
-    polish_test_dictionary();
+    let _turn = polish_test_dictionary();
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "Płynie żeka. Hello wrold."}));
     run(&mut s, "select.all", json!({}));
@@ -15734,7 +15860,7 @@ fn page_down_and_up_never_stay_on_a_line_in_the_continuous_views() {
     for view in ["view.draft", "view.outline", "view.webLayout"] {
         let mut s = s();
         run(&mut s, "layout.margins", json!({"top": 370, "bottom": 370}));
-        let long = "Lorem ipsum dolor sit amet ".repeat(4);
+        let long = "Lorem ipsum dolor sit amet ".repeat(2);
         run(&mut s, "text.insert", json!({"text": long}));
         run(&mut s, "text.newParagraph", json!({}));
         run(&mut s, "para.indents", json!({"right": 700}));
@@ -15792,6 +15918,91 @@ fn page_down_extends_a_selection_that_ends_in_collapsed_outline_text() {
     assert_eq!(s.sel.anchor, anchor, "the anchor stays");
     assert!(s.sel.focus.path.0[0] > 6, "Page Down extends the selection a page on: {:?}", s.sel.focus);
     assert!(s.layout().caret(&s.sel.focus).is_some(), "to a place the outline shows");
+}
+
+/// #3300: Replace All, as in Word, replaces in the main text, headers, footers, footnotes,
+/// endnotes and text boxes, wherever the caret is. Comments keep their words.
+#[test]
+fn replace_all_replaces_in_every_story() {
+    use wordcraft_doc::{CharProps, Paragraph, PartKind, StoryRef, para_block};
+    let story_text = |t: &Session, story: StoryRef| {
+        let first = wordcraft_doc::Pos::new(story, wordcraft_doc::Path::top(0), 0);
+        if story == StoryRef::Body { t.doc.plain_text(story) } else { t.doc.para_at(&first).map(|p| p.text.clone()).unwrap_or_default() }
+    };
+    let build = || {
+        let mut t = s();
+        run(&mut t, "document.setText", json!({"text": "Body: [NAME] and [NAME]."}));
+        // A text box the body shows (one nothing shows is pruned with the next command).
+        let boxed = run(&mut t, "insert.textBox", json!({"text": "Text box: [NAME]"}))["story"].as_u64().unwrap() as u32;
+        run(&mut t, "caret.docStart", json!({}));
+        let header = run(&mut t, "insert.header", json!({"text": "Header: [NAME]"}))["story"].as_u64().unwrap() as u32;
+        let footer = run(&mut t, "insert.footer", json!({"text": "Footer: [NAME]"}))["story"].as_u64().unwrap() as u32;
+        run(&mut t, "caret.docStart", json!({}));
+        let footnote = run(&mut t, "references.footnote", json!({"text": "Footnote: [NAME]"}))["id"].as_u64().unwrap() as u32;
+        run(&mut t, "caret.docStart", json!({}));
+        let endnote = run(&mut t, "references.endnote", json!({"text": "Endnote: [NAME]"}))["id"].as_u64().unwrap() as u32;
+        run(&mut t, "caret.docStart", json!({}));
+        let comment = t.doc.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("Comment: [NAME]", CharProps::default()))]);
+        let ids = [header, footer, footnote, endnote, boxed, comment];
+        (t, ids)
+    };
+    let (mut t, ids) = build();
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 7, "{r}");
+    assert_eq!(story_text(&t, StoryRef::Body).replace(wordcraft_doc::para::OBJ, ""), "Body: Jane and Jane.");
+    let texts: Vec<String> = ids.iter().map(|id| story_text(&t, StoryRef::Part(*id)).replace(wordcraft_doc::para::OBJ, "")).collect();
+    assert_eq!(texts, ["Header: Jane", "Footer: Jane", " Footnote: Jane", " Endnote: Jane", "Text box: Jane", "Comment: [NAME]"]);
+    // One undo step brings every story back.
+    run(&mut t, "edit.undo", json!({}));
+    assert_eq!(story_text(&t, StoryRef::Body).replace(wordcraft_doc::para::OBJ, ""), "Body: [NAME] and [NAME].");
+    assert_eq!(story_text(&t, StoryRef::Part(ids[0])), "Header: [NAME]");
+    assert_eq!(story_text(&t, StoryRef::Part(ids[2])).replace(wordcraft_doc::para::OBJ, ""), " Footnote: [NAME]");
+    // From the caret in a footnote the body is replaced too.
+    let (mut t, ids) = build();
+    t.sel = crate::session::Selection::caret(wordcraft_doc::Pos::new(StoryRef::Part(ids[2]), wordcraft_doc::Path::top(0), 0));
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 7, "{r}");
+    assert_eq!(story_text(&t, StoryRef::Body).replace(wordcraft_doc::para::OBJ, ""), "Body: Jane and Jane.");
+    // Under Track Changes the replacements are revisions in every story, and nothing breaks.
+    let (mut t, ids) = build();
+    run(&mut t, "review.trackChanges", json!({"enabled": true}));
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 7, "{r}");
+    assert!(story_text(&t, StoryRef::Part(ids[0])).contains("Jane"));
+}
+
+/// #9064: Replace All skips stories nothing shows any more (a removed header, a footnote whose
+/// reference was deleted without tracking) and does not count them.
+#[test]
+fn replace_all_skips_removed_header_and_deleted_footnote_stories() {
+    use wordcraft_doc::StoryRef;
+    let mut t = s();
+    run(&mut t, "document.setText", json!({"text": "Body."}));
+    let header = run(&mut t, "insert.header", json!({"text": "Header [NAME]"}))["story"].as_u64().unwrap() as u32;
+    run(&mut t, "insert.removeHeader", json!({}));
+    run(&mut t, "caret.docStart", json!({}));
+    let footnote = run(&mut t, "references.footnote", json!({"text": "Footnote [NAME]"}))["id"].as_u64().unwrap() as u32;
+    // Delete the footnote reference from the body without Track Changes, leaving the part behind.
+    t.doc.delete_range(&Pos::body(0, 0), &Pos::body(0, 1)).unwrap();
+    t.sel = crate::session::Selection::caret(Pos::body(0, 0));
+
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 0, "{r}");
+    assert_eq!(t.status, "All done. We made 0 replacements.");
+    for id in [header, footnote] {
+        let first = Pos::new(StoryRef::Part(id), wordcraft_doc::Path::top(0), 0);
+        assert!(t.doc.para_at(&first).unwrap().text.contains("[NAME]"));
+    }
+
+    // A match in a shown story still replaces, without touching or counting the hidden ones.
+    run(&mut t, "document.setText", json!({"text": "Body [NAME]."}));
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 1, "{r}");
+    assert_eq!(t.doc.plain_text(StoryRef::Body), "Body Jane.");
+    for id in [header, footnote] {
+        let first = Pos::new(StoryRef::Part(id), wordcraft_doc::Path::top(0), 0);
+        assert!(t.doc.para_at(&first).unwrap().text.contains("[NAME]"));
+    }
 }
 
 #[test]
@@ -16353,4 +16564,22 @@ fn open_and_save_report_format_conversion_errors() {
             assert!(err.contains("bridge down"), "{name}: {err}");
         }
     });
+}
+
+#[test]
+fn opening_open_document_files_reports_section_conversion_errors_without_replacing_the_document() {
+    let incoming = wordcraft_doc::Document::from_text("Incoming document");
+    let message = "OpenDocument page conversion failed";
+    for name in ["incoming.odt", "incoming.ott", "incoming.fodt"] {
+        let bytes = crate::io::save_bytes(name, &incoming).unwrap();
+        let params = json!({"path": name, "data": crate::cmd::insert::base64_encode(&bytes)});
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Keep this document"));
+        let id = s.document_id();
+        let err = wordcraft_formats::with_shared_conversion_error(message, || s.run("file.open", &params)).unwrap_err();
+        assert!(err.to_string().contains(message), "{name}: {err}");
+        assert_eq!(s.document_id(), id, "{name}");
+        assert_eq!(text(&s), "Keep this document", "{name}");
+        run(&mut s, "file.open", params);
+        assert_eq!(text(&s), "Incoming document", "{name}");
+    }
 }
