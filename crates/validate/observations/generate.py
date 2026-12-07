@@ -17,6 +17,20 @@ FIELDS = {
     'refs','entries','rels','content_types', 'note_listings',
 }
 BASE_FIELDS = frozenset(FIELDS)
+EXCLUDED_TABLE_POLICY_SOURCES = frozenset({
+    'model.rs',
+    'reserved.rs',
+    'contracts_generated.rs',
+})
+EXCLUDED_TEST_SOURCES = frozenset({
+    'contract_tests.rs',
+    'glossary_descendant_tests.rs',
+    'glossary_tests.rs',
+    'model_tests.rs',
+    'resolution_tests.rs',
+    'zip_name_tests.rs',
+})
+EXCLUDED_SOURCES = EXCLUDED_TABLE_POLICY_SOURCES | EXCLUDED_TEST_SOURCES
 ACCESSORS = {'prefix','is_complete','project','into_complete_set','missing','append','retain_budget','push_bounded','invalidate'}
 # Input here is the recognizer's canonical Rust token stream, with literals masked.
 # Non-ASCII token characters are identifier characters; Python's \w omits Rust XID
@@ -238,8 +252,19 @@ cached_field_line=lru_cache(maxsize=8192)(field_line)
 
 def discover_fields(sources):
     for name,text in sources.items():
-        if name in {"model.rs", "reserved.rs", "contracts_generated.rs"} or name.endswith("_tests.rs"): continue
+        if name in EXCLUDED_SOURCES: continue
         FIELDS.update(discovered_fields(text))
+
+
+def module_candidates(name, module):
+    parent = Path(name).parent
+    stem = Path(name).stem
+    return [
+        (parent / f'{module}.rs').as_posix(),
+        (parent / stem / f'{module}.rs').as_posix(),
+        (parent / module / 'mod.rs').as_posix(),
+        (parent / stem / module / 'mod.rs').as_posix(),
+    ]
 
 
 
@@ -365,7 +390,7 @@ def declarations(sources):
     discover_fields(sources)
     known_rules=rule_registry(sources['lib.rs'])
     audited = {name: text for name, text in sources.items()
-               if not name.endswith('_tests.rs') and name not in {'model.rs','reserved.rs','contracts_generated.rs'}}
+               if name not in EXCLUDED_SOURCES}
     recognized = recognize(audited)
     reader_contracts = json.loads((Path(__file__).parent / 'reader-contracts.json').read_text())
     allowed_readers = Counter(json.dumps(r, sort_keys=True) for r in reader_contracts['readers'])
@@ -377,17 +402,14 @@ def declarations(sources):
     enum_variants = [v for file in recognized.values() for v in file['enum_variants']]
     field_key=frozenset(FIELDS); variant_key=tuple(enum_variants); rule_key=tuple(sorted(known_rules))
     for name,text in sorted(sources.items()):
-        if name.endswith('_tests.rs') or name in {'model.rs','reserved.rs','contracts_generated.rs'}:
+        if name in EXCLUDED_SOURCES:
             continue
         for module in recognized[name]['modules']:
-            parent = Path(name).parent
-            stem = Path(name).stem
-            candidates = [
-                (parent / f'{module}.rs').as_posix(),
-                (parent / stem / f'{module}.rs').as_posix(),
-                (parent / module / 'mod.rs').as_posix(),
-                (parent / stem / module / 'mod.rs').as_posix(),
-            ]
+            candidates = module_candidates(name, module)
+            if not any(candidate in audited or candidate in EXCLUDED_TABLE_POLICY_SOURCES for candidate in candidates):
+                errors.append(f'{name}: external module {module} has no supplied audited source or explicit excluded table/test/policy source')
+        for module in recognized[name].get('test_modules', ()):
+            candidates = module_candidates(name, module)
             if not any(candidate in sources for candidate in candidates):
                 errors.append(f'{name}: external module {module} has no supplied audited source or explicit excluded table/test/policy source')
         surface = surface_text(name, tuple(recognized[name]['surface']), sources['lib.rs'])
@@ -1128,8 +1150,40 @@ def case_pool(rows, mutations, controls, jobs, timings):
                 process.wait()
 
 
+def module_audit_self_test(sources, rows):
+    # Unconditional production modules ending in `_tests.rs` must still be audited, never skipped by suffix.
+    nested_leak = dict(sources)
+    nested_leak['package.rs'] += '\nmod fixture_tests;\n'
+    nested_leak['package/fixture_tests.rs'] = 'fn leak(pkg: &crate::package::Package) -> usize { pkg.entries.len() }\n'
+    try:
+        declarations(nested_leak)
+    except ValueError as error:
+        assert 'package/fixture_tests.rs::leak' in str(error), f'unexpected diagnostic for nested _tests.rs leak: {error}'
+    else:
+        raise AssertionError('audit skipped unconditional nested _tests.rs production module with undeclared consumption')
+
+    # Clean non-consuming unconditional nested `_tests.rs` module is audited and accepted.
+    nested_clean = dict(sources)
+    nested_clean['package.rs'] += '\nmod fixture_tests;\n'
+    nested_clean['package/fixture_tests.rs'] = 'pub(crate) fn helper() -> usize { 1 }\n'
+    assert declarations(nested_clean) == rows, 'clean unconditional nested _tests.rs module should pass audit'
+
+    # Removing `#[cfg(test)]` from an allowlisted test module must fail closed.
+    unconditional_test_mod = dict(sources)
+    replaced = unconditional_test_mod['lib.rs'].replace('#[cfg(test)]\nmod contract_tests;', 'mod contract_tests;', 1)
+    assert replaced != unconditional_test_mod['lib.rs'], 'expected #[cfg(test)] mod contract_tests in lib.rs'
+    unconditional_test_mod['lib.rs'] = replaced
+    try:
+        declarations(unconditional_test_mod)
+    except ValueError as error:
+        assert 'lib.rs: external module contract_tests' in str(error), f'unexpected diagnostic for unconditional contract_tests: {error}'
+    else:
+        raise AssertionError('audit accepted allowlisted test module declared unconditionally without #[cfg(test)]')
+
+
 def self_test(sources, rows, jobs=1, timings=False):
     artifact_self_test()
+    module_audit_self_test(sources, rows)
     mutations=checked_mutations()
     controls=checked_controls(sources)
     if jobs == 1:

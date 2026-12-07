@@ -170,6 +170,7 @@ struct Audit {
     derive_context: bool,
     scope: Vec<String>,
     modules: Vec<String>,
+    test_modules: Vec<String>,
     templates: HashMap<String, Template>,
     depth: usize,
     in_unit: usize,
@@ -396,7 +397,13 @@ impl<'ast> Visit<'ast> for Audit {
                 if m.content.is_some()
                     && m.attrs.iter().any(|a| matches!(&a.meta, Meta::List(l) if l.path.is_ident("cfg") && l.tokens.to_string() == "test")) => {} // Inline unit tests are explicitly outside the production audit.
             Item::Mod(m) if m.content.is_none() => {
-                self.modules.push(ident(&m.ident));
+                let is_cfg_test =
+                    m.attrs.iter().any(|a| matches!(&a.meta, Meta::List(l) if l.path.is_ident("cfg") && l.tokens.to_string() == "test"));
+                if is_cfg_test {
+                    self.test_modules.push(ident(&m.ident));
+                } else {
+                    self.modules.push(ident(&m.ident));
+                }
                 visit::visit_item_mod(self, m);
             }
             Item::Macro(m) if tokens(&m.mac.path) == "macro_rules" => {
@@ -657,6 +664,7 @@ fn audit(name: &str, source: &str, templates: HashMap<String, Template>) -> Chec
         derive_context: false,
         scope: vec![],
         modules: vec![],
+        test_modules: vec![],
         templates,
         depth: 0,
         in_unit: 0,
@@ -667,7 +675,7 @@ fn audit(name: &str, source: &str, templates: HashMap<String, Template>) -> Chec
         return Err(e);
     }
     Ok((
-        json!({"units":audit.units,"surface":audit.surface,"enum_variants":audit.enum_variants,"collection_fields":audit.collection_fields,"modules":audit.modules,"readers":audit.readers}),
+        json!({"units":audit.units,"surface":audit.surface,"enum_variants":audit.enum_variants,"collection_fields":audit.collection_fields,"modules":audit.modules,"test_modules":audit.test_modules,"readers":audit.readers}),
         audit.templates,
     ))
 }
