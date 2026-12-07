@@ -25,6 +25,9 @@ struct UndeletableInPlaceRecord {
     leftover_temp: PathBuf,
     #[cfg(unix)]
     dev_ino: (u64, u64),
+    #[cfg(unix)]
+    leftover_temp_dev_ino: (u64, u64),
+    leftover_temp_fingerprint: FileFingerprint,
 }
 
 /// Fallback strategy when atomic rename replacement is refused by a share or filesystem (#10034).
@@ -35,6 +38,11 @@ pub(super) enum FallbackPolicy {
     AtomicOnly,
     /// Replacement only (atomic rename or exclusive-folder backup-and-rename, never in-place):
     /// used for exports, `copy: true`, PDFs, and public checked writers so hard links are preserved.
+    ///
+    /// For conditional saves (`conditional == true`), when a no-replace backup guard is
+    /// unavailable (e.g. creating the exclusive backup folder or moving/linking the destination
+    /// without replacement fails before touching the destination), this policy fails closed with
+    /// `PermissionDenied` rather than falling back to an unguarded replacing rename.
     ReplaceOnly,
     /// Full fallback chain including backed-up in-place overwrite: enabled only for ordinary
     /// unencrypted document saves.
@@ -295,6 +303,20 @@ fn unix_dev_ino(meta: &fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
+fn confirm_leftover_temp_identity(record: &UndeletableInPlaceRecord) -> bool {
+    let Ok(temp_meta) = fs::symlink_metadata(&record.leftover_temp) else {
+        return false;
+    };
+    if !temp_meta.is_file() || temp_meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    if unix_dev_ino(&temp_meta) != record.leftover_temp_dev_ino {
+        return false;
+    }
+    fingerprint_file(&record.leftover_temp).is_ok_and(|fp| fp == record.leftover_temp_fingerprint)
+}
+
 fn should_reuse_undeletable_in_place(destination: &Path, ops: &impl SaveOps) -> bool {
     let key = dest_key(destination);
     let record = IN_PLACE_UNDELETABLE_DESTS.lock().ok().and_then(|paths| paths.iter().find(|r| r.path == key).cloned());
@@ -303,16 +325,22 @@ fn should_reuse_undeletable_in_place(destination: &Path, ops: &impl SaveOps) -> 
     };
     // Verify current file eligibility and identity before relying on a recorded cleanup denial.
     let Ok(meta) = fs::symlink_metadata(destination) else {
-        clear_undeletable_in_place_dest(destination);
+        clear_undeletable_in_place_record(&record);
         return false;
     };
     if !meta.is_file() || meta.file_type().is_symlink() || (cfg!(windows) && meta.permissions().readonly()) {
-        clear_undeletable_in_place_dest(destination);
+        clear_undeletable_in_place_record(&record);
         return false;
     }
     #[cfg(unix)]
     if unix_dev_ino(&meta) != record.dev_ino {
-        clear_undeletable_in_place_dest(destination);
+        clear_undeletable_in_place_record(&record);
+        return false;
+    }
+    // Confirm the leftover temp still matches the file created by this process before attempting
+    // deletion; if identity cannot be confirmed, leave the file in place.
+    if !confirm_leftover_temp_identity(&record) {
+        clear_undeletable_in_place_record(&record);
         return false;
     }
     // Recheck whether deletion is still denied by attempting to clean up the prior leftover temp
@@ -320,16 +348,16 @@ fn should_reuse_undeletable_in_place(destination: &Path, ops: &impl SaveOps) -> 
     // stale record and attempt normal replacement.
     match ops.remove_file(&record.leftover_temp) {
         Ok(()) => {
-            clear_undeletable_in_place_dest(destination);
+            clear_undeletable_in_place_record(&record);
             false
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            clear_undeletable_in_place_dest(destination);
+            clear_undeletable_in_place_record(&record);
             false
         }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => true,
         Err(_) => {
-            clear_undeletable_in_place_dest(destination);
+            clear_undeletable_in_place_record(&record);
             false
         }
     }
@@ -342,12 +370,24 @@ fn record_undeletable_in_place_dest(destination: &Path, leftover_temp: &Path) {
     if !meta.is_file() || meta.file_type().is_symlink() {
         return;
     }
+    let Ok(temp_meta) = fs::symlink_metadata(leftover_temp) else {
+        return;
+    };
+    if !temp_meta.is_file() || temp_meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(leftover_temp_fingerprint) = fingerprint_file(leftover_temp) else {
+        return;
+    };
     let key = dest_key(destination);
     let record = UndeletableInPlaceRecord {
         path: key.clone(),
         leftover_temp: leftover_temp.to_path_buf(),
         #[cfg(unix)]
         dev_ino: unix_dev_ino(&meta),
+        #[cfg(unix)]
+        leftover_temp_dev_ino: unix_dev_ino(&temp_meta),
+        leftover_temp_fingerprint,
     };
     if let Ok(mut paths) = IN_PLACE_UNDELETABLE_DESTS.lock() {
         paths.retain(|r| r.path != key);
@@ -355,6 +395,12 @@ fn record_undeletable_in_place_dest(destination: &Path, leftover_temp: &Path) {
             paths.remove(0);
         }
         paths.push(record);
+    }
+}
+
+fn clear_undeletable_in_place_record(record: &UndeletableInPlaceRecord) {
+    if let Ok(mut paths) = IN_PLACE_UNDELETABLE_DESTS.lock() {
+        paths.retain(|r| !(r.path == record.path && r.leftover_temp == record.leftover_temp));
     }
 }
 
@@ -3434,6 +3480,132 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"Replaced 2.");
         assert_eq!(fs::read(&alias).unwrap(), b"In-place 1.");
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+        clear_undeletable_in_place_dest(&path);
+    }
+
+    #[test]
+    fn conditional_replace_only_fails_closed_when_backup_guard_is_unavailable() {
+        use std::cell::Cell;
+        struct NoGuardOps {
+            rename_calls: Cell<usize>,
+        }
+        impl SaveOps for NoGuardOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.rename_calls.set(self.rename_calls.get() + 1);
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, _path: &Path) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+                RealOps.write_new(src_path, dst)
+            }
+            fn verify_after_close(&self) -> bool {
+                false
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        let alias = d.0.join("alias.docx");
+        fs::write(&path, b"Original content.").unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+
+        let mut ops = NoGuardOps { rename_calls: Cell::new(0) };
+        let err = prepared(&path, b"New content.").commit_with_ops(&path, FallbackPolicy::ReplaceOnly, true, &mut |_| Ok(()), &mut ops).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("conditional replacement could not guard destination"), "{err}");
+        assert_eq!(ops.rename_calls.get(), 0, "conditional ReplaceOnly must fail closed without an unguarded rename");
+        assert_eq!(fs::read(&path).unwrap(), b"Original content.");
+        assert_eq!(fs::read(&alias).unwrap(), b"Original content.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn undeletable_cleanup_leaves_mismatched_temp_and_preserves_newer_record() {
+        use std::sync::Mutex;
+        struct ProbeOps {
+            removed: Mutex<Vec<PathBuf>>,
+            on_remove: Option<Box<dyn Fn(&Path) + Send + Sync>>,
+        }
+        impl SaveOps for ProbeOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                self.removed.lock().unwrap().push(path.to_path_buf());
+                if let Some(cb) = &self.on_remove {
+                    cb(path);
+                }
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+            fn write_new(&mut self, src_path: &Path, dst: &mut File) -> Result<(), WriteNewError> {
+                RealOps.write_new(src_path, dst)
+            }
+            fn verify_after_close(&self) -> bool {
+                false
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Destination.").unwrap();
+
+        // Part 1: mismatched temp content is left in place and never passed to ops.remove_file.
+        let temp_a = d.0.join(".wordcraft-save-a.tmp");
+        fs::write(&temp_a, b"Original leftover.").unwrap();
+        record_undeletable_in_place_dest(&path, &temp_a);
+        fs::write(&temp_a, b"Replaced by another process!").unwrap();
+
+        let ops_mismatch = ProbeOps { removed: Mutex::new(Vec::new()), on_remove: None };
+        assert!(!should_reuse_undeletable_in_place(&path, &ops_mismatch));
+        assert!(ops_mismatch.removed.lock().unwrap().is_empty(), "mismatched temp must not be removed");
+        assert_eq!(fs::read(&temp_a).unwrap(), b"Replaced by another process!");
+
+        // Part 2: clearing a probed record preserves a newer record registered for the same destination.
+        let temp_1 = d.0.join(".wordcraft-save-1.tmp");
+        let temp_2 = d.0.join(".wordcraft-save-2.tmp");
+        fs::write(&temp_1, b"Leftover 1.").unwrap();
+        fs::write(&temp_2, b"Leftover 2.").unwrap();
+        record_undeletable_in_place_dest(&path, &temp_1);
+
+        let path_for_cb = path.clone();
+        let temp_2_for_cb = temp_2.clone();
+        let ops_race = ProbeOps {
+            removed: Mutex::new(Vec::new()),
+            on_remove: Some(Box::new(move |_| {
+                record_undeletable_in_place_dest(&path_for_cb, &temp_2_for_cb);
+            })),
+        };
+        assert!(!should_reuse_undeletable_in_place(&path, &ops_race));
+        let key = dest_key(&path);
+        let remaining = IN_PLACE_UNDELETABLE_DESTS.lock().unwrap().iter().find(|r| r.path == key).map(|r| r.leftover_temp.clone());
+        assert_eq!(remaining, Some(temp_2), "newer record for the same destination must be preserved");
+
         clear_undeletable_in_place_dest(&path);
     }
 }
