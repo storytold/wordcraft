@@ -396,6 +396,7 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
                 }
             };
             if !blob_fn.is_function() {
+                skipped.record(i, "blob is not a function".to_string());
                 continue;
             }
             let blob_val = match js_sys::Function::from(blob_fn).call0(&font_data) {
@@ -451,6 +452,8 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
         if loaded > 0 {
             let msg = wordcraft_ui_egui::i18n::fmt(wordcraft_ui_egui::i18n::t("Loaded {count} system fonts."), &[("count", &loaded.to_string())]);
             messages.borrow_mut().push(msg);
+        } else if skipped.count > 0 {
+            messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("No system fonts were loaded; some failed or were skipped.").to_string());
         } else {
             messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("All system fonts are already available.").to_string());
         }
