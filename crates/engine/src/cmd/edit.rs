@@ -570,7 +570,15 @@ fn search_matches(s: &Session, story: StoryRef, with_rep: bool, chain: bool) -> 
             let smart = ac.enabled && ac.smart_quotes && find_pattern::has_typed_quote(&pieces);
             for m in &mut found {
                 let quotes = if smart {
-                    let before = s.doc.para(story, &m.a.path).and_then(|p| p.text.get(..m.a.off)).and_then(|t| t.chars().next_back());
+                    // The last live character in front: text marked deleted is not read.
+                    let before = s.doc.para(story, &m.a.path).and_then(|p| {
+                        p.run_ranges()
+                            .filter(|(_, ch)| ch.del.is_none())
+                            .filter_map(|(r, _)| p.text.get(r.start..r.end.min(m.a.off)))
+                            .filter(|t| !t.is_empty())
+                            .last()
+                    });
+                    let before = before.and_then(|t| t.chars().next_back());
                     find_pattern::Quotes::Smart { before }
                 } else {
                     find_pattern::Quotes::Straight

@@ -984,8 +984,9 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 ## Revision history
 
-> 2026-11-15 · Progress log: Find and Replace by formatting through the commands (#6147).
 > 2026-12-04 · Progress log: a document window can be maximized and taken full screen again on Windows (#8838).
+>
+> 2026-11-15 · Progress log: Find and Replace by formatting through the commands (#6147).
 >
 > 2026-11-08 · Progress log: `convert --strict` refuses a PDF or PNG that would silently lack a character or a picture (#6005).
 >
