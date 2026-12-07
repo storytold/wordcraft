@@ -41,18 +41,36 @@ pub(super) struct WordPages {
     /// File › Options › General › Screen text smoothing, and what the system says of the screen's text.
     smoothing: wordcraft_engine::cmd::view::TextSmoothing,
     screen_text: crate::screen_text::ScreenText,
+    /// The page that holds the caret. Its pictures (the whole page and the part in view) are rendered in the pass that
+    /// asks for them, so a typed letter shows in the frame of its key, up to `SYNC_PIXELS`; every other page renders on a worker.
+    caret_page: Option<usize>,
 }
 
 /// The page view asks for pictures whose longest side is a multiple of this many pixels
 /// (`ThumbRequest::side`).
 const SIDE_STEP: u32 = 16;
 
+/// The most pixels a caret-page picture may have and still render in the pass: enough for a Letter or A4 page at
+/// 100 % on a 2x display (about 3.5 Mpx; at the measured 3-5 ms per 0.9 Mpx, up to about 20 ms in the pass, no
+/// later than the same picture from a worker). A larger picture (zoom above about 107 % on a 2x display) renders on
+/// a worker; zoomed past the texture side, the part in view usually fits and the whole page does not.
+// lean: fixed pixel budget; time renders and adapt it if machines differ widely.
+const SYNC_PIXELS: f32 = 4.0e6;
+
 impl WordPages {
     /// The source of `layout` for this pass. The page fingerprints move out of the app for the pass; give them back
-    /// with [`WordPages::into_keys`].
+    /// with [`WordPages::into_keys`]. `caret_page` (the caret's page in `layout`) is rendered in the pass when its
+    /// picture has at most `SYNC_PIXELS` pixels, and on a worker otherwise.
     /// `view_scale` is the view's screen points per document point where its pages are drawn at exactly that scale,
     /// so that their pictures can be rasterised one pixel per device pixel.
-    pub(super) fn new(app: &mut WordApp, layout: &Arc<DocLayout>, dim_body: bool, hidden: Option<(usize, Pos)>, view_scale: Option<f32>) -> Self {
+    pub(super) fn new(
+        app: &mut WordApp,
+        layout: &Arc<DocLayout>,
+        dim_body: bool,
+        hidden: Option<(usize, Pos)>,
+        view_scale: Option<f32>,
+        caret_page: Option<usize>,
+    ) -> Self {
         let view_scale = view_scale.filter(|scale| scale.is_finite() && *scale > 0.0);
         let placed = if view_scale.is_some() { app.canvas.settled_pages.clone() } else { Vec::new() };
         let view = {
@@ -77,7 +95,7 @@ impl WordPages {
             }
         };
         let keys = RefCell::new(std::mem::take(&mut app.canvas.page_keys));
-        WordPages { doc, layout: layout.clone(), keys, view, options, hidden, view_scale, placed, smoothing, screen_text }
+        WordPages { doc, layout: layout.clone(), keys, view, options, hidden, view_scale, placed, smoothing, screen_text, caret_page }
     }
 
     /// The pass's document snapshot, shared with the accessibility describer so the pass holds one copy.
@@ -160,8 +178,10 @@ impl ThumbSource<usize> for WordPages {
         let index = *page;
         let Some(RasterPlan { whole, area, scale, pixels, options }) = self.plan(index, request) else { return ThumbRender::Blank };
         let (doc, layout) = (Arc::clone(&self.doc), Arc::clone(&self.layout));
-        ThumbRender::Later(Box::new(move |_cancel| {
-            let Some(page) = layout.pages.get(index) else { return Ok(LoadedPicture::Blank) };
+        // The caret's page renders in the pass that asks for it, so a typed letter shows in the frame of its key,
+        // when it is small enough (`SYNC_PIXELS`); everything else renders on a worker.
+        let draw = move || -> Option<egui::ColorImage> {
+            let page = layout.pages.get(index)?;
             let img = if let Some((w, h)) = pixels {
                 wordcraft_render::render_area_to(&doc, page, area, w, h, &options)
             } else if whole {
@@ -170,8 +190,13 @@ impl ThumbSource<usize> for WordPages {
                 wordcraft_render::render_area(&doc, page, area, scale, &options)
             };
             // Both are premultiplied RGBA8, so the pixels go across as they are.
-            Ok(LoadedPicture::Image(egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels)))
-        }))
+            Some(egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels))
+        };
+        let (w, h) = pixels.map_or((area.w * scale, area.h * scale), |(w, h)| (w as f32, h as f32));
+        if self.caret_page == Some(index) && w * h <= SYNC_PIXELS {
+            return draw().map_or(ThumbRender::Blank, ThumbRender::Ready);
+        }
+        ThumbRender::Later(Box::new(move |_cancel| Ok(draw().map_or(LoadedPicture::Blank, LoadedPicture::Image))))
     }
 }
 

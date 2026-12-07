@@ -280,6 +280,11 @@ impl Session {
     /// caret is still where the character was deleted: once it has been anywhere else, coming
     /// back does not bring it back (#6518). Assigning [`Self::sel`] directly skips this.
     pub fn set_selection(&mut self, sel: Selection) {
+        // A click elsewhere ends the change Next / Previous Change selected, as a caret command
+        // does: coming back to it is not navigating to it.
+        if sel != self.sel {
+            self.review_target = None;
+        }
         self.sel = sel;
         self.drop_stale_carried();
         self.drop_stale_pronoun();
