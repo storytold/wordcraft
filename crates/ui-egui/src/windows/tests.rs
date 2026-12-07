@@ -768,6 +768,34 @@ fn a_request_for_another_windows_document_is_handled_there() {
     assert_eq!(other, Some((true, "print")), "the Print page opened in the document's window");
 }
 
+#[test]
+fn finishing_a_mail_merge_dismisses_the_dialog_in_the_source_window() {
+    for (command, print) in [("mailings.finish", false), ("mailings.printDocuments", true)] {
+        let mut rig = Rig::windowless();
+        let mut a = app("Dear ");
+        a.run("mailings.recipients", json!({"csv": "Name\nAda"})).unwrap();
+        a.run("mailings.insertField", json!({"field": "Name"})).unwrap();
+        rig.frames(&mut a, 2);
+        let source = a.windows.shown();
+        let original = a.session.document_id();
+        a.run(command, json!({})).unwrap();
+        rig.frames(&mut a, 2);
+        let dialog = a.dialog_host.open_dialogs()[0].id;
+        let _ = a.dialog_host.confirm_by_id(&rig.ctx(), dialog);
+
+        rig.frames(&mut a, 4);
+        assert_ne!(a.windows.shown(), source, "{command} brings the merged document forward");
+        assert_ne!(a.session.document_id(), original);
+        assert_eq!(text(&a), "Dear Ada");
+        assert_eq!(a.ui.backstage, print, "only Merge to Printer opens Backstage");
+        if print {
+            assert_eq!(a.ui.backstage_page, "print");
+        }
+        let source_dialogs = a.window_dialog_host_mut(source).unwrap().open_dialogs();
+        assert!(source_dialogs.is_empty(), "{command} closes the source dialog");
+    }
+}
+
 /// Quitting from the Start screen's empty window asks about the documents other windows
 /// show (one an agent made and typed in).
 #[test]

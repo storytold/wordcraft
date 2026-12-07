@@ -62,6 +62,10 @@ impl WordApp {
             self.ui.backstage = true;
             self.ui.backstage_page = "recover".into();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "insert.object" && !has_value(&params, "path") && command_enabled(self, id) {
+            return self.pick_object();
+        }
         // A button whose command needs input the user hasn't given yet opens its dialog (#240).
         if let Some(name) = input_dialog(id, &params)
             && command_enabled(self, id)
@@ -1110,6 +1114,11 @@ impl WordApp {
     /// cancelled). `folder` is where it starts, when it lies inside the automation folder.
     #[cfg(not(target_arch = "wasm32"))]
     fn ask_file_browser(&mut self, purpose: &str, folder: Option<&str>) -> Result<Value, String> {
+        if purpose == "document"
+            && let Some(result) = self.recover_object_picker(folder)
+        {
+            return result;
+        }
         // An export that was waiting on the system dialog keeps its format.
         let pending = self.give_up_file_dialog();
         let document = self.session.document_id();
