@@ -2869,3 +2869,104 @@ fn compare_ruby_redundant_whitespace_boundary_controls_and_guide_absent() {
         assert_eq!(rej_p.plain_text(), want_rej_text, "{tag}: Reject text mismatch");
     }
 }
+
+/// #8137: an empty-base Ruby supplies no whitespace of its own, so a separator on the opposite
+/// edge that belongs only to a tracked insertion/deletion must not cause Reject All to lose the
+/// sole separator, while a separator present on both sides still collapses redundant whitespace.
+#[test]
+fn compare_ruby_empty_base_preserves_sole_separator_on_reject() {
+    let tracked_runs = |doc: &Document| -> Vec<(String, bool, bool)> {
+        let p = doc.body[0].as_para().unwrap();
+        p.run_ranges()
+            .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+            .map(|(rng, c)| (p.text[rng].to_string(), c.ins.is_some(), c.del.is_some()))
+            .collect()
+    };
+
+    for (tag, orig_p, rev_p, level, want_acc, want_rej) in [
+        (
+            "empty-base-moved-sep-word",
+            para_with_surrounding_text_and_ruby("old", ruby_with_text("", "read", false), " B suffix"),
+            para_with_surrounding_text_and_ruby("new ", ruby_with_text("", "read", false), "B suffix"),
+            "word",
+            "new B suffix",
+            "old B suffix",
+        ),
+        (
+            "empty-base-moved-sep-char",
+            para_with_surrounding_text_and_ruby("old", ruby_with_text("", "read", false), " B suffix"),
+            para_with_surrounding_text_and_ruby("new ", ruby_with_text("", "read", false), "B suffix"),
+            "character",
+            "new B suffix",
+            "old B suffix",
+        ),
+        (
+            "empty-base-moved-sep-rev-word",
+            para_with_surrounding_text_and_ruby("new ", ruby_with_text("", "read", false), "B suffix"),
+            para_with_surrounding_text_and_ruby("old", ruby_with_text("", "read", false), " B suffix"),
+            "word",
+            "old B suffix",
+            "new B suffix",
+        ),
+        (
+            "empty-base-moved-sep-rev-char",
+            para_with_surrounding_text_and_ruby("new ", ruby_with_text("", "read", false), "B suffix"),
+            para_with_surrounding_text_and_ruby("old", ruby_with_text("", "read", false), " B suffix"),
+            "character",
+            "old B suffix",
+            "new B suffix",
+        ),
+        (
+            "empty-base-moved-sep-before-word",
+            para_with_surrounding_text_and_ruby("old ", ruby_with_text("", "read", false), "B suffix"),
+            para_with_surrounding_text_and_ruby("new", ruby_with_text("", "read", false), " B suffix"),
+            "word",
+            "new B suffix",
+            "old B suffix",
+        ),
+        (
+            "empty-base-moved-sep-before-char",
+            para_with_surrounding_text_and_ruby("old ", ruby_with_text("", "read", false), "B suffix"),
+            para_with_surrounding_text_and_ruby("new", ruby_with_text("", "read", false), " B suffix"),
+            "character",
+            "new B suffix",
+            "old B suffix",
+        ),
+    ] {
+        let (_, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false, "level": level}));
+        let p = doc.body[0].as_para().unwrap();
+        if level == "word" {
+            assert_eq!(p.objects.len(), 1, "{tag}: empty-base Ruby should stay matched in word mode");
+        }
+        let mut acc_s = Session::new(doc.clone());
+        acc_s.run("review.acceptAll", &json!({})).unwrap();
+        assert_all_revision_indices_valid(&acc_s.doc);
+        let acc_p = acc_s.doc.body[0].as_para().unwrap();
+        assert_eq!(acc_p.plain_text(), want_acc, "{tag}: Accept mismatch");
+        assert_eq!(acc_p.objects.len(), 1, "{tag}: Accept Ruby count mismatch");
+        let mut rej_s = Session::new(doc.clone());
+        rej_s.run("review.rejectAll", &json!({})).unwrap();
+        assert_all_revision_indices_valid(&rej_s.doc);
+        let rej_p = rej_s.doc.body[0].as_para().unwrap();
+        assert_eq!(rej_p.plain_text(), want_rej, "{tag}: Reject mismatch");
+        assert_eq!(rej_p.objects.len(), 1, "{tag}: Reject Ruby count mismatch");
+    }
+
+    // Control: when both sides keep an unchanged separator before the empty-base Ruby, the
+    // redundant space after it still collapses cleanly at both granularities.
+    for level in ["word", "character"] {
+        let (_, doc) = compare_ruby_docs(
+            "empty-base-shared-sep",
+            para_with_surrounding_text_and_ruby("A ", ruby_with_text("", "read", false), " B old"),
+            para_with_surrounding_text_and_ruby("A ", ruby_with_text("", "read", false), "B new"),
+            json!({"whiteSpace": false, "level": level}),
+        );
+        assert_eq!(
+            tracked_runs(&doc),
+            vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+            "{level}: only old->new should be tracked when both sides keep the separator before empty-base Ruby"
+        );
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), "A B new", "{level}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), "A B old", "{level}: Reject mismatch");
+    }
+}
