@@ -59,7 +59,8 @@ fn one_line_stays_in_the_cell() {
     s.run("edit.paste", &json!({"text": "x\n", "privateClipboard": false})).unwrap();
     let g = grid(&s);
     assert_eq!(g.len(), 3);
-    assert!(g[0][0].contains('x') && g[1][0] == "d21");
+    assert_eq!(g[0][0], "x\nd11");
+    assert_eq!(g[1][0], "d21");
 }
 
 #[test]
@@ -68,6 +69,7 @@ fn keep_text_only_puts_all_lines_in_one_cell() {
     s.run("edit.pasteText", &json!({"text": "a\nb"})).unwrap();
     let g = grid(&s);
     assert_eq!(g.len(), 3);
+    assert_eq!(g[0][0], "a\nbd11");
     assert_eq!(g[1][0], "d21");
 }
 
