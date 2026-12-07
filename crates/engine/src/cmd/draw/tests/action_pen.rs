@@ -259,6 +259,40 @@ fn a_backwards_l_moves_the_following_text_to_a_new_line() {
     round_trip(&mut s, "newline", "alpha \nbeta gamma");
 }
 
+/// A stroke drawn out along the text and back over it is a cross-out, not a loop: the doubled
+/// back stroke deletes what it crosses.
+#[test]
+fn a_stroke_drawn_out_and_back_over_text_deletes_what_it_crosses() {
+    let c = cells(&text_map(&mut session("alpha beta gamma")));
+    let y = c[0].y + c[0].h / 2.0;
+    let mut pts = across(c[0].x - 2.0, c[4].right() + 2.0, y);
+    pts.extend(across(c[4].right() + 2.0, c[0].x - 2.0, y + 2.0).into_iter().skip(1));
+    gesture_deletes(pts, " beta gamma", "out-and-back");
+}
+
+/// The backwards L is the shape, not the order it is drawn in or a level arm: drawn from the
+/// left end to the corner and up the arm, with the leftward arm sloping down, it still breaks
+/// the line there.
+#[test]
+fn a_backwards_l_drawn_backwards_with_a_sloping_arm_still_breaks_the_line() {
+    let mut s = session("alpha beta gamma");
+    let c = cells(&text_map(&mut s));
+    let x = (c[4].right() + c[6].x) / 2.0;
+    let corner_y = c[0].bottom() + 10.0;
+    let mut pts: Vec<[f32; 2]> = (0..=20)
+        .map(|i| {
+            let t = i as f32 / 20.0;
+            [x - 26.0 + 26.0 * t, corner_y + 4.0 - 4.0 * t]
+        })
+        .collect();
+    pts.extend(down(x, corner_y, c[0].y - 6.0).into_iter().skip(1));
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("newLine"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "alpha \nbeta gamma");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "alpha beta gamma");
+}
+
 /// Track Changes: each gesture's edit is a revision the review commands can accept or reject.
 #[test]
 fn tracked_gestures_record_revisions() {
