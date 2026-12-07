@@ -751,7 +751,17 @@ fn diff_notes(
     }
     for &orig_id in &notes.deleted {
         if let Some(part) = doc.parts.get_mut(&orig_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del)))).collect();
+            part.blocks = part
+                .blocks
+                .iter()
+                .map(|b| {
+                    Arc::new(mark_block(b, &|c| {
+                        // An existing deletion is another author's: keep their revision
+                        // stamp instead of re-attributing the block to this compare.
+                        c.del.get_or_insert(ctx.del);
+                    }))
+                })
+                .collect();
         }
     }
 }
@@ -983,7 +993,11 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
                         _ => {
                             if let Some(x) = a {
-                                out.push(Arc::new(mark_block(x, &|c| c.del = Some(ctx.del))));
+                                out.push(Arc::new(mark_block(x, &|c| {
+                                    // An existing deletion is another author's: keep their revision
+                                    // stamp instead of re-attributing the paragraph to this compare.
+                                    c.del.get_or_insert(ctx.del);
+                                })));
                             }
                             if let Some(x) = b {
                                 let mut blk = (**x).clone();

@@ -127,11 +127,19 @@ fn combine_preserves_preexisting_pending_deletions_in_base() {
     let _ = std::fs::remove_file(&rev_path);
 
     assert!(res["changes"].as_u64().unwrap() >= 1, "combine must retain the pending deletion instead of reporting zero changes: {res}");
+    assert_all_revision_indices_valid(&combined.doc);
     assert_eq!(combined.doc.body.len(), 3, "pending deleted paragraph must survive in combine output");
     let del_p = combined.doc.body[1].as_para().unwrap();
     assert_eq!(del_p.plain_text(), "Review deletion");
-    assert!(del_p.runs.iter().all(|r| r.props.del.is_some()), "middle paragraph runs must stay marked deleted");
-    assert!(del_p.mark.del.is_some(), "middle paragraph mark must stay marked deleted");
+    assert!(!del_p.runs.is_empty(), "middle paragraph must retain its runs");
+    assert_eq!(combined.doc.revisions[0].kind, RevisionKind::Delete);
+    assert_eq!(combined.doc.revisions[0].author, "Prior Author");
+    assert!(
+        del_p.runs.iter().all(|r| r.props.del == Some(0)),
+        "middle paragraph runs must preserve Prior Author's deletion index (0), got {:?}",
+        del_p.runs.iter().map(|r| r.props.del).collect::<Vec<_>>()
+    );
+    assert_eq!(del_p.mark.del, Some(0), "middle paragraph mark must preserve Prior Author's deletion index");
     assert_eq!(accept_all_text(&combined.doc, StoryRef::Body), "North\nSouth");
     assert_eq!(reject_all_text(&combined.doc, StoryRef::Body), "North\nReview deletion\nSouth");
 
@@ -139,6 +147,35 @@ fn combine_preserves_preexisting_pending_deletions_in_base() {
     let (compared, cmp_res) = compare_docs(&base, &rev, "compare-accept-del-contrast");
     assert_eq!(cmp_res["changes"], 0, "compare accepts pre-existing deletions before diffing: {cmp_res}");
     assert_eq!(reject_all_text(&compared.doc, StoryRef::Body), "North\nSouth");
+}
+
+#[test]
+fn combine_preserves_preexisting_deletion_author_in_deleted_footnote() {
+    let mut base = session_with_note("Keep", "Old Keep.", false).doc;
+    let fn_id = base.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::Footnote).map(|(&id, _)| id).unwrap();
+    let prior_rev = base.revisions.len() as u32;
+    base.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let fn_p = base.para_mut(StoryRef::Part(fn_id), &wordcraft_doc::Path::top(0)).unwrap();
+    let old_start = fn_p.text.find("Old ").unwrap();
+    fn_p.format(old_start, old_start + "Old ".len(), &|c| c.del = Some(prior_rev)).unwrap();
+
+    let rev = Document::from_text("Keep");
+    let rev_path = save_temp_docx(&rev, "combine-keep-fn-del");
+    let mut combined = Session::new(base);
+    let res = combined.run("review.combine", &json!({"path": rev_path.to_string_lossy(), "author": "Combine Study", "showIn": "new"})).unwrap();
+    let _ = std::fs::remove_file(&rev_path);
+
+    assert!(res["changes"].as_u64().unwrap() >= 1, "combine must record deleted footnote: {res}");
+    assert_all_revision_indices_valid(&combined.doc);
+    let out_p = combined.doc.para(StoryRef::Part(fn_id), &wordcraft_doc::Path::top(0)).unwrap();
+    let out_old = out_p.text.find("Old ").unwrap();
+    let out_keep = out_p.text.find("Keep.").unwrap();
+    assert_eq!(out_p.props_of_char(out_old).del, Some(prior_rev), "pre-existing deleted run in deleted footnote must keep Prior Author's index");
+    assert_eq!(combined.doc.revisions[prior_rev as usize].author, "Prior Author");
+    let new_del = out_p.props_of_char(out_keep).del.expect("previously live text in deleted footnote must be marked deleted");
+    assert_ne!(new_del, prior_rev);
+    assert_eq!(combined.doc.revisions[new_del as usize].author, "Combine Study");
+    assert_eq!(out_p.mark.del, Some(new_del), "unmarked paragraph mark in deleted footnote must get Combine Study's deletion index");
 }
 
 #[test]
