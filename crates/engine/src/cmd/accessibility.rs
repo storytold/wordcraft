@@ -188,6 +188,10 @@ impl Checker<'_> {
             v.extend([r as u32, c as u32, 0]);
             at(&Path(v), 0)
         };
+        // A table path is a top-level block, or three more indexes per cell it sits in.
+        if tp.depth() > 0 {
+            self.push(json!({"kind": "warning", "rule": "nestedTable", "issue": "Table is inside another table's cell, which screen readers can lose track of", "where": tp.0, "pos": cell_pos(0, 0), "fix": "Move the table out of the cell, or convert it to text (Table Layout › Convert to Text)"}));
+        }
         if t.props.caption.as_deref().is_none_or(|s| s.trim().is_empty()) && t.props.description.as_deref().is_none_or(|s| s.trim().is_empty()) {
             self.push(json!({"kind": "warning", "rule": "tableAltText", "issue": "Table has no alternative text", "where": tp.0, "pos": cell_pos(0, 0), "fix": "Give it a title or description (table.altText)"}));
         }
@@ -257,9 +261,11 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::json;
-    use wordcraft_doc::Document;
     use wordcraft_doc::props::Rgb;
+    use wordcraft_doc::{Block, Cell, Document, Paragraph, Table, para_block};
 
     use crate::Session;
 
@@ -291,6 +297,99 @@ mod tests {
         s.run("select.range", &i["select"]).unwrap();
         s.run(i["action"]["command"].as_str().unwrap(), &i["action"]["params"]).unwrap();
         assert!(!rules(&mut s).iter().any(|(_, r)| r == "altText"));
+    }
+
+    /// The `where` of every finding of `rule` in `doc`.
+    fn wheres(doc: &Document, rule: &str) -> Vec<Vec<u32>> {
+        super::check(doc).iter().filter(|i| i["rule"] == rule).map(|i| serde_json::from_value(i["where"].clone()).unwrap()).collect()
+    }
+
+    /// `inner` after the text of cell (`r`, `c`) of `outer`, with the paragraph a cell ends with after it.
+    fn nest(outer: &mut Table, r: usize, c: usize, inner: Table) {
+        let blocks = &mut outer.rows[r].cells[c].blocks;
+        blocks.push(Arc::new(Block::Table(inner)));
+        blocks.push(para_block(Paragraph::new()));
+    }
+
+    #[test]
+    fn a_table_in_a_cell_is_reported_and_converting_it_clears_that() {
+        let mut s = Session::new(Document::from_text("Intro"));
+        s.doc.core.title = "T".into();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+        s.run("text.insert", &json!({"text": "Year"})).unwrap();
+        let outer = s.sel.focus.path.cell().unwrap().0.0;
+        let mut cell = outer.clone();
+        cell.extend([1, 1, 0]);
+        s.run("caret.set", &json!({"pos": {"story": "body", "path": cell, "off": 0}})).unwrap();
+        s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+        s.run("text.insert", &json!({"text": "in"})).unwrap();
+
+        // Reported once, on the inner table, alongside the rules every table gets; the outer table isn't nested.
+        let nested = wheres(&s.doc, "nestedTable");
+        assert_eq!(nested.len(), 1, "{nested:?}");
+        assert!(nested[0].starts_with(&outer) && nested[0].len() > outer.len(), "{nested:?} is inside {outer:?}");
+        let alt = wheres(&s.doc, "tableAltText");
+        assert!(alt.contains(&outer) && alt.contains(&nested[0]), "{alt:?}");
+        // The same once saved as .docx and opened again.
+        let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        assert_eq!(wheres(&back, "nestedTable"), nested);
+
+        // The fix it names, with the caret where the finding says, clears it; undo brings it back.
+        let v = s.run("file.accessibility", &json!({})).unwrap();
+        let i = v["issues"].as_array().unwrap().iter().find(|i| i["rule"] == "nestedTable").unwrap().clone();
+        s.run("caret.set", &json!({"pos": i["pos"]})).unwrap();
+        s.run("table.toText", &json!({})).unwrap();
+        assert!(wheres(&s.doc, "nestedTable").is_empty());
+        assert!(wheres(&s.doc, "tableAltText").contains(&outer), "the outer table is still a table");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(wheres(&s.doc, "nestedTable"), nested);
+    }
+
+    #[test]
+    fn only_tables_inside_cells_are_nested() {
+        let grid = || Table::new(2, 2, 200.0);
+        let mut doc = Document::from_text("Intro");
+        doc.core.title = "T".into();
+        // [1], [2]: two tables one after the other, nothing between them.
+        doc.body.push(Arc::new(Block::Table(grid())));
+        doc.body.push(Arc::new(Block::Table(grid())));
+        // [3]: tables side by side in two cells of a row, and two in a row in one cell.
+        let mut side = grid();
+        nest(&mut side, 0, 0, grid());
+        nest(&mut side, 0, 1, grid());
+        nest(&mut side, 1, 0, grid());
+        side.rows[1].cells[0].blocks.insert(2, Arc::new(Block::Table(grid())));
+        doc.body.push(Arc::new(Block::Table(side)));
+        // [4]: merged cells above a cell holding a table.
+        let mut merged = grid();
+        let mut wide = Cell::with_text("Both");
+        wide.props.span = 2;
+        merged.rows[0].cells = vec![wide];
+        nest(&mut merged, 1, 1, grid());
+        doc.body.push(Arc::new(Block::Table(merged)));
+        // [5]: three tables deep.
+        let mut middle = grid();
+        nest(&mut middle, 0, 0, grid());
+        let mut deep = grid();
+        nest(&mut deep, 0, 0, middle);
+        doc.body.push(Arc::new(Block::Table(deep)));
+        doc.body.push(para_block(Paragraph::new()));
+
+        let mut nested = wheres(&doc, "nestedTable");
+        nested.sort();
+        let want: Vec<Vec<u32>> = vec![
+            vec![3, 0, 0, 1],
+            vec![3, 0, 1, 1],
+            vec![3, 1, 0, 1],
+            vec![3, 1, 0, 2],
+            vec![4, 1, 1, 1],
+            vec![5, 0, 0, 1],
+            vec![5, 0, 0, 1, 0, 0, 1],
+        ];
+        assert_eq!(nested, want);
+        // The merged cells are still reported, on their own table.
+        assert_eq!(wheres(&doc, "mergedCells"), vec![vec![4]]);
     }
 
     #[test]
