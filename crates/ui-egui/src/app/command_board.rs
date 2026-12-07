@@ -149,6 +149,28 @@ const LINKED_EDIT: [craft::ui::runtime::commands::EditCommands; 5] = {
     [Cut, Copy, Paste, Undo, Redo]
 };
 
+/// Customize Keyboard's path fallback for commands defined by the framework, looking up `id` in `registry`.
+pub(crate) fn linked_command_tab_in(id: &str, registry: &wordcraft_engine::Registry) -> Option<&'static str> {
+    LINKED_EDIT
+        .iter()
+        .any(|command| command.id() == id)
+        .then(|| registry.get(id).and_then(|spec| location_path(spec.location)).and_then(|path| path.first().copied()))
+        .flatten()
+}
+
+/// Customize Keyboard's path fallback for commands defined by the framework. Its category
+/// filters are function pointers, so keep only the built-in registry's linked tab names.
+pub(crate) fn linked_command_tab(id: &str) -> Option<&'static str> {
+    static TABS: std::sync::LazyLock<[(&'static str, Option<&'static str>); LINKED_EDIT.len()]> = std::sync::LazyLock::new(|| {
+        let registry = wordcraft_engine::cmd::registry();
+        LINKED_EDIT.map(|command| {
+            let id = command.id();
+            (id, linked_command_tab_in(id, &registry))
+        })
+    });
+    TABS.iter().find(|(linked, _)| *linked == id).and_then(|(_, tab)| *tab)
+}
+
 /// The English parts of a registry `location` (`Home › Font`, split as `i18n::location` does); `None` for no place.
 pub(crate) fn location_path(location: &str) -> Option<Vec<&str>> {
     let path: Vec<&str> = location.split(" › ").filter(|part| !part.is_empty()).collect();

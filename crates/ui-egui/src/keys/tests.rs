@@ -384,6 +384,28 @@ fn the_ignored_paste_event_never_reaches_an_open_equation() {
     }
 }
 
+/// #5616: Mod+V with `ControlLeft` released before `V` still pastes HTML formatting, and a
+/// subsequent plain `V` does not paste the new clipboard offer (passing the text event through
+/// instead; extends `mod_v_released_mod_first_pastes_the_clipboard_picture` to HTML bold paste).
+#[test]
+fn mod_v_released_mod_first_pastes_html_and_later_v_does_not_paste() {
+    let ctrl = mod_held();
+    let mut h = alt_frame_app();
+    run(&mut h, "text.insert", json!({"text": "x"}));
+    run(&mut h, "select.all", json!({}));
+    offer(&h, bold_flavours("external"));
+    mods_frame(&mut h, ctrl, vec![key_event(Key::ControlLeft, true, ctrl), key_event(Key::V, true, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "external");
+    assert!(is_bold(&mut h), "Mod+V keeps HTML formatting even when Mod is released before V");
+
+    offer(&h, bold_flavours("again"));
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, true, Modifiers::NONE), egui::Event::Text("v".into())]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "externalv", "plain V after Mod+V release does not paste \"again\" (text event passes through)");
+}
+
 /// Paste Formatting on a chord the user bound pastes the copied formatting once.
 #[test]
 fn paste_formatting_on_another_key_pastes_the_copied_formatting() {
