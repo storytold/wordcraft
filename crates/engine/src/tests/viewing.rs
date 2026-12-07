@@ -291,6 +291,8 @@ fn viewing_guards_pending_markdown_before_preprocessing_and_resets_ime_outcomes(
     s.run("view.markdownSourceText", &json!({"text": "Changed source"})).unwrap();
     // Reproduce the old mode combination without passing through the new entry refusal.
     s.view.viewing = true;
+    s.run("select.all", &json!({})).unwrap();
+    assert_eq!(s.selected_text(), "Original");
     let before = s.doc.clone();
     let revision = s.rev();
     let depth = s.undo_depth();

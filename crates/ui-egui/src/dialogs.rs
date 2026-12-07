@@ -39,13 +39,6 @@ pub(crate) use host::close_all;
 pub(crate) use mailings::{FilterRow, RecipientDraft, RecipientFilter, RecipientListDialog, hold_rows, merge_order, visible_recipients};
 pub(crate) use page_setup::PAPER_LABELS;
 
-/// `max_rows` for a `TileGrid` that shows `rows` rows of `columns` tiles. The collection counts the cap in
-/// items (the tile `rows` in, not the grid row it is in), so a cap of `rows` shows one row; a cap past the item
-/// count adds blank rows, so it stops at `len`. lean: upstream fix in craft-libs `rows_height`, then drop this.
-pub(crate) fn tile_rows_cap(len: usize, columns: usize, rows: usize) -> u16 {
-    u16::try_from(len.min(columns * rows)).unwrap_or(u16::MAX)
-}
-
 /// Dialogs whose controls insert content or change the current document.
 /// Keep this list aligned with `Dialog::open` and its insert/layout/reference delegates.
 /// Query, navigation, output and application-preference dialogs are deliberately omitted.

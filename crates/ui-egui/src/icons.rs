@@ -629,10 +629,120 @@ mod tests {
         let record = std::cell::RefCell::new(PaintRecord::default());
         let mut frames = Frames::new();
         let shapes = frames.frame_shapes(|ui| {
-            let env = DrawEnv { tokens: &tokens, direction: craft::i18n::Direction::Ltr, ink: craft::ui::style::Ink::OnPanel };
+            let env =
+                DrawEnv { tokens: &tokens, direction: craft::i18n::Direction::Ltr, ink: craft::ui::style::Ink::OnPanel, mark: Default::default() };
             let icon = IconSpec::svg(IconId::new(KEY));
             Draw::new(ui.painter(), &record, env).icon(Rect::from_min_size(Pos2::ZERO, egui::vec2(20.0, 20.0)), &icon);
         });
         assert!(!shapes.is_empty(), "{KEY} icon must paint");
+    }
+
+    /// #7450: the Dictate microphone icon parses cleanly on a `0 0 20 20` viewBox, keeps a
+    /// rounded capsule (`rx >= width / 2`) clear of the U-stand cradle, and renders at 16–22 pt.
+    #[test]
+    fn dictate_icon_geometry_and_rendering() {
+        use craft::theme::{Contrast, Mode};
+        use craft::ui::testing::{Frames, style};
+
+        let (_, bytes) = WORDCRAFT_ICONS.icons.iter().find(|(name, _)| *name == "dictate").expect("dictate is registered");
+        let svg = std::str::from_utf8(bytes).expect("an SVG document is text");
+
+        let tree = craft::ui::primitives::svg_tree::parse(bytes).expect("dictate.svg must parse as a valid SVG document");
+        let size = tree.size();
+        assert_eq!(size.width(), 20.0, "icon viewBox width must be 20");
+        assert_eq!(size.height(), 20.0, "icon viewBox height must be 20");
+
+        fn attr_str<'a>(tag: &'a str, name: &str) -> &'a str {
+            let elem = tag.split('>').next().unwrap_or(tag);
+            let needle = format!("{name}=\"");
+            let start = elem
+                .match_indices(&needle)
+                .find(|&(idx, _)| idx == 0 || elem.as_bytes()[idx - 1].is_ascii_whitespace())
+                .map(|(idx, _)| idx + needle.len())
+                .unwrap_or_else(|| panic!("missing {name} on {elem}"));
+            &elem[start..elem[start..].find('"').map_or(elem.len(), |i| start + i)]
+        }
+        let attr = |tag: &str, name: &str| -> f32 {
+            let val = attr_str(tag, name);
+            val.parse::<f32>().unwrap_or_else(|_| panic!("non-numeric {name}: {val}"))
+        };
+
+        let root = svg.split("<svg").nth(1).expect("dictate.svg must contain a root <svg> element");
+        assert_eq!(attr_str(root, "viewBox"), "0 0 20 20", "root SVG viewBox must be 0 0 20 20");
+
+        let rect = svg.split("<rect").nth(1).expect("dictate.svg must contain a <rect> capsule");
+        let cap_x = attr(rect, "x");
+        let cap_y = attr(rect, "y");
+        let width = attr(rect, "width");
+        let height = attr(rect, "height");
+        let rx = attr(rect, "rx");
+        let cap_stroke = attr(rect, "stroke-width");
+        let cradle = svg.split("<path").nth(1).expect("dictate.svg must contain a cradle <path>");
+        let cradle_stroke = attr(cradle, "stroke-width");
+        let half_strokes = (cap_stroke + cradle_stroke) / 2.0;
+
+        // The cradle is one open polyline in the fixture: an absolute move followed by absolute lines.
+        let cradle_points: Vec<_> = attr_str(cradle, "d")
+            .trim()
+            .strip_prefix('M')
+            .expect("the cradle starts with an absolute move")
+            .split('L')
+            .map(|point| {
+                let (x, y) = point.trim().split_once(|ch: char| ch == ',' || ch.is_ascii_whitespace()).expect("a cradle vertex has two coordinates");
+                (
+                    x.parse::<f32>().expect("cradle x"),
+                    y.trim_start_matches(|ch: char| ch == ',' || ch.is_ascii_whitespace()).parse::<f32>().expect("cradle y"),
+                )
+            })
+            .collect();
+        let [first, .., last] = cradle_points.as_slice() else { panic!("the cradle needs two arms") };
+        let (left, right) = (first.0.min(last.0), first.0.max(last.0));
+        let bottom = cradle_points.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+
+        assert!(rx >= width / 2.0, "capsule corner radius ({rx}) must be at least half the width ({width})");
+        assert!(cap_y + height < bottom, "capsule bottom ({}) must stay clear of the cradle bottom ({bottom})", cap_y + height);
+        assert!(
+            cap_x > left && cap_x + width < right,
+            "capsule x-span ({}..{}) must stay inside the cradle arms ({left}..{right})",
+            cap_x,
+            cap_x + width
+        );
+
+        fn dist_point_to_seg(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+            let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+            let len_sq = vx * vx + vy * vy;
+            let t = if len_sq > 0.0 { (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+            let (dx, dy) = (p.0 - (a.0 + t * vx), p.1 - (a.1 + t * vy));
+            (dx * dx + dy * dy).sqrt()
+        }
+        let (arc_cx, arc_cy, arc_r) = (cap_x + width / 2.0, cap_y + height - rx, rx);
+        let arm_top = first.1.min(last.1).max(cap_y + rx).min(arc_cy);
+        let mut cap_points = vec![(cap_x, arm_top), (cap_x + width, arm_top), (arc_cx, cap_y + height)];
+        for step in 0..=8 {
+            let angle = std::f32::consts::PI * (step as f32) / 8.0;
+            cap_points.push((arc_cx - arc_r * angle.cos(), arc_cy + arc_r * angle.sin()));
+        }
+        let min_clearance =
+            cradle_points.windows(2).flat_map(|s| cap_points.iter().map(move |&p| dist_point_to_seg(p, s[0], s[1]))).fold(f32::INFINITY, f32::min);
+        assert!(min_clearance > half_strokes, "capsule outline clearance ({min_clearance:.2}) must exceed combined half-strokes ({half_strokes:.2})");
+
+        register();
+        let tokens = style::tokens(Mode::Light, Contrast::Standard);
+        let mut frames = Frames::new();
+        for pt in [16.0_f32, 19.0, 20.0, 22.0] {
+            let target = Rect::from_min_size(Pos2::ZERO, egui::vec2(pt, pt));
+            let icon = IconSpec::svg(IconId::new("dictate"));
+            let (shapes, _) = style::paint_frame(&mut frames, &tokens, craft::i18n::Direction::Ltr, craft::ui::style::Ink::OnPanel, |draw| {
+                draw.icon(target, &icon)
+            });
+            assert!(!shapes.is_empty(), "dictate icon must paint at {pt} pt");
+            let bounds = shapes.iter().map(|s| s.visual_bounding_rect()).fold(Rect::NOTHING, |acc, r| acc.union(r));
+            assert!(bounds.is_positive(), "dictate icon must have positive rendered bounds at {pt} pt, got {bounds:?}");
+            assert!(target.expand(1.0).contains_rect(bounds), "dictate icon at {pt} pt overflowed target {target:?}: {bounds:?}");
+            assert!(
+                bounds.width() >= pt * 0.5 && bounds.height() >= pt * 0.5 && bounds.width() <= 22.5 && bounds.height() <= 22.5,
+                "dictate icon rendered size at {pt} pt out of 16-22 pt bounds: {bounds:?}"
+            );
+        }
     }
 }

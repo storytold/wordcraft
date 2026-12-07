@@ -2,7 +2,7 @@
 //! formatting controls. The framework's selection task bar places it (above the selection, flipped
 //! and clamped inside the document area); this module decides when it shows and what it holds.
 
-use craft::behavior::{EditEvent, Preview};
+use craft::behavior::{EditEvent, EditPolicy, Preview};
 use craft::keymap::CommandRef;
 use craft::pages::ui::PageBody;
 use craft::ui::buttons::{Button, ControlPlace, GroupLevel, ToggleButton};
@@ -70,8 +70,8 @@ pub(crate) fn starts_rtl(app: &WordApp) -> bool {
 
 /// Whether the bar may be shown for the current app state.
 pub fn visible(app: &WordApp) -> bool {
-    // Reading Mode permits text selection and copying, but never formatting controls.
-    if app.session.view.read_mode {
+    // Reading Mode and Viewing preserve selection and copying.
+    if app.session.view.read_mode || app.session.view.viewing {
         return false;
     }
     // Never over a modal dialog or the Backstage.
@@ -109,9 +109,6 @@ pub fn visible(app: &WordApp) -> bool {
 /// from this pass's selection rects). It runs inside the page view's body, because the task bar
 /// maps its anchor through the canvas view of its environment, and stays inside the view's rect.
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
-    if app.session.view.viewing {
-        return;
-    }
     // A new selection brings the bar back, even one over the same text.
     if app.canvas.mini_dismissed.as_ref().is_some_and(|d| *d != app.session.sel) {
         app.canvas.mini_dismissed = None;
@@ -190,6 +187,7 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                 Row::new().gap(Gap::Tight).show(ui, |ui, _| {
                     let mut family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
                     let picked = crate::widgets::font_box::font_box(ui, app, tl!("Font").to_string(), &mut family);
+                    crate::ribbon::common::painted_ibeam_over(ui, &picked.edit.response);
                     follow_list(app, preview, &picked.preview, |f| Some(("format.font".to_string(), json!({"name": f}))));
                     if let Some(f) = &picked.picked {
                         let _ = app.run("format.font", json!({"name": f}));
@@ -201,13 +199,15 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                         .map(|s| Entry::new(number_text(f64::from(*s)), number_text(f64::from(*s))))
                         .collect();
                     let mut text = size.clone();
-                    let combo = ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut text), &sizes).show(ui);
+                    // `text` is rebuilt from the selection on every pass: the box keeps what is typed until Enter.
+                    let combo = ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut text).policy(EditPolicy::OnCommit), &sizes).show(ui);
+                    crate::ribbon::common::painted_ibeam_over(ui, &combo.edit.response);
                     follow_list(app, preview, &combo.preview, |v| {
                         v.trim().parse::<f64>().ok().map(|x| ("format.size".to_string(), json!({"size": x})))
                     });
-                    // Only a pick or Enter applies the size: typing alone is an edit of the box's draft.
-                    let committed =
-                        combo.edit.submitted || combo.edit.events.iter().any(|e| matches!(e, EditEvent::Set { .. } | EditEvent::Commit { .. }));
+                    // Only a pick or Enter applies the size: typing alone is an edit of the box's draft, and leaving the box
+                    // without either drops it.
+                    let committed = combo.edit.submitted || combo.edit.events.iter().any(|e| matches!(e, EditEvent::Set { .. }));
                     if committed
                         && text != size
                         && let Ok(x) = text.trim().parse::<f64>()

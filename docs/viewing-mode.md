@@ -2,6 +2,7 @@
 
 Choose **Viewing — view the file but make no changes** from the interaction-mode
 menu beside Editing and Reviewing. Its button turns orange while Viewing is on.
+When the ribbon shows icons only, the Viewing icon carries an orange dot.
 Choose Editing or Reviewing from the same menu to resume the corresponding mode.
 If document protection refuses the requested tracking change, Viewing stays on.
 A failed switch between Editing and Reviewing also keeps the previous mode.
@@ -9,8 +10,9 @@ A failed switch between Editing and Reviewing also keeps the previous mode.
 Leave Markdown Source before entering Viewing. Pending source text is kept when entry is refused.
 
 Viewing keeps the current page layout. Navigation, zoom, selection, copying,
-search, printing and exporting copies remain available. Selected pictures, shapes and text boxes
-keep their selection outline without editing handles. Document edits, comments,
+search, printing and exporting copies remain available. Ctrl+click (⌘+click on Mac)
+follows links in text, pictures, shapes and text boxes. Selected objects keep their
+selection outline without editing handles. Document edits, comments,
 formatting, history changes, encryption changes, macros that write and Zotero
 writes are refused by the session, including commands sent through automation.
 The navigation caret remains visible, but the canvas does not request IME text input
@@ -31,7 +33,9 @@ without enabling IME input.
 
 Change Picture is disabled even when a picture remains selected. Both user-facing
 and direct UI command entrypoints refuse it before opening a file picker or
-recording a pending replacement; leaving Viewing restores the normal picker.
+recording a pending replacement. The built-in browser also refuses picture
+insertion and keeps any already-open picker. Leaving Viewing restores picture
+picking.
 
 This is a manual, temporary choice for the open document. Newly opened or created
 documents keep the usual editable default; switching back to an existing document

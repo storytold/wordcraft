@@ -206,8 +206,12 @@ impl ManageStylesDialog {
             self.requests.push(Request::Visibility { style: style.clone(), gallery: None, hidden: Some(on) });
         }
         let builtin = flag(&cur, "builtIn", true);
-        let table = ty == "table";
-        if action(ui, "modify", label(tl!("Modify…")), !table && !self.viewing, Some(label(tl!("Table styles are edited from Table Design.")))) {
+        let modify_reason = match (ty == "table", self.viewing) {
+            (true, _) => Some(label(tl!("Table styles are edited from Table Design."))),
+            (false, true) => Some(label(tl!("Editing is blocked in Viewing mode."))),
+            (false, false) => None,
+        };
+        if action(ui, "modify", label(tl!("Modify…")), modify_reason.is_none(), modify_reason) {
             self.requests.push(Request::Modify(style.clone()));
         }
         if action(ui, "new", label(tl!("New Style…")), !self.viewing, None) {
