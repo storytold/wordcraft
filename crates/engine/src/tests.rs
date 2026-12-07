@@ -13619,6 +13619,30 @@ fn table_formula_reads_and_writes_decimal_comma_in_polish() {
     assert_eq!(run(&mut s, "table.formula", json!({"formula": "=SUM(ABOVE)"}))["result"], "1253.75");
 }
 
+#[test]
+fn updating_table_formulas_does_not_drop_malformed_grouping_commas() {
+    for (lang, operand, result) in [("en-US", "1,5", "0"), ("en-US", "190,00", "0"), ("en-US", "1,234", "1234"), ("de-DE", "190,00", "190")] {
+        let mut s = column_table(lang, &["10", ""]);
+        run(&mut s, "table.formula", json!({"formula": "=SUM(ABOVE)"}));
+        assert_eq!(formula_result(&s, 1, 0).as_deref(), Some("10"));
+        let table = s.doc.body.iter().position(|block| block.as_table().is_some()).unwrap();
+        run(
+            &mut s,
+            "select.range",
+            json!({"anchor": {"story": "body", "path": [table, 0, 0, 0], "off": 0}, "focus": {"story": "body", "path": [table, 0, 0, 0], "off": 2}}),
+        );
+        run(&mut s, "text.insert", json!({"text": operand}));
+        run(&mut s, "references.updateFields", json!({}));
+        assert_eq!(formula_result(&s, 1, 0).as_deref(), Some(result), "{lang}: {operand}");
+    }
+
+    // A direct reference should report a nonnumeric cell rather than multiply the stripped digits.
+    let mut s = column_table("en-US", &["190,00", ""]);
+    let err = s.run("table.formula", &json!({"formula": "=A1*100"})).unwrap_err();
+    assert_eq!(err, crate::CmdError::Failed("A1 doesn't hold a number".into()));
+    assert_eq!(formula_result(&s, 1, 0), None);
+}
+
 /// #837: text sorts follow the language's alphabet: Polish `ł` after `l`, `ć` after `c`.
 #[test]
 fn table_and_paragraph_sort_use_polish_alphabet() {
