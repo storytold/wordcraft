@@ -8,6 +8,7 @@
 
 pub mod catalog;
 pub mod cmd;
+pub mod custom_dict;
 pub(crate) mod doc_state;
 pub mod file_access;
 pub mod hooks;
@@ -17,6 +18,7 @@ mod io_ext;
 pub mod keymap;
 pub mod lint;
 pub(crate) mod locale;
+pub mod malloc_tuning;
 pub mod math_gallery;
 pub mod packs;
 pub(crate) mod prefs;
@@ -35,7 +37,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 pub use io::Password;
-pub use keymap::KeyMap;
+pub use locale::{set_bookmark_error, set_reference_error, system_locale};
 pub use ribbon::RibbonLayout;
 pub use session::{
     CellRange, ColumnBlock, DocInfo, DocState, EditSnapshot, FindState, MathEdit, Prefs, Selection, Session, StylesPaneDock, UNDO_LIST_MAX,
@@ -86,6 +88,8 @@ pub enum CmdError {
     Params(String),
     #[error("not available: {0}")]
     Disabled(String),
+    #[error("the clipboard is empty")]
+    ClipboardEmpty,
     #[error("{0}")]
     Failed(String),
 }

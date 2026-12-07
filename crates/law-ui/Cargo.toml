@@ -12,10 +12,13 @@ workspace = true
 wordcraft-engine = { workspace = true }
 wordcraft-law = { workspace = true }
 wordcraft-ui-egui = { workspace = true }
-craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "92d392cff132eaf53e13afff77f38b5c11b73aa0" }
+# Its pickers (`craft::ui::pickers::Select`), from the same craft facade as wordcraft-ui-egui.
+craft = { workspace = true, features = ["ui"] }
 egui = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# The integration tests' runtime install (`craft::ui::testing`), control requests and scripted file service.
+craft = { workspace = true, features = ["ui-testing", "automation"] }
 wordcraft-doc = { workspace = true }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }

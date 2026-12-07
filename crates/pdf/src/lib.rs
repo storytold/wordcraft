@@ -37,70 +37,14 @@ pub fn extract_page_text(_bytes: &[u8]) -> Result<Vec<String>, String> {
     Err("PDF text extraction is not available on wasm".into())
 }
 
-/// What a build could learn about a PDF's text layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextSearchability {
-    /// The bytes carry extractable document text.
-    Searchable,
-    /// The bytes are a PDF with no extractable document text and no page-dominating picture (for
-    /// example, a font-only PDF). An image-only page is [`TextSearchability::Uncertain`], not this.
-    NotSearchable,
-    /// At least one page draws a picture that dominates it, so the page's own text (if any) cannot
-    /// verify the picture's content: coverage cannot be verified. This is **not** the same as
-    /// success.
-    Uncertain,
-    /// This build cannot inspect PDF text at all (wasm has no PDF interpreter); verification is
-    /// unavailable, which is **not** the same as success.
-    Unavailable,
-}
-
-impl TextSearchability {
-    /// `Some(true)`/`Some(false)` when the PDF was actually inspected and the answer is definite,
-    /// `None` when it could not be verified (an uncertain page, or a build with no extractor).
-    pub fn is_searchable(self) -> Option<bool> {
-        match self {
-            TextSearchability::Searchable => Some(true),
-            TextSearchability::NotSearchable => Some(false),
-            TextSearchability::Uncertain | TextSearchability::Unavailable => None,
-        }
-    }
-}
-
-/// Judge a PDF from the result of an extraction attempt: `None` is a build with no extractor.
-///
-/// Kept separate from the `cfg`-gated extraction so the "no extractor" arm is covered off wasm
-/// too, and so a bare `%PDF` signature can never be mistaken for extracted text.
-pub fn searchability_verdict(extracted_text: Option<bool>) -> TextSearchability {
-    match extracted_text {
-        Some(true) => TextSearchability::Searchable,
-        Some(false) => TextSearchability::NotSearchable,
-        None => TextSearchability::Unavailable,
-    }
-}
-
-/// Whether `bytes` is a PDF with searchable text, judged page by page.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn text_searchability(bytes: &[u8]) -> TextSearchability {
-    if bytes.len() < 8 || !bytes.starts_with(b"%PDF") {
-        return TextSearchability::NotSearchable;
-    }
-    match extract::extract_verdict(bytes) {
-        extract::Verdict::Searchable => TextSearchability::Searchable,
-        extract::Verdict::NotSearchable => TextSearchability::NotSearchable,
-        extract::Verdict::Uncertain => TextSearchability::Uncertain,
-    }
-}
-
-/// Always [`TextSearchability::Unavailable`]: the web build can't read PDFs.
-#[cfg(target_arch = "wasm32")]
-pub fn text_searchability(_bytes: &[u8]) -> TextSearchability {
-    searchability_verdict(None)
-}
+mod searchability;
+pub use searchability::{TextSearchability, searchability_verdict, text_searchability};
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 
+use craft_metafile::{Picture, PlacedItem};
 use craft_pdf::write::{self, Metadata, WriteError, Writer, backend as krilla};
 use krilla::annotation::{Annotation, LinkAnnotation, Target};
 use krilla::color::rgb;
@@ -114,7 +58,7 @@ use krilla::outline::{Outline, OutlineNode};
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Surface;
-use krilla::tagging::{Artifact, ArtifactType, ContentTag, Identifier, Node, SpanTag, Tag, TagGroup, TagKind, TagTree};
+use krilla::tagging::{Artifact, ArtifactType, ContentTag, Identifier, Node, SpanTag, TableHeaderScope, Tag, TagGroup, TagKind, TagTree};
 use krilla::text::{Font, GlyphId, KrillaGlyph};
 use wordcraft_doc::graphic::GraphicKind;
 use wordcraft_doc::para::{InlineObject, ShapeKind};
@@ -125,7 +69,6 @@ use wordcraft_layout::display::Paint;
 use wordcraft_layout::display::{Draw, ItemDisplay, Stroke as LineStyle};
 use wordcraft_layout::para::{ClKind, LineEnd};
 use wordcraft_layout::{DocLayout, LayoutCache, NumeralMode, Page, Placed, layout};
-use wordcraft_metafile::{Picture, PlacedItem};
 
 mod export;
 mod exporter;
@@ -138,11 +81,12 @@ mod tags;
 
 #[cfg(test)]
 use export::Fit;
-pub use export::{export, export_layout};
+pub use export::{export, export_and_layout, export_layout};
 #[cfg(test)]
 use exporter::Exporter;
 #[cfg(test)]
-use glyphs::{baseline, cluster_ends, left_to_right, split_clusters, visual_order};
+use glyphs::{baseline, cluster_ends, left_to_right, split_clusters, split_clusters_with_actual, visual_order};
+pub use metadata::reads_as_date;
 #[cfg(test)]
 use metadata::{civil, parse_iso};
 pub use options::{PdfError, PdfOptions, WATERMARK_MAX_CHARS};
@@ -153,6 +97,10 @@ use picture::{load_image, load_image_within};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod law_tests;
 
 #[cfg(test)]
 mod fill_alpha_tests;

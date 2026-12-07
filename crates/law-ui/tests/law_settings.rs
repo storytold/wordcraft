@@ -1,7 +1,6 @@
 //! File › Options › LawCraft: profiles list, edit, import/export, approve.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,20 +23,20 @@ fn serial() -> (std::sync::MutexGuard<'static, ()>, std::path::PathBuf) {
     wordcraft_law::set_profiles_dir(Some(dir.clone()));
     (guard, dir)
 }
-use std::rc::Rc;
-use std::sync::mpsc::{Sender, channel};
 
+use craft::automation::control::{ControlRequest, Reply};
+use craft::host::{PickKind, Picked, ScriptedFiles};
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use wordcraft_doc::Document;
 use wordcraft_engine::Session;
 use wordcraft_law::MODULE;
 use wordcraft_law_ui::{LawAddIn, LawUi};
-use wordcraft_ui_egui::control::{ControlRequest, Outcome, handle};
-use wordcraft_ui_egui::file_dialogs::{FileDialogAnswer, FileDialogRequest};
+use wordcraft_ui_egui::control::handle;
 use wordcraft_ui_egui::{Services, WordApp};
 
-type Shown = Rc<RefCell<Vec<(FileDialogRequest, Sender<FileDialogAnswer>)>>>;
+/// The file service the app asks: it holds every pick until the test answers it.
+type Shown = std::sync::Arc<ScriptedFiles>;
 
 /// The page's state, which lives in the LawCraft add-in.
 trait LawState {
@@ -71,24 +70,25 @@ fn plain_app() -> WordApp {
 }
 
 fn async_app() -> (WordApp, Shown) {
-    let shown: Shown = Rc::default();
-    let log = shown.clone();
-    let services = Services {
-        file_dialog: Some(Box::new(move |req| {
-            let (tx, rx) = channel();
-            log.borrow_mut().push((req, tx));
-            rx
-        })),
-        ..Default::default()
-    };
+    let shown: Shown = std::sync::Arc::new(ScriptedFiles::held());
+    let host =
+        craft::host::Host::builder(craft::host::AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(shown.clone()).build();
     let mut s = Session::new(Document::new());
     s.prefs.modules.insert(MODULE.into(), true);
-    (with_addin(WordApp::new(s, services)), shown)
+    (with_addin(WordApp::new(s, Services::default()).with_host(std::sync::Arc::new(host))), shown)
 }
 
 fn answer(shown: &Shown, picked: Option<&str>) {
-    let (_, tx) = shown.borrow_mut().pop().unwrap();
-    tx.send(Ok(picked.map(str::to_string).into_iter().collect())).unwrap();
+    let answer = match picked {
+        Some(path) => Picked::Paths(vec![path.into()]),
+        None => Picked::Cancelled,
+    };
+    shown.answer(answer).expect("a file dialog is open");
+}
+
+/// The kind of the last file dialog the app asked for.
+fn last_kind(shown: &Shown) -> Option<PickKind> {
+    shown.requests().last().map(|r| r.kind)
 }
 
 /// Make a profile file unwritable, so the next `law.profiles.update` fails (a forced save error).
@@ -139,14 +139,25 @@ fn click_switch(h: &egui_kittest::Harness<'static, WordApp>) {
 }
 
 fn harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
-    egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
-        |ui, app: &mut WordApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        a,
-    )
+    // A `WordApp` frame needs the craft runtime installed on the context before the first frame.
+    egui_kittest::Harness::builder()
+        .with_context_setup(|ctx| {
+            craft::ui::shell::embed::install(
+                ctx,
+                craft::ui::testing::install_spec(),
+                &wordcraft_ui_egui::ui_fonts(wordcraft_ui_egui::i18n::Lang::EN),
+            )
+            .expect("the craft runtime installs on a fresh test context");
+        })
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        )
 }
 
 #[test]
@@ -237,7 +248,7 @@ fn law_profile_import_and_export_through_file_dialogs() {
     h.run_steps(4);
     h.get_by_label("Export…").click();
     h.run_steps(2);
-    assert!(matches!(shown.borrow().last().map(|(r, _)| r.clone()), Some(FileDialogRequest::Save { .. })));
+    assert_eq!(last_kind(&shown), Some(PickKind::Save));
     answer(&shown, Some(&path.to_string_lossy()));
     h.run_steps(4);
     assert!(path.is_file());
@@ -1202,7 +1213,7 @@ fn import_is_cancelled_when_pending_drafts_fail_to_commit() {
 
     h.get_by_label("Import…").click();
     h.run_steps(2);
-    assert!(shown.borrow().is_empty(), "import is cancelled before the file dialog when flush fails");
+    assert!(shown.requests().is_empty(), "import is cancelled before the file dialog when flush fails");
 
     let still = h.state_mut().run("law.profiles.get", json!({"id": id})).unwrap();
     assert_eq!(still["docs"]["brief"]["sections"][0]["name"], json!("Cover"), "the unsaved draft was not written");
@@ -1252,7 +1263,7 @@ fn import_completion_commits_all_drafts_and_cancels_on_another_profiles_failure(
     // Open the import dialog while there are no drafts.
     h.get_by_label("Import…").click();
     h.run_steps(2);
-    assert!(matches!(shown.borrow().last().map(|(r, _)| r.clone()), Some(FileDialogRequest::Open { .. })));
+    assert_eq!(last_kind(&shown), Some(PickKind::Open));
 
     // A pending edit appears after the dialog opened and its profile cannot be saved. Finishing the
     // pick must commit every page draft first and cancel when one fails, not import over the top.
@@ -1310,7 +1321,7 @@ fn approve_profile_in_ui_and_block_automation() {
 
     let ctx = egui::Context::default();
     let (req, _rx) = ControlRequest::new("engine.execute", json!({"command": "law.profiles.approve", "params": {"id": id}}));
-    let Outcome::Done(v) = handle(h.state_mut(), &ctx, &req) else { panic!("screenshot") };
+    let Reply::Done(v) = handle(h.state_mut(), &ctx, &req) else { panic!("screenshot") };
     assert_eq!(v["ok"], false);
     assert!(v["error"].as_str().unwrap_or("").contains("outside automation"));
 }

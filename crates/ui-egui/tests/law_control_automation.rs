@@ -2,11 +2,12 @@
 //! verification cannot be granted or approved through it.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use craft::automation::control::{ControlRequest, Reply};
 use serde_json::json;
 use wordcraft_doc::Document;
 use wordcraft_engine::Session;
 use wordcraft_law::{MODULE, install};
-use wordcraft_ui_egui::control::{ControlRequest, Outcome, handle};
+use wordcraft_ui_egui::control::handle;
 use wordcraft_ui_egui::{Services, WordApp};
 
 fn law_app() -> WordApp {
@@ -18,7 +19,7 @@ fn law_app() -> WordApp {
 
 fn execute(app: &mut WordApp, ctx: &egui::Context, command: &str, params: serde_json::Value) -> serde_json::Value {
     let (req, _rx) = ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
-    let Outcome::Done(v) = handle(app, ctx, &req) else { panic!("screenshot") };
+    let Reply::Done(v) = handle(app, ctx, &req) else { panic!("screenshot") };
     v
 }
 

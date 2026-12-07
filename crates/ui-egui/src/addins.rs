@@ -123,10 +123,15 @@ impl WordApp {
     /// Ask for a file for the add-in `id`; its [`AddIn::file_picked`] gets the answer with `tag`.
     pub fn addin_ask_file(&mut self, id: &str, req: FileDialogRequest, tag: &str) {
         if let crate::file_dialogs::Asked::Done(Err(e)) =
-            self.ask_file(req, crate::file_dialogs::AfterPick::AddIn { id: id.to_string(), tag: tag.to_string() })
+            self.ask_file(req.pick_request(), crate::file_dialogs::AfterPick::AddIn { id: id.to_string(), tag: tag.to_string() })
         {
             self.status(e);
         }
+    }
+
+    /// Give the page the keyboard focus once this pass is over (an add-in window that closed).
+    pub fn focus_page_after_pass(&mut self) {
+        self.canvas.focus_page_after_pass();
     }
 
     /// The add-in whose options page is showing, if any.
@@ -202,6 +207,70 @@ impl WordApp {
             .filter(|a| a.has_options_page() && self.session.module_enabled(a.id()))
             .map(|a| (pane_id(a.id()), a.name().to_string()))
             .collect()
+    }
+}
+
+/// True when the command replaces the open document ([`wordcraft_engine::CommandSpec::replaces_document`]):
+/// an add-in's own New, Open or Close.
+pub(crate) fn replaces_document(app: &WordApp, id: &str) -> bool {
+    app.session.registry.get(id).is_some_and(|c| c.replaces_document)
+}
+
+/// Before a user `run`: an add-in input dialog. Returns `Some` when the command was handled.
+pub(crate) fn before_user_run(app: &mut WordApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    let what = app.addin_input_dialog(id, params)?;
+    Some(Ok(json!({"pending": what})))
+}
+
+/// Script/agent `execute`: turning an add-in on or off (`file.options {"modules": …}`) applies it
+/// here, for scripts and the interface alike; one being turned off first saves what its options
+/// page has pending.
+pub(crate) fn execute(app: &mut WordApp, id: &str, params: Value) -> Result<Value, String> {
+    if id == "file.options" && params.get("modules").is_some() {
+        app.guard_addin_off(id, &params)?;
+        let r = app.execute_inner(id, params);
+        if r.is_ok() {
+            app.sync_addins();
+        }
+        return r;
+    }
+    app.execute_inner(id, params)
+}
+
+/// An add-in's own window request (`{"addin": id, "open": what}`). Returns true when handled.
+pub(crate) fn handle_ui_request(app: &mut WordApp, req: &Value) -> bool {
+    let Some(id) = req.get("addin").and_then(Value::as_str) else { return false };
+    let what = req.get("open").and_then(Value::as_str).unwrap_or("");
+    app.with_addin(id, |a, _| a.open(what));
+    true
+}
+
+/// Change the options pane, letting an add-in's page save first when leaving it.
+pub(crate) fn maybe_set_options_pane(app: &mut WordApp, pane: &str) {
+    if pane == app.ui.options_pane || app.leave_addin_page() {
+        app.ui.options_pane = pane.into();
+    }
+}
+
+/// Leave File for another ribbon tab, letting an add-in's options page save first.
+pub(crate) fn leave_file_for_tab(app: &mut WordApp, tab: String) {
+    if !app.ui.backstage || app.leave_addin_page() {
+        app.ui.tab = tab;
+        app.ui.backstage = false;
+    }
+}
+
+/// Apply a `ui.backstage` change, letting an add-in's options page save first when leaving it.
+pub(crate) fn set_backstage(app: &mut WordApp, want: bool, page: Option<String>, pane: Option<String>) {
+    let leaving = !want || page.as_deref().is_some_and(|p| p != app.ui.backstage_page) || pane.as_deref().is_some_and(|p| p != app.ui.options_pane);
+    if !leaving || app.leave_addin_page() {
+        app.ui.backstage = want;
+        if let Some(pg) = page {
+            app.ui.backstage_page = pg;
+        }
+        if let Some(pane) = pane {
+            app.ui.options_pane = pane;
+        }
     }
 }
 
@@ -384,10 +453,17 @@ mod tests {
         assert!(!a.ui.backstage);
     }
 
+    /// An app whose file service answers the next `n` picks at once with `/tmp/x.json`.
+    fn app_answering(n: usize) -> WordApp {
+        use craft::host::{Picked, ScriptedFiles};
+        let files = std::sync::Arc::new(ScriptedFiles::answering((0..n).map(|_| Picked::Paths(vec!["/tmp/x.json".into()]))));
+        let host = craft::host::Host::builder(craft::host::AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(files).build();
+        WordApp::new(Session::new(Document::new()), Services::default()).with_host(std::sync::Arc::new(host))
+    }
+
     #[test]
     fn a_file_it_asks_for_comes_back_to_it() {
-        let mut a =
-            WordApp::new(Session::new(Document::new()), Services { pick_open: Some(Box::new(|_| Some("/tmp/x.json".into()))), ..Default::default() });
+        let mut a = app_answering(2);
         a.add_addin(Box::new(Probe::default()));
         a.addin_ask_file("probe", FileDialogRequest::Open { purpose: "json".into() }, "import");
         assert_eq!(probe(&mut a).picked, Some(("import".to_string(), Some("/tmp/x.json".to_string()))));
@@ -397,8 +473,7 @@ mod tests {
     /// page's Import button): the file still reaches it.
     #[test]
     fn a_file_it_asks_for_from_its_own_page_comes_back_to_it() {
-        let mut a =
-            WordApp::new(Session::new(Document::new()), Services { pick_open: Some(Box::new(|_| Some("/tmp/x.json".into()))), ..Default::default() });
+        let mut a = app_answering(2);
         a.add_addin(Box::new(Probe::default()));
         a.with_addin("probe", |_, app| app.addin_ask_file("probe", FileDialogRequest::Open { purpose: "json".into() }, "import"));
         assert_eq!(probe(&mut a).picked, Some(("import".to_string(), Some("/tmp/x.json".to_string()))));
@@ -407,14 +482,13 @@ mod tests {
     /// A file it can't use says why on the status line, picked at once or handed over later.
     #[test]
     fn a_file_it_cant_use_says_why() {
-        let mut a =
-            WordApp::new(Session::new(Document::new()), Services { pick_open: Some(Box::new(|_| Some("/tmp/x.json".into()))), ..Default::default() });
+        let mut a = app_answering(2);
         a.add_addin(Box::new(Probe::default()));
         let req = || FileDialogRequest::Open { purpose: "json".into() };
         a.addin_ask_file("probe", req(), "bad");
-        assert_eq!(a.status_msg.take().map(|(m, _)| m).as_deref(), Some("that file isn't a profile"));
+        assert_eq!(a.status.take().map(|m| m.text).as_deref(), Some("that file isn't a profile"));
         a.with_addin("probe", |_, app| app.addin_ask_file("probe", req(), "bad"));
-        assert_eq!(a.status_msg.take().map(|(m, _)| m).as_deref(), Some("that file isn't a profile"));
+        assert_eq!(a.status.take().map(|m| m.text).as_deref(), Some("that file isn't a profile"));
     }
 
     /// Picking another ribbon tab from its options page lets it save first, as closing File does.
@@ -468,13 +542,14 @@ mod tests {
     fn saved_keys_and_toolbar_entries_for_its_commands_are_kept() {
         let mut a = WordApp::new(Session::new(Document::new()), Services::default());
         a.add_addin(Box::new(Cmds));
-        let mut ui = crate::UiState::default();
+        let mut ui = crate::prefs::Prefs::default();
         ui.editing.modules.insert("cmds".into(), true);
-        ui.keyboard = wordcraft_engine::KeyMap::from_value(&json!({"assigned": {"Ctrl+Alt+G": "cmds.go"}}));
+        let mut keys = craft::keymap::Overrides::default();
+        keys.insert("cmds.go", vec!["Ctrl+Alt+G".into()]);
+        ui.keyboard = crate::prefs::Shortcuts(keys);
         ui.ribbon.qat = Some(vec!["cmds.go".into()]);
         a.apply_prefs(ui);
-        let reg = a.session.registry.clone();
-        assert_eq!(a.session.keymap.resolve(&reg, "Ctrl+Alt+G").map(|c| c.id), Some("cmds.go"));
+        assert_eq!(a.session.keymap().get("cmds.go"), Some(&["Ctrl+Alt+G".to_string()][..]));
         assert!(a.session.ribbon.qat().contains(&"cmds.go"));
     }
 
@@ -482,14 +557,7 @@ mod tests {
     fn the_add_ins_page_lists_each_add_in_with_its_switch() {
         let mut a = app();
         a.run("file.options", json!({"pane": "addins"})).unwrap();
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
-            |ui, app: &mut WordApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            a,
-        );
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
         h.run_steps(4);
         use egui_kittest::kittest::Queryable;
         h.get_by_label("Probe").click();
@@ -506,20 +574,13 @@ mod tests {
         a.session.ui_requests.push(json!({"addin": "nobody", "open": "find"}));
         a.run("select.all", json!({})).unwrap();
         assert_eq!(probe(&mut a).opened, ["thing"]);
-        assert!(a.dialog.is_none(), "an add-in's request never opens one of the app's own dialogs");
+        assert!(a.dialog_host.is_empty(), "an add-in's request never opens one of the app's own dialogs");
         assert!(a.session.ui_requests.is_empty());
     }
 
     #[test]
     fn it_draws_its_windows_each_frame_only_while_it_is_on() {
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1024.0, 700.0)).build_ui_state(
-            |ui, app: &mut WordApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app(),
-        );
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1024.0, 700.0)).build_eframe(|_| app());
         h.run_steps(4);
         assert_eq!(h.state_mut().addin_mut::<Probe>("probe").unwrap().frames, 0, "off: never asked");
         h.state_mut().run("file.options", json!({"modules": {"probe": true}})).unwrap();

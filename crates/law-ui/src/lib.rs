@@ -121,3 +121,11 @@ impl AddIn for LawAddIn {
         self
     }
 }
+
+/// A picker's visible caption, drawn as text only: the picker beside it carries the same words as
+/// its accessible name, so the accessibility tree names the control once rather than twice.
+pub(crate) fn caption(ui: &mut Ui, text: &str) {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color());
+    let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    ui.painter().galley(rect.min, galley, ui.visuals().text_color());
+}

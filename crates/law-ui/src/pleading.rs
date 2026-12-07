@@ -237,7 +237,7 @@ pub(crate) fn show(app: &mut Ctx<'_>, ctx: &egui::Context) {
             // File › New went through: the blank document is in place.
             form.pending = None;
             keep = !create(app, &mut form);
-        } else if app.dialog.is_none() && !app.file_dialog_open() {
+        } else if app.dialog_host.is_empty() && !app.file_dialog_open() {
             // The Save Changes prompt (or its Save As) was cancelled: nothing is created and the
             // window stays.
             form.pending = None;
@@ -398,7 +398,7 @@ fn place_caret(app: &mut Ctx<'_>) {
     if app.run("select.text", json!({"text": "["})).is_ok() {
         app.session.sel = wordcraft_engine::Selection::caret(app.session.sel.anchor.clone());
     }
-    app.canvas.want_focus = true;
+    app.focus_page_after_pass();
 }
 
 /// File › Options › LawCraft: the firm details New Pleading signs with.

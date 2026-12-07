@@ -11,7 +11,6 @@ use wordcraft_engine::Session;
 use wordcraft_law::MODULE;
 use wordcraft_law_ui::LawAddIn;
 use wordcraft_law_ui::pleading::{PleadingForm, firm_from};
-use wordcraft_ui_egui::dialogs::Dialog;
 use wordcraft_ui_egui::{Services, WordApp};
 
 /// The firm details file sits beside the process-wide profile store; one test at a time.
@@ -164,7 +163,7 @@ fn unsaved_work_stays_open_beside_the_new_pleading() {
     h.get_by_label("Create").click();
     h.run_steps(4);
     let a = h.state_mut();
-    assert!(!matches!(a.dialog, Some(Dialog::SaveChanges { .. })), "nothing to save first");
+    assert!(a.dialog_host.is_empty(), "nothing to save first");
     assert!(!is_open(a));
     assert_ne!(a.session.document_id(), before, "a new document");
     assert!(body(a).contains("STATE OF MISSOURI"));

@@ -135,10 +135,16 @@ impl Contour {
 
 /// The outline (unit coordinates across its frame, unrotated) that Tight and Through wrapping
 /// follow around `o`: its wrap polygon, a shape's geometry, or a picture's opaque pixels.
-/// `None`: its rectangle (or it isn't wrapped that way). `picture` works out a picture's
-/// outline from its media key and crop.
-pub fn wrap_outline(o: &InlineObject, picture: impl FnOnce(&str, [f32; 4]) -> Option<Arc<Vec<(f32, f32)>>>) -> Option<Arc<Vec<(f32, f32)>>> {
-    let (w, h, float) = o.frame()?;
+/// `None`: its rectangle (or it isn't wrapped that way). `size` is the frame it is drawn in (a
+/// share of the page or a margin sizes it, #6770), which a shape's geometry is worked out at, as
+/// it is drawn. `picture` works out a picture's outline from its media key and crop.
+pub fn wrap_outline(
+    o: &InlineObject,
+    size: (f32, f32),
+    picture: impl FnOnce(&str, [f32; 4]) -> Option<Arc<Vec<(f32, f32)>>>,
+) -> Option<Arc<Vec<(f32, f32)>>> {
+    let (_, _, float) = o.frame()?;
+    let (w, h) = size;
     if !matches!(float.wrap, Wrap::Tight | Wrap::Through) {
         return None;
     }
@@ -307,7 +313,7 @@ fn decode_alpha(bytes: &[u8], decoded: &mut u64) -> Result<Option<Alpha>, OverBu
 fn alpha_in_crop(img: &Alpha, crop: [f32; 4]) -> Option<Vec<(f32, f32)>> {
     let (iw, ih) = (img.w, img.h);
     // The part the renderers draw (#1899): a sliver keeps its partly covered pixels.
-    let [cl, ct, vw, vh] = wordcraft_metafile::crop_window(crop);
+    let [cl, ct, vw, vh] = crate::crop_window(crop);
     let (fw, fh) = (f64::from(iw), f64::from(ih));
     let x0 = ((fw * cl) as u32).min(iw);
     let y0 = ((fh * ct) as u32).min(ih);
@@ -377,11 +383,7 @@ mod tests {
     #[test]
     fn pictures_wrap_around_their_opaque_pixels() {
         crate::test_fonts();
-        let png = |img: image::DynamicImage| {
-            let mut buf = Vec::new();
-            img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).unwrap();
-            buf
-        };
+        let png = |img: image::DynamicImage| wordcraft_geom::picture::encode_format(&img, image::ImageFormat::Png).unwrap();
         // An opaque disc in the middle of a transparent 64 × 64 picture.
         let disc = image::RgbaImage::from_fn(64, 64, |x, y| {
             let (dx, dy) = (x as f32 + 0.5 - 32.0, y as f32 + 0.5 - 32.0);

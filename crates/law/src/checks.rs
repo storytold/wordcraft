@@ -512,7 +512,7 @@ fn no_hyperlinks(doc: &Document, id: &str, out: &mut Vec<Finding>) {
 
 /// Export the document to PDF and flag it when its text can't be searched.
 fn text_searchable_pdf(doc: &Document, id: &str, export_opts: Option<&io::ExportOptions>, out: &mut Vec<Finding>) {
-    let opts = export_opts.copied().unwrap_or_default();
+    let opts = export_opts.cloned().unwrap_or_default();
     match io::save_bytes_opts("export.pdf", doc, &opts) {
         Ok(bytes) => {
             if let Some(finding) = searchability_finding(&bytes, id) {
