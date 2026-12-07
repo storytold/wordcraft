@@ -40,7 +40,7 @@ fn part_bytes(part: &Part) -> &[u8] {
 
 // Read metadata through the start of the body, stopping at the first body content.
 fn html_base_href(html: &str) -> Option<String> {
-    let options = Options { drop: &["script", "style", "title", "noscript"], raw_text: &["textarea", "xmp"], ..Options::default() };
+    let options = Options { drop: &["script", "style", "title", "noscript"], raw_text: &["textarea", "xmp", "iframe"], ..Options::default() };
     let mut templates = 0;
     for token in Lexer::with(html.trim_start_matches('\u{feff}'), options) {
         match token {
@@ -61,7 +61,13 @@ fn html_base_href(html: &str) -> Option<String> {
     None
 }
 
-fn html_base_location(html: &str, mime_location: &str) -> Option<String> {
+// Backslashes in the authority or path are separators for special URL schemes.
+fn slash_separated_location(location: &str) -> Option<String> {
+    let (path, suffix) = location.split_at(location.find(['?', '#']).unwrap_or(location.len()));
+    path.contains('\\').then(|| path.replace('\\', "/") + suffix)
+}
+
+fn html_base_location(html: &str, mime_location: &str) -> Option<(String, Option<String>)> {
     let href = html_base_href(html)?;
     // HTML URL preprocessing removes internal ASCII tabs and line endings.
     let href = href.trim().replace(['\t', '\n', '\r'], "");
@@ -80,8 +86,19 @@ fn html_base_location(html: &str, mime_location: &str) -> Option<String> {
     if matches!(parsed.scheme(), "javascript" | "data") {
         return None;
     }
-    // Resolve for MIME lookup without using the parser's canonical spelling as the archive key.
-    Some(craft_mime::resolve_location(mime_location, &href))
+    // Keep the archive's original spelling first. Try slash separators only for special schemes
+    // supplied by the archive, without serializing a canonical URL or changing query bytes.
+    let location = craft_mime::resolve_location(mime_location, &href);
+    let scheme = location.split_once(':').map_or("", |(scheme, _)| scheme);
+    let alternate = if ["ftp", "file", "http", "https", "ws", "wss"].iter().any(|special| scheme.eq_ignore_ascii_case(special)) {
+        let mime_slashes = slash_separated_location(mime_location);
+        let href_slashes = slash_separated_location(&href);
+        (mime_slashes.is_some() || href_slashes.is_some())
+            .then(|| craft_mime::resolve_location(mime_slashes.as_deref().unwrap_or(mime_location), href_slashes.as_deref().unwrap_or(&href)))
+    } else {
+        None
+    };
+    Some((location, alternate))
 }
 
 /// [`import`] onto `page`.
@@ -98,11 +115,12 @@ pub fn import_on(bytes: &[u8], page: &SectionProps) -> Result<Document, String> 
     let html = crate::html::decode_as(part_bytes(root), root.content_type.get("charset"));
     let mime_location = root.content_location().unwrap_or("");
     let html_base = html_base_location(&html, mime_location);
-    let base = html_base.as_deref().unwrap_or(mime_location);
+    let (base, alternate) = html_base.as_ref().map_or((mime_location, None), |(base, alternate)| (base.as_str(), alternate.as_deref()));
     let resources = craft_mime::Resources::of(&msg.root);
     let left = std::cell::Cell::new(PICTURE_BUDGET);
     let loader = |src: &str| -> Option<Arc<Vec<u8>>> {
-        let part = resources.find(src.trim(), base)?;
+        let src = src.trim();
+        let part = resources.find(src, base).or_else(|| alternate.and_then(|base| resources.find(src, base)))?;
         let data = part_bytes(part);
         left.set(left.get().checked_sub(data.len())?);
         Some(Arc::new(data.to_vec()))

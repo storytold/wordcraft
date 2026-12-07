@@ -16521,6 +16521,9 @@ fn mhtml_uses_the_html_base_to_select_an_embedded_picture() {
     let cases = [
         ("absolute base", r#"<base href="https://example.invalid/assets/">"#, "bands.png", Some(&asset)),
         ("relative base", r#"<base href="../assets/">"#, "bands.png", Some(&asset)),
+        ("HTTPS base with backslashes", r#"<base href="https://example.invalid\assets\">"#, "bands.png", Some(&asset)),
+        ("HTTPS base with a backslash authority delimiter", r#"<base href="https:\\example.invalid\assets\">"#, "bands.png", Some(&asset)),
+        ("HTTPS relative base keeps an existing MIME match", r#"<base href="..\assets\">"#, "bands.png", Some(&decoy)),
         (
             "inert and later bases",
             r#"<!-- <base href="./"> --><script>"<base href='./'>"</script><template><base href="./"></template>
@@ -16543,6 +16546,13 @@ fn mhtml_uses_the_html_base_to_select_an_embedded_picture() {
         (
             "textarea in template",
             r#"<template><textarea></template><base href="../assets/"></textarea></template><base href="./">"#,
+            "",
+            "bands.png",
+            Some(&decoy),
+        ),
+        (
+            "iframe in template",
+            r#"<template><iframe></template><base href="../assets/"></iframe></template><base href="./">"#,
             "",
             "bands.png",
             Some(&decoy),
