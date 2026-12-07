@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ownership::{OwnerContext, PartGraph, owner_scopes};
 use crate::package::{
@@ -237,6 +238,9 @@ struct SealedEntry {
     /// that failed strict decoding). Cross-part checks that would conclude *absence* from this
     /// part's content must skip instead: absence is not established from unavailable content.
     content_unavailable: bool,
+    /// When set (test hook / future PR 1B seal withholding), querying this media slot's payload
+    /// through [`CheckCtx::media_alternate_raster`] withholds with an explanation.
+    media_slot_withheld: bool,
 }
 
 /// Sealed package state constructed by consuming a [`RawZip`] by value.
@@ -274,6 +278,9 @@ pub struct SealedPackage {
     /// The raw central directory held more records than the entry budget (or was unavailable),
     /// so duplicate entry checking stopped early and later archive records were not checked.
     directory_truncated: bool,
+    /// Count of seal queries for media alternate-raster payload extraction (audited in unit tests
+    /// to verify non-consumption shortcuts never query the seal).
+    media_seal_queries: AtomicUsize,
 }
 
 impl SealedPackage {
@@ -393,6 +400,7 @@ impl SealedPackage {
             identity_incomplete: unknown_unreadable,
             identity_incomplete_note,
             directory_truncated,
+            media_seal_queries: AtomicUsize::new(0),
         })
     }
 
@@ -1142,24 +1150,45 @@ pub(crate) enum MediaAlternate<'pkg> {
 /// Authority-filtered magic-mismatched media candidate handed exclusively to `check_media`.
 /// Constructed only inside `package::authority` for `word/media/*` entries and `image`
 /// relationship targets whose expected format is a checked media kind and whose leading bytes
-/// fail that kind's magic signature. Carries `name_lower` so consumers do not re-lowercase.
-pub(crate) struct MediaMismatch<'pkg> {
+/// fail that kind's magic signature. Carries `name_lower` so consumers do not re-lowercase, and
+/// intentionally holds NO payload bytes: alternate-raster extraction requires clearing the
+/// non-consumption shortcut first via [`Self::into_consumed`] and querying
+/// [`CheckCtx::media_alternate_raster`].
+pub(crate) struct MediaMismatch<'pkg, 'scope> {
+    part: PartRef<'scope>,
     pub(crate) name: &'pkg str,
     pub(crate) name_lower: String,
     pub(crate) kind: &'static str,
-    bytes: &'pkg [u8],
+}
+
+/// Consumption witness proving the caller evaluated the non-consumption shortcut and established
+/// that this magic-mismatched media candidate may be consumed by Word before requesting payload
+/// bytes from [`CheckCtx::media_alternate_raster`].
+pub(crate) struct ConsumedMedia<'pkg, 'scope> {
+    mismatch: MediaMismatch<'pkg, 'scope>,
+}
+
+impl<'pkg, 'scope> MediaMismatch<'pkg, 'scope> {
+    /// Gate alternate-raster payload extraction on the non-consumption shortcut.
+    /// Returns `None` when `non_consumption_shortcut` is `true` so unconsumed media parts never
+    /// query the seal; otherwise mints a [`ConsumedMedia`] witness authorizing
+    /// [`CheckCtx::media_alternate_raster`].
+    pub(crate) fn into_consumed(self, non_consumption_shortcut: bool) -> Option<ConsumedMedia<'pkg, 'scope>> {
+        (!non_consumption_shortcut).then_some(ConsumedMedia { mismatch: self })
+    }
 }
 
 /// Lazy streaming iterator over authority-filtered magic-mismatched media candidates without
-/// materializing a `Vec`.
-pub(crate) struct MediaMismatchIter<'pkg> {
+/// materializing a `Vec` or exposing raw payload bytes.
+pub(crate) struct MediaMismatchIter<'pkg, 'scope> {
     pkg: &'pkg SealedPackage,
     image_targets: HashSet<String>,
     next: usize,
+    _brand: InvariantBrand<'scope>,
 }
 
-impl<'pkg> Iterator for MediaMismatchIter<'pkg> {
-    type Item = MediaMismatch<'pkg>;
+impl<'pkg, 'scope> Iterator for MediaMismatchIter<'pkg, 'scope> {
+    type Item = MediaMismatch<'pkg, 'scope>;
 
     fn next(&mut self) -> Option<Self::Item> {
         observation_contract! {
@@ -1167,11 +1196,12 @@ impl<'pkg> Iterator for MediaMismatchIter<'pkg> {
             collections: "field.bytes*1,field.content_types*1,field.entries*1,field.image_targets*1";
             scope: "streaming authority-filtered media mismatch extraction restricted to word/media/* and image relationship targets";
             loss: "archive entry cap, relationship discovery, or decompression budget";
-            fallback: "yields only retained checked-kind media parts whose leading bytes fail expected magic";
+            fallback: "yields only retained checked-kind media parts whose leading bytes fail expected magic, without exposing payload bytes";
             package_loss: "independent";
         }
 
         while let Some(e) = self.pkg.entries.get(self.next) {
+            let idx = self.next;
             self.next += 1;
             if e.is_dir {
                 continue;
@@ -1180,35 +1210,14 @@ impl<'pkg> Iterator for MediaMismatchIter<'pkg> {
             if !name_lower.starts_with("word/media/") && !self.image_targets.contains(&name_lower) {
                 continue;
             }
-            let Some(bytes) = e.bytes.as_deref() else { continue };
             let Some(kind) = media_kind(&e.name, self.pkg.content_types.of(&e.name)) else { continue };
+            let Some(bytes) = e.bytes.as_deref() else { continue };
             if magic_matches(kind, bytes) {
                 continue;
             }
-            return Some(MediaMismatch { name: &e.name, name_lower, kind, bytes });
+            return Some(MediaMismatch { part: PartRef::new(idx, self._brand), name: &e.name, name_lower, kind });
         }
         None
-    }
-}
-
-impl<'pkg> MediaMismatch<'pkg> {
-    /// Classify the candidate's alternate raster encoding inside `package::authority`, exposing
-    /// bytes only when `craft_image_codecs::detect` recognizes a readable raster format.
-    pub(crate) fn alternate_raster(&self) -> MediaAlternate<'pkg> {
-        observation_contract! {
-            rules: "-";
-            collections: "field.bytes*2";
-            scope: "authority-internal alternate raster codec detection for verified magic-mismatched media";
-            loss: "none; raw bytes are exposed only for recognized readable raster formats";
-            fallback: "unrecognized payloads and unreadable formats never expose raw bytes";
-            package_loss: "independent";
-        }
-
-        match craft_image_codecs::detect(self.bytes) {
-            None => MediaAlternate::Unrecognized,
-            Some(format) if !format.caps().read => MediaAlternate::UnsupportedFormat(format),
-            Some(format) => MediaAlternate::ReadableRaster(format, self.bytes),
-        }
     }
 }
 
@@ -1493,8 +1502,10 @@ impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
 
     /// Stream authority-filtered magic-mismatched media candidates for `word/media/*` entries and
     /// `image` relationship targets whose expected format is a checked media kind and whose leading
-    /// bytes fail magic matching.
-    pub(crate) fn media_mismatches(&self, _scope: TransitionalScope<'scope>) -> MediaMismatchIter<'pkg> {
+    /// bytes fail magic matching. Payload extraction is deferred until the caller clears the
+    /// non-consumption shortcut and passes a [`ConsumedMedia`] witness to
+    /// [`Self::media_alternate_raster`].
+    pub(crate) fn media_mismatches(&self, _scope: TransitionalScope<'scope>) -> MediaMismatchIter<'pkg, 'scope> {
         observation_contract! {
             rules: "-";
             collections: "field.rels*2,type.HashSet*2";
@@ -1514,7 +1525,34 @@ impl<'scope, 'pkg> CheckCtx<'scope, 'pkg> {
                 }
             }
         }
-        MediaMismatchIter { pkg: self.pkg, image_targets, next: 0 }
+        MediaMismatchIter { pkg: self.pkg, image_targets, next: 0, _brand: self._brand }
+    }
+
+    /// Classify a consumed magic-mismatched media part's alternate raster encoding inside
+    /// `package::authority`, gated on a [`ConsumedMedia`] witness so unconsumed media parts behind
+    /// a non-consumption shortcut never query the seal. Exposes part bytes only when
+    /// `craft_image_codecs::detect` recognizes a readable raster format; intra-part codec framing
+    /// belongs to the media consumer.
+    pub(crate) fn media_alternate_raster(
+        &mut self,
+        _scope: TransitionalScope<'scope>,
+        consumed: ConsumedMedia<'pkg, 'scope>,
+    ) -> Result<MediaAlternate<'pkg>, Withheld<'scope>> {
+        self.pkg.media_seal_queries.fetch_add(1, Ordering::Relaxed);
+        let Some(entry) = self.pkg.slot(consumed.mismatch.part) else {
+            return Ok(MediaAlternate::Unrecognized);
+        };
+        if entry.media_slot_withheld {
+            return Err(self.withhold(CoverageReason::UnresolvedPart(entry.name.clone(), "media slot withheld by seal")));
+        }
+        let Some(bytes) = self.pkg.part_bytes(consumed.mismatch.part) else {
+            return Ok(MediaAlternate::Unrecognized);
+        };
+        Ok(match craft_image_codecs::detect(bytes) {
+            None => MediaAlternate::Unrecognized,
+            Some(format) if !format.caps().read => MediaAlternate::UnsupportedFormat(format),
+            Some(format) => MediaAlternate::ReadableRaster(format, bytes),
+        })
     }
 
     /// Content-types manifest view gated by [`TransitionalScope`].
@@ -2174,7 +2212,7 @@ fn glossary_part(entries: &[SealedEntry], ct: &ContentTypes, rels: &[RelsPart], 
 
 /// A directory entry, or one whose bytes were skipped.
 fn blank_entry(name: String, is_dir: bool) -> SealedEntry {
-    SealedEntry { name, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir }
+    SealedEntry { name, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir, media_slot_withheld: false }
 }
 
 /// A file entry whose bytes are held: text parts are decoded once, strictly.
@@ -2197,7 +2235,7 @@ fn text_entry(name: String, bytes: Vec<u8>) -> SealedEntry {
         (None, None)
     };
     let content_unavailable = decode_error.is_some();
-    SealedEntry { name, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable }
+    SealedEntry { name, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable, media_slot_withheld: false }
 }
 
 /// Decode a part identified as XML by its effective content type, whichever its file name (H5).
@@ -3168,6 +3206,18 @@ mod test_support {
             content_unavailable(self, name)
         }
 
+        pub(crate) fn test_poison_media_slot(&mut self, name_ci: &str) {
+            for e in &mut self.entries {
+                if !e.is_dir && e.name.eq_ignore_ascii_case(name_ci) {
+                    e.media_slot_withheld = true;
+                }
+            }
+        }
+
+        pub(crate) fn test_media_seal_queries(&self) -> usize {
+            self.media_seal_queries.load(Ordering::Relaxed)
+        }
+
         pub(crate) fn test_part_decode_error_by_name(&self, name: &str) -> Option<&crate::scan::DecodeError> {
             match self.part_ref_by_name_legacy(name, InvariantBrand::new()) {
                 Resolution::One(part) => self.part_decode_error(part),
@@ -3402,8 +3452,21 @@ mod tests {
             let names: Vec<_> = mismatches.iter().map(|m| m.name).collect();
             assert_eq!(names, vec!["word/media/xml_in_png.png", "word/media/jpeg_in_png.png"]);
             assert_eq!(mismatches[0].name_lower, "word/media/xml_in_png.png");
-            assert!(matches!(mismatches[0].alternate_raster(), MediaAlternate::Unrecognized));
-            assert!(matches!(mismatches[1].alternate_raster(), MediaAlternate::ReadableRaster(craft_image_codecs::Format::Jpeg, _)));
+            let mut iter = mismatches.into_iter();
+            let first = iter.next().unwrap();
+            let second = iter.next().unwrap();
+            assert!(first.into_consumed(true).is_none(), "non-consumption shortcut must not mint ConsumedMedia");
+            assert_eq!(pkg.test_media_seal_queries(), 0);
+            let consumed_second = second.into_consumed(false).expect("consumed candidate must mint witness");
+            assert!(matches!(
+                ctx.media_alternate_raster(scope, consumed_second),
+                Ok(MediaAlternate::ReadableRaster(craft_image_codecs::Format::Jpeg, _))
+            ));
+            assert_eq!(pkg.test_media_seal_queries(), 1);
+            // Also verify unrecognized payload via ConsumedMedia returns Unrecognized with zero bytes exposed.
+            let first_again = ctx.media_mismatches(scope).next().unwrap();
+            let consumed_first = first_again.into_consumed(false).unwrap();
+            assert!(matches!(ctx.media_alternate_raster(scope, consumed_first), Ok(MediaAlternate::Unrecognized)));
         });
     }
 }

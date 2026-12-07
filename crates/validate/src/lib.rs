@@ -4404,8 +4404,9 @@ fn check_media<'scope>(ctx: &mut CheckCtx<'scope, '_>, scope: TransitionalScope<
             .get_or_insert_with(|| possible_drawing_targets(ctx, xml))
             .as_ref()
             .is_some_and(|targets| targets.missing(&candidate.name_lower));
-        let warn = unused
-            || match candidate.alternate_raster() {
+        let warn = match candidate.into_consumed(unused) {
+            None => true,
+            Some(consumed) => match ctx.media_alternate_raster(scope, consumed)? {
                 MediaAlternate::UnsupportedFormat(format) => {
                     ctx.note(format!("MEDIA-MAGIC: {} encoding in {name} was not assessed because its decoder is unavailable", format.name()));
                     false
@@ -4459,7 +4460,8 @@ fn check_media<'scope>(ctx: &mut CheckCtx<'scope, '_>, scope: TransitionalScope<
                     }
                 }
                 MediaAlternate::Unrecognized => false,
-            };
+            },
+        };
         if warn {
             // Save one extra Warning to exercise the existing overflow path. Emit Errors first
             // so a mismatch that loses a picture cannot be hidden by earlier Warnings.
@@ -4962,6 +4964,51 @@ mod budget_tests {
             assert!(findings.next().is_none());
             assert_eq!(report.verdict, if severity == Severity::Error { Verdict::Fail } else { Verdict::Pass }, "{report:?}");
         }
+    }
+
+    #[test]
+    fn poisoned_media_slot_behind_non_consumption_shortcut_never_queries_seal() {
+        let jpeg = test_jpeg(4);
+
+        // Direction 1 (non-consumption shortcut triggers): unconsumed media part behind a poisoned
+        // seal slot must NEVER query the seal for payload extraction, leaving Pass + MEDIA-MAGIC Warning.
+        let unused_zip = media_zip(&[("word/media/drawn.png", jpeg.as_slice())], "<w:p/>", "png");
+        let mut unused_pkg = SealedPackage::open_and_seal(&unused_zip, &mut Acc::default()).unwrap();
+        unused_pkg.test_poison_media_slot("word/media/drawn.png");
+        let mut unused_acc = Acc::default();
+        let unused_res = unused_pkg.with_context(&mut unused_acc, |ctx| {
+            let scope = ctx.transitional_scope().ok().unwrap();
+            let xml = check_xml(ctx, scope).ok().unwrap();
+            check_media(ctx, scope, &xml).is_ok()
+        });
+        assert!(unused_res, "unconsumed poisoned media slot must not withhold");
+        assert_eq!(unused_pkg.test_media_seal_queries(), 0, "seal must never be queried when non-consumption shortcut triggers");
+        let unused_report = unused_acc.finish();
+        assert_eq!(unused_report.verdict, Verdict::Pass, "{unused_report:?}");
+        assert!(unused_report.coverage_notes.is_empty(), "{unused_report:?}");
+        assert_eq!(unused_report.findings.len(), 1);
+        assert_eq!((unused_report.findings[0].rule, unused_report.findings[0].severity), ("MEDIA-MAGIC", Severity::Warning));
+
+        // Direction 2 (non-consumption shortcut does NOT trigger): same poisoned slot when drawn
+        // DOES query the seal and fails closed with Withheld + Incomplete + coverage note.
+        let drawn_zip = media_zip(&[("word/media/drawn.png", jpeg.as_slice())], DRAWN, "png");
+        let mut drawn_pkg = SealedPackage::open_and_seal(&drawn_zip, &mut Acc::default()).unwrap();
+        drawn_pkg.test_poison_media_slot("word/media/drawn.png");
+        let mut drawn_acc = Acc::default();
+        let drawn_res = drawn_pkg.with_context(&mut drawn_acc, |ctx| {
+            let scope = ctx.transitional_scope().ok().unwrap();
+            let xml = check_xml(ctx, scope).ok().unwrap();
+            check_media(ctx, scope, &xml).is_ok()
+        });
+        assert!(!drawn_res, "consumed poisoned media slot must return Err(Withheld)");
+        assert_eq!(drawn_pkg.test_media_seal_queries(), 1, "seal must be queried once for consumed media candidate");
+        let drawn_report = drawn_acc.finish();
+        assert_eq!(drawn_report.verdict, Verdict::Incomplete, "{drawn_report:?}");
+        assert!(
+            drawn_report.coverage_notes.iter().any(|n| n.contains("media slot withheld by seal")),
+            "expected withheld media slot note: {:?}",
+            drawn_report.coverage_notes
+        );
     }
 
     #[test]

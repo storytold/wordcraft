@@ -65,6 +65,7 @@ fn authority_boundary_seals_raw_zip_entries_and_capability_constructors() {
         "XmlPartRef",
         "SelectedSupportingPart",
         "MediaMismatch",
+        "ConsumedMedia",
         "RawZip",
         "SealedPackage",
     ];
