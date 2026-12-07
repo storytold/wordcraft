@@ -324,7 +324,13 @@ impl WordApp {
     /// Version stamp for `AppShell`'s `title_bar` slot (`None` while popups/keytips are active so they run live).
     pub(crate) fn title_bar_slot_version(&self) -> Option<u64> {
         use std::hash::{Hash as _, Hasher as _};
-        if self.chrome.undo || self.chrome.undo_closing.is_some() || self.chrome.search || self.keytips_active {
+        if self.chrome.undo
+            || self.chrome.undo_closing.is_some()
+            || self.chrome.redo
+            || self.chrome.redo_closing.is_some()
+            || self.chrome.search
+            || self.keytips_active
+        {
             return None;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -348,6 +354,7 @@ impl WordApp {
         self.ui.show_discord.hash(&mut h);
         self.ui.backstage.hash(&mut h);
         self.chrome.title_fit.step().hash(&mut h);
+        self.chrome.qat_fit.step().hash(&mut h);
         self.chrome.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);
         Some(h.finish())
