@@ -33,7 +33,7 @@ pub fn identity() -> LaunchIdentity {
 pub const fn id_for(identity: LaunchIdentity) -> &'static str {
     match identity {
         LaunchIdentity::Stable => APP_ID,
-        LaunchIdentity::NightlyV1 => "org.openw4.sigmawriter.nightly-v1",
+        LaunchIdentity::NightlyV1 => "ai.storyteller.wordcraft.nightly-v1",
     }
 }
 

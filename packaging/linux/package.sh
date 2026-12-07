@@ -18,6 +18,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 HERE="$ROOT/packaging/linux"
 APP_ID=org.openw4.sigmawriter
+PACKAGE_NAME=sigmawriter
 
 SKIP_BUILD=0
 FORMATS="appimage deb rpm tar"
@@ -47,13 +48,16 @@ export WORDCRAFT_MAINTAINER="${WORDCRAFT_MAINTAINER:-SigmaWriter maintainers <Op
 IS_NIGHTLY=0
 if [[ "${WORDCRAFT_BUILD_CHANNEL:-}" == nightly-v1 || "$VERSION" == *-nightly* ]]; then
   IS_NIGHTLY=1
+  # The legacy Nightly launcher and its handoff consumer use WordCraft paths.
+  APP_ID=ai.storyteller.wordcraft
+  PACKAGE_NAME=wordcraft
   export WORDCRAFT_BUILD_CHANNEL=nightly-v1
 fi
 BASENAME_VERSION="$VERSION"
 if [[ "$IS_NIGHTLY" = 1 && "$BASENAME_VERSION" != *-nightly* ]]; then
   BASENAME_VERSION="$BASENAME_VERSION-nightly"
 fi
-BASENAME="sigmawriter-$BASENAME_VERSION-linux-$ARCH"
+BASENAME="$PACKAGE_NAME-$BASENAME_VERSION-linux-$ARCH"
 
 if [[ -n "$ARCH_TAR_DIR" && "$IS_NIGHTLY" != 1 ]]; then
   echo "error: --arch-tar-dir is only for Nightly builds" >&2
@@ -75,12 +79,12 @@ STAGE="$WORK/root"
 rm -rf "$WORK"
 
 # ---- stage an FHS tree (shared by every format) -------------------------------------------------
-install -Dm755 "$BIN/wordcraft" "$STAGE/usr/bin/sigmawriter"
-install -Dm755 "$BIN/wordcraft-cli" "$STAGE/usr/bin/sigmawriter-cli"
-"${CROSS_COMPILE:-}strip" "$STAGE/usr/bin/sigmawriter" "$STAGE/usr/bin/sigmawriter-cli" 2>/dev/null || true
+install -Dm755 "$BIN/wordcraft" "$STAGE/usr/bin/$PACKAGE_NAME"
+install -Dm755 "$BIN/wordcraft-cli" "$STAGE/usr/bin/$PACKAGE_NAME-cli"
+"${CROSS_COMPILE:-}strip" "$STAGE/usr/bin/$PACKAGE_NAME" "$STAGE/usr/bin/$PACKAGE_NAME-cli" 2>/dev/null || true
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 if [[ "$IS_NIGHTLY" = 1 ]]; then
-  sed -e 's|^StartupWMClass=.*|StartupWMClass=org.openw4.sigmawriter.nightly-v1|' \
+  sed -e 's|^StartupWMClass=.*|StartupWMClass=ai.storyteller.wordcraft.nightly-v1|' \
       "$STAGE/usr/share/applications/$APP_ID.desktop" >"$STAGE/usr/share/applications/$APP_ID.desktop.tmp"
   mv "$STAGE/usr/share/applications/$APP_ID.desktop.tmp" "$STAGE/usr/share/applications/$APP_ID.desktop"
 fi
@@ -91,8 +95,8 @@ sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$WORDCRAFT_BUILD_DATE/g" \
 for icon in "$ROOT"/assets/app-icon/hicolor/*/apps/"$APP_ID".*; do
   install -Dm644 "$icon" "$STAGE/usr/share/icons/hicolor/${icon#*/hicolor/}"
 done
-mkdir -p "$STAGE/usr/share/doc/sigmawriter"
-copy_docs "$STAGE/usr/share/doc/sigmawriter"
+mkdir -p "$STAGE/usr/share/doc/$PACKAGE_NAME"
+copy_docs "$STAGE/usr/share/doc/$PACKAGE_NAME"
 
 if command -v desktop-file-validate >/dev/null; then
   desktop-file-validate "$STAGE/usr/share/applications/$APP_ID.desktop"
@@ -123,8 +127,8 @@ if has tar; then
     # deb/rpm wrapper and the Flatpak bundle built from this tar use as well. The tar holds the
     # contents of usr/, so these paths have no usr/ component.
     install -d "$WORK/tar/$BASENAME/lib/wordcraft-nightly"
-    mv "$WORK/tar/$BASENAME/bin/sigmawriter" "$WORK/tar/$BASENAME/lib/wordcraft-nightly/wordcraft"
-    nightly_launcher "$WORK/tar/$BASENAME/bin/sigmawriter"
+    mv "$WORK/tar/$BASENAME/bin/$PACKAGE_NAME" "$WORK/tar/$BASENAME/lib/wordcraft-nightly/wordcraft"
+    nightly_launcher "$WORK/tar/$BASENAME/bin/$PACKAGE_NAME"
   fi
   tar -C "$WORK/tar" -czf "$DIST/$BASENAME.tar.gz" "$BASENAME"
   echo "wrote $DIST/$BASENAME.tar.gz"
@@ -147,9 +151,9 @@ if has deb || has rpm; then
   export VERSION
   export NFPM_ARCH="$DEB_ARCH"
   NFPM_STAGE="$STAGE"
-  export NFPM_NAME="sigmawriter"
-  export NFPM_BIN="sigmawriter"
-  export NFPM_CLI="sigmawriter-cli"
+  export NFPM_NAME="$PACKAGE_NAME"
+  export NFPM_BIN="$PACKAGE_NAME"
+  export NFPM_CLI="$PACKAGE_NAME-cli"
   export NFPM_APP_ID="$APP_ID"
   if [[ "$IS_NIGHTLY" = 1 ]]; then
     NIGHTLY_DESK_ID="$APP_ID.nightly-v1"
@@ -160,23 +164,23 @@ if has deb || has rpm; then
     NFPM_STAGE="$WORK/nfpm-root"
     rm -rf "$NFPM_STAGE"
     cp -R "$STAGE" "$NFPM_STAGE"
-    install -Dm755 "$NFPM_STAGE/usr/bin/sigmawriter" "$NFPM_STAGE/usr/lib/wordcraft-nightly/wordcraft"
+    install -Dm755 "$NFPM_STAGE/usr/bin/$PACKAGE_NAME" "$NFPM_STAGE/usr/lib/wordcraft-nightly/wordcraft"
     nightly_launcher "$NFPM_STAGE/usr/bin/$NFPM_BIN"
-    rm -f "$NFPM_STAGE/usr/bin/sigmawriter"
-    mv "$NFPM_STAGE/usr/bin/sigmawriter-cli" "$NFPM_STAGE/usr/bin/$NFPM_CLI"
-    mv "$NFPM_STAGE/usr/share/doc/sigmawriter" "$NFPM_STAGE/usr/share/doc/$NFPM_NAME"
-    sed -e "s#^Exec=sigmawriter\([[:space:]]\|$\)#Exec=$NFPM_BIN\1#" \
-        -e "s|^TryExec=sigmawriter$|TryExec=$NFPM_BIN|" \
+    rm -f "$NFPM_STAGE/usr/bin/$PACKAGE_NAME"
+    mv "$NFPM_STAGE/usr/bin/$PACKAGE_NAME-cli" "$NFPM_STAGE/usr/bin/$NFPM_CLI"
+    mv "$NFPM_STAGE/usr/share/doc/$PACKAGE_NAME" "$NFPM_STAGE/usr/share/doc/$NFPM_NAME"
+    sed -e "s#^Exec=wordcraft\([[:space:]]\|$\)#Exec=$NFPM_BIN\1#" \
+        -e "s|^TryExec=wordcraft$|TryExec=$NFPM_BIN|" \
         -e "s|^Icon=$APP_ID$|Icon=$NIGHTLY_DESK_ID|" \
-        -e "s|^Name=SigmaWriter$|Name=SigmaWriter Nightly|" \
+        -e "s|^Name=WordCraft$|Name=WordCraft Nightly|" \
         -e '/^MimeType=/d' \
         "$NFPM_STAGE/usr/share/applications/$APP_ID.desktop" >"$NFPM_STAGE/usr/share/applications/$NIGHTLY_DESK_ID.desktop"
     rm -f "$NFPM_STAGE/usr/share/applications/$APP_ID.desktop"
     sed -e "s|<id>$APP_ID</id>|<id>$NIGHTLY_DESK_ID</id>|g" \
-        -e "s|<name>SigmaWriter</name>|<name>SigmaWriter Nightly</name>|g" \
+        -e "s|<name>WordCraft</name>|<name>WordCraft Nightly</name>|g" \
         -e "s|<launchable type=\"desktop-id\">$APP_ID.desktop</launchable>|<launchable type=\"desktop-id\">$NIGHTLY_DESK_ID.desktop</launchable>|g" \
         -e "s|<icon type=\"stock\">$APP_ID</icon>|<icon type=\"stock\">$NIGHTLY_DESK_ID</icon>|g" \
-        -e "s|<binary>sigmawriter</binary>|<binary>$NFPM_BIN</binary>|g" \
+        -e "s|<binary>wordcraft</binary>|<binary>$NFPM_BIN</binary>|g" \
         -e '/<mediatype>/d' \
         "$NFPM_STAGE/usr/share/metainfo/$APP_ID.metainfo.xml" >"$NFPM_STAGE/usr/share/metainfo/$NIGHTLY_DESK_ID.metainfo.xml"
     rm -f "$NFPM_STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
@@ -239,10 +243,10 @@ if has appimage; then
     APPIMAGE_ID="$APP_ID.nightly-v1"
     # A real file, not a symlink to the binary: the Nightly build starts only through its own
     # launch profile, which holds every piece of user state. The launcher finds the GUI in
-    # usr/bin/sigmawriter inside this AppDir.
+    # usr/bin/$PACKAGE_NAME inside this AppDir.
     nightly_launcher "$APPDIR/AppRun"
     sed -e "s|^Icon=$APP_ID$|Icon=$APPIMAGE_ID|" \
-        -e "s|^Name=SigmaWriter$|Name=SigmaWriter Nightly|" \
+        -e "s|^Name=WordCraft$|Name=WordCraft Nightly|" \
         -e '/^MimeType=/d' \
         "$APPDIR/usr/share/applications/$APP_ID.desktop" >"$APPDIR/usr/share/applications/$APPIMAGE_ID.desktop"
     rm -f "$APPDIR/usr/share/applications/$APP_ID.desktop"
@@ -255,7 +259,7 @@ if has appimage; then
     cp "$NIGHTLY_ICON" "$APPDIR/$APPIMAGE_ID.png"
     ln -s "$APPIMAGE_ID.png" "$APPDIR/.DirIcon"
   else
-    ln -s usr/bin/sigmawriter "$APPDIR/AppRun"
+    ln -s usr/bin/$PACKAGE_NAME "$APPDIR/AppRun"
     cp "$HERE/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
     cp "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
     ln -s "$APP_ID.png" "$APPDIR/.DirIcon"
@@ -294,7 +298,8 @@ if has appimage; then
   else
     # Nightly releases are GitHub pre-releases (`latest` only selects stable releases), so point
     # zsync update metadata at pre-release tags matching `-nightly` rather than stable `latest`.
-    UPDATE_INFO="gh-releases-zsync|${REPO%%/*}|${REPO#*/}|latest-pre|sigmawriter-*-nightly*-linux-$ARCH.AppImage.zsync"
+    REPO="${GITHUB_REPOSITORY:-storytold/wordcraft}"
+    UPDATE_INFO="gh-releases-zsync|${REPO%%/*}|${REPO#*/}|latest-pre|wordcraft-*-nightly*-linux-$ARCH.AppImage.zsync"
     UPDATE_ARGS=(-u "$UPDATE_INFO")
   fi
   # Extract-and-run: works without FUSE (containers, CI). The output embeds the pinned static
@@ -311,11 +316,11 @@ if has appimage; then
 fi
 
 if [[ -z "${CROSS_TARGET:-}" ]]; then
-  "$STAGE/usr/bin/sigmawriter-cli" --version
+  "$STAGE/usr/bin/$PACKAGE_NAME-cli" --version
 elif [[ -n "${EMULATOR:-}" ]]; then
   # Set, so the CLI doesn't restart itself to apply it (malloc_tuning, #7914): under user-mode
   # QEMU without binfmt the kernel can't run the restarted foreign binary, and glibc hands it to /bin/sh.
-  MALLOC_TRIM_THRESHOLD_=131072 "$EMULATOR" "$STAGE/usr/bin/sigmawriter-cli" --version
+  MALLOC_TRIM_THRESHOLD_=131072 "$EMULATOR" "$STAGE/usr/bin/$PACKAGE_NAME-cli" --version
 fi
 echo "==> done"
 ls -lh "$DIST"
