@@ -372,6 +372,91 @@ pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, Cmd
     Ok(fragment)
 }
 
+/// Several lines of text (or several plain paragraphs) pasted in a table cell go one line per
+/// cell down the column: returned as a one-column table, to be laid over the cells from the
+/// caret's cell (or the selected cells' top-left), adding the rows it needs. `None` when the caret
+/// is not in a table cell, the copy is one line, or it holds more than plain paragraphs
+/// (pictures, tables, section breaks). Keep Text Only still pastes it all into the one cell.
+/// Plain text takes the destination's formatting, as a plain-text paste does elsewhere.
+pub fn lines_as_cells(s: &mut Session, pasted: &Pasted) -> Option<Fragment> {
+    s.sel.focus.path.cell()?;
+    if !s.sel.is_collapsed() && s.cell_range().is_none() {
+        return None;
+    }
+    let paras: Vec<Paragraph> = match pasted {
+        Pasted::Text(t) => {
+            // Line breaks as a plain-text paste reads them: CR, LF, CRLF and U+2029 end a line,
+            // U+000B is a line break inside it.
+            let t = t.replace("\r\n", "\r").replace('\n', "\r");
+            let mut lines: Vec<&str> = t.split(['\r', '\u{2029}']).collect();
+            // A copy that ends with a line break: the empty line after it is not a row.
+            if lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
+                lines.pop();
+            }
+            if lines.len() < 2 {
+                return None;
+            }
+            plain_lines(s, &lines)
+        }
+        Pasted::Fragment(f) => {
+            if !f.media.is_empty() || !f.parts.is_empty() {
+                return None;
+            }
+            let mut v = Vec::with_capacity(f.blocks.len());
+            for b in &f.blocks {
+                match b {
+                    Block::Para(p) if p.objects.is_empty() && p.section.is_none() => v.push(p.clone()),
+                    _ => return None,
+                }
+            }
+            // A copy that runs into the start of the next paragraph ends with an empty one: like
+            // the final line break of text, it is not a row. Blank paragraphs before it stay.
+            if v.len() > 1 && v.last().is_some_and(|p| p.text.is_empty()) {
+                v.pop();
+            }
+            v
+        }
+    };
+    if paras.len() < 2 || paras.len() > wordcraft_doc::table::MAX_ROWS {
+        return None;
+    }
+    let mut t = wordcraft_doc::Table::new(paras.len(), 1, 100.0);
+    for (row, p) in t.rows.iter_mut().zip(paras) {
+        row.cells[0].blocks = vec![Arc::new(Block::Para(p))];
+    }
+    Some(Fragment::new(vec![Block::Table(t)], Default::default(), Default::default()))
+}
+
+/// Plain-text lines as paragraphs with the destination's formatting, as `paste_text` gives them:
+/// the paragraph's properties and the caret's character formatting (without a symbol's font, or
+/// formatting Backspace carried), also on empty lines, so typing there matches. A line whose first
+/// strong letter is right-to-left makes a right-to-left paragraph when nothing sets the direction.
+fn plain_lines(s: &mut Session, lines: &[&str]) -> Vec<Paragraph> {
+    s.forget_carried();
+    let mut props = s.typing_props().without_symbol();
+    props.ins = None;
+    props.del = None;
+    props.fmt_change = None;
+    props.rtl = None;
+    let (start, _) = s.sel.ordered();
+    let para = s.doc.para_at(&start).map(|p| p.props.clone()).unwrap_or_default();
+    let style = para.style.as_deref().unwrap_or("Normal");
+    let direction_unset =
+        para.bidi.is_none() && s.doc.styles.default_para.bidi.is_none() && !s.doc.styles.chain(style).iter().any(|st| st.para.bidi.is_some());
+    lines
+        .iter()
+        .map(|l| {
+            let mut p = Paragraph::with_text(&l.replace('\u{000B}', "\n"), props.clone());
+            p.props = para.clone();
+            p.mark = props.clone();
+            if direction_unset && wordcraft_doc::bidi::first_strong_is_rtl(&p.text) {
+                p.props.bidi = Some(true);
+            }
+            p
+        })
+        .collect()
+}
+
 /// Paste plain text the way Keep Text Only does, which is what Word does with text that carries
 /// no formatting: the text takes the formatting before the caret, and each line after the first
 /// starts a paragraph formatted like the one the text lands in (direction, style, alignment,

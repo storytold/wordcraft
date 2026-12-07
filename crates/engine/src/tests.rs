@@ -21,6 +21,7 @@ mod home_borders_cells;
 mod ime_noop;
 mod page_number_formats_in_lists;
 mod para_tools;
+mod paste_lines_in_cells;
 mod paste_table_in_cell;
 mod revision_checks;
 mod typing;

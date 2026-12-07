@@ -169,6 +169,17 @@ pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment) -> Result<b
 /// - the destination has one column and the copy more (a layout wrapper), or the paste would pass
 ///   the limits on a table's rows or columns.
 pub fn paste_cells(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
+    paste_at_caret(s, frag, true)
+}
+
+/// Like [`paste_cells`], but the cells always overwrite from the caret's cell (adding the rows and
+/// columns they need), never inserting rows above it: for cells made from what was not copied as
+/// a table, such as lines of text, where a row insertion would surprise.
+pub(super) fn overwrite_from_caret(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
+    paste_at_caret(s, frag, false)
+}
+
+fn paste_at_caret(s: &mut Session, frag: &Fragment, allow_row_insertion: bool) -> Result<bool, CmdError> {
     if s.doc.settings.track_changes || !s.sel.is_collapsed() || s.cell_range().is_some() {
         return Ok(false);
     }
@@ -176,7 +187,7 @@ pub fn paste_cells(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
     let Some(src_cols) = plain_source(src) else { return Ok(false) };
     let Some((tp, row0, col0)) = s.sel.focus.path.cell() else { return Ok(false) };
     let Some(dest) = s.doc.table(s.sel.focus.story, &tp) else { return Ok(false) };
-    if plan(dest, src, src_cols, row0, col0, true).is_none() {
+    if plan(dest, src, src_cols, row0, col0, allow_row_insertion).is_none() {
         return Ok(false);
     }
     // A caret in a control that shows its placeholder: the edit rules would select the
@@ -198,7 +209,7 @@ pub fn paste_cells(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
     let Some((tp, row0, col0)) = at.path.cell() else { return Ok(false) };
     let story = at.story;
     let Some(dest) = s.doc.table(story, &tp) else { return Ok(false) };
-    let Some(edit) = plan(dest, src, src_cols, row0, col0, true) else { return Ok(false) };
+    let Some(edit) = plan(dest, src, src_cols, row0, col0, allow_row_insertion) else { return Ok(false) };
     apply_plan(s, src, story, &tp, row0, col0, edit)?;
     Ok(true)
 }
