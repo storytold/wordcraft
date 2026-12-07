@@ -90,6 +90,203 @@ fn table_properties_dialog_sets_every_selected_row() {
     assert!(g.mixed.is_empty() && g.allow_break, "reopened, the box is plainly on");
 }
 
+/// #7885: a table's preferred width reads as its percentage, and the form sends `widthPct` or
+/// `width` by unit and `width: null` alone when the box is turned off.
+#[test]
+fn table_properties_percent_width_reads_and_writes() {
+    let mut a = app();
+    a.run("insert.table", json!({"rows": 1, "cols": 1})).unwrap();
+    a.run("table.properties", json!({"widthPct": 50.0})).unwrap();
+    let form = dialogs::TableForm::read(&a).expect("a table form");
+    assert!(form.width_on, "the table has a preferred width");
+    assert_eq!(form.width_unit, "percent");
+    assert_eq!(form.width, 50.0);
+
+    let mut next = form.clone();
+    next.width = 75.0;
+    assert_eq!(next.changes(&form)["widthPct"], json!(75.0));
+
+    let mut points = form.clone();
+    points.width_unit = "length".into();
+    points.width = 300.0;
+    assert_eq!(points.changes(&form)["width"], json!(300.0));
+
+    let mut off = form.clone();
+    off.width_on = false;
+    assert_eq!(off.changes(&form), json!({"width": null}), "off sends only width: null, never a stale widthPct");
+}
+
+/// #7885: switching the width unit alone converts the number through the text column and sends that
+/// unit's parameter alone; a point width reads as a length, not a percentage.
+#[test]
+fn table_properties_width_unit_switch_converts() {
+    let mut a = app();
+    a.run("insert.table", json!({"rows": 1, "cols": 1})).unwrap();
+    a.run("table.properties", json!({"width": 300.0})).unwrap();
+    let points = dialogs::TableForm::read(&a).expect("a table form");
+    assert_eq!(points.width_unit, "length", "a point width reads as a length");
+    assert_eq!(points.width, 300.0);
+    assert!(points.text_width > 0.0, "the text column width is known");
+
+    // The conversion is through the text column: 300 points at a 600-point column is 50%, not 300.
+    let mut sample = dialogs::TableForm::default();
+    sample.width = 300.0;
+    sample.width_unit = "length".into();
+    sample.text_width = 600.0;
+    sample.switch_width_unit("percent");
+    assert_eq!(sample.width, 50.0);
+    sample.switch_width_unit("length");
+    assert_eq!(sample.width, 300.0);
+
+    let mut percent = points.clone();
+    percent.switch_width_unit("percent");
+    let expected = (100.0 * points.width / points.text_width).clamp(1.0, 100.0);
+    assert!((percent.width - expected).abs() < 1e-3, "{} points is {}%, not {}", points.width, percent.width, expected);
+    let changes = percent.changes(&points);
+    assert!((changes["widthPct"].as_f64().unwrap() - f64::from(expected)).abs() < 1e-3, "{changes}");
+    assert!(changes.get("width").is_none(), "a unit-only switch to percent sends no width: {changes}");
+
+    let mut back = percent.clone();
+    back.switch_width_unit("length");
+    assert!((back.width - 300.0).abs() < 1e-3, "{}% is {} points, not {}", percent.width, back.width, percent.width);
+    let changes = back.changes(&percent);
+    assert!((changes["width"].as_f64().unwrap() - 300.0).abs() < 1e-3, "{changes}");
+    assert!(changes.get("widthPct").is_none(), "a unit-only switch to length sends no widthPct: {changes}");
+
+    // An old serialized form without the field is a length, not a unit change.
+    let mut legacy = points.clone();
+    legacy.width_unit.clear();
+    assert_eq!(legacy.changes(&points), json!({}), "an empty unit is a length");
+}
+
+/// #7885 review: a form without a unit is a length. Selecting length keeps its points; selecting
+/// percent still converts through the text column; non-empty same-unit picks do nothing.
+#[test]
+fn table_properties_width_unit_switch_normalizes_a_legacy_unit() {
+    let mut legacy = dialogs::TableForm::default();
+    legacy.width_on = true;
+    legacy.width = 300.0;
+    legacy.width_unit.clear();
+    legacy.text_width = 600.0;
+
+    let mut kept = legacy.clone();
+    kept.switch_width_unit("length");
+    assert_eq!((kept.width_unit.as_str(), kept.width), ("length", 300.0), "an empty unit is a length, not a percentage");
+    assert_eq!(kept.changes(&legacy), json!({}), "normalizing the unit changes no value");
+
+    let mut percent = legacy.clone();
+    percent.switch_width_unit("percent");
+    assert_eq!((percent.width_unit.as_str(), percent.width), ("percent", 50.0), "300 points at a 600-point column is 50%");
+    assert_eq!(percent.changes(&legacy), json!({"widthPct": 50.0}), "the switch sends the percentage");
+
+    let mut points = legacy.clone();
+    points.width_unit = "length".into();
+    let mut same = points.clone();
+    same.switch_width_unit("length");
+    assert_eq!((same.width_unit.as_str(), same.width), ("length", 300.0), "length to length is a no-op");
+    assert_eq!(same.changes(&points), json!({}), "a same-unit pick sends nothing");
+
+    let mut pct = points.clone();
+    pct.width_unit = "percent".into();
+    pct.width = 50.0;
+    let mut same_pct = pct.clone();
+    same_pct.switch_width_unit("percent");
+    assert_eq!((same_pct.width_unit.as_str(), same_pct.width), ("percent", 50.0), "percent to percent is a no-op");
+    assert_eq!(same_pct.changes(&pct), json!({}), "a same-unit pick sends nothing");
+}
+
+/// #7885: Table Properties' Width in select offers `%`; the number converts to that unit, and a
+/// percentage width is written as `widthPct` and reopens showing the percentage.
+#[test]
+fn table_properties_percent_width_dialog() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    a.run("insert.table", json!({"rows": 1, "cols": 1})).unwrap();
+    a.run("table.properties", json!({"width": 300.0})).unwrap();
+    a.run("table.properties", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+    h.run_steps(4);
+    let text_width = {
+        let host = h.state().dialog_host.get::<FormHost<dialogs::TableProperties>>().expect("the table dialog");
+        host.form().form.text_width
+    };
+    assert!(text_width > 0.0, "the text column width is known");
+    // The unit select shows the interface unit; pick the percentage. The point width converts.
+    h.get_by_label("Width in").click();
+    h.run_steps(3);
+    h.get_by_label("%").click();
+    h.run_steps(3);
+    let expected = (100.0 * 300.0 / text_width).clamp(1.0, 100.0);
+    let converted = {
+        let host = h.state().dialog_host.get::<FormHost<dialogs::TableProperties>>().expect("the table dialog");
+        host.form().form.width
+    };
+    assert!((converted - expected).abs() < 1e-3, "300 points reads as {expected}%, not {converted}");
+    // The percentage field, not one of the length fields: its value carries `%`.
+    let percent = h.get_all_by_label("Width").find(|n| n.value().is_some_and(|v| v.ends_with('%'))).expect("the percentage Width field");
+    let shown = percent.value().unwrap_or_default();
+    assert!(shown.ends_with('%'), "{shown:?} carries the percent unit");
+    percent.click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    h.get_all_by_label("Width").find(|n| n.value().is_some_and(|v| v.ends_with('%'))).expect("the percentage Width field").type_text("150");
+    h.run_steps(2);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    let clamped = {
+        let host = h.state().dialog_host.get::<FormHost<dialogs::TableProperties>>().expect("the table dialog");
+        host.form().form.width
+    };
+    assert_eq!(clamped, 100.0, "a typed 150 is held to the percentage range");
+    // Now set 60 and finish.
+    h.get_all_by_label("Width").find(|n| n.value().is_some_and(|v| v.ends_with('%'))).expect("the percentage Width field").click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    h.get_all_by_label("Width").find(|n| n.value().is_some_and(|v| v.ends_with('%'))).expect("the percentage Width field").type_text("60");
+    h.run_steps(2);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    let a = h.state();
+    assert!(a.dialog_host.open_dialogs().is_empty(), "OK closes the dialog");
+    let (tp, _, _) = a.session.sel.focus.path.cell().unwrap();
+    let t = a.session.doc.table(a.session.sel.focus.story, &tp).unwrap();
+    assert_eq!(t.props.width_pct, Some(60.0), "a percentage, not points");
+    assert_eq!(t.props.width, Some(300.0), "the old point width stays; the percentage overrides it");
+    // Reopened, the field shows the percentage and the select `%`.
+    h.state_mut().run("table.properties", json!({})).unwrap();
+    h.run_steps(4);
+    let host = h.state().dialog_host.get::<FormHost<dialogs::TableProperties>>().expect("the dialog reopens");
+    let form = &host.form().form;
+    assert!(form.width_on, "the preferred width is on");
+    assert_eq!((form.width_unit.as_str(), form.width), ("percent", 60.0));
+    assert_eq!(h.get_by_label("Width in").value().as_deref(), Some("%"), "the select shows %");
+}
+
+/// #7885: cancelling the Width in select leaves the form's unit and number alone.
+#[test]
+fn table_properties_width_unit_select_cancel_keeps_the_form() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    a.run("insert.table", json!({"rows": 1, "cols": 1})).unwrap();
+    a.run("table.properties", json!({"width": 300.0})).unwrap();
+    a.run("table.properties", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+    h.run_steps(4);
+    h.get_by_label("Width in").click();
+    h.run_steps(3);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(1);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    let host = h.state().dialog_host.get::<FormHost<dialogs::TableProperties>>().expect("the table dialog");
+    let form = &host.form().form;
+    assert_eq!((form.width_unit.as_str(), form.width), ("length", 300.0), "Escape cancels the unit switch");
+}
+
 /// Table Layout › Cell Margins opens with the table defaults and does not replace imported
 /// values until the user changes a value and confirms.
 #[test]
