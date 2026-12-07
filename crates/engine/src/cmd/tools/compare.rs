@@ -423,13 +423,16 @@ fn accept_para_deletions(
                 return;
             }
         }
-    } else if is_empty
-        && !has_section
-        && doc.block(story, &path.with_last(path.last().saturating_add(1))).is_none()
-        && doc.container(story, path).is_some_and(|c| c.iter().filter(|b| b.as_para().is_some()).count() > 1)
-        && doc.remove_block(story, path).is_ok()
-    {
-        return;
+    } else if is_empty && !has_section {
+        let next_is_table = matches!(doc.block(story, &path.with_last(path.last().saturating_add(1))), Some(Block::Table(_)));
+        let prev_is_table =
+            path.last().checked_sub(1).and_then(|prev| doc.block(story, &path.with_last(prev))).is_some_and(|b| matches!(b, Block::Table(_)));
+        if !(prev_is_table && next_is_table)
+            && doc.container(story, path).is_some_and(|c| c.iter().filter(|b| b.as_para().is_some()).count() > 1)
+            && doc.remove_block(story, path).is_ok()
+        {
+            return;
+        }
     }
     if let Ok(para) = doc.para_mut(story, path) {
         para.mark.del = None;

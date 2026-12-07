@@ -311,25 +311,89 @@ fn compare_collapses_trailing_deleted_paragraphs_like_accept_all() {
     let (cmp_sec, res_sec) = compare_docs(&sec_trail, &acc_sec.doc, "trail-section-guard");
     assert_eq!(res_sec["changes"], 0);
     assert_eq!(cmp_sec.doc.body.len(), acc_sec.doc.body.len());
+}
 
-    //    (c) Deleted-mark paragraph immediately followed by a table is not trailing and must stay
-    //        (removing it could make two tables adjacent; matches Accept All).
-    let tbl = Arc::new(Block::Table(wordcraft_doc::table::Table {
-        grid: vec![200.0],
-        rows: vec![wordcraft_doc::table::Row { cells: vec![wordcraft_doc::table::Cell::empty()], ..Default::default() }],
-        ..Default::default()
-    }));
-    let mut before_tbl = Document::new();
-    before_tbl.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
-    let mut del_before = Paragraph::new();
-    del_before.insert_text(0, "Gone", &CharProps { del: Some(0), ..Default::default() }).unwrap();
-    del_before.mark.del = Some(0);
-    before_tbl.body = vec![para_block(del_before), tbl, para_block(Paragraph::with_text("End", CharProps::default()))];
-    let mut acc_tbl = Session::new(before_tbl.clone());
-    acc_tbl.run("review.acceptAll", &json!({})).unwrap();
-    let (cmp_before_tbl, res_before_tbl) = compare_docs(&before_tbl, &acc_tbl.doc, "trail-before-table-guard");
-    assert_eq!(res_before_tbl["changes"], 0);
-    assert_eq!(cmp_before_tbl.doc.body.len(), acc_tbl.doc.body.len());
+#[test]
+fn compare_pre_table_deleted_paragraph_only_preserves_two_table_separator() {
+    let make_table = |label: &str| {
+        let mut cell = wordcraft_doc::table::Cell::empty();
+        cell.blocks = vec![para_block(Paragraph::with_text(label, CharProps::default()))];
+        Arc::new(Block::Table(wordcraft_doc::table::Table {
+            grid: vec![200.0],
+            rows: vec![wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() }],
+            ..Default::default()
+        }))
+    };
+    let make_del_para = |text: &str| {
+        let mut p = Paragraph::new();
+        p.insert_text(0, text, &CharProps { del: Some(0), ..Default::default() }).unwrap();
+        p.mark.del = Some(0);
+        para_block(p)
+    };
+
+    // 1. Single table preceded by a tracked-deleted paragraph (`Stable / Expired / [Table] / After`):
+    //    removing `Expired` cannot join two tables, so Compare removes it cleanly.
+    let mut single_mid = Document::new();
+    single_mid.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    single_mid.body = vec![
+        para_block(Paragraph::with_text("Stable", CharProps::default())),
+        make_del_para("Expired"),
+        make_table("T1"),
+        para_block(Paragraph::with_text("After", CharProps::default())),
+    ];
+    let mut expected_single_mid = Document::new();
+    expected_single_mid.body = vec![
+        para_block(Paragraph::with_text("Stable", CharProps::default())),
+        make_table("T1"),
+        para_block(Paragraph::with_text("After", CharProps::default())),
+    ];
+    let (cmp_mid, res_mid) = compare_docs(&single_mid, &expected_single_mid, "pre-table-single-mid");
+    assert_eq!(res_mid["changes"], 0, "deleted paragraph before sole table must collapse: {res_mid}");
+    assert_eq!(cmp_mid.doc.body.len(), 3);
+    assert!(cmp_mid.doc.body[1].as_table().is_some());
+
+    // 2. Leading tracked-deleted paragraph before a sole table (`Expired / [Table] / After`) also
+    //    collapses because there is no preceding table to join.
+    let mut single_lead = Document::new();
+    single_lead.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    single_lead.body = vec![make_del_para("Expired"), make_table("T1"), para_block(Paragraph::with_text("After", CharProps::default()))];
+    let mut expected_single_lead = Document::new();
+    expected_single_lead.body = vec![make_table("T1"), para_block(Paragraph::with_text("After", CharProps::default()))];
+    let (cmp_lead, res_lead) = compare_docs(&single_lead, &expected_single_lead, "pre-table-single-lead");
+    assert_eq!(res_lead["changes"], 0, "leading deleted paragraph before sole table must collapse: {res_lead}");
+    assert_eq!(cmp_lead.doc.body.len(), 2);
+    assert!(cmp_lead.doc.body[0].as_table().is_some());
+
+    // 3. Two tables separated by a tracked-deleted paragraph (`[T1] / Gone / [T2] / End`):
+    //    removing the separator would make two tables adjacent, so one empty paragraph stays.
+    let mut between_two = Document::new();
+    between_two.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    between_two.body = vec![make_table("T1"), make_del_para("Gone"), make_table("T2"), para_block(Paragraph::with_text("End", CharProps::default()))];
+    let mut expected_two = Document::new();
+    expected_two.body =
+        vec![make_table("T1"), para_block(Paragraph::new()), make_table("T2"), para_block(Paragraph::with_text("End", CharProps::default()))];
+    let (cmp_two, res_two) = compare_docs(&between_two, &expected_two, "pre-table-between-two");
+    assert_eq!(res_two["changes"], 0, "separator between two tables must stay as empty paragraph: {res_two}");
+    assert_eq!(cmp_two.doc.body.len(), 4);
+    assert!(cmp_two.doc.body[0].as_table().is_some());
+    assert_eq!(cmp_two.doc.body[1].as_para().unwrap().plain_text(), "");
+    assert!(cmp_two.doc.body[1].as_para().unwrap().mark.del.is_none());
+    assert!(cmp_two.doc.body[2].as_table().is_some());
+
+    // 4. Two consecutive tracked-deleted paragraphs between two tables collapse to a single empty
+    //    separator paragraph (no table merge, no duplicate blank separator).
+    let mut two_between_two = Document::new();
+    two_between_two.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    two_between_two.body = vec![
+        make_table("T1"),
+        make_del_para("Gone1"),
+        make_del_para("Gone2"),
+        make_table("T2"),
+        para_block(Paragraph::with_text("End", CharProps::default())),
+    ];
+    let (cmp_two_sep, res_two_sep) = compare_docs(&two_between_two, &expected_two, "pre-table-two-between-two");
+    assert_eq!(res_two_sep["changes"], 0, "two deleted paras between two tables collapse to one separator: {res_two_sep}");
+    assert_eq!(cmp_two_sep.doc.body.len(), 4);
 }
 
 #[test]
