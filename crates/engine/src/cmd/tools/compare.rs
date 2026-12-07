@@ -2158,13 +2158,16 @@ impl Key {
     }
 }
 
-/// Interior non-whitespace and adjacent-whitespace context around an element in its paragraph.
+/// Interior non-whitespace, adjacent-whitespace, and nearest-Ruby context around an element in
+/// its paragraph.
 #[derive(Clone, Copy, Default)]
 struct RubyBoundary {
     before: bool,
     after: bool,
     adj_ws_before: bool,
     adj_ws_after: bool,
+    ruby_left: Option<usize>,
+    ruby_right: Option<usize>,
 }
 
 /// Boundary context for a text segment touching a Ruby object: whether non-whitespace plain text
@@ -2468,22 +2471,6 @@ fn coalesce_ws_before_ruby(out: &mut Vec<Tok<'_>>) {
     }
 }
 
-fn ruby_left_idx(toks: &[Tok<'_>], idx: usize) -> Option<usize> {
-    let mut j = idx;
-    while j > 0 && toks.get(j - 1).is_some_and(|t| is_transparent_obj_tok(t) || is_ws_only_tok(t)) {
-        j -= 1;
-    }
-    j.checked_sub(1).filter(|&prev| toks.get(prev).is_some_and(is_ruby_tok))
-}
-
-fn ruby_right_idx(toks: &[Tok<'_>], idx: usize) -> Option<usize> {
-    let mut j = idx + 1;
-    while toks.get(j).is_some_and(|t| is_transparent_obj_tok(t) || is_ws_only_tok(t)) {
-        j += 1;
-    }
-    toks.get(j).is_some_and(is_ruby_tok).then_some(j)
-}
-
 struct RubyWsCtx<'a> {
     ta: &'a [Tok<'a>],
     bounds_a: &'a [RubyBoundary],
@@ -2491,8 +2478,9 @@ struct RubyWsCtx<'a> {
     bounds_b: &'a [RubyBoundary],
     match_a: Vec<Option<usize>>,
     match_b: Vec<Option<usize>>,
-    ignored_a: Vec<bool>,
-    trimmed_a: Vec<bool>,
+    surviving_before_a: Vec<bool>,
+    surviving_after_a: Vec<bool>,
+    last_emitted_ws_a: bool,
 }
 
 impl<'a> RubyWsCtx<'a> {
@@ -2500,7 +2488,6 @@ impl<'a> RubyWsCtx<'a> {
         let mut match_a = vec![None; ta.len()];
         let mut match_b = vec![None; tb.len()];
         let mut ignored_a = vec![false; ta.len()];
-        let mut trimmed_a = vec![false; ta.len()];
         let (mut i, mut j) = (0usize, 0usize);
         for &op in ops {
             if op == DiffOp::Same {
@@ -2514,10 +2501,6 @@ impl<'a> RubyWsCtx<'a> {
                 && let Some(slot) = ignored_a.get_mut(i)
             {
                 *slot = true;
-            } else if op == DiffOp::DelTrimTrailWs
-                && let Some(slot) = trimmed_a.get_mut(i)
-            {
-                *slot = true;
             }
             if op.consumes_a() {
                 i += 1;
@@ -2526,51 +2509,60 @@ impl<'a> RubyWsCtx<'a> {
                 j += 1;
             }
         }
-        Self { ta, bounds_a, tb, bounds_b, match_a, match_b, ignored_a, trimmed_a }
+        // `surviving_ws_after_a(ra)` is only queried for matched Ruby anchors `ra` strictly to the
+        // right of the current gap, where no index `k > ra` has been mutated since `new`; one
+        // backward pass precomputes every answer in O(N).
+        let mut surviving_after_a = vec![false; ta.len()];
+        let mut next_emitted_ws_a = false;
+        for k in (0..ta.len()).rev() {
+            if let Some(slot) = surviving_after_a.get_mut(k) {
+                *slot = bounds_a.get(k).is_some_and(|b| b.after) && next_emitted_ws_a;
+            }
+            if ignored_a.get(k).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(tok) = ta.get(k) else { continue };
+            if is_transparent_obj_tok(tok) || tok_plain(tok).is_empty() {
+                continue;
+            }
+            let emitted = match_a.get(k).copied().flatten().and_then(|bk| tb.get(bk)).unwrap_or(tok);
+            next_emitted_ws_a = tok_plain(emitted).chars().next().is_some_and(char::is_whitespace);
+        }
+        Self { ta, bounds_a, tb, bounds_b, match_a, match_b, surviving_before_a: vec![false; ta.len()], surviving_after_a, last_emitted_ws_a: false }
+    }
+
+    /// Advances the left-to-right emitted-whitespace state across `ta[a_idx]` once its diff op is
+    /// finalized, recording `surviving_before_a[a_idx]` before updating the state.
+    fn advance_a(&mut self, a_idx: usize, op: DiffOp) {
+        if let Some(slot) = self.surviving_before_a.get_mut(a_idx) {
+            *slot = self.bounds_a.get(a_idx).is_some_and(|b| b.before) && self.last_emitted_ws_a;
+        }
+        if op == DiffOp::IgnoreDel {
+            return;
+        }
+        let Some(tok) = self.ta.get(a_idx) else { return };
+        if is_transparent_obj_tok(tok) || tok_plain(tok).is_empty() {
+            return;
+        }
+        if op == DiffOp::DelTrimTrailWs {
+            self.last_emitted_ws_a = false;
+            return;
+        }
+        let emitted = self.match_a.get(a_idx).copied().flatten().and_then(|bk| self.tb.get(bk)).unwrap_or(tok);
+        self.last_emitted_ws_a = tok_plain(emitted).chars().next_back().is_some_and(char::is_whitespace);
     }
 
     /// Whether Reject All still has interior whitespace immediately before `ta[ra]` after
     /// accounting for omitted `IgnoreDel` tokens, trimmed trailing whitespace, and matched tokens
     /// emitted from `tb`.
     fn surviving_ws_before_a(&self, ra: usize) -> bool {
-        if !self.bounds_a.get(ra).is_some_and(|b| b.before) {
-            return false;
-        }
-        for k in (0..ra).rev() {
-            if self.ignored_a.get(k).copied().unwrap_or(false) {
-                continue;
-            }
-            let Some(tok) = self.ta.get(k) else { continue };
-            if is_transparent_obj_tok(tok) || tok_plain(tok).is_empty() {
-                continue;
-            }
-            if self.trimmed_a.get(k).copied().unwrap_or(false) {
-                return false;
-            }
-            let emitted = self.match_a.get(k).copied().flatten().and_then(|bk| self.tb.get(bk)).unwrap_or(tok);
-            return tok_plain(emitted).chars().next_back().is_some_and(char::is_whitespace);
-        }
-        false
+        self.surviving_before_a.get(ra).copied().unwrap_or(false)
     }
 
     /// Whether Reject All still has interior whitespace immediately after `ta[ra]` after
     /// accounting for omitted `IgnoreDel` tokens and matched tokens emitted from `tb`.
     fn surviving_ws_after_a(&self, ra: usize) -> bool {
-        if !self.bounds_a.get(ra).is_some_and(|b| b.after) {
-            return false;
-        }
-        for k in (ra + 1)..self.ta.len() {
-            if self.ignored_a.get(k).copied().unwrap_or(false) {
-                continue;
-            }
-            let Some(tok) = self.ta.get(k) else { continue };
-            if is_transparent_obj_tok(tok) || tok_plain(tok).is_empty() {
-                continue;
-            }
-            let emitted = self.match_a.get(k).copied().flatten().and_then(|bk| self.tb.get(bk)).unwrap_or(tok);
-            return tok_plain(emitted).chars().next().is_some_and(char::is_whitespace);
-        }
-        false
+        self.surviving_after_a.get(ra).copied().unwrap_or(false)
     }
 
     fn edge_after_redundant(&self, ra: usize, rb: usize, use_b: bool) -> bool {
@@ -2591,33 +2583,33 @@ impl<'a> RubyWsCtx<'a> {
         base_ws || (self.bounds_a.get(ra).is_some_and(|b| !b.before) && self.bounds_b.get(rb).is_some_and(|b| !b.before))
     }
 
-    fn resolve_gap_a(&mut self, a_ops: &mut [(DiffOp, usize)]) {
+    fn resolve_gap_a(&self, a_ops: &mut [(DiffOp, usize)]) {
         for (op, a_idx) in a_ops {
             if *op != DiffOp::Del {
                 continue;
             }
             if self.ta.get(*a_idx).is_some_and(is_ws_only_tok) {
-                let left_red = ruby_left_idx(self.ta, *a_idx)
+                let b = self.bounds_a.get(*a_idx).copied().unwrap_or_default();
+                let left_red = b
+                    .ruby_left
                     .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
                     .is_some_and(|(ra, rb)| self.edge_after_redundant(ra, rb, true));
-                let right_red = ruby_right_idx(self.ta, *a_idx)
+                let right_red = b
+                    .ruby_right
                     .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
                     .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, true));
                 if left_red || right_red {
                     *op = DiffOp::IgnoreDel;
-                    if let Some(slot) = self.ignored_a.get_mut(*a_idx) {
-                        *slot = true;
-                    }
                 }
             } else if self.ta.get(*a_idx).and_then(text_trail_ws_split).is_some() {
-                let right_red = ruby_right_idx(self.ta, *a_idx)
+                let right_red = self
+                    .bounds_a
+                    .get(*a_idx)
+                    .and_then(|b| b.ruby_right)
                     .and_then(|ra| self.match_a.get(ra).copied().flatten().map(|rb| (ra, rb)))
                     .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, true));
                 if right_red {
                     *op = DiffOp::DelTrimTrailWs;
-                    if let Some(slot) = self.trimmed_a.get_mut(*a_idx) {
-                        *slot = true;
-                    }
                 }
             }
         }
@@ -2632,10 +2624,13 @@ impl<'a> RubyWsCtx<'a> {
                 continue;
             }
             if self.tb.get(*b_idx).is_some_and(is_ws_only_tok) {
-                let left_red = ruby_left_idx(self.tb, *b_idx)
+                let b = self.bounds_b.get(*b_idx).copied().unwrap_or_default();
+                let left_red = b
+                    .ruby_left
                     .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
                     .is_some_and(|(ra, rb)| self.edge_after_redundant(ra, rb, false));
-                let right_red = ruby_right_idx(self.tb, *b_idx)
+                let right_red = b
+                    .ruby_right
                     .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
                     .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, false));
                 if left_red {
@@ -2647,7 +2642,10 @@ impl<'a> RubyWsCtx<'a> {
                     has_trail_keep = true;
                 }
             } else if self.tb.get(*b_idx).and_then(text_trail_ws_split).is_some() {
-                let right_red = ruby_right_idx(self.tb, *b_idx)
+                let right_red = self
+                    .bounds_b
+                    .get(*b_idx)
+                    .and_then(|b| b.ruby_right)
                     .and_then(|rb| self.match_b.get(rb).copied().flatten().map(|ra| (ra, rb)))
                     .is_some_and(|(ra, rb)| self.edge_before_redundant(ra, rb, false));
                 if right_red {
@@ -2684,6 +2682,9 @@ impl<'a> RubyWsCtx<'a> {
         }
 
         self.resolve_gap_a(&mut a_ops);
+        for &(op, a_idx) in &a_ops {
+            self.advance_a(a_idx, op);
+        }
         let (b_lead_end, b_trail_start, has_trail) = self.resolve_gap_b(&mut b_ops);
         let has_lead = b_lead_end > 0;
         if !has_lead && !has_trail {
@@ -2720,10 +2721,17 @@ fn token_ruby_boundaries(toks: &[Tok<'_>]) -> Vec<RubyBoundary> {
     let mut bounds = vec![RubyBoundary::default(); toks.len()];
     let mut seen_non_ws = false;
     let mut last_ws = false;
+    let mut cur_ruby_left: Option<usize> = None;
     for (i, t) in toks.iter().enumerate() {
         if let Some(b) = bounds.get_mut(i) {
             b.before = seen_non_ws;
             b.adj_ws_before = seen_non_ws && last_ws;
+            b.ruby_left = cur_ruby_left;
+        }
+        if is_ruby_tok(t) {
+            cur_ruby_left = Some(i);
+        } else if !is_transparent_obj_tok(t) && !is_ws_only_tok(t) {
+            cur_ruby_left = None;
         }
         let text = tok_plain(t);
         if let Some(last_c) = text.chars().next_back() {
@@ -2735,10 +2743,17 @@ fn token_ruby_boundaries(toks: &[Tok<'_>]) -> Vec<RubyBoundary> {
     }
     let mut seen_non_ws = false;
     let mut next_ws = false;
+    let mut cur_ruby_right: Option<usize> = None;
     for (i, t) in toks.iter().enumerate().rev() {
         if let Some(b) = bounds.get_mut(i) {
             b.after = seen_non_ws;
             b.adj_ws_after = seen_non_ws && next_ws;
+            b.ruby_right = cur_ruby_right;
+        }
+        if is_ruby_tok(t) {
+            cur_ruby_right = Some(i);
+        } else if !is_transparent_obj_tok(t) && !is_ws_only_tok(t) {
+            cur_ruby_right = None;
         }
         let text = tok_plain(t);
         if let Some(first_c) = text.chars().next() {
@@ -2770,6 +2785,7 @@ fn resolve_ruby_boundary_ws(ops: &[DiffOp], ta: &[Tok<'_>], bounds_a: &[RubyBoun
             let op = ops[k];
             out.push(op);
             if op.consumes_a() {
+                ctx.advance_a(i, op);
                 i += 1;
             }
             if op.consumes_b() {
@@ -2807,8 +2823,8 @@ fn word_diff_keys(
                     let boundary = TextRubyBoundary {
                         before_non_ws: b.before,
                         after_non_ws: b.after,
-                        ruby_left: ruby_left_idx(toks, i).is_some(),
-                        ruby_right: ruby_right_idx(toks, i).is_some(),
+                        ruby_left: b.ruby_left.is_some(),
+                        ruby_right: b.ruby_right.is_some(),
                         adj_ws_before: b.adj_ws_before,
                         adj_ws_after: b.adj_ws_after,
                     };
