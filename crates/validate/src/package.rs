@@ -295,9 +295,9 @@ pub(crate) struct Package {
     /// Main target established by a complete, unambiguous root relationships source,
     /// even when the archive body budget prevents ordinary owner-dependent checks.
     pub observed_main: Option<String>,
-    /// Whether root `_rels/.rels` discovery or parsing lost evidence (unnamed entry, collapsed or
-    /// unexamined duplicate, suffix root, truncated root, or an edge-incomplete duplicate root
-    /// variant), leaving main selection open across all main-typed parts.
+    /// Whether root `_rels/.rels` discovery or parsing lost evidence (unnamed entry, reader-collapsed
+    /// or unexamined exact-key duplicate, suffix root, truncated root, or an edge-incomplete
+    /// duplicate root variant), leaving main selection open across all main-typed parts.
     pub root_selection_truncated: bool,
     /// Lowercased internal `officeDocument` targets named across examined duplicate `_rels/.rels`
     /// variants when the root inventory is complete (`!root_selection_truncated`); empty otherwise.
@@ -461,7 +461,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
         return None;
     }
-    let (mut collapsed_names, unexplained, unexamined_reader_dups) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (mut collapsed_names, reader_collapsed_names, unexplained, unexamined_reader_dups) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
@@ -537,6 +537,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     acc.ran("PKG-NO-MAIN");
     let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
+    let package_rels_reader_collapsed = reader_collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_present = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
     let suffix_rels = suffix_rels_set(&zip, limit);
@@ -553,7 +554,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let root_rels_truncated = rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.truncated);
     let root_rels_edges_incomplete = rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.edges_incomplete);
     let root_selection_truncated = unnamed_entry
-        || package_rels_collapsed
+        || package_rels_reader_collapsed
         || root_has_unexamined_duplicate
         || root_in_entry_suffix
         || root_rels_truncated
@@ -580,7 +581,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let (reachable, reachable_custom_xml, walk_truncated, _) =
-        reachability(&rels, &collapsed_names, suffix_rels.as_ref(), unexamined_reader_dups, unexamined_duplicate_names.as_ref());
+        reachability(&rels, &reader_collapsed_names, suffix_rels.as_ref(), unexamined_reader_dups, unexamined_duplicate_names.as_ref());
     let reachable_truncated = unnamed_entry || walk_truncated;
     Some(Package {
         entries,
@@ -1081,10 +1082,14 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
 }
 
 /// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
-fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool, bool) {
+/// Returns `(collapsed_names, reader_collapsed_names, unexplained, unexamined_reader_dups)`, where
+/// `collapsed_names` tracks leading-slash-trimmed OPC name ambiguity and `reader_collapsed_names`
+/// tracks leading-slash-trimmed names whose exact decoded reader key actually collapsed multiple
+/// records in the zip reader (hiding at least one body).
+fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, HashSet<String>, bool, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY";
-        collections: "field.decoded_names*1,field.entries*1,type.HashMap*4,type.HashSet*3,type.Vec*1";
+        collections: "field.decoded_names*1,field.entries*1,type.HashMap*4,type.HashSet*6,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1098,7 +1103,7 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         // The selection helper has already distinguished unparsed from disputed bytes in
         // its note. Neither path ran duplicate checking, so neither may claim a clean PASS.
         acc.set_incomplete();
-        return (HashSet::new(), false, true);
+        return (HashSet::new(), HashSet::new(), false, true);
     };
     acc.ran("PKG-DUP-ENTRY");
     // Reader multiplicity (exact decoded names before leading-slash removal) and OPC package-name
@@ -1111,6 +1116,12 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         *counts.entry(n.trim_start_matches('/')).or_default() += 1;
     }
     let reader_excess: u64 = reader_counts.values().map(|c| c.saturating_sub(1) as u64).sum();
+    let mut reader_collapsed_names = HashSet::new();
+    for (n, c) in &reader_counts {
+        if *c > 1 {
+            reader_collapsed_names.insert(n.trim_start_matches('/').to_string());
+        }
+    }
     let complete_slash_ambiguity = !dir.truncated && counts.len() < reader_counts.len();
     let mut dups: Vec<&str> = counts.into_iter().filter(|(_, c)| *c > 1).map(|(n, _)| n).collect();
     dups.sort_unstable();
@@ -1143,7 +1154,7 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         acc.set_incomplete();
     }
     let unexamined_reader_dups = dir.truncated && i128::from(dir.total) != unique_count as i128 + i128::from(reader_excess);
-    (collapsed_names, unexplained, unexamined_reader_dups)
+    (collapsed_names, reader_collapsed_names, unexplained, unexamined_reader_dups)
 }
 
 /// A complete directory must account for every reader entry and decoded duplicate.
@@ -1900,7 +1911,7 @@ fn suffix_rels_set(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> Option
 /// and `(peak_pending, peak_scheduling_keys)` bounds.
 fn reachability(
     rels: &[RelsPart],
-    collapsed_names: &HashSet<String>,
+    reader_collapsed_names: &HashSet<String>,
     suffix_rels: Option<&CompleteSet<String>>,
     unexamined_reader_dups: bool,
     unexamined_duplicate_names: Option<&SuffixDuplicates>,
@@ -1917,7 +1928,7 @@ fn reachability(
     let has_unexamined_dup =
         |lower: &str| unexamined_reader_dups && unexamined_duplicate_names.is_none_or(|names| !names.folded.missing(&lower.to_string()));
     let in_suffix = |lower: &str| suffix_rels.is_none_or(|names| !names.missing(&lower.to_string()));
-    let is_collapsed = |lower: &str| collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(lower));
+    let is_reader_collapsed = |lower: &str| reader_collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(lower));
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, r) in rels.iter().enumerate() {
         by_name.entry(r.name.to_ascii_lowercase()).or_default().push(i);
@@ -1925,13 +1936,19 @@ fn reachability(
     let mut peak_scheduling_keys = by_name.len();
     let mut seen = HashSet::from(["[content_types].xml".to_string(), "_rels/.rels".to_string()]);
     let mut custom_xml = HashSet::new();
-    let mut truncated = in_suffix("_rels/.rels") || has_unexamined_dup("_rels/.rels") || is_collapsed("_rels/.rels");
+    let mut truncated = in_suffix("_rels/.rels") || has_unexamined_dup("_rels/.rels") || is_reader_collapsed("_rels/.rels");
     let mut pending: Vec<usize> = by_name.remove("_rels/.rels").unwrap_or_default();
     let mut peak_pending = pending.len();
     while let Some(index) = pending.pop() {
         let rp = &rels[index];
         let rp_lower = rp.name.to_ascii_lowercase();
-        if rp.edges_incomplete || rp.truncated || rp.unreadable || in_suffix(&rp_lower) || has_unexamined_dup(&rp_lower) || is_collapsed(&rp_lower) {
+        if rp.edges_incomplete
+            || rp.truncated
+            || rp.unreadable
+            || in_suffix(&rp_lower)
+            || has_unexamined_dup(&rp_lower)
+            || is_reader_collapsed(&rp_lower)
+        {
             truncated = true;
         }
         for rel in &rp.rels {
@@ -1942,7 +1959,7 @@ fn reachability(
                 }
                 seen.insert(key);
                 let next_rels = rels_part_name(target).to_ascii_lowercase();
-                if !truncated && (in_suffix(&next_rels) || has_unexamined_dup(&next_rels)) {
+                if !truncated && (in_suffix(&next_rels) || has_unexamined_dup(&next_rels) || is_reader_collapsed(&next_rels)) {
                     truncated = true;
                 }
                 if let Some(indices) = by_name.remove(&next_rels) {
