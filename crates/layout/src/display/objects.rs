@@ -573,12 +573,12 @@ fn face_runs<'a>(
 
 /// Repair only clusters whose chosen face cannot shape their marks. Keep adjacent clusters on the
 /// same face together and leave the original run intact when no whole-cluster face is available.
-fn combining_mark_runs<'a>(
-    runs: Vec<(FaceRef, &'a str)>,
+fn combining_mark_runs(
+    runs: Vec<(FaceRef, &str)>,
     primary: FaceRef,
     bold: bool,
     diagram_face: impl Fn(&str) -> Option<FaceRef>,
-) -> Vec<(FaceRef, &'a str)> {
+) -> Vec<(FaceRef, &str)> {
     let mut out = Vec::with_capacity(runs.len());
     for (face, text) in runs {
         let (mut from, mut active) = (0, face);
