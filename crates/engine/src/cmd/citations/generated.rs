@@ -12,13 +12,17 @@ use wordcraft_doc::section::NumFormat;
 
 /// The TOC field for `references.tableOfFigures` (ECMA-376 §17.16.5.68): `\c "<label>"` lists the
 /// captions that label's SEQ field numbers, `\a "<label>"` lists them without their label and
-/// number; `\n` leaves page numbers out and `\p " "` puts them right after the text.
+/// number; `\h` turns entries into hyperlinks to their captions; `\n` leaves page numbers out
+/// and `\p " "` puts them right after the text.
 pub fn figures_instr(v: &Value) -> String {
     let label: String = p::str(v, "label").unwrap_or("Figure").chars().filter(|c| !matches!(c, '"' | '\\') && !c.is_control()).take(40).collect();
     let ident = seq_ident(&label);
     let ident = if ident.is_empty() { "Figure".to_string() } else { ident };
     let on = |k: &str| p::bool(v, k).unwrap_or(true);
     let mut s = format!("TOC \\{} \"{ident}\"", if on("includeLabel") { 'c' } else { 'a' });
+    if on("hyperlinks") {
+        s.push_str(" \\h");
+    }
     if !on("pageNumbers") {
         s.push_str(" \\n");
     } else if !on("rightAlign") {
@@ -317,6 +321,11 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         while s.doc.body.get(i + 1).and_then(|b| b.as_para()).is_some_and(is_list_entry) {
             s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
         }
+        if figures_label(&kind).is_some() {
+            rebuild_figures(s, i, leader, &kind)?;
+            i += 1;
+            continue;
+        }
         let lines = entries_for(s, &kind);
         let width = crate::cmd::page::sect(s).text_width();
         for (k, (text, hanging)) in lines.into_iter().enumerate() {
@@ -361,6 +370,73 @@ fn page_of(s: &mut Session, formats: &[NumFormat], pos: &Pos) -> (usize, String)
     page_at(&l, formats, pos).map_or_else(|| (0, "1".into()), |(i, n, fmt)| (i, page_text(n, fmt)))
 }
 
+/// Rebuilds a table of figures (`TOC \c` or `TOC \a`) at body block `list_block`.
+/// When `\h` is set, bookmarks each caption with `_Toc…`, links the entry text to it, and writes
+/// a `PAGEREF … \h` page-number field using two layout passes so entries below update accurately.
+fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: &str) -> Result<(), CmdError> {
+    let Some(ident) = figures_label(kind) else { return Ok(()) };
+    let f = FieldCode::parse(kind);
+    let bare = f.has('a');
+    let label_text = ident.replace('_', " ");
+    let mut entries: Vec<(Path, String, usize)> = Vec::new();
+    for path in s.doc.para_paths(StoryRef::Body) {
+        let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        if captioned_as(&s.doc, p, &ident) {
+            let text = if bare { caption_body(p, &label_text) } else { p.plain_text() };
+            let lead = p.text.bytes().take_while(|b| *b == 0x0C).count();
+            entries.push((path, text, lead));
+        }
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let bookmarks: Vec<Option<String>> = if f.has('h') {
+        let mut out = Vec::with_capacity(entries.len());
+        for (path, _, lead) in &entries {
+            out.push(Some(crate::cmd::references::bookmark_heading(s, path, *lead)?));
+        }
+        out
+    } else {
+        vec![None; entries.len()]
+    };
+    let show_page = !f.has('n');
+    let sep = f.arg('p').unwrap_or("\t");
+    let width = crate::cmd::page::sect(s).text_width();
+    let formats = page_formats(s);
+    let passes = if show_page { 2 } else { 1 };
+    for pass in 0..passes {
+        s.touch();
+        let l = s.layout();
+        if pass == 1 {
+            for _ in 0..entries.len() {
+                s.doc.remove_block(StoryRef::Body, &Path::top(list_block + 1))?;
+            }
+        }
+        let shift = if pass == 0 { 0 } else { entries.len() };
+        for (k, (path, text, lead)) in entries.iter().enumerate() {
+            let mut target = path.clone();
+            if let Some(top) = target.0.first_mut()
+                && (*top as usize) > list_block
+            {
+                *top = top.saturating_add(u32::try_from(shift).unwrap_or(u32::MAX));
+            }
+            let page = if show_page {
+                page_at(&l, &formats, &Pos { story: StoryRef::Body, path: target, off: *lead })
+                    .map_or_else(|| "1".into(), |(_, n, fmt)| page_text(n, fmt))
+            } else {
+                String::new()
+            };
+            let mut para = crate::cmd::references::linked_entry_para(text.clone(), sep, &page, show_page, bookmarks[k].as_deref(), ENTRY_STYLE)?;
+            if show_page && sep.contains('\t') {
+                para.props.tabs = Some(vec![TabStop { pos: width - 0.5, align: TabAlign::Right, leader }]);
+            }
+            s.doc.insert_block(StoryRef::Body, &Path::top(list_block + 1 + k), Block::Para(para))?;
+        }
+    }
+    s.touch();
+    Ok(())
+}
+
 /// Entry lines (text, hanging indent) for a generated list.
 fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
     if kind.starts_with("BIBLIOGRAPHY") {
@@ -373,17 +449,8 @@ fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
     }
     // Collect marks with positions.
     let mut marks: Vec<(String, Pos)> = Vec::new();
-    let figures = figures_label(kind);
-    let bare = FieldCode::parse(kind).has('a');
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        if let Some(ident) = &figures {
-            if captioned_as(&s.doc, p, ident) {
-                let text = if bare { caption_body(p, &ident.replace('_', " ")) } else { p.plain_text() };
-                marks.push((text, Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
-            }
-            continue;
-        }
         for off in p.object_offsets() {
             if let Some(InlineObject::Field { instr, .. }) = p.object_at(off) {
                 let t = instr.trim_start();
@@ -401,12 +468,6 @@ fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
         let mut v = Vec::new();
         for path in s.doc.para_paths(StoryRef::Body) {
             let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-            if let Some(ident) = &figures {
-                if captioned_as(&s.doc, p, ident) {
-                    v.push(Pos { story: StoryRef::Body, path: path.clone(), off: 0 });
-                }
-                continue;
-            }
             for off in p.object_offsets() {
                 if let Some(InlineObject::Field { instr, .. }) = p.object_at(off) {
                     let want = if kind.starts_with("INDEX") { "XE" } else { "TA" };
@@ -424,12 +485,6 @@ fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
         if let Some(x) = with_pages.get_mut(i) {
             x.1 = pg;
         }
-    }
-    if figures.is_some() {
-        // `\n` without page numbers; `\p` the separator before them (a tab by default).
-        let f = FieldCode::parse(kind);
-        let sep = f.arg('p').unwrap_or("\t");
-        return with_pages.into_iter().map(|(t, p)| (if f.has('n') { t } else { format!("{t}{sep}{}", p.1) }, false)).collect();
     }
     // Index / TOA: group by entry, sort, list pages.
     let lang = crate::cmd::default_lang(s);

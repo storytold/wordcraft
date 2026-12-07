@@ -278,7 +278,7 @@ fn table_of_figures_for_each_caption_label() {
     s.run("text.newParagraph", &json!({})).unwrap();
     s.run("references.tableOfFigures", &json!({})).unwrap();
     let instrs: Vec<String> = fields(&s).into_iter().map(|(i, _)| i).filter(|i| i.starts_with("TOC")).collect();
-    assert_eq!(instrs, [r#"TOC \c "Table""#, r#"TOC \c "Photo_Plate""#, r#"TOC \c "Figure""#]);
+    assert_eq!(instrs, [r#"TOC \c "Table" \h"#, r#"TOC \c "Photo_Plate" \h"#, r#"TOC \c "Figure" \h"#]);
     let want = [
         ("Table 1: Press\t1", TabLeader::Hyphen),
         ("Photo Plate 1: Rock\t1", TabLeader::Dot),
@@ -299,11 +299,12 @@ fn table_of_figures_for_each_caption_label() {
 /// `\n` without page numbers, `\p " "` with the page right after the text.
 #[test]
 fn table_of_figures_options() {
-    assert_eq!(figures_instr(&json!({})), r#"TOC \c "Figure""#);
-    assert_eq!(figures_instr(&json!({"label": "Table", "includeLabel": false})), r#"TOC \a "Table""#);
-    assert_eq!(figures_instr(&json!({"pageNumbers": false})), r#"TOC \c "Figure" \n"#);
-    assert_eq!(figures_instr(&json!({"rightAlign": false})), r#"TOC \c "Figure" \p " ""#);
-    assert_eq!(figures_instr(&json!({"label": "\"\\ "})), r#"TOC \c "Figure""#, "an empty label is Figure");
+    assert_eq!(figures_instr(&json!({})), r#"TOC \c "Figure" \h"#);
+    assert_eq!(figures_instr(&json!({"label": "Table", "includeLabel": false})), r#"TOC \a "Table" \h"#);
+    assert_eq!(figures_instr(&json!({"hyperlinks": false})), r#"TOC \c "Figure""#);
+    assert_eq!(figures_instr(&json!({"pageNumbers": false})), r#"TOC \c "Figure" \h \n"#);
+    assert_eq!(figures_instr(&json!({"rightAlign": false})), r#"TOC \c "Figure" \h \p " ""#);
+    assert_eq!(figures_instr(&json!({"label": "\"\\ "})), r#"TOC \c "Figure" \h"#, "an empty label is Figure");
     for (params, entry) in [
         (json!({"includeLabel": false}), "The kiln\t1"),
         (json!({"pageNumbers": false}), "Figure 1: The kiln"),
@@ -981,4 +982,100 @@ fn a_ref_bookmark_before_a_page_break_reads_the_heading_page() {
     assert_eq!(pageref(&s), ("PAGEREF _Ref000000003 \\h".to_string(), "2".to_string()));
     crate::cmd::references::update_fields_in(&mut s, true).unwrap();
     assert_eq!(pageref(&s).1, "2");
+}
+
+/// #10026: Table of Figures and Table of Tables entries link both their text and their `PAGEREF`
+/// page numbers to `_Toc` bookmarks on their captions, survive updates without duplicate
+/// bookmarks (even alongside `_Ref` cross-references), and round-trip through `.docx`.
+#[test]
+fn table_of_figures_and_tables_link_entries_and_pagerefs() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Lists\nPic\nGrid\n"));
+    for (target, label, text) in [("Pic", "Figure", "Kiln"), ("Grid", "Table", "Specs")] {
+        s.run("select.text", &json!({"text": target})).unwrap();
+        s.run("references.caption", &json!({"label": label, "text": text})).unwrap();
+    }
+    // Push the captioned figures/tables onto Page 2 and add a `_Ref` cross-reference bookmark on Figure 1.
+    s.run("select.text", &json!({"text": "Pic"})).unwrap();
+    s.run("caret.home", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "page"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "figure", "target": "Figure 1", "show": "number"})).unwrap();
+
+    s.run("select.text", &json!({"text": "Lists"})).unwrap();
+    s.run("caret.end", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    let after_fig = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().starts_with("Figure 1: Kiln\t"))).unwrap();
+    let len = s.doc.body[after_fig].as_para().unwrap().len();
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(after_fig), off: len });
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Table"})).unwrap();
+
+    let entries: Vec<_> = s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).collect();
+    assert_eq!(entries.len(), 2, "one Figure entry + one Table entry");
+    for (entry, expected_text) in entries.iter().zip(["Figure 1: Kiln", "Table 1: Specs"]) {
+        assert_eq!(entry.plain_text(), format!("{expected_text}\t2"));
+        let link = entry.runs[0].props.link.as_deref().expect("entry text must carry a #_Toc link");
+        let bookmark = link.strip_prefix('#').expect("internal # bookmark link");
+        assert!(bookmark.starts_with("_Toc"), "{link}");
+        assert!(s.doc.bookmarks().iter().any(|(n, _)| n == bookmark), "bookmark {bookmark} missing");
+        let pageref = entry.objects.iter().find_map(|o| match o {
+            InlineObject::Field { instr, result, .. } if instr.starts_with("PAGEREF ") => Some((instr.clone(), result.clone())),
+            _ => None,
+        });
+        assert_eq!(pageref, Some((format!("PAGEREF {bookmark} \\h"), "2".into())));
+    }
+
+    // Re-updating must reuse existing `_Toc` bookmarks rather than creating new ones.
+    let toc_count = s.doc.bookmarks().iter().filter(|(n, _)| n.starts_with("_Toc")).count();
+    assert_eq!(toc_count, 2);
+    s.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(s.doc.bookmarks().iter().filter(|(n, _)| n.starts_with("_Toc")).count(), 2);
+
+    // DOCX round-trip keeps the entry hyperlinks, `PAGEREF \h`, and `_Toc` bookmarks.
+    let bytes = wordcraft_docx::write(&s.doc).expect("docx write");
+    let mut reopened = Session::new(wordcraft_docx::read(&bytes).expect("docx read"));
+    for prefix in ["Figure 1: Kiln", "Table 1: Specs"] {
+        let p = reopened.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.plain_text().starts_with(prefix)).unwrap();
+        let link = p.props_of_char(0).link.clone().expect("reopened entry keeps hyperlink");
+        let bm = link.strip_prefix('#').unwrap();
+        assert!(p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, .. } if instr == &format!("PAGEREF {bm} \\h"))));
+    }
+    reopened.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(list_entries(&reopened).iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["Figure 1: Kiln\t2", "Table 1: Specs\t2"]);
+
+    // `hyperlinks: false` emits no `_Toc` bookmarks and no `PAGEREF`, while `pageNumbers: false` still links text.
+    let mut plain = Session::new(wordcraft_doc::Document::from_text("Kiln\n"));
+    plain.run("select.text", &json!({"text": "Kiln"})).unwrap();
+    plain.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    plain.run("caret.docEnd", &json!({})).unwrap();
+    plain.run("references.tableOfFigures", &json!({"hyperlinks": false})).unwrap();
+    assert!(plain.doc.bookmarks().is_empty(), "no hyperlinks -> no _Toc bookmarks");
+    assert!(fields(&plain).iter().all(|(i, _)| !i.starts_with("PAGEREF")));
+
+    let mut no_pages = Session::new(wordcraft_doc::Document::from_text("Kiln\n"));
+    no_pages.run("select.text", &json!({"text": "Kiln"})).unwrap();
+    no_pages.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    no_pages.run("caret.docEnd", &json!({})).unwrap();
+    no_pages.run("references.tableOfFigures", &json!({"pageNumbers": false})).unwrap();
+    let entry = no_pages.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    assert!(entry.runs[0].props.link.as_deref().is_some_and(|l| l.starts_with("#_Toc")));
+    assert!(entry.objects.is_empty());
+}
+
+/// #10026: inserting a large Table of Figures above captions recomputes page numbers in a second
+/// layout pass so captions pushed onto page 2 report page `2`.
+#[test]
+fn table_of_figures_two_pass_updates_page_after_insertion() {
+    let body: String = (1..=45).map(|k| format!("Fig {k}")).collect::<Vec<_>>().join("\n");
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("Top\n{body}")));
+    for k in 1..=45 {
+        s.run("select.text", &json!({"text": format!("Fig {k}")})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": format!("Item {k}")})).unwrap();
+    }
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    let last_entry = s.doc.body.iter().filter_map(|b| b.as_para()).rfind(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    let page = last_entry.plain_text().split('\t').nth(1).unwrap().to_string();
+    assert!(page.parse::<usize>().unwrap() >= 2, "pushed captions must report page >= 2, got {page:?}");
 }

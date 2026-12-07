@@ -1,4 +1,4 @@
-use craft::behavior::{Mixed, Selection, SelectionChange, keyed};
+use craft::behavior::{keyed, Mixed, Selection, SelectionChange};
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
@@ -13,15 +13,15 @@ use craft::ui::runtime::env::Label;
 use craft::ui::text::NumberField;
 use egui::Ui;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use wordcraft_doc::StyleKind;
 use wordcraft_engine::cmd::references::FieldCode;
 
 use super::index::{body_field, leaders};
 use super::labels::caption_labels;
 use super::sample::{leader_char, sample_card};
+use crate::dialogs::host::{open_form, open_form_with, Asks, ChildAnswer, DialogHooks, FormHost, WordForm};
 use crate::WordApp;
-use crate::dialogs::host::{Asks, ChildAnswer, DialogHooks, FormHost, WordForm, open_form, open_form_with};
 
 // ---------------------------------------------------------------------------------------------
 // Table of Contents
@@ -139,6 +139,7 @@ impl WordForm for TocForm {
             .label(Label::from(tl!("Page numbers at the right margin").to_string()))
             .enabled(self.page_numbers)
             .show(ui);
+        Checkbox::new(Bind::bound(&mut self.hyperlinks)).label(Label::from(tl!("Link entries to their captions").to_string())).show(ui);
         let title = Label::from(tl!("Tab leader:").to_string());
         let entries = leaders();
         let leader = Field::new(title.clone())
@@ -368,6 +369,7 @@ pub struct FiguresForm {
     pub include_label: bool,
     pub page_numbers: bool,
     pub right_align: bool,
+    pub hyperlinks: bool,
     pub leader: String,
 }
 
@@ -380,6 +382,7 @@ impl FiguresForm {
             include_label: true,
             page_numbers: true,
             right_align: true,
+            hyperlinks: true,
             leader: "dot".into(),
         }
     }
@@ -391,6 +394,7 @@ impl FiguresForm {
             "includeLabel": self.include_label,
             "pageNumbers": self.page_numbers,
             "rightAlign": self.right_align,
+            "hyperlinks": self.hyperlinks,
             "tabLeader": self.leader,
         })
     }
@@ -437,6 +441,7 @@ impl WordForm for FiguresForm {
             .label(Label::from(tl!("Page numbers at the right margin").to_string()))
             .enabled(self.page_numbers)
             .show(ui);
+        Checkbox::new(Bind::bound(&mut self.hyperlinks)).label(Label::from(tl!("Link entries to their captions").to_string())).show(ui);
         let title = Label::from(tl!("Tab leader:").to_string());
         let entries = leaders();
         let leader = Field::new(title.clone())

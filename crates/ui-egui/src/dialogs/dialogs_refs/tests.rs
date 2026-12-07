@@ -4,8 +4,8 @@ use wordcraft_doc::{InlineObject, StoryRef};
 use wordcraft_engine::Session;
 
 use super::*;
+use crate::dialogs::host::{close_all, open_form, FormHost, WordForm};
 use crate::Services;
-use crate::dialogs::host::{FormHost, WordForm, close_all, open_form};
 
 fn app(text: &str) -> WordApp {
     WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), Services::default())
@@ -301,8 +301,8 @@ fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
 
     use egui::accesskit::{Role, Toggled};
     use egui_kittest::kittest::{NodeT, Queryable};
-    use wordcraft_doc::Path;
     use wordcraft_doc::props::{TabAlign, TabLeader};
+    use wordcraft_doc::Path;
 
     let mut a = app("Kilns are hot.");
     a.run("select.text", json!({"text": "Kilns"})).unwrap();
@@ -397,8 +397,8 @@ fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
 fn index_dialog_and_update_preserve_the_leader_for_a_hidden_tab() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
-    use wordcraft_doc::Path;
     use wordcraft_doc::props::{CharProps, TabAlign, TabLeader, TabStop};
+    use wordcraft_doc::Path;
 
     let mut a = app("Kilns are hot.");
     a.session.view.marks = false;
@@ -499,6 +499,7 @@ fn table_of_figures_dialog_picks_the_caption_label() {
     assert_eq!(a.run("references.tableOfFigures", json!({})).unwrap(), json!({"pending": "tableOfFigures"}));
     let mut f = form::<FiguresForm>(&a);
     assert_eq!(f.label, "Figure");
+    assert!(f.hyperlinks, "hyperlinks should default on");
     assert_eq!(f.labels, ["Equation", "Figure", "Table", "Specimen"]);
     f.label = "Table".into();
     f.leader = "underscore".into();
@@ -530,7 +531,7 @@ fn table_of_figures_dialog_picks_the_caption_label() {
     h.run_steps(3);
     assert!(!is_open::<FiguresForm>(h.state()), "OK closes the dialog");
     let mut a = h.into_state();
-    assert!(instrs(&a).contains(&r#"TOC \c "Table""#.to_string()), "{:?}", instrs(&a));
+    assert!(instrs(&a).contains(&r#"TOC \c "Table" \h"#.to_string()), "{:?}", instrs(&a));
     let entries: Vec<(String, Option<wordcraft_doc::props::TabLeader>)> = a
         .session
         .doc
@@ -548,8 +549,14 @@ fn table_of_figures_dialog_picks_the_caption_label() {
     f.include_label = false;
     f.right_align = false;
     a.run("references.tableOfFigures", f.params()).unwrap();
-    assert!(instrs(&a).contains(&r#"TOC \a "Specimen" \p " ""#.to_string()), "{:?}", instrs(&a));
+    assert!(instrs(&a).contains(&r#"TOC \a "Specimen" \h \p " ""#.to_string()), "{:?}", instrs(&a));
     assert!(a.session.doc.plain_text(StoryRef::Body).contains("Rock 1"));
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("ui.dialog", json!({"name": "tableOfFigures"})).unwrap();
+    let mut f2 = form::<FiguresForm>(&a);
+    f2.hyperlinks = false;
+    a.run("references.tableOfFigures", f2.params()).unwrap();
+    assert!(instrs(&a).contains(&r#"TOC \c "Figure""#.to_string()), "{:?}", instrs(&a));
 }
 
 /// #402: Insert Citation without a source opens Create Source; the type picks the fields,
