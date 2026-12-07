@@ -18,7 +18,7 @@ const MAX_ISSUES: usize = 500;
 /// This many empty paragraphs in a row look like spacing made with Enter.
 const BLANK_RUN: usize = 3;
 
-/// The checker's findings for `doc`, errors first, then warnings, then tips (each in document order).
+/// The checker's findings for `doc`, errors first, then warnings, then tips.
 pub fn check(doc: &Document) -> Vec<Value> {
     let mut c = Checker { doc, issues: Vec::new() };
     c.run();
@@ -27,6 +27,7 @@ pub fn check(doc: &Document) -> Vec<Value> {
         Some("warning") => 1,
         _ => 2,
     };
+    c.visual_headings();
     c.issues.sort_by_key(rank);
     c.issues.truncate(MAX_ISSUES);
     c.issues
@@ -255,6 +256,76 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Require a short standalone label and a substantially longer paragraph underneath it.
+const VISUAL_HEADING_LENGTH: usize = 80;
+
+fn is_visual_heading_label(text: &str) -> bool {
+    text.chars().next().is_some_and(char::is_alphabetic)
+        && text.chars().take(VISUAL_HEADING_LENGTH + 1).count() <= VISUAL_HEADING_LENGTH
+        && !text.contains(['\n', '\r', '\t'])
+        && !text.ends_with(['.', '!', '?', ':', ';'])
+}
+
+fn visual_heading_size(doc: &Document, label: &Paragraph, prose: &Paragraph) -> Option<f32> {
+    if label.props.style.as_deref().is_some_and(|style| style != "Normal")
+        || label.props.list_item.is_some()
+        || label.section.is_some()
+        || !label.objects.is_empty()
+        || !is_visual_heading_label(label.text.trim())
+        || prose.text.trim().chars().take(VISUAL_HEADING_LENGTH + 1).count() <= VISUAL_HEADING_LENGTH
+    {
+        return None;
+    }
+    let para = doc.styles.resolve_para(&label.props);
+    if para.outline_level.is_some()
+        || para.numbering.is_some_and(|list| list.num != 0)
+        || doc.styles.resolve_para(&prose.props).outline_level.is_some()
+    {
+        return None;
+    }
+    let label_size = label.runs.iter().try_fold(f32::INFINITY, |size, run| {
+        let style = doc.styles.resolve_char(label.props.style.as_deref(), &run.props);
+        (style.bold && !style.hidden && run.props.del.is_none()).then_some(size.min(style.size))
+    })?;
+    let prose_size = prose.runs.iter().try_fold(0.0_f32, |size, run| {
+        let style = doc.styles.resolve_char(prose.props.style.as_deref(), &run.props);
+        (!style.hidden && run.props.del.is_none()).then_some(size.max(style.size))
+    })?;
+    (label_size.is_finite() && prose_size > 0.0 && label_size >= prose_size * 1.25).then_some(label_size)
+}
+
+impl Checker<'_> {
+    /// A repeated label/prose pattern provides stronger evidence than a single prominent line.
+    fn visual_headings(&mut self) {
+        let doc = self.doc;
+        let mut previous: Option<(usize, f32)> = None;
+        let mut in_group = false;
+        for (index, (label, prose)) in doc.body.iter().zip(doc.body.iter().skip(1)).enumerate() {
+            let Some((label, prose)) = label.as_para().zip(prose.as_para()) else { continue };
+            let Some(size) = visual_heading_size(doc, label, prose) else { continue };
+            let matched = previous.filter(|(last, last_size)| index == last + 2 && (size - last_size).abs() < 0.1);
+            if let Some((last, _)) = matched {
+                if !in_group {
+                    self.visual_heading_at(last);
+                }
+                self.visual_heading_at(index);
+            }
+            in_group = matched.is_some();
+            previous = Some((index, size));
+        }
+    }
+
+    fn visual_heading_at(&mut self, index: usize) {
+        let pos = Pos::body(index, 0);
+        self.push(json!({
+            "kind": "warning", "rule": "visualHeading",
+            "issue": "This line looks like a heading but is not in the document outline",
+            "where": pos.path.0, "pos": pos,
+            "fix": "Choose the appropriate heading level in Home > Styles",
+        }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -277,6 +348,81 @@ mod tests {
     fn contrast_ratio_matches_wcag() {
         assert!((super::contrast_ratio(Rgb::BLACK, Rgb::WHITE) - 21.0).abs() < 0.01);
         assert!((super::contrast_ratio(Rgb(0x77, 0x77, 0x77), Rgb::WHITE) - 4.48).abs() < 0.01);
+    }
+
+    const PROSE: &str = "The class will read the chapter before the first meeting and bring one question for discussion.";
+
+    fn heading_fixture(labels: &[&str]) -> Document {
+        let text = labels.iter().flat_map(|label| [*label, PROSE]).collect::<Vec<_>>().join("\n");
+        let mut doc = Document::from_text(&text);
+        doc.core.title = "Course handout".into();
+        doc
+    }
+
+    fn style_heading_labels(doc: &mut Document, labels: &[usize], size: f32) {
+        use wordcraft_doc::{Path, StoryRef};
+
+        for &index in labels {
+            let p = doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+            p.format(0, p.text.len(), &|props| {
+                props.bold = Some(true);
+                props.size = Some(size);
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn accessibility_reports_repeated_visual_heading_labels() {
+        let mut doc = heading_fixture(&["Week one overview", "Reading list", "Assignment"]);
+        style_heading_labels(&mut doc, &[0, 2, 4], 20.0);
+        let mut s = Session::new(doc);
+        let before = s.sel.clone();
+        let report = s.run("file.accessibility", &json!({})).unwrap();
+        let warnings: Vec<_> = report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "visualHeading").collect();
+        let positions: Vec<_> = warnings.iter().map(|i| i["pos"].clone()).collect();
+        assert_eq!(positions, [0, 2, 4].map(|i| json!({"story": "body", "path": [i], "off": 0})));
+        assert!(warnings.iter().all(|issue| issue["kind"] == "warning" && issue["action"].is_null()));
+        assert_eq!(s.sel, before);
+    }
+
+    #[test]
+    fn accessibility_visual_headings_distinguish_titles_prose_and_outline() {
+        use wordcraft_doc::{Path, StoryRef};
+
+        let mut real = heading_fixture(&["Week one overview", "Reading list"]);
+        style_heading_labels(&mut real, &[0, 2], 20.0);
+        for (index, level) in [(0, 0), (2, 2)] {
+            let p = real.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+            p.props.outline_level = Some(level);
+        }
+        assert_eq!(rules(&mut Session::new(real)), [("warning".into(), "headingOrder".into())]);
+
+        let mut front = heading_fixture(&["Course handout", "A single callout"]);
+        style_heading_labels(&mut front, &[0, 2], 20.0);
+        front.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Title".into());
+        let mut emphasis = heading_fixture(&["Important", "Check the figures"]);
+        style_heading_labels(&mut emphasis, &[0, 2], 11.0);
+        let mut inline = heading_fixture(&["Important note with a plain ending", "Another line with a plain ending"]);
+        for index in [0, 2] {
+            inline
+                .para_mut(StoryRef::Body, &Path::top(index))
+                .unwrap()
+                .format(0, 5, &|props| {
+                    props.bold = Some(true);
+                    props.size = Some(20.0);
+                })
+                .unwrap();
+        }
+        for doc in [
+            front,
+            emphasis,
+            inline,
+            Document::from_text("Dear Alex,\nThank you for your help.\nMorgan"),
+            Document::from_text(&[PROSE; 60].join("\n")),
+        ] {
+            assert!(!rules(&mut Session::new(doc)).iter().any(|(_, rule)| rule == "visualHeading"));
+        }
     }
 
     #[test]
