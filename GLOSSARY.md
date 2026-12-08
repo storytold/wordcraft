@@ -79,3 +79,21 @@ The question "Save changes?" asked when the last document window showing a docum
 changes is about to close. It belongs to that window and appears there; while it is up, the other
 windows wait.
 _Avoid_: Close guard, save dialog, unsaved-changes dialog
+
+## Fonts
+
+**Bundled font**:
+A font that ships inside WordCraft, so every build and platform has it.
+_Avoid_: Built-in font, embedded font (that is a font saved inside a document)
+
+**Installed font**:
+A font on the user's own machine, which WordCraft reads but does not ship.
+_Avoid_: System font, local font
+
+**Missing font**:
+A font a document names that is neither bundled nor installed, so it is drawn with a substitute and flagged.
+_Avoid_: Unavailable font, unknown font
+
+**Default font**:
+The font new documents created in WordCraft use for body text and headings.
+_Avoid_: Normal font, theme font (a document's theme fonts may differ)

@@ -149,7 +149,8 @@ pub(super) const MISSING_SANS_FONT: &str = "Calibri";
 /// Rules 2 to 4 skip a Thai font (drawn in a Thai face, #1549), a symbol font, and a font with
 /// substitutes of its own (Times New Roman is roman in every font table, and where it isn't
 /// installed Liberation Serif has its metrics; Word never meets it missing): those keep `font`,
-/// which [`wordcraft_fonts::word::resolve`] substitutes. Rules 2 and 4 also skip a fallback list
+/// which [`wordcraft_fonts::word::resolve`] substitutes. Aptos is one of these on purpose: Word would
+/// draw it per rule 4, but we draw it in the bundled Inter (docs/adr/0002-inter-default-font.md). Rules 2 and 4 also skip a fallback list
 /// (`Liberation Sans;Arial`, #5843), which its own candidates draw.
 pub(super) fn lookup_family<'f>(doc: &'f Document, font: &'f str) -> &'f str {
     lookup(doc, font, true)

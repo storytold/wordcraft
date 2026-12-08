@@ -95,12 +95,14 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn set_fonts(s: &mut Session, heading: &str, body: &str) {
+    // A style on the old heading font is a heading style, unless heading and body font are the same family.
+    let old_heading = (s.doc.settings.major_font != s.doc.settings.minor_font).then(|| s.doc.settings.major_font.clone());
     s.doc.settings.major_font = heading.into();
     s.doc.settings.minor_font = body.into();
     Arc::make_mut(&mut s.doc.styles).default_chr.font = Some(body.into());
     for st in &mut Arc::make_mut(&mut s.doc.styles).styles {
         if let Some(f) = &st.chr.font
-            && (f == styles::HEADING_FONT || st.id.starts_with("Heading") || st.id == "Title")
+            && (old_heading.as_deref() == Some(f.as_str()) || st.id.starts_with("Heading") || st.id == "Title")
         {
             st.chr.font = Some(heading.into());
         } else if st.chr.font.is_some() && st.chr.font.as_deref() != Some(heading) {
