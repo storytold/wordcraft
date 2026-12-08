@@ -23,8 +23,7 @@ use crate::WordApp;
 pub(crate) struct SetDefaultForm {
     /// The command OK runs (`format.setDefault`).
     pub command: String,
-    /// Its parameters but the scope.
-    #[serde(skip)]
+    /// Its parameters but the scope (serialised, so an agent setting `all` keeps them).
     pub params: Value,
     /// All documents based on the Normal template (else this document only).
     pub all: bool,
