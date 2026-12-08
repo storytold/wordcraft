@@ -367,7 +367,14 @@ fn should_reuse_undeletable_in_place(destination: &Path, ops: &impl SaveOps) -> 
         return false;
     }
     // Confirm the leftover temp still matches the file created by this process before attempting
-    // deletion; if identity cannot be confirmed, leave the file in place.
+    // deletion; if it was already removed externally, still clean up any leftover probe folder.
+    if matches!(fs::symlink_metadata(&record.leftover_temp), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        if let Some(dir) = &record.leftover_dir {
+            cleanup_probe_dir(dir, ops);
+        }
+        clear_undeletable_in_place_record(&record);
+        return false;
+    }
     if !confirm_leftover_temp_identity(&record) {
         clear_undeletable_in_place_record(&record);
         return false;
@@ -683,7 +690,6 @@ enum WriteNewError {
 }
 
 impl WriteNewError {
-    #[cfg(windows)]
     fn into_io(self) -> io::Error {
         match self {
             Self::Io(e) | Self::ConcurrentChange(e) => e,
@@ -1520,6 +1526,7 @@ fn restore_destination_from_backup(
             return Err(io::Error::other("destination was replaced during restore"));
         }
     }
+    streams_equal(&mut bak, dst).map_err(WriteNewError::into_io)?;
     Ok(())
 }
 
@@ -4038,6 +4045,45 @@ mod tests {
         let err = write_checked_with_ops(&path, b"AutoSave 2.", FallbackPolicy::AllowInPlace, true, |_| Ok(()), &mut ops).unwrap_err();
         assert!(err.to_string().contains("cannot exclude concurrent writers"), "{err}");
         assert_eq!(fs::read(&path).unwrap(), b"Manual 1.");
+        clear_undeletable_in_place_dest(&path);
+    }
+
+    #[test]
+    fn restore_destination_from_backup_verifies_restored_bytes() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original backup.").unwrap();
+        let mut src = OpenOptions::new().read(true).open(&path).unwrap();
+        let backup = PrivateBackup::create_from(&mut src).unwrap();
+        drop(src);
+
+        // Simulate corrupted/interleaved destination bytes after `copy_and_sync` by opening with
+        // `append(true)` so writes go to EOF before `set_len` truncates, leaving mismatched bytes.
+        fs::write(&path, b"Corrupted prefix").unwrap();
+        let mut dst = OpenOptions::new().read(true).append(true).open(&path).unwrap();
+        let err = restore_destination_from_backup(&mut dst, &backup, &path, None).unwrap_err();
+        assert!(err.to_string().contains("modified concurrently"), "{err}");
+        assert!(backup.backup_path.exists(), "backup must remain intact when restore verification fails");
+        let _ = backup.cleanup(&RealOps);
+    }
+
+    #[test]
+    fn undeletable_probe_dir_cleaned_up_when_leftover_temp_removed_externally() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Destination.").unwrap();
+        let temp = d.0.join(".wordcraft-save-ext.tmp");
+        fs::write(&temp, b"Leftover temp.").unwrap();
+        let probe_dir = d.0.join(".wordcraft-save-backup-dir-ext-1.tmp");
+        fs::create_dir(&probe_dir).unwrap();
+        fs::write(probe_dir.join("probe-1"), b"1").unwrap();
+        fs::write(probe_dir.join("probe-2"), b"2").unwrap();
+
+        record_undeletable_in_place_dest_with_dir(&path, &temp, Some(probe_dir.clone()));
+        fs::remove_file(&temp).unwrap();
+
+        assert!(!should_reuse_undeletable_in_place(&path, &RealOps));
+        assert!(!probe_dir.exists(), "probe dir must be cleaned up even when leftover_temp is already gone");
         clear_undeletable_in_place_dest(&path);
     }
 }
