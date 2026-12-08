@@ -374,14 +374,31 @@ fn tab_anywhere_in_bullet_item_indents_to_nested_levels() {
     assert_eq!(levels(&s), [Some(0), Some(0)]);
     assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Be\tta");
 
-    // Under formatting-only protection, Tab inserts a literal tab instead of writing direct numbering.
+    // Under formatting-only protection, style-inherited bullets insert a literal tab instead of writing direct numbering,
+    // while Tab at offset 0 of a directly numbered/bulleted item still demotes its level.
     let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Bullet, false);
     run(&mut s, "review.restrict", json!({"mode": "none", "formatting": true}));
     s.sel = crate::Selection::caret(Pos::body(1, 2));
     typ(&mut s, "\t");
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    typ(&mut s, "\t");
     assert_eq!(levels(&s), [Some(0), Some(0)]);
+    assert!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.is_none());
     assert!(s.doc.para_at(&Pos::body(1, 0)).unwrap().props.numbering.is_none());
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "\tAlpha");
     assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Be\tta");
+
+    let mut s_num = typed("1. One\nTwo");
+    run(&mut s_num, "review.restrict", json!({"mode": "none", "formatting": true}));
+    s_num.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s_num, "\t");
+    assert_eq!(paras(&s_num), vec![para("One", Some(0)), para("Two", Some(1))]);
+
+    let mut s_bul = typed("* One\nTwo");
+    run(&mut s_bul, "review.restrict", json!({"mode": "none", "formatting": true}));
+    s_bul.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s_bul, "\t");
+    assert_eq!(paras(&s_bul), vec![para("One", Some(0)), para("Two", Some(1))]);
 }
 
 #[test]

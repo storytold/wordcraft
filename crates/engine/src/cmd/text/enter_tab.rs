@@ -201,11 +201,11 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
     }
     let f = s.sel.focus.clone();
     if s.sel.is_collapsed()
-        && !formatting_restricted(s)
         && let Some(para) = s.doc.para_at(&f)
         && let Some(n) = s.doc.styles.resolve_para(&para.props).numbering.filter(|n| n.num != 0)
         && ((f.off == 0 && para.props.numbering.is_some())
-            || s.doc.numbering.level(n.num, n.level).is_some_and(|l| l.format == wordcraft_doc::section::NumFormat::Bullet))
+            || (!formatting_restricted(s)
+                && s.doc.numbering.level(n.num, n.level).is_some_and(|l| l.format == wordcraft_doc::section::NumFormat::Bullet)))
     {
         let para = s.doc.para_mut(f.story, &f.path)?;
         let level = n.level.saturating_add(1).min(8);
