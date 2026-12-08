@@ -447,6 +447,22 @@ impl Session {
         id == self.document_id || self.others.iter().any(|d| d.document_id == id)
     }
 
+    /// Every open document's id and the template it is attached to, the active one first.
+    pub(crate) fn attached_templates(&self) -> Vec<(u64, Option<String>)> {
+        std::iter::once((self.document_id, self.doc.settings.attached_template.clone()))
+            .chain(self.others.iter().map(|d| (d.document_id, d.doc.settings.attached_template.clone())))
+            .collect()
+    }
+
+    /// Attach open document `id` to `template` again, without making it active.
+    pub(crate) fn put_back_attached_template(&mut self, id: u64, template: Option<String>) {
+        if id == self.document_id {
+            self.doc.settings.attached_template = template;
+        } else if let Some(d) = self.others.iter_mut().find(|d| d.document_id == id) {
+            d.doc.settings.attached_template = template;
+        }
+    }
+
     /// Whether the open document `id` has changes that aren't written to a file yet: the
     /// active document's own flag, or a background document's.
     pub fn document_dirty(&self, id: u64) -> bool {

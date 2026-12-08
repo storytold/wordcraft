@@ -504,7 +504,10 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
         opened(&mut doc);
         return Ok((doc, false));
     }
-    open_bytes_in(&name, &bytes, password, region)
+    let read = open_bytes_in(&name, &bytes, password, region)?;
+    // The file is the person's: its template may stay when automation opens it (#6101).
+    crate::automation::note_file_template(read.0.settings.attached_template.as_deref());
+    Ok(read)
 }
 
 /// Largest document file opened by path.
