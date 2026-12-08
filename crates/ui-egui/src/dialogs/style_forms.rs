@@ -350,3 +350,70 @@ fn new_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     }
     Settle::Keep
 }
+
+#[cfg(test)]
+mod tests {
+    use wordcraft_doc::{Document, TextColor};
+
+    use super::*;
+
+    fn app() -> WordApp {
+        WordApp::new(wordcraft_engine::Session::new(Document::new()), crate::Services::default())
+    }
+
+    fn keys(v: &Value, part: &str) -> Vec<String> {
+        v[part].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    /// The dialog shows the resolved formatting, so sending it all would give Strong a font and size of its own.
+    #[test]
+    fn modify_style_saves_only_what_was_changed() {
+        let a = app();
+        let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
+        form.italic = true;
+        let params = form.params("Calibri");
+        assert_eq!(keys(&params, "chr"), ["italic"], "{params}");
+        assert!(keys(&params, "para").is_empty(), "{params}");
+    }
+
+    #[test]
+    fn modify_style_sets_colour_back_to_automatic() {
+        let mut a = app();
+        a.run("styles.modify", json!({"style": "Strong", "chr": {"color": "FF0000"}})).unwrap();
+        let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
+        form.color = "auto".into();
+        a.run("styles.modify", form.params("Calibri")).unwrap();
+        assert_eq!(a.session.doc.styles.get("Strong").and_then(|s| s.chr.color), Some(TextColor::Auto));
+    }
+
+    #[test]
+    fn modify_style_sends_each_changed_field() {
+        let mut a = app();
+        a.run("styles.modify", json!({"style": "Heading1", "chr": {"bold": true}})).unwrap();
+        let font = a.session.doc.styles.get("Heading1").and_then(|s| s.chr.font.clone());
+        let mut form = ModifyStyleForm::read(&a, "Heading1").expect("Heading1");
+        form.size = 23.0;
+        form.bold = false;
+        form.color = "00FF00".into();
+        form.before = 7.0;
+        form.after = 9.0;
+        a.run("styles.modify", form.params("Calibri")).unwrap();
+        let st = a.session.doc.styles.get("Heading1").expect("Heading1");
+        assert_eq!((st.chr.size, st.chr.bold), (Some(23.0), Some(false)));
+        assert_eq!(st.chr.color, Some(TextColor::Rgb(wordcraft_doc::Rgb(0, 255, 0))));
+        assert_eq!((st.para.space_before, st.para.space_after), (Some(7.0), Some(9.0)));
+        assert_eq!(st.chr.font, font, "the font was left alone");
+    }
+
+    /// A change made while the dialog is open (an agent over the control channel) stays on fields the user left alone.
+    #[test]
+    fn modify_style_keeps_changes_made_while_it_is_open() {
+        let mut a = app();
+        let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
+        form.italic = true;
+        a.run("styles.modify", json!({"style": "Strong", "chr": {"size": 30.0}})).unwrap();
+        a.run("styles.modify", form.params("Calibri")).unwrap();
+        let st = a.session.doc.styles.get("Strong").expect("Strong");
+        assert_eq!((st.chr.italic, st.chr.size), (Some(true), Some(30.0)), "the size set meanwhile stays");
+    }
+}
