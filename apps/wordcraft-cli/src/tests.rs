@@ -969,12 +969,17 @@ fn human_report_escapes_document_controlled_text() {
 
 #[test]
 fn invisible_characters_are_escaped_and_json_lines_still_parse_back() {
-    let hidden = "a\u{ad}b\u{200b}c\u{200d}d\u{2060}e\u{2064}f\u{feff}g\u{e0041}h\u{e007f}i\u{85}j\u{202e}k";
+    let hidden = "a\u{ad}b\u{180e}c\u{200b}d\u{200d}e\u{2060}f\u{2064}g\u{206a}h\u{feff}i\u{e0041}j\u{e007f}k\u{85}l\u{202e}m";
     let shown = escape_peer(hidden);
     assert!(!shown.chars().any(is_unsafe_char), "{shown}");
-    assert!(shown.contains("\\u{e0041}") && shown.contains("\\u{ad}"), "{shown}");
+    assert!(shown.contains("\\u{e0041}") && shown.contains("\\u{ad}") && shown.contains("\\u{180e}") && shown.contains("\\u{206a}"), "{shown}");
     // Errors keep a Windows path readable.
     assert_eq!(escape_text("C:\\dir\\a.docx", false), "C:\\dir\\a.docx");
+    // Output confirmations distinguish literal `\n` from newlines on Unix while preserving Windows separators.
+    #[cfg(not(windows))]
+    assert_eq!(escape_output_path("evil\\nline.docx"), "evil\\\\nline.docx");
+    #[cfg(windows)]
+    assert_eq!(escape_output_path("C:\\dir\\a.docx"), "C:\\dir\\a.docx");
 
     let value = json!({"part": hidden, "plain": "ünïcode ok"});
     let line = json_line_safe(&value.to_string());
