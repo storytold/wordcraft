@@ -95,7 +95,7 @@ impl WordApp {
             && let Ok(v) = &r
             && let Some(comment_id) = v.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
         {
-            self.canvas.pending_comment_focus = Some(comment_id);
+            self.canvas.pending_comment_focus = Some((self.session.document_id(), comment_id));
             self.canvas.new_comments.insert((self.session.document_id(), comment_id));
             self.canvas.focus_pending = false;
         }

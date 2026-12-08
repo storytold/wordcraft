@@ -125,8 +125,8 @@ pub struct CanvasState {
     pub(crate) comments: craft::review::ui::CommentsPanelState,
     /// Document comment ID of the inline draft; the shared editor stores only its current ordinal.
     pub(crate) comment_draft_id: Option<u32>,
-    /// Comment id whose edit field in the Comments pane should receive focus on the next pass (#8254).
-    pub(crate) pending_comment_focus: Option<u32>,
+    /// `(document_id, comment_id)` whose edit field in the Comments pane should receive focus on the next pass (#8254).
+    pub(crate) pending_comment_focus: Option<(u64, u32)>,
     /// Newly created comments not yet saved, keyed by `(document_id, comment_id)`, so Cancel deletes only those (#8254).
     pub(crate) new_comments: std::collections::BTreeSet<(u64, u32)>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).

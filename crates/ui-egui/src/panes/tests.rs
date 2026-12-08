@@ -624,6 +624,39 @@ mod comment_wrapping {
         assert_eq!(h.state().session.undo_depth(), undo_before_reply);
         assert!(crate::panes::has_comment_drafts(h.state()));
     }
+
+    /// #8254: typing in comment B while comment A has an open draft commits A before starting B's
+    /// draft so A's edits are never lost.
+    #[test]
+    fn typing_in_another_comment_commits_the_open_draft_instead_of_losing_it() {
+        use wordcraft_doc::StoryRef;
+
+        let mut h = pane(&["First comment.".to_owned(), "Second comment.".to_owned()]);
+        let ids: Vec<u32> = h.state().session.doc.comments.keys().copied().collect();
+        let read = |h: &H, id| {
+            let doc = &h.state().session.doc;
+            doc.plain_text(StoryRef::Part(doc.comments[&id].part))
+        };
+
+        let first = field_lines(&h, "Comment", "First comment.").0.center();
+        click_at(&mut h, first);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Edited.");
+        assert_eq!(read(&h, ids[0]), "First comment.", "first draft stays uncommitted before switching");
+
+        let second = field_lines(&h, "Comment", "Second comment.").0.center();
+        click_at(&mut h, second);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Also edited.");
+
+        assert_eq!(read(&h, ids[0]), "First comment. Edited.", "switching to comment B commits comment A's draft");
+        assert_eq!(read(&h, ids[1]), "Second comment.", "comment B remains a draft until saved");
+        assert_eq!(h.state().canvas.comment_draft_id, Some(ids[1]));
+
+        let save = h.query_all_by_role_and_label(Role::Button, "Save").map(|n| n.rect().center()).next().expect("the Save button");
+        click_at(&mut h, save);
+        assert_eq!(read(&h, ids[1]), "Second comment. Also edited.");
+    }
 }
 
 /// Numbered headings are listed with the number they show, and numbered body paragraphs in
@@ -779,4 +812,32 @@ fn cancelling_edit_on_existing_empty_comment_keeps_it() {
     h.get_by_label("Cancel").click();
     h.run_steps(3);
     assert_eq!(h.state().session.doc.comments.len(), 1, "existing comment is preserved on Cancel");
+}
+
+/// #8254: `pending_comment_focus` is keyed by document and `new_comments` entries are pruned when
+/// their document closes.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn comment_tracking_is_scoped_per_document_and_pruned_on_close() {
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Doc one.")), crate::Services::default());
+    app.run("select.text", serde_json::json!({"text": "Doc"})).unwrap();
+    let doc1 = app.session.document_id();
+    let id1 = app.run("review.newComment", serde_json::json!({})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert_eq!(app.canvas.pending_comment_focus, Some((doc1, id1)));
+    assert!(app.canvas.new_comments.contains(&(doc1, id1)));
+
+    // Open a second document, create a comment with the same numeric id (`1`), and check focus/tracking isolation.
+    app.run("file.new", serde_json::json!({})).unwrap();
+    let doc2 = app.session.document_id();
+    assert_ne!(doc1, doc2);
+    app.run("text.insert", serde_json::json!({"text": "Doc two."})).unwrap();
+    app.run("select.text", serde_json::json!({"text": "Doc"})).unwrap();
+    let id2 = app.session.run("review.newComment", &serde_json::json!({"text": ""})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert_eq!(id1, id2);
+    // Even if doc1's pending focus were still set, doc2 must not match it; closing doc1 prunes doc1's entries.
+    app.canvas.pending_comment_focus = Some((doc1, id1));
+    app.session.close_document(doc1).unwrap();
+    app.prune_comment_tracking();
+    assert!(!app.canvas.new_comments.contains(&(doc1, id1)), "closed document's new_comments entry is pruned");
+    assert_eq!(app.canvas.pending_comment_focus, None, "closed document's pending focus is cleared");
 }
