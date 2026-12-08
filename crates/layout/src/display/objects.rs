@@ -69,27 +69,33 @@ pub fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32) -> Vec
     let mut out = Vec::with_capacity(g.items.len());
     for (i, it) in g.items.iter().enumerate() {
         match it {
-            GraphicItem::Shape { rect: r, kind, fill, stroke, stroke_width } => out.push(Draw::Shape {
-                rect: inside(r),
-                kind: *kind,
-                fill: fill.map(Paint::solid),
-                stroke: *stroke,
-                stroke_width: stroke_width * k,
-                effects: Default::default(),
-                corner: None,
-                dash: Vec::new(),
-                cap: Default::default(),
-            }),
+            GraphicItem::Shape { rect: r, kind, fill, stroke, stroke_width } => {
+                if (fill.is_some() && *kind != ShapeKind::Line) || stroke.is_some() {
+                    out.push(Draw::Shape {
+                        rect: inside(r),
+                        kind: *kind,
+                        fill: fill.map(Paint::solid),
+                        stroke: *stroke,
+                        stroke_width: stroke_width * k,
+                        effects: Default::default(),
+                        corner: None,
+                        dash: Vec::new(),
+                        cap: Default::default(),
+                    });
+                }
+            }
             GraphicItem::Path { segs, fill, stroke, stroke_width } => {
                 let segs = page_segs(segs, |x, y| (rect.x + x * sx, rect.y + y * sy));
-                out.push(Draw::Path {
-                    segs,
-                    fill: fill.map(Paint::solid),
-                    stroke: *stroke,
-                    stroke_width: stroke_width * k,
-                    dash: Vec::new(),
-                    cap: Default::default(),
-                })
+                if !segs.is_empty() && (fill.is_some() || stroke.is_some()) {
+                    out.push(Draw::Path {
+                        segs,
+                        fill: fill.map(Paint::solid),
+                        stroke: *stroke,
+                        stroke_width: stroke_width * k,
+                        dash: Vec::new(),
+                        cap: Default::default(),
+                    });
+                }
             }
             GraphicItem::Text { rect: r, angle, .. } if angle.is_finite() && angle.rem_euclid(360.0) != 0.0 => {
                 // Turned text is laid out level in its box turned the same way, then turned about

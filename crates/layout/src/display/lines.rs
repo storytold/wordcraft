@@ -86,6 +86,10 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
+fn is_inline_object(c: &crate::para::Cluster) -> bool {
+    matches!(c.kind, ClKind::Object(_)) && c.obj_h + c.obj_d > 0.0
+}
+
 fn collect_glyph_run(
     ctx: &LineContext<'_, '_, '_>,
     start: usize,
@@ -99,7 +103,7 @@ fn collect_glyph_run(
     let run = pl.clusters.get(start..line.c1.min(pl.clusters.len())).unwrap_or_default();
     let (n_glyphs, n_bytes) = run
         .iter()
-        .take_while(|cluster| cluster.style == si)
+        .take_while(|cluster| cluster.style == si && !is_inline_object(cluster))
         .filter(|cluster| matches!(cluster.kind, ClKind::Text | ClKind::Space))
         .fold((0usize, 0usize), |(glyphs, bytes), cluster| {
             (glyphs + cluster.g1.saturating_sub(cluster.g0) as usize, bytes + cluster.end.saturating_sub(cluster.start))
@@ -110,7 +114,7 @@ fn collect_glyph_run(
     let symbol_font = wordcraft_doc::symbol_fonts::is_symbol_font(&st.rc.font);
     while k < line.c1 {
         let Some(c) = pl.clusters.get(k) else { break };
-        if c.style != si {
+        if c.style != si || is_inline_object(c) {
             break;
         }
         let cx = x + line.cl_left(k).unwrap_or(0.0);
@@ -193,6 +197,10 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     let mut k = line.c0;
     while k < line.c1 {
         let Some(c) = pl.clusters.get(k) else { break };
+        if is_inline_object(c) {
+            k += 1;
+            continue;
+        }
         let si = c.style;
         let Some(st) = pl.styles.get(si as usize) else {
             k += 1;
@@ -200,7 +208,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         };
         let run_start = k;
         let (run_end, mut glyphs, text, ranges) = collect_glyph_run(ctx, run_start, si, st);
-        k = run_end;
+        k = run_end.max(run_start + 1);
         let rc = &st.rc;
         let m = &opts.revisions;
         // Without markup a deletion is never drawn as ordinary text, even in a layout that

@@ -18,15 +18,21 @@ mod objects;
 pub(crate) use objects::ObjectLookup;
 mod text;
 
+/// Table-cell `source` for nesting a structure entry under `Table` -> `TR` -> `TH`/`TD`.
+fn table_source(story: StoryRef, path: &DocPath) -> Option<(StoryRef, DocPath)> {
+    (path.0.len() >= 4).then(|| (story, path.clone()))
+}
+
 /// Where a link annotation's `OBJR` attaches in the structure tree.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum LinkTag {
     /// Inside an existing `Tag::Link` group at `(para, child)` in `Exporter::tags`, with
     /// reading-order position `at` as fallback.
     Group { para: usize, child: usize, at: (usize, usize) },
-    /// Outside any paragraph (for example a header or footer artifact), as its own `Link`
-    /// structure element placed at reading-order position `at`.
-    Standalone((usize, usize)),
+    /// Outside any paragraph (for example a header or footer artifact, or an inline object), as
+    /// its own `Link` structure element placed at reading-order position `at` (and nested inside
+    /// `source` when inside a table cell).
+    Standalone { at: (usize, usize), source: Option<(StoryRef, DocPath)> },
 }
 
 pub(crate) struct LinkRect {
@@ -41,6 +47,8 @@ pub(crate) struct LinkRect {
     pub(crate) tag: Option<(usize, usize)>,
     /// Reading-order position ([`TagEntry::at`]) where this link was drawn.
     pub(crate) at: (usize, usize),
+    /// Table cell `(story, path)` when this standalone link came from inside a table cell.
+    pub(crate) source: Option<(StoryRef, DocPath)>,
 }
 
 pub(crate) struct Exporter<'a> {
@@ -179,7 +187,7 @@ impl Exporter<'_> {
                 s.end_tagged();
                 let alt = alt.map(str::to_string).filter(|a| !a.is_empty()).or_else(|| Some("picture".to_string()));
                 let g = TagGroup::with_children(Tag::Figure(alt), vec![Node::Leaf(id)]);
-                let source = source.filter(|(_, p)| p.0.len() >= 4).map(|(st, p)| (st, p.clone()));
+                let source = source.and_then(|(st, p)| table_source(st, p));
                 self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, at: self.at });
             }
         }
@@ -256,11 +264,12 @@ impl Exporter<'_> {
             g.children.insert(0, Node::Leaf(annot_id));
             return;
         }
-        let at = match tag {
-            LinkTag::Group { at, .. } | LinkTag::Standalone(at) => at,
+        let (at, source) = match tag {
+            LinkTag::Group { at, .. } => (at, None),
+            LinkTag::Standalone { at, source } => (at, source),
         };
         let g = TagGroup::with_children(Tag::Link, vec![Node::Leaf(annot_id)]);
-        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source: None, at });
+        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, at });
     }
 
     /// One draw of a paragraph's line, tagged for what it is: text as the paragraph's content
@@ -338,7 +347,7 @@ impl Exporter<'_> {
         self.at.1 = 0;
         for it in &page.header {
             let draws = shown.draws(it, &dopts);
-            self.object_links(&draws, page_bounds);
+            self.object_links(&draws, page_bounds, None);
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
                 for d in &draws {
                     me.draw(s, d);
@@ -348,7 +357,7 @@ impl Exporter<'_> {
         self.at.1 = usize::MAX;
         for it in &page.footer {
             let draws = shown.draws(it, &dopts);
-            self.object_links(&draws, page_bounds);
+            self.object_links(&draws, page_bounds, None);
             self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
                 for d in &draws {
                     me.draw(s, d);
@@ -358,7 +367,13 @@ impl Exporter<'_> {
         for (i, it) in page.items.iter().enumerate() {
             self.at.1 = page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1);
             let draws = shown.draws(it, &dopts);
-            self.object_links(&draws, page_bounds);
+            let source = match it {
+                Placed::Lines { story, path, .. } | Placed::Image { story, path, .. } | Placed::Graphic { story, path, .. } => {
+                    table_source(*story, path)
+                }
+                _ => None,
+            };
+            self.object_links(&draws, page_bounds, source);
             match it {
                 Placed::Lines { story, path, para, l0, l1, .. } => {
                     let idx = self.entry(*story, path, para, *l0..*l1);

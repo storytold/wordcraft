@@ -3818,6 +3818,138 @@ fn pdf_inline_shape_group_and_chart_links_use_their_drawn_frames() {
 }
 
 #[test]
+fn pdf_inline_object_links_handle_invisible_graphics_adjacent_text_and_table_tags() {
+    use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::graphic::{Graphic, GraphicItem, GraphicKind};
+    use wordcraft_doc::para::ShapeKind;
+    use wordcraft_doc::props::Rgb;
+
+    let mut doc = Document::new();
+    let link_url = "https://example.com/shared";
+    let link_props = CharProps { link: Some(link_url.into()), ..Default::default() };
+    let rect_shape = |w, h| InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w,
+        h,
+        fill: Some(Fill::solid(Rgb(40, 100, 180))),
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let invisible_graphic = InlineObject::Graphic {
+        w: 60.0,
+        h: 30.0,
+        alt: "Invisible graphic".into(),
+        float: Default::default(),
+        graphic: Arc::new(Graphic {
+            kind: GraphicKind::Chart,
+            w: 60.0,
+            h: 30.0,
+            items: vec![
+                GraphicItem::Shape { rect: [0.0, 0.0, 60.0, 30.0], kind: ShapeKind::Rectangle, fill: None, stroke: None, stroke_width: 0.0 },
+                GraphicItem::Path { segs: Vec::new(), fill: Some(Rgb::BLACK), stroke: None, stroke_width: 1.0 },
+                GraphicItem::Path {
+                    segs: vec![wordcraft_doc::graphic::PathSeg::Move(0.0, 0.0), wordcraft_doc::graphic::PathSeg::Line(10.0, 10.0)],
+                    fill: None,
+                    stroke: None,
+                    stroke_width: 0.0,
+                },
+            ],
+            ..Default::default()
+        }),
+    };
+
+    // 1. Invisible graphic items must not produce a link annotation.
+    let mut inv_p = Paragraph::new();
+    inv_p.insert_object(0, invisible_graphic, &CharProps { link: Some("https://example.com/invisible".into()), ..Default::default() }).unwrap();
+
+    // 2. "Left" + <inline shape> + "Right" sharing one URL keeps three separate link rects.
+    let mut wide_p = Paragraph::with_text("Left", link_props.clone());
+    wide_p.insert_object(wide_p.len(), rect_shape(40.0, 16.0), &link_props).unwrap();
+    wide_p.insert_text(wide_p.len(), "Right", &link_props).unwrap();
+
+    let mut narrow_p = Paragraph::with_text("L", link_props.clone());
+    narrow_p.insert_object(narrow_p.len(), rect_shape(6.0, 16.0), &link_props).unwrap();
+    narrow_p.insert_text(narrow_p.len(), "R", &link_props).unwrap();
+
+    // 3. Linked inline shape inside a table cell keeps its /Link structure element inside <Table>/<TD>.
+    let mut cell_p = Paragraph::new();
+    cell_p
+        .insert_object(0, rect_shape(32.0, 14.0), &CharProps { link: Some("https://example.com/cell-shape".into()), ..Default::default() })
+        .unwrap();
+    let mut tbl = Table::new(1, 1, 200.0);
+    tbl.rows[0].cells[0].blocks = vec![para_block(cell_p)];
+
+    doc.body = vec![para_block(inv_p), para_block(wide_p), para_block(narrow_p), Arc::new(Block::Table(tbl))];
+
+    let bytes = export(&doc, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let mut annots = Vec::new();
+    for page in pdf.pages().iter() {
+        let Some(arr) = page.raw().get::<Array>(b"Annots") else { continue };
+        for annot in arr.iter::<Dict>() {
+            let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+            let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
+            annots.push((String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3])));
+        }
+    }
+    let uris: Vec<&str> = annots.iter().map(|(u, _)| u.as_str()).collect();
+    assert_eq!(uris, [link_url, link_url, link_url, link_url, link_url, link_url, "https://example.com/cell-shape"]);
+    // For both wide_p (indices 0,1,2) and narrow_p (indices 3,4,5), neither text link overlaps the shape rect.
+    for base in [0usize, 3] {
+        let shape_r = annots[base].1;
+        let left_r = annots[base + 1].1;
+        let right_r = annots[base + 2].1;
+        assert!(left_r.x1 <= shape_r.x0 + 0.5, "left {left_r:?} overlapped shape {shape_r:?}");
+        assert!(right_r.x0 >= shape_r.x1 - 0.5, "right {right_r:?} overlapped shape {shape_r:?}");
+    }
+
+    // Verify the table cell's /Link is nested inside /Table (not standalone at the Document root).
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let tree = root.get::<Dict>(b"StructTreeRoot").unwrap();
+    let mut children: Vec<Dict> = match tree.get::<Object>(b"K") {
+        Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+        Some(Object::Dict(d)) => vec![d],
+        _ => Vec::new(),
+    };
+    while let [only] = children.as_slice()
+        && only.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document")
+    {
+        children = match only.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        };
+    }
+    let table_dict = children.iter().find(|d| d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Table")).expect("Table structure element");
+    fn count_role(d: &Dict, role: &[u8]) -> usize {
+        let mut n = usize::from(d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == role));
+        match d.get::<Object>(b"K") {
+            Some(Object::Array(a)) => {
+                for item in a.iter::<Object>() {
+                    if let Object::Dict(child) = item {
+                        n += count_role(&child, role);
+                    }
+                }
+            }
+            Some(Object::Dict(child)) => n += count_role(&child, role),
+            _ => {}
+        }
+        n
+    }
+    let root_links: usize =
+        children.iter().filter(|d| !d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Table")).map(|d| count_role(d, b"Link")).sum();
+    let table_links = count_role(table_dict, b"Link");
+    assert_eq!(root_links, 6, "only the 6 body links sit outside Table: {root_links}");
+    assert_eq!(table_links, 1, "cell inline shape link must nest inside Table: {table_links}");
+}
+
+#[test]
 fn only_safe_link_targets_become_annotations() {
     use hayro_syntax::object::{Array, Dict, String as PdfString};
 

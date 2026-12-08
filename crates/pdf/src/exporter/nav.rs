@@ -80,13 +80,13 @@ impl Exporter<'_> {
     }
 
     /// Collect inline object links from the same drawing and clips the PDF surface uses.
-    pub(super) fn object_links(&mut self, draws: &[Draw], page_bounds: kurbo::Rect) {
+    pub(super) fn object_links(&mut self, draws: &[Draw], page_bounds: kurbo::Rect, source: Option<(StoryRef, DocPath)>) {
         if self.opts.links {
-            self.object_links_in(draws, kurbo::Affine::IDENTITY, page_bounds);
+            self.object_links_in(draws, kurbo::Affine::IDENTITY, page_bounds, &source);
         }
     }
 
-    fn object_links_in(&mut self, draws: &[Draw], transform: kurbo::Affine, clip: kurbo::Rect) {
+    fn object_links_in(&mut self, draws: &[Draw], transform: kurbo::Affine, clip: kurbo::Rect, source: &Option<(StoryRef, DocPath)>) {
         let affine = |row: [f32; 6]| kurbo::Affine::new(row.map(f64::from));
         let bounds = |r: &wordcraft_geom::Rect| {
             let [x0, y0, x1, y1] = [r.x, r.y, r.right(), r.bottom()].map(f64::from);
@@ -103,21 +103,31 @@ impl Exporter<'_> {
                         && y0 < y1
                         && self.link_target(target).is_some()
                     {
-                        self.links.push(LinkRect { x0, y0, x1, y1, target: target.clone(), object: true, tag: None, at: self.at });
+                        self.links.push(LinkRect {
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            target: target.clone(),
+                            object: true,
+                            tag: None,
+                            at: self.at,
+                            source: source.clone(),
+                        });
                     }
                 }
                 Draw::Figure { draws, .. } => {
-                    self.object_links_in(draws, transform, clip);
+                    self.object_links_in(draws, transform, clip, source);
                 }
                 Draw::Clip { rect, items } if super::rect_path(rect).is_some() => {
                     let clipped = clip.intersect(bounds(rect));
-                    self.object_links_in(items, transform, clipped);
+                    self.object_links_in(items, transform, clipped, source);
                 }
                 Draw::Rotated { cx, cy, spin, items } if super::ok(*cx) && super::ok(*cy) => {
-                    self.object_links_in(items, transform * affine(spin.matrix(*cx, *cy)), clip);
+                    self.object_links_in(items, transform * affine(spin.matrix(*cx, *cy)), clip, source);
                 }
                 Draw::Turned { x, y, turn, items } if super::ok(*x) && super::ok(*y) => {
-                    self.object_links_in(items, transform * affine(Draw::turn_matrix(*turn, *x, *y)), clip);
+                    self.object_links_in(items, transform * affine(Draw::turn_matrix(*turn, *x, *y)), clip, source);
                 }
                 _ => {}
             }
@@ -132,7 +142,7 @@ impl Exporter<'_> {
             let Some(t) = self.link_target(&link.target) else { continue };
             let tag = match link.tag {
                 Some((para, child)) => LinkTag::Group { para, child, at: link.at },
-                None => LinkTag::Standalone(link.at),
+                None => LinkTag::Standalone { at: link.at, source: link.source.clone() },
             };
             v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), tag));
         }
@@ -214,5 +224,57 @@ impl Exporter<'_> {
             }
         }
         Some(o)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PdfOptions;
+    use std::collections::{HashMap, HashSet};
+    use wordcraft_doc::{Document, props::TextDirection};
+    use wordcraft_geom::{Rect, Spin};
+    use wordcraft_layout::{LayoutCache, LayoutOptions, layout};
+
+    #[test]
+    fn object_links_ignore_invalid_clip_rotated_and_turned_transforms() {
+        let doc = Document::new();
+        let lay = layout(&doc, &mut LayoutCache::default(), &LayoutOptions::default());
+        let opts = PdfOptions::default();
+        let outlined = HashSet::new();
+        let mut exp = Exporter {
+            doc: &doc,
+            lay: &lay,
+            opts: &opts,
+            out_index: HashMap::new(),
+            fonts: HashMap::new(),
+            font_error: None,
+            outlined: &outlined,
+            cmaps: HashMap::new(),
+            images: HashMap::new(),
+            vectors: HashMap::new(),
+            tags: Vec::new(),
+            tag_index: HashMap::new(),
+            objects: crate::exporter::ObjectLookup::new(&doc),
+            at: (0, 0),
+            links: Vec::new(),
+            last_link: None,
+            bookmarks: std::cell::OnceCell::new(),
+        };
+        let link = |url: &str| Draw::Link { rect: Rect::new(10.0, 10.0, 40.0, 20.0), target: url.into() };
+        let draws = vec![
+            Draw::Clip { rect: Rect::new(0.0, 0.0, 0.0, 20.0), items: vec![link("https://example.com/bad-clip-zero")] },
+            Draw::Clip { rect: Rect { x: f32::NAN, y: 0.0, w: 50.0, h: 20.0 }, items: vec![link("https://example.com/bad-clip-nan")] },
+            Draw::Rotated { cx: f32::NAN, cy: 20.0, spin: Spin::new(45.0, false, false), items: vec![link("https://example.com/bad-rot-nan")] },
+            Draw::Rotated { cx: 2e6, cy: 20.0, spin: Spin::new(45.0, false, false), items: vec![link("https://example.com/bad-rot-huge")] },
+            Draw::Turned { x: f32::INFINITY, y: 20.0, turn: TextDirection::Down, items: vec![link("https://example.com/bad-turn-inf")] },
+            Draw::Turned { x: 20.0, y: 2e6, turn: TextDirection::Down, items: vec![link("https://example.com/bad-turn-huge")] },
+            Draw::Clip { rect: Rect::new(0.0, 0.0, 100.0, 100.0), items: vec![link("https://example.com/good-clip")] },
+            Draw::Rotated { cx: 30.0, cy: 20.0, spin: Spin::new(0.0, false, false), items: vec![link("https://example.com/good-rot")] },
+            Draw::Turned { x: 20.0, y: 20.0, turn: TextDirection::Down, items: vec![link("https://example.com/good-turn")] },
+        ];
+        exp.object_links(&draws, kurbo::Rect::new(0.0, 0.0, 400.0, 400.0), None);
+        let targets: Vec<&str> = exp.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets, ["https://example.com/good-clip", "https://example.com/good-rot", "https://example.com/good-turn"]);
     }
 }
