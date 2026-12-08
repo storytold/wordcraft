@@ -229,7 +229,7 @@ impl eframe::App for WebShell {
                 let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
                 match f.bytes_async().await {
                     Ok(bytes) => {
-                        let file = DroppedFile { path: None, name, bytes: Some(Arc::from(bytes)) };
+                        let file = DroppedFile { path: None, name, bytes: Some(Arc::from(bytes)), handle: None };
                         sender.dropped(vec![file]);
                     }
                     Err(e) => log::error!("couldn't read dropped file {name}: {e}"),

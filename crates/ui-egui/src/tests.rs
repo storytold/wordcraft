@@ -745,7 +745,7 @@ fn drop_files(a: &mut WordApp, files: Vec<DroppedFile>) {
 
 /// An in-memory dropped file.
 fn dropped_bytes(name: &str, bytes: Vec<u8>) -> DroppedFile {
-    DroppedFile { path: None, name: name.into(), bytes: Some(bytes.into()) }
+    DroppedFile { path: None, name: name.into(), bytes: Some(bytes.into()), handle: None }
 }
 
 /// #2184: the Linux display server is a UI command, kept in `ui.json` for the desktop app to
@@ -4519,7 +4519,7 @@ fn a_drop_before_font_warm_up_is_not_lost() {
     let mut app = app();
     let path = std::env::temp_dir().join(format!("wordcraft-drop-warmup-{}.txt", std::process::id()));
     std::fs::write(&path, b"dropped text").expect("write the dropped document");
-    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "warmup.txt".into(), bytes: None }]);
+    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "warmup.txt".into(), bytes: None, handle: None }]);
     let mut h = harness(app);
     h.run_steps(4);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim_end_matches(['\r', '\n']), "dropped text");
@@ -4535,7 +4535,7 @@ fn a_drop_behind_a_modal_dialog_does_nothing() {
     app.run("ui.dialog", json!({"name": "font"})).unwrap();
     let path = std::env::temp_dir().join(format!("wordcraft-drop-modal-{}.txt", std::process::id()));
     std::fs::write(&path, b"dropped text").expect("write the dropped document");
-    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "modal.txt".into(), bytes: None }]);
+    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "modal.txt".into(), bytes: None, handle: None }]);
     let mut h = harness(app);
     h.run_steps(4);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "", "nothing opened behind the dialog");

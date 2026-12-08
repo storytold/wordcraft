@@ -230,7 +230,7 @@ fn dropped_files(raw: &egui::RawInput) -> Vec<DroppedFile> {
             let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // A file without a path (the web) carries its bytes; one that cannot be read is dropped as empty.
             let bytes = if path.is_none() { file.bytes().ok().map(std::sync::Arc::from) } else { None };
-            DroppedFile { path, name, bytes }
+            DroppedFile { path, name, bytes, handle: None }
         })
         .collect()
 }
@@ -1286,7 +1286,7 @@ mod smoke {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dropped.txt");
         std::fs::write(&path, "Dropped words").unwrap();
-        run.sender.dropped(vec![DroppedFile { path: Some(path), name: "dropped.txt".into(), bytes: None }]);
+        run.sender.dropped(vec![DroppedFile { path: Some(path), name: "dropped.txt".into(), bytes: None, handle: None }]);
         run.settle();
         assert!(run.app.app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Dropped words"), "the dropped file opened");
         let _ = std::fs::remove_dir_all(dir);
