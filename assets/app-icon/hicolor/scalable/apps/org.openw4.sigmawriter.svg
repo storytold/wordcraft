@@ -1,6 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
   <title>SigmaWriter</title>
-  <rect x="12" y="12" width="488" height="488" rx="112" fill="#14233d"/>
-  <path d="M342 148H166l97 108-97 108h176" fill="none" stroke="#f7fafc" stroke-width="38" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M356 223l24 24-58 58-33 9 9-33z" fill="#55e0c1"/>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#2467D7"/>
+      <stop offset="1" stop-color="#102755"/>
+    </linearGradient>
+    <linearGradient id="sheet" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#236FE4"/>
+      <stop offset="1" stop-color="#66D0FF"/>
+    </linearGradient>
+    <linearGradient id="cover" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#347EFF"/>
+      <stop offset="1" stop-color="#173BA8"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="488" height="488" rx="112" fill="url(#tile)"/>
+  <rect x="14" y="14" width="484" height="484" rx="110" fill="none" stroke="#AACFFF" stroke-opacity=".3" stroke-width="4"/>
+  <path d="M253 92h87l73 73v219a32 32 0 0 1-32 32H253a32 32 0 0 1-32-32V124a32 32 0 0 1 32-32Z" fill="#102755" opacity=".45" transform="translate(0 10)"/>
+  <path d="M253 92h87l73 73v219a32 32 0 0 1-32 32H253a32 32 0 0 1-32-32V124a32 32 0 0 1 32-32Z" fill="url(#sheet)"/>
+  <path d="M340 92l73 73h-49a24 24 0 0 1-24-24Z" fill="#C4EDFF"/>
+  <path d="M338 232h36m-36 50h36m-36 50h36" fill="none" stroke="#B8E5FF" stroke-opacity=".85" stroke-width="13" stroke-linecap="round"/>
+  <path d="M116 147h154a45 45 0 0 1 45 45v128a45 45 0 0 1-45 45H116a45 45 0 0 1-45-45V192a45 45 0 0 1 45-45Z" fill="#102755" opacity=".55" transform="translate(0 12)"/>
+  <rect x="71" y="147" width="244" height="218" rx="45" fill="url(#cover)" stroke="#8BC5FF" stroke-opacity=".55" stroke-width="4"/>
+  <path d="M245 204H142l52 52-52 52h103" fill="none" stroke="#F7FBFF" stroke-width="27" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

@@ -39,8 +39,8 @@
     </screenshot>
   </screenshots>
   <branding>
-    <color type="primary" scheme_preference="light">#55e0c1</color>
-    <color type="primary" scheme_preference="dark">#14233d</color>
+    <color type="primary" scheme_preference="light">#347eff</color>
+    <color type="primary" scheme_preference="dark">#102755</color>
   </branding>
   <requires>
     <display_length compare="ge">760</display_length>

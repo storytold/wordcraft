@@ -10,7 +10,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub const UPDATE_APP: craft::update::app::App = craft::update::app::App {
     icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/org.openw4.sigmawriter.png")),
-    accent: Some([0x55, 0xe0, 0xc1]),
+    accent: Some([0x34, 0x7e, 0xff]),
     developer: "OpenW4",
     bundle_id_override: Some("org.openw4.sigmawriter"),
     ..craft::update::app::App::new("sigmawriter", "SigmaWriter", "Write and design documents", "OpenW4/SigmaWriter")
