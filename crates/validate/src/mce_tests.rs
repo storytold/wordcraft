@@ -14,7 +14,7 @@ use crate::{
         BudgetLimit, IGNORABLE_KEPT, IGNORABLE_STRIP_MEASURED, IgnorableAction, IgnorableScopeStatus, MceProjector, ProjectedEvent,
         REQUIRES_SUPPORTED, REQUIRES_UNSUPPORTED_MEASURED, RequiresSupport, UnresolvedReason, classify_ignorable, classify_requires,
     },
-    xml::resolve_element,
+    xml::{XmlReader, resolve_element},
 };
 
 /// All 35 measured `mc:Choice/@Requires` census rows from 2026-12-04
@@ -1390,14 +1390,24 @@ fn projector_mid_probe_err_restores_scope_resolver_and_fuses() {
     );
 }
 
+fn assert_fallback_budget_state(p: &MceProjector<'_>) {
+    assert_eq!(p.depth(), 2);
+    assert_eq!(p.resolver().level(), 3);
+    assert_eq!(resolve_element(p.resolver(), QName(b"p:sibling")).0, ResolveResult::Bound(Namespace(b"urn:fb")));
+    assert_eq!(resolve_element(p.resolver(), QName(b"w:body")).0, ResolveResult::Bound(Namespace(NS_W.as_bytes())));
+    assert_eq!(resolve_element(p.resolver(), QName(b"z:elem")).0, ResolveResult::Bound(Namespace(b"urn:strip")));
+    assert!(p.ignorable_scope_status(b"urn:strip") == IgnorableScopeStatus::Kept);
+}
+
 #[test]
 fn projector_mid_probe_err_and_budget_exits_match_state_discipline() {
     let control_xml = format!(
         r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Fallback xmlns:p="urn:fb" mc:Ignorable="z" xmlns:z="urn:strip"><inner xmlns:p="urn:inner"></inner></mc:Fallback></mc:AlternateContent><p:sibling/></w:body>"#
     );
 
-    // Symmetric BudgetExceeded check on the same Fallback (both Events and Depth budgets):
-    // post-probe observable state must match the Err exit identically except for the verdict.
+    // BudgetExceeded on the same Fallback (both Events and Depth budgets) retains fix-2
+    // observable state: Fallback-level resolver bindings (level 3, p="urn:fb", z="urn:strip")
+    // with restored MCE scope (Kept) and fused EOF on subsequent reads.
     for (max_events, max_depth, expected_limit) in [(4usize, 64usize, BudgetLimit::Events), (64, 3, BudgetLimit::Depth)] {
         let mut bounded = MceProjector::with_limits(&control_xml, max_events, max_depth);
         assert!(matches!(bounded.next_event().expect("body"), ProjectedEvent::Event(Event::Start(_))));
@@ -1406,14 +1416,14 @@ fn projector_mid_probe_err_and_budget_exits_match_state_discipline() {
             _ => panic!("expected BudgetExceeded"),
         }
         assert!(bounded.budget_exceeded() == Some(expected_limit));
-        assert_fallback_pre_probe_state(&bounded);
+        assert_fallback_budget_state(&bounded);
         assert!(matches!(bounded.next_event().expect("fused eof after budget"), ProjectedEvent::Event(Event::Eof)));
-        assert_fallback_pre_probe_state(&bounded);
+        assert_fallback_budget_state(&bounded);
     }
 
     // Additional mid-probe Err shapes: malformed closing tag inside Fallback, post-</mc:Fallback>
     // sibling bad xmlns (exercises popped_fallback_level == true), and empty <mc:Fallback/>
-    // followed by a sibling bad xmlns.
+    // followed by a sibling bad xmlns. Err exits restore to pre-probe level 2 and fuse.
     let malformed_inside = format!(
         r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Fallback xmlns:p="urn:fb" mc:Ignorable="z" xmlns:z="urn:strip"><inner xmlns:p="urn:inner"></wrong></mc:Fallback></mc:AlternateContent><p:sibling/></w:body>"#
     );
@@ -1432,4 +1442,144 @@ fn projector_mid_probe_err_and_budget_exits_match_state_discipline() {
         assert!(matches!(p.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
         assert_fallback_pre_probe_state(&p);
     }
+}
+
+fn assert_fallback_order_notice_case(xml: &str, expected_depth: usize, expected_status: IgnorableScopeStatus) {
+    let mut p = MceProjector::new(xml);
+    assert!(matches!(p.next_event().expect("body"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(p.next_event().expect("fallback order"), ProjectedEvent::Unresolved(UnresolvedReason::FallbackOrder)));
+    assert!(p.saw_unresolved());
+    assert_eq!(p.depth(), expected_depth);
+    assert_eq!(p.resolver().level(), 3);
+    assert_eq!(resolve_element(p.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:fb")));
+    assert_eq!(resolve_element(p.resolver(), QName(b"z:x")).0, ResolveResult::Bound(Namespace(b"urn:strip")));
+    assert!(p.ignorable_scope_status(b"urn:strip") == expected_status);
+
+    match p.next_event().expect("sibling") {
+        ProjectedEvent::Event(Event::Empty(e)) => {
+            let (ns, local) = resolve_element(p.resolver(), e.name());
+            assert_eq!(local.as_ref(), b"sibling");
+            assert_eq!(ns, ResolveResult::Bound(Namespace(b"urn:outer")));
+            assert!(matches!(resolve_element(p.resolver(), QName(b"z:x")).0, ResolveResult::Unknown(_)));
+            assert!(p.ignorable_scope_status(b"urn:strip") == IgnorableScopeStatus::Kept);
+        }
+        _ => panic!("expected Empty(p:sibling)"),
+    }
+    assert!(matches!(p.next_event().expect("end body"), ProjectedEvent::Event(Event::End(_))));
+    assert!(matches!(p.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+}
+
+#[test]
+fn projector_fallback_order_notice_preserves_fix2_observable_state() {
+    // Empty <mc:Fallback/> followed by <mc:Choice/>: at Unresolved(FallbackOrder), resolver
+    // stays at Fallback level 3 (p="urn:fb", z="urn:strip") with pending pop and Kept MCE scope.
+    let empty_fb = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Fallback xmlns:p="urn:fb" mc:Ignorable="z" xmlns:z="urn:strip"/><mc:Choice Requires="w"><w:p/></mc:Choice></mc:AlternateContent><p:sibling/></w:body>"#
+    );
+    assert_fallback_order_notice_case(&empty_fb, 2, IgnorableScopeStatus::Kept);
+
+    // Non-empty <mc:Fallback>...</mc:Fallback> followed by <mc:Choice/>: at the notice,
+    // Fallback's frame is active on the skip stack so level is 3 (p="urn:fb") and
+    // ignorable_scope_status("urn:strip") remains Stripped until </mc:Fallback> closes.
+    let non_empty_fb = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Fallback xmlns:p="urn:fb" mc:Ignorable="z" xmlns:z="urn:strip"><inner/></mc:Fallback><mc:Choice Requires="w"><w:p/></mc:Choice></mc:AlternateContent><p:sibling/></w:body>"#
+    );
+    assert_fallback_order_notice_case(&non_empty_fb, 3, IgnorableScopeStatus::Stripped);
+}
+
+#[test]
+fn projector_non_mce_budget_stop_preserves_prefix_resolution() {
+    // Ordinary non-MCE XML with max_events = 2: after emitting <root> and <child/>, hitting
+    // BudgetExceeded(Events) must not pop <child/>'s pending resolver scope.
+    let xml = r#"<root xmlns:p="urn:outer"><child xmlns:p="urn:inner"/><after/></root>"#;
+    let mut p = MceProjector::with_limits(xml, 2, 64);
+    assert!(matches!(p.next_event().expect("root"), ProjectedEvent::Event(Event::Start(_))));
+    assert_eq!(p.resolver().level(), 1);
+    assert_eq!(resolve_element(p.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:outer")));
+
+    assert!(matches!(p.next_event().expect("child"), ProjectedEvent::Event(Event::Empty(_))));
+    assert_eq!(p.resolver().level(), 2);
+    assert_eq!(resolve_element(p.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:inner")));
+
+    match p.next_event().expect("budget stop") {
+        ProjectedEvent::BudgetExceeded(limit) => assert!(limit == BudgetLimit::Events),
+        _ => panic!("expected BudgetExceeded(Events)"),
+    }
+    assert!(p.budget_exceeded() == Some(BudgetLimit::Events));
+    assert_eq!(p.resolver().level(), 2);
+    assert_eq!(resolve_element(p.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:inner")));
+
+    // Fused EOF preserves the same post-budget resolver state.
+    assert!(matches!(p.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+    assert_eq!(p.resolver().level(), 2);
+    assert_eq!(resolve_element(p.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:inner")));
+
+    // Depth budget on ordinary non-MCE XML similarly retains fix-2 resolver state.
+    let depth_xml = r#"<root xmlns:p="urn:outer"><child xmlns:p="urn:inner"></child></root>"#;
+    let mut dp = MceProjector::with_limits(depth_xml, 64, 1);
+    assert!(matches!(dp.next_event().expect("root"), ProjectedEvent::Event(Event::Start(_))));
+    match dp.next_event().expect("depth budget stop") {
+        ProjectedEvent::BudgetExceeded(limit) => assert!(limit == BudgetLimit::Depth),
+        _ => panic!("expected BudgetExceeded(Depth)"),
+    }
+    assert!(dp.budget_exceeded() == Some(BudgetLimit::Depth));
+    assert_eq!(dp.depth(), 1);
+    assert_eq!(dp.resolver().level(), 2);
+    assert_eq!(resolve_element(dp.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:inner")));
+    assert!(matches!(dp.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+    assert_eq!(dp.resolver().level(), 2);
+    assert_eq!(resolve_element(dp.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:inner")));
+}
+
+fn assert_invalid_xml_prefix_bind_unwinds_and_fuses(proj: &mut MceProjector<'_>, expected_level: u16, expected_p: Option<&[u8]>) {
+    let err = match proj.next_event() {
+        Err(err) => err,
+        Ok(_) => panic!("expected InvalidXmlPrefixBind error"),
+    };
+    assert!(matches!(err, XmlError::Namespace(NamespaceError::InvalidXmlPrefixBind(_))), "unexpected error: {err}");
+    assert!(proj.budget_exceeded().is_none());
+    let check_state = |p: &MceProjector<'_>| {
+        assert_eq!(p.resolver().level(), expected_level);
+        match expected_p {
+            Some(uri) => assert_eq!(resolve_element(p.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(uri))),
+            None => assert!(matches!(resolve_element(p.resolver(), QName(b"p:x")).0, ResolveResult::Unknown(_))),
+        }
+    };
+    check_state(proj);
+    for _ in 0..3 {
+        assert!(matches!(proj.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
+        check_state(proj);
+    }
+}
+
+#[test]
+fn projector_from_reader_pending_pop_err_does_not_leak_partial_binding() {
+    // Pending pop from Event::Empty before MceProjector::from_reader: the failed element's
+    // partial xmlns:p="urn:leak" binding must be popped back to enclosing level 1 (urn:outer).
+    let xml_after_empty = r#"<root xmlns:p="urn:outer"><empty xmlns:p="urn:empty"/><bad xmlns:p="urn:leak" xmlns:xml="urn:wrong"/></root>"#;
+    let mut reader = XmlReader::new(xml_after_empty);
+    assert!(matches!(reader.read_event().expect("root"), Event::Start(_)));
+    assert!(matches!(reader.read_event().expect("empty"), Event::Empty(_)));
+    assert_eq!(reader.resolver_level(), 2);
+    let mut proj = MceProjector::from_reader(reader, 64, 64);
+    assert_invalid_xml_prefix_bind_unwinds_and_fuses(&mut proj, 1, Some(b"urn:outer"));
+
+    // Pending pop from Event::End before MceProjector::from_reader: same guarantee.
+    let xml_after_end = r#"<root xmlns:p="urn:outer"><child xmlns:p="urn:child"></child><bad xmlns:p="urn:leak" xmlns:xml="urn:wrong"/></root>"#;
+    let mut reader_end = XmlReader::new(xml_after_end);
+    assert!(matches!(reader_end.read_event().expect("root"), Event::Start(_)));
+    assert!(matches!(reader_end.read_event().expect("child start"), Event::Start(_)));
+    assert!(matches!(reader_end.read_event().expect("child end"), Event::End(_)));
+    assert_eq!(reader_end.resolver_level(), 2);
+    let mut proj_end = MceProjector::from_reader(reader_end, 64, 64);
+    assert_invalid_xml_prefix_bind_unwinds_and_fuses(&mut proj_end, 1, Some(b"urn:outer"));
+
+    // Closing an enclosing element opened before from_reader drops resolver level to 0 before
+    // the next bad element; cleanup must unwind to level 0 with no urn:leak surviving.
+    let xml_after_unmatched_end = r#"<root xmlns:p="urn:outer"></root><bad xmlns:p="urn:leak" xmlns:xml="urn:wrong"/>"#;
+    let mut reader_root = XmlReader::new(xml_after_unmatched_end);
+    assert!(matches!(reader_root.read_event().expect("root"), Event::Start(_)));
+    let mut proj_root = MceProjector::from_reader(reader_root, 64, 64);
+    assert!(matches!(proj_root.next_event().expect("end root"), ProjectedEvent::Event(Event::End(_))));
+    assert_invalid_xml_prefix_bind_unwinds_and_fuses(&mut proj_root, 0, None);
 }
