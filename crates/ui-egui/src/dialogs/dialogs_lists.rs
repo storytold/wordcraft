@@ -483,9 +483,6 @@ impl NumberForm {
     /// The `n`th label, as the list will show it (for tests).
     #[cfg(test)]
     fn sample(&self, n: u32) -> String {
-        if self.format == "none" {
-            return wordcraft_doc::numbering::none_label(&self.text);
-        }
         self.text.replace("%1", &NumFormat::from_ooxml(&self.format).format(n))
     }
 
@@ -760,7 +757,7 @@ fn show_number_preview(ui: &mut Ui, f: &NumberForm, target_w: f32) {
     let key = number_preview_key(&format, &text, &f.props, &align, target_w, h, ppp);
     let maker = move || crate::previews::number_format_preview(&format, &text, &chr, &align, (target_w, h, ppp));
     let aspect = ThumbAspect::new(target_w.round().clamp(1.0, f32::from(u16::MAX)) as u16, h.round().clamp(1.0, f32::from(u16::MAX)) as u16);
-    Picture::new(word(tl!("Preview")), key, &maker).aspect(aspect).extent(PictureSize::DevicePixels).show(ui);
+    Picture::new(word(tl!("Preview")), key, &maker).aspect(aspect).extent(PictureSize::DevicePixels).checker(false).show(ui);
 }
 
 impl WordForm for NumberForm {
