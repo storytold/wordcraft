@@ -1,15 +1,17 @@
-//! Literal measured-cell table for `dcterms:W3CDTF` timestamps in core properties (#8425).
+//! Family-level measured predicate classifier for `dcterms:W3CDTF` timestamps in core properties (#8425).
 //!
-//! Contract:
-//! - Only cells explicitly measured against desktop Word (Windows Word, probe v2) produce
-//!   `TimestampOutcome::Refuse(reason)` -> `COREPROP-TIMESTAMP` Error (`Observed`).
+//! Contract (Family-Level Measured Predicate Contract — see `crates/validate/corpus/EVIDENCE.md`):
+//! - Every `TimestampOutcome::Refuse(reason)` -> `COREPROP-TIMESTAMP` Error (`Observed`) is backed
+//!   by a family-level predicate measured against desktop Word (Windows Word, probe v2) on its own
+//!   syntactic branch, with bracketed cliffs + persistence samples, mechanism separation (unseparated
+//!   slices such as `+12:61..=+12:99` / `-11:61..=-11:99` abstain), and validated-slot invariance.
 //! - Measured opening cells return `TimestampOutcome::Open` (no finding).
-//! - Everything outside the measured table returns `TimestampOutcome::Unprobed` (abstains;
+//! - Everything outside the measured predicates returns `TimestampOutcome::Unprobed` (abstains;
 //!   no finding). There is no catch-all lexical fallback and no library RFC 3339 / chrono
 //!   delegation deciding verdicts.
 //! - Raw element text is graded verbatim without trimming or whitespace normalisation.
 //! - `dcterms:modified` and `dcterms:created` use separate tables scoped strictly to each
-//!   carrier's own measured rows.
+//!   carrier's own measured branches and refusal shapes.
 
 use crate::scan::CoreTimestampKind;
 
@@ -246,7 +248,13 @@ fn classify_dot_fraction_tail(tail: &str) -> Option<TimestampOutcome> {
         return Some(if digits <= 8 { TimestampOutcome::Open } else { TimestampOutcome::Refuse(RefuseReason::Fraction) });
     }
     if tz.is_empty() {
-        return Some(if digits <= 9 { TimestampOutcome::Open } else { TimestampOutcome::Refuse(RefuseReason::Fraction) });
+        return if (6..=9).contains(&digits) {
+            Some(TimestampOutcome::Open)
+        } else if digits >= 10 {
+            Some(TimestampOutcome::Refuse(RefuseReason::Fraction))
+        } else {
+            None
+        };
     }
     if tz == "z" {
         return Some(TimestampOutcome::Refuse(RefuseReason::Timezone));
@@ -797,7 +805,11 @@ mod tests {
             let z = format!("2026-12-02T15:04:05.{}Z", "1".repeat(n));
             assert!(classify_timestamp(CoreTimestampKind::Modified, &z) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{z}");
         }
-        for n in 1..=9 {
+        for n in 1..=5 {
+            let bare = format!("2026-12-02T15:04:05.{}", "1".repeat(n));
+            assert!(classify_timestamp(CoreTimestampKind::Modified, &bare) == TimestampOutcome::Unprobed, "{bare}");
+        }
+        for n in 6..=9 {
             let bare = format!("2026-12-02T15:04:05.{}", "1".repeat(n));
             assert!(classify_timestamp(CoreTimestampKind::Modified, &bare) == TimestampOutcome::Open, "{bare}");
         }

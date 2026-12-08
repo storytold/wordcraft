@@ -614,13 +614,13 @@ and unit-qualified coordinate measures are preserved.
     and measured the `>256`-byte and nested-child structural shapes (`G82–G86`).
   - `[H]` / `RESULTS3` round-3 boundary-settling campaign (2026-12-08, two independent fresh
     Word sessions, 29 cells `H01–H29` + canonical control: 4 OPEN, 25 REFUSE, zero flips):
-    measured persistence through 16 digits with no far-end falloff for `Z` (`H01–H05`),
-    `+02:00` (`H06–H08`), and `-05:00` (`H09–H11`); separated the no-timezone fraction cliff
-    at 10 digits (`H12` 9-digit OPEN; `H13–H14` 10 and 16 REFUSE); measured lowercase-`z`
-    fractions at 1, 2, 9, 16 digits (`H15–H18`); measured time-only comma fractions at 1, 2, 9
-    digits (`H19–H21`); measured `dcterms:created` whitespace refusals (`H22–H26`, reproducing
-    `G81` in `H26`); and pinned the `dcterms:created` fraction + `Z` cliff at exactly 9 digits
-    (`H27–H29` 6–8 digits OPEN).
+    measured persistence at sampled lengths through 16 digits with no falloff at sampled lengths
+    through 16 for `Z` (`H01–H05`), `+02:00` (`H06–H08`), and `-05:00` (`H09–H11`); separated the
+    no-timezone fraction cliff at 10 digits (`H12` 9-digit OPEN; `H13–H14` 10 and 16 REFUSE);
+    measured lowercase-`z` fractions at 1, 2, 9, 16 digits (`H15–H18`); measured time-only comma
+    fractions at 1, 2, 9 digits (`H19–H21`); measured `dcterms:created` whitespace refusals
+    (`H22–H26`, reproducing `G81` in `H26`); and pinned the `dcterms:created` fraction + `Z` cliff
+    at exactly 9 digits (`H27–H29` 6–8 digits OPEN).
 - **Part selection, scoping, and siblings (measured `[B37–39]`):** Word selects the
   core-properties part through the package-level `core-properties` relationship in `_rels/.rels`
   (`http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties`), not
@@ -646,17 +646,31 @@ and unit-qualified coordinate measures are preserved.
   values exceeding the 256-byte capture budget (`[G82, G86]`) are measured refusals. Unresolved
   entity references on `dcterms:modified`, and over-length / nested-child / unresolved-entity
   values on `dcterms:created`, abstain and mark the report `Incomplete` without claiming completion.
-- **Literal measured table only — abstention by default:** Every `COREPROP-TIMESTAMP` Error
-  finding is `Observed` and rests directly on a measured cell below (there are no interim
-  gradings, no catch-all lexical fallback, and no library RFC 3339 / `chrono` verdict
-  delegation). Structural checks run before lexical grading: on `dcterms:modified`, nested child
-  elements (`[G83–85]`) and values exceeding the 256-byte capture budget (`[G82, G86]`) emit
-  `Observed` `nested-child` / `overlong` Errors regardless of text content (including multi-byte
-  non-ASCII UTF-8 strings longer than 256 bytes, such as 130 repetitions of `U+00E9` = 260 bytes).
-  For complete (non-nested, `<=256`-byte) values, lexical grading applies only to ASCII input
-  within its carrier's measured table; any non-ASCII lexical input or value outside that table
-  abstains and emits no finding. `COREPROP-TIMESTAMP` is recorded in `checks_run` only when the
-  relationship-selected core-properties part was well-formed and completely scanned.
+- **Family-Level Measured Predicate Contract — abstention by default:** Every `COREPROP-TIMESTAMP`
+  Error finding is `Observed` and is licensed by a family-level lexical or structural predicate
+  (not a literal string table, and with no interim gradings, no catch-all lexical fallback, and
+  no library RFC 3339 / `chrono` verdict delegation) satisfying four conditions: (1) **single
+  syntactic branch** — distinct grammatical branches (`Z`, bare no-timezone, `±HH:MM`, compact
+  `±HHMM`, lowercase `z`; `created` vs `modified` carriers; datetime vs date-only vs time-only)
+  never borrow cliffs or refusal shapes from one another without branch-specific probes; (2)
+  **bracketed cliff + persistence sample** — every scalar threshold in that branch is pinned on
+  both sides in two fresh sessions and checked for persistence past the cliff; (3) **mechanism
+  separation** — any sub-slice where plausible constant-complexity parser laws consistent with
+  all measurements disagree (specifically the 78 carry-over spellings `+12:61..=+12:99` and
+  `-11:61..=-11:99`, where lexicographic `(hh, mm)` comparison and signed total-minute arithmetic
+  disagree) abstains until probed; and (4) **validated-slot invariance + honest disclosure** —
+  orthogonal already-validated sub-slots vary without Cartesian cross-product fixtures and are
+  explicitly enumerated below alongside length-persistence extrapolations. Structural checks run
+  before lexical grading: on `dcterms:modified`, nested child elements (`[G83–85]`) and values
+  exceeding the 256-byte capture budget (`[G82, G86]`) emit `Observed` `nested-child` / `overlong`
+  Errors regardless of text content (including multi-byte non-ASCII UTF-8 strings longer than 256
+  bytes, such as 130 repetitions of `U+00E9` = 260 bytes). For complete (non-nested, `<=256`-byte)
+  values, lexical grading applies only to ASCII input within its carrier's measured predicates;
+  any non-ASCII lexical input or value outside those predicates abstains and emits no finding.
+  `COREPROP-TIMESTAMP` is recorded in `checks_run` only when the relationship-selected
+  core-properties part was well-formed and completely scanned (excluding namespace-budget loss
+  and unevaluated external or internal DOCTYPE subsets, which retain prefix refusals while
+  marking coverage incomplete).
 
 ### `dcterms:modified` — measured OPENS (43 campaign rows: 16 `[T]` + 24 post-trial + 2 `[G]` + 1 `[H]`, plus `[CTRL]`)
 
@@ -664,14 +678,14 @@ and unit-qualified coordinate measures are preserved.
 |---|---|---|
 | Canonical & reduced precision | `2026-12-02T15:04:05Z`, `2026-12-02T15:04:05` (no timezone), `2026-12-02` (date-only), `2024-02-29` (date-only leap day), `2024-02-29T15:04:05Z`, `9999-12-31T23:59:59Z`, `2026` (year-only), `2026-12` (year-month), `15:04:05Z` (time-only) | `[T]`, `[B10-control]`, `[CTRL]` |
 | Fractions with `Z` | 1, 2, 3, 4, 5, 6, 7, 8 digits (`<=8` open, separate cliff from no-timezone) | `[T]` (3, 6), `[B]` (1, 2, 4, 5, 7, 8) |
-| Fractions with no timezone | 6, 7, 8, 9 digits measured open (`<=9` open; cliff is one digit later than `Z`; 1–5 digits unprobed and emit no finding) | `[A]` (6), `[Top-up 2026-12-04]` (7, 8), `[H12]` (9) |
+| Fractions with no timezone | 6, 7, 8, 9 digits measured open (6–9 open; cliff is one digit later than `Z`; 1–5 digits unprobed and emit no finding) | `[A]` (6), `[Top-up 2026-12-04]` (7, 8), `[H12]` (9) |
 | Fractions with positive colon offset | 1, 2, 3 digits at `+02:00` (`<=3` open) | `[T]` (3), `[B/T+]` (1, 2) |
 | Fractions with negative colon offset | 1, 2, 3 digits at `-05:00` (`<=3` open) | `[F: R1–R3]`, `[A]` (3) |
 | Colon offsets in `[-12:00, +13:00]` | Total offset minutes in `-720..=+780` inclusive; probed support: `+00:00`, `+02:00`, `+03:00`, `+07:00`, `+10:00`, `+13:00`, `-00:00`, `-01:00`, `-05:00`, `-12:00`. Interior hours do not range-check 2-digit minutes: `+02:60`, `+02:99` open | `[T]`, `[A]`, `[T+]`, `[N]` |
 | Compact offset | `+0200` only (other compact spellings are unprobed beyond `+2500` refuse) | `[T]` |
 | Time-only numeric offset & dot fractions | `15:04:05+02:00` (in-range colon offset `[G87]`), `15:04:05.123Z` (`[G89]`), `15:04:05.123456789Z` (`[B30]`) open; time-only does not share the datetime fraction cliff and is tabulated separately | `[B30]`, `[G87]`, `[G89]` |
 
-### `dcterms:modified` — measured REFUSES (196 campaign rows: 45 `[T]` + 57 post-trial + 74 `[G]` + 20 `[H]`; 194 distinct strings)
+### `dcterms:modified` — measured REFUSES (196 campaign rows: 45 `[T]` + 57 post-trial + 74 `[G]` + 20 `[H]`; 193 distinct inputs — three cross-campaign duplicates: `G34` repeats `[A]` 2-space newline wrapper, `H01` repeats `[B]` 10-digit `Z`, `H02` repeats `G47` 11-digit `Z`)
 
 | Reason leaf | Measured cells, probed support, and explicit extrapolations | Sources |
 |---|---|---|
@@ -680,8 +694,8 @@ and unit-qualified coordinate measures are preserved.
 | `lexical` | Literal `"garbage"`, missing seconds (`T15:04Z` / `T23:59Z` `[G53]`), space separator (`[G54]`), lowercase `t` (`[G55]`), basic format (`[G56]`), no-colons time (`[G57]`), slash/dot date separators (`[G58–59]`), 10-digit epoch integer (`1764702245`, `0000000000`, `9999999999` `[G60–61]`), US format (`[G62]`), week date (`[G63]`), ordinal date (`[G64]`), 2-digit and 5-digit years (`[G65–66]`), single-digit month/day/hour/minute fields (`[G67–69]`) | `[T]`, `[B]`, `[G53–69]` |
 | `calendar` | Year `0000` (`[G10–11]`), month `00`/`13` (`[G07–09]`), day `00`/`32` (`[G04–06]`) on datetime; Feb 29 in any non-leap year under the Gregorian leap-year rule on datetime (`1900`, `2023`, `2025`, `2026`, `2100` `[B, G12–14]`) and date-only (`1900`, `2025`, `2026` `[B3, G15–16]`); Feb 30 on datetime (`[T, G02–03]`) and date-only (`[G17]`); Apr 31 on datetime (`[B, G01]`) and date-only (`[G18]`); year-month `0000-MM`, `YYYY-00`, `YYYY-13` (`[B, G50–52]`) | `[T]`, `[B]`, `[B3]`, `[G01–18]`, `[G50–52]` |
 | `time-range` | Hour `24:00:00`, hour `25` (`[G20–21]`), hour `26` (`[G22]`), minute `60` (`[G23]`), second `60` (incl. leap second `23:59:60`, `[G24]`), second `61` (`[G25]`) on canonical UTC datetime; time-only `25:04:05+02:00` (`[B28]`) | `[T]`, `[B]`, `[B28]`, `[G20–25]` |
-| `fraction` | **Dot + `Z`:** `>=9` digits refuse — **measured at 9, 10, 11, 12, 13, 16 digits with no far-end falloff** (`[T]`, `[B]`, `[G47]`, `[H01–05]`; 14–15 and `>16` up to the 256-byte cap are explicit extrapolations). **Dot + no timezone:** `>=10` digits refuse (separate cliff, one digit later than `Z`) — **measured at 10 and 16 digits with no far-end falloff** (`[H13–14]`; 11–15 and `>16` up to the 256-byte cap are explicit extrapolations). **Dot + in-range colon offset (`-12:00..=+13:00`):** `>=4` digits refuse — **measured at 4–11 and 16 digits for both `+02:00` and `-05:00` with no far-end falloff** (`[F: R4–R5]`, `[A]`, `[Top-up 2026-12-04]`, `[G37–40]`, `[H06–11]`), plus 6 digits at `+02:60`/`+02:99` and 4 digits at `+13:00`/`-12:00` (`[G48–49]`; 12–15, `>16` up to the 256-byte cap, and intermediate in-range offsets are explicit extrapolations). **Comma + `Z`:** refuses at every measured digit count on both carriers — datetime **measured at 1, 2, 3, 4, 9 digits** (`[T]`, `[G26–29]`) and time-only **measured at 1, 2, 3, 9 digits** (`[G88]`, `[H19–21]`; intermediate counts and `>9` up to the 256-byte cap are explicit extrapolations). **Trailing dot:** `.Z` (`[T]`). | `[T]`, `[A]`, `[B]`, `[F: R4–R5]`, `[Top-up 2026-12-04]`, `[G26–29]`, `[G37–40]`, `[G47–49]`, `[G88]`, `[H01–11]`, `[H13–14]`, `[H19–21]` |
-| `timezone` | Lowercase `z`, `UTC`, `GMT`, `ZZ`, `+02`, `+2:00`, `+2500`, `+02:100`, `+99:99`; colon offsets outside `[-12:00, +13:00]` by total offset minutes (`+13:01..=+26:39` i.e. `+781..=+1599` and `-25:00..=-12:01` i.e. `-1500..=-721`, probed at `+13:01`, `+13:30`, `+13:45`, `+13:59`, `+14:00`, `+14:59`, `+15:00`, `+24:00`, `+25:00`, `+25:99`, `+26:00`, `+26:30` `[G45]`, `+26:39` `[G46]`, `-12:01`, `-12:30`, `-12:59`, `-13:00`, `-13:59`, `-14:00`, `-20:00`, `-25:00`); **dot fraction + lowercase `z`:** refuses at every positive digit count — **measured at 1, 2, 3, 7, 8, 9, 16 digits** (`[A/B]`, `[G41–42]`, `[H15–18]`; intermediate counts and `>16` up to the 256-byte cap are explicit extrapolations); **dot fraction + measured out-of-range colon offset:** **measured at 1, 4, 7 digits at `+25:00`** (`[A/B]`, `[G43–44]`; other positive digit counts up to the 256-byte cap and other measured out-of-range colon offsets in `+13:01..=+26:39` / `-25:00..=-12:01` are explicit extrapolations); reduced precision with timezone (`2026Z`, `2026-12Z`, `2026-12+02:00`, `2026-12-05:00` `[B27]`, `2026-12-02Z`, `2026-12-02z`, `2026-12-02+02:00`, `2026-12-02+0200` `[B25]`); time-only lowercase `z` for any valid time (`[B29, G30–32]`) | `[T]`, `[A]`, `[B]`, `[B25]`, `[B27]`, `[B29]`, `[T+]`, `[N]`, `[F]`, `[M]`, `[G30–32]`, `[G41–46]`, `[H15–18]` |
+| `fraction` | **Dot + `Z`:** `>=9` digits refuse — **measured at 9, 10, 11, 12, 13, 16 digits with no falloff at sampled lengths through 16** (`[T]`, `[B]`, `[G47]`, `[H01–05]`; 14–15 and `>16` up to the 256-byte cap are explicit length-persistence extrapolations). **Dot + no timezone:** `>=10` digits refuse (separate cliff, one digit later than `Z`) — **measured at 10 and 16 digits with no falloff at sampled lengths through 16** (`[H13–14]`; 11–15 and `>16` up to the 256-byte cap are explicit length-persistence extrapolations). **Dot + in-range colon offset (`-12:00..=+13:00`):** `>=4` digits refuse — **measured at 4–11 and 16 digits for both `+02:00` and `-05:00` with no falloff at sampled lengths through 16** (`[F: R4–R5]`, `[A]`, `[Top-up 2026-12-04]`, `[G37–40]`, `[H06–11]`), plus 6 digits at `+02:60`/`+02:99` and 4 digits at `+13:00`/`-12:00` (`[G48–49]`; 12–15, `>16` up to the 256-byte cap, and in-range colon offsets `-12:00..=+13:00` across `>=4` digits are explicitly disclosed below). **Comma + `Z`:** refuses at every measured digit count on both carriers — datetime **measured at 1, 2, 3, 4, 9 digits** (`[T]`, `[G26–29]`) and time-only **measured at 1, 2, 3, 9 digits** (`[G88]`, `[H19–21]`; intermediate counts and `>9` up to the 256-byte cap are explicit length-persistence extrapolations). **Trailing dot:** `.Z` (`[T]`). | `[T]`, `[A]`, `[B]`, `[F: R4–R5]`, `[Top-up 2026-12-04]`, `[G26–29]`, `[G37–40]`, `[G47–49]`, `[G88]`, `[H01–11]`, `[H13–14]`, `[H19–21]` |
+| `timezone` | Lowercase `z`, `UTC`, `GMT`, `ZZ`, `+02`, `+2:00`, `+2500`, `+02:100`, `+99:99`; separated out-of-range colon offsets (`+13:01..=+26:39` i.e. `(hh == 13 && mm >= 1) \|\| hh >= 14` with total `<= +1599` min, and `-25:00..=-12:01` i.e. `(hh == 12 && mm >= 1) \|\| hh >= 13` with total `>= -1500` min; probed at `+13:01`, `+13:30`, `+13:45`, `+13:59`, `+14:00`, `+14:59`, `+15:00`, `+24:00`, `+25:00`, `+25:99`, `+26:00`, `+26:30` `[G45]`, `+26:39` `[G46]`, `-12:01`, `-12:30`, `-12:59`, `-13:00`, `-13:59`, `-14:00`, `-20:00`, `-25:00`; unseparated carry-over spellings `+12:61..=+12:99` and `-11:61..=-11:99` abstain); **dot fraction + lowercase `z`:** refuses at every positive digit count — **measured at 1, 2, 3, 7, 8, 9, 16 digits with no falloff at sampled lengths through 16** (`[A/B]`, `[G41–42]`, `[H15–18]`; intermediate counts and `>16` up to the 256-byte cap are explicit length-persistence extrapolations); **dot fraction + separated out-of-range colon offset:** **measured at 1, 4, 7 digits at `+25:00`** (`[A/B]`, `[G43–44]`; other positive digit counts up to the 256-byte cap and other separated out-of-range colon offsets in `+13:01..=+26:39` / `-25:00..=-12:01` are explicitly disclosed below, while `+12:61..=+12:99` and `-11:61..=-11:99` abstain); reduced precision with timezone (`2026Z`, `2026-12Z`, `2026-12+02:00`, `2026-12-05:00` `[B27]`, `2026-12-02Z`, `2026-12-02z`, `2026-12-02+02:00`, `2026-12-02+0200` `[B25]`); time-only lowercase `z` for any valid time (`[B29, G30–32]`) | `[T]`, `[A]`, `[B]`, `[B25]`, `[B27]`, `[B29]`, `[T+]`, `[N]`, `[F]`, `[M]`, `[G30–32]`, `[G41–46]`, `[H15–18]` |
 | `nested-child` | Nested child element inside `dcterms:modified` at any text length: 300 digits + `<probe:child/>` (`[G83]`), canonical text + `<probe:child/>` (`[G84]`), `<probe:child/>` only (`[G85]`) | `[G83–85]` |
 | `overlong` | Text value exceeding the 256-byte capture budget inside `dcterms:modified`: 300 digits (`[G82]`), canonical prefix + 260 trailing digits (`[G86]`); applies before lexical grading regardless of ASCII/non-ASCII content | `[G82]`, `[G86]` |
 
@@ -715,10 +729,11 @@ and unit-qualified coordinate measures are preserved.
   `>256`-byte `overlong` checks on `dcterms:modified` still apply before lexical abstention);
   unmeasured calendar/clock extrapolations (nonexistent dates or out-of-range fields not
   enumerated above, such as June 31, month 14, day 33, hour 27, minute 61, second 62, or invalid
-  fields combined with unprobed suffixes); malformed dot fractions (bare `.`, `.abcZ`);
-  unmeasured offset spellings (compact offsets other than `+0200`/`+2500`, sign-only,
-  single-digit hours other than `+2:00`, malformed colons, colon offsets beyond `+26:39` (`+1599`
-  min) or `-25:00` (`-1500` min) except `+99:99`); reduced-precision values with unenumerated
+  fields combined with unprobed suffixes); `1..=5`-digit bare no-timezone fractions and malformed
+  dot fractions (bare `.`, `.abcZ`); unmeasured offset spellings (the 78 unseparated carry-over
+  spellings `+12:61..=+12:99` and `-11:61..=-11:99` both bare and with dot fractions, compact
+  offsets other than `+0200`/`+2500`, sign-only, single-digit hours other than `+2:00`, malformed
+  colons, colon offsets beyond `+26:39` (`+1599` min) or `-25:00` (`-1500` min) except `+99:99`); reduced-precision values with unenumerated
   suffixes; bare `HH:MM:SS` or `25:04:05Z` time-only forms; whitespace shapes beyond each
   carrier's enumerated rows (on `modified`: CR/LF, trailing-only LF, or whitespace combined with
   other mutations; on `created`: all-space, trailing TAB, TAB separator, newline-wrapped, CR/LF,
@@ -728,16 +743,34 @@ and unit-qualified coordinate measures are preserved.
   general entity references on `dcterms:modified`, and over-length (`>256`-byte) / nested-child
   / unresolved-entity values on `dcterms:created`, abstain and mark the report `Incomplete`
   without claiming completion.
-- **Explicit extrapolations (all bounded to the 256-byte capture cap, above which `overlong` is
-  separately measured on `dcterms:modified`):** Every refusal predicate in
-  `crates/validate/src/coreprops_timestamp.rs` is backed by measured cells above; the only
-  extrapolations beyond exact measured points are: (1) fraction-length persistence beyond the
-  measured 16-digit ceiling (and unprobed interior counts between 10 and 16) for `modified`
-  dot+`Z` (`>=9`), dot+no-timezone (`>=10`), dot+in-range colon offset (`>=4`), and dot+`z`
-  (`>=1`); (2) comma-fraction counts beyond 9 (and unprobed interior counts 5–8 on datetime, 4–8
-  on time-only); (3) dot fraction + out-of-range colon offset across all measured out-of-range
-  offsets (`+13:01..=+26:39`, `-25:00..=-12:01`) and positive digit counts (measured at 1, 4, 7
-  digits with `+25:00`); (4) intermediate in-range colon offsets in `-12:00..=+13:00` for
-  `>=4`-digit fractions; and (5) `modified` all-space length (`"   "` measured) and
-  newline-wrapped space-indent count (`0, 2, 4, 8` spaces measured). None of these extrapolate
-  onto `dcterms:created`.
+- **Family-level predicate generalizations and length-persistence extrapolations (all bounded to
+  the 256-byte capture cap, above which `overlong` is separately measured on `dcterms:modified`):**
+  Under the Family-Level Measured Predicate Contract above, `crates/validate/src/coreprops_timestamp.rs`
+  combines two explicitly disclosed forms of generalization beyond literal probe strings:
+  - **Validated-slot invariance:**
+    (1) Valid calendar dates (`is_valid_date`) and valid clock times (`is_valid_time` /
+    `is_valid_mm_ss`) across every measured refusal family, including time-only `25:MM:SS+02:00`
+    (`25:04:05+02:00` measured `[B28]`, `15:04:05+02:00` open `[G87]`, `HH=25` refused across
+    `00:00..59:59` on datetime `[G20–21, G70–72]`).
+    (2) In-range colon offsets `-12:00..=+13:00` (`-720..=+780` total minutes) paired with
+    `>=4`-digit dot fractions (4–11 and 16 digits measured at `+02:00` and `-05:00`, 6 digits at
+    `+02:60`/`+02:99`, and the 4-digit cliff confirmed at both boundary endpoints `+13:00` and
+    `-12:00` `[G48–49]`).
+    (3) Separator-less 10-digit epoch integers `[0-9]{10}` (lower endpoint `0000000000` `[G60]`,
+    interior `1764702245` `[T]`, and upper endpoint `9999999999` `[G61]` measured refusing; 9-
+    and 11-digit controls abstain).
+    (4) `dcterms:created` whitespace wrappers (`[G81, H22–26]`, scoped strictly to the 5
+    created-measured whitespace shapes) and `dcterms:created` measured refusal families
+    (`[A §6, B34–36, G70–79]`) across valid canonical UTC bases (`is_canonical_utc` / valid date
+    and time slots), without borrowing unmeasured `modified`-only refusal shapes onto `created`.
+  - **Length-persistence and unprobed interior-count extrapolations:**
+    (5) Fraction-length persistence across unprobed interior counts (`14–15` on dot+`Z`; `11–15`
+    on dot+no-timezone; `12–15` on dot+in-range colon offset; `4–6` and `10–15` on dot+`z`;
+    `5–8` on datetime comma+`Z` and `4–8` on time-only comma+`Z`) and beyond the sampled ceiling
+    (16 digits for dot fractions, 9 digits for comma fractions) up to the 256-byte cap.
+    (6) Dot fraction + separated out-of-range colon offset across all positive digit counts up to
+    the 256-byte cap and all separated out-of-range colon offsets (`+13:01..=+26:39`,
+    `-25:00..=-12:01`; measured at 1, 4, 7 digits with `+25:00`), while abstaining on the 78
+    unseparated carry-over spellings `+12:61..=+12:99` and `-11:61..=-11:99`.
+    (7) `modified` all-space length (`"   "` measured) and newline-wrapped space-indent count
+    (`0, 2, 4, 8` spaces measured).
