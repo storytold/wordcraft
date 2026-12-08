@@ -5144,83 +5144,129 @@ impl CorePropsWalk {
     }
 }
 
+/// Well-formedness and walk state for [`parse_coreprops_timestamps`].
+struct CorePropsParseState {
+    walk: CorePropsWalk,
+    alt: AltSuppress,
+    at_start: bool,
+    doctype_seen: bool,
+    namespace_work: usize,
+}
+
+impl CorePropsParseState {
+    /// Process one non-EOF XML event. Returns `None` on malformation, `Some((keep_going, finished))` otherwise.
+    fn step(&mut self, event: Event<'_>, res: &NamespaceResolver, guard: &mut ParseGuard) -> Option<(bool, Option<CoreTimestamp>)> {
+        let result = match event {
+            Event::Start(e) => {
+                coreprops_tag_well_formed(&e, res, &mut self.namespace_work).then_some(())?;
+                (self.walk.on_start(&e, res, guard, &mut self.alt)?, None)
+            }
+            Event::Empty(e) => {
+                coreprops_tag_well_formed(&e, res, &mut self.namespace_work).then_some(())?;
+                self.walk.on_empty(&e, res, guard, &mut self.alt)?
+            }
+            Event::End(e) => (true, self.walk.on_end(e.name().local_name().as_ref(), guard, &mut self.alt)),
+            Event::Text(e) => {
+                check_coreprops_text(&e, self.walk.depth)?;
+                append_core_timestamp_bytes(&mut self.walk.active, self.walk.active_child_depth, e.as_ref())?;
+                (true, None)
+            }
+            Event::CData(e) => {
+                (self.walk.depth > 0).then_some(())?;
+                append_core_timestamp_bytes(&mut self.walk.active, self.walk.active_child_depth, e.as_ref())?;
+                (true, None)
+            }
+            Event::GeneralRef(e) => {
+                (self.walk.depth > 0).then_some(())?;
+                append_core_timestamp_ref(&mut self.walk.active, self.walk.active_child_depth, &e)?;
+                (true, None)
+            }
+            Event::Comment(e) => ((!e.ends_with(b"-") && !e.windows(2).any(|w| w == b"--")).then_some(true)?, None),
+            Event::PI(e) => (coreprops_pi_well_formed(&e).then_some(true)?, None),
+            Event::Decl(e) => ((self.at_start && crate::package::opc_xml_decl_valid(&e)).then_some(true)?, None),
+            Event::DocType(_) => {
+                if self.doctype_seen || self.walk.depth > 0 || self.walk.roots > 0 {
+                    return None;
+                }
+                self.doctype_seen = true;
+                (true, None)
+            }
+            Event::Eof => (true, None),
+        };
+        self.at_start = false;
+        Some(result)
+    }
+}
+
+fn coreprops_tag_well_formed(e: &BytesStart<'_>, res: &NamespaceResolver, namespace_work: &mut usize) -> bool {
+    !matches!(crate::xml::resolve_element(res, e.name()).0, ResolveResult::Unknown(_))
+        && crate::package::valid_element_name(e.name().as_ref())
+        && crate::package::opc_attributes_valid(res, e, namespace_work)
+}
+
+fn check_coreprops_text(e: &quick_xml::events::BytesText<'_>, depth: usize) -> Option<()> {
+    if depth == 0 {
+        is_whitespace(e).then_some(())
+    } else {
+        (!e.as_ref().windows(3).any(|w| w == b"]]>")).then_some(())
+    }
+}
+
+fn coreprops_pi_well_formed(e: &quick_xml::events::BytesPI<'_>) -> bool {
+    let target = e.target();
+    !target.eq_ignore_ascii_case(b"xml")
+        && target.iter().all(|&b| b != b':')
+        && std::str::from_utf8(target).is_ok_and(craft_xml::is_name)
+}
+
 /// Extract `dcterms:created` and `dcterms:modified` elements typed `dcterms:W3CDTF` under
 /// `cp:coreProperties` (capped). Raw text is preserved verbatim without trimming.
-/// Returns `None` if the XML does not parse.
+/// Returns `None` if the XML does not parse or is not XML 1.0 well-formed.
 pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut ParseGuard) -> Option<(Vec<CoreTimestamp>, bool)> {
     observation_contract! {
         rules: "COREPROP-TIMESTAMP";
-        collections: "parser.parse_coreprops_timestamps*1,type.Vec*5";
+        collections: "parser.parse_coreprops_timestamps*1,type.Vec*4";
         scope: "source-local bounded extraction of raw dcterms:W3CDTF element text; no trimming";
         loss: "source unavailable or malformed; XML event/depth budget; element count cap; per-value capture cap";
         fallback: "retain completed prefix elements on budget loss; abstain on truncated captures per Incomplete contract";
         package_loss: "independent";
     }
 
+    if !text.chars().all(craft_xml::is_xml_char) {
+        return None;
+    }
     let mut reader = XmlReader::new(text);
     let mut buf = Vec::new();
     let mut out: Vec<CoreTimestamp> = Vec::new();
     let mut capped = false;
-    let mut alt = AltSuppress::new();
-    let mut walk = CorePropsWalk { depth: 0, roots: 0, in_root: false, active: None, active_child_depth: 0 };
-    let push_capped = |out: &mut Vec<CoreTimestamp>, capped: &mut bool, item: CoreTimestamp| {
-        if out.len() >= cap {
-            *capped = true;
-        } else {
-            out.push(item);
-        }
+    let mut state = CorePropsParseState {
+        walk: CorePropsWalk { depth: 0, roots: 0, in_root: false, active: None, active_child_depth: 0 },
+        alt: AltSuppress::new(),
+        at_start: true,
+        doctype_seen: false,
+        namespace_work: text.len().saturating_mul(16),
     };
 
     loop {
         if !guard.tick() {
             break;
         }
-        match reader.read_event_into(&mut buf) {
-            Err(_) => return None,
-            Ok(Event::Eof) => return (walk.depth == 0 && walk.roots == 1).then_some((out, capped)),
-            Ok(Event::Start(e)) => {
-                if !walk.on_start(&e, reader.resolver(), guard, &mut alt)? {
-                    break;
-                }
+        let Ok(event) = reader.read_event_into(&mut buf) else {
+            return None;
+        };
+        if matches!(event, Event::Eof) {
+            return (state.walk.depth == 0 && state.walk.roots == 1).then_some((out, capped));
+        }
+        let (keep_going, finished) = state.step(event, reader.resolver(), guard)?;
+        if let Some(ts) = finished {
+            if out.len() >= cap {
+                capped = true;
+            } else {
+                out.push(ts);
             }
-            Ok(Event::Empty(e)) => {
-                let (keep_going, item) = walk.on_empty(&e, reader.resolver(), guard, &mut alt)?;
-                if let Some(ts) = item {
-                    push_capped(&mut out, &mut capped, ts);
-                }
-                if !keep_going {
-                    break;
-                }
-            }
-            Ok(Event::Text(e)) => {
-                if walk.depth == 0 && !is_whitespace(&e) {
-                    return None;
-                }
-                append_core_timestamp_bytes(&mut walk.active, walk.active_child_depth, e.as_ref())?;
-            }
-            Ok(Event::CData(e)) => {
-                if walk.depth == 0 {
-                    return None;
-                }
-                append_core_timestamp_bytes(&mut walk.active, walk.active_child_depth, e.as_ref())?;
-            }
-            Ok(Event::GeneralRef(e)) => {
-                if walk.depth == 0 {
-                    return None;
-                }
-                append_core_timestamp_ref(&mut walk.active, walk.active_child_depth, &e)?;
-            }
-            Ok(Event::Comment(e)) => {
-                if e.ends_with(b"-") || e.windows(2).any(|w| w == b"--") {
-                    return None;
-                }
-            }
-            Ok(Event::End(e)) => {
-                if let Some(ts) = walk.on_end(e.name().local_name().as_ref(), guard, &mut alt) {
-                    push_capped(&mut out, &mut capped, ts);
-                }
-            }
-            _ => {}
+        }
+        if !keep_going {
+            break;
         }
         buf.clear();
     }
@@ -5239,23 +5285,30 @@ fn append_core_timestamp_bytes(active: &mut Option<CoreTimestamp>, child_depth: 
 }
 
 /// Resolve and append a character or predefined XML entity reference inside an active core-property timestamp.
+/// Character references are validated everywhere in the document so illegal code points cannot claim completion.
 fn append_core_timestamp_ref(active: &mut Option<CoreTimestamp>, child_depth: usize, e: &quick_xml::events::BytesRef<'_>) -> Option<()> {
-    let Some(ts) = active.as_mut().filter(|_| child_depth == 0) else {
-        return Some(());
-    };
     match e.resolve_char_ref() {
         Ok(Some(ch)) => {
-            let mut tmp = [0u8; 4];
-            append_bounded_str(&mut ts.value, &mut ts.truncated, ch.encode_utf8(&mut tmp), CORE_TIMESTAMP_VALUE_CAP);
+            if !craft_xml::is_xml_char(ch) {
+                return None;
+            }
+            if let Some(ts) = active.as_mut().filter(|_| child_depth == 0) {
+                let mut tmp = [0u8; 4];
+                append_bounded_str(&mut ts.value, &mut ts.truncated, ch.encode_utf8(&mut tmp), CORE_TIMESTAMP_VALUE_CAP);
+            }
         }
-        Ok(None) => match e.as_ref() {
-            b"lt" => append_bounded_str(&mut ts.value, &mut ts.truncated, "<", CORE_TIMESTAMP_VALUE_CAP),
-            b"gt" => append_bounded_str(&mut ts.value, &mut ts.truncated, ">", CORE_TIMESTAMP_VALUE_CAP),
-            b"amp" => append_bounded_str(&mut ts.value, &mut ts.truncated, "&", CORE_TIMESTAMP_VALUE_CAP),
-            b"quot" => append_bounded_str(&mut ts.value, &mut ts.truncated, "\"", CORE_TIMESTAMP_VALUE_CAP),
-            b"apos" => append_bounded_str(&mut ts.value, &mut ts.truncated, "'", CORE_TIMESTAMP_VALUE_CAP),
-            _ => ts.unresolved_entity = true,
-        },
+        Ok(None) => {
+            if let Some(ts) = active.as_mut().filter(|_| child_depth == 0) {
+                match e.as_ref() {
+                    b"lt" => append_bounded_str(&mut ts.value, &mut ts.truncated, "<", CORE_TIMESTAMP_VALUE_CAP),
+                    b"gt" => append_bounded_str(&mut ts.value, &mut ts.truncated, ">", CORE_TIMESTAMP_VALUE_CAP),
+                    b"amp" => append_bounded_str(&mut ts.value, &mut ts.truncated, "&", CORE_TIMESTAMP_VALUE_CAP),
+                    b"quot" => append_bounded_str(&mut ts.value, &mut ts.truncated, "\"", CORE_TIMESTAMP_VALUE_CAP),
+                    b"apos" => append_bounded_str(&mut ts.value, &mut ts.truncated, "'", CORE_TIMESTAMP_VALUE_CAP),
+                    _ => ts.unresolved_entity = true,
+                }
+            }
+        }
         Err(_) => return None,
     }
     Some(())

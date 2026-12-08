@@ -200,15 +200,26 @@ fn competing_core_properties_relationships_are_ambiguous_and_unclaimed() {
 #[test]
 fn malformed_core_properties_or_package_rels_do_not_claim_timestamp_check_ran() {
     let valid_core = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
         r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
         r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+        r#"<dc:title>Test</dc:title>"#,
+        r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#,
         r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
         r#"</cp:coreProperties>"#,
     );
-    for malformed_core in
-        ["<cp:coreProperties", &format!("{valid_core}<extra/>"), &valid_core.replace("</cp:coreProperties>", "<!-- -- --></cp:coreProperties>")]
-    {
+    for malformed_core in [
+        "<cp:coreProperties",
+        &format!("{valid_core}<extra/>"),
+        &valid_core.replace("</cp:coreProperties>", "<!-- -- --></cp:coreProperties>"),
+        &valid_core.replace("<dc:title>Test</dc:title>", "<dc:title>one]]>two</dc:title>"),
+        &format!(r#"{valid_core}<?xml version="1.0" encoding="UTF-8"?>"#),
+        &valid_core.replace("<dc:title>Test</dc:title>", "<dc:title>&#x0;</dc:title>"),
+        &valid_core.replace("</cp:coreProperties>", "<?XML bad?></cp:coreProperties>"),
+    ] {
         both_orders(core_properties_doc(malformed_core, false, false), |r| {
+            assert_ne!(r.verdict, Verdict::Pass, "{r:?}");
             assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
             assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("does not parse")), "{r:?}");
         });
@@ -218,11 +229,13 @@ fn malformed_core_properties_or_package_rels_do_not_claim_timestamp_check_ran() 
         |rels: String| rels.replace("</Relationships>", "<"),
         |rels: String| format!("{rels}<extra/>"),
         |rels: String| rels.replace("</Relationships>", "<!-- -- --></Relationships>"),
+        |rels: String| format!(r#"{rels}<?xml version="1.0" encoding="UTF-8"?>"#),
     ] {
         let mut bad_rels = core_properties_doc(valid_core, false, false);
         let rels = String::from_utf8(bad_rels.get("_rels/.rels").to_vec()).unwrap();
         bad_rels.set("_rels/.rels", mutate_rels(rels));
         both_orders(bad_rels, |r| {
+            assert_ne!(r.verdict, Verdict::Pass, "{r:?}");
             assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
             assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("unknown")), "{r:?}");
         });

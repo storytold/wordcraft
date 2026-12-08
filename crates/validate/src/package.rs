@@ -1974,7 +1974,7 @@ fn valid_qname(raw: &[u8]) -> bool {
 /// An element name is a legal QName whose prefix is not `xmlns`. quick-xml pre-installs the `xmlns`
 /// binding, so the resolver reports `xmlns:x` as bound, but Namespaces in XML 1.0 (and expat) reject it.
 /// The `xml` prefix is pre-bound to its own URI, which is legal.
-fn valid_element_name(raw: &[u8]) -> bool {
+pub(crate) fn valid_element_name(raw: &[u8]) -> bool {
     valid_qname(raw) && !raw.starts_with(b"xmlns:")
 }
 
@@ -2012,7 +2012,7 @@ fn xml_space(byte: &u8) -> bool {
 }
 
 /// Ensure raw, unqualified and expanded names are unique and all values are observable.
-fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mut usize) -> bool {
+pub(crate) fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mut usize) -> bool {
     observation_contract! {
         rules: "-";
         collections: "type.HashSet*1";
@@ -2059,7 +2059,7 @@ fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mu
     raw.iter().all(xml_space)
 }
 
-fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
+pub(crate) fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
     let Ok(raw) = std::str::from_utf8(decl.as_ref()) else { return false };
     let declaration = BytesStart::from_content(raw, 3);
     let mut tail = declaration.attributes_raw();
