@@ -118,7 +118,13 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
         let border =
             Button::new(tl!("Border")).icon(IconId::new(ADJUST_AND_STYLE_ICONS[4])).tooltip(tl!("Picture border")).arrangement(Arrangement::Stacked);
-        menu_button(ui, border, tl!("Border"), Some("picture.border"), |ui, _| {
+        menu_button(ui, border, tl!("Border"), Some("picture.border"), |ui, cx| {
+            // No Outline takes the border away; the palette below sets its colour (#9231).
+            MenuItem::command(CommandRef::with_params("picture.border", json!({"color": null}))).label(tl!("No Outline")).show(ui);
+            // The palette carries Word's Standard Colors row, and a pick closes the drop-down.
+            let pick = crate::colors::palette_with_standard(ui, app, Target::cmd("picture.border"));
+            crate::colors::close_after(&pick, cx);
+            Divider::horizontal().show(ui);
             for (l, w) in [("Thin", 2), ("Medium", 4), ("Thick", 8)] {
                 MenuItem::command(CommandRef::with_params("picture.border", json!({"width": w}))).label(tl!(l)).show(ui);
             }

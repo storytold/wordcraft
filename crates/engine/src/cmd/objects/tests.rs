@@ -553,6 +553,188 @@ fn picture_border_applies_to_every_selected_picture() {
     assert_eq!(media(&s), [false, false]);
 }
 
+/// #9231: Picture Border takes a colour, which keeps the picture's border width, and a null
+/// colour, which takes the border away.
+#[test]
+fn picture_border_colour_keeps_the_width_and_null_removes_the_border() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 6})).unwrap();
+    let border = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        s.picture_looks.get(&media).and_then(|l| l.border)
+    };
+    assert_eq!(border(&s), Some((Rgb::BLACK, 6)), "a border of the default colour");
+    s.run("picture.border", &json!({"color": "FF0000"})).unwrap();
+    assert_eq!(border(&s), Some((Rgb(255, 0, 0), 6)), "the colour keeps the width");
+    // The band drawn around the picture is the colour that was picked.
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8();
+    assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255], "the band's corner is the border colour");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert_eq!(border(&s), None, "No Outline takes the border away");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(border(&s), Some((Rgb(255, 0, 0), 6)), "one undo step brings the border back");
+}
+
+/// #9231: an edit that starts from the picture's current bitmap (Compress Pictures) draws
+/// the border again on its result, so No Outline still takes the border away afterwards.
+#[test]
+fn picture_border_survives_an_edit_that_derives_a_new_bitmap() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 6})).unwrap();
+    let corner = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8();
+        img.get_pixel(0, 0).0
+    };
+    assert_eq!(corner(&s), [0, 0, 0, 255], "the band's corner is the border colour");
+    s.run("picture.compress", &json!({"maxPixels": 32})).unwrap();
+    assert_eq!(corner(&s), [0, 0, 0, 255], "the compressed picture keeps the border");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert_ne!(corner(&s), [0, 0, 0, 255], "No Outline takes the border away after the compression");
+}
+
+/// #9231: No Outline after Compress Pictures leaves the picture on the compressed bitmap, and
+/// that bitmap still chains onto the original: Reset Picture and the original size find it.
+#[test]
+fn picture_border_removal_after_compression_keeps_the_original_size() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 6})).unwrap();
+    s.run("picture.compress", &json!({"maxPixels": 32})).unwrap();
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    let original = super::picture::original_media(&s).unwrap();
+    let bytes = s.doc.media.get(&original).cloned().expect("the original bitmap is still in the document");
+    let img = wordcraft_geom::picture::decode_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (100, 50), "the original bitmap, not the compressed one");
+}
+
+/// #9231: Compress Pictures brings what the picture shows within the limit, border included:
+/// the border is drawn again on the result, so it stays a border.
+#[test]
+fn picture_compress_keeps_the_border_within_the_limit() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 6})).unwrap();
+    s.run("picture.compress", &json!({"maxPixels": 32})).unwrap();
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8();
+    assert!(img.width().max(img.height()) <= 32, "the picture shows {}x{} pixels", img.width(), img.height());
+    assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 255], "the border is drawn again on the compressed picture");
+    assert_eq!(s.picture_looks.get(&media).and_then(|l| l.border), Some((Rgb::BLACK, 6)), "and can still be taken away");
+}
+
+/// #9231: a limit the border alone does not fit in is refused, and the picture is left as it was,
+/// rather than a compression that comes back over the limit.
+#[test]
+fn picture_compress_refuses_a_limit_the_border_does_not_fit_in() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 20})).unwrap();
+    let shown = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap();
+        (media, img.width(), img.height())
+    };
+    let before = shown(&s);
+    let e = s.run("picture.compress", &json!({"maxPixels": 32})).unwrap_err().to_string();
+    assert!(e.contains("border"), "{e}");
+    assert_eq!(shown(&s), before, "the picture is as it was");
+}
+
+/// #9231: a width that is not a number is refused, and a width out of range is clamped: the
+/// picture keeps its border colour either way.
+#[test]
+fn picture_border_refuses_a_width_it_cannot_read() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "00FF00"})).unwrap();
+    let border = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        s.picture_looks.get(&media).and_then(|l| l.border)
+    };
+    assert!(s.run("picture.border", &json!({"width": "wide"})).is_err(), "a width that is not a number is refused");
+    assert_eq!(border(&s), Some((Rgb(0, 255, 0), 4)), "the border keeps its colour");
+    s.run("picture.border", &json!({"width": -1})).unwrap();
+    assert_eq!(border(&s), Some((Rgb(0, 255, 0), 1)), "a negative width is the narrowest border");
+    s.run("picture.border", &json!({"width": 5000})).unwrap();
+    assert_eq!(border(&s), Some((Rgb(0, 255, 0), 200)), "a width out of range is clamped");
+}
+
+/// #9231: the command invoked without params draws the border it always drew: command search
+/// and saved macros send it bare, and a picture without a border used to get a black 4 px one.
+#[test]
+fn picture_border_without_params_draws_the_default_border() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    let border = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        s.picture_looks.get(&media).and_then(|l| l.border)
+    };
+    assert_eq!(border(&s), None, "the picture has no border");
+    s.run("picture.border", &json!({})).unwrap();
+    assert_eq!(border(&s), Some((Rgb::BLACK, 4)), "a bare invocation draws the default border");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert_eq!(border(&s), None, "a null colour still takes the border away");
+}
+
+/// #9231: a width pick keeps the picture's border colour.
+#[test]
+fn picture_border_width_keeps_the_colour() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "00FF00"})).unwrap();
+    s.run("picture.border", &json!({"width": 3})).unwrap();
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    assert_eq!(s.picture_looks.get(&media).and_then(|l| l.border), Some((Rgb(0, 255, 0), 3)), "the width keeps the colour");
+}
+
+/// #9231: a colour that is not a colour is refused, and the picture keeps its border.
+#[test]
+fn picture_border_refuses_a_colour_it_cannot_read() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 4})).unwrap();
+    let e = s.run("picture.border", &json!({"color": "not a colour"})).unwrap_err().to_string();
+    assert!(e.contains("RRGGBB"), "{e}");
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    assert_eq!(s.picture_looks.get(&media).and_then(|l| l.border), Some((Rgb::BLACK, 4)), "the border is as it was");
+}
+
+/// #9231: the colour drop-down reads the border colour of the selected pictures, and none when
+/// they differ or have no border.
+#[test]
+fn the_selected_pictures_border_colour_is_read_for_the_colour_menu() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    assert_eq!(selected_border_color(&s), None, "no border, no colour");
+    s.run("picture.border", &json!({"color": "123456"})).unwrap();
+    assert_eq!(selected_border_color(&s), Some(Rgb(0x12, 0x34, 0x56)), "the border's colour");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert_eq!(selected_border_color(&s), None, "No Outline: no colour to pick from");
+}
+
 /// #2019: Insert › Shapes adds each new shape beside the selected one, as Word draws it, so
 /// shapes inserted in a row are all kept (the second used to replace the first, which stays
 /// selected after its insert). Selected text stays too, and the new shape is selected.
