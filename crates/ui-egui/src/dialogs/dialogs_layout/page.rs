@@ -36,6 +36,9 @@ pub struct SizeForm {
     pub relative: bool,
     /// The size the dialog opened with.
     pub start: (f32, f32),
+    /// The width and height as the dialog's own controls left them. A field set through automation
+    /// differs from it until [`Self::settle`] applies it as a typed edit is applied.
+    settled: (f32, f32),
     /// What the crop leaves of the picture's original size: Reset's size. None for a shape, or a
     /// picture whose image can't be read.
     pub original: Option<(f32, f32)>,
@@ -88,6 +91,7 @@ impl SizeForm {
             lock: matches!(o, InlineObject::Image { .. }),
             relative: original.is_some(),
             start: (w, h),
+            settled: (w, h),
             original,
             uncropped: full.map(|f| (f.w, f.h)),
             pixels: full.and_then(|f| f.pixels),
@@ -132,6 +136,7 @@ impl SizeForm {
         } else {
             self.width = fit_size(w, self.height, false).0;
         }
+        self.settled = (self.width, self.height);
     }
 
     /// A new height; locked, the width follows (see [`Self::set_width`]).
@@ -141,6 +146,7 @@ impl SizeForm {
         } else {
             self.height = fit_size(self.width, h, false).1;
         }
+        self.settled = (self.width, self.height);
     }
 
     /// The width as a percentage of [`Self::base`].
@@ -158,7 +164,27 @@ impl SizeForm {
     pub fn reset(&mut self) {
         if let Some((w, h)) = self.original {
             (self.width, self.height) = fit_size(w, h, true);
+            self.settled = (self.width, self.height);
         }
+    }
+
+    /// Apply a width or height that was put in the field without the setters (automation sets a
+    /// field through the form's JSON) as a typed one is: within the limits, and with the other side
+    /// following in proportion while the aspect ratio is locked.
+    fn settle(&mut self) {
+        let (w, h) = (self.width, self.height);
+        let was = self.settled;
+        if (w, h) == was {
+            return;
+        }
+        (self.width, self.height) = was;
+        if w != was.0 {
+            self.set_width(w);
+        }
+        if h != was.1 {
+            self.set_height(h);
+        }
+        self.settled = (self.width, self.height);
     }
 
     /// Whether the width and the height differ from the size the dialog opened with: the sides OK
@@ -194,6 +220,7 @@ impl WordForm for SizeForm {
     }
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
+        self.settle();
         let lengths = self.lengths.unwrap_or_else(points);
         // A value already outside the range (a 1 px picture is 0.75 pt) is shown as it is; only a typed
         // change is applied.
@@ -236,10 +263,12 @@ impl WordForm for SizeForm {
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
-        if self.edited() == (false, false) {
+        let mut form = self.clone();
+        form.settle();
+        if form.edited() == (false, false) {
             return Vec::new();
         }
-        vec![("picture.size".to_string(), self.params())]
+        vec![("picture.size".to_string(), form.params())]
     }
 }
 
