@@ -5149,6 +5149,14 @@ impl CorePropsWalk {
 pub(crate) struct CorePropsLoss {
     pub(crate) capped: bool,
     pub(crate) ns_budget_exhausted: bool,
+    pub(crate) doctype_unevaluated: bool,
+}
+
+/// Classification of a prolog `DOCTYPE` declaration in `core.xml`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CorePropsDoctype {
+    Bare,
+    Unevaluated,
 }
 
 /// Well-formedness and walk state for [`parse_coreprops_timestamps`].
@@ -5157,13 +5165,21 @@ struct CorePropsParseState {
     alt: AltSuppress,
     at_start: bool,
     doctype_seen: bool,
+    doctype_unevaluated: bool,
     namespace_work: usize,
     ns_budget_exhausted: bool,
 }
 
 impl CorePropsParseState {
     /// Process one non-EOF XML event. Returns `None` on malformation, `Some((keep_going, finished))` otherwise.
-    fn step(&mut self, event: Event<'_>, res: &NamespaceResolver, guard: &mut ParseGuard) -> Option<(bool, Option<CoreTimestamp>)> {
+    fn step(
+        &mut self,
+        event: Event<'_>,
+        res: &NamespaceResolver,
+        guard: &mut ParseGuard,
+        text: &str,
+        offset: usize,
+    ) -> Option<(bool, Option<CoreTimestamp>)> {
         let result = match event {
             Event::Start(e) => match coreprops_tag_well_formed(&e, res, &mut self.namespace_work) {
                 crate::package::OpcAttributesStatus::Valid => (self.walk.on_start(&e, res, guard, &mut self.alt)?, None),
@@ -5200,11 +5216,15 @@ impl CorePropsParseState {
             Event::Comment(e) => ((!e.ends_with(b"-") && !e.windows(2).any(|w| w == b"--")).then_some(true)?, None),
             Event::PI(e) => (coreprops_pi_well_formed(&e).then_some(true)?, None),
             Event::Decl(e) => ((self.at_start && crate::package::opc_xml_decl_valid(&e)).then_some(true)?, None),
-            Event::DocType(_) => {
+            Event::DocType(e) => {
                 if self.doctype_seen || self.walk.depth > 0 || self.walk.roots > 0 {
                     return None;
                 }
+                let kind = classify_coreprops_doctype(text, offset, e.as_ref())?;
                 self.doctype_seen = true;
+                if kind == CorePropsDoctype::Unevaluated {
+                    self.doctype_unevaluated = true;
+                }
                 (true, None)
             }
             Event::Eof => (true, None),
@@ -5212,6 +5232,142 @@ impl CorePropsParseState {
         self.at_start = false;
         Some(result)
     }
+}
+
+fn classify_coreprops_doctype(text: &str, offset: usize, raw_decl: &[u8]) -> Option<CorePropsDoctype> {
+    if !matches!(text.as_bytes().get(offset..).and_then(|s| s.strip_prefix(b"<!DOCTYPE")), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+        return None;
+    }
+    let decl = std::str::from_utf8(raw_decl).ok()?.trim_matches(xml_space);
+    let (name, rest) = match decl.find(|ch| xml_space(ch) || ch == '[') {
+        Some(pos) => (&decl[..pos], &decl[pos..]),
+        None => (decl, ""),
+    };
+    if name.is_empty() || !crate::package::valid_element_name(name.as_bytes()) {
+        return None;
+    }
+    let tail = rest.trim_start_matches(xml_space);
+    if tail.is_empty() {
+        return Some(CorePropsDoctype::Bare);
+    }
+    let subset_tail = if tail.starts_with('[') {
+        tail
+    } else {
+        let after_ext = strip_coreprops_external_id(tail)?;
+        if after_ext.is_empty() {
+            return Some(CorePropsDoctype::Unevaluated);
+        }
+        after_ext
+    };
+    coreprops_internal_subset_framed(subset_tail).then_some(CorePropsDoctype::Unevaluated)
+}
+
+fn is_xml_pubid_char(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\r'
+            | '\n'
+            | 'a'..='z'
+            | 'A'..='Z'
+            | '0'..='9'
+            | '-'
+            | '\''
+            | '('
+            | ')'
+            | '+'
+            | ','
+            | '.'
+            | '/'
+            | ':'
+            | '='
+            | '?'
+            | ';'
+            | '!'
+            | '*'
+            | '#'
+            | '@'
+            | '$'
+            | '_'
+            | '%'
+    )
+}
+
+fn strip_coreprops_external_id(tail: &str) -> Option<&str> {
+    let (keyword, rest) = tail.split_once(xml_space)?;
+    let rest = rest.trim_start_matches(xml_space);
+    let system_part = match keyword {
+        "SYSTEM" => rest,
+        "PUBLIC" => {
+            let (pubid, after_pub) = split_quoted_literal(rest)?;
+            if !pubid.chars().all(is_xml_pubid_char) || !after_pub.starts_with(xml_space) {
+                return None;
+            }
+            after_pub.trim_start_matches(xml_space)
+        }
+        _ => return None,
+    };
+    let (_, after_sys) = split_quoted_literal(system_part)?;
+    Some(after_sys.trim_start_matches(xml_space))
+}
+
+fn coreprops_internal_subset_framed(tail: &str) -> bool {
+    let Some(mut s) = tail.strip_prefix('[') else {
+        return false;
+    };
+    loop {
+        s = s.trim_start_matches(xml_space);
+        if let Some(after_close) = s.strip_prefix(']') {
+            return after_close.is_empty();
+        }
+        let Some(next) = step_coreprops_subset_item(s) else {
+            return false;
+        };
+        s = next;
+    }
+}
+
+fn step_coreprops_subset_item(s: &str) -> Option<&str> {
+    if let Some(rest) = s.strip_prefix("<!--") {
+        let (body, after) = rest.split_once("-->")?;
+        return (!body.ends_with('-') && !body.as_bytes().windows(2).any(|w| w == b"--")).then_some(after);
+    }
+    if let Some(rest) = s.strip_prefix("<?") {
+        let (body, after) = rest.split_once("?>")?;
+        let target = body.split_once(xml_space).map_or(body, |(t, _)| t);
+        let valid = !target.eq_ignore_ascii_case("xml") && target.as_bytes().iter().all(|&b| b != b':') && craft_xml::is_name(target);
+        return valid.then_some(after);
+    }
+    if let Some(rest) = s.strip_prefix("<!") {
+        let end = find_decl_end_strict(rest.as_bytes())?;
+        let (keyword, body) = rest.get(..end)?.split_once(xml_space)?;
+        if !matches!(keyword, "ENTITY" | "ATTLIST" | "ELEMENT" | "NOTATION") || body.trim_matches(xml_space).is_empty() {
+            return None;
+        }
+        return rest.get(end + 1..);
+    }
+    if let Some(rest) = s.strip_prefix('%') {
+        let (name, after) = rest.split_once(';')?;
+        return (!name.is_empty() && craft_xml::is_name(name)).then_some(after);
+    }
+    None
+}
+
+fn find_decl_end_strict(bytes: &[u8]) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'<' {
+            return None;
+        } else if b == b'>' {
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn coreprops_tag_well_formed(e: &BytesStart<'_>, res: &NamespaceResolver, namespace_work: &mut usize) -> crate::package::OpcAttributesStatus {
@@ -5255,6 +5411,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         alt: AltSuppress::new(),
         at_start: true,
         doctype_seen: false,
+        doctype_unevaluated: false,
         namespace_work: text.len().saturating_mul(16),
         ns_budget_exhausted: false,
     };
@@ -5263,14 +5420,15 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         if !guard.tick() {
             break;
         }
+        let offset = reader.buffer_position() as usize;
         let Ok(event) = reader.read_event_into(&mut buf) else {
             return None;
         };
         if matches!(event, Event::Eof) {
-            let loss = CorePropsLoss { capped, ns_budget_exhausted: state.ns_budget_exhausted };
+            let loss = CorePropsLoss { capped, ns_budget_exhausted: state.ns_budget_exhausted, doctype_unevaluated: state.doctype_unevaluated };
             return (state.walk.depth == 0 && state.walk.roots == 1).then_some((out, loss));
         }
-        let (keep_going, finished) = state.step(event, reader.resolver(), guard)?;
+        let (keep_going, finished) = state.step(event, reader.resolver(), guard, text, offset)?;
         if let Some(ts) = finished {
             if out.len() >= cap {
                 capped = true;
@@ -5283,7 +5441,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         }
         buf.clear();
     }
-    Some((out, CorePropsLoss { capped, ns_budget_exhausted: state.ns_budget_exhausted }))
+    Some((out, CorePropsLoss { capped, ns_budget_exhausted: state.ns_budget_exhausted, doctype_unevaluated: state.doctype_unevaluated }))
 }
 
 /// Append raw UTF-8 text or CDATA bytes to an active core-property timestamp element.

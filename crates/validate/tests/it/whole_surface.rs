@@ -292,6 +292,62 @@ fn core_properties_namespace_budget_retains_prefix_findings_and_reports_coverage
 }
 
 #[test]
+fn core_properties_doctype_validation_distinguishes_malformed_bare_and_unevaluated() {
+    let decl = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
+    let body = concat!(
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+        r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+        r#"</cp:coreProperties>"#,
+    );
+
+    // Malformed prolog DOCTYPE and lowercase <!doctype> must report does-not-parse and withhold checks_run.
+    for bad_doctype in ["<!DOCTYPE cp:coreProperties GARBAGE>", "<!doctype cp:coreProperties>"] {
+        let core = format!("{decl}{bad_doctype}{body}");
+        both_orders(core_properties_doc(&core, false, false), |r| {
+            assert_eq!(r.verdict, Verdict::Incomplete, "{bad_doctype}: {r:?}");
+            assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("does not parse")), "{bad_doctype}: {r:?}");
+            assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{bad_doctype}: {r:?}");
+        });
+    }
+
+    // Bare DOCTYPE with canonical timestamps runs and completes COREPROP-TIMESTAMP.
+    let bare = format!("{decl}<!DOCTYPE cp:coreProperties>{body}");
+    both_orders(core_properties_doc(&bare, false, false), |r| {
+        assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
+        assert!(r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(!r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP")), "{r:?}");
+    });
+
+    // External DOCTYPE on a package-linked non-CT_CORE_PROPS core part retains modified=garbage refusal
+    // while marking coverage incomplete and withholding COREPROP-TIMESTAMP from checks_run.
+    let garbage_body = body.replace(
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#,
+    );
+    let ext_core = format!(r#"{decl}<!DOCTYPE cp:coreProperties SYSTEM "x.dtd">{garbage_body}"#);
+    let mut ext_doc = Doc::minimal();
+    ext_doc.add_with_override("docProps/core.bin", "application/octet-stream", ext_core);
+    let root_rels = String::from_utf8(package_rels_xml())
+        .unwrap()
+        .replace("</Relationships>", &format!(r#"<Relationship Id="rCore" Type="{REL_CORE_PROPS}" Target="docProps/core.bin"/></Relationships>"#));
+    ext_doc.set("_rels/.rels", root_rels);
+    both_orders(ext_doc, |r| {
+        assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+        assert!(
+            r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"
+                && f.part.as_deref() == Some("docProps/core.bin")
+                && f.severity == Severity::Error
+                && f.evidence == Evidence::Observed),
+            "{r:?}"
+        );
+        assert!(r.coverage_notes.iter().any(|n| n.contains("unevaluated DOCTYPE subset") && n.contains("COREPROP-TIMESTAMP")), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+    });
+}
+
+#[test]
 fn discarded_core_properties_relationship_reports_unknown_coverage() {
     let valid_core = concat!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,

@@ -3862,6 +3862,10 @@ fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize,
         return false;
     }
     let any_incomplete = grade_coreprops_timestamps(&part, &timestamps, acc);
+    if loss.doctype_unevaluated {
+        acc.note(format!("{part} contains an unevaluated DOCTYPE subset; COREPROP-TIMESTAMP coverage is incomplete"));
+        acc.set_incomplete();
+    }
     if let Some(kind) = budget {
         acc.note(format!("{part} exceeded the XML {kind} budget; later core-property timestamps were not checked"));
         acc.set_incomplete();
@@ -3870,7 +3874,7 @@ fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize,
         acc.note(format!("{part} exceeded the {cap}-entry budget; later core-property timestamps were not recorded"));
         acc.set_incomplete();
     }
-    xml.part_syntax_complete(&part) && budget.is_none() && !loss.capped && !any_incomplete
+    xml.part_syntax_complete(&part) && budget.is_none() && !loss.doctype_unevaluated && !loss.capped && !any_incomplete
 }
 
 enum CoreTimestampStructural {
