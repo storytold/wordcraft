@@ -91,9 +91,10 @@ pub(crate) struct FontForm {
     shown_as: Option<String>,
     #[serde(skip)]
     shown_as_ea: Option<String>,
-    /// The `(font, font_ea, font_gen)` that `shown_as` and `shown_as_ea` were computed for.
+    /// The `(font, font_ea, (font_gen, db_catalog_gen, app_catalog_gen))` that `shown_as` and
+    /// `shown_as_ea` were computed for.
     #[serde(skip)]
-    notes_for: Option<(String, String, u64)>,
+    notes_for: Option<(String, String, (u64, u32, u32))>,
 }
 
 /// What opens the Font dialog over another dialog.
@@ -247,13 +248,15 @@ impl FontForm {
         (listed, names)
     }
 
-    /// Recomputes the missing-font notes when either font box or the font database changes.
+    /// Recomputes the missing-font notes when either font box, the font database, or the system
+    /// font catalog changes.
     fn sync_notes(&mut self, app: &mut WordApp) {
-        let font_gen = wordcraft_fonts::FontDb::global().generation();
-        if self.notes_for.as_ref().is_some_and(|(f, ea, g)| f == &self.font && ea == &self.font_ea && *g == font_gen) {
+        let db = wordcraft_fonts::FontDb::global();
+        let stamp = (db.generation(), db.catalog_generation(), app.catalog_generation);
+        if self.notes_for.as_ref().is_some_and(|(f, ea, s)| f == &self.font && ea == &self.font_ea && *s == stamp) {
             return;
         }
-        if self.notes_for.as_ref().is_some_and(|(_, _, g)| *g != font_gen) {
+        if self.notes_for.as_ref().is_some_and(|(_, _, s)| *s != stamp) {
             let (listed, refreshed) = Self::read_names(app);
             // Drop stale mappings when the shown name is now installed as its own stored name,
             // while keeping mappings for localized fonts that are no longer installed.
@@ -293,7 +296,7 @@ impl FontForm {
         }
         self.shown_as = next_font;
         self.shown_as_ea = next_ea;
-        self.notes_for = Some((self.font.clone(), self.font_ea.clone(), font_gen));
+        self.notes_for = Some((self.font.clone(), self.font_ea.clone(), stamp));
     }
 
     #[cfg(test)]
@@ -608,7 +611,9 @@ mod tests {
         form.font = "宋体".into();
         form.names.push(("宋体".into(), "SimSun".into()));
         form.start.insert("font".into(), json!("SimSun"));
-        form.notes_for = Some(("宋体".into(), form.font_ea.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
+        let db = wordcraft_fonts::FontDb::global();
+        form.notes_for =
+            Some(("宋体".into(), form.font_ea.clone(), (db.generation().wrapping_sub(1), db.catalog_generation(), app.catalog_generation)));
 
         form.sync_notes(&mut app);
 
@@ -619,7 +624,8 @@ mod tests {
         // stored name must be removed on font-db refresh.
         let installed = app.previews.families().into_iter().find(|f| app.previews.font_stored(f) == *f).expect("at least one identity-mapped family");
         form.names.push((installed.clone(), "StaleStoredName".into()));
-        form.notes_for = Some((form.font.clone(), form.font_ea.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
+        form.notes_for =
+            Some((form.font.clone(), form.font_ea.clone(), (db.generation().wrapping_sub(1), db.catalog_generation(), app.catalog_generation)));
         form.sync_notes(&mut app);
         assert_eq!(form.stored(&installed), installed, "stale mapping for an installed identity family must be removed");
         assert_eq!(form.stored("宋体"), "SimSun", "uninstalled localized mapping must still be retained");
@@ -639,7 +645,9 @@ mod tests {
 
         let mut form = FontForm::read(&mut app);
         form.open_on_localized(&installed, missing_stored);
-        form.notes_for = Some((form.font.clone(), form.font_ea.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
+        let db = wordcraft_fonts::FontDb::global();
+        form.notes_for =
+            Some((form.font.clone(), form.font_ea.clone(), (db.generation().wrapping_sub(1), db.catalog_generation(), app.catalog_generation)));
 
         form.sync_notes(&mut app);
 
@@ -657,5 +665,30 @@ mod tests {
 
         assert_eq!(form.shown_as(), app.font_dialog_warning(MISSING).as_deref());
         assert!(app.announcement.is_none(), "opening Font from Define New Bullet must not announce");
+    }
+
+    #[test]
+    fn sync_notes_refreshes_when_catalog_generation_changes() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        let installed = app
+            .previews
+            .families()
+            .into_iter()
+            .find(|f| app.previews.font_stored(f) == *f && app.font_dialog_warning(f).is_none())
+            .expect("at least one installed identity-mapped family");
+
+        let mut form = FontForm::read(&mut app);
+        form.font = installed.clone();
+        form.names.push((installed.clone(), "StaleCatalogName".into()));
+        form.shown_as = Some("Provisional Fallback".into());
+        let db = wordcraft_fonts::FontDb::global();
+        // Same `generation()`, older `catalog_generation`: catalog completion must invalidate cache.
+        form.notes_for =
+            Some((form.font.clone(), form.font_ea.clone(), (db.generation(), db.catalog_generation().wrapping_sub(1), app.catalog_generation)));
+
+        form.sync_notes(&mut app);
+
+        assert_eq!(form.stored(&installed), installed, "catalog completion must refresh localized-name mappings");
+        assert_eq!(form.shown_as(), None, "catalog completion must clear provisional substitution warning");
     }
 }

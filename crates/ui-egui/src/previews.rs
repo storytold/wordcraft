@@ -63,12 +63,12 @@ impl Previews {
             }
             f.sort_by_key(|a| a.to_lowercase());
             f.dedup();
-            if !db.is_cataloged() {
-                return f;
-            }
             let names = db.localized_names(lang);
             self.local_names = names.iter().map(|(e, l)| (e.to_lowercase(), l.clone())).collect();
             self.english_names = names.into_iter().map(|(e, l)| (l, e)).collect();
+            if !db.is_cataloged() {
+                return f;
+            }
             self.families = Some((lang, f));
             self.east_asian = None;
         }

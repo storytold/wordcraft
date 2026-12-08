@@ -149,6 +149,7 @@ impl Session {
             ime_origin: false,
             cache,
             layout,
+            layout_epoch: 0,
             typing,
             originals,
             md_source,

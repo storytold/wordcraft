@@ -261,7 +261,11 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
             // Shown here, so the next opening needn't repeat it.
             app.print.said = result(&message).then_some(generation);
         }
-        let ready = !chooses || app.printing.ready();
+        let catalog_ready = wordcraft_fonts::FontDb::global().is_cataloged();
+        if !catalog_ready {
+            wordcraft_fonts::FontDb::global().scan_in_background();
+        }
+        let ready = catalog_ready && (!chooses || app.printing.ready());
         // The row takes the page, so the preview beside the settings column fills the room left (production: the
         // preview takes the page's height beside a 380 pt column).
         Row::new().fill().gap(Gap::Section).show(ui, |ui, _| {
@@ -286,7 +290,11 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
 pub(crate) fn print_requested(app: &mut WordApp, _ctx: &egui::Context) {
     let chooses = app.services.print.as_ref().is_some_and(|spool| spool.chooses_printer());
     let can_print = app.services.print.is_some();
-    if can_print && (!chooses || app.printing.ready()) {
+    let catalog_ready = wordcraft_fonts::FontDb::global().is_cataloged();
+    if !catalog_ready {
+        wordcraft_fonts::FontDb::global().scan_in_background();
+    }
+    if can_print && catalog_ready && (!chooses || app.printing.ready()) {
         let params = app.print.settings.params();
         let _ = app.run("ui.print", params);
     }

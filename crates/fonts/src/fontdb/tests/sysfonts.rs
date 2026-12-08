@@ -1306,3 +1306,48 @@ fn without_blocking_catalog_skips_wait_and_preserves_post_scan_resolution() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn deferred_fallback_never_caches_provisional_miss_even_if_catalog_finishes_mid_search() {
+    let dir = font_dir("defer-fallback-race");
+    let _ = std::fs::remove_file(dir.join("Sysfont-Regular.ttf"));
+    let _ = std::fs::remove_file(dir.join("Sub/Sysfont-Bold.TTF"));
+    let regular = "SourceSans3-Regular.ttf";
+    let family = "Deferred Glyp";
+    std::fs::write(dir.join("DeferredGlyph.ttf"), mapping(regular, family, 0xF_0200, 0xF_0201)).unwrap();
+
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let primary = db.face("Source Sans 3", "Regular");
+    assert!(!db.is_cataloged());
+
+    // Provisional character and run misses under `without_blocking_catalog` must not enter caches.
+    crate::without_blocking_catalog(|| {
+        assert!(db.fallback_for('\u{F0200}', primary.id()).is_none());
+        assert!(db.fallback_for_run(&['\u{F0200}', '\u{F0201}'], primary.id(), false, false).is_none());
+    });
+    assert!(db.fallbacks.read().unwrap().map.is_empty());
+    assert!(db.run_fallbacks.read().unwrap().map.is_empty());
+
+    // Simulate the catalog finishing mid-search in `fallback_for_diagram`: `catalog_pending()` was
+    // true before selection and becomes false before publication, while face count and `generation`
+    // stay unchanged. The provisional miss must still be rejected from the cache.
+    *db.diagram_search_hook.lock().unwrap() = Some(Box::new(|db| {
+        db.ensure_catalog_ready();
+    }));
+    let gen_before = db.generation();
+    let faces_before = db.read_faces().len();
+    crate::without_blocking_catalog(|| {
+        assert!(db.fallback_for_diagram(&['\u{F0200}', '\u{F0201}'], primary.id(), false).is_none());
+    });
+    assert!(db.is_cataloged(), "hook completed the catalog mid-search");
+    assert_eq!(db.generation(), gen_before);
+    assert_eq!(db.read_faces().len(), faces_before);
+    assert!(db.diagram_fallbacks.read().unwrap().map.is_empty(), "provisional diagram miss must not enter cache when catalog finishes mid-search");
+
+    // Subsequent lookups after catalog completion find and cache the installed system font.
+    assert_eq!(db.fallback_for('\u{F0200}', primary.id()).unwrap().family, family);
+    assert_eq!(db.fallback_for_run(&['\u{F0200}', '\u{F0201}'], primary.id(), false, false).unwrap().family, family);
+    assert_eq!(db.fallback_for_diagram(&['\u{F0200}', '\u{F0201}'], primary.id(), false).unwrap().family, family);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -145,7 +145,11 @@ impl WordApp {
             file_panel_queue: None,
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
-            catalog_generation: wordcraft_fonts::FontDb::global().catalog_generation(),
+            catalog_generation: if wordcraft_fonts::FontDb::global().is_cataloged() {
+                wordcraft_fonts::FontDb::global().catalog_generation()
+            } else {
+                0
+            },
             #[cfg(not(target_arch = "wasm32"))]
             catalog_layout_pending: None,
             #[cfg(test)]

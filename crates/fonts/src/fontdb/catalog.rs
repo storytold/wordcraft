@@ -216,6 +216,11 @@ impl FontDb {
             rf.map.clear();
             rf.chars = 0;
         }
+        {
+            let mut df = self.diagram_fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            df.map.clear();
+            df.chars = 0;
+        }
         n
     }
 
@@ -224,6 +229,12 @@ impl FontDb {
     /// its styles. Returns whether any face was added.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn load_cataloged(&self, family: &str) -> bool {
+        if self.catalog_pending() {
+            return false;
+        }
+        // Complete the initial catalog scan before taking `loading`, so no thread holds the mutex
+        // while waiting on the scan and UI-thread lookups stay non-blocking.
+        self.ensure_catalog();
         let _loading = self.loading.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Another lookup may have loaded it while this one waited.
         if self.is_loaded(family) {

@@ -116,20 +116,31 @@ impl Session {
     pub fn background_layout_task(&mut self) -> PendingLayoutJob {
         let typing = self.typing_word();
         let key = self.layout_key(typing);
+        let filenames = self.resolved_filenames();
         let opts = self.layout_options(&key);
-        PendingLayoutJob { doc_id: self.document_id, doc: self.doc.clone(), key, opts }
+        PendingLayoutJob { doc_id: self.document_id, layout_epoch: self.layout_epoch, filenames, doc: self.doc.clone(), key, opts }
     }
 
     /// Install a layout computed off-thread by [`PendingLayoutJob::run`] when the document and
-    /// view inputs still match. Returns `false` if the document or view changed meanwhile.
+    /// view inputs still match. Returns `false` if the document, view, filenames, or layout epoch
+    /// changed meanwhile. On success, parked documents' layouts are invalidated so they cannot
+    /// retain provisional layouts from before the catalog scan finished.
     pub fn apply_background_layout(&mut self, done: CompletedLayout) -> bool {
         let typing = self.typing_word();
         let current = self.layout_key(typing);
-        if self.document_id != done.doc_id || !current.matches_key(&done.key) {
+        if self.document_id != done.doc_id
+            || self.layout_epoch != done.layout_epoch
+            || !current.matches_key(&done.key)
+            || self.resolved_filenames() != done.filenames
+        {
             return false;
         }
         self.cache = done.cache;
         self.layout = [Some(done.key.into_entry(done.layout)), None];
+        for other in &mut self.others {
+            other.layout = Default::default();
+            other.cache.clear();
+        }
         true
     }
 
@@ -293,6 +304,7 @@ impl Session {
 
     /// Invalidate the cached layout (fonts changed etc.), including any parked open documents.
     pub fn relayout(&mut self) {
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
         self.layout = Default::default();
         self.cache.clear();
         for other in &mut self.others {
@@ -398,6 +410,8 @@ impl LayoutKey {
 /// the UI thread while system font scanning finishes.
 pub struct PendingLayoutJob {
     doc_id: u64,
+    layout_epoch: u64,
+    filenames: (String, String),
     doc: Document,
     key: LayoutKey,
     opts: LayoutOptions,
@@ -406,19 +420,39 @@ pub struct PendingLayoutJob {
 impl PendingLayoutJob {
     /// Ensure the system font catalog is ready and lay out the document snapshot off-thread.
     pub fn run(self) -> CompletedLayout {
-        wordcraft_fonts::FontDb::global().ensure_catalog_ready();
+        let db = wordcraft_fonts::FontDb::global();
+        db.ensure_catalog_ready();
+        let catalog_generation = db.catalog_generation();
         let mut cache = LayoutCache::new();
         let layout = Arc::new(wordcraft_layout::layout(&self.doc, &mut cache, &self.opts));
-        CompletedLayout { doc_id: self.doc_id, key: self.key, layout, cache }
+        CompletedLayout {
+            doc_id: self.doc_id,
+            layout_epoch: self.layout_epoch,
+            filenames: self.filenames,
+            catalog_generation,
+            key: self.key,
+            layout,
+            cache,
+        }
     }
 }
 
 /// A finished off-thread document layout ready to install back onto [`Session`].
 pub struct CompletedLayout {
     doc_id: u64,
+    layout_epoch: u64,
+    filenames: (String, String),
+    catalog_generation: u32,
     key: LayoutKey,
     layout: Arc<DocLayout>,
     cache: LayoutCache,
+}
+
+impl CompletedLayout {
+    /// The font catalog generation observed when this off-thread layout began.
+    pub fn catalog_generation(&self) -> u32 {
+        self.catalog_generation
+    }
 }
 
 #[cfg(test)]
@@ -460,5 +494,42 @@ mod tests {
         let stale = session.background_layout_task().run();
         session.run("text.insert", &serde_json::json!({"text": "typed"})).expect("insert");
         assert!(!session.apply_background_layout(stale));
+    }
+
+    #[test]
+    fn background_layout_rejects_relayout_and_filename_changes_and_invalidates_parked_docs() {
+        let _dict_guard = crate::custom_dict::dict_test_lock();
+        let mut session = Session::new(Document::new());
+
+        // `relayout()` (e.g. `file.options` changing `markGrammar` or font change) rejects pending jobs.
+        let job_before_options = session.background_layout_task().run();
+        session.run("file.options", &serde_json::json!({"markGrammar": !session.prefs.mark_grammar})).expect("options");
+        assert!(!session.apply_background_layout(job_before_options), "relayout() from file.options must reject stale job");
+
+        // `file.rename` clears layouts without bumping `rev` and must reject pending jobs.
+        let job_before_rename = session.background_layout_task().run();
+        session.run("file.rename", &serde_json::json!({"name": "RenamedDoc"})).expect("rename");
+        assert!(!session.apply_background_layout(job_before_rename), "file.rename must reject stale job");
+
+        // Direct path update (as async Save As does) without `relayout()` also rejects stale jobs.
+        let job_before_path = session.background_layout_task().run();
+        session.path = Some(std::path::PathBuf::from("saved_elsewhere.docx"));
+        assert!(!session.apply_background_layout(job_before_path), "resolved filename change must reject stale job");
+
+        // Switching to document B, caching a layout for B, switching back to A, and applying A's
+        // background job preserves A's completed layout while invalidating B's parked layout.
+        let doc_a = session.document_id();
+        let job_a = session.background_layout_task().run();
+        let doc_b = session.add_document(Document::from_text("Doc B"));
+        assert_ne!(doc_a, doc_b);
+        let b_provisional = session.layout();
+        let b_weak = Arc::downgrade(&b_provisional);
+        drop(b_provisional);
+
+        session.activate(doc_a).unwrap();
+        assert!(session.apply_background_layout(job_a), "unchanged A still accepts its background layout");
+        assert!(b_weak.upgrade().is_none(), "applying A's catalog layout must invalidate B's parked layout");
+        let a_installed = session.layout();
+        assert!(!a_installed.pages.is_empty());
     }
 }

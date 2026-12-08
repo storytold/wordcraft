@@ -189,6 +189,9 @@ pub struct Session {
     ime_origin: bool,
     cache: LayoutCache,
     layout: LayoutSlots,
+    /// Monotonic counter advanced by [`Session::relayout`] so background layout jobs invalidated
+    /// by options, rename, or font changes cannot reinstall stale layouts.
+    layout_epoch: u64,
     /// The word being typed, left without a spelling squiggle ([`TypedWord`]).
     typing: Option<TypedWord>,
     /// Picture edits: edited media key → original media key (Reset Picture).

@@ -97,6 +97,16 @@ pub fn install_ui_fonts(ctx: &egui::Context, lang: Lang) -> Stack {
 }
 
 impl WordApp {
+    /// Whether the initial system font catalog scan has finished and this app's cached document
+    /// layouts reflect the completed catalog (no provisional layout remains waiting for refresh).
+    pub(crate) fn catalog_layout_ready(&self) -> bool {
+        let db = wordcraft_fonts::FontDb::global();
+        let ready = db.is_cataloged() && self.catalog_generation == db.catalog_generation();
+        #[cfg(not(target_arch = "wasm32"))]
+        let ready = ready && self.catalog_layout_pending.is_none();
+        ready
+    }
+
     /// Fonts were added or removed (a command, the web shell loading stored fonts), or the
     /// background system font scan completed: apply any off-thread layout or lay out again, and
     /// refresh the font lists and their previews.
@@ -108,8 +118,11 @@ impl WordApp {
             match rx.try_recv() {
                 Ok(done) => {
                     self.catalog_layout_pending = None;
-                    self.catalog_generation = db.catalog_generation();
-                    if !self.session.apply_background_layout(done) {
+                    let done_catalog_gen = done.catalog_generation();
+                    if self.session.apply_background_layout(done) {
+                        self.catalog_generation = done_catalog_gen;
+                    } else {
+                        self.catalog_generation = db.catalog_generation();
                         self.session.relayout();
                     }
                     changed = true;
@@ -121,8 +134,9 @@ impl WordApp {
             }
         }
         let generation = db.generation();
-        let catalog_generation = db.catalog_generation();
-        let catalog_finished = catalog_generation != self.catalog_generation && {
+        let cataloged = db.is_cataloged();
+        let catalog_generation = if cataloged { db.catalog_generation() } else { 0 };
+        let catalog_finished = cataloged && catalog_generation != self.catalog_generation && {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.catalog_layout_pending.is_none()
@@ -134,7 +148,9 @@ impl WordApp {
         };
         if generation != self.font_generation || catalog_finished {
             self.font_generation = generation;
-            self.catalog_generation = catalog_generation;
+            if catalog_finished {
+                self.catalog_generation = catalog_generation;
+            }
             self.session.relayout();
             changed = true;
         }
