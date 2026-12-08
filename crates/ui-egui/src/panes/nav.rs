@@ -1,15 +1,17 @@
 use std::borrow::Cow;
 
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
-use craft::ui::contract::{Bind, CollectionEvent, Props, SelectMode, Show, ShowCollection};
+use craft::ui::contract::overlay::Anchor;
+use craft::ui::contract::{Bind, CollectionEvent, Entry, ListDrag, Props, ReorderMove, ReorderRule, SelectMode, Show, ShowCollection};
 use craft::ui::display::Text;
-use craft::ui::list::{List, ListRow, RowEvent};
+use craft::ui::list::{List, ListRow, RowEvent, TreeLeaves};
+use craft::ui::menu::Menu;
 use craft::ui::primitives::Span;
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::TextField;
-use egui::Ui;
-use serde_json::json;
+use egui::{Pos2, Rect, Sense, Ui, vec2};
+use serde_json::{Value, json};
 use wordcraft_doc::numbering::{Counters, LevelSuffix};
 use wordcraft_doc::section::NumFormat;
 use wordcraft_doc::{Document, Path, Pos, StoryRef};
@@ -106,6 +108,83 @@ fn picked_row(event: &CollectionEvent<usize, RowEvent>) -> Option<usize> {
         CollectionEvent::Activate(key) => Some(*key),
         _ => None,
     }
+}
+
+/// The heading the pane marks as current. A range selection begins in the section the user is
+/// working in; using its focus would mark the *next* section when a whole section was selected up
+/// to the next heading's start (V1.4 bug, preserved from the old pane).
+fn nav_current(items: &[(Path, u8, String)], sel: &wordcraft_engine::Selection) -> Option<usize> {
+    let start = sel.ordered().0;
+    items.iter().rposition(|(path, ..)| *path <= start.path)
+}
+
+/// The `before` path for a whole-section move. `ReorderMove::to` counts the rows left after the
+/// dragged rows are taken out; the engine's `nav.move` wants the path of the row to land before,
+/// with `null` meaning the end of the document.
+fn move_before(shown: &[usize], items: &[(Path, u8, String)], moved: &ReorderMove<usize>) -> Value {
+    let remaining: Vec<usize> = shown.iter().copied().filter(|i| !moved.keys.contains(i)).collect();
+    remaining.get(moved.to).map(|i| json!(items[*i].0.0)).unwrap_or(Value::Null)
+}
+
+/// The secondary release in this pass, when a context menu was opened by a right click. A
+/// collection's context request reports the row's rect, not the pointer: anchoring at that rect
+/// puts the menu at the row's left edge instead of under the pointer the user clicked.
+fn secondary_release_at(ctx: &egui::Context) -> Option<Pos2> {
+    ctx.input(|i| {
+        i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    })
+}
+
+/// A heading's context menu. The menu is opened by the list's context request and kept across
+/// passes in `id`'s temp slot, like the style pane's row menu. It hangs from a 1x1 point at the
+/// request instead of the whole list: otherwise the list itself is the menu's "outside" zone and
+/// a primary click on a heading is swallowed instead of closing the menu.
+fn heading_menu(
+    ui: &mut Ui,
+    label: &str,
+    list: &egui::Response,
+    asked: Option<(usize, Pos2, bool)>,
+    id: egui::Id,
+) -> Option<(usize, &'static str)> {
+    let (row, at, from_pointer) = asked.or_else(|| ui.data(|d| d.get_temp::<(usize, Pos2, bool)>(id)))?;
+    let entries = |_: usize| {
+        vec![
+            Entry::new("nav.select", tl!("Select Section").to_owned()),
+            Entry::new("nav.copy", tl!("Copy Section").to_owned()),
+            Entry::new("nav.cut", tl!("Cut Section").to_owned()),
+            Entry::separator(),
+            Entry::new("nav.promote", tl!("Promote").to_owned()),
+            Entry::new("nav.demote", tl!("Demote").to_owned()),
+            Entry::separator(),
+            Entry::new("nav.remove", tl!("Delete Section").to_owned()),
+        ]
+    };
+    // The context request names the list's id, so the anchor must keep it to fire. Its rect is
+    // only the clicked point, which is all the overlay may protect from a dismissal click.
+    let opener = ui.interact(Rect::from_center_size(at, vec2(1.0, 1.0)), list.id, Sense::hover());
+    // Right clicks hang at the framework's pointer anchor, which is where the user actually
+    // clicked. A key request has no pointer, so map its screen point into the opener's layer.
+    let anchor = if from_pointer {
+        Anchor::Pointer
+    } else {
+        let at_layer = ui.ctx().layer_transform_to_global(opener.layer_id).map_or(at, |xf| xf.inverse() * at);
+        Anchor::Point(at_layer)
+    };
+    let menu = Menu::context(label.to_owned(), &opener).id(id).anchor(anchor).pick(ui, &entries(row));
+    if menu.closed.is_some() {
+        ui.data_mut(|d| d.remove::<(usize, Pos2, bool)>(id));
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, (row, at, from_pointer)));
+    }
+    menu.picked.map(|picked| (row, picked))
 }
 
 fn pages(app: &mut WordApp, ui: &mut Ui) {
@@ -238,35 +317,86 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         Text::new(tl!("Create an interactive outline of your document.\n\nIt's a great way to keep track of where you are or quickly move your content around.\n\nTo get started, go to the Home tab and apply Heading styles to the headings in your document.").to_owned()).show(ui);
         return;
     }
-    let caret = app.session.sel.focus.clone();
-    let current = items.iter().rposition(|(path, ..)| *path <= caret.path);
+    let current = nav_current(&items, &app.session.sel);
     let outline = Outline::new(app, &items);
+    // The tree's depth is relative to the shallowest heading in the document. A document whose
+    // top level uses a custom style with outline level 1 (or whose first heading is Heading2)
+    // still shows that level as the first tree level; otherwise its leaves miss the disclosure
+    // column that `TreeLeaves::Aligned` reserves only at depth 0.
+    let base_level = items.iter().map(|(_, level, _)| *level).min().unwrap_or(0);
     let out = List::<usize>::new(tl!("Headings").to_owned())
         .natural_height(true)
         .tree(true)
+        .tree_leaves(TreeLeaves::Aligned)
         .select(SelectMode::Single)
+        .reorder(ReorderRule::new())
+        .can_drag(|_: &usize| true)
+        .accepts(|drag: &ListDrag<usize>, over: Option<&usize>, _: usize| over.is_none_or(|row| !drag.keys.contains(row)))
+        .row_menu()
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
         .show_items(ui, &outline, &mut |key, _| {
             let Some((_, level, text)) = items.get(*key) else { return ListRow::new(String::new()) };
-            let row = ListRow::new(text.clone()).depth(usize::from(*level));
+            let row = ListRow::new(text.clone()).depth(usize::from(level.saturating_sub(base_level)));
             if outline.has_children.get(*key).copied().unwrap_or(false) { row.group(outline.open.get(*key).copied().unwrap_or(true)) } else { row }
         });
     let groups: Vec<usize> = (0..items.len()).filter(|i| outline.has_children.get(*i).copied().unwrap_or(false)).collect();
     let mut go = None;
+    let secondary = secondary_release_at(ctx);
+    let mut asked: Option<(usize, Pos2, bool)> = None;
+    let mut moved = None;
     for event in &out.events {
-        if let CollectionEvent::Open(change) = event {
-            let targets = if change.all { groups.clone() } else { vec![change.key] };
-            for i in targets {
-                let Some((path, ..)) = items.get(i) else { continue };
-                if change.open {
-                    let _ = app.ui.nav_collapsed.remove(path);
-                } else {
-                    let _ = app.ui.nav_collapsed.insert(path.clone());
+        match event {
+            CollectionEvent::Open(change) => {
+                let targets = if change.all { groups.clone() } else { vec![change.key] };
+                for i in targets {
+                    let Some((path, ..)) = items.get(i) else { continue };
+                    if change.open {
+                        let _ = app.ui.nav_collapsed.remove(path);
+                    } else {
+                        let _ = app.ui.nav_collapsed.insert(path.clone());
+                    }
                 }
             }
-        } else if let Some(i) = picked_row(event) {
-            go = Some(i);
+            CollectionEvent::ContextMenu(request) => {
+                // The collection names the row's rect point, not the pointer. For a real right
+                // click, keep the row key but anchor the menu at the raw secondary release;
+                // otherwise the 1x1 opener sits at the row corner and a later right click cannot
+                // re-fire it, leaving the menu at the first pointer.
+                let (at, from_pointer) = secondary.map_or((request.at, false), |at| (at, true));
+                asked = Some((request.key, at, from_pointer));
+            }
+            CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) if !after.copy => moved = Some(after.clone()),
+            _ => {
+                if let Some(i) = picked_row(event) {
+                    go = Some(i);
+                }
+            }
         }
+    }
+    // An already-open menu can absorb the secondary press, so the collection may not report a
+    // fresh context request. The raw secondary release is still delivered to the app; when it
+    // lands on a shown row, move the open menu to that row and point.
+    if asked.is_none()
+        && let Some(at) = secondary
+        && let Some(shown) = out.shown.iter().find(|shown| shown.rect.contains(at))
+    {
+        asked = Some((shown.key, at, true));
+    }
+    if let Some(after) = moved
+        && let Some((path, ..)) = items.get(after.key)
+    {
+        let before = move_before(&outline.shown, &items, &after);
+        let _ = app.run("nav.move", json!({"path": path.0, "before": before}));
+        app.canvas.focus_page(ctx);
+    }
+    let menu_id = app.window_id("nav_row_menu");
+    if let Some((row, picked)) = heading_menu(ui, tl!("Section"), &out.response, asked, menu_id)
+        && let Some((path, ..)) = items.get(row)
+    {
+        // The menu takes focus away from the canvas; give it back so Command+C copies a section
+        // selected by the menu (the V1.12 fix).
+        let _ = app.run(picked, json!({"path": path.0}));
+        app.canvas.focus_page(ctx);
     }
     if let Some((path, ..)) = go.and_then(|i| items.get(i)) {
         let _ = app.run("caret.set", json!({"pos": Pos { story: StoryRef::Body, path: path.clone(), off: 0 }}));
@@ -301,11 +431,17 @@ pub(super) fn nav_headings(doc: &Document) -> Vec<(Path, u8, String)> {
             .and_then(|n| counters.next_label(&doc.numbering, n.num, n.level))
             .filter(|(label, def)| !label.is_empty() && !matches!(def.format, NumFormat::Bullet | NumFormat::None));
         if let Some(lv) = rp.outline_level {
+            if rp.style.starts_with("TOC") {
+                continue;
+            }
             let txt = p.plain_text().trim().to_string();
-            if txt.is_empty() || rp.style.starts_with("TOC") {
+            // Word still lists a heading with no words when its automatic number is visible.
+            // Only an empty heading with nothing to show is left out.
+            if txt.is_empty() && number.is_none() {
                 continue;
             }
             let txt = match number {
+                Some((label, _)) if txt.is_empty() => label,
                 Some((label, def)) if def.suffix == LevelSuffix::Nothing => format!("{label}{txt}"),
                 Some((label, _)) => format!("{label} {txt}"),
                 None => txt,
@@ -314,4 +450,270 @@ pub(super) fn nav_headings(doc: &Document) -> Vec<(Path, u8, String)> {
         }
     }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_doc::{CharProps, Paragraph, para_block};
+
+    fn outline_doc() -> Document {
+        let para = |text: &str, style: &str| para_block(Paragraph::with_text(text, CharProps::default()).styled(style));
+        let mut doc = Document::new();
+        doc.body = vec![
+            para("Parent heading", "Heading1"),
+            para("Child heading", "Heading2"),
+            para("Leaf heading", "Heading1"),
+        ];
+        doc
+    }
+
+    /// The same tree, but the document's shallowest outline level is 1: a custom heading style
+    /// can resolve to that level, and Word still shows it as the first navigation level.
+    fn shifted_outline_doc() -> Document {
+        let para = |text: &str, level: u8| {
+            let mut paragraph = Paragraph::with_text(text, CharProps::default());
+            paragraph.props.outline_level = Some(level);
+            para_block(paragraph)
+        };
+        let mut doc = Document::new();
+        doc.body = vec![para("Parent heading", 1), para("Child heading", 2), para("Leaf heading", 1)];
+        doc
+    }
+
+    fn nav_harness(app: WordApp) -> egui_kittest::Harness<'static, WordApp> {
+        let install = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(400.0, 400.0)).build_ui_state(
+            move |ui, app: &mut WordApp| {
+                if !install.get() {
+                    crate::app::fonts::install_ui_fonts(ui.ctx(), crate::i18n::Lang::EN);
+                    install.set(true);
+                    return;
+                }
+                super::nav(app, ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h
+    }
+
+    #[test]
+    fn move_before_uses_only_visible_rows() {
+        let items: Vec<(Path, u8, String)> = (0..4)
+            .map(|i| (Path::top(i), if i == 1 { 2 } else { 1 }, format!("H{i}")))
+            .collect();
+        // A is collapsed, so A.1 (index 1) is hidden. The list reports `to` in shown-row order.
+        let shown = [0usize, 2, 3];
+        let moved = ReorderMove::new(3usize, vec![3usize], 1, false);
+        assert_eq!(move_before(&shown, &items, &moved), json!(items[2].0.0), "the drop must land before B, not inside collapsed A");
+    }
+
+    /// #nav-bug-2: a top-level leaf keeps the disclosure column, so it lines up with a
+    /// top-level group that has a triangle before it.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn top_level_headings_align_when_only_some_have_children() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_tab = "headings".into();
+        let mut h = nav_harness(app);
+        let parent = h.get_by_label("Parent heading").rect();
+        let child = h.get_by_label("Child heading").rect();
+        let leaf = h.get_by_label("Leaf heading").rect();
+        let disclosure = h.get_by_role_and_label(egui::accesskit::Role::Button, "Collapse Parent heading").rect();
+
+        // The tree nodes' accessibility rects span the whole row, so read the drawn text's first
+        // dark pixel instead: the leaf's label must start where the group's label does, past the
+        // disclosure column, while the child stays indented further.
+        let img = h.render().expect("the navigation pane renders");
+        let first_ink = |row: egui::Rect, from: f32| -> u32 {
+            use std::collections::HashMap;
+            let y0 = (row.top() + 3.0).round() as u32;
+            let y1 = (row.bottom() - 3.0).round() as u32;
+            let x0 = row.left().round() as u32;
+            let x1 = row.right().round() as u32;
+            let mut counts: HashMap<[u8; 4], usize> = HashMap::new();
+            for x in x0..x1 {
+                for y in y0..y1 {
+                    *counts.entry(img.get_pixel(x, y).0).or_default() += 1;
+                }
+            }
+            let bg = counts.iter().max_by_key(|(_, n)| *n).map(|(c, _)| *c).expect("row has pixels");
+            for x in (from.round() as u32)..x1 {
+                for y in y0..y1 {
+                    let p = img.get_pixel(x, y).0;
+                    let delta = u32::from(p[0].abs_diff(bg[0])) + u32::from(p[1].abs_diff(bg[1])) + u32::from(p[2].abs_diff(bg[2]));
+                    if p[3] > 0 && delta > 6 {
+                        return x;
+                    }
+                }
+            }
+            panic!("no text ink in {row:?} from x={from}, background {bg:?}");
+        };
+        let parent_ink = first_ink(parent, disclosure.right() - 2.0);
+        let leaf_ink = first_ink(leaf, leaf.left());
+        let child_ink = first_ink(child, child.left());
+        assert!(
+            parent_ink.abs_diff(leaf_ink) <= 3,
+            "Parent's label starts at {parent_ink}, leaf's at {leaf_ink}: top-level leaves must keep the disclosure column"
+        );
+        assert!(child_ink > leaf_ink + 3, "the child stays indented under Parent");
+    }
+
+    /// The first outline level need not be 0: custom heading styles often resolve to level 1.
+    /// The first tree level must still reserve the disclosure column for its leaves.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn top_level_headings_align_when_the_first_outline_level_is_one() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(shifted_outline_doc()), crate::Services::default());
+        app.ui.nav_tab = "headings".into();
+        let mut h = nav_harness(app);
+        let parent = h.get_by_label("Parent heading").rect();
+        let child = h.get_by_label("Child heading").rect();
+        let leaf = h.get_by_label("Leaf heading").rect();
+        let disclosure = h.get_by_role_and_label(egui::accesskit::Role::Button, "Collapse Parent heading").rect();
+        let img = h.render().expect("the navigation pane renders");
+        let first_ink = |row: egui::Rect, from: f32| -> u32 {
+            use std::collections::HashMap;
+            let y0 = (row.top() + 3.0).round() as u32;
+            let y1 = (row.bottom() - 3.0).round() as u32;
+            let x0 = row.left().round() as u32;
+            let x1 = row.right().round() as u32;
+            let mut counts: HashMap<[u8; 4], usize> = HashMap::new();
+            for x in x0..x1 {
+                for y in y0..y1 {
+                    *counts.entry(img.get_pixel(x, y).0).or_default() += 1;
+                }
+            }
+            let bg = counts.iter().max_by_key(|(_, n)| *n).map(|(c, _)| *c).expect("row has pixels");
+            for x in (from.round() as u32)..x1 {
+                for y in y0..y1 {
+                    let p = img.get_pixel(x, y).0;
+                    let delta = u32::from(p[0].abs_diff(bg[0])) + u32::from(p[1].abs_diff(bg[1])) + u32::from(p[2].abs_diff(bg[2]));
+                    if p[3] > 0 && delta > 6 {
+                        return x;
+                    }
+                }
+            }
+            panic!("no text ink in {row:?} from x={from}, background {bg:?}");
+        };
+        let parent_ink = first_ink(parent, disclosure.right() - 2.0);
+        let leaf_ink = first_ink(leaf, leaf.left());
+        let child_ink = first_ink(child, child.left());
+        assert!(
+            parent_ink.abs_diff(leaf_ink) <= 3,
+            "Parent starts at {parent_ink}, leaf at {leaf_ink}: level-1 leaves must keep the disclosure column"
+        );
+        assert!(child_ink > leaf_ink + 3, "the child stays indented under Parent");
+    }
+
+    /// #nav-bug-1: the row menu hangs from the request's point, not the whole navigation list,
+    /// so a left click beside the menu closes it; its rows still take a left click.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn nav_context_menu_closes_on_a_left_click_outside() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_tab = "headings".into();
+        let mut h = nav_harness(app);
+
+        let clicked_at = h.get_by_label("Parent heading").rect().center();
+        h.get_by_label("Parent heading").click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_some(), "right-clicking a heading opens its menu");
+        let menu_rect = h.get_by_role(egui::accesskit::Role::Menu).rect();
+        assert!(
+            menu_rect.left_top().distance(clicked_at) < 24.0,
+            "nav menu must open at the clicked point: menu {:?}, click {:?}",
+            menu_rect,
+            clicked_at
+        );
+
+        h.get_by_label("Select Section").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_none(), "choosing a row closes the menu");
+        assert!(h.state().session.selected_text().contains("Parent heading"), "the menu row still runs nav.select");
+
+        h.get_by_label("Parent heading").click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_some(), "the menu reopens");
+        let outside = h.get_by_label("Parent heading").rect().center() - egui::vec2(20.0, 20.0);
+        h.event(egui::Event::PointerMoved(outside));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.run_steps(1);
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Select Section").is_none(), "a left click outside the menu closes it");
+    }
+
+    /// A coalesced primary press and release used to be mistaken for a click on a menu row and
+    /// left the navigation menu up. The release point outside the menu must close it.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn coalesced_left_click_outside_nav_menu_closes_it() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_tab = "headings".into();
+        let mut h = nav_harness(app);
+        let at = h.get_by_label("Parent heading").rect().center();
+        h.get_by_label("Parent heading").click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_some(), "right-clicking opens the menu");
+
+        let outside = at - egui::vec2(20.0, 20.0);
+        h.event(egui::Event::PointerMoved(outside));
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        }
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_none(), "a coalesced left click outside closes the nav menu");
+    }
+
+    /// A second right click must move the navigation menu to the new row even while the first
+    /// menu is still open. The event can be swallowed by the overlay, so the row's raw secondary
+    /// release is the reliable source of the new point.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_second_right_click_moves_the_open_nav_menu() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_tab = "headings".into();
+        let mut h = nav_harness(app);
+
+        let first = h.get_by_label("Parent heading").rect().center();
+        h.get_by_label("Parent heading").click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_some(), "the first right click opens the menu");
+        let first_rect = h.get_by_role(egui::accesskit::Role::Menu).rect();
+        assert!(first_rect.left_top().distance(first) < 24.0, "first menu at {first_rect:?}, click {first:?}");
+
+        // The first menu covers the rows below it, so use the left edge of the same row: that
+        // point is inside the row but outside the open menu.
+        let second = h.get_by_label("Parent heading").rect().left_center() + egui::vec2(8.0, 0.0);
+        h.event(egui::Event::PointerMoved(second));
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: second, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+            h.run_steps(1);
+        }
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_some(), "the menu stays open for the second row");
+        let second_rect = h.get_by_role(egui::accesskit::Role::Menu).rect();
+        assert!(
+            second_rect.left_top().distance(second) < 24.0,
+            "a second right click must move the nav menu: menu {:?}, click {:?}, first {:?}",
+            second_rect,
+            second,
+            first
+        );
+    }
 }

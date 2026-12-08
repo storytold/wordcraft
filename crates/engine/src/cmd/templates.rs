@@ -51,6 +51,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("styles.copyFrom", "Copy Styles", "View › Templates › Organizer", copy_from)
             .params(r#"{"path": string, "data"?: base64, "styles": [name or id]} → {"added", "replaced", "skipped"}"#),
+        CommandSpec::new("styles.copyTo", "Copy Styles to File", "View › Templates › Organizer", copy_to)
+            .params(r#"{"path": string (a closed Word/OpenDocument file; `data` is not accepted), "styles": [name or id]} → {"added", "replaced", "skipped", "path"}"#)
+            .pure(),
         CommandSpec::new("styles.rename", "Rename Style", "View › Templates › Organizer", rename)
             .params(r#"{"style": string (name or id; custom styles only), "name": string}"#),
     ]
@@ -120,8 +123,10 @@ fn organizer(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// A document's styles for the Organizer, by name: `[{id, name, type, builtIn}]`.
+/// A linked style's character half folds into its paragraph half, as in Word's style lists and
+/// Manage Styles: the `w:link` pair is shown once, not as "Heading 1" plus "Heading 1 Char".
 pub fn style_list(doc: &Document) -> Value {
-    let mut list: Vec<&Style> = doc.styles.styles.iter().collect();
+    let mut list: Vec<&Style> = doc.styles.styles.iter().filter(|st| !doc.styles.is_linked_character_twin(st)).collect();
     list.sort_by_cached_key(|st| st.name.to_lowercase());
     Value::Array(
         list.iter()
@@ -158,6 +163,66 @@ fn copy_from(s: &mut Session, v: &Value) -> CmdResult {
     let report = copy_styles(&mut s.doc, &src, &ids);
     touch_all(s);
     Ok(report)
+}
+
+/// The Organizer's other direction: copy styles from this document into the file on the right.
+/// The file is written in place; the current document is untouched and no undo step is recorded.
+fn copy_to(s: &mut Session, v: &Value) -> CmdResult {
+    let path = p::req_str(v, "path")?.to_string();
+    let names: Vec<&str> = match v.get("styles") {
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).take(MAX_COPY).collect(),
+        Some(Value::String(one)) => vec![one.as_str()],
+        _ => return Err(CmdError::Params("`styles` (list of style names or ids) is required".into())),
+    };
+    if names.is_empty() {
+        return Err(CmdError::Params("`styles` is empty".into()));
+    }
+    // The target is a file on disk: letting the caller supply bytes would replace that file with
+    // unrelated content. This command never takes `data` (unlike the import directions).
+    if p::str(v, "data").is_some() {
+        return Err(CmdError::Params("`styles.copyTo` doesn't accept `data`: the target is always read from `path`".into()));
+    }
+    let base = s.path.clone();
+    let file = local_path(&path, base.as_deref()).ok_or_else(|| CmdError::Failed(format!("`{path}` is not a local file")))?;
+    // Only formats that keep style definitions and the document's content may be written; a
+    // Markdown/HTML/text/... export would silently drop styles (and comments or image links).
+    let ext = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot" | "odt" | "ott") {
+        return Err(CmdError::Params(format!("`.{ext}` can't keep the document's styles; export to a Word or OpenDocument file")));
+    }
+    // Writing under an open document only looks like a success: its in-memory copy would overwrite
+    // the exported styles on the next save. Refuse until the target is closed (the minimal safe
+    // choice; reconciling another open document's styles here would need session-level coordination).
+    if s.find_open(&file).is_some() {
+        return Err(CmdError::Failed(format!("`{path}` is open: close it before exporting styles to it")));
+    }
+    // Remember how the destination looked before reading it. The checked save below refuses to
+    // replace a file another program changed while the Organizer was open (#lost-update).
+    let stamp = crate::io::file_stamp(&file);
+    let mut dst = load_other(&path, None, base.as_deref())?;
+    // The target's protection, not the source's, decides: exporting styles *from* a protected
+    // document is fine, but replacing a protected target's styles is not.
+    if crate::cmd::protect::enforced(&dst) {
+        return Err(CmdError::Disabled("the target document is protected: stop protection before exporting styles to it".into()));
+    }
+    let mut ids = Vec::new();
+    for n in names {
+        let st = s.doc.styles.find(n).ok_or_else(|| CmdError::Params(format!("this document has no style `{n}`")))?;
+        ids.push(st.id.clone());
+    }
+    let mut report = copy_styles(&mut dst, &s.doc, &ids);
+    save_target(&file, &dst, stamp)?;
+    if let Some(o) = report.as_object_mut() {
+        o.insert("path".into(), json!(path));
+    }
+    Ok(report)
+}
+
+/// Write a style-export destination only if it still looks as it did when the Organizer read it.
+fn save_target(file: &Path, dst: &Document, stamp: Option<crate::io::FileStamp>) -> Result<(), CmdError> {
+    crate::io::save_path_checked(file, dst, None, &Default::default(), stamp)
+        .map(|_| ())
+        .map_err(CmdError::Failed)
 }
 
 fn rename(s: &mut Session, v: &Value) -> CmdResult {
@@ -295,13 +360,19 @@ fn percent_decode(s: &str) -> String {
 
 /// Copy styles `ids` of `src` into `doc`, Organizer-style: a style replaces the document's style
 /// of the same name (and kind), or is added (under its own id when that is free). The styles they
-/// are based on that the document lacks, and their linked halves, come too; `based on`, `next`
-/// and `linked` are mapped to the document's ids, and lists a style numbers with are copied.
+/// are based on that the document lacks, their `next` styles and their linked halves, come too;
+/// `based on`, `next` and `linked` are mapped to the document's ids, and lists a style numbers
+/// with are copied.
 /// Returns `{"added": [name], "replaced": [name], "skipped": [name]}`.
 pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value {
     let sheet = &src.styles;
     let same_name = |doc: &Document, st: &Style| doc.styles.styles.iter().find(|d| d.name.eq_ignore_ascii_case(&st.name)).map(|d| d.id.clone());
-    // What to copy: the asked-for styles, their linked halves, and missing bases.
+    // A base (or a next style) can only be reused when the target's same-named style has the
+    // source's kind: a character style must never become a paragraph style's base.
+    let same_name_kind = |doc: &Document, st: &Style| {
+        doc.styles.styles.iter().find(|d| d.name.eq_ignore_ascii_case(&st.name) && d.kind == st.kind).map(|d| d.id.clone())
+    };
+    // What to copy: the asked-for styles, their linked halves, missing bases and next styles.
     let mut want: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut queue: Vec<String> = ids.iter().rev().cloned().collect();
@@ -321,9 +392,15 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
         }
         if let Some(b) = st.based_on.as_deref()
             && let Some(base) = sheet.get(b)
-            && same_name(doc, base).is_none()
+            && same_name_kind(doc, base).is_none()
         {
             queue.push(b.to_string());
+        }
+        if let Some(n) = st.next.as_deref()
+            && let Some(next) = sheet.get(n)
+            && same_name_kind(doc, next).is_none()
+        {
+            queue.push(n.to_string());
         }
     }
     // Ids in the document, in `src` order.
@@ -358,8 +435,16 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
     let mut nums: HashMap<u32, u32> = HashMap::new();
     for (src_id, target) in order {
         let Some(st) = sheet.get(&src_id) else { continue };
-        let based_on = st.based_on.as_deref().and_then(|r| resolve(doc, &map, r)).filter(|b| *b != target);
-        let next = st.next.as_deref().and_then(|r| resolve(doc, &map, r));
+        let based_on = st
+            .based_on
+            .as_deref()
+            .and_then(|r| resolve(doc, &map, r))
+            .filter(|b| *b != target && doc.styles.get(b).is_some_and(|d| d.kind == st.kind));
+        let next = st
+            .next
+            .as_deref()
+            .and_then(|r| resolve(doc, &map, r))
+            .filter(|n| doc.styles.get(n).is_some_and(|d| d.kind == st.kind));
         let linked = st.linked.as_deref().and_then(|r| map.get(r).cloned());
         let numbering = st.para.numbering.map(|mut n| {
             if n.num != 0 {
@@ -390,7 +475,13 @@ fn import_num(doc: &mut Document, src: &Document, num: u32, map: &HashMap<String
     for l in &mut levels {
         l.style = l.style.as_deref().and_then(|s| map.get(s).cloned().or_else(|| doc.styles.get(s).map(|x| x.id.clone())));
     }
-    Arc::make_mut(&mut doc.numbering).abstracts.push(AbstractNum { id: new_abs, name: abs.name.clone(), levels, ..Default::default() });
+    Arc::make_mut(&mut doc.numbering).abstracts.push(AbstractNum {
+        id: new_abs,
+        name: abs.name.clone(),
+        levels,
+        restart_after_section_break: abs.restart_after_section_break,
+        ..Default::default()
+    });
     Arc::make_mut(&mut doc.numbering).nums.push(Num { id: new_num, abstract_id: new_abs, ..n.clone() });
     done.insert(num, new_num);
     Some(new_num)
@@ -401,6 +492,48 @@ mod tests {
     use super::*;
     use wordcraft_doc::numbering::ListKind;
     use wordcraft_doc::props::{CharProps, NumRef};
+
+    #[test]
+    fn organizer_list_folds_a_linked_character_twin() {
+        let mut d = Document::new();
+        let mut para = Style {
+            id: "MyHead".into(),
+            name: "My Head".into(),
+            kind: StyleKind::Paragraph,
+            ..Default::default()
+        };
+        para.linked = Some("MyHeadChar".into());
+        let mut twin = Style {
+            id: "MyHeadChar".into(),
+            name: "My Head 字符".into(),
+            kind: StyleKind::Character,
+            ..Default::default()
+        };
+        twin.linked = Some("MyHead".into());
+        Arc::make_mut(&mut d.styles).styles.extend([para, twin]);
+
+        let listed = style_list(&d);
+        let names: Vec<&str> = listed.as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
+        assert!(names.contains(&"My Head"), "the paragraph half is listed: {names:?}");
+        assert!(!names.contains(&"My Head 字符"), "Word folds the twin; the Organizer must too: {names:?}");
+    }
+
+    #[test]
+    fn copying_styles_out_is_pure() {
+        let spec = specs().into_iter().find(|s| s.id == "styles.copyTo").unwrap();
+        assert!(!spec.mutates, "exporting styles must not be blocked by document protection");
+    }
+
+    #[test]
+    fn style_export_refuses_to_replace_a_file_changed_after_it_was_read() {
+        let path = save("copy-to-stamp", &Document::new());
+        let stale = crate::io::file_stamp(&path);
+        std::fs::write(&path, b"newer content from another program").unwrap();
+        let err = save_target(&path, &template(), stale).unwrap_err().to_string();
+        assert!(err.contains("changed or removed"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer content from another program", "the newer file was left alone");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 
     /// A template built in code: a changed Heading 1, a custom "Callout" based on a custom
     /// "Box" (missing in the document) and a numbered "Steps" style.
@@ -491,6 +624,25 @@ mod tests {
     /// The template path comes from the document, so opening never reads it, even with
     /// "Automatically update document styles" on: only an explicit `tools.updateStyles` does.
     #[test]
+    fn organizer_copies_styles_to_a_file() {
+        // The Organizer's left column is this document; Export must be able to write a style
+        // from there into the file shown on the right, not only import from right to left.
+        let path = save("copy-to", &Document::new());
+        let p = path.to_string_lossy().to_string();
+        let mut s = Session::new(template());
+        let r = s.run("styles.copyTo", &json!({"path": p, "styles": ["Callout"]})).unwrap();
+        let added = r["added"].as_array().unwrap();
+        assert!(added.iter().any(|n| n == "Callout"), "{r}");
+        assert!(added.iter().any(|n| n == "Box"), "the missing base must come along: {r}");
+
+        let file = crate::io::open_path(&path).unwrap();
+        assert_eq!(file.styles.get("Callout").unwrap().chr.italic, Some(true));
+        assert_eq!(file.styles.get("Callout").unwrap().based_on.as_deref(), Some("Box"));
+        assert!(s.doc.styles.get("Callout").is_some(), "the current document is unchanged");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn opening_a_linked_document_never_reads_its_template() {
         let path = save("open", &template());
         let mut d = Document::new();
@@ -578,5 +730,104 @@ mod tests {
         assert_eq!(local_path("T.dotx", Some(Path::new("//?/C:/docs/Letter.docx"))), Some(PathBuf::from("//?/C:/docs/T.dotx")));
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz%4"), "%zz%4");
+    }
+
+    #[test]
+    fn copy_to_refuses_data_open_target_and_lossy_formats() {
+        let path = save("copy-to-guards", &Document::new());
+        let p = path.to_string_lossy().to_string();
+        let mut s = Session::new(template());
+        let data = crate::cmd::insert::base64_encode(&wordcraft_docx::write(&template()).unwrap());
+        let e = s.run("styles.copyTo", &json!({"path": p, "styles": ["Callout"], "data": data})).unwrap_err().to_string();
+        assert!(e.contains("doesn't accept `data`"), "{e}");
+        let md = path.with_extension("md");
+        let e = s.run("styles.copyTo", &json!({"path": md.to_string_lossy(), "styles": ["Callout"]})).unwrap_err().to_string();
+        assert!(e.contains("can't keep"), "{e}");
+        s.run("file.open", &json!({"path": p})).unwrap();
+        assert!(s.find_open(&path).is_some());
+        let e = s.run("styles.copyTo", &json!({"path": p, "styles": ["Callout"]})).unwrap_err().to_string();
+        assert!(e.contains("is open"), "{e}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn copy_to_refuses_protected_target_but_allows_protected_source() {
+        let mut protected = Document::new();
+        protected.settings.protection = Some("readOnly".into());
+        let target = save("copy-to-protected-target", &protected);
+        let mut s = Session::new(template());
+        let e = s.run("styles.copyTo", &json!({"path": target.to_string_lossy(), "styles": ["Callout"]})).unwrap_err().to_string();
+        assert!(e.contains("protected"), "{e}");
+
+        let mut source = template();
+        source.settings.protection = Some("readOnly".into());
+        let out = save("copy-to-protected-source", &Document::new());
+        let mut s = Session::new(source);
+        s.run("styles.copyTo", &json!({"path": out.to_string_lossy(), "styles": ["Callout"]})).unwrap();
+        assert!(crate::io::open_path(&out).unwrap().styles.get("Callout").is_some());
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+        let _ = std::fs::remove_dir_all(out.parent().unwrap());
+    }
+
+    #[test]
+    fn import_num_keeps_restart_after_section_break() {
+        let mut src = template();
+        let num = src.styles.get("Steps").unwrap().para.numbering.unwrap().num;
+        let abs = src.numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+        Arc::make_mut(&mut src.numbering).abstracts.iter_mut().find(|a| a.id == abs).unwrap().restart_after_section_break = true;
+        let mut doc = Document::new();
+        let ids = vec![src.styles.find("Steps").unwrap().id.clone()];
+        copy_styles(&mut doc, &src, &ids);
+        assert!(doc.numbering.abstracts.iter().any(|a| a.restart_after_section_break));
+    }
+
+    #[test]
+    fn based_on_does_not_reuse_a_different_kind() {
+        let mut src = Document::new();
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "BaseP".into(),
+            name: "Base".into(),
+            kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "P".into(),
+            name: "P".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("BaseP".into()),
+            ..Default::default()
+        });
+        let mut doc = Document::new();
+        Arc::make_mut(&mut doc.styles).upsert(Style {
+            id: "BaseC".into(),
+            name: "Base".into(),
+            kind: StyleKind::Character,
+            ..Default::default()
+        });
+        let report = copy_styles(&mut doc, &src, &["P".into()]);
+        assert!(report["skipped"].as_array().unwrap().iter().any(|n| n == "Base"), "{report}");
+        assert_eq!(doc.styles.get("P").unwrap().based_on.as_deref(), None);
+    }
+
+    #[test]
+    fn next_style_missing_in_target_is_copied() {
+        let mut src = Document::new();
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "Tail".into(),
+            name: "Tail".into(),
+            kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        Arc::make_mut(&mut src.styles).upsert(Style {
+            id: "Lead".into(),
+            name: "Lead".into(),
+            kind: StyleKind::Paragraph,
+            next: Some("Tail".into()),
+            ..Default::default()
+        });
+        let mut doc = Document::new();
+        copy_styles(&mut doc, &src, &["Lead".into()]);
+        let tail = doc.styles.find("Tail").expect("the missing next style came along").id.clone();
+        assert_eq!(doc.styles.get("Lead").unwrap().next.as_deref(), Some(tail.as_str()));
     }
 }

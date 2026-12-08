@@ -1,0 +1,1159 @@
+//! Navigation pane outline editing: promote, demote, delete and drag a whole section.
+//! Adapted from renlixing87/wordcraft feat/nav-outline-tree (issue #1199) to the 0.19.1 engine API.
+//! A heading names a whole section: the paragraphs under it down to the next heading of the same
+//! or a shallower level move with it.
+
+use serde_json::{Value, json};
+use wordcraft_doc::{Block, ParaProps, Paragraph, Path, Pos, StoryRef, StyleKind, props::NumRef};
+
+use crate::cmd::sel_result;
+use crate::{CmdError, CmdResult, CommandSpec, Selection, Session};
+
+const TARGET: &str = r#"{"path"?: [block indices], "block"?: body paragraph index (default: the caret's paragraph)}"#;
+
+/// Cut/Delete/Move remove whole blocks directly, which cannot be represented as a text
+/// deletion revision. Refuse before touching the document whenever Track Changes is on, even
+/// under `trackedChanges` protection: that protection forces tracking on and Reject cannot
+/// restore whole removed blocks.
+fn refuse_while_tracking(s: &Session) -> Result<(), CmdError> {
+    if s.doc.settings.track_changes {
+        return Err(CmdError::Params("section cut, delete and move are unavailable while Track Changes is on".into()));
+    }
+    Ok(())
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        CommandSpec::new("nav.promote", "Promote", "Navigation Pane", |s, v| step(s, v, true)).params(TARGET),
+        CommandSpec::new("nav.demote", "Demote", "Navigation Pane", |s, v| step(s, v, false)).params(TARGET),
+        CommandSpec::new("nav.select", "Select Section", "Navigation Pane", select_section).params(TARGET).pure(),
+        CommandSpec::new("nav.copy", "Copy Section", "Navigation Pane", |s, v| clipboard_section(s, v, true))
+            .params(TARGET)
+            .pure(),
+        CommandSpec::new("nav.cut", "Cut Section", "Navigation Pane", |s, v| clipboard_section(s, v, false)).params(TARGET),
+        CommandSpec::new("nav.remove", "Delete Section", "Navigation Pane", remove).params(TARGET),
+        CommandSpec::new("nav.move", "Move Section", "Navigation Pane", move_to).params(
+            r#"{"path": [block indices] (the heading to move), "before"?: [block indices] (the paragraph it goes in front of; absent = the end of its container)}"#,
+        ),
+    ]
+}
+
+/// A style is a TOC entry when either its id or its display name says so. Imported styles can
+/// carry a `Heading 2` name in an id such as `TOCHeading2`, so checking only the id is not enough.
+fn is_toc_style(s: &Session, id: &str) -> bool {
+    id.to_ascii_lowercase().starts_with("toc")
+        || s.doc.styles.get(id).is_some_and(|st| st.name.to_ascii_lowercase().starts_with("toc") || st.name.contains("目录"))
+}
+
+/// The heading level (1-9) resolved through its style, or None for body text and TOC entries.
+fn level(s: &Session, path: &Path) -> Option<u8> {
+    let para = s.doc.para(StoryRef::Body, path)?;
+    let rp = s.doc.styles.resolve_para(&para.props);
+    if is_toc_style(s, &rp.style) {
+        return None;
+    }
+    rp.outline_level.filter(|l| *l < 9).map(|l| l + 1)
+}
+
+/// The heading level a paragraph style gives a paragraph, resolved through its `basedOn` chain.
+fn style_level(s: &Session, id: &str) -> Option<u8> {
+    s.doc
+        .styles
+        .resolve_para(&ParaProps { style: Some(id.to_string()), ..Default::default() })
+        .outline_level
+        .filter(|l| *l < 9)
+        .map(|l| l + 1)
+}
+
+/// One eligibility rule for both style lookup paths: a paragraph style with the requested level
+/// that navigation will also recognize on the next command.
+fn heading_style_candidate(s: &Session, st: &wordcraft_doc::Style, level: u8) -> bool {
+    st.kind == StyleKind::Paragraph && style_level(s, &st.id) == Some(level) && !is_toc_style(s, &st.id)
+}
+
+/// The list a paragraph style is linked to, if any. A style-linked list is what Word's
+/// "multilevel list linked to heading styles" produces: the paragraph itself has no `numPr`.
+fn style_numbering(s: &Session, id: &str) -> Option<NumRef> {
+    s.doc
+        .styles
+        .resolve_para(&ParaProps { style: Some(id.to_string()), ..Default::default() })
+        .numbering
+        .filter(|n| n.num != 0)
+}
+
+/// A style change is direct formatting when the section has no heading style for the target
+/// level. Word's "Limit formatting to a selection of styles" then forbids it, as it forbids a
+/// locked target style. Validate the whole section before any heading is touched.
+fn check_step_formatting(s: &Session, headings: &[(Path, u8)], up: bool) -> Result<(), CmdError> {
+    if !s.doc.settings.protect_formatting {
+        return Ok(());
+    }
+    for (_, old) in headings {
+        let to = if up { old.saturating_sub(1).max(1) } else { old.saturating_add(1).min(9) };
+        let Some(id) = heading_style_id(s, to) else {
+            return Err(CmdError::Disabled("nav.promote/nav.demote: formatting is limited to the document's styles".into()));
+        };
+        if s.doc.styles.get(&id).is_some_and(|st| st.locked) {
+            return Err(CmdError::Disabled(format!("nav.promote/nav.demote: the style {id:?} is locked in this document")));
+        }
+    }
+    Ok(())
+}
+
+/// Find the document's *existing* heading style for `n` instead of adding a built-in `Heading{n}`.
+/// Word names these localized styles (`标题 2` in Chinese Word); the VBA template looks them up by
+/// display name, so we do the same before falling back to a style with the same outline level.
+pub(crate) fn heading_style_id(s: &Session, n: u8) -> Option<String> {
+    let names = [format!("标题 {n}"), format!("标题{n}"), format!("Heading {n}"), format!("Heading{n}")];
+    for name in &names {
+        if let Some(st) = s.doc.styles.find(name)
+            && heading_style_candidate(s, st, n)
+        {
+            return Some(st.id.clone());
+        }
+    }
+    // A localized Word file may use a different display name and a numeric style id (`2`). Pick
+    // the document's own paragraph style that already carries this exact outline level.
+    s.doc
+        .styles
+        .styles
+        .iter()
+        .filter(|st| heading_style_candidate(s, st, n))
+        .min_by_key(|st| {
+            let exact = st.id == format!("Heading{n}")
+                || st.name.eq_ignore_ascii_case(&format!("Heading {n}"))
+                || st.name == format!("标题 {n}")
+                || st.name == format!("标题{n}");
+            (if exact { 0 } else { 1 }, st.priority.unwrap_or(99), st.id.clone())
+        })
+        .map(|st| st.id.clone())
+}
+
+fn shifted_list_level(level: u8, up: bool) -> u8 {
+    if up { level.saturating_sub(1) } else { level.saturating_add(1).min(8) }
+}
+
+/// Change one heading by one level, keeping the style and numbering relationship the document
+/// already uses. This is the engine-side equivalent of the VBA `para.Range.Style = "标题 " & n`.
+fn shift_one(s: &mut Session, path: &Path, from: u8, up: bool) -> Result<u8, CmdError> {
+    let to = if up { from.saturating_sub(1).max(1) } else { from.saturating_add(1).min(9) };
+    let source = s
+        .doc
+        .para(StoryRef::Body, path)
+        .ok_or_else(|| CmdError::Params(format!("no paragraph at {path:?}")))?;
+    // A heading is usually numbered through its style, without direct `numPr`. When the target
+    // style has no list of its own, carry that effective list forward and only shift its level.
+    let effective = source
+        .props
+        .numbering
+        .or_else(|| s.doc.styles.resolve_para(&source.props).numbering)
+        .filter(|n| n.num != 0);
+    let target_style = heading_style_id(s, to);
+    let target_numbering = target_style.as_deref().and_then(|id| style_numbering(s, id));
+    let para = s.doc.para_mut(StoryRef::Body, path)?;
+    if let Some(id) = target_style {
+        para.props.style = Some(id);
+        para.props.outline_level = None;
+        if target_numbering.is_some() {
+            // The style now supplies the list and its level; a leftover direct numPr would
+            // override the style's automatic number and show the old level.
+            para.props.numbering = None;
+        } else if let Some(n) = effective {
+            para.props.numbering = Some(NumRef { num: n.num, level: shifted_list_level(n.level, up) });
+        }
+    } else {
+        // No existing style for that level: don't invent one. Keep the paragraph's style and
+        // carry the level directly, as Word does with an explicit outline level.
+        para.props.outline_level = Some(to - 1);
+        if let Some(n) = effective {
+            para.props.numbering = Some(NumRef { num: n.num, level: shifted_list_level(n.level, up) });
+        }
+    }
+    para.touch();
+    Ok(to)
+}
+
+fn path_from(v: &Value, key: &str) -> Result<Path, CmdError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| CmdError::Params(format!("`{key}` holds block indices")))?;
+    let mut p = Path::default();
+    for x in arr {
+        let i = x.as_u64().ok_or_else(|| CmdError::Params(format!("`{key}` holds block indices")))?;
+        p.0.push(u32::try_from(i).map_err(|_| CmdError::Params(format!("`{key}` index out of range")))?);
+    }
+    if p.0.is_empty() {
+        return Err(CmdError::Params(format!("`{key}` is empty")));
+    }
+    Ok(p)
+}
+
+fn target(s: &Session, v: &Value) -> Result<Path, CmdError> {
+    if v.get("path").is_some() {
+        return path_from(v.get("path").unwrap(), "path");
+    }
+    if let Some(block) = v.get("block") {
+        let b = block.as_u64().ok_or_else(|| CmdError::Params("`block` must be a non-negative integer".into()))?;
+        let i = u32::try_from(b).map_err(|_| CmdError::Params("`block` out of range".into()))? as usize;
+        let p = Path::top(i);
+        if s.doc.para(StoryRef::Body, &p).is_none() {
+            return Err(CmdError::Params(format!("no paragraph at block {i}")));
+        }
+        return Ok(p);
+    }
+    if s.sel.focus.story != StoryRef::Body {
+        return Err(CmdError::Params("`path` or `block` required: the caret isn't in the body".into()));
+    }
+    Ok(s.sel.focus.path.clone())
+}
+
+fn heading(s: &Session, path: &Path) -> Result<(Path, u8), CmdError> {
+    if s.doc.para(StoryRef::Body, path).is_none() {
+        return Err(CmdError::Params(format!("no paragraph at {path:?}")));
+    }
+    let l = level(s, path).ok_or_else(|| CmdError::Params("that paragraph is not a heading".into()))?;
+    Ok((path.clone(), l))
+}
+
+/// Promote or demote the whole section the heading names. Like the VBA `LocateSection` +
+/// `ApplyLevelChange` macros, every heading from this one up to (but not including) the next
+/// heading of the same or a shallower level moves one level; body text between them is untouched.
+fn step(s: &mut Session, v: &Value, up: bool) -> CmdResult {
+    let at = target(s, v)?;
+    let (path, l) = heading(s, &at)?;
+    let end = section_end(s, &path)?;
+    let first = path.last();
+    let container = path.parent().to_vec();
+    // Snapshot the section before changing anything: shifting the first heading would otherwise
+    // change where the section ends while we are still walking it.
+    let mut headings = Vec::new();
+    for i in first..end {
+        let mut p = Path(container.clone());
+        p.0.push(i as u32);
+        if let Some(old) = level(s, &p) {
+            headings.push((p, old));
+        }
+    }
+    // Validate the whole section first. Clamping one heading would flatten a child into a
+    // sibling, so a section that already touches the limit must stay untouched.
+    if headings.iter().any(|(_, old)| if up { *old <= 1 } else { *old >= 9 }) {
+        return Err(CmdError::Params("the section has a heading already at the level limit".into()));
+    }
+    check_step_formatting(s, &headings, up)?;
+    let mut changed = Vec::new();
+    for (p, old) in headings {
+        let to = shift_one(s, &p, old, up)?;
+        changed.push(json!({"path": p.0, "from": old, "to": to}));
+    }
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: path.clone(), off: 0 });
+    Ok(json!({"path": path.0, "level": level(s, &path).unwrap_or(l), "changed": changed}))
+}
+
+/// The document range a section covers: its heading through the paragraph before the next
+/// heading of the same or a shallower level. Ending at the next heading's start includes the last
+/// paragraph mark, as Word's `Range(gStartH.Range.Start, endRange.Start)` does.
+fn section_range(s: &Session, v: &Value) -> Result<(Path, usize, Pos, Pos), CmdError> {
+    let at = target(s, v)?;
+    let (path, _) = heading(s, &at)?;
+    let end = section_end(s, &path)?;
+    let first = path.last();
+    let container = path.parent().to_vec();
+    let len = s.doc.container(StoryRef::Body, &Path(container.clone())).map(Vec::len).unwrap_or(end);
+    let anchor = Pos { story: StoryRef::Body, path: path.clone(), off: 0 };
+    let focus = if end < len {
+        let mut p = Path(container.clone());
+        p.0.push(end as u32);
+        Pos { story: StoryRef::Body, path: p, off: 0 }
+    } else {
+        let mut p = Path(container);
+        p.0.push(end.saturating_sub(1) as u32);
+        s.doc.clamp(&Pos { story: StoryRef::Body, path: p, off: usize::MAX })
+    };
+    Ok((path, end - first, anchor, focus))
+}
+
+/// Find the end of the last paragraph inside a block. A table is not a paragraph position, so
+/// follow its last cell (and nested tables) down to the paragraph the clipboard can end at.
+fn last_para_in_block(s: &Session, path: &Path) -> Option<Pos> {
+    if let Some(para) = s.doc.para(StoryRef::Body, path) {
+        return Some(Pos { story: StoryRef::Body, path: path.clone(), off: para.len() });
+    }
+    let Block::Table(table) = s.doc.block(StoryRef::Body, path)? else { return None };
+    let (row, row_data) = table.rows.iter().enumerate().rev().find(|(_, r)| !r.cells.is_empty())?;
+    let col = row_data.cells.len().checked_sub(1)?;
+    let mut cell_path = path.clone();
+    cell_path.0.push(row as u32);
+    cell_path.0.push(col as u32);
+    let last = row_data.cells[col].blocks.len().checked_sub(1)?;
+    cell_path.0.push(last as u32);
+    last_para_in_block(s, &cell_path)
+}
+
+/// `section_range` ends at the next heading's start so block deletion keeps the section
+/// boundary. A *stream selection* must instead end at the last paragraph of this section:
+/// `copy_range()` treats its focus as a closed range and would otherwise copy the next heading
+/// as an empty heading-styled paragraph (V1.12/V1.13 bug).
+fn section_selection_focus(s: &Session, path: &Path, blocks: usize, fallback: Pos) -> Pos {
+    if blocks == 0 {
+        return fallback;
+    }
+    let mut last = Path(path.parent().to_vec());
+    last.0.push((path.last() + blocks - 1) as u32);
+    last_para_in_block(s, &last).unwrap_or(fallback)
+}
+
+/// VBA `SectionSelectOnly`: make the whole section the selection without changing it.
+fn select_section(s: &mut Session, v: &Value) -> CmdResult {
+    let (path, blocks, anchor, focus) = section_range(s, v)?;
+    s.sel = Selection { anchor, focus: section_selection_focus(s, &path, blocks, focus) };
+    s.goal_x = None;
+    let mut r = sel_result(s)?;
+    r["path"] = json!(path.0);
+    r["blocks"] = json!(blocks);
+    Ok(r)
+}
+
+/// VBA `SectionCopy` / `SectionCut`: select the section, copy it through the engine's clipboard
+/// command, then (for Cut) remove exactly its blocks. `edit.cut` deletes a *range* whose end is
+/// the next heading's start; `delete_range` merges that heading into the first paragraph and
+/// keeps the first paragraph's style, so the following section inherits the cut section's style.
+fn clipboard_section(s: &mut Session, v: &Value, copy: bool) -> CmdResult {
+    if !copy {
+        refuse_while_tracking(s)?;
+    }
+    let (path, blocks, anchor, focus) = section_range(s, v)?;
+    if !copy {
+        let container = path.parent().to_vec();
+        check_section_deletion(s, &container, path.last(), path.last() + blocks, "cutting")?;
+    }
+    s.sel = Selection { anchor, focus: section_selection_focus(s, &path, blocks, focus) };
+    s.goal_x = None;
+    // The section's last paragraph can be an empty numbered heading: its only position is
+    // offset 0, so tell `edit.copy` that this empty endpoint is selected, not a marker.
+    let mut r = s.run("edit.copy", &json!({ "keepEmptyEndpoint": true }))?;
+    if !copy {
+        delete_section_blocks(s, &path, blocks)?;
+    }
+    r["path"] = json!(path.0);
+    r["blocks"] = json!(blocks);
+    Ok(r)
+}
+
+/// `delete_range` keeps a control marker whose partner lies outside the deleted range. Whole-block
+/// removal must apply the same rule: refuse before editing if a control would be split.
+fn splits_control(s: &Session, container: &[u32], first: usize, end: usize) -> bool {
+    let inside = |p: &Path| p.parent() == container && (first..end).contains(&p.last());
+    s.doc.control_ranges(StoryRef::Body).iter().any(|r| inside(&r.start.path) != inside(&r.end.path))
+}
+
+/// Preflight a whole-block removal while the document and clipboard are still untouched. A
+/// control whose markers are both inside the section is removed whole; a deletion-locked one
+/// must not be removed, just as ordinary range deletion refuses it.
+fn check_section_deletion(
+    s: &mut Session,
+    container: &[u32],
+    first: usize,
+    end: usize,
+    verb: &str,
+) -> Result<(), CmdError> {
+    if splits_control(s, container, first, end) {
+        return Err(CmdError::Params(format!("{verb} this section would split a content control")));
+    }
+    let path_at = |i: usize| {
+        let mut p = Path(container.to_vec());
+        p.0.push(i as u32);
+        p
+    };
+    let len = s.doc.container(StoryRef::Body, &path_at(0)).map(Vec::len).unwrap_or(end);
+    let from = Pos { story: StoryRef::Body, path: path_at(first), off: 0 };
+    let to = if end < len {
+        Pos { story: StoryRef::Body, path: path_at(end), off: 0 }
+    } else {
+        let last = end.saturating_sub(1);
+        let off = s.doc.para(StoryRef::Body, &path_at(last)).map_or(0, Paragraph::len);
+        Pos { story: StoryRef::Body, path: path_at(last), off }
+    };
+    crate::cmd::controls::check_delete(s, &from, &to)
+}
+
+/// Remove whole blocks `first..first+blocks` instead of deleting a range across the boundary.
+/// The following heading stays its own paragraph with its own style and numbering.
+fn delete_section_blocks(s: &mut Session, path: &Path, blocks: usize) -> Result<(), CmdError> {
+    let first = path.last();
+    let container = path.parent().to_vec();
+    check_section_deletion(s, &container, first, first + blocks, "cutting")?;
+    for i in (first..first + blocks).rev() {
+        let mut p = Path(container.clone());
+        p.0.push(i as u32);
+        s.doc.remove_block(StoryRef::Body, &p)?;
+    }
+    s.doc.ensure_nonempty();
+    let len = s.doc.container(StoryRef::Body, &Path(container.clone())).map(Vec::len).unwrap_or(0);
+    // Cutting through the end of a container leaves Word's final empty paragraph mark behind.
+    // Build the path in that container: a table cell's last block must not create a body paragraph.
+    if first >= len {
+        let mut tail = Path(container.clone());
+        tail.0.push(len as u32);
+        s.doc.insert_block(StoryRef::Body, &tail, Block::Para(Paragraph::new()))?;
+    }
+    let len = s.doc.container(StoryRef::Body, &Path(container.clone())).map(Vec::len).unwrap_or(len);
+    let at = first.min(len.saturating_sub(1));
+    let mut back = Path(container);
+    back.0.push(at as u32);
+    let back = if s.doc.para(StoryRef::Body, &back).is_some() {
+        back
+    } else {
+        s.doc.start_of(StoryRef::Body).path
+    };
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: back, off: 0 });
+    Ok(())
+}
+
+fn remove(s: &mut Session, v: &Value) -> CmdResult {
+    refuse_while_tracking(s)?;
+    let at = target(s, v)?;
+    let (path, _) = heading(s, &at)?;
+    let end = section_end(s, &path)?;
+    let container = path.parent().to_vec();
+    let first = path.last();
+    check_section_deletion(s, &container, first, end, "deleting")?;
+    for i in (first..end).rev() {
+        let mut p = Path(container.clone());
+        p.0.push(i as u32);
+        s.doc.remove_block(StoryRef::Body, &p)?;
+    }
+    s.doc.ensure_nonempty();
+    let left = s.doc.container(StoryRef::Body, &Path(container.clone())).map(Vec::len).unwrap_or(0);
+    let at = if first < left { first } else { left.saturating_sub(1) };
+    let mut back = Path(container);
+    back.0.push(at as u32);
+    let back = if s.doc.para(StoryRef::Body, &back).is_some() {
+        back
+    } else {
+        s.doc.start_of(StoryRef::Body).path
+    };
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: back, off: 0 });
+    Ok(json!({"removed": end - first}))
+}
+
+fn move_to(s: &mut Session, v: &Value) -> CmdResult {
+    refuse_while_tracking(s)?;
+    let from = target(s, v)?;
+    let (path, _) = heading(s, &from)?;
+    let end = section_end(s, &path)?;
+    let first = path.last();
+    let container = path.parent().to_vec();
+    let before = match v.get("before") {
+        Some(x) if !x.is_null() => {
+            let p = path_from(x, "before")?;
+            if p.parent() != container.as_slice() {
+                return Err(CmdError::Params("`before` is not in the same container as the heading".into()));
+            }
+            Some(p.last())
+        }
+        _ => None,
+    };
+    let len = s.doc.container(StoryRef::Body, &path).map(Vec::len).unwrap_or(end);
+    let at = before.map_or(len, |b| b.min(len));
+    if at >= first && at <= end {
+        return Ok(json!({"moved": 0}));
+    }
+    // Moving removes the section from its current place first. A deletion-locked control wholly
+    // inside the section is just as forbidden as a split one.
+    check_section_deletion(s, &container, first, end, "moving")?;
+    // Check the destination in the original document, before draining shifts block indices. A
+    // zero-length edit refuses a point strictly inside a content control locked against edits
+    // while still allowing an editable boundary.
+    let dest = if at < len {
+        let mut p = Path(container.clone());
+        p.0.push(at as u32);
+        Pos { story: StoryRef::Body, path: p, off: 0 }
+    } else {
+        let last = len.saturating_sub(1);
+        let mut p = Path(container.clone());
+        p.0.push(last as u32);
+        let off = s.doc.para(StoryRef::Body, &p).map_or(0, Paragraph::len);
+        Pos { story: StoryRef::Body, path: p, off }
+    };
+    crate::cmd::controls::check_edit(s, &dest, &dest)?;
+    let taken: Vec<_> = {
+        let blocks = s.doc.container_mut(StoryRef::Body, &path)?;
+        blocks.drain(first..end).collect()
+    };
+    let to = if at > end { at - (end - first) } else { at };
+    let mut landing = Path(container);
+    landing.0.push(to as u32);
+    let blocks = s.doc.container_mut(StoryRef::Body, &landing)?;
+    for (n, b) in taken.into_iter().enumerate() {
+        blocks.insert((to + n).min(blocks.len()), b);
+    }
+    // A story/cell must end in a paragraph. Moving the last heading away can leave a table
+    // as the final block; add the same terminator the editor inserts elsewhere.
+    let ends_in_table = s
+        .doc
+        .container(StoryRef::Body, &landing)
+        .and_then(|blocks| blocks.last())
+        .is_some_and(|b| !matches!(&**b, Block::Para(_)));
+    if ends_in_table {
+        let mut tail = Path(path.parent().to_vec());
+        let tail_len = s.doc.container(StoryRef::Body, &landing).map(Vec::len).unwrap_or(0);
+        tail.0.push(tail_len as u32);
+        s.doc.insert_block(StoryRef::Body, &tail, Block::Para(Paragraph::new()))?;
+    }
+    let mut now = Path(path.parent().to_vec());
+    now.0.push(to as u32);
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: now, off: 0 });
+    Ok(json!({"moved": end - first}))
+}
+
+fn section_end(s: &Session, path: &Path) -> Result<usize, CmdError> {
+    let l = level(s, path).ok_or_else(|| CmdError::Params("that paragraph is not a heading".into()))?;
+    let container = s.doc.container(StoryRef::Body, path).ok_or_else(|| CmdError::Params(format!("no block at {path:?}")))?;
+    let first = path.last();
+    for i in first + 1..container.len() {
+        let mut p = Path(path.parent().to_vec());
+        p.0.push(i as u32);
+        if level(s, &p).is_some_and(|n| n <= l) {
+            return Ok(i);
+        }
+    }
+    Ok(container.len())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use wordcraft_doc::props::{CharProps, NumRef};
+    use wordcraft_doc::{Block, ContentControl, ControlKind, ControlLock, InlineObject, Paragraph, Path, StoryRef, Style, Table};
+
+    use crate::Session;
+    use super::{level, specs};
+
+    #[test]
+    fn read_only_navigation_specs_are_pure() {
+        let specs = specs();
+        for id in ["nav.select", "nav.copy"] {
+            let spec = specs.iter().find(|s| s.id == id).unwrap();
+            assert!(!spec.mutates, "{id} must not be treated as a document edit");
+        }
+        let cut = specs.iter().find(|s| s.id == "nav.cut").unwrap();
+        assert!(cut.mutates, "nav.cut still edits the document");
+    }
+
+    #[test]
+    fn invalid_block_parameter_is_rejected() {
+        let mut s = two_sections();
+        let before = texts(&s);
+        for params in [
+            json!({"block": 4294967296u64}),
+            json!({"block": -1}),
+            json!({"block": "0"}),
+        ] {
+            assert!(s.run("nav.remove", &params).is_err(), "{params} must not fall back to the caret");
+        }
+        assert_eq!(texts(&s), before, "invalid parameters must leave the document untouched");
+    }
+
+    #[test]
+    fn destructive_nav_commands_refuse_while_tracking() {
+        let mut s = two_sections();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        let before = texts(&s);
+        for (cmd, params) in [
+            ("nav.cut", json!({"path": [0]})),
+            ("nav.remove", json!({"path": [0]})),
+            ("nav.move", json!({"path": [4], "before": [0]})),
+        ] {
+            assert!(s.run(cmd, &params).is_err(), "{cmd} must refuse before editing");
+        }
+        assert_eq!(texts(&s), before, "a refused command must leave the document untouched");
+    }
+
+    #[test]
+    fn tracking_protection_does_not_reopen_destructive_nav_commands() {
+        let mut s = two_sections();
+        s.doc.settings.protection = Some("trackedChanges".into());
+        s.doc.settings.track_changes = true;
+        let before = texts(&s);
+        for (cmd, params) in [
+            ("nav.cut", json!({"path": [0]})),
+            ("nav.remove", json!({"path": [0]})),
+            ("nav.move", json!({"path": [4], "before": [0]})),
+        ] {
+            assert!(s.run(cmd, &params).is_err(), "{cmd} must refuse under trackedChanges protection");
+        }
+        assert_eq!(texts(&s), before, "a refused command must leave the document untouched");
+    }
+
+    #[test]
+    fn demote_refuses_a_locked_target_style_under_formatting_restrictions() {
+        let mut s = two_sections();
+        let id = super::heading_style_id(&s, 2).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut(&id).unwrap().locked = true;
+        s.doc.settings.protect_formatting = true;
+        let before = levels(&s);
+        assert!(s.run("nav.demote", &json!({"path": [0]})).is_err(), "a locked Heading 2 must not be applied");
+        assert_eq!(levels(&s), before, "the whole section stays unchanged");
+    }
+
+    #[test]
+    fn demote_carries_a_style_linked_list_when_the_target_style_has_none() {
+        let mut s = two_sections();
+        let id = super::heading_style_id(&s, 1).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut(&id).unwrap().para.numbering = Some(NumRef { num: 7, level: 0 });
+        s.run("nav.demote", &json!({"path": [0]})).unwrap();
+        let p = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(p.props.numbering, Some(NumRef { num: 7, level: 1 }), "the effective list follows the demoted heading");
+    }
+
+    #[test]
+    fn removing_a_section_that_splits_a_content_control_is_refused() {
+        let mut s = two_sections();
+        let props = CharProps::default();
+        let start = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        start.insert_object(start.len(), InlineObject::ControlStart { control: Box::default() }, &props).unwrap();
+        let end = s.doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap();
+        end.insert_object(end.len(), InlineObject::ControlEnd, &props).unwrap();
+        let before = texts(&s);
+
+        assert!(s.run("nav.remove", &json!({"path": [2]})).is_err());
+        assert_eq!(texts(&s), before, "the split control must be refused before any edit");
+        assert!(s.run("nav.cut", &json!({"path": [2]})).is_err());
+        assert_eq!(texts(&s), before, "cut must apply the same control-marker rule");
+    }
+
+    #[test]
+    fn removing_a_deletion_locked_control_inside_a_section_is_refused() {
+        let mut s = two_sections();
+        let mut control = ContentControl::new(ControlKind::RichText);
+        control.lock = ControlLock::SdtContentLocked;
+        let props = CharProps::default();
+        let start = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        start.insert_object(start.len(), InlineObject::ControlStart { control: Box::new(control) }, &props).unwrap();
+        let end = s.doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap();
+        end.insert_object(end.len(), InlineObject::ControlEnd, &props).unwrap();
+        let before = texts(&s);
+        s.clipboard_text = "keep".into();
+
+        assert!(s.run("nav.remove", &json!({"path": [0]})).is_err(), "a locked whole control cannot be removed");
+        assert!(s.run("nav.cut", &json!({"path": [0]})).is_err(), "cut must check before touching the clipboard");
+        assert_eq!(texts(&s), before, "the document stayed unchanged");
+        assert_eq!(s.clipboard_text, "keep", "a refused cut must not change the clipboard");
+    }
+
+    #[test]
+    fn moving_a_section_that_splits_a_content_control_is_refused() {
+        let mut s = two_sections();
+        let props = CharProps::default();
+        let start = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        start.insert_object(start.len(), InlineObject::ControlStart { control: Box::default() }, &props).unwrap();
+        let end = s.doc.para_mut(StoryRef::Body, &Path::top(4)).unwrap();
+        end.insert_object(end.len(), InlineObject::ControlEnd, &props).unwrap();
+        let before = texts(&s);
+
+        assert!(s.run("nav.move", &json!({"path": [0], "before": [5]})).is_err());
+        assert_eq!(texts(&s), before, "the move must be refused before draining the section");
+    }
+
+    #[test]
+    fn cutting_a_final_heading_in_a_cell_adds_the_paragraph_inside_the_cell() {
+        let mut table = Table::new(1, 1, 100.0);
+        let cell = &mut table.rows[0].cells[0];
+        cell.blocks.push(std::sync::Arc::new(Block::Para(Paragraph::with_text("Intro", CharProps::default()))));
+        cell.blocks.push(std::sync::Arc::new(Block::Para(Paragraph::with_text("Head", CharProps::default()))));
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.doc.body.push(std::sync::Arc::new(Block::Table(table)));
+        s.doc.body.push(std::sync::Arc::new(Block::Para(Paragraph::new())));
+        let at = json!({"anchor": {"story": "body", "path": [1, 0, 0, 1], "off": 0}, "focus": {"story": "body", "path": [1, 0, 0, 1], "off": 0}});
+        s.run("select.range", &at).unwrap();
+        s.run("para.heading1", &json!({})).unwrap();
+
+        s.run("nav.cut", &json!({"path": [1, 0, 0, 1]})).unwrap();
+        assert_eq!(s.doc.body.len(), 3, "no blank paragraph may be added to the body");
+        let cell = s.doc.body[1].as_table().unwrap().rows[0].cells[0].clone();
+        assert_eq!(cell.blocks.len(), 2, "the cell keeps Intro and a new blank paragraph");
+        assert!(matches!(&**cell.blocks.last().unwrap(), Block::Para(p) if p.text.is_empty()));
+    }
+
+    #[test]
+    fn moving_a_heading_away_from_a_table_keeps_a_final_paragraph() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "A\nB"})).unwrap();
+        s.doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(Table::new(1, 1, 100.0))).unwrap();
+        for i in [0usize, 2] {
+            s.run("select.range", &json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}})).unwrap();
+            s.run("para.heading1", &json!({})).unwrap();
+        }
+        assert!(matches!(&**s.doc.body.last().unwrap(), Block::Para(_)));
+
+        s.run("nav.move", &json!({"path": [2], "before": [0]})).unwrap();
+        assert!(
+            matches!(&**s.doc.body.last().unwrap(), Block::Para(_)),
+            "the body must still end in a paragraph after the table moves to the end"
+        );
+    }
+
+    #[test]
+    fn copying_a_section_ending_in_a_table_excludes_the_next_heading() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "A\nB"})).unwrap();
+        s.doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(Table::new(1, 1, 100.0))).unwrap();
+        for i in [0usize, 2] {
+            s.run("select.range", &json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}})).unwrap();
+            s.run("para.heading1", &json!({})).unwrap();
+        }
+
+        s.run("nav.select", &json!({"path": [0]})).unwrap();
+        assert_ne!(s.sel.focus.path.0.first().copied(), Some(2), "the focus must not be the next heading");
+        assert_eq!(s.sel.focus.path.0.first().copied(), Some(1), "the focus is inside the table");
+
+        let copied = s.run("nav.copy", &json!({"path": [0]})).unwrap();
+        assert!(!copied["text"].as_str().unwrap().contains('B'), "the following heading must not be copied");
+    }
+
+    fn doc(lines: &[(&str, Option<u8>)]) -> Session {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let text = lines.iter().map(|(t, _)| *t).collect::<Vec<_>>().join("\n");
+        s.run("document.setText", &json!({"text": text})).unwrap();
+        for (i, (_, l)) in lines.iter().enumerate() {
+            if let Some(n) = l {
+                s.run("select.range", &json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}})).unwrap();
+                let cmd = format!("para.heading{n}");
+                s.run(&cmd, &json!({})).unwrap();
+            }
+        }
+        s
+    }
+
+    fn two_sections() -> Session {
+        doc(&[("One", Some(1)), ("one text", None), ("One A", Some(2)), ("one a text", None), ("Two", Some(1)), ("two text", None)])
+    }
+
+    fn texts(s: &Session) -> Vec<String> {
+        s.doc.para_paths(StoryRef::Body).into_iter().filter_map(|p| s.doc.para(StoryRef::Body, &p).map(|p| p.text.clone())).collect()
+    }
+
+    fn levels(s: &Session) -> Vec<Option<u8>> {
+        (0..s.doc.para_paths(StoryRef::Body).len()).map(|i| level(s, &Path::top(i))).collect()
+    }
+
+    #[test]
+    fn promote_and_demote_a_heading() {
+        let mut s = two_sections();
+        s.run("nav.promote", &json!({"path": [2]})).unwrap();
+        assert_eq!(levels(&s), [Some(1), None, Some(1), None, Some(1), None]);
+        s.run("nav.demote", &json!({"path": [2]})).unwrap();
+        assert_eq!(levels(&s), [Some(1), None, Some(2), None, Some(1), None]);
+        assert!(
+            s.run("nav.promote", &json!({"path": [0]})).is_err(),
+            "a section already at level 1 must not flatten its children into siblings"
+        );
+        assert_eq!(levels(&s), [Some(1), None, Some(2), None, Some(1), None]);
+    }
+
+    #[test]
+    fn promoting_a_section_moves_all_of_its_headings_together() {
+        let mut s = doc(&[
+            ("Top", Some(1)),
+            ("A", Some(2)),
+            ("a text", None),
+            ("A A", Some(3)),
+            ("aa text", None),
+            ("B", Some(2)),
+        ]);
+        s.run("nav.promote", &json!({"path": [1]})).unwrap();
+        assert_eq!(
+            levels(&s),
+            [Some(1), Some(1), None, Some(2), None, Some(2)],
+            "the level-3 child must follow its level-2 parent"
+        );
+    }
+
+    #[test]
+    fn deleting_a_heading_takes_its_section() {
+        let mut s = two_sections();
+        s.run("nav.remove", &json!({"path": [0]})).unwrap();
+        assert_eq!(texts(&s), ["Two", "two text"]);
+    }
+
+    #[test]
+    fn selecting_copying_and_cutting_a_whole_section() {
+        let mut s = two_sections();
+        let sel = s.run("nav.select", &json!({"path": [0]})).unwrap();
+        assert_eq!(sel["blocks"], json!(4));
+        assert_eq!(
+            s.sel.ordered(),
+            (wordcraft_doc::Pos::body(0, 0), wordcraft_doc::Pos::body(3, 10)),
+            "the selection must stop at this section's last paragraph, not at the next heading"
+        );
+
+        let copied = s.run("nav.copy", &json!({"path": [0]})).unwrap();
+        let text = copied["text"].as_str().unwrap();
+        assert!(text.contains("One A"), "the child heading must be copied: {text:?}");
+        assert!(!text.contains("Two"), "the next section must not be copied: {text:?}");
+
+        let cut = s.run("nav.cut", &json!({"path": [0]})).unwrap();
+        assert!(cut["text"].as_str().unwrap().contains("One A"));
+        assert_eq!(texts(&s), ["Two", "two text"], "cut removes the whole section");
+    }
+
+    #[test]
+    fn copying_and_cutting_the_last_section_reaches_the_end() {
+        let mut s = two_sections();
+        let copied = s.run("nav.copy", &json!({"path": [4]})).unwrap();
+        assert_eq!(copied["blocks"], json!(2));
+        let text = copied["text"].as_str().unwrap();
+        assert!(text.contains("Two"), "the last section must be copied: {text:?}");
+        assert!(!text.contains("One"), "earlier sections must not be copied: {text:?}");
+
+        s.run("nav.cut", &json!({"path": [4]})).unwrap();
+        // Like Word, cutting through the end of the story leaves its final paragraph mark behind.
+        assert_eq!(texts(&s), ["One", "one text", "One A", "one a text", ""]);
+    }
+
+    #[test]
+    fn section_commands_use_the_caret_without_a_path() {
+        let mut s = two_sections();
+        s.run("caret.set", &json!({"pos": {"block": 2, "off": 1}})).unwrap();
+        let sel = s.run("nav.select", &json!({})).unwrap();
+        assert_eq!(sel["path"], json!([2]));
+        assert_eq!(s.sel.ordered(), (wordcraft_doc::Pos::body(2, 0), wordcraft_doc::Pos::body(3, 10)));
+    }
+
+    #[test]
+    fn a_section_is_dragged_with_everything_under_it() {
+        let mut s = two_sections();
+        s.run("nav.move", &json!({"path": [4], "before": [0]})).unwrap();
+        assert_eq!(texts(&s), ["Two", "two text", "One", "one text", "One A", "one a text"]);
+        assert_eq!(levels(&s), [Some(1), None, Some(1), None, Some(2), None]);
+        s.run("nav.move", &json!({"path": [0]})).unwrap();
+        assert_eq!(texts(&s), ["One", "one text", "One A", "one a text", "Two", "two text"]);
+        let same = s.run("nav.move", &json!({"path": [0], "before": [2]})).unwrap();
+        assert_eq!(same["moved"], json!(0));
+    }
+
+    #[test]
+    fn commands_read_the_caret_when_given_no_path() {
+        let mut s = two_sections();
+        s.run("caret.set", &json!({"pos": {"block": 4, "off": 2}})).unwrap();
+        s.run("nav.demote", &json!({})).unwrap();
+        assert_eq!(levels(&s)[4], Some(2));
+        let err = s.run("nav.demote", &json!({"path": [1]})).unwrap_err();
+        assert!(format!("{err}").contains("not a heading"), "{err}");
+    }
+    #[test]
+    fn directly_numbered_heading_uses_existing_styles_and_moves_list_level() {
+        // Direct numbering has no style-linked list to fall back on. The heading still has to
+        // take the document's existing Heading2 style (not a newly added one) and move its NumRef
+        // level, so a manually applied multilevel list stays in sync with the outline level.
+        let mut s = two_sections();
+        s.run("caret.set", &json!({"pos": {"block": 4, "off": 0}})).unwrap();
+        s.run("para.numbering", &json!({"kind": "outline"})).unwrap();
+        let before_num = s.doc.para(StoryRef::Body, &Path::top(4)).unwrap().props.numbering;
+        let styles_before: Vec<String> = s.doc.styles.styles.iter().map(|st| st.id.clone()).collect();
+        assert!(before_num.is_some(), "the heading must be numbered for this test");
+
+        s.run("nav.demote", &json!({"path": [4]})).unwrap();
+        let after = s.doc.para(StoryRef::Body, &Path::top(4)).unwrap();
+        assert_eq!(after.props.style.as_deref(), Some("Heading2"), "reuse the document's Heading2");
+        let n = after.props.numbering.expect("numbering must survive");
+        assert_eq!(n.num, before_num.unwrap().num, "list num id must not change");
+        assert_eq!(n.level, 1, "demoted one list level down from 0");
+
+        s.run("nav.promote", &json!({"path": [4]})).unwrap();
+        let back = s.doc.para(StoryRef::Body, &Path::top(4)).unwrap();
+        assert_eq!(back.props.style.as_deref(), Some("Heading1"));
+        assert_eq!(back.props.numbering.unwrap().level, 0);
+        let styles_after: Vec<String> = s.doc.styles.styles.iter().map(|st| st.id.clone()).collect();
+        assert_eq!(styles_after, styles_before, "no style was added");
+    }
+
+    #[test]
+    fn demoting_a_section_shifts_every_subheading_with_it() {
+        let mut s = doc(&[
+            ("One", Some(1)),
+            ("one text", None),
+            ("One A", Some(2)),
+            ("one a text", None),
+            ("One A a", Some(3)),
+            ("one a a text", None),
+            ("One B", Some(2)),
+            ("one b text", None),
+            ("Two", Some(1)),
+            ("two text", None),
+        ]);
+        s.run("nav.demote", &json!({"path": [0]})).unwrap();
+        assert_eq!(
+            levels(&s),
+            [Some(2), None, Some(3), None, Some(4), None, Some(3), None, Some(1), None],
+            "every heading in the section moves; the following section stays"
+        );
+        s.run("nav.promote", &json!({"path": [2]})).unwrap();
+        assert_eq!(levels(&s)[2], Some(2));
+        assert_eq!(levels(&s)[4], Some(3), "the child of the section moves with it");
+        assert_eq!(levels(&s)[6], Some(3), "a sibling outside the section does not move");
+    }
+
+    /// A DOCX where Chinese heading styles are linked to one multilevel list, the way Word's
+    /// "multilevel list linked to heading styles" is saved. The paragraphs themselves carry no
+    /// `numPr`; the number comes from the style.
+    fn chinese_numbered_headings() -> Session {
+        const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        const RELS: &str = r#"xmlns="http://schemas.openxmlformats.org/package/2006/relationships""#;
+        const TYPE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let style = |id: &str, n: u8| {
+            let lvl = n - 1;
+            format!(
+                r#"<w:style w:type="paragraph" w:styleId="{id}"><w:name w:val="标题 {n}"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="{lvl}"/><w:numPr><w:ilvl w:val="{lvl}"/><w:numId w:val="1"/></w:numPr></w:pPr></w:style>"#
+            )
+        };
+        let styles = format!(
+            r#"<w:styles {W}><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>{}{}{}{}</w:styles>"#,
+            style("1", 1),
+            style("2", 2),
+            style("3", 3),
+            style("4", 4)
+        );
+        let lvl = |i: u8| {
+            format!(
+                r#"<w:lvl w:ilvl="{i}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="{}" w:hanging="360"/></w:pPr></w:lvl>"#,
+                360 * (u16::from(i) + 1)
+            )
+        };
+        let numbering = format!(
+            r#"<w:numbering {W}><w:abstractNum w:abstractNumId="0">{}{}{}{}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+            lvl(0),
+            lvl(1),
+            lvl(2),
+            lvl(3)
+        );
+        let p = |st: &str, text: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#);
+        let body = [
+            p("1", "一"),
+            p("2", "二"),
+            p("3", "三"),
+            r#"<w:p><w:r><w:t>正文</w:t></w:r></w:p>"#.to_string(),
+            p("2", "四"),
+            p("1", "五"),
+        ]
+        .concat();
+        let document = format!(r#"<w:document {W}><w:body>{body}</w:body></w:document>"#);
+        let rel = |id: &str, kind: &str, target: &str| {
+            format!(r#"<Relationship Id="{id}" Type="{TYPE}/{kind}" Target="{target}"/>"#)
+        };
+        let main = format!("<Relationships {RELS}>{}</Relationships>", rel("rId1", "officeDocument", "word/document.xml"));
+        let doc_rels = format!(
+            "<Relationships {RELS}>{}{}</Relationships>",
+            rel("rId1", "styles", "styles.xml"),
+            rel("rId2", "numbering", "numbering.xml")
+        );
+        let ct = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>"#;
+        let mut z = craft_zip::Writer::new();
+        for (name, data) in [
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", main.as_str()),
+            ("word/_rels/document.xml.rels", doc_rels.as_str()),
+            ("word/document.xml", document.as_str()),
+            ("word/styles.xml", styles.as_str()),
+            ("word/numbering.xml", numbering.as_str()),
+        ] {
+            z.add(name, data.as_bytes(), craft_zip::Compression::Stored).unwrap();
+        }
+        Session::new(crate::io::open_bytes("chinese.docx", &z.finish().unwrap()).unwrap())
+    }
+
+    fn style_ids(s: &Session) -> Vec<Option<String>> {
+        s.doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .map(|p| p.props.style.clone())
+            .collect()
+    }
+
+    fn list_levels(s: &Session) -> Vec<Option<u8>> {
+        s.doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .map(|p| s.doc.styles.resolve_para(&p.props).numbering.filter(|n| n.num != 0).map(|n| n.level))
+            .collect()
+    }
+
+    #[test]
+    fn linked_chinese_heading_styles_move_with_their_automatic_numbers() {
+        let mut s = chinese_numbered_headings();
+        let styles_before: Vec<String> = s.doc.styles.styles.iter().map(|st| st.id.clone()).collect();
+        assert_eq!(style_ids(&s), [Some("1".into()), Some("2".into()), Some("3".into()), None, Some("2".into()), Some("1".into())]);
+        assert_eq!(list_levels(&s), [Some(0), Some(1), Some(2), None, Some(1), Some(0)]);
+
+        // "二" (Heading 2) takes its child "三" with it. Both take the document's existing styles
+        // and the list levels linked to those styles; no Heading3/Heading4 style is synthesized.
+        let result = s.run("nav.demote", &json!({"path": [1]})).unwrap();
+        assert_eq!(result["changed"].as_array().unwrap().len(), 2);
+        assert_eq!(style_ids(&s), [Some("1".into()), Some("3".into()), Some("4".into()), None, Some("2".into()), Some("1".into())]);
+        assert_eq!(list_levels(&s), [Some(0), Some(2), Some(3), None, Some(1), Some(0)]);
+        let styles_after: Vec<String> = s.doc.styles.styles.iter().map(|st| st.id.clone()).collect();
+        assert_eq!(styles_after, styles_before, "升降级不能新建样式");
+
+        s.run("nav.promote", &json!({"path": [1]})).unwrap();
+        assert_eq!(style_ids(&s)[1], Some("2".into()));
+        assert_eq!(style_ids(&s)[2], Some("3".into()));
+        assert_eq!(list_levels(&s), [Some(0), Some(1), Some(2), None, Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn cutting_a_section_keeps_the_following_heading_style() {
+        let mut s = doc(&[("One", Some(2)), ("one text", None), ("Top", Some(1)), ("top text", None)]);
+        s.run("nav.cut", &json!({"path": [0]})).unwrap();
+        assert_eq!(texts(&s), ["Top", "top text"]);
+        // The following section was a Heading 1 before the cut; it must not inherit the cut
+        // section's Heading 2 through delete_range's merge.
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.style.as_deref(), Some("Heading1"));
+        assert_eq!(levels(&s)[0], Some(1));
+    }
+
+    #[test]
+    fn pasting_a_section_into_body_keeps_heading_styles() {
+        let mut s = doc(&[("One", Some(2)), ("one text", None), ("Top", Some(1)), ("top text", None)]);
+        s.run("nav.copy", &json!({"path": [0]})).unwrap();
+        // Paste the section inside a plain body paragraph that carries an explicit Normal style.
+        s.run("caret.set", &json!({"pos": {"block": 3, "off": 0}})).unwrap();
+        s.run("para.normal", &json!({})).unwrap();
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(3)).unwrap().props.style.as_deref(), Some("Normal"));
+        s.run("edit.paste", &json!({})).unwrap();
+        let idx = texts(&s).iter().rposition(|t| t == "One").expect("the pasted heading");
+        let p = Path::top(idx);
+        assert_eq!(s.doc.para(StoryRef::Body, &p).unwrap().props.style.as_deref(), Some("Heading2"));
+        assert_eq!(level(&s, &p), Some(2));
+    }
+
+    #[test]
+    fn copying_and_pasting_a_section_does_not_add_an_empty_heading() {
+        let mut s = doc(&[("One", Some(2)), ("one text", None), ("Top", Some(1)), ("top text", None)]);
+        s.run("nav.copy", &json!({"path": [0]})).unwrap();
+        let frag = s.clipboard.as_ref().expect("nav.copy must fill the session clipboard");
+        assert_eq!(frag.blocks.len(), 2, "the fragment must contain only this section's paragraphs");
+        assert!(
+            !frag.blocks.iter().any(|b| matches!(b, Block::Para(p) if p.text.is_empty())),
+            "the next heading must not be copied as an empty paragraph: {frag:?}"
+        );
+
+        s.run("caret.set", &json!({"pos": {"block": 3, "off": 0}})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        assert_eq!(texts(&s), ["One", "one text", "Top", "One", "one text", "top text"]);
+        for (i, p) in s.doc.para_paths(StoryRef::Body).into_iter().enumerate() {
+            let para = s.doc.para(StoryRef::Body, &p).unwrap();
+            assert!(
+                !para.text.is_empty() || level(&s, &p).is_none(),
+                "paragraph {i} is an empty heading left by the paste: {:?}",
+                texts(&s)
+            );
+        }
+    }
+
+    #[test]
+    fn shortcut_copy_after_select_section_does_not_add_an_empty_heading() {
+        let mut s = doc(&[("One", Some(2)), ("one text", None), ("Top", Some(1)), ("top text", None)]);
+        s.run("nav.select", &json!({"path": [0]})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        let frag = s.clipboard.as_ref().expect("Command+C after nav.select must fill the clipboard");
+        assert_eq!(frag.blocks.len(), 2, "the clipboard must contain only this section's paragraphs");
+        assert!(
+            !frag.blocks.iter().any(|b| matches!(b, Block::Para(p) if p.text.is_empty())),
+            "the next heading must not be copied as an empty paragraph: {frag:?}"
+        );
+
+        s.run("caret.set", &json!({"pos": {"block": 3, "off": 0}})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        assert_eq!(texts(&s), ["One", "one text", "Top", "One", "one text", "top text"]);
+        for (i, p) in s.doc.para_paths(StoryRef::Body).into_iter().enumerate() {
+            let para = s.doc.para(StoryRef::Body, &p).unwrap();
+            assert!(
+                !para.text.is_empty() || level(&s, &p).is_none(),
+                "paragraph {i} is an empty heading left by the paste: {:?}",
+                texts(&s)
+            );
+        }
+    }
+
+    #[test]
+    fn pasting_a_section_at_a_heading_start_keeps_both_levels() {
+        let mut s = doc(&[("One", Some(2)), ("one text", None), ("Top", Some(1)), ("top text", None)]);
+        s.run("nav.copy", &json!({"path": [0]})).unwrap();
+        s.run("caret.set", &json!({"pos": {"block": 2, "off": 0}})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        let list = texts(&s);
+        let pasted = Path::top(list.iter().rposition(|t| t == "One").expect("the pasted heading"));
+        let target = Path::top(list.iter().position(|t| t == "Top").expect("the target heading"));
+        assert_eq!(s.doc.para(StoryRef::Body, &pasted).unwrap().props.style.as_deref(), Some("Heading2"));
+        assert_eq!(level(&s, &pasted), Some(2));
+        assert_eq!(s.doc.para(StoryRef::Body, &target).unwrap().props.style.as_deref(), Some("Heading1"));
+        assert_eq!(level(&s, &target), Some(1));
+    }
+
+    #[test]
+    fn pasting_into_a_heading_middle_splits_and_preserves_styles() {
+        let mut s = doc(&[("One", Some(2)), ("Top", Some(1)), ("tail", None)]);
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 3}})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        s.run("caret.set", &json!({"pos": {"block": 1, "off": 1}})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        assert_eq!(texts(&s), ["One", "T", "One", "op", "tail"]);
+        for (i, style, lv) in [(1, "Heading1", 1), (2, "Heading2", 2), (3, "Heading1", 1)] {
+            let p = Path::top(i);
+            assert_eq!(s.doc.para(StoryRef::Body, &p).unwrap().props.style.as_deref(), Some(style));
+            assert_eq!(level(&s, &p), Some(lv));
+        }
+    }
+
+    #[test]
+    fn toc_named_heading_style_is_not_used_for_navigation() {
+        let mut s = two_sections();
+        std::sync::Arc::make_mut(&mut s.doc.styles).upsert(Style {
+            id: "TOCHeading2".into(),
+            name: "Heading 2".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { outline_level: Some(1), ..Default::default() },
+            priority: Some(0),
+            ..Default::default()
+        });
+        assert_ne!(super::heading_style_id(&s, 2).as_deref(), Some("TOCHeading2"), "a TOC style is not a navigation heading");
+    }
+
+    #[test]
+    fn moving_a_section_with_a_deletion_locked_control_is_refused() {
+        let mut s = two_sections();
+        let mut control = ContentControl::new(ControlKind::RichText);
+        control.lock = ControlLock::SdtContentLocked;
+        let props = CharProps::default();
+        let start = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        start.insert_object(start.len(), InlineObject::ControlStart { control: Box::new(control) }, &props).unwrap();
+        let end = s.doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+        end.insert_object(end.len(), InlineObject::ControlEnd, &props).unwrap();
+        let before = texts(&s);
+
+        assert!(s.run("nav.move", &json!({"path": [0], "before": [5]})).is_err());
+        assert_eq!(texts(&s), before, "the move must be refused before draining the source");
+    }
+
+    #[test]
+    fn moving_a_section_inside_a_content_locked_control_is_refused() {
+        let mut s = two_sections();
+        let mut control = ContentControl::new(ControlKind::RichText);
+        control.lock = ControlLock::SdtContentLocked;
+        let props = CharProps::default();
+        // The source section ends at block 4, so its destination must be after that or `nav.move`
+        // is a no-op before the destination is checked.
+        let start = s.doc.para_mut(StoryRef::Body, &Path::top(4)).unwrap();
+        start.insert_object(start.len(), InlineObject::ControlStart { control: Box::new(control) }, &props).unwrap();
+        let end = s.doc.para_mut(StoryRef::Body, &Path::top(5)).unwrap();
+        end.insert_object(end.len(), InlineObject::ControlEnd, &props).unwrap();
+        let before = texts(&s);
+
+        assert!(s.run("nav.move", &json!({"path": [0], "before": [5]})).is_err(), "the destination is inside a locked control");
+        assert_eq!(texts(&s), before, "the move must be refused before draining the source");
+    }
+
+}

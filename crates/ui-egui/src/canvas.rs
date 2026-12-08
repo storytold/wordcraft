@@ -203,6 +203,9 @@ pub struct CanvasState {
     pub context_menu_open: bool,
     /// Where the open context menu is anchored: the framework keeps an anchor only for a context opening, and this menu opens by the app's one ask.
     pub(crate) context_menu_at: Option<Pos2>,
+    /// Whether that anchor came from a pointer right click, so the menu hangs at the framework's
+    /// pointer anchor instead of a screen point mapped into the opener's layer.
+    pub(crate) context_menu_pointer: bool,
     /// Screen rect of the selection's first line, for the floating mini toolbar.
     pub mini_anchor: Option<Rect>,
     /// The selection the mini toolbar was put away for by a click outside the document (the
@@ -472,6 +475,7 @@ impl Default for CanvasState {
             context_synonyms: None,
             context_menu_open: false,
             context_menu_at: None,
+            context_menu_pointer: false,
             mini_anchor: None,
             mini_dismissed: None,
             crop: None,
@@ -770,6 +774,23 @@ fn paper_color(app: &WordApp) -> Color32 {
     Color32::from_rgb(p.0, p.1, p.2)
 }
 
+/// The secondary release of this pass, in screen coordinates. The page tool normally reports it
+/// as a context request, but an already-open context menu can absorb the press and leave the tool
+/// without a request. The app still sees the release, which is enough to move the open menu.
+fn secondary_release_at(ctx: &egui::Context) -> Option<Pos2> {
+    ctx.input(|i| {
+        i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    })
+}
+
 /// Read Mode: the reading columns, with the page-turn row under them.
 fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rect, metrics: &ReadingMetrics) {
     let zoom = app.session.view.read_zoom.clamp(0.75, 1.5);
@@ -806,6 +827,12 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
     let ask = app.canvas.context_request.take().or_else(|| {
         let r = &out.response;
         r.secondary_clicked().then(|| r.interact_pointer_pos()).flatten().map(ContextAsk::AtPointer)
+    });
+    let ask = ask.or_else(|| {
+        if !app.canvas.context_menu_open {
+            return None;
+        }
+        secondary_release_at(ui.ctx()).filter(|at| out.response.rect.contains(*at)).map(ContextAsk::AtPointer)
     });
     context_menu::show(app, ui, &out.response, ask);
     if nav.action {
@@ -1107,6 +1134,12 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             ContextSource::Key => ContextAsk::AtCaret,
             _ => ContextAsk::AtPointer(request.at),
         })
+    });
+    let ask = ask.or_else(|| {
+        if !app.canvas.context_menu_open {
+            return None;
+        }
+        secondary_release_at(ui.ctx()).filter(|at| out.canvas.response.rect.contains(*at)).map(ContextAsk::AtPointer)
     });
     context_menu::show(app, ui, &out.canvas.response, ask);
 }

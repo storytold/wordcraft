@@ -54,6 +54,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     match ask {
         Some(ContextAsk::AtCaret) => {
             context_suggestions(app);
+            app.canvas.context_menu_pointer = false;
             if let Some((p, h)) = super::cursor::caret_screen(app) {
                 app.canvas.context_menu_at = Some(p + vec2(0.0, h));
             }
@@ -61,6 +62,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         }
         Some(ContextAsk::AtPointer(p)) => {
             app.canvas.context_menu_at = Some(p);
+            app.canvas.context_menu_pointer = true;
             // The equation strip's menu is the equation's own: it has no proofing rows.
             if app.session.math.is_none() {
                 if wordcraft_engine::cmd::objects::selected(&app.session).is_some() {
@@ -77,10 +79,31 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     if !open || app.modal_open() {
         app.canvas.context_menu_open = false;
         app.canvas.context_menu_at = None;
+        app.canvas.context_menu_pointer = false;
         return;
     }
     let at = app.canvas.context_menu_at.unwrap_or(opener.rect.left_top());
-    let menu = Menu::new(tl!("Context Menu").to_string()).opened_by(opener, Trigger::Manual).anchor(Anchor::Point(at)).open(Bind::bound(&mut open));
+    // The canvas is the opener, so its rect would be the menu's "outside" zone: a left click
+    // anywhere near the menu would be swallowed and would not close it. Hang the menu from a
+    // 1x1 point at the click instead, keeping the opener's id so the trigger and focus return
+    // still name the canvas. The menu itself stays in the zone, so its rows remain clickable.
+    let opener = ui.interact(egui::Rect::from_center_size(at, vec2(1.0, 1.0)), opener.id, egui::Sense::hover());
+    // `Anchor::Pointer` is remembered by the overlay layer and is only refreshed when a
+    // context opener fires while the layer is open. The app keeps this menu open through an
+    // `open` binding, so that refresh is not reliable here: a second right click left the menu
+    // at the first pointer. Pass the current point explicitly instead, mapped from screen space
+    // into the opener's layer space; `Anchor::Point` is in that layer's coordinates.
+    let at_layer = ui.ctx().layer_transform_to_global(opener.layer_id).map_or(at, |xf| xf.inverse() * at);
+    let anchor = Anchor::Point(at_layer);
+    // This must be a real context opener, not `Trigger::Manual`: the framework only forgets the
+    // recorded pointer anchor when a `Trigger::Context` opener fires with `Opening::Pointer`.
+    // With `Manual`, a second right click while the menu is open kept the first pointer and the
+    // menu never moved. The 1x1 response keeps the dismiss zone from covering the canvas.
+    let menu = Menu::new(tl!("Context Menu").to_string())
+        .id(app.window_id("canvas_row_menu"))
+        .opened_by(&opener, Trigger::Context)
+        .anchor(anchor)
+        .open(Bind::bound(&mut open));
 
     if app.session.math.is_some() {
         let rows = super::equation_frame::equation_menu_rows(app);
@@ -108,6 +131,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     app.canvas.context_menu_open = open;
     if !open {
         app.canvas.context_menu_at = None;
+        app.canvas.context_menu_pointer = false;
     }
 }
 

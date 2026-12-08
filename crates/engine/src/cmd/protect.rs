@@ -381,9 +381,9 @@ pub(crate) fn check_before(s: &Session, id: &str, params: &Value) -> Result<bool
 }
 
 /// Formatting limited to a selection of styles: no direct formatting, and no locked style.
-fn check_formatting(s: &Session, id: &str, params: &Value) -> Result<(), CmdError> {
+pub(super) fn check_formatting(s: &Session, id: &str, params: &Value) -> Result<(), CmdError> {
     let style = match id {
-        "para.style" | "format.charStyle" | "table.style" => p::str(params, "style"),
+        "para.style" | "format.charStyle" | "table.style" | "styles.reapply" => p::str(params, "style"),
         "para.normal" => Some("Normal"),
         "para.heading1" => Some("Heading1"),
         "para.heading2" => Some("Heading2"),
