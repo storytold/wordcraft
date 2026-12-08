@@ -261,10 +261,51 @@ PR #3897, and that crate is the wire contract (base64, crypto, awareness), not t
 tracking issue is #3235, still open. `seam::Session` therefore stays as it is; when the trait lands it
 supersedes the seam, a thin `impl` delegates to the backend, and the document half does not change.
 
+## The seventh increment: the cabinet commit surface and the lease (2026-12-08)
+
+The seam now carries the cabinet's side of a session, so the desktop and web wiring can ask the
+session to save instead of reaching into a transport. Three additions, all behind `Session`:
+
+- **A commit is an operation.** `Session::commit(expected)` publishes the room's document and
+  answers [`seam::Committed`] `{version, etag}` — the cabinet's file version, not the room's, and
+  the etag the next commit is checked against. The room builds the `.docx`; the application never
+  sees a serializer, a base64 body or a token. `DocSession::commit` sends the etag the last
+  accepted commit returned and keeps the new one; `cabinet_etag()` exposes it for the panel.
+- **A stale etag is refused, and the room's file comes back as a copy.** A cabinet that holds a
+  version the session did not see answers `409`; `CommitRefusal { code: Conflict, copy: Some(bytes) }`
+  carries the room's `.docx` as it stands, so the owner saves a copy and the cabinet's version is
+  never overwritten (TASK.md §6, `docs/collab/production.md`). Other answers map to
+  `Unauthorized`, `TooLarge`, `Unavailable` and `Refused`; an editor or viewer is refused
+  `ReadOnly` before anything is built, by the adapter and again by the room.
+- **The lease is part of the seam.** `Session::lease()` names the cabinet session that may write
+  and commit and whether this peer belongs to it. A writer of another session is refused
+  `RefusalCode::Lease` at join and at submission; an owner of another session takes the document,
+  and any other writer waits until the holder has been silent for the lease's TTL (ADR WC-0008).
+  `DocSession::lease()` is what the participants panel shows instead of guessing why writing is
+  paused.
+
+`MockCabinet` is the test double for the callback: it holds a version, an etag and the bytes it
+accepted, and `edited_outside()` simulates a file changed outside the session. `MockRelay` gains
+`connect_in(peer, cabinet_session)`, `with_lease_ttl` and `advance(secs)` so the lease is
+deterministic in a test. Conformance adds four cases: a commit stores the room's bytes and returns
+the cabinet's version and etag (a second commit sends the first etag); a stale etag is `409` with
+the room's bytes as a copy and the cabinet untouched; only the owner commits and a viewer is
+refused at the seam and at the room; a session that lost the lease can neither write nor commit.
+Unit tests add the lease rules (a foreign writer waits for the TTL; an owner of another session
+takes the document and the old writer stops).
+
+What is deliberately not here: the web and desktop *wiring* itself — this branch is the adapter,
+not the app — and the socket side of the callback, which is the collaboration branch's
+`apps/collab-server/src/cabinet.rs`. The UI's participants panel and remote carets have no kittest
+test yet; the panel's rows are plain labels and the carets are painted decoration, so the test
+belongs with the UI branch and is recorded as an open item rather than claimed here.
+
 ## What the next increment owes
 
 1. The shared contract supersedes `seam::Session` once craft-libs #3235 lands (measured above); the
    adapter delegates instead of declaring.
 2. The `crdt.*` passthrough for text once `Texts` exists.
-3. The cabinet commit surface (`commit` → `committed {version, etag}`, a stale etag refused, a
-   `409` offering the room's bytes as a copy) and the lease, in the web/desktop wiring.
+3. (delivered in increment 7) The cabinet commit surface and the lease behind the seam. What
+   remains is the web/desktop call sites: `DocSession::commit()` on the Commit button and
+   `DocSession::lease()` in the panel, plus a kittest test of the participants panel and the
+   remote carets on the UI branch.

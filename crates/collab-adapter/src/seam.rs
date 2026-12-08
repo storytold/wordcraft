@@ -8,6 +8,11 @@
 //! kind and no encoding: the payload is the application's own [`Edit`]. A backend may put anything
 //! it likes on the wire; the app never sees it.
 //!
+//! It also carries the cabinet's side of the session: [`Session::commit`] publishes the room's
+//! `.docx` and answers with the cabinet's version and etag, refusing a stale etag with the room's
+//! bytes as a copy, and [`Session::lease`] names the cabinet session that may write and commit.
+//! Neither is the wire: the room builds the file and holds the lease, the app asks and shows.
+//!
 //! When the shared contract lands, its trait replaces [`Session`] and a thin `impl` delegates to
 //! the backend below it. The document half ([`crate::edit`], [`crate::ids`], [`crate::session`])
 //! does not change, which is the point of doing the seam first.
@@ -33,6 +38,12 @@ impl Role {
     pub fn may_edit(self) -> bool {
         !matches!(self, Role::Viewer)
     }
+
+    /// Whether the role may commit the document to the cabinet. An editor writes but does not
+    /// commit; the file is the owner's (or the cabinet's) act.
+    pub fn may_commit(self) -> bool {
+        matches!(self, Role::Owner)
+    }
 }
 
 /// Somebody else in the document right now.
@@ -53,6 +64,9 @@ pub struct Peer {
 pub enum RefusalCode {
     /// The peer's role does not allow the edit.
     ReadOnly,
+    /// Another cabinet session holds the document's lease: it may read and show presence, but a
+    /// writer of a session that does not hold the lease is refused until the lease goes silent.
+    Lease,
     /// The submission was built on a version behind a change of the same paragraph: retry after
     /// syncing. Nothing was sequenced.
     Stale,
@@ -136,6 +150,77 @@ pub struct Recovered {
     pub detail: String,
 }
 
+/// The cabinet's copy of an accepted commit.
+///
+/// The numbers are the cabinet's, not the room's: `version` is the file version it created and
+/// `etag` is what the next commit must send as its expected version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Committed {
+    /// The cabinet's file version.
+    pub version: u64,
+    /// The value the next commit must send as `expected`.
+    pub etag: String,
+}
+
+/// Why the cabinet did not take the room's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitRefusalCode {
+    /// `409`: the cabinet holds a file version this session did not see (edited outside the
+    /// session). Nothing is overwritten; the room's bytes come back as the copy the owner may save.
+    Conflict,
+    /// The role may write but not commit (an editor), or may do neither (a viewer).
+    ReadOnly,
+    /// Another cabinet session holds the document's lease.
+    Lease,
+    /// The callback was not authenticated (`401`/`403`); retrying cannot help.
+    Unauthorized,
+    /// The cabinet refused the body (`413`).
+    TooLarge,
+    /// The cabinet or the network failed; the next commit may retry with the same expected etag.
+    Unavailable,
+    /// Any other answer.
+    Refused,
+}
+
+/// A refused commit, with the room's file when the cabinet's answer offers it as a copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRefusal {
+    pub code: CommitRefusalCode,
+    pub detail: String,
+    /// The room's `.docx` at the refused commit, on a `409` only: saving it writes a copy and
+    /// never touches the cabinet's version.
+    pub copy: Option<Vec<u8>>,
+}
+
+impl CommitRefusal {
+    pub fn new(code: CommitRefusalCode, detail: impl Into<String>) -> CommitRefusal {
+        CommitRefusal { code, detail: detail.into(), copy: None }
+    }
+
+    /// A `409` with the bytes the owner may save as a copy.
+    pub fn conflict(detail: impl Into<String>, copy: Vec<u8>) -> CommitRefusal {
+        CommitRefusal { code: CommitRefusalCode::Conflict, detail: detail.into(), copy: Some(copy) }
+    }
+}
+
+impl std::fmt::Display for CommitRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}: {}", self.code, self.detail)
+    }
+}
+
+/// The document's edit lease: one cabinet session at a time may write and commit.
+///
+/// A session that does not hold it may read and show presence; its writers are refused
+/// [`RefusalCode::Lease`] until the holder has been silent for the lease's TTL (ADR WC-0008).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    /// The cabinet session that holds the document.
+    pub session: String,
+    /// Whether the peer this handle speaks for belongs to that session.
+    pub held: bool,
+}
+
 /// The live session, as the adapter uses it.
 ///
 /// Every method is synchronous: an implementation backed by a socket keeps its own queue and
@@ -167,4 +252,19 @@ pub trait Session {
 
     /// Take the text the session orphaned for this peer, if any.
     fn recovered(&mut self) -> Vec<Recovered>;
+
+    /// Commit the room's document to the cabinet.
+    ///
+    /// `expected` is the etag the previous accepted commit returned; `None` is the first commit of
+    /// the session, or one whose etag the session does not know. The room holds the etag with its
+    /// own state and uses it when it has one; `expected` is the fallback for a backend that does
+    /// not persist it. The room builds the `.docx`, posts it with this expected version, and
+    /// answers with the cabinet's version and etag. A cabinet whose file moved answers
+    /// [`CommitRefusalCode::Conflict`], and the refusal carries the room's bytes as the copy the
+    /// owner may save; the cabinet is never overwritten.
+    fn commit(&mut self, expected: Option<&str>) -> Result<Committed, CommitRefusal>;
+
+    /// Which cabinet session holds the document, and whether it is this handle's. `None` before
+    /// any writer has joined.
+    fn lease(&self) -> Option<Lease>;
 }

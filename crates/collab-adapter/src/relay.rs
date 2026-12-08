@@ -11,8 +11,13 @@
 //! The real backend (the collaboration branch's `apps/collab-server`) is not this: it speaks a
 //! socket and a wire envelope, and it implements the same [`Session`] trait without the app
 //! knowing which one is in use. This module is deliberately small and lives under the same seam, so
-//! the five conformance cases exercise the adapter's ordering, role and recovery rules rather than
+//! the conformance cases exercise the adapter's ordering, role and recovery rules rather than
 //! a transport.
+//!
+//! It also models the cabinet's side of a commit: [`MockCabinet`] is the file store the room posts
+//! to, with its own version and etag, and the room holds a lease for one cabinet session at a time.
+//! A commit builds the room's `.docx`, sends the etag the previous commit returned, and a `409`
+//! comes back as [`CommitRefusal::conflict`] with the room's bytes intact as a copy.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -21,25 +26,71 @@ use wordcraft_doc::Document;
 
 use crate::edit::{Edit, EditError, Scope, apply};
 use crate::ids::{BlockId, IdMap};
-use crate::seam::{Accepted, Delivery, Join, Peer, Recovered, Refusal, RefusalCode, Role, Session};
+use crate::seam::{
+    Accepted, CommitRefusal, CommitRefusalCode, Committed, Delivery, Join, Lease, Peer, Recovered, Refusal, RefusalCode, Role, Session,
+};
+
+/// The cabinet session a plain [`MockRelay::connect`] peer belongs to: the cases that do not
+/// exercise the lease run as one cabinet session, the way one person's tabs do.
+const LOCAL_SESSION: &str = "local";
 
 /// A relay two clients can join in one process.
 #[derive(Clone, Debug)]
 pub struct MockRelay {
     room: Arc<Mutex<Room>>,
+    cabinet: MockCabinet,
 }
 
 impl MockRelay {
-    /// Open a room on the document the relay is authoritative for.
+    /// Open a room on the document the relay is authoritative for, in front of an empty cabinet.
     pub fn new(doc: Document) -> MockRelay {
+        MockRelay::with_cabinet(doc, MockCabinet::new())
+    }
+
+    /// Open a room in front of `cabinet`.
+    pub fn with_cabinet(doc: Document, cabinet: MockCabinet) -> MockRelay {
         let ids = IdMap::bind(&doc, 0);
-        MockRelay { room: Arc::new(Mutex::new(Room::new(doc, ids))) }
+        MockRelay { room: Arc::new(Mutex::new(Room::new(doc, ids))), cabinet }
+    }
+
+    /// Set how long the lease may be silent before another cabinet session may take it.
+    pub fn with_lease_ttl(self, secs: u64) -> MockRelay {
+        if let Ok(mut room) = lock(&self.room) {
+            room.lease_ttl_secs = secs;
+        }
+        self
+    }
+
+    /// The cabinet the room commits to.
+    pub fn cabinet(&self) -> &MockCabinet {
+        &self.cabinet
+    }
+
+    /// Move the room's clock forward, for a lease that has gone silent.
+    pub fn advance(&self, secs: u64) {
+        if let Ok(mut room) = lock(&self.room) {
+            room.clock = room.clock.saturating_add(secs);
+        }
     }
 
     /// Attach a peer to the room. `join` on the returned handle is a separate step, so a test can
-    /// model a client that is connected but has not asked for the session yet.
+    /// model a client that is connected but has not asked for the session yet. The peer belongs to
+    /// the local cabinet session; [`MockRelay::connect_in`] names another.
     pub fn connect(&self, peer: &str) -> MockClient {
-        MockClient { room: Arc::clone(&self.room), peer: peer.to_owned(), role: Role::Viewer, replica: 0, started: false }
+        self.connect_in(peer, LOCAL_SESSION)
+    }
+
+    /// Attach a peer that belongs to cabinet session `session`.
+    pub fn connect_in(&self, peer: &str, session: &str) -> MockClient {
+        MockClient {
+            room: Arc::clone(&self.room),
+            cabinet: self.cabinet.clone(),
+            peer: peer.to_owned(),
+            session: session.to_owned(),
+            role: Role::Viewer,
+            replica: 0,
+            started: false,
+        }
     }
 
     /// The relay's copy of the document after every sequenced edit.
@@ -67,7 +118,10 @@ impl MockRelay {
 #[derive(Debug)]
 pub struct MockClient {
     room: Arc<Mutex<Room>>,
+    cabinet: MockCabinet,
     peer: String,
+    /// The cabinet session the peer's token names, which the lease is granted to.
+    session: String,
     role: Role,
     replica: u8,
     started: bool,
@@ -88,7 +142,11 @@ impl Session for MockClient {
             return Err(Refusal::new(RefusalCode::Resync, format!("the relay holds {} operations; the peer asked for {}", room.head, from)));
         }
         // A peer that cannot be served its version has not joined, so it must not take a replica
-        // number with it: a refused join would otherwise burn an identity for good.
+        // number with it: a refused join would otherwise burn an identity for good. The same holds
+        // for a join the lease refuses: it is decided before any identity is spent.
+        room.check_replica(&self.peer)?;
+        room.sessions.insert(self.peer.clone(), self.session.clone());
+        room.claim(role, &self.session)?;
         let replica = room.replica_of(&self.peer)?;
         room.roles.insert(self.peer.clone(), role);
         self.role = role;
@@ -105,6 +163,10 @@ impl Session for MockClient {
         if !room.role_of(&self.peer).may_edit() {
             return Err(Refusal::new(RefusalCode::ReadOnly, "a viewer reads and does not write"));
         }
+        if !room.holds_lease(&self.peer) {
+            return Err(Refusal::new(RefusalCode::Lease, "another cabinet session holds this document"));
+        }
+        room.touch_lease(&self.peer);
         room.submit(&self.peer, edit, base)
     }
 
@@ -119,7 +181,9 @@ impl Session for MockClient {
         if !self.started {
             return Err(Refusal::new(RefusalCode::Resync, "the peer has not joined a session"));
         }
-        lock(&self.room)?.presence.insert(self.peer.clone(), at);
+        let mut room = lock(&self.room)?;
+        room.touch_lease(&self.peer);
+        room.presence.insert(self.peer.clone(), at);
         Ok(())
     }
 
@@ -129,6 +193,104 @@ impl Session for MockClient {
 
     fn recovered(&mut self) -> Vec<Recovered> {
         lock(&self.room).map(|mut room| room.recovered.remove(&self.peer).unwrap_or_default()).unwrap_or_default()
+    }
+
+    fn commit(&mut self, expected: Option<&str>) -> Result<Committed, CommitRefusal> {
+        if !self.started {
+            return Err(CommitRefusal::new(CommitRefusalCode::Refused, "the peer has not joined a session"));
+        }
+        let mut room = lock(&self.room).map_err(|refusal| CommitRefusal::new(CommitRefusalCode::Unavailable, refusal.detail))?;
+        let role = room.role_of(&self.peer);
+        if !role.may_commit() {
+            let detail = if role.may_edit() { "an editor writes but does not commit" } else { "a viewer does not commit" };
+            return Err(CommitRefusal::new(CommitRefusalCode::ReadOnly, detail));
+        }
+        if !room.holds_lease(&self.peer) {
+            return Err(CommitRefusal::new(CommitRefusalCode::Lease, "another cabinet session holds this document"));
+        }
+        // The room builds the file; the application never does. A failure here is the room's, not
+        // the cabinet's, and nothing has been sent.
+        let bytes = wordcraft_docx::write(&room.doc)
+            .map_err(|error| CommitRefusal::new(CommitRefusalCode::Unavailable, format!("the room could not build the file: {error}")))?;
+        let expected = room.cabinet_etag.clone().or_else(|| expected.map(str::to_owned));
+        let committed = self.cabinet.publish(&bytes, expected.as_deref())?;
+        room.cabinet_etag = Some(committed.etag.clone());
+        Ok(committed)
+    }
+
+    fn lease(&self) -> Option<Lease> {
+        let room = lock(&self.room).ok()?;
+        room.lease.as_ref().map(|(session, _)| Lease { session: session.clone(), held: room.sessions.get(&self.peer) == Some(session) })
+    }
+}
+
+/// The cabinet a [`MockRelay`] commits to: a file store with its own version, etag and bytes.
+///
+/// It is the test double for the callback contract in `docs/collab/production.md`: an accepted
+/// commit returns `{version, etag}` and stores the bytes; a commit whose expected etag is not the
+/// current one is `409` and stores nothing.
+#[derive(Clone, Debug)]
+pub struct MockCabinet {
+    state: Arc<Mutex<CabinetState>>,
+}
+
+#[derive(Debug)]
+struct CabinetState {
+    version: u64,
+    etag: String,
+    bytes: Vec<u8>,
+}
+
+impl Default for MockCabinet {
+    fn default() -> MockCabinet {
+        MockCabinet::new()
+    }
+}
+
+impl MockCabinet {
+    /// A cabinet holding version 1 of a file whose etag is `"1"`.
+    pub fn new() -> MockCabinet {
+        MockCabinet { state: Arc::new(Mutex::new(CabinetState { version: 1, etag: "1".to_owned(), bytes: Vec::new() })) }
+    }
+
+    /// The cabinet's file version.
+    pub fn version(&self) -> u64 {
+        self.state.lock().map(|state| state.version).unwrap_or(0)
+    }
+
+    /// The etag the next commit is checked against.
+    pub fn etag(&self) -> String {
+        self.state.lock().map(|state| state.etag.clone()).unwrap_or_default()
+    }
+
+    /// The bytes of the version the cabinet stores.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.state.lock().map(|state| state.bytes.clone()).unwrap_or_default()
+    }
+
+    /// The file was edited outside the session: a new cabinet version and etag, so the etag a
+    /// session holds is now stale.
+    pub fn edited_outside(&self) -> Option<Committed> {
+        let mut state = self.state.lock().ok()?;
+        state.version = state.version.saturating_add(1);
+        state.etag = state.version.to_string();
+        Some(Committed { version: state.version, etag: state.etag.clone() })
+    }
+
+    fn publish(&self, bytes: &[u8], expected: Option<&str>) -> Result<Committed, CommitRefusal> {
+        let mut state = self.state.lock().map_err(|_| CommitRefusal::new(CommitRefusalCode::Unavailable, "the cabinet state was poisoned"))?;
+        if let Some(expected) = expected
+            && expected != state.etag
+        {
+            return Err(CommitRefusal::conflict(
+                format!("the cabinet holds version {} (etag {}), not the expected {expected}", state.version, state.etag),
+                bytes.to_vec(),
+            ));
+        }
+        state.version = state.version.saturating_add(1);
+        state.etag = state.version.to_string();
+        state.bytes = bytes.to_vec();
+        Ok(Committed { version: state.version, etag: state.etag.clone() })
     }
 }
 
@@ -146,6 +308,17 @@ struct Room {
     presence: BTreeMap<String, Option<String>>,
     replicas: BTreeMap<String, u8>,
     recovered: BTreeMap<String, Vec<Recovered>>,
+    /// The cabinet session each peer's token names.
+    sessions: BTreeMap<String, String>,
+    /// The session that holds the document's lease, and when it was last seen (the room's clock).
+    lease: Option<(String, u64)>,
+    /// Seconds of silence after which another cabinet session may take the lease.
+    lease_ttl_secs: u64,
+    /// The room's own clock, moved only by [`MockRelay::advance`], so a lease test is deterministic.
+    clock: u64,
+    /// The etag the last accepted commit returned, kept with the room the way the server's
+    /// snapshot keeps it: a peer that reconnects without its own etag still sends the right one.
+    cabinet_etag: Option<String>,
 }
 
 impl Room {
@@ -160,7 +333,56 @@ impl Room {
             presence: BTreeMap::new(),
             replicas: BTreeMap::new(),
             recovered: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            lease: None,
+            lease_ttl_secs: 120,
+            clock: 0,
+            cabinet_etag: None,
         }
+    }
+
+    /// Whether the peer's cabinet session may write and commit right now.
+    fn holds_lease(&self, peer: &str) -> bool {
+        match &self.lease {
+            Some((holder, _)) => self.sessions.get(peer).is_some_and(|session| session == holder),
+            None => true,
+        }
+    }
+
+    /// Refresh the lease if `peer` belongs to the session holding it.
+    fn touch_lease(&mut self, peer: &str) {
+        let Some((holder, _)) = &self.lease else { return };
+        if self.sessions.get(peer) == Some(holder) {
+            let holder = holder.clone();
+            self.lease = Some((holder, self.clock));
+        }
+    }
+
+    /// Decide whether a join may take or keep the lease. An owner of another cabinet session takes
+    /// the document; any other writer of another session waits until the lease has been silent for
+    /// its TTL. A viewer joins and leaves the lease where it is.
+    fn claim(&mut self, role: Role, session: &str) -> Result<(), Refusal> {
+        if !role.may_edit() {
+            return Ok(());
+        }
+        if let Some((holder, seen)) = &self.lease
+            && holder != session
+        {
+            let silent = self.clock.saturating_sub(*seen) >= self.lease_ttl_secs;
+            if !silent && role != Role::Owner {
+                return Err(Refusal::new(RefusalCode::Lease, "another cabinet session holds this document"));
+            }
+        }
+        self.lease = Some((session.to_owned(), self.clock));
+        Ok(())
+    }
+
+    /// A replica number is available for `peer`, without taking one.
+    fn check_replica(&self, peer: &str) -> Result<(), Refusal> {
+        if self.replicas.contains_key(peer) || self.replicas.len() <= usize::from(u8::MAX) {
+            return Ok(());
+        }
+        Err(Refusal::new(RefusalCode::NoReplica, format!("the session has granted all {} replica numbers", u32::from(u8::MAX).saturating_add(1))))
     }
 
     fn replica_of(&mut self, peer: &str) -> Result<u8, Refusal> {
@@ -406,5 +628,45 @@ mod tests {
         // Once bob has the new shape, the same row edit lands.
         bob.submit(Edit::RemoveRow { table, index: 1 }, 1).expect("the index is current at version 1");
         assert_eq!(relay.head(), 3);
+    }
+
+    #[test]
+    fn another_sessions_writer_waits_for_the_lease_to_go_silent() {
+        let relay = MockRelay::new(document(&["one"]));
+        let mut alice = relay.connect_in("alice", "cabinet-a");
+        alice.join(Role::Owner, None).expect("the first owner takes the lease");
+
+        let mut bob = relay.connect_in("bob", "cabinet-b");
+        let refused = bob.join(Role::Editor, None).expect_err("another session may not write while the lease lives");
+        assert_eq!(refused.code, RefusalCode::Lease);
+        assert_eq!(relay.roles().len(), 1, "the refused writer did not join");
+
+        relay.advance(120);
+        bob.join(Role::Editor, None).expect("after the lease's TTL the next writer may take it");
+        assert_eq!(relay.roles().len(), 2);
+        let lease = bob.lease().expect("the new writer holds the lease");
+        assert_eq!(lease.session, "cabinet-b");
+        assert!(lease.held);
+        let previous = alice.lease().expect("the lease is still named");
+        assert_eq!(previous.session, "cabinet-b");
+        assert!(!previous.held, "the first session no longer holds it");
+    }
+
+    #[test]
+    fn an_owner_of_another_session_takes_the_lease_and_the_old_writer_stops() {
+        let base = document(&["one"]);
+        let ids = IdMap::bind(&base, 0);
+        let one = ids.id_at(0).expect("an id");
+        let relay = MockRelay::new(base);
+        let mut alice = relay.connect_in("alice", "cabinet-a");
+        alice.join(Role::Owner, None).expect("alice joins");
+        alice.submit(Edit::InsertText { block: one, at: 0, text: "A".into() }, 0).expect("alice types");
+
+        let mut bob = relay.connect_in("bob", "cabinet-b");
+        bob.join(Role::Owner, None).expect("an owner of another session takes the document");
+
+        let refused = alice.submit(Edit::InsertText { block: one, at: 1, text: "B".into() }, 1).expect_err("the lease moved");
+        assert_eq!(refused.code, RefusalCode::Lease);
+        bob.submit(Edit::InsertText { block: one, at: 1, text: "C".into() }, 1).expect("the new holder writes");
     }
 }

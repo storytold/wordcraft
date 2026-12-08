@@ -10,7 +10,7 @@ use std::sync::Arc;
 use wordcraft_collab_adapter::edit::{Edit, EditError, FormatPatch};
 use wordcraft_collab_adapter::ids::{BlockId, IdMap, block_node_paths};
 use wordcraft_collab_adapter::relay::MockRelay;
-use wordcraft_collab_adapter::seam::{RefusalCode, Role, Session};
+use wordcraft_collab_adapter::seam::{CommitRefusalCode, RefusalCode, Role, Session};
 use wordcraft_collab_adapter::session::{CommentDraft, DocSession};
 use wordcraft_doc::props::CharProps;
 use wordcraft_doc::{Block, Cell, Document, ListKind, Paragraph, Path, Run, StoryRef, Table};
@@ -30,6 +30,11 @@ fn body_text(doc: &Document) -> Vec<String> {
 
 fn attach(relay: &MockRelay, peer: &str, role: Role, base: &Document) -> DocSession {
     let client = relay.connect(peer);
+    DocSession::attach(peer, role, base.clone(), Box::new(client)).expect("the peer joins")
+}
+
+fn attach_in(relay: &MockRelay, peer: &str, session: &str, role: Role, base: &Document) -> DocSession {
+    let client = relay.connect_in(peer, session);
     DocSession::attach(peer, role, base.clone(), Box::new(client)).expect("the peer joins")
 }
 
@@ -664,4 +669,105 @@ fn a_comment_reply_and_thread_removal_cross_the_relay() {
     assert!(bob.doc.comments.is_empty(), "the root and the reply are gone");
     assert!(alice.doc.comments.is_empty());
     assert!(bob.doc.para(StoryRef::Body, &Path::top(0)).expect("the body").objects.is_empty(), "the root's markers are gone");
+}
+
+#[test]
+fn a_commit_publishes_the_rooms_file_and_answers_with_the_cabinets_version_and_etag() {
+    let base = document(&["one"]);
+    let ids = IdMap::bind(&base, 0);
+    let one = ids.id_at(0).expect("the paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Owner, &base);
+    alice.submit(Edit::InsertText { block: one, at: 0, text: "The room's ".into() }).expect("alice types");
+
+    let lease = alice.lease().expect("a writer holds the lease");
+    assert!(lease.held, "the leader is the session that writes");
+    let first = alice.commit().expect("the cabinet takes the first commit");
+    assert_eq!(first.version, 2, "the cabinet's own file version, not the room's");
+    assert_eq!(first.etag, "2", "the next commit is checked against this etag");
+    assert_eq!(alice.cabinet_etag(), Some("2"), "the replica keeps the etag for the next commit");
+    assert_eq!(relay.head(), 1, "a commit does not sequence an edit");
+
+    let committed = wordcraft_docx::read(&relay.cabinet().bytes()).expect("the committed file is a .docx");
+    assert!(committed.plain_text(StoryRef::Body).starts_with("The room's "), "the cabinet stores the room's bytes, not a digest");
+
+    alice.submit(Edit::InsertText { block: one, at: 11, text: "file. ".into() }).expect("alice types again");
+    let second = alice.commit().expect("the next commit sends the etag it was given");
+    assert_eq!(second.version, 3);
+    assert_ne!(second.etag, first.etag);
+    let committed = wordcraft_docx::read(&relay.cabinet().bytes()).expect("the second file is a .docx");
+    assert!(committed.plain_text(StoryRef::Body).contains("The room's file. "));
+}
+
+#[test]
+fn a_stale_etag_is_refused_and_offers_the_rooms_bytes_as_a_copy() {
+    let base = document(&["one"]);
+    let ids = IdMap::bind(&base, 0);
+    let one = ids.id_at(0).expect("the paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Owner, &base);
+    alice.submit(Edit::InsertText { block: one, at: 0, text: "first ".into() }).expect("alice types");
+    let published = alice.commit().expect("the first commit lands");
+    assert_eq!(published.version, 2);
+
+    // The cabinet's file moved outside the session: its etag is no longer the one the room holds.
+    let outside = relay.cabinet().edited_outside().expect("the cabinet is writable");
+    let stored = relay.cabinet().bytes();
+
+    alice.submit(Edit::InsertText { block: one, at: 6, text: "second ".into() }).expect("alice types on");
+    let refused = alice.commit().expect_err("the cabinet did not take the stale etag");
+    assert_eq!(refused.code, CommitRefusalCode::Conflict);
+    assert!(refused.detail.contains(&outside.etag), "the refusal names the version the cabinet holds: {}", refused.detail);
+    let copy = refused.copy.expect("a 409 offers the room's file as a copy");
+    let copy = wordcraft_docx::read(&copy).expect("the copy is a .docx");
+    assert_eq!(copy.plain_text(StoryRef::Body), "first second one", "the copy is the room as it stands, not the cabinet's file");
+    assert_eq!(relay.cabinet().etag(), outside.etag, "the cabinet was not overwritten");
+    assert_eq!(relay.cabinet().bytes(), stored, "the cabinet still holds its own version");
+    assert_eq!(alice.cabinet_etag(), Some("2"), "a refused commit leaves the etag the room has");
+}
+
+#[test]
+fn only_the_owner_commits_and_the_backend_refuses_a_viewer_too() {
+    let base = document(&["one"]);
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Owner, &base);
+    let mut viewer = attach(&relay, "viewer", Role::Viewer, &base);
+
+    let refused = viewer.commit().expect_err("a viewer does not commit");
+    assert_eq!(refused.code, CommitRefusalCode::ReadOnly);
+    assert!(refused.copy.is_none());
+
+    // Even a viewer that bypasses the adapter is refused by the room, and nothing is built.
+    let mut direct = relay.connect("direct-viewer");
+    direct.join(Role::Viewer, None).expect("the viewer joins");
+    let refused = direct.commit(None).expect_err("the backend refuses the viewer");
+    assert_eq!(refused.code, CommitRefusalCode::ReadOnly);
+    assert_eq!(relay.cabinet().version(), 1, "no cabinet version was created");
+    assert!(relay.cabinet().bytes().is_empty(), "the room did not build a file");
+
+    alice.commit().expect("the owner commits");
+    assert_eq!(relay.cabinet().version(), 2);
+}
+
+#[test]
+fn a_session_that_lost_the_lease_cannot_write_or_commit() {
+    let base = document(&["one"]);
+    let ids = IdMap::bind(&base, 0);
+    let one = ids.id_at(0).expect("the paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach_in(&relay, "alice", "cabinet-a", Role::Owner, &base);
+    alice.submit(Edit::InsertText { block: one, at: 0, text: "A".into() }).expect("alice types");
+
+    // An owner of another cabinet session takes the document; the lease moves with it.
+    let mut bob = attach_in(&relay, "bob", "cabinet-b", Role::Owner, &base);
+    assert_eq!(bob.lease().expect("bob holds the lease").session, "cabinet-b");
+
+    let refused = alice.commit().expect_err("the session that lost the lease does not commit");
+    assert_eq!(refused.code, CommitRefusalCode::Lease);
+    let refused = alice.submit(Edit::InsertText { block: one, at: 1, text: "B".into() }).expect_err("the session that lost the lease does not write");
+    assert_eq!(refused.code, RefusalCode::Lease, "the seam names the lease, not a generic refusal");
+
+    let committed = bob.commit().expect("the session that holds the lease commits");
+    assert_eq!(committed.version, 2);
+    assert_eq!(relay.head(), 1, "the refused writer sequenced nothing");
 }

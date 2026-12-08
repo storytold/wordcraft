@@ -24,7 +24,7 @@ use wordcraft_doc::{Block, Comment, Document, ListKind, Paragraph, Path, Revisio
 
 use crate::edit::{CommentAnchor, Edit, apply, column_cells_created};
 use crate::ids::{BlockId, IdMap, block_node_paths, row_paths};
-use crate::seam::{Delivery, Peer, Recovered, Refusal, RefusalCode, Role, Session};
+use crate::seam::{CommitRefusal, CommitRefusalCode, Committed, Delivery, Lease, Peer, Recovered, Refusal, RefusalCode, Role, Session};
 
 /// Who wrote a comment: the fields RFC-0020 carries with it in a deployment (the session's own
 /// identity and clock). Grouped so [`DocSession::add_comment`] keeps a readable signature.
@@ -47,6 +47,9 @@ pub struct DocSession {
     peer: String,
     role: Role,
     version: u64,
+    /// The etag the last accepted commit returned: the next commit sends it as the expected
+    /// version. A session that has not committed, or has just resynced, has none.
+    cabinet_etag: Option<String>,
     transport: Box<dyn Session>,
 }
 
@@ -60,7 +63,7 @@ impl DocSession {
         let join = transport.join(role, None)?;
         let ids = IdMap::bind(&doc, join.replica);
         let base = doc.clone();
-        let mut session = DocSession { doc, ids, base, peer: peer.to_owned(), role, version: 0, transport };
+        let mut session = DocSession { doc, ids, base, peer: peer.to_owned(), role, version: 0, cabinet_etag: None, transport };
         session.apply(&join.replay)?;
         session.ensure_current(join.version)?;
         Ok(session)
@@ -456,6 +459,34 @@ impl DocSession {
     /// Text an acknowledged structural edit orphaned, handed back to this peer.
     pub fn recovered(&mut self) -> Vec<Recovered> {
         self.transport.recovered()
+    }
+
+    /// Commit the room's document to the cabinet.
+    ///
+    /// The room builds the file; this replica sends the etag the previous accepted commit returned
+    /// and shows the cabinet's answer. Only the owner commits: an editor writes but the file is
+    /// not theirs to publish (TASK.md §6). A [`CommitRefusalCode::Conflict`] means the file moved
+    /// outside the session; its [`CommitRefusal::copy`] is the room's `.docx`, saved as a copy
+    /// without touching the cabinet's version.
+    pub fn commit(&mut self) -> Result<Committed, CommitRefusal> {
+        if !self.role.may_commit() {
+            let detail = if self.role.may_edit() { "an editor writes but does not commit" } else { "a viewer does not commit" };
+            return Err(CommitRefusal::new(CommitRefusalCode::ReadOnly, detail));
+        }
+        let committed = self.transport.commit(self.cabinet_etag.as_deref())?;
+        self.cabinet_etag = Some(committed.etag.clone());
+        Ok(committed)
+    }
+
+    /// The etag the next commit is checked against, once a commit has been accepted here.
+    pub fn cabinet_etag(&self) -> Option<&str> {
+        self.cabinet_etag.as_deref()
+    }
+
+    /// The document's lease: which cabinet session may write and commit, and whether it is this
+    /// peer's. The panel uses it to say why writing is paused instead of guessing.
+    pub fn lease(&self) -> Option<Lease> {
+        self.transport.lease()
     }
 
     fn apply(&mut self, deliveries: &[Delivery]) -> Result<(), Refusal> {

@@ -9,10 +9,10 @@ repository.workspace = true
 
 [dependencies]
 wordcraft-doc = { workspace = true }
+wordcraft-docx = { workspace = true }
 
 [dev-dependencies]
 craft-zip = { workspace = true }
-wordcraft-docx = { workspace = true }
 wordcraft-engine = { workspace = true }
 
 [lints]

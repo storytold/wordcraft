@@ -46,6 +46,11 @@
 //! a part the model does not read; two clients format one paragraph and a stale run list is
 //! refused; two clients type in different table cells, a row insert lands on both, and a removed
 //! row comes back with its content through its inverse.
+//!
+//! The cabinet's side is behind the same seam: [`Session::commit`] publishes the room's `.docx`
+//! and answers `{version, etag}`, a stale etag is refused with the room's bytes as a copy, and
+//! [`Session::lease`] names the cabinet session that may write and commit. [`relay::MockCabinet`]
+//! is the file store the cases commit to.
 
 pub mod edit;
 pub mod ids;
@@ -55,6 +60,6 @@ pub mod session;
 
 pub use edit::{CommentAnchor, CommentEntry, Edit, EditError, Effect, FormatPatch, Scope, TextFragment, apply};
 pub use ids::{BlockId, IdMap};
-pub use relay::{MockClient, MockRelay};
-pub use seam::{Accepted, Delivery, Join, Peer, Recovered, Refusal, RefusalCode, Role, Session};
+pub use relay::{MockCabinet, MockClient, MockRelay};
+pub use seam::{Accepted, CommitRefusal, CommitRefusalCode, Committed, Delivery, Join, Lease, Peer, Recovered, Refusal, RefusalCode, Role, Session};
 pub use session::DocSession;
