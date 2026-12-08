@@ -15,6 +15,21 @@
 //! `http://schemas.microsoft.com/office/drawing/2016/5/11/chartex` is NOT supported in
 //! `mc:Choice/@Requires` (census row #20), yet KEEPS its content under `mc:Ignorable`
 //! (critic-probe P2/P2c).
+//!
+//! ## Lookahead design
+//!
+//! Before selecting an `mc:Fallback`, the projector verifies that no `Choice`, second
+//! `Fallback`, or unresolved `Choice`/`Fallback` sibling follows before the enclosing
+//! `mc:AlternateContent` closes. Rather than re-reading descendants for each nested
+//! `mc:Fallback` (which would do quadratic event work and double-charge `max_events`),
+//! lookahead pulls raw zero-copy events from the single underlying [`XmlReader`] into an
+//! internal FIFO buffer, counting each raw XML event once against `max_events`. One
+//! forward scan through an outer `mc:Fallback` to `</mc:AlternateContent>` tracks nested
+//! `mc:AlternateContent` frames and precomputes the finality verdict for every inner
+//! `mc:Fallback` in the same pass, so replaying buffered events decides nested Fallbacks
+//! in O(1) with strictly linear total event work.
+
+use std::collections::VecDeque;
 
 use quick_xml::{
     XmlVersion,
@@ -24,7 +39,7 @@ use quick_xml::{
 
 use crate::{
     Limits, NS_MC,
-    xml::{XmlReader, resolve_element},
+    xml::{XmlReader, push_namespace_bindings, resolve_element},
 };
 
 /// Maximum active `mc:Ignorable` strip URIs or `mc:ProcessContent` rules tracked at once.
@@ -350,6 +365,7 @@ enum ChoiceEval {
     Unresolved,
 }
 
+#[derive(Clone, Copy)]
 enum FallbackCheck {
     /// `mc:Fallback` is the final branch before `</mc:AlternateContent>` closes cleanly.
     Final,
@@ -358,6 +374,26 @@ enum FallbackCheck {
     Ambiguous,
     /// Event or depth budget exhausted during sibling lookahead.
     Budget(BudgetLimit),
+}
+
+#[derive(Clone, Copy)]
+enum PendingFallback {
+    /// The `mc:Fallback` that initiated the current forward lookahead scan.
+    Root,
+    /// An inner `mc:Fallback` buffered at this index in `MceProjector::buffered`.
+    Buffered(usize),
+}
+
+enum ScanFrame {
+    /// An open `mc:AlternateContent` during a forward lookahead scan.
+    Alt(Option<PendingFallback>),
+    /// Any other open element during a forward lookahead scan.
+    Other,
+}
+
+struct BufferedEvent<'a> {
+    event: Event<'a>,
+    fallback_check: Option<FallbackCheck>,
 }
 
 enum ElementOutcome {
@@ -384,7 +420,7 @@ pub(crate) struct MceProjector<'a> {
     max_events: usize,
     max_depth: usize,
     raw_events: usize,
-    lookahead_events: usize,
+    buffered: VecDeque<BufferedEvent<'a>>,
     skip_depth: usize,
     frames: Vec<Frame>,
     alt_stack: Vec<AltState>,
@@ -425,7 +461,7 @@ impl<'a> MceProjector<'a> {
             max_events,
             max_depth,
             raw_events: 0,
-            lookahead_events: 0,
+            buffered: VecDeque::new(),
             skip_depth: 0,
             frames: Vec::new(),
             alt_stack: Vec::new(),
@@ -541,21 +577,19 @@ impl<'a> MceProjector<'a> {
         }
 
         loop {
-            if self.raw_events >= self.max_events {
-                self.budget_limit = Some(BudgetLimit::Events);
+            let Some(buffered) = self.read_next_raw_event()? else {
                 return Ok(ProjectedEvent::BudgetExceeded(BudgetLimit::Events));
-            }
-            self.raw_events += 1;
-            let event = self.reader.read_event()?;
-            match event {
+            };
+            let fallback_check = buffered.fallback_check;
+            match buffered.event {
                 Event::Eof => return Ok(ProjectedEvent::Event(Event::Eof)),
                 Event::Start(e) => {
-                    if let Some(step) = self.handle_open(e, false)? {
+                    if let Some(step) = self.handle_open(e, false, fallback_check)? {
                         return Ok(step);
                     }
                 }
                 Event::Empty(e) => {
-                    if let Some(step) = self.handle_open(e, true)? {
+                    if let Some(step) = self.handle_open(e, true, fallback_check)? {
                         return Ok(step);
                     }
                 }
@@ -587,6 +621,29 @@ impl<'a> MceProjector<'a> {
                 }
             }
         }
+    }
+
+    fn read_next_raw_event(&mut self) -> quick_xml::Result<Option<BufferedEvent<'a>>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buffered*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        if let Some(buffered) = self.buffered.pop_front() {
+            self.reader.apply_event(&buffered.event)?;
+            return Ok(Some(buffered));
+        }
+        if self.raw_events >= self.max_events {
+            self.budget_limit = Some(BudgetLimit::Events);
+            return Ok(None);
+        }
+        self.raw_events += 1;
+        let event = self.reader.read_event()?;
+        Ok(Some(BufferedEvent { event, fallback_check: None }))
     }
 
     fn snapshot(&self) -> ScopeSnapshot {
@@ -623,7 +680,12 @@ impl<'a> MceProjector<'a> {
         self.unresolved_process_content_depth = snapshot.unresolved_process_content_depth;
     }
 
-    fn handle_open(&mut self, element: BytesStart<'a>, is_empty: bool) -> quick_xml::Result<Option<ProjectedEvent<'a>>> {
+    fn handle_open(
+        &mut self,
+        element: BytesStart<'a>,
+        is_empty: bool,
+        fallback_check: Option<FallbackCheck>,
+    ) -> quick_xml::Result<Option<ProjectedEvent<'a>>> {
         observation_contract! {
             rules: "-";
             collections: "field.frames*7";
@@ -658,7 +720,7 @@ impl<'a> MceProjector<'a> {
             return Ok(Some(ProjectedEvent::BudgetExceeded(limit)));
         }
 
-        match self.classify_open(&element, is_empty)? {
+        match self.classify_open(&element, is_empty, fallback_check)? {
             ElementOutcome::Emit => {
                 if is_empty {
                     self.pending_empty_restore = Some(scope);
@@ -703,7 +765,12 @@ impl<'a> MceProjector<'a> {
         }
     }
 
-    fn classify_open(&mut self, element: &BytesStart<'_>, is_empty: bool) -> quick_xml::Result<ElementOutcome> {
+    fn classify_open(
+        &mut self,
+        element: &BytesStart<'_>,
+        is_empty: bool,
+        fallback_check: Option<FallbackCheck>,
+    ) -> quick_xml::Result<ElementOutcome> {
         observation_contract! {
             rules: "-";
             collections: "field.alt_stack*1,field.frames*1";
@@ -720,7 +787,7 @@ impl<'a> MceProjector<'a> {
         let is_unknown = matches!(&ns_res, ResolveResult::Unknown(_));
 
         if parent_is_alt {
-            return self.classify_alt_child(element, is_empty, is_mc, is_unknown, local);
+            return self.classify_alt_child(element, is_empty, fallback_check, is_mc, is_unknown, local);
         }
 
         if is_mc && local == b"AlternateContent" {
@@ -740,6 +807,7 @@ impl<'a> MceProjector<'a> {
         &mut self,
         element: &BytesStart<'_>,
         is_empty: bool,
+        fallback_check: Option<FallbackCheck>,
         is_mc: bool,
         is_unknown: bool,
         local: &[u8],
@@ -777,7 +845,11 @@ impl<'a> MceProjector<'a> {
         }
 
         if is_mc && local == b"Fallback" {
-            return Ok(match self.peek_fallback_is_final(is_empty)? {
+            let check = match fallback_check {
+                Some(precomputed) => precomputed,
+                None => self.scan_fallback_is_final(is_empty)?,
+            };
+            return Ok(match check {
                 FallbackCheck::Final => {
                     if let Some(top) = self.alt_stack.last_mut() {
                         *top = if is_empty { AltState::SelectedDone } else { AltState::InSelectedBranch };
@@ -804,50 +876,166 @@ impl<'a> MceProjector<'a> {
         Ok(ElementOutcome::Skip)
     }
 
-    /// Look ahead from an `mc:Fallback` open tag to verify that no `Choice`, second
+    /// Scan ahead from an `mc:Fallback` open tag to verify that no `Choice`, second
     /// `Fallback`, or unresolved `Choice`/`Fallback` sibling follows before the enclosing
-    /// `mc:AlternateContent` closes. Bounded by `self.max_events` total lookahead events
-    /// across the projector's lifetime and `self.max_depth`.
-    fn peek_fallback_is_final(&mut self, is_empty: bool) -> quick_xml::Result<FallbackCheck> {
+    /// `mc:AlternateContent` closes.
+    ///
+    /// Raw XML events are buffered once into `self.buffered` and counted once against
+    /// `self.max_events`; nested `mc:Fallback` elements inside the scanned subtree have
+    /// their finality precomputed during the same pass so replay never rescans descendants.
+    fn scan_fallback_is_final(&mut self, is_empty: bool) -> quick_xml::Result<FallbackCheck> {
         observation_contract! {
             rules: "-";
-            collections: "field.frames*1";
-            scope: "bounded sibling lookahead from mc:Fallback to closing mc:AlternateContent";
+            collections: "field.buffered*7,field.frames*1,type.Vec*1";
+            scope: "single-pass bounded sibling lookahead from mc:Fallback to closing mc:AlternateContent";
             loss: "malformed XML or event or depth budget during lookahead";
             fallback: "return read error, BudgetExceeded, or treat branch order as Ambiguous (Unresolved)";
             package_loss: "independent";
         }
 
-        let mut peek = self.reader.clone();
-        let mut rel_depth = usize::from(!is_empty);
+        let mut scan_resolver = self.reader.resolver().clone();
+        let mut scan_pending_pop = is_empty;
+        let mut scan_stack = Vec::with_capacity(2);
+        scan_stack.push(ScanFrame::Alt(Some(PendingFallback::Root)));
+        if !is_empty {
+            scan_stack.push(ScanFrame::Other);
+        }
+
         loop {
-            if self.lookahead_events >= self.max_events {
+            if self.raw_events >= self.max_events {
                 return Ok(FallbackCheck::Budget(BudgetLimit::Events));
             }
-            self.lookahead_events += 1;
-            match peek.read_event()? {
-                Event::Eof => return Ok(FallbackCheck::Ambiguous),
+            self.raw_events += 1;
+            let event = self.reader.read_raw_event()?;
+            if scan_pending_pop {
+                scan_resolver.pop();
+                scan_pending_pop = false;
+            }
+            match event {
+                Event::Eof => {
+                    self.buffered.push_back(BufferedEvent { event: Event::Eof, fallback_check: None });
+                    return Ok(FallbackCheck::Ambiguous);
+                }
                 Event::Start(e) => {
-                    if self.frames.len().saturating_add(rel_depth) >= self.max_depth {
+                    if self.frames.len().saturating_add(scan_stack.len().saturating_sub(1)) >= self.max_depth {
                         return Ok(FallbackCheck::Budget(BudgetLimit::Depth));
                     }
-                    if rel_depth == 0 && is_alt_branch_candidate(peek.resolver(), e.name()) {
-                        return Ok(FallbackCheck::Ambiguous);
+                    push_namespace_bindings(&mut scan_resolver, &e)?;
+                    let buf_idx = self.buffered.len();
+                    let early = self.scan_step_open(&mut scan_stack, &scan_resolver, &e, false, buf_idx);
+                    self.buffered.push_back(BufferedEvent { event: Event::Start(e), fallback_check: None });
+                    if let Some(verdict) = early {
+                        return Ok(verdict);
                     }
-                    rel_depth += 1;
                 }
                 Event::Empty(e) => {
-                    if rel_depth == 0 && is_alt_branch_candidate(peek.resolver(), e.name()) {
-                        return Ok(FallbackCheck::Ambiguous);
+                    push_namespace_bindings(&mut scan_resolver, &e)?;
+                    scan_pending_pop = true;
+                    let buf_idx = self.buffered.len();
+                    let early = self.scan_step_open(&mut scan_stack, &scan_resolver, &e, true, buf_idx);
+                    self.buffered.push_back(BufferedEvent { event: Event::Empty(e), fallback_check: None });
+                    if let Some(verdict) = early {
+                        return Ok(verdict);
                     }
                 }
-                Event::End(_) => {
-                    if rel_depth == 0 {
-                        return Ok(FallbackCheck::Final);
+                Event::End(e) => {
+                    scan_pending_pop = true;
+                    self.buffered.push_back(BufferedEvent { event: Event::End(e), fallback_check: None });
+                    if let Some(verdict) = self.scan_step_end(&mut scan_stack) {
+                        return Ok(verdict);
                     }
-                    rel_depth -= 1;
                 }
-                _ => {}
+                other => {
+                    self.buffered.push_back(BufferedEvent { event: other, fallback_check: None });
+                }
+            }
+        }
+    }
+
+    fn scan_step_open(
+        &mut self,
+        scan_stack: &mut Vec<ScanFrame>,
+        resolver: &NamespaceResolver,
+        element: &BytesStart<'_>,
+        is_empty: bool,
+        buf_idx: usize,
+    ) -> Option<FallbackCheck> {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "single-pass bounded sibling lookahead from mc:Fallback to closing mc:AlternateContent";
+            loss: "malformed XML or event or depth budget during lookahead";
+            fallback: "return read error, BudgetExceeded, or treat branch order as Ambiguous (Unresolved)";
+            package_loss: "independent";
+        }
+
+        let (ns_res, local_name) = resolve_element(resolver, element.name());
+        let local = local_name.as_ref();
+        let is_mc = matches!(&ns_res, ResolveResult::Bound(Namespace(uri)) if *uri == NS_MC.as_bytes());
+        let is_unknown = matches!(&ns_res, ResolveResult::Unknown(_));
+
+        if let Some(ScanFrame::Alt(pending_fallback)) = scan_stack.last_mut() {
+            let early = if is_mc && local == b"Fallback" {
+                let prev = pending_fallback.replace(PendingFallback::Buffered(buf_idx));
+                prev.and_then(|p| self.mark_pending_fallback(p, FallbackCheck::Ambiguous))
+            } else if (is_mc && local == b"Choice") || (is_unknown && (local == b"Choice" || local == b"Fallback")) {
+                pending_fallback.take().and_then(|p| self.mark_pending_fallback(p, FallbackCheck::Ambiguous))
+            } else {
+                None
+            };
+            if !is_empty {
+                scan_stack.push(ScanFrame::Other);
+            }
+            return early;
+        }
+
+        if !is_empty {
+            if is_mc && local == b"AlternateContent" {
+                scan_stack.push(ScanFrame::Alt(None));
+            } else {
+                scan_stack.push(ScanFrame::Other);
+            }
+        }
+        None
+    }
+
+    fn scan_step_end(&mut self, scan_stack: &mut Vec<ScanFrame>) -> Option<FallbackCheck> {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "single-pass bounded sibling lookahead from mc:Fallback to closing mc:AlternateContent";
+            loss: "malformed XML or event or depth budget during lookahead";
+            fallback: "return read error, BudgetExceeded, or treat branch order as Ambiguous (Unresolved)";
+            package_loss: "independent";
+        }
+
+        let Some(frame) = scan_stack.pop() else {
+            return Some(FallbackCheck::Final);
+        };
+        let verdict = match frame {
+            ScanFrame::Alt(Some(pending)) => self.mark_pending_fallback(pending, FallbackCheck::Final),
+            ScanFrame::Alt(None) | ScanFrame::Other => None,
+        };
+        verdict.or_else(|| scan_stack.is_empty().then_some(FallbackCheck::Final))
+    }
+
+    fn mark_pending_fallback(&mut self, pending: PendingFallback, verdict: FallbackCheck) -> Option<FallbackCheck> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.buffered*1";
+            scope: "single-pass bounded sibling lookahead from mc:Fallback to closing mc:AlternateContent";
+            loss: "malformed XML or event or depth budget during lookahead";
+            fallback: "return read error, BudgetExceeded, or treat branch order as Ambiguous (Unresolved)";
+            package_loss: "independent";
+        }
+
+        match pending {
+            PendingFallback::Root => Some(verdict),
+            PendingFallback::Buffered(idx) => {
+                if let Some(entry) = self.buffered.get_mut(idx) {
+                    entry.fallback_check = Some(verdict);
+                }
+                None
             }
         }
     }
@@ -1001,17 +1189,6 @@ impl<'a> MceProjector<'a> {
         }
         Ok(())
     }
-}
-
-/// Whether `name` inside `mc:AlternateContent` is a resolved `mc:Choice`/`mc:Fallback`
-/// or an unresolved-namespace `Choice`/`Fallback` branch candidate.
-fn is_alt_branch_candidate(res: &NamespaceResolver, name: QName<'_>) -> bool {
-    let (ns_res, local_name) = resolve_element(res, name);
-    let local = local_name.as_ref();
-    if local != b"Choice" && local != b"Fallback" {
-        return false;
-    }
-    matches!(ns_res, ResolveResult::Bound(Namespace(uri)) if uri == NS_MC.as_bytes()) || matches!(ns_res, ResolveResult::Unknown(_))
 }
 
 /// Split an XML attribute value on XML 1.0 whitespace (`S` = SP, HTAB, CR, LF).
