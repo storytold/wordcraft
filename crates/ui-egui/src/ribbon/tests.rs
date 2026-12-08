@@ -1179,6 +1179,49 @@ fn collapsed_ribbon_temporarily_reveals_tabs_without_moving_the_page() {
     assert!(!h.state().ribbon_preview, "committing the command dismisses the preview");
 }
 
+/// Opening More Colors from a temporary ribbon must leave keyboard focus in the dialog.
+#[test]
+fn preview_colors_dialog_does_not_refocus_canvas() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    app.ui.ribbon_collapsed = true;
+    app.ribbon_preview = true;
+    app.canvas.want_focus = false;
+    app.run("ui.dialog", json!({"name": "colors"})).unwrap();
+    assert!(app.colors.is_some());
+    assert!(!app.canvas.want_focus, "opening Colors must not focus the canvas");
+}
+
+/// Selecting text in a temporary ribbon field does not dismiss the preview.
+#[test]
+fn preview_text_selection_drag_keeps_ribbon_open() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    app.ui.ribbon_collapsed = true;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_by_label("Home").click();
+    h.run_steps(4);
+    let size_box =
+        h.get_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).unwrap().rect();
+    let start = pos2(size_box.left() + 4.0, size_box.center().y);
+    let end = pos2(size_box.right() - 4.0, size_box.center().y);
+    h.event(egui::Event::PointerMoved(start));
+    h.run_steps(1);
+    h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.run_steps(1);
+    h.event(egui::Event::PointerMoved(end));
+    h.run_steps(1);
+    h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(3);
+    assert!(h.state().ribbon_preview, "a text-selection drag dispatches no command and keeps the ribbon open");
+}
+
 /// A numeric field keeps its preview through intermediate drag commands and closes on release.
 #[test]
 fn preview_field_drag_applies_multiple_steps_before_closing() {

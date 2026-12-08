@@ -615,6 +615,8 @@ pub struct WordApp {
     pub ui: UiState,
     /// A collapsed ribbon temporarily opened by selecting a tab; never persisted.
     ribbon_preview: bool,
+    /// The temporary ribbon has dispatched a command during the current pointer drag.
+    ribbon_preview_drag_command: bool,
     pub services: Services,
     pub printing: printing::State,
     print_feedback_seen: Option<printing::Feedback>,

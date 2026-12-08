@@ -159,7 +159,7 @@ pub(super) fn layout(app: &mut WordApp, ui: &mut Ui) {
                             .max_decimals(2)
                             .update_while_editing(false),
                     );
-                    let cancelled = esc_cancelled(ui, &field, egui::Id::new(("layout_para_field", "left")));
+                    let cancelled = esc_cancelled(ui, &field, egui::Id::unique(("layout_para_field", "left")));
                     if field.changed() && l != rp.indent_left / k && !cancelled {
                         let _ = app.run("para.indents", json!({"left": l * k}));
                     }
@@ -170,7 +170,7 @@ pub(super) fn layout(app: &mut WordApp, ui: &mut Ui) {
                         FIELD,
                         egui::DragValue::new(&mut b).speed(1.0).range(0.0..=1584.0).suffix(format!(" {}", tl!("pt"))).update_while_editing(false),
                     );
-                    let cancelled = esc_cancelled(ui, &field, egui::Id::new(("layout_para_field", "before")));
+                    let cancelled = esc_cancelled(ui, &field, egui::Id::unique(("layout_para_field", "before")));
                     if field.changed() && b != rp.space_before && !cancelled {
                         let _ = app.run("para.spacing", json!({"before": b}));
                     }
@@ -190,7 +190,7 @@ pub(super) fn layout(app: &mut WordApp, ui: &mut Ui) {
                             .max_decimals(2)
                             .update_while_editing(false),
                     );
-                    let cancelled = esc_cancelled(ui, &field, egui::Id::new(("layout_para_field", "right")));
+                    let cancelled = esc_cancelled(ui, &field, egui::Id::unique(("layout_para_field", "right")));
                     if field.changed() && right != rp.indent_right / k && !cancelled {
                         let _ = app.run("para.indents", json!({"right": right * k}));
                     }
@@ -201,7 +201,7 @@ pub(super) fn layout(app: &mut WordApp, ui: &mut Ui) {
                         FIELD,
                         egui::DragValue::new(&mut a).speed(1.0).range(0.0..=1584.0).suffix(format!(" {}", tl!("pt"))).update_while_editing(false),
                     );
-                    let cancelled = esc_cancelled(ui, &field, egui::Id::new(("layout_para_field", "after")));
+                    let cancelled = esc_cancelled(ui, &field, egui::Id::unique(("layout_para_field", "after")));
                     if field.changed() && a != rp.space_after && !cancelled {
                         let _ = app.run("para.spacing", json!({"after": a}));
                     }

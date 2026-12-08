@@ -503,7 +503,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     };
     let panel = egui::Panel::top("ribbon").exact_size(CONTENT_H + LABEL_H + 10.0).frame(frame);
     if preview {
-        let preview_layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("ribbon_preview"));
+        let preview_layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("ribbon_preview"));
         let field_was_focused = ui.data(|d| d.get_temp::<bool>(preview_layer.id)).unwrap_or(false);
         let outside = ui.input(|i| i.pointer.any_pressed())
             && ui.input(|i| i.pointer.press_origin()).is_some_and(|p| {
@@ -515,7 +515,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
         {
             ui.ctx().memory_mut(|m| m.surrender_focus(id));
         }
-        egui::Area::new(egui::Id::new("ribbon_preview")).order(egui::Order::Foreground).fixed_pos(tabs.response.rect.left_bottom()).show(
+        egui::Area::new(egui::Id::unique("ribbon_preview")).order(egui::Order::Foreground).fixed_pos(tabs.response.rect.left_bottom()).show(
             ui.ctx(),
             |ui| {
                 ui.set_width(tabs.response.rect.width());
@@ -525,22 +525,24 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
         );
         let field_focused = ui.ctx().memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)).is_some_and(|r| r.layer_id == preview_layer);
         ui.data_mut(|d| d.insert_temp(preview_layer.id, app.ribbon_preview && field_focused));
-        let drag_stopped = ui
-            .ctx()
-            .drag_stopped_id()
-            .and_then(|id| ui.ctx().read_response(id))
-            .is_some_and(|r| r.layer_id == preview_layer && r.sense.senses_click());
+        let drag_stopped_id = ui.ctx().drag_stopped_id();
+        let drag_stopped =
+            app.ribbon_preview_drag_command && drag_stopped_id.and_then(|id| ui.ctx().read_response(id)).is_some_and(|r| r.layer_id == preview_layer);
+        if drag_stopped_id.is_some() {
+            app.ribbon_preview_drag_command = false;
+        }
         let child_open = child_open || field_was_focused || field_focused || !app.escape_free || egui::Popup::is_any_open(ui.ctx());
         app.escape_free = false;
         let escape = !child_open && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if outside || escape || drag_stopped {
             app.ribbon_preview = false;
+            app.ribbon_preview_drag_command = false;
             if escape || drag_stopped {
                 app.canvas.want_focus = true;
             }
         }
     } else {
-        ui.data_mut(|d| d.remove::<bool>(egui::Id::new("ribbon_preview")));
+        ui.data_mut(|d| d.remove::<bool>(egui::Id::unique("ribbon_preview")));
         panel.show(ui, content);
     }
 }
@@ -554,7 +556,7 @@ fn ribbon_toggle(app: &mut WordApp, ui: &mut Ui, rect: Rect) {
     } else {
         (tl!("Collapse ribbon"), "chevronUp")
     };
-    let response = ui.interact(rect, egui::Id::new("ribbon_toggle"), Sense::click());
+    let response = ui.interact(rect, egui::Id::unique("ribbon_toggle"), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     let style = crate::widgets::drawn_state(ui, &response, false);
     ui.painter().rect_filled(rect, 4.0, style.fill);

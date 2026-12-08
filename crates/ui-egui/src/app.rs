@@ -100,6 +100,7 @@ impl WordApp {
                 ..UiState::default()
             },
             ribbon_preview: false,
+            ribbon_preview_drag_command: false,
             services,
             printing: Default::default(),
             print_feedback_seen: None,

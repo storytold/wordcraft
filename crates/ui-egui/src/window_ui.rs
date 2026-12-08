@@ -162,6 +162,7 @@ impl WordApp {
             // App-wide.
             session: _,
             ribbon_preview: _,
+            ribbon_preview_drag_command: _,
             services: _,
             printing: _,
             print_feedback_seen: _,

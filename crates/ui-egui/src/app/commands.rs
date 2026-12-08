@@ -31,11 +31,15 @@ impl WordApp {
         // Numeric fields dispatch intermediate values while the pointer is still dragging.
         let dragging = self.ctx.as_ref().is_some_and(|ctx| ctx.dragged_id().is_some());
         let dismiss_preview = self.ribbon_preview && !dragging && !matches!(id, "ui.tab" | "ui.collapseRibbon");
+        if self.ribbon_preview && dragging {
+            self.ribbon_preview_drag_command = true;
+        }
         if dismiss_preview {
             self.ribbon_preview = false;
+            self.ribbon_preview_drag_command = false;
         }
         let result = self.run_user_command(id, params);
-        if dismiss_preview && self.dialog.is_none() && !self.file_dialog_open() && !self.nav_search_focus {
+        if dismiss_preview && self.dialog.is_none() && self.colors.is_none() && !self.file_dialog_open() && !self.nav_search_focus {
             self.canvas.want_focus = true;
         }
         result
@@ -529,6 +533,7 @@ impl WordApp {
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 self.ribbon_preview = self.ui.ribbon_collapsed && tab != "File";
+                self.ribbon_preview_drag_command = false;
                 if tab == "File" {
                     self.ui.backstage = true;
                 } else {
@@ -592,6 +597,7 @@ impl WordApp {
             "ui.collapseRibbon" => {
                 self.ui.ribbon_collapsed = !self.ui.ribbon_collapsed;
                 self.ribbon_preview = false;
+                self.ribbon_preview_drag_command = false;
                 json!({"collapsed": self.ui.ribbon_collapsed})
             }
             "ui.focusRibbon" => {
