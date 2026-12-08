@@ -147,6 +147,14 @@ impl WordApp {
         {
             return;
         }
+        // Revealing changes the lead thread, which clears the reply draft: post what was typed in the
+        // selected balloon first, and keep the draft (with its reason on the status line) if refused.
+        if let Some(selected) = self.canvas.selected_balloon()
+            && selected != id
+            && panes::commit_reply(self, selected).is_err()
+        {
+            return;
+        }
         self.canvas.comments.reveal(craft::review::ThreadId(u64::from(id)));
         panes::set_comment_draft(self, id, String::new());
     }

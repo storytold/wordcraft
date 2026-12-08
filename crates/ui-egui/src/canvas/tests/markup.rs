@@ -524,6 +524,23 @@ fn escape_reverts_a_comment_draft() {
     assert_eq!(comment_text(h.state(), id), "Original", "and nothing is written later");
 }
 
+/// #10027: a reply typed but not posted in the selected balloon is posted, not lost, when a new comment is started.
+#[test]
+fn new_comment_posts_a_pending_reply_in_the_selected_balloon() {
+    let (mut h, id) = comment_harness();
+    select_balloon_card(&mut h, id);
+    h.state_mut().canvas.comments.reply = "Pending reply".into();
+    h.state_mut().run("select.text", json!({"text": "here"})).unwrap();
+    let new_id = h.state_mut().run("review.newComment", json!({})).unwrap()["id"].as_u64().unwrap() as u32;
+    h.app_frame();
+    let doc = &h.state().session.doc;
+    let replies: Vec<u32> = doc.comments.iter().filter(|(_, c)| c.parent == Some(id)).map(|(i, _)| *i).collect();
+    assert_eq!(replies.len(), 1, "the pending reply was posted");
+    assert_eq!(comment_text(h.state(), replies[0]), "Pending reply");
+    assert!(h.state().canvas.comments.reply.is_empty(), "the posted draft is cleared");
+    assert_eq!(h.state().canvas.selected_balloon(), Some(new_id), "the new balloon is selected");
+}
+
 /// #10027: creating a comment from Insert > Comment, Review > New Comment, right-click > New Comment,
 /// or Ctrl+Alt+M keeps the full Comments pane closed, selects the new balloon as a top-level comment,
 /// and focuses its box so immediate typing never overwrites the selected text.
