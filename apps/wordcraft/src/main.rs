@@ -60,6 +60,8 @@ struct App {
     native_menu: Option<craft::menu::NativeMenu>,
     /// The native panels behind the file service the app reaches through `Host::files`.
     panels: FilePanels,
+    #[cfg(target_os = "macos")]
+    dialog_windows: Arc<DialogWindows>,
     /// Feeds the files dropped on the window into the app's intake (`Services::intake`), the one
     /// queue the OS's requests are read from.
     drops: IntakeSender,
@@ -67,8 +69,8 @@ struct App {
     settings: SharedSettings<Prefs>,
     /// The print spool, a handle on the one in the app's services: jobs being sent finish first.
     spool: Spool,
-    /// The control server, when `--control` started one; it removes the token file it made.
-    control: Option<control_server::Control>,
+    /// The token file `--control` wrote, removed at exit; its server runs in the agent link.
+    control: Option<control_server::TokenFile>,
     /// The app binary's last step as the app leaves, run once at the end of `finish` (a Nightly
     /// quit ends the process inside AppKit's terminate, after eframe's `on_exit`).
     exit: Option<Box<dyn FnOnce()>>,
@@ -91,7 +93,7 @@ impl App {
         if let Some(menu) = &mut self.native_menu {
             native_menu::update(menu, &mut self.app, ctx);
         }
-        self.panels.pump_with(self.app.dialog_host_mut(), frame);
+        self.pump_file_panels(frame);
         // A quit that waits for nothing (the documents are answered for) closes the root window.
         if self.app.quit_requested && !self.app.printing.busy() {
             WindowHost::of(ctx).act(egui::ViewportId::ROOT, WindowAction::Close);
@@ -107,6 +109,25 @@ impl App {
             embed::before_ui(ui.ctx(), frame);
         }
         self.app.ui(ui);
+        self.pump_file_panels(frame);
+    }
+
+    fn pump_file_panels(&mut self, frame: Option<&eframe::Frame>) {
+        #[cfg(target_os = "macos")]
+        if let Some(owner) = self.app.file_panel_owner() {
+            let window = self.app.window_viewport(owner).and_then(|viewport| self.dialog_windows.get(viewport));
+            if window.is_some() {
+                self.app.submit_file_panel(owner);
+            }
+            // The native macOS backend resolves the borrowed handle and starts the sheet
+            // during the pump. AppKit keeps the sheet and its parent for the presentation.
+            if let Some(dialogs) = self.app.window_dialog_host_mut(owner) {
+                self.panels.pump_with(dialogs, window.as_deref());
+            } else {
+                self.panels.pump_with(self.app.dialog_host_mut(), None::<&winit::window::Window>);
+            }
+            return;
+        }
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
     }
 
@@ -118,8 +139,8 @@ impl App {
         if let Err(e) = self.settings.lock().flush() {
             log::warn!("preferences: {e}");
         }
-        if let Some(control) = self.control.take() {
-            control.shut_down();
+        if let Some(file) = self.control.take() {
+            file.remove();
         }
         if !launch_profile::current().is_nightly() {
             self.app.start_pending_update();
@@ -156,12 +177,44 @@ impl eframe::App for App {
 /// viewports' input, and document windows are immediate viewports (every one under the windowless
 /// root), so their drops come through this hook. It runs first and takes the batch, so nothing reads
 /// it twice.
-struct ChildDrops(IntakeSender);
+struct ChildWindows {
+    drops: IntakeSender,
+    #[cfg(target_os = "macos")]
+    dialogs: Arc<DialogWindows>,
+}
 
-impl eframe::ViewportHooks for ChildDrops {
+/// Native attachment identities prevent a detached window from removing its viewport's replacement.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct DialogWindows(Mutex<Vec<(eframe::ViewportWindowKey, std::sync::Weak<winit::window::Window>)>>);
+
+#[cfg(target_os = "macos")]
+impl DialogWindows {
+    fn get(&self, viewport: egui::ViewportId) -> Option<Arc<winit::window::Window>> {
+        let windows = self.0.lock().ok()?;
+        windows.iter().find(|(key, _)| key.viewport_id() == viewport)?.1.upgrade()
+    }
+}
+
+impl eframe::ViewportHooks for ChildWindows {
+    #[cfg(target_os = "macos")]
+    fn window_attached(&self, key: eframe::ViewportWindowKey, window: std::sync::Weak<winit::window::Window>) {
+        if let Ok(mut windows) = self.dialogs.0.lock() {
+            windows.retain(|(attached, _)| attached.viewport_id() != key.viewport_id());
+            windows.push((key, window));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn window_detached(&self, key: eframe::ViewportWindowKey) {
+        if let Ok(mut windows) = self.dialogs.0.lock() {
+            windows.retain(|(attached, _)| *attached != key);
+        }
+    }
+
     fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         if raw.viewport_id != egui::ViewportId::ROOT && !raw.dropped_files.is_empty() {
-            self.0.dropped(dropped_files(raw));
+            self.drops.dropped(dropped_files(raw));
             raw.dropped_files.clear();
         }
     }
@@ -733,7 +786,13 @@ fn main() -> eframe::Result {
     // Registered before the event loop starts, so it catches the Finder event that launched us as
     // well as later ones. Lives until the event loop returns.
     let drops = intake.sender();
-    options.viewport_hooks = Some(Arc::new(ChildDrops(drops.clone())));
+    #[cfg(target_os = "macos")]
+    let dialog_windows = Arc::new(DialogWindows::default());
+    options.viewport_hooks = Some(Arc::new(ChildWindows {
+        drops: drops.clone(),
+        #[cfg(target_os = "macos")]
+        dialogs: dialog_windows.clone(),
+    }));
     #[cfg(target_os = "macos")]
     let _apple_events = craft::platform::open::apple_events::install(sender);
     #[cfg(not(target_os = "macos"))]
@@ -801,9 +860,11 @@ fn main() -> eframe::Result {
         // The system region picks the new document's paper, the units and the decimal
         // separator (#838).
         let region = region::system();
-        let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::blank_document(&region) };
+        // A blank document is made below, once the preferences and the Normal template are in.
+        let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::doc::Document::new() };
         let mut session = Session::new(doc);
         session.system_region = region;
+        session.normal_store = prefs::normal_store();
         // The custom dictionary's words (#40) count as loaded settings.
         if prefs::enabled()
             && let Some(path) = prefs::user_dict_path()
@@ -845,10 +906,11 @@ fn main() -> eframe::Result {
                 wordcraft_engine::packs::use_font_store(true);
             }
         }
-        // A region chosen in File › Options replaces the system's for the first blank
-        // document too (#838).
-        if !sample && app.session.prefs.region.is_some() {
-            let doc = app.session.blank_document();
+        // The first blank document, like every other: the Normal template's formatting
+        // (#4237), on the paper of the region chosen in File › Options, else the system's
+        // (#838), in the saved proofing language.
+        if !sample {
+            let doc = app.session.normal_document();
             app.replace_startup_document(doc);
         }
         app.tell_about_font_downloads();
@@ -860,13 +922,41 @@ fn main() -> eframe::Result {
                 log::warn!("local recovery unavailable: {e}");
             }
         }
+        // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents)
+        // names WordCraft, the agent link serves them and publishes where, so `wordcraft-cli mcp`
+        // finds the window. `--control` runs its own server for the whole run instead. Allow
+        // Agent Control off (File › Options › Agents) refuses both. A Nightly window serves none.
         let mut control_server = None;
-        if !nightly
-            && let Some(port) = control.port
-            && let Some((rx, started)) = control_server::start(&control, port, WindowHost::of(&ctx), wordcraft_control_key::settings_dir().as_deref())
-        {
-            app = app.with_control(ControlChannel::new(rx));
-            control_server = Some(started);
+        if !nightly {
+            let settings_dir = wordcraft_control_key::settings_dir();
+            // A file a crashed launch left behind names a port nothing serves; before this
+            // launch's own listener, so it doesn't keep it.
+            if let Some(dir) = &settings_dir {
+                craft::automation::agents::remove_stale_connection(dir);
+            }
+            let allow = settings.lock().get().integrations.allow_agent_control;
+            let launched = match control.port {
+                Some(port) if !allow => {
+                    complain(format_args!("File › Options › Agents › Allow Agent Control is off: not listening on port {port}"));
+                    None
+                }
+                Some(port) => control_server::start(&control, port, WindowHost::of(&ctx), settings_dir.as_deref()),
+                None => None,
+            };
+            let link = match launched {
+                Some((rx, started)) => {
+                    app = app.with_control(ControlChannel::new(rx));
+                    let (listening, token_file) = started.split();
+                    control_server = Some(token_file);
+                    craft::automation::agents::AgentLink::from_launch(listening)
+                }
+                None => craft::automation::agents::AgentLink::new(settings_dir, format!("WordCraft {}", env!("CARGO_PKG_VERSION"))),
+            };
+            let switch = craft::automation::agents::AgentSwitch::watch(wordcraft_ui_egui::agents::LAUNCHER_APP_ID, {
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            });
+            app = app.with_agents(wordcraft_ui_egui::agents::Agents::new(link, switch));
         }
         // Nothing to open (no files, no sample, no control channel driving the editor): start
         // on File › Home, as Word does (#766), unless the Start screen option is off. Files
@@ -894,11 +984,15 @@ fn main() -> eframe::Result {
                 );
             noticed_in_window.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(target_os = "macos")]
+        let app = app.with_window_file_panels();
         Ok(Box::new(App {
             #[cfg(target_os = "macos")]
             native_menu: native_menu::install(&ctx, &app),
             app,
             panels,
+            #[cfg(target_os = "macos")]
+            dialog_windows,
             drops,
             settings,
             spool,
@@ -1119,6 +1213,8 @@ mod smoke {
                     native_menu: None,
                     app,
                     panels,
+                    #[cfg(target_os = "macos")]
+                    dialog_windows: Arc::new(DialogWindows::default()),
                     drops,
                     settings,
                     spool,
@@ -1204,8 +1300,8 @@ mod smoke {
         assert!(run.app.app.dialog_host_mut().shows_modal(), "the Save Changes prompt shows");
 
         let tree = run.frames.tree();
-        // The framework words the answer as the platform does: "Don't Save" on macOS, "No" elsewhere.
-        let dont_save = if cfg!(target_os = "macos") { "Don't Save" } else { "No" };
+        // The framework words the answer "Don't Save" on every OS (craft-libs 92ed66b43).
+        let dont_save = "Don't Save";
         // A button is named by the label inside it (`labelled_by`) as often as by its own name, and the label's own
         // node is no button: the testing module's `name` and `is_interactive` read it as the fixture's `by_label` does.
         let button = tree
@@ -1272,6 +1368,54 @@ mod smoke {
         run.settle();
         assert!(run.app.app.dialog_host_mut().is_empty(), "Escape dismisses About");
         assert_eq!(run.app.app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), before);
+    }
+
+    /// With a modal dialog open, Quit stays enabled and ⌘Q / menu Quit still run `ui.quit`:
+    /// a clean document quits and a modified one opens Save Changes (#8792).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_quit_works_while_a_modal_dialog_is_open() {
+        use craft::menu::{ItemRole, NativeMenu};
+
+        let mut clean = Run::new();
+        let fake = native_menu::FakeBackend::default();
+        let synced = fake.synced.clone();
+        let events = fake.events.clone();
+        let dispatch_cell = fake.dispatch.clone();
+        clean.app.native_menu = Some(NativeMenu::new(Box::new(fake)));
+        clean.app.app.run("ui.dialog", json!({"name": "about"})).unwrap();
+        clean.settle();
+        assert!(clean.app.app.dialog_host_mut().shows_modal());
+        let quit = {
+            let bars = synced.borrow();
+            let bar = bars.last().unwrap();
+            let about = bar.items().into_iter().find(|item| item.role == Some(ItemRole::About)).unwrap();
+            let quit = bar.items().into_iter().find(|item| item.role == Some(ItemRole::Quit)).unwrap();
+            assert!(!about.enabled, "About is greyed while About is open");
+            assert!(quit.enabled, "Quit stays enabled while About is open");
+            quit.clone()
+        };
+        let dispatch = dispatch_cell.borrow().as_ref().unwrap().clone();
+        let cmd_q = quit.shortcut.unwrap();
+        events.borrow_mut().push(dispatch.chosen(&quit.command, Some(&cmd_q), quit.layout_shortcut, true, cmd_q.mods, None));
+        clean.settle();
+        assert!(clean.app.app.quit_requested, "Cmd+Q quits a clean document while About is open");
+
+        let mut dirty = Run::new();
+        let fake = native_menu::FakeBackend::default();
+        let events = fake.events.clone();
+        let dispatch_cell = fake.dispatch.clone();
+        dirty.app.native_menu = Some(NativeMenu::new(Box::new(fake)));
+        dirty.app.app.run("text.insert", json!({"text": "unsaved"})).unwrap();
+        dirty.app.app.run("ui.dialog", json!({"name": "paragraph"})).unwrap();
+        dirty.settle();
+        assert!(dirty.app.app.dialog_host_mut().shows_modal());
+        let dispatch = dispatch_cell.borrow().as_ref().unwrap().clone();
+        events.borrow_mut().push(dispatch.chosen(&quit.command, Some(&cmd_q), quit.layout_shortcut, false, Default::default(), None));
+        dirty.settle();
+        assert!(!dirty.app.app.quit_requested, "Quit asks Save Changes first for a modified document");
+        dirty.app.app.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+        assert!(dirty.app.app.quit_requested, "Don't Save completes the quit");
     }
 }
 
