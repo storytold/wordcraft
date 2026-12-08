@@ -808,6 +808,81 @@ fn projector_unknown_namespace_element_is_withheld_under_known_ignorable_strip_s
 }
 
 #[test]
+fn projector_malformed_ncname_prefix_never_drives_definite_mce_decisions() {
+    // Review shape 1: malformed xmlns:p&x bound to NS_W with Requires="p&amp;x" (normalizes to
+    // "p&x", not a valid XML 1.0 NCName) must surface ChoiceRequires rather than selecting Choice.
+    let malformed_requires = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p&x="{NS_W}"><mc:AlternateContent><mc:Choice Requires="p&amp;x"><w:choice/></mc:Choice><mc:Fallback><w:fb/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let mut p_req = MceProjector::new(&malformed_requires);
+    assert_eq!(
+        project_with_ref(&mut p_req).expect("malformed Requires prefix"),
+        vec![Step::Start(NS_W.to_string(), "p".to_string()), Step::Unresolved("ChoiceRequires"), Step::End(NS_W.to_string(), "p".to_string()),]
+    );
+    assert!(p_req.saw_unresolved());
+
+    // Leading-digit prefix (xmlns:1p) is also not a valid XML 1.0 NCName.
+    let digit_requires = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:1p="{NS_W}"><mc:AlternateContent><mc:Choice Requires="1p"><w:choice/></mc:Choice><mc:Fallback><w:fb/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&digit_requires).expect("leading-digit Requires prefix"),
+        vec![Step::Start(NS_W.to_string(), "p".to_string()), Step::Unresolved("ChoiceRequires"), Step::End(NS_W.to_string(), "p".to_string()),]
+    );
+
+    // Legal character reference normalizing to a valid NCName ("w") still selects the Choice cleanly.
+    let valid_char_ref = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="&#119;"><w:choice/></mc:Choice><mc:Fallback><w:fb/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let mut p_ok = MceProjector::new(&valid_char_ref);
+    assert_eq!(
+        project_with_ref(&mut p_ok).expect("valid char ref Requires"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "choice".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+    assert!(!p_ok.saw_unresolved());
+
+    // Review shape 2: malformed xmlns:p&x bound to an unsupported URI with mc:Ignorable="p&amp;x"
+    // must NOT install a definite strip rule; strip-eligible elements surface IgnorableScope instead.
+    let malformed_ignorable = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p&x="urn:example:zz" xmlns:zz="urn:example:zz" mc:Ignorable="p&amp;x"><zz:wrap><w:sdt/></zz:wrap><w:after/></w:body>"#
+    );
+    let mut p_ign = MceProjector::new(&malformed_ignorable);
+    assert_eq!(
+        project_with_ref(&mut p_ign).expect("malformed Ignorable prefix"),
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Unresolved("IgnorableScope"),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+    assert!(p_ign.saw_unresolved());
+
+    // Malformed prefix or local name in mc:ProcessContent marks ProcessContent scope unresolved.
+    let malformed_pc_prefix = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p&x="urn:example:zz" xmlns:zz="urn:example:zz" mc:Ignorable="zz" mc:ProcessContent="p&amp;x:wrap"><zz:wrap><w:sdt/></zz:wrap><w:after/></w:body>"#
+    );
+    let malformed_pc_local = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz" mc:Ignorable="zz" mc:ProcessContent="zz:1bad"><zz:wrap><w:sdt/></zz:wrap><w:after/></w:body>"#
+    );
+    for xml in [malformed_pc_prefix, malformed_pc_local] {
+        assert_eq!(
+            project(&xml).expect("malformed ProcessContent token"),
+            vec![
+                Step::Start(NS_W.to_string(), "body".to_string()),
+                Step::Unresolved("ProcessContentScope"),
+                Step::Empty(NS_W.to_string(), "after".to_string()),
+                Step::End(NS_W.to_string(), "body".to_string()),
+            ]
+        );
+    }
+}
+
+#[test]
 fn projector_text_empty_ignorable_query_malformed_and_budgets() {
     // Text inside selected branch projects; text between AlternateContent branches and inside skipped subtrees drops.
     let text_xml = format!(
