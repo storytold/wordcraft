@@ -70,8 +70,8 @@ pub(crate) fn starts_rtl(app: &WordApp) -> bool {
 
 /// Whether the bar may be shown for the current app state.
 pub fn visible(app: &WordApp) -> bool {
-    // Reading Mode permits text selection and copying, but never formatting controls.
-    if app.session.view.read_mode {
+    // Reading Mode and Viewing preserve selection and copying.
+    if app.session.view.read_mode || app.session.view.viewing {
         return false;
     }
     // Never over a modal dialog or the Backstage.

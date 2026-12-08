@@ -39,10 +39,106 @@ pub(crate) use host::close_all;
 pub(crate) use mailings::{FilterRow, RecipientDraft, RecipientFilter, RecipientListDialog, hold_rows, merge_order, visible_recipients};
 pub(crate) use page_setup::PAPER_LABELS;
 
+/// Dialogs whose controls insert content or change the current document.
+/// Keep this list aligned with `Dialog::open` and its insert/layout/reference delegates.
+/// Query, navigation, output and application-preference dialogs are deliberately omitted.
+pub(crate) fn editing_dialog(name: &str) -> bool {
+    matches!(
+        name,
+        "font"
+            | "paragraph"
+            | "asianTypography"
+            | "tabs"
+            | "borders"
+            | "pageBorders"
+            | "shading"
+            | "replace"
+            | "insertTable"
+            | "pageSetup"
+            | "link"
+            | "bookmark"
+            | "watermark"
+            | "phonetic"
+            | "newStyle"
+            | "modifyStyle"
+            | "defineBullet"
+            | "dateTime"
+            | "manageStyles"
+            | "templates"
+            | "macros"
+            | "newTableStyle"
+            | "modifyTableStyle"
+            | "icons"
+            | "tableProperties"
+            | "tableCellMargins"
+            | "enclose"
+            | "pasteSpecial"
+            | "renameDocument"
+            | "recipientList"
+            | "newRecipientList"
+            | "mergeRecords"
+            | "printRecords"
+            | "compare"
+            | "combine"
+            | "insertMergeField"
+            | "fieldCode"
+            | "editFieldCode"
+            | "encryptPassword"
+            | "ruleIf"
+            | "ruleSkipIf"
+            | "defineList"
+            | "trackChangesOptions"
+            | "noteOptions"
+            | "columns"
+            | "symbol"
+            | "specialCharacters"
+            | "field"
+            | "insertSmartArt"
+            | "insertChart"
+            | "changeChartType"
+            | "chartData"
+            | "dropCap"
+            | "lineNumbers"
+            | "hyphenation"
+            | "manualHyphenation"
+            | "language"
+            | "envelopes"
+            | "labels"
+            | "tableFormula"
+            | "tableSort"
+            | "splitCells"
+            | "textToTable"
+            | "tableToText"
+            | "pictureSize"
+            | "pageNumbers"
+            | "caption"
+            | "captionNumbering"
+            | "newLabel"
+            | "crossReference"
+            | "index"
+            | "markEntry"
+            | "toc"
+            | "tocOptions"
+            | "tocStyles"
+            | "tableOfFigures"
+            | "sourceManager"
+            | "createSource"
+            | "editSource"
+            | "restrictEditing"
+            | "organizer"
+            | "customProperties"
+            | "controlProperties"
+            | "colors"
+    )
+}
+
 /// Opens the dialog `name` for a script, a button or a command, with `params`; the module of the name reads what it
 /// needs of them. Returns the dialog's id, or `None` when no dialog opened (an unknown name, nothing to show, or a
 /// pane such as Restrict Editing).
 pub fn open(app: &mut WordApp, name: &str, params: &Value) -> Option<DialogId> {
+    if app.session.view.viewing && editing_dialog(name) {
+        return None;
+    }
     route(app, name, params, None)
 }
 

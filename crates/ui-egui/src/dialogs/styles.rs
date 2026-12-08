@@ -71,6 +71,7 @@ enum Request {
 pub(crate) struct ManageStylesDialog {
     id: DialogId,
     alphabetical: bool,
+    viewing: bool,
     /// The selected style's id.
     selected: String,
     /// The `styles.manage` list in the dialog's order, refreshed by `prepare`.
@@ -106,6 +107,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
     let dialog = ManageStylesDialog {
         id: dialog_id(KEY),
         alphabetical: false,
+        viewing: app.session.view.viewing,
         selected,
         styles: Vec::new(),
         preview: None,
@@ -172,7 +174,7 @@ impl ManageStylesDialog {
                 }
                 CollectionEvent::Activate(key) => {
                     self.selected = key.clone();
-                    if self.current().is_some_and(|st| text_of(st, "type") != "table") {
+                    if !self.viewing && self.current().is_some_and(|st| text_of(st, "type") != "table") {
                         self.requests.push(Request::Modify(key));
                     }
                 }
@@ -204,11 +206,15 @@ impl ManageStylesDialog {
             self.requests.push(Request::Visibility { style: style.clone(), gallery: None, hidden: Some(on) });
         }
         let builtin = flag(&cur, "builtIn", true);
-        let table = ty == "table";
-        if action(ui, "modify", label(tl!("Modify…")), !table, Some(label(tl!("Table styles are edited from Table Design.")))) {
+        let modify_reason = match (ty == "table", self.viewing) {
+            (true, _) => Some(label(tl!("Table styles are edited from Table Design."))),
+            (false, true) => Some(label(tl!("Editing is blocked in Viewing mode."))),
+            (false, false) => None,
+        };
+        if action(ui, "modify", label(tl!("Modify…")), modify_reason.is_none(), modify_reason) {
             self.requests.push(Request::Modify(style.clone()));
         }
-        if action(ui, "new", label(tl!("New Style…")), true, None) {
+        if action(ui, "new", label(tl!("New Style…")), !self.viewing, None) {
             self.requests.push(Request::New(text_of(&cur, "name")));
         }
         if action(ui, "delete", label(tl!("Delete")), !builtin, Some(label(tl!("Built-in styles can't be deleted.")))) {
@@ -245,6 +251,7 @@ fn prepare(app: &mut WordApp, id: DialogId) {
     let list = wordcraft_engine::cmd::para::manage_list(&app.session, alphabetical);
     let styles = list.as_array().cloned().unwrap_or_default();
     if let Some(d) = app.dialog_host.get_mut_by_id::<ManageStylesDialog>(id) {
+        d.viewing = app.session.view.viewing;
         if !styles.iter().any(|x| text_of(x, "id") == d.selected) {
             d.selected = styles.first().map(|x| text_of(x, "id")).unwrap_or_default();
         }
@@ -260,6 +267,9 @@ fn settle(app: &mut WordApp, ctx: &Context, id: DialogId) -> Settle {
     }
     let Some(d) = app.dialog_host.get_mut_by_id::<ManageStylesDialog>(id) else { return Settle::Done };
     for request in std::mem::take(&mut d.requests) {
+        if app.session.view.viewing && matches!(request, Request::Modify(_) | Request::New(_)) {
+            continue;
+        }
         match request {
             Request::Visibility { style, gallery, hidden } => {
                 let mut params = json!({"style": style});

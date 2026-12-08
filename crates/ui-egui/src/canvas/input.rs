@@ -197,7 +197,18 @@ impl<'a> PageTextTool<'a> {
 impl CanvasTool for PageTextTool<'_> {
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
         let layout = self.layout.clone();
-        let object = ObjectGesture::press(self.app, &layout, self.body, pointer, cx);
+        let object = if self.app.session.view.viewing {
+            if pointer.mods.cmd
+                && !pointer.mods.shift
+                && let Some(link) = crate::objects::link_at(self.app, &layout, self.body, pointer.pos)
+            {
+                follow_link(self.app, link);
+                return ToolAction::Done;
+            }
+            None
+        } else {
+            ObjectGesture::press(self.app, &layout, self.body, pointer, cx)
+        };
         // A press on a Behind Text object is also a press on the text under it until it becomes a drag.
         // PLAN: assumed `ObjectGesture::pending_behind(&self) -> bool` (canvas-w11).
         let over_text = object.as_ref().is_some_and(ObjectGesture::pending_behind);
@@ -296,7 +307,9 @@ impl CanvasTool for PageTextTool<'_> {
     fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
         let text = || self.text_cursor.clone();
         let Some(pointer) = cx.pointer else { return text() };
-        if let Some(c) = ObjectGesture::cursor(&*self.app, &self.layout, self.body, pointer.pos, pointer.mods) {
+        if !self.app.session.view.viewing
+            && let Some(c) = ObjectGesture::cursor(&*self.app, &self.layout, self.body, pointer.pos, pointer.mods)
+        {
             return c;
         }
         // Off the paper the arrow shows, except while a drag that began on the page is still held.

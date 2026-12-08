@@ -14,6 +14,36 @@ use crate::{colors, paste_picture};
 type SaveStamps = (Option<wordcraft_doc::Zoom>, String, String, String, u32);
 
 impl WordApp {
+    /// The UI must refuse edits before opening dialogs, reading paste data or launching integrations.
+    pub(crate) fn viewing_blocks_command(&self, id: &str, params: &Value) -> bool {
+        self.session.viewing_blocks_command(id, params)
+            || (self.session.view.viewing
+                && (matches!(id, "ui.crop" | "ui.linkTextBox" | "ui.changePicture")
+                    || (id == "ui.fileBrowser" && params.get("purpose").and_then(Value::as_str) == Some("picture"))
+                    || (id == "ui.dialog" && params.get("name").and_then(Value::as_str).is_some_and(dialogs::editing_dialog))
+                    || (id.starts_with("ui.zotero.") && !matches!(id, "ui.zotero.status" | "ui.zotero.answer"))))
+    }
+
+    /// Refuse an edit and publish its localized status before dispatch can start a UI side effect.
+    fn check_viewing(&mut self, id: &str, params: &Value) -> Result<(), String> {
+        // Refuse entry before changing mode, including a toggle through automation.
+        // Exiting Viewing and malformed values retain the normal command behavior.
+        if id == "view.viewing"
+            && !self.session.view.viewing
+            && (params.get("value").is_none() || params.get("value").and_then(Value::as_bool) == Some(true))
+            && let Some(reason) = self.zotero.viewing_entry_error(self.session.document_id())
+        {
+            self.status(reason.clone());
+            return Err(reason);
+        }
+        if self.viewing_blocks_command(id, params) {
+            let reason = tl!("Editing is blocked in Viewing mode.").to_string();
+            self.status(reason.clone());
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     /// Runs a command from a pointer gesture without automatically scrolling to the caret.
     /// Table and ruler gestures and picture or shape selection use this when the pointer
     /// already identifies the target.
@@ -39,6 +69,7 @@ impl WordApp {
     /// Close, Envelopes, Labels and Finish & Merge on a document with unsaved changes first ask
     /// Save / Don't Save / Cancel, and the command runs once that is answered (`ui.saveChanges`).
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.check_viewing(id, &params)?;
         if id == "file.close"
             && let Some(result) = self.raise_closing()
         {
@@ -198,6 +229,7 @@ impl WordApp {
     }
 
     fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
+        self.check_viewing(id, &params)?;
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
@@ -702,6 +734,12 @@ impl WordApp {
                 let name = s("name").unwrap_or("");
                 let opened = dialogs::open(self, name, p);
                 json!({"dialog": opened.map(|_| name)})
+            }
+            "ui.trackingMode" => {
+                let Some(tracking) = p.get("value").and_then(Value::as_bool) else {
+                    return Some(Err("`value` must be true or false".into()));
+                };
+                return Some(crate::ribbon::set_tracking_mode(self, tracking).map(|()| json!({"value": tracking})));
             }
             "ui.closeDialog" => {
                 // PLAN: assumed `dialogs::host::close_all(&mut WordApp, &Context)` (dg.A1).

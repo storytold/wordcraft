@@ -151,7 +151,11 @@ pub(super) fn edit_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
         let sec = s.layout().pages.get(page).map(|pg| pg.section);
         s.hf_section = sec.map(|sec| sec.min(s.doc.sections().len().saturating_sub(1)));
     }
-    s.touch();
+    if s.view.viewing {
+        s.relayout();
+    } else {
+        s.touch();
+    }
     s.sel = Selection::caret(s.doc.end_of(StoryRef::Part(id)));
     Ok(json!({"story": id}))
 }

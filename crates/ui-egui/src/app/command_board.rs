@@ -22,6 +22,9 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
     if !app.has_document() && !super::commands::works_without_document(id) {
         return (false, None);
     }
+    if app.viewing_blocks_command(id, &Value::Null) {
+        return (false, Some("Editing is blocked in Viewing mode."));
+    }
     match app.session.registry.get(id) {
         Some(_) => {
             let reason = app.session.why_disabled(id);
@@ -42,6 +45,8 @@ pub(crate) fn command_enabled(app: &WordApp, id: &str) -> bool {
 /// The interface commands whose enabled state depends on app state (`gate`): each has a catalog
 /// entry without a chord and a command state, so bound controls resolve them like any command.
 const GATED_UI_COMMANDS: &[(&str, &str)] = &[
+    ("ui.trackingMode", "Interaction Mode"),
+    ("ui.changePicture", "Change Picture"),
     ("ui.crop", "Crop"),
     ("ui.linkTextBox", "Link Text Box"),
     ("ui.citations.provider", "Zotero"),

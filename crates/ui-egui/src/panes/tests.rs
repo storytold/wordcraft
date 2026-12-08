@@ -698,3 +698,67 @@ fn right_clicking_a_style_in_styles_pane_opens_its_menu_without_applying_it() {
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
 }
+
+/// Viewing disables the real style menu's Modify action; leaving Viewing keeps the editor available.
+#[test]
+fn viewing_disables_modify_in_the_styles_pane() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    for viewing in [true, false] {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        app.ui.language = "en".into();
+        app.run("view.viewing", serde_json::json!({"value": viewing})).unwrap();
+        let before = app.session.doc.clone();
+        let depth = app.session.undo_depth();
+        let mut fonts = false;
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 1200.0)).build_ui_state(
+            |ui, app: &mut crate::WordApp| {
+                if !fonts {
+                    crate::app::fonts::install_ui_fonts(ui.ctx(), crate::i18n::Lang::EN);
+                    fonts = true;
+                    return;
+                }
+                super::styles(app, ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_label("Normal").click_secondary();
+        h.run_steps(3);
+        assert_eq!(h.get_by_label("Modify…").accesskit_node().is_disabled(), viewing);
+        h.get_by_label("Modify…").click();
+        h.run_steps(3);
+        assert_eq!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("modifyStyle")), !viewing);
+        assert!(h.state().session.doc.same_content(&before));
+        assert_eq!(h.state().session.undo_depth(), depth);
+    }
+}
+
+/// The Styles pane only opens New Style when the document can be edited.
+#[test]
+fn viewing_disables_new_style_in_the_styles_pane() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    for viewing in [true, false] {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        app.ui.language = "en".into();
+        app.run("view.viewing", serde_json::json!({"value": viewing})).unwrap();
+        app.run("view.stylesPane", serde_json::json!({"value": true})).unwrap();
+        let before = app.session.doc.clone();
+        let depth = app.session.undo_depth();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut crate::WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let button = h.get_by_label("New Style…");
+        assert_eq!(button.accesskit_node().is_disabled(), viewing);
+        button.click();
+        h.run_steps(3);
+        assert_eq!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("newStyle")), !viewing);
+        assert!(h.state().session.doc.same_content(&before));
+        assert_eq!(h.state().session.undo_depth(), depth);
+    }
+}

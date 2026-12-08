@@ -3073,3 +3073,59 @@ fn manage_styles_opens_on_caret_style() {
     open_named(&mut h, "manageStyles", json!({"style": "Heading1"}));
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
+
+/// Manage Styles respects Viewing for Modify, activating a style row, and New Style, even if it was already open.
+#[test]
+fn viewing_blocks_manage_styles_editor_entrypoints() {
+    let actions = [("Modify…", true, "modifyStyle"), ("Modify…", false, "modifyStyle"), ("New Style…", false, "newStyle")];
+    for viewing in [true, false] {
+        for (button, activate_row, editor) in actions {
+            let mut app = app_with("Hello");
+            app.ui.language = "en".into();
+            let before = app.session.doc.clone();
+            let depth = app.session.undo_depth();
+            let mut h = app_harness(app);
+            open_named(&mut h, "manageStyles", json!({"style": "Normal"}));
+            h.state_mut().run("view.viewing", json!({"value": viewing})).unwrap();
+            h.run_steps(3);
+            assert_eq!(h.get_by_label(button).accesskit_node().is_disabled(), viewing);
+            if activate_row {
+                h.get_by_role_and_label(egui::accesskit::Role::ListItem, "Normal").click();
+                crate::test_harness::frame(&mut h);
+                h.key_press(egui::Key::Enter);
+                crate::test_harness::frames(&mut h, 2);
+            } else {
+                h.get_by_label(button).click();
+            }
+            h.run_steps(3);
+            assert_eq!(is_open(h.state(), editor), !viewing, "{button}, activate row: {activate_row}, Viewing: {viewing}");
+            assert!(h.state().session.doc.same_content(&before));
+            assert_eq!(h.state().session.undo_depth(), depth);
+        }
+    }
+}
+
+/// A modal keeps a pending page-focus request; closing it restores navigation in Viewing without enabling IME.
+#[test]
+fn viewing_preserves_deferred_canvas_focus_until_a_dialog_closes() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+    app.ui.language = "en".into();
+    app.run("view.viewing", json!({"value": true})).unwrap();
+    app.run("ui.dialog", json!({"name": "wordCount"})).unwrap();
+    app.canvas.focus_pending = true;
+    let before = app.session.doc.clone();
+    let mut h = app_harness(app);
+    h.run_steps(4);
+    assert!(h.state().canvas.focus_pending, "the modal prevents consumption of the pending request");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(!is_open(h.state(), "wordCount"));
+    assert!(h.state().canvas.focused(&h.ctx));
+    assert!(!h.state().canvas.focus_pending, "the normal focus update consumes the request");
+    assert!(h.output().platform_output.ime.is_none());
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    assert!(h.state().session.doc.same_content(&before));
+    h.state_mut().run("view.viewing", json!({"value": false})).unwrap();
+    h.run_steps(3);
+    assert!(h.output().platform_output.ime.is_some());
+}

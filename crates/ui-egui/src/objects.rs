@@ -1133,7 +1133,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         return;
     }
     let view = &body.view;
-    if editing || fixed(app, &o) {
+    if editing || app.session.view.viewing || fixed(app, &o) {
         let frame = [outline_path(pp, view, &o)];
         let outline = if editing {
             SelectionOutline::dashed(tl!("Text box frame").to_string(), &frame)

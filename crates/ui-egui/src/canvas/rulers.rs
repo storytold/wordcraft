@@ -74,6 +74,14 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
     let unit = DocUnit::new(unit_kind(app.session.units()), 96.0);
     let kind = ruler_align(app.canvas.tab_kind).unwrap_or_default();
 
+    let mut viewing_ui;
+    let ui = if app.session.view.viewing {
+        viewing_ui = ui.new_child(egui::UiBuilder::new());
+        viewing_ui.disable();
+        &mut viewing_ui
+    } else {
+        ui
+    };
     let output = PageRulers::new(tl!("Rulers"), placed, Bind::given(edges), Bind::given(values.clone()))
         .id_salt(("page_rulers", format!("{:?}{:?}", focus.story, focus.path)))
         .column((col_x, col_end))
@@ -100,6 +108,9 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         }
     }
 
+    if app.session.view.viewing {
+        return;
+    }
     if let Some(k) = output.ruler.kind {
         app.canvas.tab_kind = doc_align(k);
     }

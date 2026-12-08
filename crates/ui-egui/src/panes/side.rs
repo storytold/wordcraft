@@ -80,7 +80,7 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .unwrap_or_else(|| st.get("styleName").and_then(Value::as_str).unwrap_or("").to_string());
     Text::new(crate::i18n::fmt(tl!("Current style: {style}"), &[("style", &current_name)])).show(ui);
     Row::new().wrap(true).show(ui, |ui, _| {
-        if Button::new(tl!("New Style…").to_owned()).show(ui).clicked() {
+        if Button::new(tl!("New Style…").to_owned()).enabled(!app.session.view.viewing).show(ui).clicked() {
             // PLAN: assumed `dialogs::open(app, name, &Value) -> Option<DialogId>` (dg.A2, dialogs-w13)
             let _ = crate::dialogs::open(app, "newStyle", &Value::Null);
         }
@@ -143,10 +143,11 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         app.canvas.focus_page(&ctx);
     }
     let menu_id = app.window_id("styles_row_menu");
+    let viewing = app.session.view.viewing;
     let entries = |row: usize| {
         let builtin = list.get(row).is_some_and(|s| s.3);
         vec![
-            Entry::new("modify".to_owned(), tl!("Modify…").to_owned()),
+            Entry::new("modify".to_owned(), tl!("Modify…").to_owned()).enabled(!viewing),
             Entry::new("update".to_owned(), tl!("Update to Match Selection").to_owned()),
             Entry::new("delete".to_owned(), tl!("Delete").to_owned()).enabled(!builtin),
         ]

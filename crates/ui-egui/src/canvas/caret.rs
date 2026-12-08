@@ -190,7 +190,7 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     let shown = pl.collapsed && active;
     let mut bars: Vec<(Bar, Color32)> = Vec::new();
     let mut composition = None;
-    if focused && !pl.in_equation && !app.canvas.ime_preedit.is_empty() {
+    if focused && !app.session.view.viewing && !pl.in_equation && !app.canvas.ime_preedit.is_empty() {
         // The caret is steady inside the composition, so the glide stands down while it shows.
         app.canvas.glide.reset();
         let text = app.canvas.ime_preedit.clone();

@@ -4,9 +4,13 @@ use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::RibbonLook;
 use craft::menu::{Ribbon, RibbonOutput, RibbonRow, RibbonTab};
-use craft::theme::Variant;
+use craft::theme::variant::Tone;
+use craft::theme::{ColorToken, CustomVariant, Emphasis, Srgba, Tokens, Variant, VariantLook};
+use craft::ui::buttons::button::ButtonStyleKey;
 use craft::ui::contract::{Bind, Entry};
 use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::env::Env;
+use craft::ui::style::DataColor;
 use craft::ui::tabs::StripEnd;
 use egui::Ui;
 use serde_json::json;
@@ -82,6 +86,12 @@ pub(crate) fn no_ribbon() -> RibbonOutput<String> {
 /// underline; the body on its own lighter fill, ruled above and below.
 pub(crate) const RIBBON_LOOK: RibbonLook = RibbonLook::new(36, 17).arrow(10).row(24).tabs(3).body(craft::menu::ribbon::RibbonBody::Band);
 
+const VIEWING_BUTTON: CustomVariant = CustomVariant::new::<ButtonStyleKey>("wordcraft.viewing", viewing_look);
+
+fn viewing_look(tokens: &Tokens) -> VariantLook {
+    VariantLook::of(Emphasis::Solid, Tone::Warn, tokens)
+}
+
 /// Draws the Read toolbar or the full ribbon, switching to and from the contextual Equation and
 /// Outlining tabs and showing the available tab strip. The output carries the record of the ribbon's
 /// controls for the keytips.
@@ -148,18 +158,35 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         .collect();
 
     let track = app.session.doc.settings.track_changes;
-    let editing_label = if track { tl!("Reviewing") } else { tl!("Editing") };
+    let viewing = app.session.view.viewing;
+    let editing_label = if viewing {
+        tl!("Viewing")
+    } else if track {
+        tl!("Reviewing")
+    } else {
+        tl!("Editing")
+    };
     let modes = [
-        Entry::new(CommandRef::with_params("review.trackChanges", json!({"value": false})), tl!("Editing — edit the document directly").to_string())
-            .checked(!track),
-        Entry::new(CommandRef::with_params("review.trackChanges", json!({"value": true})), tl!("Reviewing — edits become suggestions").to_string())
-            .checked(track),
+        Entry::new(CommandRef::with_params("ui.trackingMode", json!({"value": false})), tl!("Editing — edit the document directly").to_string())
+            .checked(!viewing && !track),
+        Entry::new(CommandRef::with_params("ui.trackingMode", json!({"value": true})), tl!("Reviewing — edits become suggestions").to_string())
+            .checked(!viewing && track),
+        Entry::new(CommandRef::with_params("view.viewing", json!({"value": true})), tl!("Viewing — view the file but make no changes").to_string())
+            .checked(viewing),
     ];
+    let interaction_mode = if viewing {
+        let orange = Srgba::from(Env::of(ui).tokens.color.get(ColorToken::StatusWarnSolid));
+        // The narrow strip uses an icon button, which keeps the status dot when the full face does not fit.
+        let icon = IconSpec::svg(IconId::new("readMode")).badge(DataColor::new(egui::Color32::from(orange)));
+        StripEnd::menu(editing_label.to_string(), icon, &modes).variant(Variant::Custom(VIEWING_BUTTON))
+    } else {
+        StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes)
+    };
     let ends = [
         // The strip lays these out start to end, so Share, the old strip's outermost button, comes last. Comments and
         // Editing are plain (ghost) buttons, as in v0.18.1; Share is a filled accent button.
         StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane")),
-        StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes),
+        interaction_mode,
         StripEnd::command(
             tl!("Share").to_string(),
             IconSpec::svg(IconId::new("share")),
@@ -248,6 +275,25 @@ fn tab_body(row: &mut RibbonRow<'_>, app: &mut WordApp, tab: &str) {
         "Chart Design" => chart_design(row, app),
         _ => home(row, app),
     }
+}
+
+/// Leave Viewing for Editing or Reviewing only if the requested tracking setting succeeds.
+/// Protection may refuse a document-wide tracking change even inside an editable exception.
+/// On failure, restore the previous Viewing choice and keep the original error visible;
+/// a failed switch from ordinary Editing must not unexpectedly enter Viewing.
+pub(crate) fn set_tracking_mode(app: &mut WordApp, tracking: bool) -> Result<(), String> {
+    let was_viewing = app.session.view.viewing;
+    app.run("view.viewing", json!({"value": false}))?;
+    if app.session.doc.settings.track_changes != tracking
+        && let Err(error) = app.run("review.trackChanges", json!({"value": tracking}))
+    {
+        if was_viewing {
+            app.run("view.viewing", json!({"value": true}))?;
+        }
+        app.status(error.clone());
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

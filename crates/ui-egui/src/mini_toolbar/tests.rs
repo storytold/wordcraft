@@ -1005,6 +1005,28 @@ fn automatic_and_no_color_preview_on_hover() {
     }
 }
 
+/// An open list's formatting preview must not return after switching through Viewing.
+#[test]
+fn viewing_clears_the_mini_toolbar_list_preview() {
+    let mut h = bar_over("brown fox");
+    h.state_mut().run("format.color", json!({"color": "FF0000"})).unwrap();
+    steps(&mut h);
+    let doc = h.state().session.doc.clone();
+    let arrow = split_arrow(&h, "Font Color");
+    click_at(&mut h, arrow.center());
+    let automatic = h.get_by_label("Automatic").rect().center();
+    hover_at(&mut h, automatic);
+    assert_ne!(crate::canvas::page_doc(h.state()), &doc, "the list previews a different color");
+    assert!(h.state().canvas.list_preview.is_some(), "the open list holds its preview across frames");
+
+    h.state_mut().run("view.viewing", json!({"value": true})).unwrap();
+    hover_at(&mut h, pos2(5.0, 5.0));
+    assert!(h.state().canvas.list_preview.is_none(), "hiding the bar releases its list preview");
+    h.state_mut().run("view.viewing", json!({"value": false})).unwrap();
+    steps(&mut h);
+    assert_eq!(crate::canvas::page_doc(h.state()), &doc, "the dismissed preview must not return");
+}
+
 /// A size typed into the bar's size box applies when Enter is pressed. The box's
 /// text was rebuilt from the selection on every pass, so what was typed was gone by then.
 #[test]

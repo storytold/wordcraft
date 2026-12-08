@@ -699,6 +699,26 @@ fn a_forced_pick_sets_the_fallback_request_field() {
     assert!(request(&files, 0).fallback, "the forced chooser reaches every request");
 }
 
+/// A picture picker cannot displace an open document picker while Viewing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn viewing_refuses_the_picture_browser_before_replacing_a_pending_picker() {
+    let (mut app, files) = async_app();
+    app.run("view.viewing", json!({"value": true})).unwrap();
+    app.run("ui.fileBrowser", json!({"purpose": "document"})).unwrap();
+    assert_eq!(request(&files, 0).purpose, "document");
+    for direct in [false, true] {
+        let params = json!({"purpose": "picture"});
+        let result = if direct { app.execute("ui.fileBrowser", params) } else { app.run("ui.fileBrowser", params) };
+        assert!(result.unwrap_err().contains("Viewing"));
+        assert!(app.file_dialog_open());
+        assert_eq!(files.requests().len(), 1, "the current picker must keep its request");
+    }
+    app.run("view.viewing", json!({"value": false})).unwrap();
+    app.run("ui.fileBrowser", json!({"purpose": "picture"})).unwrap();
+    assert_eq!(request(&files, 1).purpose, "picture");
+}
+
 /// An export waiting on a system dialog that never showed up keeps its format when Browse
 /// in WordCraft… takes over, instead of starting over on PDF.
 #[cfg(not(target_arch = "wasm32"))]

@@ -182,7 +182,7 @@ pub(crate) fn styles(ui: &mut Ui, app: &mut WordApp, current: Option<&str>) {
     let _ =
         Menu::new(tl!("Style")).opened_by(&out.response, Trigger::Manual).anchor(Anchor::Point(at)).open(Bind::bound(&mut open)).show(ui, |ui, _| {
             updated = MenuItem::command(CommandRef::with_params("styles.updateToMatch", json!({"style": style}))).show(ui).ran;
-            modify = MenuItem::new(tl!("Modify…")).show(ui).ran;
+            modify = MenuItem::new(tl!("Modify…")).enabled(!app.session.view.viewing).show(ui).ran;
         });
     if modify {
         let _ = crate::dialogs::style_forms::modify_style(app, &style);
