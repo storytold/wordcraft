@@ -1499,7 +1499,7 @@ fn windowless_root_draws_every_document_in_a_child_and_closes_exactly_the_reques
 /// #10142: releases from separate ribbon passes can share a single app command drain.
 #[test]
 fn queued_format_painter_clicks_keep_their_originating_windows() {
-    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    use craft::ui::runtime::commands::{CommandRef, FirePhase, FireSource, Fired};
     use craft::ui::runtime::frame::FrameOutput;
 
     for windowless in [false, true] {
@@ -1521,23 +1521,30 @@ fn queued_format_painter_clicks_keep_their_originating_windows() {
         assert_eq!(viewports.len(), 2);
         assert_eq!(viewports.contains(&ViewportId::ROOT), !windowless);
 
+        let click = || Fired::new(CommandRef::with_params("edit.formatPainter", json!({})), FireSource::Pointer, FirePhase::Press, 0.0);
+
         assert!(a.enter_window(first));
-        let first_click = a.format_painter_activation(&ctx);
+        a.note_format_painter_release(&ctx, false);
         a.focus_window(second);
         let mut output = FrameOutput::default();
-        output.fired.push(Fired::new(first_click.command(), FireSource::Pointer, FirePhase::Press, 0.0));
+        output.fired.push(click());
         a.run_fired(&ctx, &output);
         let (format, _, sticky) = a.session.painter.as_ref().expect("the first window armed the brush");
         assert!(format.bold == Some(true) && format.italic != Some(true) && !sticky);
         assert_eq!(a.windows.shown(), second, "the active window resumes after the queued click");
 
-        a.run("edit.formatPainter", json!({})).unwrap();
-        let second_click = a.format_painter_activation(&ctx);
-        second_click.double_click(&ctx);
+        // Two releases from separate ribbon passes share one drain: the first window's ordinary click
+        // turns the armed brush off, the second window's double-click arms it sticky from its own source.
+        assert!(a.enter_window(first));
+        a.note_format_painter_release(&ctx, false);
+        assert!(a.enter_window(second));
+        a.note_format_painter_release(&ctx, true);
         a.focus_window(first);
-        output.fired.push(Fired::new(second_click.command(), FireSource::Pointer, FirePhase::Press, 0.0));
+        let mut output = FrameOutput::default();
+        output.fired.push(click());
+        output.fired.push(click());
         a.run_fired(&ctx, &output);
-        let (format, _, sticky) = a.session.painter.as_ref().expect("the second release survives the drain");
+        let (format, _, sticky) = a.session.painter.as_ref().expect("the second release survives the shared drain");
         assert!(format.italic == Some(true) && format.bold != Some(true) && *sticky);
         assert_eq!(a.windows.shown(), first, "arming the detached brush does not switch the active window");
     }

@@ -1,7 +1,7 @@
 //! The app's side of the framework command runtime: the catalog of commands and their default
 //! chords, the per-frame state (enabled, checked, hint) and the running of what the runtime fired.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft::keymap::Overrides;
@@ -13,35 +13,18 @@ use craft::ui::runtime::frame::FrameOutput;
 
 use super::{Value, WordApp, json};
 
-/// The ribbon release that queued a Format Painter command. The app queue keeps the command's
-/// parameters even when it drains outside the viewport that drew the ribbon.
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-pub(crate) struct RibbonPainterActivation {
+/// A pointer release on the ribbon's Format Painter button, noted by the ribbon pass that drew it.
+/// The button's command stays constant, so the originating window travels here, in release order,
+/// and the app queue pairs each pointer-fired Format Painter command with the next one.
+#[derive(Clone, Copy)]
+pub(crate) struct RibbonPainterRelease {
     window: u64,
-    pass: u64,
+    double: bool,
 }
 
-impl RibbonPainterActivation {
-    pub(crate) fn command(self) -> CommandRef {
-        CommandRef::with_params("edit.formatPainter", json!({"ribbonActivation": [self.window, self.pass]}))
-    }
-
-    pub(crate) fn double_click(self, ctx: &egui::Context) {
-        ctx.data_mut(|data| data.get_temp_mut_or_default::<HashSet<Self>>(Self::pending_key()).insert(self));
-    }
-
-    fn from_fired(fired: &craft::ui::runtime::commands::Fired) -> Option<Self> {
-        if fired.source != FireSource::Pointer || fired.command.id != "edit.formatPainter" {
-            return None;
-        }
-        let [window, pass] = fired.command.params.get("ribbonActivation")?.as_array()?.as_slice() else {
-            return None;
-        };
-        Some(Self { window: window.as_u64()?, pass: pass.as_u64()? })
-    }
-
+impl RibbonPainterRelease {
     fn pending_key() -> egui::Id {
-        egui::Id::unique("wc_ribbon_painter_activations")
+        egui::Id::unique("wc_ribbon_painter_releases")
     }
 }
 
@@ -391,29 +374,33 @@ impl WordApp {
         input.states(&self.command_states)
     }
 
-    pub(crate) fn format_painter_activation(&self, ctx: &egui::Context) -> RibbonPainterActivation {
-        RibbonPainterActivation { window: self.windows.shown(), pass: ctx.cumulative_pass_nr() }
+    /// Note a pointer release on the ribbon's Format Painter button, `double` for the second
+    /// release of a double-click. The queued command is the button's constant one.
+    pub(crate) fn note_format_painter_release(&self, ctx: &egui::Context, double: bool) {
+        let release = RibbonPainterRelease { window: self.windows.shown(), double };
+        ctx.data_mut(|data| data.get_temp_mut_or_default::<VecDeque<RibbonPainterRelease>>(RibbonPainterRelease::pending_key()).push_back(release));
     }
 
-    /// Run what the runtime fired this frame, in order. Ribbon painter activations carry their
+    /// Run what the runtime fired this frame, in order. Ribbon painter releases run in their
     /// originating window. Other app commands use the active window. Automation
     /// goes through [`WordApp::execute`] (never asks), every other source through
     /// [`WordApp::run`]. A command fired from anything but a key hands focus back to the page,
     /// except the interface commands, which have their own target.
     pub(crate) fn run_fired(&mut self, ctx: &egui::Context, output: &FrameOutput) {
-        let mut painter_double_clicks =
-            ctx.data_mut(|data| data.remove_temp::<HashSet<RibbonPainterActivation>>(RibbonPainterActivation::pending_key())).unwrap_or_default();
+        let mut releases =
+            ctx.data_mut(|data| data.remove_temp::<VecDeque<RibbonPainterRelease>>(RibbonPainterRelease::pending_key())).unwrap_or_default();
         for fired in &output.fired {
-            let painter_activation = RibbonPainterActivation::from_fired(fired);
-            if let Some(activation) = painter_activation {
-                if !self.enter_window(activation.window) {
+            let painter_release =
+                if fired.source == FireSource::Pointer && fired.command.id == "edit.formatPainter" { releases.pop_front() } else { None };
+            if let Some(release) = painter_release {
+                if !self.enter_window(release.window) {
                     continue;
                 }
             } else if let Some(window) = self.windows.active() {
                 self.enter_window(window);
             }
             let id = fired.command.id.as_str();
-            let params = if painter_activation.is_some() || fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
+            let params = if fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
             let from_key = fired.source == FireSource::Key;
 
             let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
@@ -429,7 +416,7 @@ impl WordApp {
                 self.edits = host;
                 self.edits_gesture = None;
             }
-            let result = if painter_activation.is_some_and(|activation| painter_double_clicks.remove(&activation)) {
+            let result = if painter_release.is_some_and(|release| release.double) {
                 // The first release can already have armed the ordinary toggle.
                 if self.session.painter.is_some() {
                     let _ = self.run(id, json!({}));
@@ -449,7 +436,7 @@ impl WordApp {
             if !from_key && !id.starts_with("ui.") {
                 self.canvas.focus_page(ctx);
             }
-            if painter_activation.is_some()
+            if painter_release.is_some()
                 && let Some(active) = self.windows.active()
             {
                 self.enter_window(active);

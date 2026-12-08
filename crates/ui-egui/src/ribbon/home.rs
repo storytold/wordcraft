@@ -168,8 +168,7 @@ fn ribbon_group(key: &'static str, title: &str, icon: &'static str, launcher: Op
 fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     let sticky = matches!(app.session.painter, Some((_, _, true)));
     let armed = app.session.painter.is_some();
-    let activation = app.format_painter_activation(ui.ctx());
-    let mut button = Button::command(activation.command())
+    let mut button = Button::command(CommandRef::with_params("edit.formatPainter", json!({})))
         .icon(IconId::new("painter"))
         .label(tl!("Format").to_string())
         .tooltip(tl!("Format Painter").to_string())
@@ -177,8 +176,9 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     if armed && !sticky {
         button = button.variant(Variant::look(Emphasis::Outline, Tone::Accent));
     }
-    if button.show(ui).clicks == 2 {
-        activation.double_click(ui.ctx());
+    let clicks = button.show(ui).clicks;
+    if clicks > 0 && ui.input(|i| i.pointer.any_released()) {
+        app.note_format_painter_release(ui.ctx(), clicks == 2);
     }
 }
 
