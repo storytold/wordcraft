@@ -862,6 +862,7 @@ pub(crate) static DECODED: Mutex<Vec<(usize, std::thread::ThreadId)>> = Mutex::n
 #[cfg(test)]
 thread_local! {
     static ON_RASTER_MISS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static FAIL_PREFETCH_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How often `src` has been decoded in tests.
@@ -913,12 +914,20 @@ pub(crate) fn prefetch(doc: &Document, layers: &[(f32, Vec<Draw>)], view: Affine
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
     let threads = if super::default_threads() == 0 { 1 } else { cores.min(usize::from(super::default_threads()) + 1) };
-    prefetch_with_threads(doc, layers, view, visible, threads)
+    prefetch_with_threads(doc, layers, view, visible, threads, wordcraft_geom::MAX_DECODED_BYTES)
 }
 
-fn prefetch_with_threads(doc: &Document, layers: &[(f32, Vec<Draw>)], view: Affine, visible: &kurbo::Rect, threads: usize) -> Prefetched {
+fn prefetch_with_threads(
+    doc: &Document,
+    layers: &[(f32, Vec<Draw>)],
+    view: Affine,
+    visible: &kurbo::Rect,
+    threads: usize,
+    mut decode_budget: u64,
+) -> Prefetched {
+    let guard = Prefetched;
     if threads < 2 {
-        return Prefetched;
+        return guard;
     }
     let mut pictures = Vec::new();
     let mut seen = HashSet::new();
@@ -940,23 +949,50 @@ fn prefetch_with_threads(doc: &Document, layers: &[(f32, Vec<Draw>)], view: Affi
     // evict them. In particular, dropping a finer level here must not cause another full decode.
     PREFETCHED.with_borrow_mut(|m| m.extend(hits.into_iter().map(|(j, hit)| (j.key(), resolve_hit(&j.src, &j.base, j.level, hit)))));
     if jobs.len() < 2 {
-        return Prefetched;
+        return guard;
     }
+    // Reserve the shared decoder's peak for each cold picture, including the pixels kept for
+    // drawing. Pictures beyond this combined budget are still available to the serial draw loop.
+    jobs.retain(|job| {
+        let Ok(probe) = wordcraft_geom::picture::probe(&job.src) else { return false };
+        let Some(remaining) = decode_budget.checked_sub(probe.peak_bytes()) else { return false };
+        decode_budget = remaining;
+        true
+    });
+    if jobs.len() < 2 {
+        return guard;
+    }
+
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = Mutex::new(Vec::with_capacity(jobs.len()));
+    let worker = || {
+        while let Some(j) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let v = pixmap_at(&j.src, &j.base, j.fx, j.level);
+            lock(&done).push((j.key(), v));
+        }
+    };
     std::thread::scope(|s| {
         for _ in 0..jobs.len().min(threads) {
-            s.spawn(|| {
-                while let Some(j) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let v = pixmap_at(&j.src, &j.base, j.fx, j.level);
-                    lock(&done).push((j.key(), v));
-                }
-            });
+            if spawn_prefetch_worker(s, worker).is_err() {
+                worker();
+                break;
+            }
         }
     });
     let done = done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     PREFETCHED.with_borrow_mut(|m| m.extend(done));
-    Prefetched
+    guard
+}
+
+fn spawn_prefetch_worker<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    worker: impl FnOnce() + Send + 'scope,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_PREFETCH_SPAWN.with(|fail| fail.replace(false)) {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    std::thread::Builder::new().spawn_scoped(scope, worker).map(|_| ())
 }
 
 /// Collects the raster pictures `it` draws, walking it as `draw` does: the same view
@@ -1121,6 +1157,77 @@ mod tests {
         doc.media.insert(key.to_string(), Arc::new(png));
     }
 
+    fn prefetch_fixture(keys: &[&str]) -> (Document, Vec<Draw>, kurbo::Rect) {
+        let mut doc = Document::new();
+        let rect = wordcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        let draws = keys
+            .iter()
+            .map(|&key| {
+                add_raster(&mut doc, key, image::RgbImage::new(8, 8));
+                Draw::Image {
+                    rect,
+                    media: key.to_string(),
+                    crop: [0.0; 4],
+                    alpha: 1.0,
+                    alt: String::new(),
+                    fx: Default::default(),
+                    decorative: false,
+                }
+            })
+            .collect();
+        (doc, draws, kurbo_rect(&rect))
+    }
+
+    #[test]
+    fn prefetch_limits_the_combined_decode_peak_of_cold_pictures() {
+        let keys = ["budget-first.png", "budget-second.png", "budget-third.png"];
+        let (doc, draws, visible) = prefetch_fixture(&keys);
+        let per_picture = wordcraft_geom::picture::probe(&doc.media[keys[0]]).unwrap().peak_bytes();
+        let _held = prefetch_with_threads(&doc, &[(1.0, draws)], Affine::IDENTITY, &visible, 3, 2 * per_picture);
+        PREFETCHED.with_borrow(|pictures| {
+            assert_eq!(pictures.len(), 2);
+            for key in &keys[..2] {
+                assert!(pictures[&(key.to_string(), src_id(&doc.media[*key]))].is_ok());
+            }
+        });
+        assert!(pixmap_for(&doc, keys[2], Default::default(), (8.0, 8.0)).is_ok(), "the remaining picture is decoded by the draw loop");
+    }
+
+    #[test]
+    fn prefetch_falls_back_to_the_caller_when_a_worker_cannot_start() {
+        let keys = ["fallback-first.png", "fallback-second.png"];
+        let (doc, draws, visible) = prefetch_fixture(&keys);
+        let before = keys.map(|key| decodes_here(&doc.media[key]));
+        FAIL_PREFETCH_SPAWN.with(|fail| fail.set(true));
+        let held = prefetch_with_threads(&doc, &[(1.0, draws)], Affine::IDENTITY, &visible, 2, wordcraft_geom::MAX_DECODED_BYTES);
+        for (key, before) in keys.into_iter().zip(before) {
+            assert_eq!(decodes_here(&doc.media[key]) - before, 1);
+        }
+        assert_eq!(PREFETCHED.with_borrow(HashMap::len), 2);
+        drop(held);
+        assert!(PREFETCHED.with_borrow(HashMap::is_empty));
+    }
+
+    #[test]
+    fn prefetch_clears_discovery_hits_when_a_decode_panics() {
+        let keys = ["unwind-warm.png", "unwind-first.png", "unwind-second.png"];
+        let (doc, draws, visible) = prefetch_fixture(&keys);
+        pixmap_for(&doc, keys[0], Default::default(), (8.0, 8.0)).unwrap();
+        FAIL_PREFETCH_SPAWN.with(|fail| fail.set(true));
+        ON_RASTER_MISS.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(|| {
+                assert_eq!(PREFETCHED.with_borrow(HashMap::len), 1);
+                panic!("injected decode failure");
+            }));
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prefetch_with_threads(&doc, &[(1.0, draws)], Affine::IDENTITY, &visible, 2, wordcraft_geom::MAX_DECODED_BYTES)
+        }));
+        let failure = result.err().expect("the decode unwound");
+        assert_eq!(failure.downcast_ref::<&str>(), Some(&"injected decode failure"));
+        assert!(PREFETCHED.with_borrow(HashMap::is_empty));
+    }
+
     #[test]
     fn a_cold_picture_uses_the_selected_power_of_two_blocks() {
         let key = "cold-power-of-two.png";
@@ -1171,7 +1278,7 @@ mod tests {
         let rect = wordcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
         let draw =
             Draw::Image { rect, media: key.to_string(), crop: [0.0; 4], alpha: 1.0, alt: String::new(), fx: Default::default(), decorative: false };
-        let _held = prefetch_with_threads(&doc, &[(1.0, vec![draw])], Affine::IDENTITY, &kurbo_rect(&rect), 2);
+        let _held = prefetch_with_threads(&doc, &[(1.0, vec![draw])], Affine::IDENTITY, &kurbo_rect(&rect), 2, wordcraft_geom::MAX_DECODED_BYTES);
         {
             // Evict only this picture's entries to avoid disturbing independent render tests.
             let mut cache = lock(images());
