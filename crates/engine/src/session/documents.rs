@@ -45,6 +45,7 @@ pub struct DocState {
     pub(super) pending: Option<CharProps>,
     pub(super) pending_at: Option<Pos>,
     pub(super) path: Option<PathBuf>,
+    pub(super) disk_stamp: Option<crate::io::FileStamp>,
     pub(super) file_name: Option<String>,
     pub(super) dirty: bool,
     pub(super) pending_move: Option<crate::cmd::moves::PendingMove>,
@@ -103,6 +104,7 @@ impl DocState {
             pending: None,
             pending_at: None,
             path: None,
+            disk_stamp: None,
             file_name: None,
             dirty: false,
             pending_move: None,
@@ -208,6 +210,7 @@ impl Session {
             pending: _,
             pending_at: _,
             path: _,
+            disk_stamp: _,
             file_name: _,
             dirty: _,
             pending_move: _,
@@ -254,10 +257,11 @@ impl Session {
             go_back_step: _,
             // Shared by every open document.
             // Names the document it belongs to, so it never applies to another one.
-            review_style: _,
+            review_target: _,
             user_dict_path: _,
             default_user_dict_path: _,
             clipboard: _,
+            clipboard_styles: _,
             clipboard_text: _,
             clipboard_html: _,
             clipboard_rtf: _,
@@ -314,6 +318,7 @@ impl Session {
             pending,
             pending_at,
             path,
+            disk_stamp,
             file_name,
             dirty,
             pending_move,
@@ -365,6 +370,7 @@ impl Session {
         swap(&mut self.pending, pending);
         swap(&mut self.pending_at, pending_at);
         swap(&mut self.path, path);
+        swap(&mut self.disk_stamp, disk_stamp);
         swap(&mut self.file_name, file_name);
         swap(&mut self.dirty, dirty);
         swap(&mut self.pending_move, pending_move);

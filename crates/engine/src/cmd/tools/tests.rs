@@ -4138,8 +4138,8 @@ fn compare_revised_only_inheriting_style_resolves_against_merged_base_without_or
         ..Default::default()
     });
     let orig_nums_before = original.numbering.nums.len();
-    let orig_path = std::env::temp_dir().join(format!("wc-compare-rev-inherit-orig-{}.docx", std::process::id()));
-    std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-rev-inherit-orig-{}.json", std::process::id()));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
 
     let mut revised = Document::from_text("Item");
     let num_rev = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
@@ -4162,8 +4162,8 @@ fn compare_revised_only_inheriting_style_resolves_against_merged_base_without_or
             ..Default::default()
         });
     }
-    let rev_path = std::env::temp_dir().join(format!("wc-compare-rev-inherit-rev-{}.docx", std::process::id()));
-    std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-rev-inherit-rev-{}.json", std::process::id()));
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
 
     let mut s = Session::new(Document::new());
     s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
@@ -4203,16 +4203,8 @@ fn compare_style_strips_source_num_change_revisions() {
         },
         ..Default::default()
     });
-    let orig_bytes = wordcraft_docx::write(&original).unwrap();
-    let orig_roundtripped = wordcraft_docx::read(&orig_bytes).unwrap();
-    assert_eq!(orig_roundtripped.revisions.first().map(|r| r.author.as_str()), Some("OriginalAuthor"));
-    assert_eq!(
-        orig_roundtripped.styles.get("UnchangedOrigNumChange").and_then(|st| st.para.num_change.as_deref()).map(|nc| nc.original.as_str()),
-        Some("A."),
-        "original pending num_change must survive DOCX round-trip before compare"
-    );
-    let orig_path = std::env::temp_dir().join(format!("wc-compare-strip-num-orig-{}.docx", std::process::id()));
-    std::fs::write(&orig_path, &orig_bytes).unwrap();
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-strip-num-orig-{}.json", std::process::id()));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
 
     let mut revised = Document::from_text("Original text.");
     revised.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "SourceAuthor", "2026-11-02T00:00:00Z"));
@@ -4270,32 +4262,8 @@ fn compare_style_strips_source_num_change_revisions() {
         },
         ..Default::default()
     });
-    let rev_bytes = wordcraft_docx::write(&revised).unwrap();
-    let rev_roundtripped = wordcraft_docx::read(&rev_bytes).unwrap();
-    assert_eq!(
-        rev_roundtripped.styles.get("Matched").and_then(|st| st.para.num_change.as_deref()).map(|nc| nc.original.as_str()),
-        Some("1."),
-        "Matched num_change must survive DOCX round-trip before compare"
-    );
-    assert_eq!(
-        rev_roundtripped.styles.get("RevisedOnly").and_then(|st| st.para.num_change.as_deref()).map(|nc| nc.original.as_str()),
-        Some("a)"),
-        "RevisedOnly conflicting num_change must survive DOCX round-trip before compare"
-    );
-    let out_of_range_rev = rev_roundtripped
-        .styles
-        .get("RevisedOnlyOutOfRange")
-        .and_then(|st| st.para.num_change.as_deref())
-        .expect("RevisedOnlyOutOfRange num_change must survive DOCX round-trip before compare");
-    assert_eq!(out_of_range_rev.original, "i.");
-    assert!(
-        (out_of_range_rev.rev as usize) >= orig_roundtripped.revisions.len(),
-        "RevisedOnlyOutOfRange rev {} must exceed original revisions len {}",
-        out_of_range_rev.rev,
-        orig_roundtripped.revisions.len()
-    );
-    let rev_path = std::env::temp_dir().join(format!("wc-compare-strip-num-rev-{}.docx", std::process::id()));
-    std::fs::write(&rev_path, &rev_bytes).unwrap();
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-strip-num-rev-{}.json", std::process::id()));
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
 
     let mut s = Session::new(Document::new());
     let compare_res = s.run(

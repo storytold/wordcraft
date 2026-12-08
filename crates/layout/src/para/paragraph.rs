@@ -64,6 +64,7 @@ impl Slot {
             dot: false,
             kern: 0.0,
             metric_notice: 0,
+            substituted_mask: 0,
         }
     }
 }
@@ -116,6 +117,13 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
         rp.set_char_unit(doc.styles.resolve_char_in(p.props.style.as_deref(), env.table.map(|t| &t.chr), &p.mark).size);
     }
     list_indents(&mut rp, p, env);
+    // An empty paragraph that ends a section shows no shading and no borders, whether the next
+    // section is continuous or starts a new page; one with text shows both, as does any other
+    // empty paragraph (measured in Word for Windows, #3975).
+    if p.section.is_some() && p.text.is_empty() {
+        rp.shading = None;
+        rp.borders = None;
+    }
     // ODF (XSL's box model): padding takes room whether or not a side has a border.
     if doc.settings.odf.is_some() {
         odf_padding(&mut rp);
@@ -596,7 +604,8 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
         x += c.adv;
     }
     let metric_notice = b.merge_metric_notices(cl.clusters.iter().map(|cluster| cluster.metric_notice));
-    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, metric_notice })
+    let substituted_mask = cl.clusters.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
+    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, metric_notice, substituted_mask })
 }
 
 /// A label's clusters (in visual order) and the glyphs they index, shaped and taken back out of

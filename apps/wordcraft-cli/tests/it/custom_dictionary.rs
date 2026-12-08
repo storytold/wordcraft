@@ -7,16 +7,17 @@ use serde_json::{Value, json};
 struct TempRoot(PathBuf);
 
 impl TempRoot {
-    fn remove(self) -> std::io::Result<()> {
-        let res = std::fs::remove_dir_all(&self.0);
-        std::mem::forget(self);
-        res
+    /// Removes the folder now, reporting a failure; the guard's drop then has no folder left to remove.
+    fn remove(mut self) -> std::io::Result<()> {
+        std::fs::remove_dir_all(std::mem::take(&mut self.0))
     }
 }
 
 impl Drop for TempRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
