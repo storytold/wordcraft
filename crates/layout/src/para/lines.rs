@@ -549,35 +549,42 @@ impl<'e> Breaker<'e> {
             let holds_text = object.is_some_and(|o| pl.text_objects.contains(&o));
             // A picture sits on the baseline of its run (raised or lowered by its position):
             // the line keeps that font's ascent and descent, and grows to fit it.
-            let (a, d) = if check_box {
+            let (a, d, single_h) = if check_box {
                 // Word sizes a line by a legacy check box as by text of the box's size (measured
                 // with Arial at 10 and 20 pt: a 20 pt box's line is 23 pt, times the spacing).
                 // The box is drawn on the unshifted baseline, so the line still holds all of it.
                 let (a, d) = st.line_extent();
                 let k = if st.ascent > 0.0 { c.obj_h / st.ascent } else { 1.0 };
-                ((a * k).max(c.obj_h), (d * k).max(c.obj_d))
+                let (ca, cd) = ((a * k).max(c.obj_h), (d * k).max(c.obj_d));
+                (ca, cd, ca + cd)
             } else if object.is_some() && c.obj_h + c.obj_d > 0.0 {
                 if math {
                     // Exact spacing keeps the run's baseline; tall math may overflow the
                     // fixed line box without moving adjacent text up by its denominator.
-                    if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { (st.ascent, st.descent) } else { (c.obj_h, c.obj_d) }
+                    let (a, d) = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { (st.ascent, st.descent) } else { (c.obj_h, c.obj_d) };
+                    (a, d, a + d)
                 } else {
                     ex.obj_asc = ex.obj_asc.max(c.obj_h);
                     // A lowered picture reaches below the baseline, with exact spacing no further
                     // than its height (the line's box is fixed; its baseline stays where it was).
                     let reach = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { c.obj_d.min(c.obj_h + c.obj_d) } else { c.obj_d };
                     ex.obj_desc = ex.obj_desc.max(reach);
-                    (st.ascent, st.descent)
+                    (st.ascent, st.descent, st.ascent + st.descent)
                 }
             } else {
                 // `obj_h` / `obj_d` are set on text clusters only under ruby text or merged atomic
-                // clusters whose components vary in height, which the line grows to fit.
+                // clusters whose components vary in height, which the line grows to fit; `run_h`
+                // keeps the tallest individual component height so multiple spacing does not sum
+                // independently maximised ascent and descent extents.
                 let (a, d) = st.line_extent();
-                (a.max(c.obj_h + st.shift), d.max(c.obj_d))
+                let a = a.max(c.obj_h + st.shift);
+                let d = d.max(c.obj_d);
+                let h = if c.run_h > 0.0 { c.run_h } else { a + d };
+                (a, d, h)
             };
             ex.asc = ex.asc.max(a);
             ex.desc = ex.desc.max(d);
-            ex.single = ex.single.max(a + d);
+            ex.single = ex.single.max(single_h);
             any = true;
             // Text needs its descent below the line; so do inline math (an object with its own
             // descent) and a check box. A line break ending the line is no text.

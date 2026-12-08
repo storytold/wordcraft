@@ -61,6 +61,7 @@ impl Slot {
             break_after: false,
             obj_h,
             obj_d,
+            run_h: 0.0,
             dot: false,
             kern: 0.0,
             font_notice: 0,

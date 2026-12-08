@@ -177,3 +177,45 @@ fn a_twin_fallback_keeps_the_twins_line_height() {
     assert!(line_height("AϷa", "Inter") > line_height("Aa", "Inter") + 1.0);
     assert!(line_height("A☐a", "Inter") > line_height("Aa", "Inter") + 1.0);
 }
+
+#[test]
+fn atomic_field_multiple_spacing_uses_tallest_component_height() {
+    crate::test_fonts();
+    let chr = wordcraft_doc::CharProps { font: Some("JetBrains Mono".into()), size: Some(10.0), ..Default::default() };
+    let mut text_para = wordcraft_doc::Paragraph::with_text("Aƀ", chr.clone());
+    text_para.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.5));
+    let mut text_doc = Document::new();
+    text_doc.body = vec![wordcraft_doc::para_block(text_para)];
+
+    let mut field_para = wordcraft_doc::Paragraph::default();
+    field_para.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.5));
+    field_para
+        .insert_object(
+            0,
+            wordcraft_doc::para::InlineObject::Field {
+                instr: "MERGEFIELD v".into(),
+                result: "Aƀ".into(),
+                locked: false,
+                dirty: false,
+                code: false,
+                form: String::new(),
+            },
+            &chr,
+        )
+        .unwrap();
+    let mut field_doc = Document::new();
+    field_doc.body = vec![wordcraft_doc::para_block(field_para)];
+
+    let first_height = |doc: &Document| {
+        let laid = layout(doc, &mut LayoutCache::new(), &LayoutOptions::default());
+        laid.pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.lines[0].height) } else { None })
+            .unwrap()
+    };
+
+    let text_h = first_height(&text_doc);
+    let field_h = first_height(&field_doc);
+    assert!((field_h - text_h).abs() < 0.01, "expected 1.5x atomic field height {field_h} to match plain text {text_h}");
+}
