@@ -141,13 +141,19 @@ fn row_margins(row: &wordcraft_doc::Row, defaults: [f32; 4]) -> [f32; 4] {
         .unwrap_or_else(|| props.partial_cell_margins.map_or(defaults, |sides| std::array::from_fn(|i| sides[i].unwrap_or(defaults[i]))))
 }
 
+/// The table-wide cell margins (top, left, bottom, right; points) before any row's or cell's own:
+/// side by side, the table's, else its style's, else Word's.
+pub fn table_margins(doc: &wordcraft_doc::Document, t: &Table) -> [f32; 4] {
+    let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
+    default_margins(t, style.as_ref())
+}
+
 /// The margins (top, left, bottom, right; points) of cell `cell` of row `row`: its own, else the
 /// row's exceptions, else the table's defaults. The layout uses the left and right ones as they are (the app's ruler
 /// measures a cell's indents from them) but gives every cell in a row the row's largest top and
 /// bottom margins.
 pub fn cell_margins(doc: &wordcraft_doc::Document, t: &Table, row: usize, cell: usize) -> [f32; 4] {
-    let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
-    let defaults = default_margins(t, style.as_ref());
+    let defaults = table_margins(doc, t);
     let Some(row) = t.rows.get(row) else { return defaults };
     let defaults = row_margins(row, defaults);
     row.cells.get(cell).map_or(defaults, |cell| cell.props.resolved_margins(defaults))

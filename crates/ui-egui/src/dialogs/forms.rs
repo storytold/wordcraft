@@ -208,8 +208,7 @@ impl CellMarginsForm {
         let (tp, _, _) = app.session.sel.focus.path.cell()?;
         let table = app.session.doc.table(app.session.sel.focus.story, &tp)?;
         let scale = crate::options::unit().pt_per_unit();
-        let style = table.props.style.as_deref().and_then(|id| app.session.doc.styles.table_style(id));
-        let margins = table.props.cell_margins.or_else(|| style.and_then(|s| s.parts.cell_margins)).unwrap_or([0.0, 5.4, 0.0, 5.4]);
+        let margins = wordcraft_layout::table_margins(&app.session.doc, table);
         let field = |value: f32, fallback: f32| if value.is_finite() { value.clamp(0.0, 144.0) / scale } else { fallback / scale };
         Some(Self { top: field(margins[0], 0.0), left: field(margins[1], 5.4), bottom: field(margins[2], 0.0), right: field(margins[3], 5.4) })
     }

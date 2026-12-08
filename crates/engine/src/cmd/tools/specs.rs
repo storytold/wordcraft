@@ -263,11 +263,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("table.cellMargins", "Cell Margins", "Table Layout › Alignment", |s, v| {
             let Some((tp, _, _)) = s.sel.focus.path.cell() else { return Err(CmdError::Disabled("not in a table".into())) };
             let story = s.sel.focus.story;
-            let current = {
-                let table = s.doc.table(story, &tp).ok_or_else(|| CmdError::Failed("no table".into()))?;
-                let style = table.props.style.as_deref().and_then(|id| s.doc.styles.table_style(id));
-                table.props.cell_margins.or(style.and_then(|st| st.parts.cell_margins)).unwrap_or([0.0, 5.4, 0.0, 5.4])
-            };
+            let table = s.doc.table(story, &tp).ok_or_else(|| CmdError::Failed("no table".into()))?;
+            let current = wordcraft_layout::table_margins(&s.doc, table);
             let m = [
                 p::f32(v, "top").unwrap_or(current[0]),
                 p::f32(v, "left").unwrap_or(current[1]),
@@ -275,7 +272,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 p::f32(v, "right").unwrap_or(current[3]),
             ]
             .map(|x| x.clamp(0.0, 144.0));
-            s.doc.table_mut(story, &tp)?.props.cell_margins = Some(m);
+            let props = &mut s.doc.table_mut(story, &tp)?.props;
+            props.cell_margins = Some(m);
+            props.partial_cell_margins = None;
             for path in s.doc.para_paths(story).into_iter().filter(|p| p.0.starts_with(&tp.0) && p.0.len() > tp.0.len()) {
                 s.doc.para_mut(story, &path)?.touch();
             }

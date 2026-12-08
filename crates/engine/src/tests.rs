@@ -11429,6 +11429,20 @@ fn table_cell_margins_preserves_unpassed_sides() {
     assert_eq!(margins, [0.0, 10.0, 0.0, 15.0]);
 }
 
+/// A file may list only some of a table's margin sides; changing another side keeps them.
+#[test]
+fn table_cell_margins_keeps_partial_table_sides() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    let (tp, _, _) = s.sel.focus.path.cell().unwrap();
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().props.partial_cell_margins = Some([None, None, None, Some(0.0)]);
+    let before = wordcraft_layout::table_margins(&s.doc, s.doc.table(StoryRef::Body, &tp).unwrap());
+
+    run(&mut s, "table.cellMargins", json!({"top": 20.0}));
+    let after = wordcraft_layout::table_margins(&s.doc, s.doc.table(StoryRef::Body, &tp).unwrap());
+    assert_eq!(after, [20.0, before[1], before[2], 0.0]);
+}
+
 #[test]
 fn headless_ui_requests_stay_bounded() {
     let mut s = s();
