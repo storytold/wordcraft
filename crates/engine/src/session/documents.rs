@@ -45,6 +45,7 @@ pub struct DocState {
     pub(super) pending: Option<CharProps>,
     pub(super) pending_at: Option<Pos>,
     pub(super) path: Option<PathBuf>,
+    pub(super) disk_stamp: Option<crate::io::FileStamp>,
     pub(super) file_name: Option<String>,
     pub(super) dirty: bool,
     pub(super) pending_move: Option<crate::cmd::moves::PendingMove>,
@@ -54,10 +55,6 @@ pub struct DocState {
     pub(super) new_header_parts: Vec<u32>,
     pub(super) hf_return: Option<Selection>,
     pub(super) hf_section: Option<usize>,
-    pub(super) review_style: Option<crate::cmd::review::StyleTarget>,
-    pub(super) review_para_fmt: Option<crate::cmd::review::ParaFmtTarget>,
-    pub(super) review_para_num: Option<crate::cmd::review::ParaNumTarget>,
-    pub(super) review_navigated: Option<crate::cmd::review::NavigatedTarget>,
     pub(super) history: Vec<Arc<Undo>>,
     pub(super) undo_evicted: u64,
     pub(super) redo: Vec<Arc<Undo>>,
@@ -107,6 +104,7 @@ impl DocState {
             pending: None,
             pending_at: None,
             path: None,
+            disk_stamp: None,
             file_name: None,
             dirty: false,
             pending_move: None,
@@ -116,10 +114,6 @@ impl DocState {
             new_header_parts: Vec::new(),
             hf_return: None,
             hf_section: None,
-            review_style: None,
-            review_para_fmt: None,
-            review_para_num: None,
-            review_navigated: None,
             history: Vec::new(),
             undo_evicted: 0,
             redo: Vec::new(),
@@ -216,6 +210,7 @@ impl Session {
             pending: _,
             pending_at: _,
             path: _,
+            disk_stamp: _,
             file_name: _,
             dirty: _,
             pending_move: _,
@@ -260,14 +255,13 @@ impl Session {
             widened: _,
             edit_marks: _,
             go_back_step: _,
-            review_style: _,
-            review_para_fmt: _,
-            review_para_num: _,
-            review_navigated: _,
             // Shared by every open document.
+            // Names the document it belongs to, so it never applies to another one.
+            review_target: _,
             user_dict_path: _,
             default_user_dict_path: _,
             clipboard: _,
+            clipboard_styles: _,
             clipboard_text: _,
             clipboard_html: _,
             clipboard_rtf: _,
@@ -324,6 +318,7 @@ impl Session {
             pending,
             pending_at,
             path,
+            disk_stamp,
             file_name,
             dirty,
             pending_move,
@@ -368,10 +363,6 @@ impl Session {
             widened,
             edit_marks,
             go_back_step,
-            review_style,
-            review_para_fmt,
-            review_para_num,
-            review_navigated,
         } = d;
         swap(&mut self.doc, doc);
         swap(&mut self.sel, sel);
@@ -379,6 +370,7 @@ impl Session {
         swap(&mut self.pending, pending);
         swap(&mut self.pending_at, pending_at);
         swap(&mut self.path, path);
+        swap(&mut self.disk_stamp, disk_stamp);
         swap(&mut self.file_name, file_name);
         swap(&mut self.dirty, dirty);
         swap(&mut self.pending_move, pending_move);
@@ -423,10 +415,6 @@ impl Session {
         swap(&mut self.widened, widened);
         swap(&mut self.edit_marks, edit_marks);
         swap(&mut self.go_back_step, go_back_step);
-        swap(&mut self.review_style, review_style);
-        swap(&mut self.review_para_fmt, review_para_fmt);
-        swap(&mut self.review_para_num, review_para_num);
-        swap(&mut self.review_navigated, review_navigated);
         // A picked Drawing Canvas member (#2637) belongs to the document left behind.
         self.member = None;
     }

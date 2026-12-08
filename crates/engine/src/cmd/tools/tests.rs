@@ -3703,6 +3703,32 @@ fn numbering_change_reject_preserves_later_authors_tracked_list_edit() {
     s_acc_a.run("review.accept", &json!({"next": false})).unwrap();
     s_acc_a.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(s_acc_a.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering, Some(NumRef { num: list2, level: 0 }));
+
+    // Branch 3: Author A removed the list (list1 -> None), Author B added bullets (None -> bullets_rm).
+    // Rejecting Author B's navigated fmt_change before resolving Author A restores None and keeps A's num_change.
+    let mut orig_rm = Document::from_text("Item");
+    let rm_list = Arc::make_mut(&mut orig_rm.numbering).add_list(ListKind::Numbered);
+    orig_rm.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num: rm_list, level: 0 });
+    let rev_rm = Document::from_text("Item");
+    let path_rm = std::env::temp_dir().join(format!("wc-numchange-two-author-rm-{}.docx", std::process::id()));
+    crate::io::save_path(&path_rm, &rev_rm).unwrap();
+    let mut s_rm = Session::new(orig_rm);
+    s_rm.run("review.compare", &json!({"path": path_rm.to_string_lossy(), "author": "Author A"})).unwrap();
+    let _ = std::fs::remove_file(&path_rm);
+    s_rm.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s_rm.run("review.trackingOptions", &json!({"trackFormatting": true})).unwrap();
+    s_rm.author = "Author B".into();
+    s_rm.sel = Selection::caret(wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 0 });
+    s_rm.run("para.bullets", &json!({})).unwrap();
+    assert!(s_rm.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering.is_some());
+
+    s_rm.sel = Selection::caret(wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 0 });
+    s_rm.run("review.nextChange", &json!({})).unwrap(); // ParaFmt (0..4) comes first strictly after caret 0:0
+    assert_eq!(s_rm.review_target.as_ref().and_then(|t| t.scope), Some(crate::cmd::review::Scope::ParaFmt));
+    s_rm.run("review.reject", &json!({"next": false})).unwrap();
+    let p_rm_after_rej_b = s_rm.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(p_rm_after_rej_b.props.numbering, None, "rejecting Author B restores Author A's un-numbered result");
+    assert!(p_rm_after_rej_b.props.num_change.is_some(), "Author A's numberingChange remains pending");
 }
 
 #[test]
@@ -4403,12 +4429,13 @@ fn empty_paragraph_coincident_revisions_navigation_and_resolution() {
     });
 
     let mut s_nav_empty = Session::new(doc_empty.clone());
+    let scope_of = |s: &Session| s.review_target.as_ref().and_then(|t| t.scope);
     s_nav_empty.run("review.nextChange", &json!({})).unwrap();
-    assert!(s_nav_empty.review_para_num.is_some(), "first nextChange in empty paragraph selects numbering change");
+    assert_eq!(scope_of(&s_nav_empty), Some(crate::cmd::review::Scope::ParaNum), "first nextChange in empty paragraph selects numbering change");
     s_nav_empty.run("review.nextChange", &json!({})).unwrap();
-    assert!(s_nav_empty.review_para_fmt.is_some(), "second nextChange advances to format change in empty paragraph");
+    assert_eq!(scope_of(&s_nav_empty), Some(crate::cmd::review::Scope::ParaFmt), "second nextChange advances to format change in empty paragraph");
     s_nav_empty.run("review.previousChange", &json!({})).unwrap();
-    assert!(s_nav_empty.review_para_num.is_some(), "previousChange moves back to numbering change in empty paragraph");
+    assert_eq!(scope_of(&s_nav_empty), Some(crate::cmd::review::Scope::ParaNum), "previousChange moves back to numbering change in empty paragraph");
 
     let mut s_empty = Session::new(doc_empty);
     // In empty paragraph, previousChange from initial caret selects the last change: the paragraph format revision
@@ -4471,12 +4498,15 @@ fn rejecting_format_and_numbering_restores_snapshot_numbering_not_formatting_bas
 fn accepting_numbering_then_rejecting_formatting_preserves_accepted_numbering() {
     use wordcraft_doc::props::{NumChange, NumRef};
 
+    // Case 1: fmt_change is earlier (rev 0) with a stale pre-compare numbering baseline (3:0),
+    // and num_change is later (rev 1, 7:2 -> 5:1). Accepting num_change updates the stale baseline
+    // so rejecting the earlier fmt_change preserves 5:1.
     let mut p = wordcraft_doc::props::ParaProps {
         numbering: Some(NumRef { num: 5, level: 1 }),
-        num_change: Some(Box::new(NumChange::for_numbering(0, Some(NumRef { num: 7, level: 2 })))),
+        num_change: Some(Box::new(NumChange::for_numbering(1, Some(NumRef { num: 7, level: 2 })))),
         align: Some(wordcraft_doc::props::Align::Center),
         fmt_change: Some(Box::new(wordcraft_doc::props::PropChange {
-            rev: 1,
+            rev: 0,
             old: wordcraft_doc::props::ParaProps { numbering: Some(NumRef { num: 3, level: 0 }), align: None, ..Default::default() },
         })),
         ..Default::default()
@@ -4494,6 +4524,22 @@ fn accepting_numbering_then_rejecting_formatting_preserves_accepted_numbering() 
         Some(NumRef { num: 5, level: 1 }),
         "rejecting formatting does not overwrite previously accepted numbering with stale baseline"
     );
+
+    // Case 2: later non-numbering fmt_change (rev 1, alignment only) keeps cur_eff (5:1) across accept+reject.
+    let mut p2 = wordcraft_doc::props::ParaProps {
+        numbering: Some(NumRef { num: 5, level: 1 }),
+        num_change: Some(Box::new(NumChange::for_numbering(0, Some(NumRef { num: 7, level: 2 })))),
+        align: Some(wordcraft_doc::props::Align::Center),
+        fmt_change: Some(Box::new(wordcraft_doc::props::PropChange {
+            rev: 1,
+            old: wordcraft_doc::props::ParaProps { numbering: Some(NumRef { num: 5, level: 1 }), align: None, ..Default::default() },
+        })),
+        ..Default::default()
+    };
+    crate::cmd::fmt_revisions::resolve_para_num(&mut p2, true);
+    crate::cmd::fmt_revisions::resolve_para_fmt(&mut p2, false);
+    assert_eq!(p2.align, None);
+    assert_eq!(p2.numbering, Some(NumRef { num: 5, level: 1 }));
 }
 
 #[test]
@@ -4603,19 +4649,20 @@ fn empty_paragraph_navigated_mark_format_resolves_without_clobbering_numbering()
     });
 
     let mut s = Session::new(doc);
+    let scope_of = |s: &Session| s.review_target.as_ref().and_then(|t| t.scope);
     // In empty paragraph with num_change and mark.fmt_change:
     // First nextChange targets the numbering revision
     s.run("review.nextChange", &json!({})).unwrap();
-    assert!(s.review_para_num.is_some(), "first nextChange targets numbering revision");
+    assert_eq!(scope_of(&s), Some(crate::cmd::review::Scope::ParaNum), "first nextChange targets numbering revision");
     // Second nextChange targets the mark format revision
     s.run("review.nextChange", &json!({})).unwrap();
-    assert!(s.review_para_num.is_none(), "second nextChange targets mark format revision");
+    assert_eq!(scope_of(&s), None, "second nextChange targets mark format revision");
 
     // previousChange from coincident mark format returns to the numbering revision via index
     s.run("review.previousChange", &json!({})).unwrap();
-    assert!(s.review_para_num.is_some(), "previousChange returns to numbering revision");
+    assert_eq!(scope_of(&s), Some(crate::cmd::review::Scope::ParaNum), "previousChange returns to numbering revision");
     s.run("review.nextChange", &json!({})).unwrap();
-    assert!(s.review_para_num.is_none(), "nextChange steps back to mark format revision");
+    assert_eq!(scope_of(&s), None, "nextChange steps back to mark format revision");
 
     // Accepting the navigated mark format revision should resolve mark formatting and keep num_change
     s.run("review.accept", &json!({})).unwrap();
@@ -4652,7 +4699,11 @@ fn empty_paragraph_navigated_mark_ins_del_resolves_without_clobbering_numbering(
     // In empty paragraph with num_change and mark.ins:
     // First nextChange targets the numbering revision
     s.run("review.nextChange", &json!({})).unwrap();
-    assert!(s.review_para_num.is_some(), "first nextChange targets numbering revision");
+    assert_eq!(
+        s.review_target.as_ref().and_then(|t| t.scope),
+        Some(crate::cmd::review::Scope::ParaNum),
+        "first nextChange targets numbering revision"
+    );
     // Second nextChange targets the mark insert revision
     s.run("review.nextChange", &json!({})).unwrap();
 
@@ -4683,9 +4734,9 @@ fn navigated_review_state_does_not_leak_across_documents_to_suppress_numbering()
     });
 
     let mut s = Session::new(doc_a);
-    // Navigate in Document A: sets review_navigated target for Doc A
+    // Navigate in Document A: sets review_target for Doc A
     s.run("review.nextChange", &json!({})).unwrap();
-    assert!(s.review_navigated.is_some(), "navigation set in Document A");
+    assert!(s.review_target.is_some(), "navigation set in Document A");
 
     // Document B: has a numbering change on the paragraph and an inserted run at offset 0.
     let mut doc_b = Document::from_text("Item");
@@ -4807,7 +4858,7 @@ fn review_navigation_and_formatting_edge_cases() {
 
     let mut s_ov1 = Session::new(doc_overlap.clone());
     s_ov1.run("review.nextChange", &json!({})).unwrap(); // selects para_fmt
-    assert!(s_ov1.review_para_fmt.is_some());
+    assert_eq!(s_ov1.review_target.as_ref().and_then(|t| t.scope), Some(crate::cmd::review::Scope::ParaFmt));
     s_ov1.run("review.accept", &json!({})).unwrap();
     let p_ov1 = s_ov1.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
     assert!(p_ov1.props.fmt_change.is_none(), "navigated para_fmt resolved");
@@ -4816,7 +4867,7 @@ fn review_navigation_and_formatting_edge_cases() {
     let mut s_ov2 = Session::new(doc_overlap);
     s_ov2.run("review.nextChange", &json!({})).unwrap(); // para_fmt
     s_ov2.run("review.nextChange", &json!({})).unwrap(); // run fmt_change
-    assert!(s_ov2.review_para_fmt.is_none());
+    assert_eq!(s_ov2.review_target.as_ref().and_then(|t| t.scope), None);
     s_ov2.run("review.accept", &json!({})).unwrap();
     let p_ov2 = s_ov2.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
     assert!(p_ov2.runs[0].props.fmt_change.is_none(), "navigated run fmt_change resolved");
@@ -4873,11 +4924,11 @@ fn review_navigation_and_formatting_edge_cases() {
     });
 
     let mut s_multi = Session::new(doc_m1);
-    let id_1 = s_multi.document_id();
+    let _id_1 = s_multi.document_id();
     let snap = s_multi.edit_snapshot();
     s_multi.run("review.nextChange", &json!({})).unwrap(); // num_change
     s_multi.run("review.nextChange", &json!({})).unwrap(); // mark.fmt_change
-    assert!(s_multi.review_para_num.is_none() && s_multi.review_navigated.is_some());
+    assert!(s_multi.review_target.as_ref().is_some_and(|t| t.scope.is_none()));
 
     let mut doc_m2 = Document::from_text("");
     doc_m2.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.num_change =
@@ -4889,19 +4940,13 @@ fn review_navigation_and_formatting_edge_cases() {
         move_name: None,
         date_utc: None,
     });
-    let id_2 = s_multi.add_document(doc_m2);
+    let _id_2 = s_multi.add_document(doc_m2);
     s_multi.run("review.nextChange", &json!({})).unwrap();
-    assert!(s_multi.review_para_num.is_some(), "doc 2 navigated to num_change");
-
-    s_multi.switch_document(id_1).unwrap();
-    assert!(s_multi.review_para_num.is_none() && s_multi.review_navigated.is_some(), "doc 1 kept its mark.fmt_change target across switch");
-    s_multi.switch_document(id_2).unwrap();
-    assert!(s_multi.review_para_num.is_some(), "doc 2 kept its num_change target");
-    s_multi.switch_document(id_1).unwrap();
+    assert_eq!(s_multi.review_target.as_ref().and_then(|t| t.scope), Some(crate::cmd::review::Scope::ParaNum), "doc 2 navigated to num_change");
 
     // Restoring snapshot clears post-snapshot navigation targets.
     s_multi.restore(snap);
-    assert!(s_multi.review_navigated.is_none() && s_multi.review_para_num.is_none() && s_multi.review_para_fmt.is_none());
+    assert!(s_multi.review_target.is_none());
 }
 
 /// #3518: every run and paragraph mark of a story, as (story, path, lang, noProof) rows.

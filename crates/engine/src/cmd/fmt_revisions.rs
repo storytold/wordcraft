@@ -275,7 +275,7 @@ fn strip_row(r: &RowProps) -> RowProps {
     RowProps { fmt_change: None, ..r.clone() }
 }
 fn strip_cell(c: &CellProps) -> CellProps {
-    CellProps { fmt_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
+    CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
 }
 fn strip_section(s: &SectionProps) -> SectionProps {
     SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
@@ -557,13 +557,20 @@ pub fn resolve_para_fmt(p: &mut ParaProps, accept: bool) {
 }
 
 /// Like [`resolve_para_fmt`], preserving effective numbering across a style restoration when a
-/// separate parseable numbering change is still pending and `styles` is provided.
+/// separate parseable numbering change is still pending and `styles` is provided (unless this
+/// formatting revision itself stacked a later list edit on top of `num_change`).
 pub fn resolve_para_fmt_with_styles(p: &mut ParaProps, accept: bool, styles: Option<&StyleSheet>) {
     let Some(ch) = p.fmt_change.take() else { return };
     if !accept {
-        let num = if p.num_change.as_ref().is_some_and(|nc| nc.is_parseable()) {
+        let cur_eff = effective_num(p, styles);
+        let ch_old_eff = effective_num(&ch.old, styles);
+        let keep_pending_num = p.num_change.as_ref().is_some_and(|nc| {
+            let snap_eff = nc.snapshot.filter(|n| n.num != 0);
+            let stacked_list_edit = ch.rev > nc.rev && ch_old_eff != cur_eff && ch_old_eff != snap_eff;
+            nc.is_parseable() && !stacked_list_edit
+        });
+        let num = if keep_pending_num {
             if let Some(st) = styles {
-                let cur_eff = effective_num(p, Some(st));
                 let old_style_num = style_active_num(Some(st), ch.old.style.as_deref());
                 rebase_numbering_for_style(cur_eff, old_style_num)
             } else {
@@ -588,9 +595,9 @@ pub fn resolve_para_num(p: &mut ParaProps, accept: bool) {
 
 /// Like [`resolve_para_num`], rebasing `fmt_change.old.numbering` with style inheritance when `styles` is provided.
 ///
-/// If a later formatting revision (`fc.rev != ch.rev`) stacked its own list change on top of this
-/// numbering change, rejecting the numbering change keeps the later author's current list and
-/// rebases `fmt_change.old.numbering` to this change's snapshot instead of clobbering the later edit.
+/// If a later formatting revision (`fc.rev > ch.rev`) stacked its own list change on top of this
+/// numbering change, accepting keeps the later author's pre-edit baseline untouched, and rejecting
+/// keeps the later author's current list while rebasing `fmt_change.old.numbering` to this change's snapshot.
 pub fn resolve_para_num_with_styles(p: &mut ParaProps, accept: bool, styles: Option<&StyleSheet>) {
     let Some(ch) = p.num_change.take() else { return };
     let parseable = ch.is_parseable();
@@ -598,12 +605,15 @@ pub fn resolve_para_num_with_styles(p: &mut ParaProps, accept: bool, styles: Opt
     let snap_eff = ch.snapshot.filter(|n| n.num != 0);
     let stacked_fmt_num = p.fmt_change.as_ref().is_some_and(|fc| {
         let fc_old_eff = effective_num(&fc.old, styles);
-        fc.rev != ch.rev && fc_old_eff != cur_eff && fc_old_eff != snap_eff
+        fc.rev > ch.rev && fc_old_eff != cur_eff && fc_old_eff != snap_eff
     });
     if !accept && parseable && !stacked_fmt_num {
         p.numbering = ch.snapshot;
     }
     if accept || parseable {
+        // When a later revision stacked its own list change on an explicit previous list
+        // (`old.numbering` present), accepting this numbering change leaves that later author's
+        // baseline intact. A stripped/absent `old.numbering` still syncs to `cur_eff`.
         if accept && stacked_fmt_num && p.fmt_change.as_ref().is_some_and(|fc| effective_num(&fc.old, styles).is_some()) {
             return;
         }
@@ -678,10 +688,13 @@ pub fn resolve_row(r: &mut Row, accept: bool) {
     }
 }
 
-/// Accept or reject a cell's change. Merges are the table's structure, not formatting: they stay.
+/// Accept or reject a cell's changes. Merges are the table's structure, not formatting: they stay.
+/// A tracked merge or split of the cell is dropped either way, its cells left as they are (Word
+/// for Windows).
 pub fn resolve_cell(c: &mut Cell, accept: bool) {
+    c.props.merge_change = None;
     if let Some(ch) = c.props.fmt_change.take().filter(|_| !accept) {
-        c.props = CellProps { fmt_change: None, span: c.props.span, vmerge: c.props.vmerge, ..ch.old };
+        c.props = CellProps { fmt_change: None, merge_change: None, span: c.props.span, vmerge: c.props.vmerge, ..ch.old };
     }
 }
 
@@ -731,6 +744,11 @@ pub fn row_diff(r: &RowProps) -> Vec<Value> {
 pub fn cell_diff(c: &CellProps) -> Vec<Value> {
     c.fmt_change
         .as_ref()
-        .map(|ch| diff(&CellProps { fmt_change: None, ..ch.old.clone() }, &CellProps { fmt_change: None, ..c.clone() }))
+        .map(|ch| {
+            diff(
+                &CellProps { fmt_change: None, merge_change: None, ..ch.old.clone() },
+                &CellProps { fmt_change: None, merge_change: None, ..c.clone() },
+            )
+        })
         .unwrap_or_default()
 }
