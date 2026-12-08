@@ -591,3 +591,16 @@ fn styled_fallback_preserves_required_shaping() {
         }
     }
 }
+
+#[test]
+fn missing_calibri_without_carlito_reports_the_drawn_fallback() {
+    let db = FontDb::with_font_dirs(Vec::new());
+    db.set_system_fallback(false);
+    db.faces.write().unwrap().retain(|face| !face.family.eq_ignore_ascii_case("Carlito"));
+    assert!(!db.has_family("Carlito"));
+
+    let word = crate::word::core_metric_font("Calibri").unwrap();
+    let resolved = crate::word::resolve_with_db(&db, word, false, false);
+    assert!(!crate::word::metric_compatible(word, &resolved.face.family));
+    assert!(db.has_family(&resolved.face.family), "the notice names the face actually drawn");
+}
