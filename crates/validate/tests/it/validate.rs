@@ -8433,18 +8433,6 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         "2026-12-02T15:04:05\u{2212}05:00",
         "2026-12-02T15:04:05+27:00",
         "2026-12-02T15:04:05-26:00",
-        // Unseparated dot-fraction × out-of-range offset law-disagreement region:
-        // total minutes in (780, 1500) or (-1500, -720), plus hour-24 carry-overs (±24:60..=±24:99)
-        "2026-12-02T15:04:05.1+13:01",
-        "2026-12-02T15:04:05.1-12:01",
-        "2026-12-02T15:04:05.1234+14:00",
-        "2026-12-02T15:04:05.1234-14:00",
-        "2026-12-02T15:04:05.1+14:01",
-        "2026-12-02T15:04:05.1-14:01",
-        "2026-12-02T15:04:05.1+24:59",
-        "2026-12-02T15:04:05.1-24:59",
-        "2026-12-02T15:04:05.1+24:60",
-        "2026-12-02T15:04:05.1-24:60",
         // Unmeasured reduced-precision suffixes (§4)
         "2026+02:00",
         "2026z",
@@ -8636,4 +8624,62 @@ fn coreprop_timestamp_non_ascii_abstains_without_panicking() {
     let cre_report = validate(&doc_with_core_xml(&core_xml_with_created(&overlong_unicode)));
     assert_eq!(cre_report.verdict, Verdict::Incomplete, "overlong non-ASCII created: {cre_report:?}");
     assert!(!cre_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{cre_report:?}");
+}
+
+#[test]
+fn coreprop_timestamp_out_of_window_dot_fraction_offsets_refuse() {
+    // Clean-carrier control from RESULTS4/RESULTS5 opens cleanly.
+    let control = validate(&doc_with_core_xml(&core_xml_with_modified("2026-12-02T15:04:05.1+05:00")));
+    assert_eq!(control.verdict, Verdict::Pass, "clean control: {control:?}");
+    assert!(control.findings.is_empty(), "clean control: {:?}", control.findings);
+    assert!(control.checks_run.contains(&"COREPROP-TIMESTAMP"));
+
+    // RESULTS5 (13 contested cells, incl. total-840 pins +13:60 and +14:00),
+    // RESULTS4 outer cells (incl. +25:00 lengths 1,2,3,4,5,7,8 and ±99:99),
+    // and previously abstained out-of-window dot-fraction offsets all refuse as timezone.
+    for val in [
+        "2026-12-02T15:04:05.1+12:61",
+        "2026-12-02T15:04:05.1+13:01",
+        "2026-12-02T15:04:05.1+13:60",
+        "2026-12-02T15:04:05.1+13:61",
+        "2026-12-02T15:04:05.1+14:00",
+        "2026-12-02T15:04:05.1234+14:00",
+        "2026-12-02T15:04:05.1+14:01",
+        "2026-12-02T15:04:05.1+15:00",
+        "2026-12-02T15:04:05.1-12:01",
+        "2026-12-02T15:04:05.1-12:61",
+        "2026-12-02T15:04:05.1-13:00",
+        "2026-12-02T15:04:05.1-13:61",
+        "2026-12-02T15:04:05.1-14:00",
+        "2026-12-02T15:04:05.1234-14:00",
+        "2026-12-02T15:04:05.1-14:01",
+        "2026-12-02T15:04:05.1-15:00",
+        "2026-12-02T15:04:05.1+24:59",
+        "2026-12-02T15:04:05.1-24:59",
+        "2026-12-02T15:04:05.1+24:60",
+        "2026-12-02T15:04:05.1-24:60",
+        "2026-12-02T15:04:05.1+25:00",
+        "2026-12-02T15:04:05.12+25:00",
+        "2026-12-02T15:04:05.123+25:00",
+        "2026-12-02T15:04:05.1234+25:00",
+        "2026-12-02T15:04:05.12345+25:00",
+        "2026-12-02T15:04:05.1234567+25:00",
+        "2026-12-02T15:04:05.12345678+25:00",
+        "2026-12-02T15:04:05.1+25:01",
+        "2026-12-02T15:04:05.1+25:61",
+        "2026-12-02T15:04:05.1+26:39",
+        "2026-12-02T15:04:05.1+26:40",
+        "2026-12-02T15:04:05.1+99:99",
+        "2026-12-02T15:04:05.1-25:00",
+        "2026-12-02T15:04:05.1-25:01",
+        "2026-12-02T15:04:05.1-26:39",
+        "2026-12-02T15:04:05.1-99:99",
+    ] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(val)));
+        assert_eq!(report.verdict, Verdict::Fail, "{val}: {report:?}");
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{val}");
+        assert!(f.message.starts_with("coreprops/dcterms-modified/timezone:"), "{val}: {:?}", f.message);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{val}");
+    }
 }

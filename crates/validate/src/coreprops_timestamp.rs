@@ -3,10 +3,9 @@
 //! Contract (Family-Level Measured Predicate Contract — see `crates/validate/corpus/EVIDENCE.md`):
 //! - Every `TimestampOutcome::Refuse(reason)` -> `COREPROP-TIMESTAMP` Error (`Observed`) is backed
 //!   by a family-level predicate measured against desktop Word (Windows Word, probe v2) on its own
-//!   syntactic branch, with bracketed cliffs + persistence samples, mechanism separation (unseparated
-//!   slices such as `+12:61..=+12:99` / `-11:61..=-11:99`, and on dot-fraction datetimes the full
-//!   law-disagreement region `(780, 1500)` / `(-1500, -720)` plus `±24:60..=±24:99` carry-overs,
-//!   abstain), and validated-slot invariance.
+//!   syntactic branch, with bracketed cliffs + persistence samples, mechanism separation (on bare
+//!   datetimes, unseparated carry-over slices `+12:61..=+12:99` / `-11:61..=-11:99` abstain), and
+//!   validated-slot invariance.
 //! - Measured opening cells return `TimestampOutcome::Open` (no finding).
 //! - Everything outside the measured predicates returns `TimestampOutcome::Unprobed` (abstains;
 //!   no finding). There is no catch-all lexical fallback and no library RFC 3339 / chrono
@@ -223,25 +222,6 @@ fn is_measured_refuse_colon_offset(sign: i32, hh: u8, mm: u8, total: i32) -> boo
     }
 }
 
-/// Out-of-range colon offset refused after a dot fraction: only in the law-agreement region
-/// (`hh >= 25`, so `total >= 1500` or `total <= -1500`) within the measured refusal envelope
-/// (`-1500 <= total <= +1599`: `+25:00..=+25:99`, `+26:00..=+26:39`, and `-25:00`), where both
-/// candidate fractional-offset parser laws (a total-minute limit of 840 and an hour-field check
-/// `hh <= 14` with unchecked two-digit minutes) agree on refusal and `+25:00` is the sole
-/// measured out-of-range fraction persistence cell (1, 4, 7 digits; `-25:00` is law-agreement
-/// only, not a separate measured negative cliff).
-/// Abstains across the full law-disagreement region: colon offsets with total minutes in
-/// `(780, 1500)` or `(-1500, -720)` (including `+13:01..=+24:59`, `-24:59..=-12:01`, and
-/// carry-overs `+12:61..=+12:99` / `-11:61..=-11:99`) plus hour-24 carry-overs `+24:60..=+24:99`
-/// and `-24:60`.
-fn is_law_agreed_refuse_fraction_colon_offset(sign: i32, hh: u8, total: i32) -> bool {
-    match sign {
-        1 => hh >= 25 && total <= OFFSET_REFUSE_POS_MAX_MINUTES,
-        -1 => hh >= 25 && total >= OFFSET_REFUSE_NEG_MIN_MINUTES,
-        _ => false,
-    }
-}
-
 fn classify_colon_offset_tail(tail: &str) -> Option<TimestampOutcome> {
     let (sign, hh, mm, total) = decode_colon_offset(tail.as_bytes())?;
     if (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total) {
@@ -280,11 +260,11 @@ fn classify_dot_fraction_tail(tail: &str) -> Option<TimestampOutcome> {
     if tz == "z" {
         return Some(TimestampOutcome::Refuse(RefuseReason::Timezone));
     }
-    let (sign, hh, _, total) = decode_colon_offset(tz.as_bytes())?;
+    let (_, _, _, total) = decode_colon_offset(tz.as_bytes())?;
     if (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total) {
         return Some(if digits <= 3 { TimestampOutcome::Open } else { TimestampOutcome::Refuse(RefuseReason::Fraction) });
     }
-    is_law_agreed_refuse_fraction_colon_offset(sign, hh, total).then_some(TimestampOutcome::Refuse(RefuseReason::Timezone))
+    Some(TimestampOutcome::Refuse(RefuseReason::Timezone))
 }
 
 fn match_modified_invalid_calendar_or_clock(raw: &str) -> Option<TimestampOutcome> {
@@ -800,7 +780,6 @@ mod tests {
         }
         for unprobed in [
             "2026-12-02T15:04:05+12:61",
-            "2026-12-02T15:04:05.12+12:61",
             "2026-12-02T15:04:05-11:61",
             "2026-12-02T15:04:05+27:00",
             "2026-12-02T15:04:05-26:00",
@@ -851,6 +830,7 @@ mod tests {
             assert!(classify_timestamp(CoreTimestampKind::Modified, &pos) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{pos}");
             assert!(classify_timestamp(CoreTimestampKind::Modified, &neg) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{neg}");
         }
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "2026-12-02T15:04:05.1+05:00") == TimestampOutcome::Open);
         for refuse_tz in [
             "2026-12-02T15:04:05.1z",
             "2026-12-02T15:04:05.12z",
@@ -859,12 +839,48 @@ mod tests {
             "2026-12-02T15:04:05.12345678z",
             "2026-12-02T15:04:05.123456789z",
             "2026-12-02T15:04:05.1234567890123456z",
+            // RESULTS5 inner contested cells (totals +781..+900, -780..-900) + total-840 pins (+13:60, +14:00)
+            "2026-12-02T15:04:05.1+12:61",
+            "2026-12-02T15:04:05.12+12:61",
+            "2026-12-02T15:04:05.1+13:01",
+            "2026-12-02T15:04:05.1+13:60",
+            "2026-12-02T15:04:05.1+13:61",
+            "2026-12-02T15:04:05.1+14:00",
+            "2026-12-02T15:04:05.1234+14:00",
+            "2026-12-02T15:04:05.1+14:01",
+            "2026-12-02T15:04:05.1234+14:01",
+            "2026-12-02T15:04:05.1+15:00",
+            "2026-12-02T15:04:05.1-12:01",
+            "2026-12-02T15:04:05.1-12:61",
+            "2026-12-02T15:04:05.1-13:00",
+            "2026-12-02T15:04:05.1-13:61",
+            "2026-12-02T15:04:05.1-14:00",
+            "2026-12-02T15:04:05.1234-14:00",
+            "2026-12-02T15:04:05.1-14:01",
+            "2026-12-02T15:04:05.1234-14:01",
+            "2026-12-02T15:04:05.1-15:00",
+            // Interpolated segment & RESULTS4 outer cells (totals +1499..+6059, -1500..-6059)
+            "2026-12-02T15:04:05.1+24:59",
+            "2026-12-02T15:04:05.1-24:59",
+            "2026-12-02T15:04:05.1+24:60",
+            "2026-12-02T15:04:05.1-24:60",
             "2026-12-02T15:04:05.1+25:00",
+            "2026-12-02T15:04:05.12+25:00",
+            "2026-12-02T15:04:05.123+25:00",
             "2026-12-02T15:04:05.1234+25:00",
+            "2026-12-02T15:04:05.12345+25:00",
+            "2026-12-02T15:04:05.1234567+25:00",
+            "2026-12-02T15:04:05.12345678+25:00",
+            "2026-12-02T15:04:05.1+25:01",
             "2026-12-02T15:04:05.1+25:61",
             "2026-12-02T15:04:05.1+26:39",
+            "2026-12-02T15:04:05.1+26:40",
+            "2026-12-02T15:04:05.1+99:99",
             "2026-12-02T15:04:05.1-25:00",
             "2026-12-02T15:04:05.1234-25:00",
+            "2026-12-02T15:04:05.1-25:01",
+            "2026-12-02T15:04:05.1-26:39",
+            "2026-12-02T15:04:05.1-99:99",
         ] {
             assert!(classify_timestamp(CoreTimestampKind::Modified, refuse_tz) == TimestampOutcome::Refuse(RefuseReason::Timezone), "{refuse_tz}");
         }
@@ -874,26 +890,7 @@ mod tests {
                 "{time_only_comma}"
             );
         }
-        for unprobed in [
-            "2026-12-02T15:04:05.",
-            "2026-12-02T15:04:05.abcZ",
-            "2026-12-02T15:04:05.1+13:01",
-            "2026-12-02T15:04:05.1-12:01",
-            "2026-12-02T15:04:05.1234+14:00",
-            "2026-12-02T15:04:05.1234-14:00",
-            "2026-12-02T15:04:05.1+13:61",
-            "2026-12-02T15:04:05.1-13:61",
-            "2026-12-02T15:04:05.1+14:01",
-            "2026-12-02T15:04:05.1-14:01",
-            "2026-12-02T15:04:05.1234+14:01",
-            "2026-12-02T15:04:05.1234-14:01",
-            "2026-12-02T15:04:05.1+24:59",
-            "2026-12-02T15:04:05.1-24:59",
-            "2026-12-02T15:04:05.1+24:60",
-            "2026-12-02T15:04:05.1-24:60",
-            "2026-12-02T15:04:05.1+26:40",
-            "2026-12-02T15:04:05.1-25:01",
-        ] {
+        for unprobed in ["2026-12-02T15:04:05.", "2026-12-02T15:04:05.abcZ"] {
             assert!(classify_timestamp(CoreTimestampKind::Modified, unprobed) == TimestampOutcome::Unprobed, "{unprobed}");
         }
     }
