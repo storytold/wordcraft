@@ -2130,8 +2130,7 @@ fn opc_part_operative_clean(walk: &OpcWalkOutcome, capped: bool, guard: &ParseGu
 /// Clause helper for `Event::Text`: returns `(inventory_ok, operative_ok)`.
 fn opc_text_clean(e: &quick_xml::events::BytesText<'_>, depth: usize) -> (bool, bool) {
     let inventory_ok = if depth == 0 { crate::scan::is_whitespace(e) } else { !e.windows(3).any(|bytes| bytes == b"]]>") };
-    let operative_ok =
-        inventory_ok && !e.iter().any(|&byte| matches!(byte, b'&' | b'<')) && (depth < 2 || crate::scan::is_whitespace(e));
+    let operative_ok = inventory_ok && !e.iter().any(|&byte| matches!(byte, b'&' | b'<')) && (depth < 2 || crate::scan::is_whitespace(e));
     (inventory_ok, operative_ok)
 }
 
@@ -2604,13 +2603,9 @@ fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> Pars
 
     let mut rels = Vec::new();
     let mut capped = false;
-    let walk = parse_opc_children(
-        text,
-        b"Relationships",
-        b"http://schemas.openxmlformats.org/package/2006/relationships",
-        guard,
-        |e, _| push_rel(dir, e, &mut rels, cap, &mut capped),
-    );
+    let walk = parse_opc_children(text, b"Relationships", b"http://schemas.openxmlformats.org/package/2006/relationships", guard, |e, _| {
+        push_rel(dir, e, &mut rels, cap, &mut capped)
+    });
     let operative_clean = opc_part_operative_clean(&walk, capped, guard);
     if !operative_clean {
         for rel in &mut rels {
@@ -2806,246 +2801,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn content_types_of_value_preserves_taint_while_of_matches_legacy() {
-        let xml = concat!(
-            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
-            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
-            r#"<Override PartName="/word/clean.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
-            r#"<Override PartName="/word/charref.xml" ContentType="application/&#x78;ml"/>"#,
-            r#"<Override PartName="/word/combo.xml" ContentType="application/&#x78;ml+a&amp;b"/>"#,
-            r#"<Override PartName="/word/entity.xml" ContentType="&ct;"/>"#,
-            r#"</Types>"#,
-        );
-        let mut ct = ContentTypes::default();
-        let mut guard = ParseGuard::new(1000, 64);
-        let capped = parse_content_types(xml, &mut ct, 100, &mut guard);
-        assert!(!capped);
-        assert!(ct.incomplete, "general entity in Override marks ContentTypes incomplete");
-
-        assert_eq!(ct.of_value("word/clean.xml"), Some(&AttrValue::Clean(MAIN_CONTENT_TYPE.to_string())));
-        assert_eq!(ct.of("word/clean.xml"), Some(MAIN_CONTENT_TYPE));
-
-        assert_eq!(ct.of_value("word/charref.xml"), Some(&AttrValue::Escaped("application/xml".to_string(), RefKindMask::CHAR_REF)));
-        assert_eq!(ct.of("word/charref.xml"), Some("application/xml"));
-
-        assert_eq!(
-            ct.of_value("word/combo.xml"),
-            Some(&AttrValue::Escaped("application/xml+a&b".to_string(), RefKindMask::CHAR_REF | RefKindMask::PREDEFINED_XML))
-        );
-        assert_eq!(ct.of("word/combo.xml"), Some("application/xml+a&b"));
-
-        // Entity-obscured ContentType retains GENERAL_ENTITY provenance in `of_value`
-        // (distinguishable from a part with no recorded Override), while legacy `of` withholds.
-        assert_eq!(ct.of_value("word/entity.xml"), Some(&AttrValue::Escaped("&ct;".to_string(), RefKindMask::GENERAL_ENTITY)));
-        assert_eq!(ct.of("word/entity.xml"), None);
-        assert_eq!(ct.of_value("word/no-override.xml"), None);
-        assert_eq!(ct.of("word/no-override.xml"), None);
-    }
-
-    #[test]
-    fn parse_rels_withholds_tainted_target_and_tainted_target_mode() {
-        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
-
-        // Directly obscured Target is withheld and drops completeness.
-        let obscured_target = format!(r#"<Relationships xmlns="{rels_ns}"><Relationship Id="r1" Type="{rel_type}" Target="&t;"/></Relationships>"#);
-        let mut guard = ParseGuard::new(1000, 64);
-        let (rels, capped, complete, inventory_complete) = parse_rels("word", &obscured_target, &[], 100, &mut guard);
-        assert!(!capped);
-        assert!(rels.is_empty(), "entity-obscured Target must be withheld");
-        assert!(!complete);
-        assert!(!inventory_complete);
-
-        // Directly obscured TargetMode is withheld (never treated as omitted Internal).
-        let obscured_mode = format!(
-            r#"<Relationships xmlns="{rels_ns}"><Relationship Id="r1" Type="{rel_type}" Target="media/a.png" TargetMode="&mode;"/></Relationships>"#
-        );
-        let mut guard = ParseGuard::new(1000, 64);
-        let (rels, capped, complete, inventory_complete) = parse_rels("word", &obscured_mode, &[], 100, &mut guard);
-        assert!(!capped);
-        assert!(rels.is_empty(), "entity-obscured TargetMode must be withheld");
-        assert!(!complete);
-        assert!(!inventory_complete);
-
-        // Character references in Id, Target, and TargetMode remain operative.
-        let charref_rels = format!(
-            concat!(
-                r#"<Relationships xmlns="{ns}">"#,
-                r#"<Relationship Id="r&#x31;" Type="{ty}" Target="media/&#x61;.png" TargetMode="Ext&#x65;rnal"/>"#,
-                r#"<Relationship Id="r2" Type="{ty}" Target="media/&#x62;.png" TargetMode="Int&#x65;rnal"/>"#,
-                r#"</Relationships>"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let mut guard = ParseGuard::new(1000, 64);
-        let (rels, capped, complete, inventory_complete) = parse_rels("word", &charref_rels, &[], 100, &mut guard);
-        assert!(!capped);
-        assert!(complete);
-        assert!(inventory_complete);
-        assert_eq!(rels.len(), 2);
-
-        assert_eq!(rels[0].id_value(), Some(&AttrValue::Escaped("r1".to_string(), RefKindMask::CHAR_REF)));
-        assert_eq!(rels[0].target_value(), Some(&AttrValue::Escaped("media/a.png".to_string(), RefKindMask::CHAR_REF)));
-        assert_eq!(rels[0].target_mode(), &RelTargetMode::Explicit(AttrValue::Escaped("External".to_string(), RefKindMask::CHAR_REF)));
-        assert_eq!(rels[0].external_operative(), Some(true));
-        assert_eq!(rels[0].target_abs_operative(), None);
-
-        assert_eq!(rels[1].target_mode(), &RelTargetMode::Explicit(AttrValue::Escaped("Internal".to_string(), RefKindMask::CHAR_REF)));
-        assert_eq!(rels[1].external_operative(), Some(false));
-        assert_eq!(rels[1].target_abs_operative(), Some("word/media/b.png"));
-    }
-
-    fn parse_rels_via_loader(xml: &str) -> (Vec<Rel>, bool, bool, bool) {
-        let expanded = crate::scan::expand_content_entities(xml);
-        let text = expanded.as_deref().unwrap_or(xml);
-        let mut guard = ParseGuard::new(1000, 64);
-        parse_rels("word", text, &[], 100, &mut guard)
-    }
-
-    #[test]
-    fn load_rels_preserves_entity_expansion_taint_on_substituted_elements() {
-        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
-
-        // Entity-supplied Relationship (both omitted and explicit TargetMode) plus a literal
-        // Relationship in the same part: only entity-supplied ones carry GENERAL_ENTITY taint.
-        let mixed = format!(
-            concat!(
-                r#"<!DOCTYPE Relationships ["#,
-                r#"<!ENTITY ent_int '<Relationship Id="rEntInt" Type="{ty}" Target="media/drawn.png"/>'>"#,
-                r#"<!ENTITY ent_ext '<Relationship Id="rEntExt" Type="{ty}" Target="https://example.com/" TargetMode="External"/>'>"#,
-                r#"]>"#,
-                r#"<Relationships xmlns="{ns}">"#,
-                r#"<Relationship Id="rLit" Type="{ty}" Target="media/lit.png"/>"#,
-                r#"&ent_int;&ent_ext;"#,
-                r#"</Relationships>"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let (rels, _, _, _) = parse_rels_via_loader(&mixed);
-        assert_eq!(rels.len(), 3);
-
-        // Literal relationship stays Clean and operative.
-        assert_eq!(rels[0].id_value(), Some(&AttrValue::Clean("rLit".to_string())));
-        assert_eq!(rels[0].target_value(), Some(&AttrValue::Clean("media/lit.png".to_string())));
-        assert_eq!(rels[0].target_mode(), &RelTargetMode::DefaultInternal);
-        assert_eq!(rels[0].external_operative(), Some(false));
-        assert_eq!(rels[0].target_abs_operative(), Some("word/media/lit.png"));
-
-        // Entity-supplied relationship with omitted TargetMode carries GENERAL_ENTITY and withholds.
-        assert_eq!(rels[1].id_value(), Some(&AttrValue::Escaped("rEntInt".to_string(), RefKindMask::GENERAL_ENTITY)));
-        assert_eq!(rels[1].kind_value(), Some(&AttrValue::Escaped(rel_type.to_string(), RefKindMask::GENERAL_ENTITY)));
-        assert_eq!(rels[1].target_value(), Some(&AttrValue::Escaped("media/drawn.png".to_string(), RefKindMask::GENERAL_ENTITY)));
-        assert_eq!(rels[1].target_mode(), &RelTargetMode::Unknown);
-        assert_eq!(rels[1].external_operative(), None);
-        assert_eq!(rels[1].target_abs_operative(), None);
-        assert_eq!(rels[1].target_abs_legacy(), Some("word/media/drawn.png"));
-
-        // Entity-supplied relationship with explicit TargetMode also carries GENERAL_ENTITY.
-        assert_eq!(rels[2].target_mode(), &RelTargetMode::Explicit(AttrValue::Escaped("External".to_string(), RefKindMask::GENERAL_ENTITY)));
-        assert_eq!(rels[2].external_operative(), None);
-        assert_eq!(rels[2].target_abs_operative(), None);
-    }
-
-    #[test]
-    fn load_rels_marks_omitted_target_mode_unknown_under_attlist() {
-        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
-
-        // Unused DOCTYPE entity leaves literal relationships Clean and operative.
-        let unused = format!(
-            r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="{rels_ns}"><Relationship Id="r1" Type="{rel_type}" Target="media/note.png"/></Relationships>"#
-        );
-        let (rels, _, complete, inventory_complete) = parse_rels_via_loader(&unused);
-        assert!(complete);
-        assert!(inventory_complete);
-        assert_eq!(rels.len(), 1);
-        assert_eq!(rels[0].id_value(), Some(&AttrValue::Clean("r1".to_string())));
-        assert_eq!(rels[0].target_mode(), &RelTargetMode::DefaultInternal);
-        assert_eq!(rels[0].target_abs_operative(), Some("word/media/note.png"));
-
-        // Unmodelled ATTLIST default prevents silently defaulting omitted TargetMode to Internal,
-        // while an explicit TargetMode in source bytes remains operative.
-        let attlist = format!(
-            concat!(
-                r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]>"#,
-                r#"<Relationships xmlns="{ns}">"#,
-                r#"<Relationship Id="rOmitted" Type="{ty}" Target="https://example.com/"/>"#,
-                r#"<Relationship Id="rExplicit" Type="{ty}" Target="https://example.com/" TargetMode="External"/>"#,
-                r#"</Relationships>"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let (rels, _, complete, inventory_complete) = parse_rels_via_loader(&attlist);
-        assert!(!complete);
-        assert!(!inventory_complete);
-        assert_eq!(rels.len(), 2);
-
-        assert_eq!(rels[0].target_mode(), &RelTargetMode::Unknown);
-        assert_eq!(rels[0].external_operative(), None);
-        assert_eq!(rels[0].target_abs_operative(), None);
-
-        assert_eq!(rels[1].target_mode(), &RelTargetMode::Explicit(AttrValue::Clean("External".to_string())));
-        assert_eq!(rels[1].external_operative(), Some(true));
-        assert_eq!(rels[1].target_abs_operative(), None);
-    }
-
-    #[test]
-    fn opc_inventory_withholds_on_obscured_attribute_and_allows_char_ref() {
-        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
-
-        // General entity in an ignored extra attribute drops OPC inventory certification.
-        let obscured = format!(
-            r#"<Relationships xmlns="{rels_ns}"><Relationship Id="r1" Type="{rel_type}" Target="media/a.png" extra="&ent;"/></Relationships>"#
-        );
-        let mut guard = ParseGuard::new(1000, 64);
-        let (_, _, complete, inventory_complete) = parse_rels("word", &obscured, &[], 100, &mut guard);
-        assert!(!complete);
-        assert!(!inventory_complete);
-
-        // Character reference in the same extra attribute preserves OPC inventory certification.
-        let charref = format!(
-            r#"<Relationships xmlns="{rels_ns}"><Relationship Id="r1" Type="{rel_type}" Target="media/a.png" extra="&#x61;"/></Relationships>"#
-        );
-        let mut guard = ParseGuard::new(1000, 64);
-        let (_, _, complete, inventory_complete) = parse_rels("word", &charref, &[], 100, &mut guard);
-        assert!(complete);
-        assert!(inventory_complete);
-    }
-
-    #[test]
-    fn content_types_obscured_partname_does_not_fall_through_to_extension_and_preserves_dups() {
-        let xml = concat!(
-            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
-            r#"<Override PartName="&p;" Extension="/word/document.xml" ContentType="application/xml"/>"#,
-            r#"<Override Extension="/word/second.xml" PartName="&p;" ContentType="application/xml"/>"#,
-            r#"<Override PartName="/word/mixed.xml" ContentType="application/xml"/>"#,
-            r#"<Override PartName="/word/mixed.xml" ContentType="&ct;"/>"#,
-            r#"</Types>"#,
-        );
-        let mut ct = ContentTypes::default();
-        let mut guard = ParseGuard::new(1000, 64);
-        let capped = parse_content_types(xml, &mut ct, 100, &mut guard);
-        assert!(!capped);
-        assert!(ct.incomplete);
-
-        // Obscured PartName never binds the Extension attribute's value in either lookup.
-        assert_eq!(ct.of_value("word/document.xml"), None);
-        assert_eq!(ct.of("word/document.xml"), None);
-        assert_eq!(ct.of_value("word/second.xml"), None);
-        assert_eq!(ct.of("word/second.xml"), None);
-
-        // An obscured duplicate does not overwrite an operative Override or add a duplicate error.
-        assert_eq!(ct.of_value("word/mixed.xml"), Some(&AttrValue::Clean("application/xml".to_string())));
-        assert_eq!(ct.of("word/mixed.xml"), Some("application/xml"));
-        assert!(ct.dup_overrides.is_empty());
-    }
-
     fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         use std::io::Write;
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -3055,6 +2810,21 @@ mod tests {
             assert!(writer.write_all(data).is_ok());
         }
         writer.finish().map(Cursor::into_inner).unwrap_or_default()
+    }
+
+    fn make_ct_zip(ct_xml: &str) -> Vec<u8> {
+        let root_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
+        build_test_zip(&[
+            ("[Content_Types].xml", ct_xml.as_bytes()),
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("word/document.xml", doc_xml.as_bytes()),
+        ])
     }
 
     fn load_doc_rels(doc_rels: &str, limits: crate::Limits) -> Option<RelsPart> {
@@ -3088,360 +2858,563 @@ mod tests {
     }
 
     #[test]
-    fn load_rels_monotonic_cursor_bounds_many_substitutions_and_literals() {
+    fn opc_clean_content_types_positive_controls() {
+        let pre = RefKindMask::PREDEFINED_XML;
+        let chr = RefKindMask::CHAR_REF;
+        let ct_xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<!-- prolog comment --><?app ok?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="{main}"/>"#,
+                r#"<Override PartName="/word/amp.xml" ContentType="application/xml+a&amp;b"/>"#,
+                r#"<Override PartName="/word/charref.xml" ContentType="application/&#x49;&#48;ml"/>"#,
+                r#"<Override PartName="/word/combo.xml" ContentType="application/&#x78;ml+a&amp;b"/>"#,
+                r#"<Override PartName="/word/empty.xml" ContentType=""/>"#,
+                r#"<Override PartName="/word/dup.xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/dup.xml" ContentType="{styles}"/>"#,
+                r#"<Override PartName="/word/ws.xml" ContentType="application/xml">   </Override>"#,
+                r#"</Types>"#,
+            ),
+            main = MAIN_CONTENT_TYPE,
+            styles = STYLES_CONTENT_TYPE,
+        );
+        let zip_bytes = make_ct_zip(&ct_xml);
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let pkg = load(&zip_bytes, &mut acc);
+        assert!(pkg.is_some());
+        let Some(pkg) = pkg else { return };
+        let ct = &pkg.content_types;
+
+        assert!(ct.operative_complete());
+        assert!(!ct.incomplete);
+
+        assert_eq!(ct.of_value("word/document.xml"), Some(&AttrValue::Clean(MAIN_CONTENT_TYPE.to_string())));
+        assert_eq!(ct.of_operative("word/document.xml"), Some(MAIN_CONTENT_TYPE));
+        assert_eq!(ct.of("word/document.xml"), Some(MAIN_CONTENT_TYPE));
+
+        assert_eq!(ct.of_value("word/amp.xml"), Some(&AttrValue::Escaped("application/xml+a&b".to_string(), pre)));
+        assert_eq!(ct.of_operative("word/amp.xml"), Some("application/xml+a&b"));
+
+        assert_eq!(ct.of_value("word/charref.xml"), Some(&AttrValue::Escaped("application/I0ml".to_string(), chr)));
+        assert_eq!(ct.of_operative("word/charref.xml"), Some("application/I0ml"));
+
+        assert_eq!(ct.of_value("word/combo.xml"), Some(&AttrValue::Escaped("application/xml+a&b".to_string(), pre | chr)));
+        assert_eq!(ct.of_operative("word/combo.xml"), Some("application/xml+a&b"));
+
+        assert_eq!(ct.of_value("word/empty.xml"), Some(&AttrValue::Clean(String::new())));
+        assert_eq!(ct.of_operative("word/empty.xml"), Some(""));
+
+        // Duplicate Override in a clean part follows last-wins priority and records dup_overrides.
+        assert_eq!(ct.of_value("word/dup.xml"), Some(&AttrValue::Clean(STYLES_CONTENT_TYPE.to_string())));
+        assert_eq!(ct.of_operative("word/dup.xml"), Some(STYLES_CONTENT_TYPE));
+        assert!(ct.dup_overrides.contains("word/dup.xml"));
+
+        // Whitespace-only content inside an explicit start/end declaration element is allowed.
+        assert_eq!(ct.of_value("word/ws.xml"), Some(&AttrValue::Clean("application/xml".to_string())));
+
+        // Default fallback and undeclared extension.
+        assert_eq!(ct.of_value("word/other.xml"), Some(&AttrValue::Clean("application/xml".to_string())));
+        assert_eq!(ct.of_value("word/unknown.bin"), None);
+        assert_eq!(ct.of_operative("word/unknown.bin"), None);
+    }
+
+    #[test]
+    fn opc_clean_rels_positive_controls() {
+        let pre = RefKindMask::PREDEFINED_XML;
+        let chr = RefKindMask::CHAR_REF;
         let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
         let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
-        // 400 disjoint substitutions (`&sp;` separated by a literal space so ranges stay distinct),
-        // followed by a single entity supplying two Relationships, followed by 400 literal
-        // Relationships. A quadratic scan would perform >160,000 span checks; the monotonic cursor
-        // charges O(spans + events) and stays well inside `events: 1500`.
-        let mut body = String::new();
-        for _ in 0..400 {
-            body.push_str("&sp; ");
-        }
-        body.push_str("&pair;");
-        for i in 0..400 {
-            body.push_str(&format!(r#"<Relationship Id="rL{i}" Type="{rel_type}" Target="media/l{i}.png"/>"#));
-        }
+
         let doc_rels = format!(
             concat!(
-                r#"<!DOCTYPE Relationships ["#,
-                r#"<!ENTITY sp " ">"#,
-                r#"<!ENTITY pair '<Relationship Id="rP1" Type="{ty}" Target="media/p1.png"/><Relationship Id="rP2" Type="{ty}" Target="media/p2.png"/>'>"#,
-                r#"]>"#,
-                r#"<Relationships xmlns="{ns}">{body}</Relationships>"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-            body = body,
-        );
-
-        let rp = load_doc_rels(&doc_rels, crate::Limits { events: 1500, ..crate::Limits::default() });
-        assert!(rp.is_some(), "expected word/_rels/document.xml.rels");
-        let Some(rp) = rp else { return };
-        assert!(!rp.incomplete, "O(spans + events) walk must complete within 1500 event budget");
-        assert_eq!(rp.rels.len(), 402);
-
-        // Both elements from `&pair;` share one substituted range and both remain tainted.
-        for pair_idx in [0, 1] {
-            assert!(rp.rels[pair_idx].target_value().is_some_and(AttrValue::is_obscured), "pair[{pair_idx}] must be GENERAL_ENTITY tainted");
-            assert_eq!(rp.rels[pair_idx].target_mode(), &RelTargetMode::Unknown);
-            assert_eq!(rp.rels[pair_idx].target_abs_operative(), None);
-        }
-        // All 400 following literal declarations stay Clean and operative.
-        assert_eq!(rp.rels[2].target_abs_operative(), Some("word/media/l0.png"));
-        assert_eq!(rp.rels[401].target_abs_operative(), Some("word/media/l399.png"));
-
-        // Proves the event budget actually charges span matching work: 400 prior spans + 1 literal
-        // element only produces ~5 XML events, yet exceeds a 200-tick budget when spans are charged.
-        let mut few_events_body = String::new();
-        for _ in 0..400 {
-            few_events_body.push_str("&sp; ");
-        }
-        few_events_body.push_str(&format!(r#"<Relationship Id="rOnly" Type="{rel_type}" Target="media/only.png"/>"#));
-        let few_events_rels =
-            format!(r#"<!DOCTYPE Relationships [<!ENTITY sp " ">]><Relationships xmlns="{rels_ns}">{few_events_body}</Relationships>"#);
-        let tight_rp = load_doc_rels(&few_events_rels, crate::Limits { events: 200, ..crate::Limits::default() });
-        assert!(tight_rp.is_some_and(|r| r.incomplete && r.rels.is_empty()), "event budget must charge provenance span cursor work");
-    }
-
-    #[test]
-    fn load_rels_withholds_omitted_or_unreadable_required_attributes() {
-        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
-
-        // ATTLIST default for omitted Target with explicit TargetMode="Internal":
-        // operative view must withhold (None), never fabricate Clean("") or resolve to "word".
-        let omitted_target_attlist = format!(
-            concat!(
-                r#"<!DOCTYPE Relationships [<!ATTLIST Relationship Target CDATA "media/real.png">]>"#,
-                r#"<Relationships xmlns="{ns}">"#,
-                r#"<Relationship Id="rNoTarget" Type="{ty}" TargetMode="Internal"/>"#,
-                r#"</Relationships>"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let rp = load_doc_rels(&omitted_target_attlist, crate::Limits::default());
-        assert!(rp.is_some());
-        let Some(rp) = rp else { return };
-        assert!(rp.incomplete);
-        assert_eq!(rp.rels.len(), 1);
-        assert_eq!(rp.rels[0].target_value(), None);
-        assert_eq!(rp.rels[0].external_operative(), None);
-        assert_eq!(rp.rels[0].target_abs_operative(), None);
-        // Legacy path stays pinned.
-        assert_eq!(rp.rels[0].target_abs_legacy(), Some("word"));
-
-        // ATTLIST default for omitted Type with explicit Target and TargetMode="Internal":
-        // kind_value() must be None and operative target must withhold.
-        let omitted_type_attlist = format!(
-            concat!(
-                r#"<!DOCTYPE Relationships [<!ATTLIST Relationship Type CDATA "{ty}">]>"#,
-                r#"<Relationships xmlns="{ns}">"#,
-                r#"<Relationship Id="rNoType" Target="media/a.png" TargetMode="Internal"/>"#,
-                r#"</Relationships>"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let rp = load_doc_rels(&omitted_type_attlist, crate::Limits::default());
-        assert!(rp.is_some());
-        let Some(rp) = rp else { return };
-        assert_eq!(rp.rels.len(), 1);
-        assert_eq!(rp.rels[0].kind_value(), None);
-        assert_eq!(rp.rels[0].external_operative(), None);
-        assert_eq!(rp.rels[0].target_abs_operative(), None);
-
-        // Even without a DOCTYPE, omitted Target is None (not Clean("")), while an explicitly
-        // present empty Target="" stays Clean(""), and a malformed Type="&#0;" withholds.
-        let plain = format!(
-            concat!(
-                r#"<Relationships xmlns="{ns}">"#,
-                r#"<Relationship Id="rOmit" Type="{ty}" TargetMode="Internal"/>"#,
-                r#"<Relationship Id="rEmpty" Type="{ty}" Target="" TargetMode="Internal"/>"#,
-                r#"<Relationship Id="rBadType" Type="&#0;" Target="media/a.png" TargetMode="Internal"/>"#,
-                r#"</Relationships>"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let rp = load_doc_rels(&plain, crate::Limits::default());
-        assert!(rp.is_some());
-        let Some(rp) = rp else { return };
-        assert_eq!(rp.rels.len(), 3);
-        assert_eq!(rp.rels[0].target_value(), None);
-        assert_eq!(rp.rels[0].target_abs_operative(), None);
-        assert_eq!(rp.rels[1].target_value(), Some(&AttrValue::Clean(String::new())));
-        assert_eq!(rp.rels[2].kind_value(), None);
-        assert_eq!(rp.rels[2].target_abs_operative(), None);
-    }
-
-    #[test]
-    fn load_rels_rejects_and_taints_substituted_container_markup() {
-        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
-
-        // Separate entity references supplying opening and closing Relationships tags around a
-        // literal Relationship: unbalanced entity replacement markup must not certify the child.
-        let split_container = format!(
-            concat!(
-                r#"<!DOCTYPE Relationships ["#,
-                r#"<!ENTITY open '<Relationships xmlns="{ns}">'>"#,
-                r#"<!ENTITY close '</Relationships>'>"#,
-                r#"]>"#,
-                r#"&open;<Relationship Id="rLit" Type="{ty}" Target="media/a.png"/>&close;"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let rp = load_doc_rels(&split_container, crate::Limits::default());
-        assert!(rp.is_some());
-        let Some(rp) = rp else { return };
-        assert!(rp.rels.is_empty(), "split substituted container must not certify a literal child");
-        assert!(rp.incomplete);
-        assert!(!rp.inventory_complete);
-
-        // Unbalanced closing tag inside an entity closing a literal wrapper before a literal child
-        // must also be rejected rather than elevating the child to depth 1.
-        let unbalanced_wrapper = format!(
-            concat!(
-                r#"<!DOCTYPE Relationships [<!ENTITY close '</Wrapper>'>]>"#,
-                r#"<Relationships xmlns="{ns}"><Wrapper>&close;"#,
-                r#"<Relationship Id="rLit" Type="{ty}" Target="media/a.png"/>"#,
-                r#"</Relationships>"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let rp = load_doc_rels(&unbalanced_wrapper, crate::Limits::default());
-        assert!(rp.is_some());
-        let Some(rp) = rp else { return };
-        assert!(rp.rels.is_empty(), "unbalanced wrapper-closing entity must not certify a child");
-        assert!(rp.incomplete);
-
-        // A balanced entity supplying the entire <Relationships> container still taints its child.
-        let whole_container = format!(
-            concat!(
-                r#"<!DOCTYPE Relationships ["#,
-                r#"<!ENTITY all '<Relationships xmlns="{ns}"><Relationship Id="rIn" Type="{ty}" Target="media/a.png"/></Relationships>'>"#,
-                r#"]>&all;"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let rp = load_doc_rels(&whole_container, crate::Limits::default());
-        assert!(rp.is_some());
-        let Some(rp) = rp else { return };
-        assert_eq!(rp.rels.len(), 1);
-        assert!(rp.rels[0].target_value().is_some_and(AttrValue::is_obscured));
-        assert_eq!(rp.rels[0].target_mode(), &RelTargetMode::Unknown);
-        assert_eq!(rp.rels[0].target_abs_operative(), None);
-
-        // Defense-in-depth at `parse_rels`: even if a substituted span covers only the root start
-        // tag while the child bytes are outside the span, `root_from_entity` taints the child.
-        let open_tag = format!(r#"<Relationships xmlns="{rels_ns}">"#);
-        let xml = format!(r#"{open_tag}<Relationship Id="rLit" Type="{rel_type}" Target="media/a.png"/></Relationships>"#);
-        let mut guard = ParseGuard::new(1000, 64);
-        let (rels, _, _, _) = parse_rels("word", &xml, &[(0, open_tag.len())], 100, &mut guard);
-        assert_eq!(rels.len(), 1);
-        assert_eq!(rels[0].id_value(), Some(&AttrValue::Escaped("rLit".to_string(), RefKindMask::GENERAL_ENTITY)));
-        assert_eq!(rels[0].target_mode(), &RelTargetMode::Unknown);
-        assert_eq!(rels[0].target_abs_operative(), None);
-    }
-
-    #[test]
-    fn load_rels_withholds_dtd_normalized_and_unreadable_target_mode() {
-        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
-
-        // (a) DTD NMTOKEN normalization turns " External " / "&#x20;External&#x20;" / "\tExternal\n"
-        // into "External" in Expat; operative view must withhold (Unknown), never deliver Internal.
-        let nmtoken_rels = format!(
-            concat!(
-                r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode NMTOKEN #IMPLIED Target NMTOKEN #IMPLIED>]>"#,
-                r#"<Relationships xmlns="{ns}">"#,
-                r#"<Relationship Id="rSpaced" Type="{ty}" Target="https://example.com/" TargetMode=" External "/>"#,
-                r#"<Relationship Id="rCharSpaced" Type="{ty}" Target="https://example.com/" TargetMode="&#x20;External&#x20;"/>"#,
-                "<Relationship Id=\"rRawTab\" Type=\"{ty}\" Target=\"https://example.com/\" TargetMode=\"\tExternal\n\"/>",
-                r#"<Relationship Id="rSpacedTarget" Type="{ty}" Target=" media/a.png " TargetMode="Internal"/>"#,
-                r#"<Relationship Id="rCleanExplicit" Type="{ty}" Target="https://example.com/" TargetMode="External"/>"#,
-                r#"</Relationships>"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let rp = load_doc_rels(&nmtoken_rels, crate::Limits::default());
-        assert!(rp.is_some());
-        let Some(rp) = rp else { return };
-        assert_eq!(rp.rels.len(), 5);
-
-        // " External ", "&#x20;External&#x20;", and literal "\tExternal\n" are DTD-normalized -> Unknown.
-        for idx in [0, 1, 2] {
-            assert_eq!(rp.rels[idx].target_mode(), &RelTargetMode::Unknown, "rels[{idx}] must withhold under NMTOKEN");
-            assert_eq!(rp.rels[idx].external_operative(), None);
-            assert_eq!(rp.rels[idx].target_abs_operative(), None);
-        }
-        // Spaced Target under unmodelled ATTLIST withholds target_value() and target_abs_operative().
-        assert_eq!(rp.rels[3].target_value(), None);
-        assert_eq!(rp.rels[3].external_operative(), None);
-        assert_eq!(rp.rels[3].target_abs_operative(), None);
-        // Clean explicit "External" (no leading/trailing/repeated spaces) stays operative External.
-        assert_eq!(rp.rels[4].target_mode(), &RelTargetMode::Explicit(AttrValue::Clean("External".to_string())));
-        assert_eq!(rp.rels[4].external_operative(), Some(true));
-        assert_eq!(rp.rels[4].target_abs_operative(), None);
-
-        // (b) No DOCTYPE: unquoted TargetMode or duplicate TargetMode causes attribute iterator
-        // error; operative view must report Unknown and withhold, never DefaultInternal.
-        let unquoted = format!(
-            concat!(
-                r#"<Relationships xmlns="{ns}">"#,
-                r#"<Relationship Id="rUnq" Type="{ty}" Target="media/a.png" TargetMode=External/>"#,
-                r#"<Relationship Id="rDup" Type="{ty}" Target="media/b.png" TargetMode="Internal" TargetMode="External"/>"#,
-                r#"</Relationships>"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let rp = load_doc_rels(&unquoted, crate::Limits::default());
-        assert!(rp.is_some());
-        let Some(rp) = rp else { return };
-        assert_eq!(rp.rels.len(), 2);
-        for idx in [0, 1] {
-            assert_eq!(rp.rels[idx].target_mode(), &RelTargetMode::Unknown, "rels[{idx}] must not default internal");
-            assert_eq!(rp.rels[idx].external_operative(), None);
-            assert_eq!(rp.rels[idx].target_abs_operative(), None);
-        }
-    }
-
-    #[test]
-    fn load_content_types_withholds_default_on_rejected_unreadable_or_dtd_normalized_override() {
-        let root_rels = concat!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
-            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
-            r#"</Relationships>"#,
-        );
-        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
-
-        let make_zip = |ct: &str| {
-            build_test_zip(&[
-                ("[Content_Types].xml", ct.as_bytes()),
-                ("_rels/.rels", root_rels.as_bytes()),
-                ("word/document.xml", doc_xml.as_bytes()),
-            ])
-        };
-
-        // Reviewer probe: malformed PartName="&#0;" with extra Extension and xml Default must
-        // keep ct.incomplete = true so neither of_value/of nor CT-MAIN-TYPE certifies the Default.
-        let malformed_key_ct = format!(
-            concat!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
-                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
-                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
-                r#"<Override PartName="&#0;" Extension="/word/document.xml" ContentType="{main}"/>"#,
-                r#"</Types>"#,
+                r#"<Relationships xmlns="{ns}">"#,
+                r#"<Relationship Id="rLit" Type="{ty}" Target="media/lit.png"/>"#,
+                r#"<Relationship Id="rAmp" Type="{ty}" Target="media/a&amp;b.png"/>"#,
+                r#"<Relationship Id="r&#x49;&#48;" Type="{ty}" Target="media/&#x49;&#48;.png" TargetMode="Ext&#x65;rnal"/>"#,
+                r#"<Relationship Id="rInt" Type="{ty}" Target="media/b.png" TargetMode="Int&#x65;rnal"/>"#,
+                r#"<Relationship Id="rEmpty" Type="{ty}" Target=""/>"#,
+                r#"</Relationships>"#,
             ),
-            main = MAIN_CONTENT_TYPE,
+            ns = rels_ns,
+            ty = rel_type,
         );
-        // Same shape with an unquoted PartName attribute (iterator error).
-        let unquoted_key_ct = format!(
-            concat!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
-                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
-                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
-                r#"<Override PartName=/word/document.xml ContentType="{main}"/>"#,
-                r#"</Types>"#,
-            ),
-            main = MAIN_CONTENT_TYPE,
-        );
-        // Malformed ContentType="&#0;" on Override must also mark manifest incomplete.
-        let malformed_val_ct = concat!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+        let rp = load_doc_rels(&doc_rels, crate::Limits::default());
+        assert!(rp.is_some());
+        let Some(rp) = rp else { return };
+
+        assert!(rp.operative_complete());
+        let op = rp.operative_rels();
+        assert_eq!(op.map(<[Rel]>::len), Some(5));
+        let Some(rels) = op else { return };
+
+        assert_eq!(rels[0].id_value(), Some(&AttrValue::Clean("rLit".to_string())));
+        assert_eq!(rels[0].target_value(), Some(&AttrValue::Clean("media/lit.png".to_string())));
+        assert_eq!(rels[0].target_mode(), &RelTargetMode::DefaultInternal);
+        assert_eq!(rels[0].external_operative(), Some(false));
+        assert_eq!(rels[0].target_abs_operative(), Some("word/media/lit.png"));
+
+        assert_eq!(rels[1].target_value(), Some(&AttrValue::Escaped("media/a&b.png".to_string(), pre)));
+        assert_eq!(rels[1].target_abs_operative(), Some("word/media/a&b.png"));
+
+        assert_eq!(rels[2].id_value(), Some(&AttrValue::Escaped("rI0".to_string(), chr)));
+        assert_eq!(rels[2].target_value(), Some(&AttrValue::Escaped("media/I0.png".to_string(), chr)));
+        assert_eq!(rels[2].target_mode(), &RelTargetMode::Explicit(AttrValue::Escaped("External".to_string(), chr)));
+        assert_eq!(rels[2].external_operative(), Some(true));
+        assert_eq!(rels[2].target_abs_operative(), None);
+
+        assert_eq!(rels[3].target_mode(), &RelTargetMode::Explicit(AttrValue::Escaped("Internal".to_string(), chr)));
+        assert_eq!(rels[3].external_operative(), Some(false));
+        assert_eq!(rels[3].target_abs_operative(), Some("word/media/b.png"));
+
+        // Explicit empty Target="" is allowed in a clean part and yields Clean("").
+        assert_eq!(rels[4].target_value(), Some(&AttrValue::Clean(String::new())));
+        assert_eq!(rels[4].target_mode(), &RelTargetMode::DefaultInternal);
+        assert_eq!(rels[4].external_operative(), Some(false));
+        assert_eq!(rels[4].target_abs_operative(), Some("word"));
+    }
+
+    fn assert_ct_withheld(label: &str, ct_xml: &str, limits: crate::Limits) {
+        let zip_bytes = make_ct_zip(ct_xml);
+        let mut acc = Acc::with_limits(limits);
+        let pkg = load(&zip_bytes, &mut acc);
+        assert!(pkg.is_some(), "{label}: package should load");
+        let Some(pkg) = pkg else { return };
+
+        assert!(!pkg.content_types.operative_complete(), "{label}: operative_complete must be false");
+        for part in ["word/document.xml", "word/target.xml", "word/other.xml"] {
+            assert_eq!(pkg.content_types.of_value(part), None, "{label}: of_value({part}) must withhold");
+            assert_eq!(pkg.content_types.of_operative(part), None, "{label}: of_operative({part}) must withhold");
+        }
+
+        let report = crate::validate_bytes_limited(&zip_bytes, limits);
+        assert!(!report.findings.iter().any(|f| f.rule == "CT-MAIN-TYPE"), "{label}: CT-MAIN-TYPE must not fire on unclean manifest: {report:?}");
+    }
+
+    #[test]
+    fn opc_content_types_operative_withholding_table() {
+        let ct_ns = "http://schemas.openxmlformats.org/package/2006/content-types";
+        let main = MAIN_CONTENT_TYPE;
+        let defs = concat!(
             r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
             r#"<Default Extension="xml" ContentType="application/xml"/>"#,
-            r#"<Override PartName="/word/document.xml" ContentType="&#0;"/>"#,
-            r#"</Types>"#,
-        )
-        .to_string();
-        // Surface-audit sixth escape: DTD NMTOKEN normalization on Override/@ContentType must
-        // never store an un-normalized Clean value or trigger CT-MAIN-TYPE.
-        let dtd_norm_val_ct = format!(
-            concat!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-                r#"<!DOCTYPE Types [<!ATTLIST Override ContentType NMTOKEN #IMPLIED>]>"#,
-                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
-                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
-                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
-                r#"<Override PartName="/word/document.xml" ContentType=" {main} "/>"#,
-                r#"</Types>"#,
-            ),
-            main = MAIN_CONTENT_TYPE,
         );
+        let ok_main = format!(r#"<Override PartName="/word/document.xml" ContentType="{main}"/>"#);
 
-        for (label, ct_xml) in [
-            ("malformed_key", malformed_key_ct),
-            ("unquoted_key", unquoted_key_ct),
-            ("malformed_val", malformed_val_ct),
-            ("dtd_norm_val", dtd_norm_val_ct),
-        ] {
-            let zip_bytes = make_zip(&ct_xml);
-            let mut acc = Acc::with_limits(crate::Limits::default());
-            let pkg = load(&zip_bytes, &mut acc);
-            assert!(pkg.is_some(), "{label}: package should load");
-            let Some(pkg) = pkg else { continue };
-            assert!(pkg.content_types.incomplete, "{label}: manifest must be marked incomplete");
-            assert_eq!(pkg.content_types.of_value("word/document.xml"), None, "{label}: of_value must withhold");
-            assert_eq!(pkg.content_types.of("word/document.xml"), None, "{label}: of must withhold");
+        let cases: Vec<(&str, String, crate::Limits)> = vec![
+            // DOCTYPE variants (bare, unused ENTITY, unused ATTLIST, Fix-2 Mediums, external, %pe;).
+            ("bare_doctype", format!(r#"<!DOCTYPE Types><Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#), crate::Limits::default()),
+            (
+                "unused_entity_doctype",
+                format!(r#"<!DOCTYPE Types [<!ENTITY greeting "hello">]><Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "unused_attlist_doctype",
+                format!(
+                    r#"<!DOCTYPE Types [<!ATTLIST Override extra CDATA "x">]><Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/></Types>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "fix2_attlist_nmtoken",
+                format!(
+                    r#"<!DOCTYPE Types [<!ATTLIST Override ContentType NMTOKEN #IMPLIED>]><Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType=" {main} "/></Types>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "fix2_attlist_default_xmlns",
+                format!(
+                    r#"<!DOCTYPE Types [<!ATTLIST Types xmlns CDATA "{ct_ns}">]><Types>{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/></Types>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "fix2_param_entity_doctype",
+                format!(
+                    r#"<!DOCTYPE Types [<!ENTITY % pe "x">]><Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/></Types>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "external_doctype",
+                format!(
+                    r#"<!DOCTYPE Types SYSTEM "t.dtd"><Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/></Types>"#
+                ),
+                crate::Limits::default(),
+            ),
+            // Escape 2 (non-DOCTYPE duplicate xmlns on root and child).
+            (
+                "escape2_dup_xmlns_root",
+                format!(
+                    r#"<Types xmlns="urn:wrong" xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/></Types>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "escape2_dup_xmlns_child",
+                format!(
+                    r#"<Types xmlns="{ct_ns}">{defs}<Override xmlns="urn:wrong" xmlns="{ct_ns}" PartName="/word/document.xml" ContentType="{main}"/></Types>"#
+                ),
+                crate::Limits::default(),
+            ),
+            // Escape 4 (XML 1.0 forbidden chars: &#1;, &#0;, &#xFFFE;, literal <, raw \x01).
+            (
+                "escape4_charref_0x01_key",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="&#1;" Extension="/word/document.xml" ContentType="{main}"/></Types>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "escape4_charref_0x01_val",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="&#1;"/></Types>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "escape4_charref_0x00_key",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="&#0;" Extension="/word/document.xml" ContentType="{main}"/></Types>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "escape4_charref_0xfffe_extra",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="{main}" extra="&#xFFFE;"/></Types>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "escape4_literal_lt_in_attr",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="{main}" extra="a<b"/></Types>"#),
+                crate::Limits::default(),
+            ),
+            ("escape4_literal_ctrl_char", format!("<Types xmlns=\"{ct_ns}\">{defs}{ok_main}\x01</Types>"), crate::Limits::default()),
+            // Escape 5 (sibling overwriting in [Content_Types].xml).
+            (
+                "escape5_entity_overwrite",
+                format!(
+                    r#"<!DOCTYPE Types [<!ENTITY ov '<Override PartName="/word/target.xml" ContentType="{main}"/>'>]><Types xmlns="{ct_ns}">{defs}{ok_main}<Override PartName="/word/target.xml" ContentType="application/xml"/>&ov;</Types>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "escape5_entity_partname",
+                format!(
+                    r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Override PartName="/word/target.xml" ContentType="application/xml"/><Override PartName="&doc;" ContentType="{main}"/></Types>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "escape5_attlist_omitted_ct",
+                format!(
+                    r#"<!DOCTYPE Types [<!ATTLIST Override ContentType CDATA "{main}">]><Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/><Override PartName="/word/document.xml"/></Types>"#
+                ),
+                crate::Limits::default(),
+            ),
+            // Escape 7 (malformed non-xmlns attributes on OPC root).
+            ("escape7_unquoted_root_attr", format!(r#"<Types xmlns="{ct_ns}" bad=unquoted>{defs}{ok_main}</Types>"#), crate::Limits::default()),
+            ("escape7_lt_root_attr", format!(r#"<Types xmlns="{ct_ns}" bad="a<b">{defs}{ok_main}</Types>"#), crate::Limits::default()),
+            // XML 1.0 / Namespaces 1.0 WFC and OPC structural schema clauses.
+            (
+                "unquoted_child_attr",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName=/word/document.xml ContentType="{main}"/></Types>"#),
+                crate::Limits::default(),
+            ),
+            ("general_entity_in_content", format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}&ov;</Types>"#), crate::Limits::default()),
+            (
+                "general_entity_in_attr",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="&ct;"/></Types>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "override_missing_partname_with_extension",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Override Extension="png" ContentType="image/png"/></Types>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "override_missing_content_type",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Override PartName="/word/target.xml"/></Types>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "default_missing_extension_with_partname",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Default PartName="/word/target.xml" ContentType="application/xml"/></Types>"#),
+                crate::Limits::default(),
+            ),
+            ("unrecognized_depth1_element", format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Extra/></Types>"#), crate::Limits::default()),
+            (
+                "foreign_depth1_element",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<f:Extra xmlns:f="urn:other"/></Types>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "nested_depth2_element",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="{main}"><Child/></Override></Types>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "non_ws_text_in_decl",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="{main}">junk</Override></Types>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "cdata_in_decl",
+                format!(
+                    r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="{main}"><![CDATA[x]]></Override></Types>"#
+                ),
+                crate::Limits::default(),
+            ),
+            ("bad_comment", format!(r#"<!-- bad -- comment --><Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#), crate::Limits::default()),
+            ("bad_pi_xml", format!(r#"<?XML foo?><Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#), crate::Limits::default()),
+            ("late_xml_decl", format!(r#" <?xml version="1.0"?><Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#), crate::Limits::default()),
+            ("second_root", format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}</Types><Types xmlns="{ct_ns}"/>"#), crate::Limits::default()),
+            // Budget / truncation clauses.
+            (
+                "capped_entries",
+                format!(
+                    r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Override PartName="/word/a.xml" ContentType="application/xml"/><Override PartName="/word/b.xml" ContentType="application/xml"/></Types>"#
+                ),
+                crate::Limits { entries: 4, ..crate::Limits::default() },
+            ),
+            (
+                "exhausted_events",
+                format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#),
+                crate::Limits { events: 2, ..crate::Limits::default() },
+            ),
+        ];
 
-            let report = crate::validate_bytes(&zip_bytes);
-            assert!(
-                !report.findings.iter().any(|f| f.rule == "CT-MAIN-TYPE"),
-                "{label}: CT-MAIN-TYPE must not fire from Default over an unestablished Override: {report:?}"
-            );
+        for (label, ct_xml, limits) in cases {
+            assert_ct_withheld(label, &ct_xml, limits);
         }
+    }
+
+    fn assert_rels_withheld(label: &str, doc_rels: &str, limits: crate::Limits) -> Option<RelsPart> {
+        let rp = load_doc_rels(doc_rels, limits);
+        assert!(rp.is_some(), "{label}: expected word/_rels/document.xml.rels");
+        let rp = rp?;
+        assert!(!rp.operative_complete(), "{label}: operative_complete must be false");
+        assert!(rp.operative_rels().is_none(), "{label}: operative_rels must return None");
+        for (idx, rel) in rp.rels.iter().enumerate() {
+            assert_eq!(rel.id_value(), None, "{label}: rels[{idx}].id_value must be None");
+            assert_eq!(rel.kind_value(), None, "{label}: rels[{idx}].kind_value must be None");
+            assert_eq!(rel.target_value(), None, "{label}: rels[{idx}].target_value must be None");
+            assert_eq!(rel.target_mode(), &RelTargetMode::Unknown, "{label}: rels[{idx}].target_mode must be Unknown");
+            assert_eq!(rel.external_operative(), None, "{label}: rels[{idx}].external_operative must be None");
+            assert_eq!(rel.target_abs_operative(), None, "{label}: rels[{idx}].target_abs_operative must be None");
+        }
+        Some(rp)
+    }
+
+    #[test]
+    fn opc_rels_operative_withholding_table() {
+        let ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let ty = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+        let ok_rel = format!(r#"<Relationship Id="r1" Type="{ty}" Target="media/a.png"/>"#);
+
+        let cases: Vec<(&str, String, crate::Limits)> = vec![
+            // DOCTYPE variants (bare, unused ENTITY/ATTLIST, entity-supplied, ATTLIST, container).
+            ("bare_doctype", format!(r#"<!DOCTYPE Relationships><Relationships xmlns="{ns}">{ok_rel}</Relationships>"#), crate::Limits::default()),
+            (
+                "unused_entity_doctype",
+                format!(r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="{ns}">{ok_rel}</Relationships>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "unused_attlist_doctype",
+                format!(r#"<!DOCTYPE Relationships [<!ATTLIST Relationship extra CDATA "x">]><Relationships xmlns="{ns}">{ok_rel}</Relationships>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "entity_supplied_rel_mixed",
+                format!(
+                    r#"<!DOCTYPE Relationships [<!ENTITY e '<Relationship Id="rE" Type="{ty}" Target="media/e.png"/>'>]><Relationships xmlns="{ns}">{ok_rel}&e;</Relationships>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "attlist_default_target_mode",
+                format!(
+                    r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="{ns}">{ok_rel}<Relationship Id="r2" Type="{ty}" Target="https://example.com/" TargetMode="External"/></Relationships>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "attlist_nmtoken_target_mode",
+                format!(
+                    r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode NMTOKEN #IMPLIED>]><Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="https://example.com/" TargetMode=" External "/></Relationships>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "attlist_omitted_target",
+                format!(
+                    r#"<!DOCTYPE Relationships [<!ATTLIST Relationship Target CDATA "media/real.png">]><Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" TargetMode="Internal"/></Relationships>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "whole_container_entity",
+                format!(r#"<!DOCTYPE Relationships [<!ENTITY all '<Relationships xmlns="{ns}">{ok_rel}</Relationships>'>]>&all;"#),
+                crate::Limits::default(),
+            ),
+            // Escape 2 (non-DOCTYPE duplicate xmlns on root and child).
+            (
+                "escape2_dup_xmlns_root",
+                format!(r#"<Relationships xmlns="urn:wrong" xmlns="{ns}">{ok_rel}</Relationships>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "escape2_dup_xmlns_child",
+                format!(
+                    r#"<Relationships xmlns="{ns}"><Relationship xmlns="urn:wrong" xmlns="{ns}" Id="r1" Type="{ty}" Target="media/a.png"/></Relationships>"#
+                ),
+                crate::Limits::default(),
+            ),
+            // Escape 4 (&#1; and literal <).
+            (
+                "escape4_charref_0x01_target",
+                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/&#1;.png"/></Relationships>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "escape4_charref_0x01_extra",
+                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" extra="&#1;"/></Relationships>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "escape4_literal_lt_in_attr",
+                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" extra="a<b"/></Relationships>"#),
+                crate::Limits::default(),
+            ),
+            // Escape 6 (first-declaration ID shadowing in .rels).
+            (
+                "escape6_entity_id_before_literal",
+                format!(
+                    r#"<Relationships xmlns="{ns}"><Relationship Id="&alias;" Type="{ty}" Target="media/real.png"/><Relationship Id="rId1" Type="{ty}" Target="media/decoy.png"/></Relationships>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "escape6_pe_before_literal",
+                format!(
+                    r#"<!DOCTYPE Relationships [<!ENTITY % pe "x"><!ENTITY first '<Relationship Id="rId1" Type="{ty}" Target="media/real.png"/>'>]><Relationships xmlns="{ns}">&first;<Relationship Id="rId1" Type="{ty}" Target="media/decoy.png"/></Relationships>"#
+                ),
+                crate::Limits::default(),
+            ),
+            // Escape 7 (malformed non-xmlns attributes on <Relationships> root).
+            ("escape7_unquoted_root_attr", format!(r#"<Relationships xmlns="{ns}" bad=unquoted>{ok_rel}</Relationships>"#), crate::Limits::default()),
+            ("escape7_lt_root_attr", format!(r#"<Relationships xmlns="{ns}" bad="a<b">{ok_rel}</Relationships>"#), crate::Limits::default()),
+            // XML 1.0 / Namespaces 1.0 WFC and OPC structural schema clauses.
+            (
+                "unquoted_target_mode",
+                format!(
+                    r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" TargetMode=External/></Relationships>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "dup_target_mode",
+                format!(
+                    r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" TargetMode="Internal" TargetMode="External"/></Relationships>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "entity_obscured_target",
+                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="&t;"/></Relationships>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "entity_obscured_mode",
+                format!(
+                    r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" TargetMode="&mode;"/></Relationships>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "entity_obscured_extra",
+                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" extra="&ent;"/></Relationships>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "omitted_target",
+                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" TargetMode="Internal"/></Relationships>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "omitted_type",
+                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Target="media/a.png" TargetMode="Internal"/></Relationships>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "malformed_type_nul",
+                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="&#0;" Target="media/a.png"/></Relationships>"#),
+                crate::Limits::default(),
+            ),
+            ("unrecognized_depth1_element", format!(r#"<Relationships xmlns="{ns}">{ok_rel}<Extra/></Relationships>"#), crate::Limits::default()),
+            (
+                "foreign_depth1_element",
+                format!(r#"<Relationships xmlns="{ns}">{ok_rel}<f:Extra xmlns:f="urn:other"/></Relationships>"#),
+                crate::Limits::default(),
+            ),
+            (
+                "nested_depth2_element",
+                format!(
+                    r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png"><Child/></Relationship></Relationships>"#
+                ),
+                crate::Limits::default(),
+            ),
+            (
+                "non_ws_text_in_rel",
+                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png">junk</Relationship></Relationships>"#),
+                crate::Limits::default(),
+            ),
+            // Budget / truncation clauses.
+            (
+                "capped_rels",
+                format!(
+                    concat!(
+                        r#"<Relationships xmlns="{ns}">"#,
+                        r#"<Relationship Id="r1" Type="{ty}" Target="media/1.png"/>"#,
+                        r#"<Relationship Id="r2" Type="{ty}" Target="media/2.png"/>"#,
+                        r#"<Relationship Id="r3" Type="{ty}" Target="media/3.png"/>"#,
+                        r#"<Relationship Id="r4" Type="{ty}" Target="media/4.png"/>"#,
+                        r#"<Relationship Id="r5" Type="{ty}" Target="media/5.png"/>"#,
+                        r#"</Relationships>"#,
+                    ),
+                    ns = ns,
+                    ty = ty,
+                ),
+                crate::Limits { entries: 4, ..crate::Limits::default() },
+            ),
+            (
+                "exhausted_events",
+                format!(r#"<Relationships xmlns="{ns}">{ok_rel}</Relationships>"#),
+                crate::Limits { events: 2, ..crate::Limits::default() },
+            ),
+        ];
+
+        for (label, doc_rels, limits) in cases {
+            assert_rels_withheld(label, &doc_rels, limits);
+        }
+
+        // Unbalanced container entities remain rejected by `expand_into` (legacy rels empty too).
+        let split_container = format!(
+            r#"<!DOCTYPE Relationships [<!ENTITY open '<Relationships xmlns="{ns}">'><!ENTITY close '</Relationships>'>]>&open;{ok_rel}&close;"#
+        );
+        let rp = assert_rels_withheld("split_unbalanced_container", &split_container, crate::Limits::default());
+        assert!(rp.is_some_and(|r| r.rels.is_empty() && r.incomplete && !r.inventory_complete));
+
+        let unbalanced_wrapper =
+            format!(r#"<!DOCTYPE Relationships [<!ENTITY close '</Wrapper>'>]><Relationships xmlns="{ns}"><Wrapper>&close;{ok_rel}</Relationships>"#);
+        let rp = assert_rels_withheld("unbalanced_wrapper_close", &unbalanced_wrapper, crate::Limits::default());
+        assert!(rp.is_some_and(|r| r.rels.is_empty() && r.incomplete));
+
+        // Legacy view still preserves expanded entity relationships while operative view withholds.
+        let expanded_legacy = format!(
+            r#"<!DOCTYPE Relationships [<!ENTITY e '<Relationship Id="rE" Type="{ty}" Target="media/e.png"/>'>]><Relationships xmlns="{ns}">{ok_rel}&e;</Relationships>"#
+        );
+        let rp = assert_rels_withheld("expanded_legacy_parity", &expanded_legacy, crate::Limits::default());
+        assert!(rp.is_some_and(|r| r.rels.len() == 2 && r.rels[1].target_abs_legacy() == Some("word/media/e.png")));
     }
 }

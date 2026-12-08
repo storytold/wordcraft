@@ -602,18 +602,10 @@ mod tests {
             ]
         );
 
-        let dup_named = concat!(
-            r#"<p:outer xmlns:p="urn:outer">"#,
-            r#"<p:dup xmlns:p="urn:a" xmlns:p="urn:b"><p:child/></p:dup>"#,
-            r#"</p:outer>"#,
-        );
+        let dup_named = concat!(r#"<p:outer xmlns:p="urn:outer">"#, r#"<p:dup xmlns:p="urn:a" xmlns:p="urn:b"><p:child/></p:dup>"#, r#"</p:outer>"#,);
         assert_eq!(
             resolve_inner(dup_named),
-            vec![
-                ("outer".to_string(), Some("urn:outer".to_string()), false),
-                ("dup".to_string(), None, true),
-                ("child".to_string(), None, true),
-            ]
+            vec![("outer".to_string(), Some("urn:outer".to_string()), false), ("dup".to_string(), None, true), ("child".to_string(), None, true),]
         );
     }
 }
