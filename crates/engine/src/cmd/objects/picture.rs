@@ -118,6 +118,13 @@ fn planned_size(s: &mut Session, pos: &Pos, o: &InlineObject, v: &Value) -> Resu
         (None, None) => true,
         _ => lock,
     };
+    // A side that keeps its page or margin share (one the call doesn't set, as `size_matching`
+    // decides) keeps its own length too, not the length the share draws it at (#9932).
+    let kept = |n: Option<f32>, other: Option<f32>| !original && scale.is_none() && n.is_none() && !(lock && other.is_some());
+    let (own_w, own_h) = match o.frame() {
+        Some((ow, oh, f)) => (f.rel_w.filter(|_| kept(nw, nh)).map(|_| ow), f.rel_h.filter(|_| kept(nh, nw)).map(|_| oh)),
+        None => (None, None),
+    };
     // Sides set in proportion (from the original, or from a size whose sides both have a length)
     // fit the limits together. Otherwise each side the call sets fits on its own, and a side it
     // leaves as it was keeps its size, a straight line's 0 too.
@@ -126,7 +133,7 @@ fn planned_size(s: &mut Session, pos: &Pos, o: &InlineObject, v: &Value) -> Resu
     } else {
         let (fw, fh) = fit_size(w, h, false);
         let left = |new: f32, old: f32| !original && new == old;
-        Ok((if left(w, w0) { w } else { fw }, if left(h, h0) { h } else { fh }))
+        Ok((own_w.unwrap_or(if left(w, w0) { w } else { fw }), own_h.unwrap_or(if left(h, h0) { h } else { fh })))
     }
 }
 
