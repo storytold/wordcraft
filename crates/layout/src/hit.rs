@@ -735,6 +735,15 @@ impl DocLayout {
         items_of(p, story).filter(|it| matches!(it, Placed::Lines { story: s, path: q, .. } if *s == story && q == path)).map(|it| (pi, it)).collect()
     }
 
+    /// The formatting the paragraph at `pos` is laid out with. Unlike the styles' own answer it has the list
+    /// level's indents, indents given in characters as points and, in an ODF document, the padding beside the text.
+    pub fn para_props_at(&self, pos: &Pos, page_hint: usize) -> Option<&wordcraft_doc::resolve::ResolvedPara> {
+        self.pieces(pos.story, &pos.path, page_hint).into_iter().find_map(|(_, it)| match it {
+            Placed::Lines { para, .. } => Some(&para.rp),
+            _ => None,
+        })
+    }
+
     /// Caret geometry for a position.
     pub fn caret(&self, pos: &Pos) -> Option<Caret> {
         self.caret_on(pos, 0)
@@ -823,18 +832,21 @@ impl DocLayout {
         let lines = page_lines(c.page);
         let here = lines.iter().position(|(path, para, li)| *path == &pos.path && *li == para.line_of(pos.off))?;
         let adjacent;
+        let current = (&pos.path, lines[here].2);
+        // A repeated table heading lays out the same paths and line indexes on the adjacent page.
+        // Look for a line past the current one in reading order, including another line of this paragraph.
         let (path, para, li) = if next {
             if let Some(t) = lines.get(here + 1) {
                 t
             } else {
                 adjacent = if crosses_pages { page_lines(c.page + 1) } else { Vec::new() };
-                adjacent.first()?
+                adjacent.iter().find(|(path, _, li)| (*path, *li) > current)?
             }
         } else if let Some(prev) = here.checked_sub(1).and_then(|i| lines.get(i)) {
             prev
         } else {
             adjacent = if crosses_pages { page_lines(c.page.checked_sub(1)?) } else { Vec::new() };
-            adjacent.last()?
+            adjacent.iter().rfind(|(path, _, li)| (*path, *li) < current)?
         };
         let gx = match goal {
             Some(g) => g,

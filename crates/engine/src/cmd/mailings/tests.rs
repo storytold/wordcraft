@@ -217,6 +217,52 @@ fn merge_fields_apply_their_capitalization_switch() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "NEW YORK ada lovelace");
 }
 
+#[test]
+fn merge_fields_match_spaces_and_underscores_in_recipient_headers() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "First Name,last_name\nAda,Lovelace"})).unwrap();
+    s.run("insert.field", &json!({"instr": "MERGEFIELD first_name", "result": ""})).unwrap();
+    s.run("text.insert", &json!({"text": " "})).unwrap();
+    s.run("mailings.insertField", &json!({"field": "Last Name"})).unwrap();
+    s.run("mailings.rules", &json!({"rule": "IF", "field": "first_name", "value": "Ada", "then": " (selected)", "else": ""})).unwrap();
+
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ada Lovelace (selected)");
+    let check = s.run("mailings.checkErrors", &json!({})).unwrap();
+    assert_eq!(check["unknownFields"], json!([]));
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ada Lovelace (selected)");
+}
+
+#[test]
+fn merge_fields_prefer_an_exact_header_even_if_its_cell_is_blank() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "First Name,first_name\nAlternate,Ada\nAlternate,\n"})).unwrap();
+    s.run("mailings.insertField", &json!({"field": "First_Name"})).unwrap();
+
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ada");
+    s.run("mailings.next", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "");
+}
+
+#[test]
+fn merge_fields_reject_ambiguous_underscore_fallback_in_either_column_order() {
+    for csv in ["Home Street_2,Home_Street 2\nOak Road,Elm Road", "Home_Street 2,Home Street_2\nElm Road,Oak Road"] {
+        let mut s = Session::new(Document::new());
+        s.run("mailings.recipients", &json!({"csv": csv})).unwrap();
+        s.run("insert.field", &json!({"instr": "MERGEFIELD Home_Street_2", "result": ""})).unwrap();
+
+        let check = s.run("mailings.checkErrors", &json!({})).unwrap();
+        assert_eq!(check["ok"], false);
+        assert_eq!(check["unknownFields"], json!(["Home_Street_2"]));
+        s.run("mailings.preview", &json!({"value": true})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "");
+        s.run("mailings.finish", &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "");
+    }
+}
+
 /// An IF, NEXTIF or SKIPIF compares the tested merge field after its capitalization switch.
 #[test]
 fn rule_conditions_apply_the_tested_fields_capitalization_switch() {
