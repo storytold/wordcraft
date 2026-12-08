@@ -444,7 +444,18 @@ fn handle_primary_press(
         app.session.set_page_hint(page);
         let lj = serde_json::to_value(&line).unwrap_or_default();
         let (unit, start, end) = if mods.shift {
-            let anchor = app.session.sel.anchor.clone();
+            let anchor = if app.session.cell_range().is_some() {
+                let (lo, hi) = app.session.sel.ordered();
+                if line < lo {
+                    hi
+                } else if line > hi {
+                    lo
+                } else {
+                    app.session.sel.anchor.clone()
+                }
+            } else {
+                app.session.sel.anchor.clone()
+            };
             let aj = serde_json::to_value(&anchor).unwrap_or_default();
             let _ = app.run("select.dragUnit", json!({"unit": "line", "start": aj, "end": aj, "pos": lj}));
             ("line", anchor.clone(), anchor)

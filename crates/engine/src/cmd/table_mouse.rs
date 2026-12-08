@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("table.selectAt", "Select Table Cells by Clicking", "Table Layout › Table › Select", select_at)
             .params(
-                r#"{"page": n, "x": pt, "y": pt, "toX"?: pt, "toY"?: pt, "reach"?: pt, "extend"?: bool, "anchorRow"?: n} (a click in page points, 0-based page, on a selection area of a table in the caret's story: just above a column selects the column, left of a row the row, along a cell's left edge inside it the cell, the move handle past the top-left corner (top-right in a right-to-left table) the table; with toX/toY (a drag) every column, row or cell from there to that point; the page margin beside a table (its leading side: right for a right-to-left table) is a row area too, and `extend` (Shift+click) on one takes the rows from the selected ones' anchor, or from row `anchorRow` (0-based) when given, so a drag keeps its press's anchor. `reach` (default 3) is the column borders' resize reach, which the cell areas keep clear of.)"#,
+                r#"{"page": n, "x": pt, "y": pt, "toPage"?: n, "toX"?: pt, "toY"?: pt, "reach"?: pt, "extend"?: bool, "anchorRow"?: n} (a click in page points, 0-based page, on a selection area of a table in the caret's story: just above a column selects the column, left of a row the row, along a cell's left edge inside it the cell, the move handle past the top-left corner (top-right in a right-to-left table) the table; with toX/toY (and optional `toPage` defaulting to `page`, for a drag) every column, row or cell from there to that point, extending into neighbouring tables or body lines when dragging vertically outside the starting table; the page margin beside a table (its leading side: right for a right-to-left table) is a row area too, and `extend` (Shift+click) on one takes the rows from the selected ones' anchor, or from row `anchorRow` (0-based) when given, so a drag keeps its press's anchor. `reach` (default 3) is the column borders' resize reach, which the cell areas keep clear of.)"#,
             )
             .pure(),
         CommandSpec::new("table.insertAt", "Insert Row or Column by Clicking", "Table Layout › Rows & Columns", insert_at).params(
@@ -239,10 +239,12 @@ pub fn target_at(l: &DocLayout, doc: &Document, story: StoryRef, page: usize, x:
     if table_resize::resize_target(l, doc, page, x, y, reach).is_some() {
         return None;
     }
-    // Within a table the first area holding the point wins; of nested tables the innermost.
+    // Within a table the first area holding the point wins; of nested tables the innermost, and
+    // at equal depth handles/insert buttons outrank selection areas (matching UI HitLevel).
+    let rank = |s: &SpotArea| (s.target.geom.table.0.len(), matches!(s.target.spot, Spot::Handle | Spot::InsertRow(_) | Spot::InsertColumn(_)));
     let mut best: Option<SpotArea> = None;
     for s in spots(l, doc, story, page, reach) {
-        if s.holds(x, y) && best.as_ref().is_none_or(|b| s.target.geom.table.0.len() > b.target.geom.table.0.len()) {
+        if s.holds(x, y) && best.as_ref().is_none_or(|b| rank(&s) > rank(b)) {
             best = Some(s);
         }
     }
@@ -435,17 +437,119 @@ fn target(s: &mut Session, page: usize, x: f32, y: f32, reach: f32) -> Result<Ta
         .ok_or_else(|| CmdError::Failed("there's no table selection area or button there".into()))
 }
 
+enum OutsideTarget {
+    TableRow(Path, usize),
+    Line(Pos),
+}
+
+fn drag_band_dist(v: f32, top: f32, bottom: f32) -> f32 {
+    if v < top {
+        top - v
+    } else if v > bottom {
+        v - bottom
+    } else {
+        0.0
+    }
+}
+
+struct DragProbe<'a> {
+    story: StoryRef,
+    from_table: &'a Path,
+    from_page: usize,
+    to_page: usize,
+    to: (f32, f32),
+    down: bool,
+}
+
+enum DragKind {
+    Row(usize),
+    Cell(usize, (usize, usize)),
+}
+
+/// What a row/cell drag vertically outside `from_table` lands on at (`to_page`, `to.0`, `to.1`):
+/// another table's row or a line outside `from_table` in drag direction `down`.
+fn outside_drag_target(l: &DocLayout, doc: &Document, probe: DragProbe<'_>) -> Option<OutsideTarget> {
+    let DragProbe { story, from_table, from_page, to_page, to: (tx, ty), down } = probe;
+    let pg = l.pages.get(to_page)?;
+    let top_level = from_table.0.len() == 1;
+    let mut best: Option<(f32, bool, f32, bool, OutsideTarget)> = None;
+    let mut any_non_empty_or_table = false;
+
+    for g in table_resize::tables_on(l, doc, to_page) {
+        if g.story != story || &g.table == from_table || (top_level && g.table.0.len() != 1) {
+            continue;
+        }
+        if if down { g.table <= *from_table } else { g.table >= *from_table } {
+            continue;
+        }
+        let floating = doc.table(story, &g.table).is_some_and(|t| t.props.float.is_some());
+        if floating && !(tx >= g.left() && tx <= g.right() && ty >= g.top() && ty <= g.bottom()) {
+            continue;
+        }
+        for dr in &g.rows {
+            any_non_empty_or_table = true;
+            let dist = drag_band_dist(ty, dr.top, dr.bottom);
+            let cand = (dist, false, g.left(), false, OutsideTarget::TableRow(g.table.clone(), dr.row));
+            if best.as_ref().is_none_or(|b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)) {
+                best = Some(cand);
+            }
+        }
+    }
+
+    for ln in wordcraft_layout::hit::page_lines(pg, story) {
+        if ln.path.0.starts_with(&from_table.0) || (top_level && ln.path.0.len() != 1) {
+            continue;
+        }
+        if if down { ln.path <= from_table } else { ln.path >= from_table } {
+            continue;
+        }
+        let Some(line) = ln.para.lines.get(ln.li) else { continue };
+        let pos = Pos { story, path: ln.path.clone(), off: line.start };
+        let empty = doc.para_at(&pos).is_some_and(wordcraft_doc::Paragraph::is_empty);
+        if !empty {
+            any_non_empty_or_table = true;
+        }
+        let dist = drag_band_dist(ty, ln.top, ln.bottom);
+        // Prefer TableRow over Line on equal vertical distance, then leftmost edge.
+        let cand = (dist, true, ln.left, empty, OutsideTarget::Line(pos));
+        if best.as_ref().is_none_or(|b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)) {
+            best = Some(cand);
+        }
+    }
+
+    let (dist, _, _, empty, target) = best?;
+    // Overshooting past a table into the trailing blank area of a sole empty paragraph stays in the table.
+    if to_page == from_page && dist > 0.0 && empty && !any_non_empty_or_table {
+        return None;
+    }
+    Some(target)
+}
+
 fn select_at(s: &mut Session, v: &Value) -> CmdResult {
     let (page, x, y, reach) = point(v)?;
     let Target { spot, geom } = target(s, page, x, y, reach)?;
-    let to = p::f32(v, "toX").zip(p::f32(v, "toY"));
+    let to_page = match p::u64(v, "toPage") {
+        Some(n) => {
+            let pg = usize::try_from(n).unwrap_or(usize::MAX);
+            if s.layout().pages.get(pg).is_none() {
+                return Err(CmdError::Params(format!("no page {pg}")));
+            }
+            pg
+        }
+        None => page,
+    };
+    let to = p::f32(v, "toX").zip(p::f32(v, "toY")).filter(|(tx, ty)| tx.is_finite() && ty.is_finite());
     let story = geom.story;
-    let t = s.doc.table(story, &geom.table).ok_or_else(|| CmdError::Failed("there's no table there".into()))?;
-    let (last_row, last_col) = (t.rows.len().saturating_sub(1), t.cols().saturating_sub(1));
-    let (rows, cols) = match spot {
-        Spot::Column(g) => ((0, last_row), (g, to.map_or(g, |(tx, _)| column_at(&geom, tx)))),
+    let (last_row, last_col, cell_cols) = {
+        let t = s.doc.table(story, &geom.table).ok_or_else(|| CmdError::Failed("there's no table there".into()))?;
+        let cell_cols = match spot {
+            Spot::Cell(r, c) => Some(table::grid_cols(t, r, c)),
+            _ => None,
+        };
+        (t.rows.len().saturating_sub(1), t.cols().saturating_sub(1), cell_cols)
+    };
+    let drag_kind = match spot {
         Spot::Row(r) => {
-            let r2 = to.map_or(r, |(_, ty)| row_at(&geom, ty));
             // Shift+click: the rows from the selection's anchor row to the one clicked.
             // A drag after it keeps the anchor the press had (`anchorRow`).
             let anchor = if v.get("extend").and_then(Value::as_bool).unwrap_or(false) {
@@ -453,17 +557,75 @@ fn select_at(s: &mut Session, v: &Value) -> CmdResult {
             } else {
                 r
             };
-            ((anchor, r2), (0, last_col))
+            Some(DragKind::Row(anchor))
         }
-        Spot::Cell(r, c) => {
-            let (g0, g1) = table::grid_cols(t, r, c);
-            match to {
-                Some((tx, ty)) => {
-                    let g = column_at(&geom, tx);
-                    ((r, row_at(&geom, ty)), (g0.min(g), g1.max(g)))
+        Spot::Cell(r, _) => Some(DragKind::Cell(r, cell_cols.unwrap_or((0, 0)))),
+        _ => None,
+    };
+    if let (Some(kind), Some((tx, ty))) = (drag_kind, to) {
+        let anchor_r = match kind {
+            DragKind::Row(anchor) | DragKind::Cell(anchor, _) => anchor,
+        };
+        let l = s.layout();
+        let dest_geom = if to_page == page {
+            Some(geom.clone())
+        } else {
+            table_resize::tables_on(&l, &s.doc, to_page).into_iter().find(|g| g.story == story && g.table == geom.table)
+        };
+        let inside_dest = dest_geom
+            .as_ref()
+            .is_some_and(|dg| (ty >= dg.top() && ty <= dg.bottom()) || (to_page > page && ty < dg.top()) || (to_page < page && ty > dg.bottom()));
+        if !inside_dest {
+            let down = to_page > page || (to_page == page && ty > geom.bottom());
+            let probe = DragProbe { story, from_table: &geom.table, from_page: page, to_page, to: (tx, ty), down };
+            if let Some(outside) = outside_drag_target(&l, &s.doc, probe)
+                && let Some((a_start, a_end)) = table::row_ends(&s.doc, story, &geom.table, anchor_r)
+            {
+                let ends = match outside {
+                    OutsideTarget::TableRow(other_tp, other_r) => table::row_ends(&s.doc, story, &other_tp, other_r),
+                    OutsideTarget::Line(pos) => Some(super::caret::unit_range(s, &pos, super::caret::Unit::Line)),
+                };
+                if let Some((t_start, t_end)) = ends {
+                    s.sel = if down { Selection { anchor: a_start, focus: t_end } } else { Selection { anchor: a_end, focus: t_start } };
+                    s.column = None;
+                    s.column_mode = false;
+                    s.widened = None;
+                    s.goal_x = None;
+                    s.pending = None;
+                    return sel_result(s);
                 }
-                None => ((r, r), (g0, g1)),
             }
+        }
+        let active_geom = dest_geom.as_ref().unwrap_or(&geom);
+        let r2 = match to_page.cmp(&page) {
+            std::cmp::Ordering::Greater if dest_geom.is_none() => active_geom.rows.last().map_or(0, |r| r.row),
+            std::cmp::Ordering::Less if dest_geom.is_none() => active_geom.rows.first().map_or(0, |r| r.row),
+            _ => row_at(active_geom, ty),
+        };
+        let (rows, cols) = match kind {
+            DragKind::Row(anchor) => ((anchor, r2), (0, last_col)),
+            DragKind::Cell(r, (g0, g1)) => {
+                let g = column_at(active_geom, tx);
+                ((r, r2), (g0.min(g), g1.max(g)))
+            }
+        };
+        return table::select_range(s, story, &geom.table, rows, cols);
+    }
+    let (rows, cols) = match spot {
+        Spot::Column(g) => ((0, last_row), (g, to.map_or(g, |(tx, _)| column_at(&geom, tx)))),
+        Spot::Row(r) => {
+            // Shift+click: the rows from the selection's anchor row to the one clicked.
+            // A drag after it keeps the anchor the press had (`anchorRow`).
+            let anchor = if v.get("extend").and_then(Value::as_bool).unwrap_or(false) {
+                p::u64(v, "anchorRow").map_or_else(|| anchor_row(s, &geom.table, r), |a| usize::try_from(a).unwrap_or(usize::MAX).min(last_row))
+            } else {
+                r
+            };
+            ((anchor, r), (0, last_col))
+        }
+        Spot::Cell(r, _) => {
+            let (g0, g1) = cell_cols.unwrap_or((0, 0));
+            ((r, r), (g0, g1))
         }
         Spot::Handle => ((0, last_row), (0, last_col)),
         Spot::InsertRow(_) | Spot::InsertColumn(_) => return Err(CmdError::Failed("there's an insert button there, not a selection area".into())),

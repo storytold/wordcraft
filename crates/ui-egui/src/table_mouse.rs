@@ -44,10 +44,11 @@ const CELL_EDGE: PartKey = PartKey::new("cell_edge");
 #[derive(Clone, Debug)]
 struct TableDrag {
     page: usize,
+    to_page: usize,
     from: (f32, f32),
     to: (f32, f32),
     /// Where the selection was last made to (a drag from a selection area selects as it goes).
-    sent: (f32, f32),
+    sent: (usize, (f32, f32)),
     /// The resize reach at the press (page points).
     reach: f32,
     target: Target,
@@ -79,9 +80,10 @@ impl Default for TableDrag {
         };
         TableDrag {
             page: 0,
+            to_page: 0,
             from: (0.0, 0.0),
             to: (0.0, 0.0),
-            sent: (0.0, 0.0),
+            sent: (0, (0.0, 0.0)),
             reach: REACH_PX,
             target: Target { spot: Spot::Handle, geom },
             extend: false,
@@ -90,6 +92,18 @@ impl Default for TableDrag {
             document: false,
         }
     }
+}
+
+/// The page a table-selection drag currently points into: the page under `pos`, else the nearest shown page.
+fn page_for_drag(pages: &[PlacedPage], pos: Pos2, fallback_page: usize) -> Option<&PlacedPage> {
+    page_at(pages, pos)
+        .or_else(|| {
+            pages.iter().min_by(|a, b| {
+                let dist = |r: Rect| (r.min.x - pos.x).max(pos.x - r.max.x).max(0.0).hypot((r.min.y - pos.y).max(pos.y - r.max.y).max(0.0));
+                dist(a.rect).total_cmp(&dist(b.rect))
+            })
+        })
+        .or_else(|| pages.iter().find(|placed| placed.page == fallback_page))
 }
 
 /// `table.selectAt`'s params, with the press's anchor row when it has one.
@@ -233,13 +247,28 @@ impl<'a> TableMouse<'a> {
         let (x, y) = page_point(&placed, start.origin);
         let reach = reach_on(self.pages, page);
         let story = self.app.session.sel.focus.story;
+        let ctx = cx.response.ctx.clone();
         let Some(target) = table_mouse::target_at(self.layout, &self.app.session.doc, story, page, x, y, reach) else { return };
-        if let Spot::Row(r) = target.spot
-            && mods.shift
-            && !in_table(self.app, &target.geom.table)
-        {
-            self.extend_into(&target, r);
-            return;
+        if !self.app.canvas.focused(&ctx) {
+            self.app.canvas.focus_page(&ctx);
+        }
+        if mods.shift && !in_table(self.app, &target.geom.table) {
+            match target.spot {
+                Spot::Row(r) | Spot::Cell(r, _) => {
+                    self.extend_into(&target, r);
+                    return;
+                }
+                Spot::Handle => {
+                    let row = if self.app.session.sel.anchor.path < target.geom.table {
+                        self.app.session.doc.table(story, &target.geom.table).map_or(0, |t| t.rows.len().saturating_sub(1))
+                    } else {
+                        0
+                    };
+                    self.extend_into(&target, row);
+                    return;
+                }
+                _ => {}
+            }
         }
         let clicks = start.clicks.min(3);
         // Word: a triple-click or Ctrl/Cmd+click beside a row selects the whole document, as in the body's
@@ -252,9 +281,10 @@ impl<'a> TableMouse<'a> {
             // Held, so the release reaches this part and ends the hold (`release`).
             *cx.press_slot::<TableDrag>() = Some(TableDrag {
                 page: placed.page,
+                to_page: placed.page,
                 from: (x, y),
                 to: (x, y),
-                sent: (x, y),
+                sent: (placed.page, (x, y)),
                 reach,
                 target,
                 extend: false,
@@ -285,9 +315,10 @@ impl<'a> TableMouse<'a> {
                 }
                 *cx.press_slot::<TableDrag>() = Some(TableDrag {
                     page: placed.page,
+                    to_page: placed.page,
                     from: (x, y),
                     to: (x, y),
-                    sent: (x, y),
+                    sent: (placed.page, (x, y)),
                     reach,
                     target,
                     extend,
@@ -302,7 +333,7 @@ impl<'a> TableMouse<'a> {
     /// `table.selectAt`'s params for the drag `d` as it stands.
     fn drag_params(d: &TableDrag) -> serde_json::Value {
         select_params(
-            json!({"page": d.page, "x": d.from.0, "y": d.from.1, "reach": d.reach, "toX": d.to.0, "toY": d.to.1, "extend": d.extend}),
+            json!({"page": d.page, "x": d.from.0, "y": d.from.1, "reach": d.reach, "toPage": d.to_page, "toX": d.to.0, "toY": d.to.1, "extend": d.extend}),
             d.anchor,
         )
     }
@@ -315,11 +346,16 @@ impl<'a> TableMouse<'a> {
             return;
         }
         self.app.canvas.table_dragging = true;
-        if let Some(placed) = self.pages.iter().find(|placed| placed.page == d.page) {
+        if d.target.spot == Spot::Handle {
+            if let Some(placed) = self.pages.iter().find(|placed| placed.page == d.page) {
+                d.to = page_point(placed, pos);
+            }
+        } else if let Some(placed) = page_for_drag(self.pages, pos, d.page) {
+            d.to_page = placed.page;
             d.to = page_point(placed, pos);
         }
-        if d.target.spot != Spot::Handle && d.to != d.sent {
-            d.sent = d.to;
+        if d.target.spot != Spot::Handle && (d.to_page, d.to) != d.sent {
+            d.sent = (d.to_page, d.to);
             let _ = self.app.run_keep_view("table.selectAt", Self::drag_params(&d));
         }
         *cx.press_slot::<TableDrag>() = Some(d);
@@ -339,10 +375,10 @@ impl<'a> TableMouse<'a> {
             return;
         }
         self.app.canvas.table_dragging = false;
-        if let Some(placed) = self.pages.iter().find(|placed| placed.page == d.page) {
-            d.to = page_point(placed, pos);
-        }
         if d.target.spot == Spot::Handle {
+            if let Some(placed) = self.pages.iter().find(|placed| placed.page == d.page) {
+                d.to = page_point(placed, pos);
+            }
             let moved = (d.to.0 - d.from.0).abs() >= 0.5 || (d.to.1 - d.from.1).abs() >= 0.5;
             let id = if moved && table_mouse::movable(&d.target.geom) { "table.moveDrag" } else { "table.selectAt" };
             if let Err(e) = self.app.run_keep_view(id, Self::drag_params(&d)) {
@@ -350,7 +386,11 @@ impl<'a> TableMouse<'a> {
             }
             return;
         }
-        if d.to != d.sent {
+        if let Some(placed) = page_for_drag(self.pages, pos, d.page) {
+            d.to_page = placed.page;
+            d.to = page_point(placed, pos);
+        }
+        if (d.to_page, d.to) != d.sent {
             let _ = self.app.run_keep_view("table.selectAt", Self::drag_params(&d));
         } else if matches!(d.target.spot, Spot::Cell(..))
             && clicks == 2
@@ -432,7 +472,7 @@ impl Component for TableMouse<'_> {
         if let Some(d) = cx.press_slot::<TableDrag>() {
             let key = key_of(d.target.spot);
             cx.part(key.at(d.index), rect)
-                .sense(Sense::DRAG)
+                .sense(Sense::DRAG | Sense::KEEP_FOCUS)
                 .priority(HitPriority::new(HitLevel::Handle, 0))
                 .cursor(cursor_of(d.target.spot))
                 .drag_cursor(CursorIcon::Move)
@@ -474,8 +514,9 @@ impl Component for TableMouse<'_> {
                 let key = key_of(spot);
                 let level = if matches!(spot, Spot::Handle | Spot::InsertRow(_) | Spot::InsertColumn(_)) { HitLevel::Handle } else { HitLevel::Edge };
                 // A border wins over a spot, as the engine's `target_at` decides: borders rank above (`table_resize`).
+                // KEEP_FOCUS keeps `PageView`'s keyboard focus so `Ctrl+X` / `Ctrl+C` / `Delete` reach the page (#10118).
                 cx.part(key.at(at), shape)
-                    .sense(Sense::DRAG)
+                    .sense(Sense::DRAG | Sense::KEEP_FOCUS)
                     .priority(HitPriority::new(level, 0))
                     .cursor(cursor_of(spot))
                     .drag_cursor(drag_cursor_of(spot))
