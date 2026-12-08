@@ -986,7 +986,7 @@ fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileSta
     };
     match safe_save::write_checked(path, bytes, policy, unchanged.is_some(), check) {
         Ok(meta) => Ok(FileStamp::of(&meta)),
-        Err(e) if e.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>()) => Err(e.to_string()),
+        Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) => Err(e.to_string()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
