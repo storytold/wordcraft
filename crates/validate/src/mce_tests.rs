@@ -1159,3 +1159,112 @@ fn projector_ignorable_scope_accessor_mixed_and_known_strip_scopes() {
     }
     assert!(checked_u);
 }
+
+#[test]
+fn projector_nested_final_fallbacks_use_linear_single_pass_event_budget() {
+    // Reviewer's exact reproducer: 3 nested AlternateContent blocks each containing an unsupported
+    // Choice followed by a final Fallback, carrying an inner element and a following outer sibling.
+    // Raw XML event count including EOF is exactly 20:
+    //   1:<w:body>  2..4:AC1/Choice1/FB1  5..7:AC2/Choice2/FB2  8..10:AC3/Choice3/FB3
+    //   11:<w:inner/>  12..13:/FB3,/AC3  14..15:/FB2,/AC2  16..17:/FB1,/AC1
+    //   18:<w:after/>  19:</w:body>  20:Eof
+    let build_nested = |depth: usize| {
+        let mut xml = format!(r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}">"#);
+        for _ in 0..depth {
+            xml.push_str(r#"<mc:AlternateContent><mc:Choice Requires="mac"/><mc:Fallback>"#);
+        }
+        xml.push_str("<w:inner/>");
+        for _ in 0..depth {
+            xml.push_str("</mc:Fallback></mc:AlternateContent>");
+        }
+        xml.push_str("<w:after/></w:body>");
+        xml
+    };
+
+    // Exact 20-event budget must project both <w:inner/> and <w:after/> cleanly (round-0 parity).
+    let nested_3 = build_nested(3);
+    let mut p20 = MceProjector::with_limits(&nested_3, 20, 64);
+    let steps20 = project_with_ref(&mut p20).expect("nested 3 at max_events=20");
+    assert_eq!(p20.raw_events(), 20);
+    assert!(!p20.saw_unresolved());
+    assert!(p20.budget_exceeded().is_none());
+    assert_eq!(
+        steps20,
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Empty(NS_W.to_string(), "inner".to_string()),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // Tighter budget (16 < 17 closing outer AC) must withhold outer Fallback and stop with BudgetExceeded(Events).
+    let mut p16 = MceProjector::with_limits(&nested_3, 16, 64);
+    let steps16 = project_with_ref(&mut p16).expect("nested 3 at max_events=16");
+    assert!(p16.budget_exceeded() == Some(BudgetLimit::Events));
+    assert_eq!(steps16, vec![Step::Start(NS_W.to_string(), "body".to_string()), Step::Budget("Events")]);
+
+    // Deep nesting (40 nested blocks = 40*5 + 5 = 205 raw events incl. EOF) proves strictly linear work.
+    let nested_40 = build_nested(40);
+    let expected_events = 40 * 5 + 5;
+    let mut p_deep = MceProjector::with_limits(&nested_40, expected_events, 128);
+    let steps_deep = project_with_ref(&mut p_deep).expect("nested 40 linear budget");
+    assert_eq!(p_deep.raw_events(), expected_events);
+    assert!(!p_deep.saw_unresolved());
+    assert!(p_deep.budget_exceeded().is_none());
+    assert_eq!(
+        steps_deep,
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Empty(NS_W.to_string(), "inner".to_string()),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // Depth exhaustion inside nested Fallback still withholds outer Fallback rather than selecting it.
+    let mut p_depth = MceProjector::with_limits(&nested_3, 100, 6);
+    let steps_depth = project_with_ref(&mut p_depth).expect("nested 3 depth budget");
+    assert!(p_depth.budget_exceeded() == Some(BudgetLimit::Depth));
+    assert_eq!(steps_depth, vec![Step::Start(NS_W.to_string(), "body".to_string()), Step::Budget("Depth")]);
+}
+
+#[test]
+fn projector_nested_fallback_withhold_semantics_preserved() {
+    // Outer leading Fallback containing an inner AC + later supported outer Choice -> withhold both outer branches.
+    let outer_ambig = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Choice Requires="mac"/><mc:Fallback><w:inner/></mc:Fallback></mc:AlternateContent></mc:Fallback><mc:Choice Requires="w"><w:outerChoice/></mc:Choice></mc:AlternateContent><w:after/></w:body>"#
+    );
+    let mut p_outer = MceProjector::new(&outer_ambig);
+    let steps_outer = project_with_ref(&mut p_outer).expect("outer ambiguous with inner AC");
+    assert!(p_outer.saw_unresolved());
+    assert_eq!(
+        steps_outer,
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Unresolved("FallbackOrder"),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // Final outer Fallback containing an inner ambiguous leading Fallback + Choice -> inner withholds, siblings survive.
+    let inner_ambig = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"/><mc:Fallback><w:before/><mc:AlternateContent><mc:Fallback><w:leak1/></mc:Fallback><mc:Choice Requires="w"><w:leak2/></mc:Choice></mc:AlternateContent><mc:AlternateContent><mc:Fallback/><mc:Choice Requires="w"><w:leak3/></mc:Choice></mc:AlternateContent><mc:AlternateContent><mc:Fallback><w:soleOk/></mc:Fallback></mc:AlternateContent><w:after/></mc:Fallback></mc:AlternateContent></w:body>"#
+    );
+    let mut p_inner = MceProjector::new(&inner_ambig);
+    let steps_inner = project_with_ref(&mut p_inner).expect("inner ambiguous inside final outer Fallback");
+    assert!(p_inner.saw_unresolved());
+    assert_eq!(
+        steps_inner,
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Empty(NS_W.to_string(), "before".to_string()),
+            Step::Unresolved("FallbackOrder"),
+            Step::Unresolved("FallbackOrder"),
+            Step::Empty(NS_W.to_string(), "soleOk".to_string()),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+}
