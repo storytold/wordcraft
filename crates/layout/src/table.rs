@@ -443,6 +443,21 @@ pub fn cell_borders(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usi
     CellBorders::new(doc, t).of(ri, ci)
 }
 
+/// The background fill colour of cell `ci` of row `ri`: the cell's own shading, the table's
+/// shading, or the table style's conditional part shading.
+pub fn cell_fill(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usize) -> Option<Rgb> {
+    let row = t.rows.get(ri)?;
+    let cell = row.cells.get(ci)?;
+    if let Some(shading) = cell.props.shading.or(t.props.shading) {
+        return Some(shading);
+    }
+    let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id))?;
+    let ncols = grid_cols(t).max(1);
+    let g = t.grid_col(ri, ci);
+    let region = region_of(t, Some(&style), ri, g, cell.span(), ncols);
+    region_look(&style, region).fill
+}
+
 /// [`cell_borders`] for the cells of one table: its style, borders and grid width resolved once.
 pub struct CellBorders<'a> {
     t: &'a Table,

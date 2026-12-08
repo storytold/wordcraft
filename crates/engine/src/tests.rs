@@ -2850,6 +2850,220 @@ fn tracked_paste_reject_restores_destination_paragraph_shading() {
     assert_eq!(p2_after.props.shading, None, "rejecting paste into empty paragraph clears paragraph shading");
 }
 
+/// Text copied from Dark Mode websites (e.g. Safari/ChatGPT) carries white or very light
+/// foreground colours without a dark background; pasting onto a light page clears those
+/// unreadable colours to automatic while keeping emphasis and intentional accents (#8207).
+#[test]
+fn pasting_dark_mode_html_without_background_clears_unreadable_text_color() {
+    for (html, plain) in [
+        (r#"<p style="color: rgb(255, 255, 255)"><b>Bold</b> and <i>italic</i></p>"#, "Bold and italic"),
+        (r#"<span style="color: rgb(236, 236, 236)">ChatGPT response</span>"#, "ChatGPT response"),
+        (
+            r#"<body style="background-color: rgb(33, 33, 33); color: rgb(255, 255, 255)"><p style="color: rgb(236, 236, 236)">Nested white</p></body>"#,
+            "Nested white",
+        ),
+        (r#"<span style="color: rgba(235, 235, 245, 0.6)">Muted label</span>"#, "Muted label"),
+        (r#"<span style="color: #B4B4B4">Secondary grey</span>"#, "Secondary grey"),
+        (r#"<span style="background-color: rgba(255, 255, 255, 0.1); color: rgb(236, 236, 236)">Inline code</span>"#, "Inline code"),
+    ] {
+        let mut s = self::s();
+        run(&mut s, "edit.paste", json!({"text": plain, "html": html}));
+        assert_eq!(text(&s), plain, "{html}");
+        let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
+        assert!(p.runs.iter().all(|r| r.props.color.is_none()), "unreadable dark-mode colour cleared: {html}");
+        assert_eq!(p.mark.color, None, "paragraph mark colour cleared: {html}");
+        let issues = crate::cmd::accessibility::check(&s.doc);
+        assert!(!issues.iter().any(|i| i["rule"] == "contrast"), "no contrast warning after paste: {issues:?}");
+    }
+    // Emphasis survives alongside the colour normalisation.
+    let mut s = self::s();
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Bold and italic",
+            "html": r#"<p style="color: rgb(255, 255, 255)"><b>Bold</b> and <i>italic</i></p>"#,
+        }),
+    );
+    let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
+    assert_eq!(p.props_of_char(0).bold, Some(true));
+    assert_eq!(p.props_of_char(9).italic, Some(true));
+}
+
+/// Intentional colours with adequate contrast and dark-mode text inside a preserved dark
+/// container are kept, while white text merged into an existing unshaded paragraph is cleared (#8207).
+#[test]
+fn paste_preserves_intentional_colors_and_checks_effective_destination_background() {
+    // Saturated accent colours and medium greys stay intact on white pages.
+    let mut s = self::s();
+    let html = concat!(
+        r#"<p>"#,
+        r#"<span style="color: #ff0000">red</span> "#,
+        r#"<span style="color: #58a6ff">link</span> "#,
+        r#"<span style="color: #ffa500">orange</span> "#,
+        r#"<span style="color: #808080">grey</span>"#,
+        r#"</p>"#,
+    );
+    run(&mut s, "edit.paste", json!({"text": "red link orange grey", "html": html}));
+    let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
+    assert_eq!(p.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb(0xff, 0x00, 0x00))));
+    assert_eq!(p.props_of_char(4).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb(0x58, 0xa6, 0xff))));
+    assert_eq!(p.props_of_char(9).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb(0xff, 0xa5, 0x00))));
+    assert_eq!(p.props_of_char(16).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb(0x80, 0x80, 0x80))));
+
+    // Multi-block dark container pasted into an existing non-empty unshaded paragraph with its
+    // own properties (so the first paragraph keeps its unshaded destination formatting):
+    // the first paragraph clears white text, while the second paragraph keeps dark shading and white text.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "Prefix "}));
+    run(&mut s, "para.align", json!({"value": "left"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "one\ntwo",
+            "html": r#"<div style="background-color:#1e1e1e;color:#ffffff"><p>one</p><p>two</p></div>"#,
+        }),
+    );
+    assert_eq!(text(&s), "Prefix one\ntwo");
+    let first = s.doc.body[0].as_para().unwrap();
+    let second = s.doc.body[1].as_para().unwrap();
+    assert_eq!(first.props.shading, None);
+    assert_eq!(first.props_of_char(7).color, None, "white text landing on unshaded destination is cleared");
+    assert_eq!(second.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
+    assert_eq!(second.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+
+    // Single-paragraph dark container pasted into a non-empty paragraph (even with empty props)
+    // leaves destination unshaded and clears white text.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "Prefix "}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "one",
+            "html": r#"<div style="background-color:#1e1e1e;color:#ffffff">one</div>"#,
+        }),
+    );
+    assert_eq!(text(&s), "Prefix one");
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.props.shading, None);
+    assert_eq!(p.props_of_char(7).color, None);
+
+    // Selecting the entire paragraph before pasting leaves the destination empty, so the dark
+    // container shading and white text are both kept.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "Replace me"}));
+    run(&mut s, "select.all", json!({}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "dark",
+            "html": r#"<div style="background-color:#1e1e1e;color:#ffffff">dark</div>"#,
+        }),
+    );
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
+    assert_eq!(p.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+}
+
+/// RTF payloads and Paste Special (HTML/RTF) also normalise unreadable foreground colours, while
+/// dark document pages, dark text boxes, and WordCraft's own internal copy keep white text (#8207).
+#[test]
+fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
+    // RTF with white foreground and no background.
+    let mut s = self::s();
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "White RTF",
+            "rtf": r"{\rtf1\ansi{\colortbl;\red255\green255\blue255;}\cf1 White RTF}",
+        }),
+    );
+    assert_eq!(text(&s), "White RTF");
+    assert_eq!(props_at(&s, 0).color, None);
+
+    // Paste Special as HTML.
+    let mut s = self::s();
+    run(
+        &mut s,
+        "edit.pasteSpecial",
+        json!({
+            "as": "html",
+            "text": "Special",
+            "html": r#"<span style="color:#ffffff">Special</span>"#,
+        }),
+    );
+    assert_eq!(props_at(&s, 0).color, None);
+
+    // Dark document page keeps white text and clears black-on-black text to automatic.
+    let mut s = self::s();
+    s.doc.settings.page_color = Some(wordcraft_doc::Rgb::BLACK);
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "White Black",
+            "html": r#"<p><span style="color:#ffffff">White</span> <span style="color:#000000">Black</span></p>"#,
+        }),
+    );
+    assert_eq!(props_at(&s, 0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+    assert_eq!(props_at(&s, 6).color, None, "black text on black page resolves to automatic");
+
+    // Dark-filled text box preserves white text.
+    let mut s = self::s();
+    let tb = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    let obj = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().objects.last_mut().unwrap();
+    let wordcraft_doc::para::InlineObject::Shape { fill, .. } = obj else { panic!("expected shape") };
+    *fill = Some(wordcraft_doc::fill::Fill::solid(wordcraft_doc::Rgb(0x18, 0x18, 0x18)));
+    run(&mut s, "caret.set", json!({"pos": {"story": {"part": tb}, "path": [0], "off": 0}}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Box",
+            "html": r#"<span style="color:#ffffff">Box</span>"#,
+        }),
+    );
+    let tb_para = s.doc.para(wordcraft_doc::StoryRef::Part(tb), &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(tb_para.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+
+    // Pasting a dark HTML table into an unshaded WordCraft table replaces cell shading with the
+    // destination cell's unshaded background and clears white text; Paste as Nested Table keeps both.
+    for (cmd, want_color) in [("edit.paste", None), ("edit.pasteNestedTable", Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)))] {
+        let mut s = self::s();
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+        run(
+            &mut s,
+            cmd,
+            json!({
+                "text": "Cell",
+                "html": r#"<table><tr><td style="background-color:#111111;color:#ffffff">Cell</td></tr></table>"#,
+            }),
+        );
+        let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let cell_para = match cmd {
+            "edit.paste" => t.rows[0].cells[0].blocks[0].as_para().unwrap(),
+            _ => t.rows[0].cells[0].blocks.iter().find_map(|b| b.as_table()).unwrap().rows[0].cells[0].blocks[0].as_para().unwrap(),
+        };
+        assert_eq!(cell_para.props_of_char(0).color, want_color, "{cmd}");
+    }
+
+    // WordCraft's own internal copy preserves intentionally white text.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "Mine"}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.color", json!({"color": "FFFFFF"}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    assert_eq!(props_at(&s, 4).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+}
+
 /// A CF_HTML ("HTML Format") clipboard payload around `html`, with the byte offsets Windows writes.
 fn cf_html(html: &str) -> String {
     let n = "Version:1.0\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n".len();

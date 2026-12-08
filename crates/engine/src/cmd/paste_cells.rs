@@ -141,7 +141,7 @@ fn plan(dest: &Table, src: &Table, src_cols: usize, row0: usize, col0: usize, al
 }
 
 /// Overwrite cells from the top-left of a selection while it still identifies a rectangle.
-pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
+pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment, normalize_contrast: bool) -> Result<bool, CmdError> {
     let Some(range) = s.cell_range() else { return Ok(false) };
     if s.doc.settings.track_changes || s.doc.control_at(&s.sel.ordered().0).is_some() {
         return Ok(false);
@@ -153,7 +153,10 @@ pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment) -> Result<b
     let table = range.table.clone();
     let Some(dest) = s.doc.table(story, &table) else { return Ok(false) };
     let Some(edit) = plan(dest, src, src_cols, row, col, false) else { return Ok(false) };
-    apply_plan(s, frag, story, &table, row, col, edit)?;
+    let (rows, cols) = apply_plan(s, frag, story, &table, row, col, edit)?;
+    if normalize_contrast {
+        super::paste_contrast::normalize_table_cells(&mut s.doc, story, &table, rows, cols);
+    }
     s.column = None;
     s.goal_x = None;
     s.pending = None;
@@ -173,6 +176,10 @@ pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment) -> Result<b
 /// - the destination has one column and the copy more (a layout wrapper), or the paste would pass
 ///   the limits on a table's rows or columns.
 pub fn paste_cells(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
+    paste_cells_with_contrast(s, frag, false)
+}
+
+pub(super) fn paste_cells_with_contrast(s: &mut Session, frag: &Fragment, normalize_contrast: bool) -> Result<bool, CmdError> {
     if s.doc.settings.track_changes || !s.sel.is_collapsed() || s.cell_range().is_some() {
         return Ok(false);
     }
@@ -203,14 +210,27 @@ pub fn paste_cells(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
     let story = at.story;
     let Some(dest) = s.doc.table(story, &tp) else { return Ok(false) };
     let Some(edit) = plan(dest, src, src_cols, row0, col0, true) else { return Ok(false) };
-    apply_plan(s, frag, story, &tp, row0, col0, edit)?;
+    let (rows, cols) = apply_plan(s, frag, story, &tp, row0, col0, edit)?;
+    if normalize_contrast {
+        super::paste_contrast::normalize_table_cells(&mut s.doc, story, &tp, rows, cols);
+    }
     Ok(true)
 }
 
-fn apply_plan(s: &mut Session, frag: &Fragment, story: StoryRef, tp: &Path, row0: usize, col0: usize, plan: Plan) -> Result<(), CmdError> {
+fn apply_plan(
+    s: &mut Session,
+    frag: &Fragment,
+    story: StoryRef,
+    tp: &Path,
+    row0: usize,
+    col0: usize,
+    plan: Plan,
+) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>), CmdError> {
     // The clipboard may outlive its source document. Resolve media keys before moving the cells.
     let blocks = s.doc.adopt_fragment(frag);
     let src = lone_table(&blocks).ok_or_else(|| CmdError::Failed("the copied table is missing".into()))?;
+    let src_rows = src.rows.len();
+    let src_cols = src.rows.first().map_or(0, |r| r.cells.len());
     let t = s.doc.table_mut(story, tp)?;
     let first = match plan {
         Plan::InsertRows => insert_source_rows(t, src, row0),
@@ -220,7 +240,7 @@ fn apply_plan(s: &mut Session, frag: &Fragment, story: StoryRef, tp: &Path, row0
     let mut path = tp.0.clone();
     path.extend([first.0 as u32, first.1 as u32, 0]);
     s.sel = Selection::caret(Pos { story, path: Path(path), off: 0 });
-    Ok(())
+    Ok((first.0..first.0 + src_rows, first.1..first.1 + src_cols))
 }
 
 /// Insert the rows of `src` above row `at` of `t` (same column count), formatted as that row.
