@@ -1,7 +1,7 @@
 //! The app's side of the framework command runtime: the catalog of commands and their default
 //! chords, the per-frame state (enabled, checked, hint) and the running of what the runtime fired.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft::keymap::Overrides;
@@ -12,6 +12,21 @@ use craft::ui::runtime::commands::{
 use craft::ui::runtime::frame::FrameOutput;
 
 use super::{Value, WordApp, json};
+
+/// A pointer release on the ribbon's Format Painter button, noted by the ribbon pass that drew it.
+/// The button's command stays constant, so the originating window travels here, in release order,
+/// and the app queue pairs each pointer-fired Format Painter command with the next one.
+#[derive(Clone, Copy)]
+pub(crate) struct RibbonPainterRelease {
+    window: u64,
+    double: bool,
+}
+
+impl RibbonPainterRelease {
+    fn pending_key() -> egui::Id {
+        egui::Id::unique("wc_ribbon_painter_releases")
+    }
+}
 
 /// Whether command `id` can run now, and the engine's reason when it can't.
 ///
@@ -359,13 +374,29 @@ impl WordApp {
         input.states(&self.command_states)
     }
 
-    /// Run what the runtime fired this frame, in order, in the window that is active. Automation
+    /// Note a pointer release on the ribbon's Format Painter button, `double` for the second
+    /// release of a double-click. The queued command is the button's constant one.
+    pub(crate) fn note_format_painter_release(&self, ctx: &egui::Context, double: bool) {
+        let release = RibbonPainterRelease { window: self.windows.shown(), double };
+        ctx.data_mut(|data| data.get_temp_mut_or_default::<VecDeque<RibbonPainterRelease>>(RibbonPainterRelease::pending_key()).push_back(release));
+    }
+
+    /// Run what the runtime fired this frame, in order. Ribbon painter releases run in their
+    /// originating window. Other app commands use the active window. Automation
     /// goes through [`WordApp::execute`] (never asks), every other source through
     /// [`WordApp::run`]. A command fired from anything but a key hands focus back to the page,
     /// except the interface commands, which have their own target.
     pub(crate) fn run_fired(&mut self, ctx: &egui::Context, output: &FrameOutput) {
+        let mut releases =
+            ctx.data_mut(|data| data.remove_temp::<VecDeque<RibbonPainterRelease>>(RibbonPainterRelease::pending_key())).unwrap_or_default();
         for fired in &output.fired {
-            if let Some(window) = self.windows.active() {
+            let painter_release =
+                if fired.source == FireSource::Pointer && fired.command.id == "edit.formatPainter" { releases.pop_front() } else { None };
+            if let Some(release) = painter_release {
+                if !self.enter_window(release.window) {
+                    continue;
+                }
+            } else if let Some(window) = self.windows.active() {
                 self.enter_window(window);
             }
             let id = fired.command.id.as_str();
@@ -385,7 +416,17 @@ impl WordApp {
                 self.edits = host;
                 self.edits_gesture = None;
             }
-            let result = if fired.source == FireSource::Automation { self.execute(id, params) } else { self.run(id, params) };
+            let result = if painter_release.is_some_and(|release| release.double) {
+                // The first release can already have armed the ordinary toggle.
+                if self.session.painter.is_some() {
+                    let _ = self.run(id, json!({}));
+                }
+                self.run(id, json!({"sticky": true}))
+            } else if fired.source == FireSource::Automation {
+                self.execute(id, params)
+            } else {
+                self.run(id, params)
+            };
             if from_key && result.is_ok() {
                 crate::announce::after_shortcut(self, id, ctx);
             }
@@ -394,6 +435,11 @@ impl WordApp {
             }
             if !from_key && !id.starts_with("ui.") {
                 self.canvas.focus_page(ctx);
+            }
+            if painter_release.is_some()
+                && let Some(active) = self.windows.active()
+            {
+                self.enter_window(active);
             }
         }
         self.canvas.paste_event_consumed_same_frame = false;
