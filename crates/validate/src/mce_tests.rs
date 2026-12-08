@@ -265,6 +265,105 @@ fn projector_unlisted_requires_takes_fallback_without_unresolved() {
 }
 
 #[test]
+fn projector_fallback_header_reference_toggles_with_requires_support() {
+    // Paired carrier test (#8869/#8984 shape): identical w:headerReference inside mc:Fallback
+    // under w:sectPr, toggling only the Choice @Requires namespace URI between unsupported and
+    // supported to pin emission vs suppression.
+    let doc = |cand_uri: &str| {
+        format!(
+            r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}" xmlns:cand="{cand_uri}"><w:body><w:sectPr><mc:AlternateContent><mc:Choice Requires="cand"><w:pgSz/></mc:Choice><mc:Fallback><w:headerReference w:type="default" r:id="rId1"/></mc:Fallback></mc:AlternateContent></w:sectPr></w:body></w:document>"#
+        )
+    };
+
+    // Unsupported Requires URIs -> Choice skipped, Fallback w:headerReference emitted with
+    // resolvable w:type and r:id attributes and no unresolved notice.
+    for uri in [NS_MAC11, CHARTEX_2016_5_11, "urn:example:unknown"] {
+        let xml = doc(uri);
+        let mut proj = MceProjector::new(&xml);
+        let mut saw_header_ref_attrs = false;
+        let mut steps = Vec::new();
+        loop {
+            match proj.next_event().expect("fallback carrier projection") {
+                ProjectedEvent::Event(Event::Eof) => break,
+                ProjectedEvent::Event(Event::Start(e)) => {
+                    let (ns, local) = resolve_element(proj.resolver(), e.name());
+                    steps.push(Step::Start(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+                }
+                ProjectedEvent::Event(Event::Empty(e)) => {
+                    let (ns, local) = resolve_element(proj.resolver(), e.name());
+                    if matches!(ns, ResolveResult::Bound(Namespace(u)) if u == NS_W.as_bytes()) && local.as_ref() == b"headerReference" {
+                        let mut found_type = false;
+                        let mut found_rid = false;
+                        for attr in e.attributes() {
+                            let attr = attr.expect("headerReference attr");
+                            let (ans, alocal) = proj.resolver().resolve_attribute(attr.key);
+                            if matches!(ans, ResolveResult::Bound(Namespace(u)) if u == NS_W.as_bytes())
+                                && alocal.as_ref() == b"type"
+                                && attr.value.as_ref() == b"default"
+                            {
+                                found_type = true;
+                            }
+                            if matches!(ans, ResolveResult::Bound(Namespace(u)) if u == NS_R.as_bytes())
+                                && alocal.as_ref() == b"id"
+                                && attr.value.as_ref() == b"rId1"
+                            {
+                                found_rid = true;
+                            }
+                        }
+                        assert!(found_type && found_rid, "headerReference attributes must remain intact for {uri}");
+                        saw_header_ref_attrs = true;
+                    }
+                    steps.push(Step::Empty(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+                }
+                ProjectedEvent::Event(Event::End(e)) => {
+                    let (ns, local) = resolve_element(proj.resolver(), e.name());
+                    steps.push(Step::End(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+                }
+                ProjectedEvent::Unresolved(reason) => steps.push(Step::Unresolved(reason_label(reason))),
+                ProjectedEvent::BudgetExceeded(limit) => steps.push(Step::Budget(budget_label(limit))),
+                ProjectedEvent::Event(_) => {}
+            }
+        }
+        assert!(saw_header_ref_attrs, "unsupported {uri} must emit Fallback w:headerReference");
+        assert!(!proj.saw_unresolved());
+        assert_eq!(
+            steps,
+            vec![
+                Step::Start(NS_W.to_string(), "document".to_string()),
+                Step::Start(NS_W.to_string(), "body".to_string()),
+                Step::Start(NS_W.to_string(), "sectPr".to_string()),
+                Step::Empty(NS_W.to_string(), "headerReference".to_string()),
+                Step::End(NS_W.to_string(), "sectPr".to_string()),
+                Step::End(NS_W.to_string(), "body".to_string()),
+                Step::End(NS_W.to_string(), "document".to_string()),
+            ],
+            "unsupported {uri} must project Fallback w:headerReference under w:sectPr"
+        );
+    }
+
+    // Supported Requires URIs -> Choice selected, Fallback w:headerReference suppressed cleanly.
+    for uri in [NS_WPS, NS_W] {
+        let xml = doc(uri);
+        let mut proj = MceProjector::new(&xml);
+        let steps = project_with_ref(&mut proj).expect("supported carrier projection");
+        assert!(!proj.saw_unresolved());
+        assert_eq!(
+            steps,
+            vec![
+                Step::Start(NS_W.to_string(), "document".to_string()),
+                Step::Start(NS_W.to_string(), "body".to_string()),
+                Step::Start(NS_W.to_string(), "sectPr".to_string()),
+                Step::Empty(NS_W.to_string(), "pgSz".to_string()),
+                Step::End(NS_W.to_string(), "sectPr".to_string()),
+                Step::End(NS_W.to_string(), "body".to_string()),
+                Step::End(NS_W.to_string(), "document".to_string()),
+            ],
+            "supported {uri} must suppress Fallback w:headerReference"
+        );
+    }
+}
+
+#[test]
 fn projector_multi_prefix_requires_requires_all_supported() {
     let doc = |req: &str| {
         format!(
