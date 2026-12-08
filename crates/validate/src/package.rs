@@ -654,29 +654,30 @@ pub(crate) fn is_text_part(name: &str) -> bool {
 }
 
 /// Relationship kinds whose target is an XML part, for the single XML-part classification (J4).
+/// Package-level `core-properties` is handled separately in [`classified_xml_parts`] so only
+/// `_rels/.rels` can grant that role.
 fn is_xml_relationship_kind(kind: &str) -> bool {
-    is_core_properties_relationship(kind)
-        || relationship_kind(kind).is_some_and(|kind| {
-            matches!(
-                kind,
-                "officeDocument"
-                    | "styles"
-                    | "numbering"
-                    | "settings"
-                    | "comments"
-                    | "commentsExtended"
-                    | "commentsIds"
-                    | "footnotes"
-                    | "endnotes"
-                    | "header"
-                    | "footer"
-                    | "glossaryDocument"
-                    | "theme"
-                    | "fontTable"
-                    | "customXml"
-                    | "customXmlProps"
-            )
-        })
+    relationship_kind(kind).is_some_and(|kind| {
+        matches!(
+            kind,
+            "officeDocument"
+                | "styles"
+                | "numbering"
+                | "settings"
+                | "comments"
+                | "commentsExtended"
+                | "commentsIds"
+                | "footnotes"
+                | "endnotes"
+                | "header"
+                | "footer"
+                | "glossaryDocument"
+                | "theme"
+                | "fontTable"
+                | "customXml"
+                | "customXmlProps"
+        )
+    })
 }
 
 /// The single classification of XML parts (J4), used by loading, decoding and `check_xml`: a part
@@ -695,10 +696,10 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
 
     let mut role_targets: HashSet<String> = HashSet::new();
     for rp in rels {
+        let is_package_rels = rp.name.eq_ignore_ascii_case("_rels/.rels");
         for r in &rp.rels {
-            if is_xml_relationship_kind(&r.kind)
-                && let Some(t) = &r.target_abs
-            {
+            let xml_role = is_xml_relationship_kind(&r.kind) || (is_package_rels && !r.external && is_core_properties_relationship(&r.kind));
+            if xml_role && let Some(t) = &r.target_abs {
                 role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
         }

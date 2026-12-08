@@ -211,6 +211,37 @@ fn malformed_core_properties_or_package_rels_do_not_claim_timestamp_check_ran() 
     });
 }
 
+#[test]
+fn non_package_core_properties_relationship_does_not_classify_target_as_xml() {
+    let mut d = Doc::minimal();
+    d.add_with_override("word/opaque.bin", "application/octet-stream", b"not xml at all <<<".to_vec());
+    d.set_doc_rels(&format!(r#"<Relationship Id="rFakeCore" Type="{REL_CORE_PROPS}" Target="opaque.bin"/>"#));
+    both_orders(d, |r| {
+        assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
+        assert!(r.findings.is_empty(), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+    });
+
+    // Package-level _rels/.rels core-properties relationship DOES classify and check a non-.xml target.
+    let canonical = concat!(
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T25:04:05Z</dcterms:modified>"#,
+        r#"</cp:coreProperties>"#,
+    );
+    let mut pkg_rel = Doc::minimal();
+    pkg_rel.add_with_override("docProps/core.bin", "application/octet-stream", canonical);
+    let root_rels = String::from_utf8(package_rels_xml())
+        .unwrap()
+        .replace("</Relationships>", &format!(r#"<Relationship Id="rCore" Type="{REL_CORE_PROPS}" Target="docProps/core.bin"/></Relationships>"#));
+    pkg_rel.set("_rels/.rels", root_rels);
+    both_orders(pkg_rel, |r| {
+        assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP" && f.part.as_deref() == Some("docProps/core.bin")), "{r:?}");
+        assert!(r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+    });
+}
+
 /// Main establishes membership of comments before fanout exhausts the shared graph budget.
 fn graph_fanout(fanout: usize, genuine: bool) -> Doc {
     let mut d = Doc::minimal();
