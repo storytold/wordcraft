@@ -17,12 +17,11 @@ use super::host::{Asks, WordForm, captioned, open_form};
 use crate::WordApp;
 
 /// Set As Default's question from a dialog's button: this document only, or all documents based on the Normal
-/// template. OK runs `command` with `params` and the chosen `scope`.
+/// template. OK runs `format.setDefault` with `params` and the chosen `scope`; the command is fixed, so an agent
+/// editing the open question can't make the user's OK run something else.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct SetDefaultForm {
-    /// The command OK runs (`format.setDefault`).
-    pub command: String,
     /// Its parameters but the scope (serialised, so an agent setting `all` keeps them).
     pub params: Value,
     /// All documents based on the Normal template (else this document only).
@@ -30,9 +29,9 @@ pub(crate) struct SetDefaultForm {
 }
 
 impl SetDefaultForm {
-    /// The question for `command`; the answer starts at this document only, as Word's does.
-    pub(crate) fn new(command: &str, params: Value) -> Self {
-        SetDefaultForm { command: command.to_string(), params, all: false }
+    /// The question for `format.setDefault`; the answer starts at this document only, as Word's does.
+    pub(crate) fn new(params: Value) -> Self {
+        SetDefaultForm { params, all: false }
     }
 }
 
@@ -68,7 +67,7 @@ impl WordForm for SetDefaultForm {
         if let Some(o) = params.as_object_mut() {
             o.insert("scope".into(), json!(if self.all { "new" } else { "document" }));
         }
-        vec![(self.command.clone(), params)]
+        vec![("format.setDefault".into(), params)]
     }
 }
 

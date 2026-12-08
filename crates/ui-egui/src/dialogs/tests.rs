@@ -3139,6 +3139,7 @@ fn font_set_as_default_for_this_document_leaves_the_template() {
     press(&mut h, "OK");
     assert_eq!(normal_font(&h.state().session.doc), ("Georgia".into(), 15.0));
     assert!(store.get().is_none(), "not saved for new documents");
+    assert!(!is_open(h.state(), "font"), "Font closes with the question: {:?}", open_keys(h.state()));
 }
 
 /// Cancel on the question goes back to Font with its edits; nothing is saved.

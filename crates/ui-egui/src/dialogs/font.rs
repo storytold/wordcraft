@@ -590,7 +590,7 @@ impl WordForm for FontForm {
 
     fn applied(&mut self, app: &mut WordApp, filed: Filed, _outcome: Result<&[Value], &str>) {
         if matches!(filed, Filed::Extra(0)) {
-            let form = SetDefaultForm::new("format.setDefault", json!({"props": self.default_props()}));
+            let form = SetDefaultForm::new(json!({"props": self.default_props()}));
             set_default::ask(app, dialog_id(self.key()), form);
         }
     }

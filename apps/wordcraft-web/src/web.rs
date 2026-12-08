@@ -446,7 +446,9 @@ impl wordcraft_engine::normal_template::NormalStore for NormalStore {
         if text.len() / 4 * 3 > wordcraft_engine::normal_template::MAX_TEMPLATE_BYTES {
             return Err("the stored Normal template is too large".into());
         }
-        wordcraft_engine::cmd::insert::base64_decode(&text).map(Some).ok_or_else(|| "the stored Normal template isn't base64".into())
+        // Not base64 is damaged content, not an unreadable store: hand the raw text on so it fails to
+        // parse and Set As Default replaces it (ADR 0002).
+        Ok(Some(wordcraft_engine::cmd::insert::base64_decode(&text).unwrap_or_else(|| text.into_bytes())))
     }
 
     fn save(&self, bytes: &[u8]) -> Result<(), String> {
