@@ -3872,6 +3872,45 @@ fn a_vertical_merge_whose_last_row_splits_ends_with_each_part() {
     assert!(shaded_pages >= 3, "the last row splits over more than one page break: {shaded_pages}");
 }
 
+/// A vertical merge whose text runs past the page bottom continues it at the top of the
+/// merge's part on the next page, as in Word; the start row no longer draws it past the margin.
+#[test]
+fn a_vertical_merge_continues_its_text_on_the_next_page() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{LineSpacing, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(3, 2, 468.0);
+    let mut p = Paragraph::with_text(&["line"; 40].join("\n"), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the overflowing merge needs a second page");
+    // The restart paragraph's path: block 0, row 0, cell 0, para 0.
+    let mut total = 0;
+    for (pi, page) in l.pages.iter().enumerate() {
+        for item in &page.items {
+            if let Placed::Lines { path, para, l0, l1, y, .. } = item
+                && path.0 == [0, 0, 0, 0]
+            {
+                total += l1 - l0;
+                if pi == 0 {
+                    let base = para.lines[*l0].top;
+                    let last = &para.lines[l1 - 1];
+                    let bottom = y + last.top - base + last.height;
+                    assert!(bottom <= page.body.bottom() + 0.01, "head lines run past the page bottom: {bottom}");
+                } else {
+                    assert!(*l0 > 0, "page {} shows the merge's continuation, not its start", pi + 1);
+                }
+            }
+        }
+    }
+    assert_eq!(total, 40, "no merged line lost or duplicated");
+}
+
 #[test]
 fn a_vertical_merge_aligns_its_text_with_the_first_page() {
     crate::test_fonts();

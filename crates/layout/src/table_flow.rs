@@ -6,7 +6,7 @@ use super::headers::{begins_section, header_items_cap, header_table_areas, place
 use super::notes::table_notes;
 use super::page::{PageBuilder, PageFrame, page_frame};
 use super::placed::Placed;
-use super::{Anchor, Arc, HeightRule, Path, Rect, StoryRef, TableFloat, ViewMode, WrapText, table};
+use super::{Anchor, Arc, HeightRule, Path, Rect, StoryRef, TableFloat, TextDirection, ViewMode, WrapText, table};
 
 /// Footer page tables wrap only the intersecting body lines, which resume below them.
 pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapArea> {
@@ -275,9 +275,16 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let pending_end: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
     let pending_spans: std::cell::RefCell<Vec<(f32, f32)>> = std::cell::RefCell::new(Vec::new());
     let in_spans = |spans: &[(f32, f32)], rect: &Rect| spans.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01);
+    // The lines of a vertically merged cell that run past the bottom of the page its merge
+    // starts on: Word continues them at the top of the merge's part on the next page (measured
+    // in Word with a merged cell of 450 characters over three rows at a page's foot). Their `y`
+    // is relative to where they continue.
+    let held: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
     let place = |pb: &mut PageBuilder, row: &table::RowLayout, body: bool| {
         let (x, y) = (pb.col_x() + tl.x, pb.y);
         let limit = pb.bottom.max(y + row.height);
+        // The merged cells' text only splits off when the row itself fits on the page.
+        let cut = (body && !row.merge.spans.is_empty() && y + row.height <= pb.bottom + 0.01).then_some(pb.bottom);
         // A merged cell runs over the pages of its rows: on each its area is the rows there.
         let starts_page = body && last_page.get() != (pb.number, pb.col);
         if body {
@@ -294,9 +301,17 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 .collect();
             *pending_spans.borrow_mut() = row.merge.spans.iter().map(|&(mx, mw)| (x + mx, mw)).collect();
         }
+        let carried: Vec<Placed> = if body && starts_page { std::mem::take(&mut *held.borrow_mut()) } else { Vec::new() };
+        let page_bottom = pb.bottom;
         if let Some(pg) = pb.page() {
             if starts_page {
                 page_from.set(Some(pg.items.len()));
+            }
+            for mut it in carried {
+                it.translate(0.0, y);
+                let (head, tail) = split_lines_at(it, page_bottom);
+                pg.items.extend(head);
+                held.borrow_mut().extend(tail);
             }
             // Continuing shading and pictures go under the row's content and borders.
             // The merge's opening border still goes above the row.
@@ -310,7 +325,16 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } => in_spans(&row.merge.spans, rect),
                     _ => false,
                 };
+                let merged_text = cut.is_some()
+                    && matches!(&it, Placed::Lines { x: lx, turn, .. } if *turn == TextDirection::Horizontal
+                        && row.merge.spans.iter().any(|&(sx, sw)| *lx >= sx - 0.01 && *lx < sx + sw - 0.01));
                 it.translate(x, y);
+                if merged_text && let Some(bottom) = cut {
+                    let (head, tail) = split_lines_at(it, bottom);
+                    pg.items.extend(head);
+                    held.borrow_mut().extend(tail);
+                    continue;
+                }
                 // The merged cell's area ends at this page's bottom, #8872 / #9191.
                 if is_merge
                     && let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = &mut it
@@ -459,6 +483,18 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         place(pb, last, true);
         table_notes(ctx, pb, &last.items);
     }
+    // Lines still held when the table ends (no row followed on a new page) stay where they were
+    // laid out rather than being lost.
+    let left: Vec<Placed> = std::mem::take(&mut *held.borrow_mut());
+    let at = pb.y;
+    if !left.is_empty()
+        && let Some(pg) = pb.page()
+    {
+        for mut it in left {
+            it.translate(0.0, at);
+            pg.items.push(it);
+        }
+    }
     // Its own space below (ODT).
     if let Some(s) = t.props.space_after.filter(|s| s.is_finite() && *s > 0.0) {
         pb.y += s.min(MAX_TABLE_SPACE);
@@ -596,6 +632,20 @@ pub(crate) fn below(excl: &[WrapArea], mut y: f32, x0: f32, x1: f32) -> f32 {
         y = bottom;
     }
     y
+}
+
+/// Lines `it` (placed) split at `bottom`: the lines that end above it, and the rest with `y`
+/// made relative to the top of the first of them. Anything else is returned whole.
+fn split_lines_at(it: Placed, bottom: f32) -> (Option<Placed>, Option<Placed>) {
+    let Placed::Lines { story, path, para, l0, l1, x, y, turn } = it else { return (Some(it), None) };
+    let base = para.lines.get(l0).map(|l| l.top).unwrap_or(0.0);
+    let split = (l0..l1).find(|&k| para.lines.get(k).is_some_and(|l| y + l.top - base + l.height > bottom + 0.01)).unwrap_or(l1);
+    if split >= l1 {
+        return (Some(Placed::Lines { story, path, para, l0, l1, x, y, turn }), None);
+    }
+    let tail = Placed::Lines { story, path: path.clone(), para: para.clone(), l0: split, l1, x, y: 0.0, turn };
+    let head = (split > l0).then_some(Placed::Lines { story, path, para, l0, l1: split, x, y, turn });
+    (head, Some(tail))
 }
 
 #[cfg(test)]
