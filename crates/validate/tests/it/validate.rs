@@ -6,12 +6,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::{
-    CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_CORE_PROPS, CT_CUSTOM_PROPS, CT_CUSTOMXML_PROPS, CT_ENDNOTES, CT_FONT_TABLE,
-    CT_FOOTER, CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER, CT_MACRO_MAIN, CT_MACRO_TEMPLATE_MAIN, CT_MAIN, CT_NUMBERING, CT_PEOPLE, CT_SETTINGS, CT_STYLES,
-    CT_TEMPLATE_MAIN, CT_WEB_SETTINGS, Doc, REL_CORE_PROPS, add_header, claim_entry_method, content_types_xml, corrupt_entry_data, document_xml, ns,
-    rels_xml, replace_all, rich_content_types, utf16_le_with_bom,
+    add_header, claim_entry_method, content_types_xml, corrupt_entry_data, document_xml, ns, rels_xml, replace_all, rich_content_types,
+    utf16_le_with_bom, Doc, CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_CORE_PROPS, CT_CUSTOMXML_PROPS, CT_CUSTOM_PROPS, CT_ENDNOTES,
+    CT_FONT_TABLE, CT_FOOTER, CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER, CT_MACRO_MAIN, CT_MACRO_TEMPLATE_MAIN, CT_MAIN, CT_NUMBERING, CT_PEOPLE,
+    CT_SETTINGS, CT_STYLES, CT_TEMPLATE_MAIN, CT_WEB_SETTINGS, REL_CORE_PROPS,
 };
-use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict, validate_bytes, validate_path};
+use wordcraft_validate::{validate_bytes, validate_path, Evidence, Finding, Report, Severity, Verdict};
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
@@ -8183,4 +8183,23 @@ fn coreprop_timestamp_carriers_xml_features_and_self_closing_empty() {
     let report = validate(&doc_with_core_xml(&cdata_bad));
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
     assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+}
+
+#[test]
+fn coreprop_timestamp_non_ascii_abstains_without_panicking() {
+    let inputs = [
+        "2026-12-0\u{00E9}Z",
+        "202\u{00E9}-13-02T15:04:05Z",
+        "2026-12-02T15:04:0\u{00E9}Z",
+        "\u{2603}\u{2603}\u{2603}\u{2603}\u{2603}\u{2603}ab",
+        "2026-12-02T15:04:05\u{2212}05:00",
+    ];
+    for val in inputs {
+        for xml in [core_xml_with_modified(val), core_xml_with_created(val)] {
+            let report = validate(&doc_with_core_xml(&xml));
+            assert_eq!(report.verdict, Verdict::Pass, "non-ASCII {val:?}: {report:?}");
+            assert!(!has(&report, "COREPROP-TIMESTAMP"), "non-ASCII {val:?}: {:?}", report.findings);
+            assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "non-ASCII {val:?}");
+        }
+    }
 }
