@@ -6,12 +6,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::{
-    add_header, claim_entry_method, content_types_xml, corrupt_entry_data, document_xml, ns, rels_xml, replace_all, rich_content_types,
-    utf16_le_with_bom, Doc, CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_CORE_PROPS, CT_CUSTOMXML_PROPS, CT_CUSTOM_PROPS, CT_ENDNOTES,
-    CT_FONT_TABLE, CT_FOOTER, CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER, CT_MACRO_MAIN, CT_MACRO_TEMPLATE_MAIN, CT_MAIN, CT_NUMBERING, CT_PEOPLE,
-    CT_SETTINGS, CT_STYLES, CT_TEMPLATE_MAIN, CT_WEB_SETTINGS, REL_CORE_PROPS,
+    CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_CORE_PROPS, CT_CUSTOM_PROPS, CT_CUSTOMXML_PROPS, CT_ENDNOTES, CT_FONT_TABLE,
+    CT_FOOTER, CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER, CT_MACRO_MAIN, CT_MACRO_TEMPLATE_MAIN, CT_MAIN, CT_NUMBERING, CT_PEOPLE, CT_SETTINGS, CT_STYLES,
+    CT_TEMPLATE_MAIN, CT_WEB_SETTINGS, Doc, REL_CORE_PROPS, add_header, claim_entry_method, content_types_xml, corrupt_entry_data, document_xml, ns,
+    rels_xml, replace_all, rich_content_types, utf16_le_with_bom,
 };
-use wordcraft_validate::{validate_bytes, validate_path, Evidence, Finding, Report, Severity, Verdict};
+use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict, validate_bytes, validate_path};
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
@@ -7759,6 +7759,42 @@ fn core_xml_with_created(value: &str) -> String {
     core_xml_with_pair(value, "2026-12-02T15:04:05Z")
 }
 
+fn core_xml_with_modified_probe(modified_inner: &str) -> String {
+    format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+            r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+            r#"xmlns:probe="urn:wordcraft:probe">"#,
+            r#"<dc:title>Test</dc:title>"#,
+            r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">{}</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        ),
+        modified_inner,
+    )
+}
+
+fn core_xml_with_created_probe(created_inner: &str) -> String {
+    format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+            r#"xmlns:dcterms="http://purl.org/dc/terms/" "#,
+            r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+            r#"xmlns:probe="urn:wordcraft:probe">"#,
+            r#"<dc:title>Test</dc:title>"#,
+            r#"<dcterms:created xsi:type="dcterms:W3CDTF">{}</dcterms:created>"#,
+            r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+            r#"</cp:coreProperties>"#,
+        ),
+        created_inner,
+    )
+}
+
 /// `[T]` Law trial: 16 measured OPEN rows on `dcterms:modified`.
 const COREPROP_TRIAL_OPENS: &[(&str, &str)] = &[
     ("[T] canonical UTC", "2026-12-02T15:04:05Z"),
@@ -7948,8 +7984,114 @@ const COREPROP_CREATED_REFUSES: &[(&str, &str, &str)] = &[
     ("[B36] created 9-digit fraction", "2026-12-02T15:04:05.123456789Z", "fraction"),
 ];
 
+/// `RESULTS2` measured OPEN rows on `dcterms:modified` (`[G87]`, `[G89]`): 2 rows.
+const COREPROP_RESULTS2_MODIFIED_OPENS: &[(&str, &str)] =
+    &[("[G87] G87-timeonly-offset", "15:04:05+02:00"), ("[G89] G89-timeonly-frac3", "15:04:05.123Z")];
+
+/// `RESULTS2` measured OPEN rows on `dcterms:created` (`[G80]`): 1 row.
+const COREPROP_RESULTS2_CREATED_OPENS: &[(&str, &str)] = &[("[G80] G80-cre-frac5", "2026-12-02T15:04:05.12345Z")];
+
+/// `RESULTS2` measured REFUSE text rows on `dcterms:modified` (`[G01-G18]`, `[G20-G69]`, `[G88]`): 69 rows.
+const COREPROP_RESULTS2_MODIFIED_REFUSES: &[(&str, &str, &str)] = &[
+    // CAL (11)
+    ("[G01] G01-cal-apr31-y2027", "2027-04-31T15:04:05Z", "calendar"),
+    ("[G02] G02-cal-feb30-leap2024", "2024-02-30T15:04:05Z", "calendar"),
+    ("[G03] G03-cal-feb30-y1999-t0", "1999-02-30T00:00:00Z", "calendar"),
+    ("[G04] G04-cal-day32-jan2027", "2027-01-32T15:04:05Z", "calendar"),
+    ("[G05] G05-cal-day32-apr", "2026-04-32T15:04:05Z", "calendar"),
+    ("[G06] G06-cal-day00-jun2027", "2027-06-00T15:04:05Z", "calendar"),
+    ("[G07] G07-cal-month00-y2027-d31", "2027-00-31T15:04:05Z", "calendar"),
+    ("[G08] G08-cal-month13-y2027-t0", "2027-13-01T00:00:00Z", "calendar"),
+    ("[G09] G09-cal-month13-d31-tmax", "2026-13-31T23:59:59Z", "calendar"),
+    ("[G10] G10-cal-year0000-jun15", "0000-06-15T15:04:05Z", "calendar"),
+    ("[G11] G11-cal-year0000-jan31-tmax", "0000-01-31T23:59:59Z", "calendar"),
+    // CAL-A (7)
+    ("[G12] G12-cala-feb29-y2026-dt", "2026-02-29T15:04:05Z", "calendar"),
+    ("[G13] G13-cala-feb29-y2023-dt", "2023-02-29T23:59:59Z", "calendar"),
+    ("[G14] G14-cala-feb29-y2100-dt", "2100-02-29T15:04:05Z", "calendar"),
+    ("[G15] G15-cala-feb29-y1900-dateonly", "1900-02-29", "calendar"),
+    ("[G16] G16-cala-feb29-y2026-dateonly", "2026-02-29", "calendar"),
+    ("[G17] G17-cala-feb30-dateonly", "2026-02-30", "calendar"),
+    ("[G18] G18-cala-apr31-dateonly", "2026-04-31", "calendar"),
+    // CLK (6)
+    ("[G20] G20-clk-hour25-t0", "2026-12-02T25:00:00Z", "time-range"),
+    ("[G21] G21-clk-hour25-y2027-tmax", "2027-01-15T25:59:59Z", "time-range"),
+    ("[G22] G22-clk-hour26-y2027-tmax", "2027-01-15T26:59:59Z", "time-range"),
+    ("[G23] G23-clk-min60-variant", "2027-03-01T00:60:00Z", "time-range"),
+    ("[G24] G24-clk-sec60-variant", "2027-03-01T00:00:60Z", "time-range"),
+    ("[G25] G25-clk-sec61-variant", "2026-06-15T12:30:61Z", "time-range"),
+    // FRAC-SYNTAX (4)
+    ("[G26] G26-comma-1digit", "2026-12-02T15:04:05,1Z", "fraction"),
+    ("[G27] G27-comma-2digit", "2026-12-02T15:04:05,12Z", "fraction"),
+    ("[G28] G28-comma-4digit", "2026-12-02T15:04:05,1234Z", "fraction"),
+    ("[G29] G29-comma-9digit", "2026-12-02T15:04:05,123456789Z", "fraction"),
+    // TOZ (3)
+    ("[G30] G30-timeonly-z-150406", "15:04:06z", "timezone"),
+    ("[G31] G31-timeonly-z-000000", "00:00:00z", "timezone"),
+    ("[G32] G32-timeonly-z-235959", "23:59:59z", "timezone"),
+    // WS (4)
+    ("[G33] G33-ws-nl-wrap-0sp", "\n2026-12-02T15:04:05Z\n", "whitespace"),
+    ("[G34] G34-ws-nl-wrap-2sp", "\n  2026-12-02T15:04:05Z\n", "whitespace"),
+    ("[G35] G35-ws-nl-wrap-4sp", "\n    2026-12-02T15:04:05Z\n", "whitespace"),
+    ("[G36] G36-ws-nl-wrap-8sp", "\n        2026-12-02T15:04:05Z\n", "whitespace"),
+    // FRAC-EXT (13)
+    ("[G37] G37-frac7-negoffset", "2026-12-02T15:04:05.1234567-05:00", "fraction"),
+    ("[G38] G38-frac8-negoffset", "2026-12-02T15:04:05.12345678-05:00", "fraction"),
+    ("[G39] G39-frac9-posoffset", "2026-12-02T15:04:05.123456789+02:00", "fraction"),
+    ("[G40] G40-frac9-negoffset", "2026-12-02T15:04:05.123456789-05:00", "fraction"),
+    ("[G41] G41-frac3-lowerz", "2026-12-02T15:04:05.123z", "timezone"),
+    ("[G42] G42-frac8-lowerz", "2026-12-02T15:04:05.12345678z", "timezone"),
+    ("[G43] G43-frac1-offset25", "2026-12-02T15:04:05.1+25:00", "timezone"),
+    ("[G44] G44-frac4-offset25", "2026-12-02T15:04:05.1234+25:00", "timezone"),
+    ("[G45] G45-offset-2630", "2026-12-02T15:04:05+26:30", "timezone"),
+    ("[G46] G46-offset-2639", "2026-12-02T15:04:05+26:39", "timezone"),
+    ("[G47] G47-frac11-z", "2026-12-02T15:04:05.12345678901Z", "fraction"),
+    ("[G48] G48-frac4-offset13", "2026-12-02T15:04:05.1234+13:00", "fraction"),
+    ("[G49] G49-frac4-offsetneg12", "2026-12-02T15:04:05.1234-12:00", "fraction"),
+    // RP (3)
+    ("[G50] G50-ym-year0000-dec", "0000-12", "calendar"),
+    ("[G51] G51-ym-month13-y1999", "1999-13", "calendar"),
+    ("[G52] G52-ym-month00-y2027", "2027-00", "calendar"),
+    // LEX (17)
+    ("[G53] G53-lex-nosec-variant", "2027-01-31T23:59Z", "lexical"),
+    ("[G54] G54-lex-space-leap", "2024-02-29 15:04:05Z", "lexical"),
+    ("[G55] G55-lex-lowert-variant", "2027-06-30t00:00:00Z", "lexical"),
+    ("[G56] G56-lex-basic-leap", "20240229T150405Z", "lexical"),
+    ("[G57] G57-lex-nocolons-variant", "2027-01-01T150405Z", "lexical"),
+    ("[G58] G58-lex-slash-variant", "2027/01/31T15:04:05Z", "lexical"),
+    ("[G59] G59-lex-dot-leap", "2024.02.29T15:04:05Z", "lexical"),
+    ("[G60] G60-lex-epoch-zeros", "0000000000", "lexical"),
+    ("[G61] G61-lex-epoch-nines", "9999999999", "lexical"),
+    ("[G62] G62-lex-us-leap", "02/29/2024", "lexical"),
+    ("[G63] G63-lex-week-variant", "2027-W01-1", "lexical"),
+    ("[G64] G64-lex-ordinal-leap366", "2024-366", "lexical"),
+    ("[G65] G65-lex-year2-variant", "27-01-31T15:04:05Z", "lexical"),
+    ("[G66] G66-lex-year5-variant", "12026-01-31T15:04:05Z", "lexical"),
+    ("[G67] G67-lex-1digit-month-variant", "2027-1-31T15:04:05Z", "lexical"),
+    ("[G68] G68-lex-1digit-hour-variant", "2027-12-31T5:04:05Z", "lexical"),
+    ("[G69] G69-lex-1digit-minute-variant", "2027-01-31T23:5:59Z", "lexical"),
+    // TO-EXT (1)
+    ("[G88] G88-timeonly-comma-frac", "15:04:05,123Z", "fraction"),
+];
+
+/// `RESULTS2` measured REFUSE rows on `dcterms:created` (`[G70-G79]`, `[G81]`): 11 rows.
+const COREPROP_RESULTS2_CREATED_REFUSES: &[(&str, &str, &str)] = &[
+    ("[G70] G70-cre-hour25-t0", "2026-12-02T25:00:00Z", "time-range"),
+    ("[G71] G71-cre-hour25-variant", "2027-01-15T25:59:59Z", "time-range"),
+    ("[G72] G72-cre-hour25-leap", "2024-02-29T25:30:30Z", "time-range"),
+    ("[G73] G73-cre-month13-variant", "2027-13-01T00:00:00Z", "calendar"),
+    ("[G74] G74-cre-month13-d31-tmax", "2026-13-31T23:59:59Z", "calendar"),
+    ("[G75] G75-cre-month13-y1999", "1999-13-15T12:00:00Z", "calendar"),
+    ("[G76] G76-cre-nosec-variant", "2027-01-31T23:59Z", "lexical"),
+    ("[G77] G77-cre-space-leap", "2024-02-29 15:04:05Z", "lexical"),
+    ("[G78] G78-cre-lowerz-variant", "2027-01-31T23:59:59z", "timezone"),
+    ("[G79] G79-cre-utc-variant", "2024-02-29T00:00:00UTC", "timezone"),
+    ("[G81] G81-cre-leading-space", " 2026-12-02T15:04:05Z", "whitespace"),
+];
+
 fn assert_coreprop_opens(rows: &[(&str, &str)], build_xml: impl Fn(&str) -> String) {
     for &(label, val) in rows {
+        assert!(label.starts_with('[') && label.contains(']'), "missing campaign/fixture ID on {label:?}");
         let report = validate(&doc_with_core_xml(&build_xml(val)));
         assert_eq!(report.verdict, Verdict::Pass, "OPENS {label} ({val:?}): {report:?}");
         assert!(report.findings.is_empty(), "OPENS {label} ({val:?}): {:?}", report.findings);
@@ -7959,6 +8101,7 @@ fn assert_coreprop_opens(rows: &[(&str, &str)], build_xml: impl Fn(&str) -> Stri
 
 fn assert_coreprop_refuses(rows: &[(&str, &str, &str)], carrier_seg: &str, build_xml: impl Fn(&str) -> String) {
     for &(label, val, reason_leaf) in rows {
+        assert!(label.starts_with('[') && label.contains(']'), "missing campaign/fixture ID on {label:?}");
         let report = validate(&doc_with_core_xml(&build_xml(val)));
         assert_eq!(report.verdict, Verdict::Fail, "REFUSES {label} ({val:?}): {report:?}");
         let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
@@ -7972,7 +8115,7 @@ fn assert_coreprop_refuses(rows: &[(&str, &str, &str)], carrier_seg: &str, build
 
 #[test]
 fn coreprop_timestamp_exact_measured_table_end_to_end() {
-    // Exact auditable row counts matching BRIEF.md §3 (no surplus, no deficit, no >= assertions).
+    // Exact auditable row counts matching RESULTS.md / BRIEF.md §3 (160) + RESULTS2.md (88 G-cells + CTRL).
     assert_eq!(COREPROP_TRIAL_OPENS.len(), 16);
     assert_eq!(COREPROP_TRIAL_REFUSES.len(), 45);
     assert_eq!(COREPROP_TRIAL_OPENS.len() + COREPROP_TRIAL_REFUSES.len(), 61);
@@ -7981,14 +8124,27 @@ fn coreprop_timestamp_exact_measured_table_end_to_end() {
     assert_eq!(COREPROP_CREATED_OPENS.len(), 6);
     assert_eq!(COREPROP_CREATED_REFUSES.len(), 9);
     let package_level_rows = 3; // [B37], [B38], [B39]
-    let total = COREPROP_TRIAL_OPENS.len()
+    let round1_total = COREPROP_TRIAL_OPENS.len()
         + COREPROP_TRIAL_REFUSES.len()
         + COREPROP_POST_TRIAL_MODIFIED_OPENS.len()
         + COREPROP_POST_TRIAL_MODIFIED_REFUSES.len()
         + COREPROP_CREATED_OPENS.len()
         + COREPROP_CREATED_REFUSES.len()
         + package_level_rows;
-    assert_eq!(total, 160);
+    assert_eq!(round1_total, 160);
+
+    assert_eq!(COREPROP_RESULTS2_MODIFIED_OPENS.len(), 2);
+    assert_eq!(COREPROP_RESULTS2_CREATED_OPENS.len(), 1);
+    assert_eq!(COREPROP_RESULTS2_MODIFIED_REFUSES.len(), 69);
+    assert_eq!(COREPROP_RESULTS2_CREATED_REFUSES.len(), 11);
+    let prec_rows = 5; // [G82], [G83], [G84], [G85], [G86]
+    let round2_cells = COREPROP_RESULTS2_MODIFIED_OPENS.len()
+        + COREPROP_RESULTS2_CREATED_OPENS.len()
+        + COREPROP_RESULTS2_MODIFIED_REFUSES.len()
+        + COREPROP_RESULTS2_CREATED_REFUSES.len()
+        + prec_rows;
+    assert_eq!(round2_cells, 88);
+    assert_eq!(round1_total + round2_cells, 248);
 
     // §3.1 + §3.2 dcterms:modified trial [T] (61 rows) and post-trial campaigns (81 rows).
     assert_coreprop_opens(COREPROP_TRIAL_OPENS, core_xml_with_modified);
@@ -7999,6 +8155,33 @@ fn coreprop_timestamp_exact_measured_table_end_to_end() {
     // §3.3 dcterms:created measured rows (15 distinct rows).
     assert_coreprop_opens(COREPROP_CREATED_OPENS, core_xml_with_created);
     assert_coreprop_refuses(COREPROP_CREATED_REFUSES, "dcterms-created", core_xml_with_created);
+
+    // RESULTS2 control [CTRL] + all 88 G01–G89 cells (no G19 in campaign).
+    assert_coreprop_opens(&[("[CTRL] control-canon", "2026-12-02T15:04:05Z")], core_xml_with_modified);
+    assert_coreprop_opens(COREPROP_RESULTS2_MODIFIED_OPENS, core_xml_with_modified);
+    assert_coreprop_opens(COREPROP_RESULTS2_CREATED_OPENS, core_xml_with_created);
+    assert_coreprop_refuses(COREPROP_RESULTS2_MODIFIED_REFUSES, "dcterms-modified", core_xml_with_modified);
+    assert_coreprop_refuses(COREPROP_RESULTS2_CREATED_REFUSES, "dcterms-created", core_xml_with_created);
+
+    // RESULTS2 PREC structural shapes [G82]–[G86] on dcterms:modified.
+    let digits_300 = "1".repeat(300);
+    let prec_cases: &[(&str, String, &str)] = &[
+        ("[G82] G82-prec-long300-nochild", digits_300.clone(), "overlong"),
+        ("[G83] G83-prec-long300-child", format!("{digits_300}<probe:child/>"), "nested-child"),
+        ("[G84] G84-prec-canon-child", "2026-12-02T15:04:05Z<probe:child/>".to_string(), "nested-child"),
+        ("[G85] G85-prec-child-only", "<probe:child/>".to_string(), "nested-child"),
+        ("[G86] G86-prec-longtail", format!("2026-12-02T15:04:05Z{}", "1".repeat(260)), "overlong"),
+    ];
+    assert_eq!(prec_cases.len(), prec_rows);
+    for (label, inner, reason_leaf) in prec_cases {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified_probe(inner)));
+        assert_eq!(report.verdict, Verdict::Fail, "PREC {label}: {report:?}");
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "PREC {label}");
+        let prefix = format!("coreprops/dcterms-modified/{reason_leaf}:");
+        assert!(f.message.starts_with(&prefix), "PREC {label}: expected {prefix:?}, got {:?}", f.message);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "PREC {label}");
+    }
 
     // §3.4 [B37] Duplicate dcterms:modified: canonical first sibling does not clear refused second sibling.
     let dup_modified = concat!(
@@ -8043,11 +8226,7 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         "2026-12-02T15:61:05Z",
         "2026-12-02T15:04:62Z",
         "2026-12-02T25:04:05+02:00",
-        "1900-02-29",
-        // Unmeasured fraction lengths / suffix combinations (§4)
-        "2026-12-02T15:04:05.12345678901Z",
-        "2026-12-02T15:04:05.1234567890+02:00",
-        "2026-12-02T15:04:05.123z",
+        // Unmeasured malformed fraction shapes (§4)
         "2026-12-02T15:04:05.",
         "2026-12-02T15:04:05.abcZ",
         // Unmeasured offset spellings (§4)
@@ -8069,8 +8248,6 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         "2026-12-02-05:00",
         // Unmeasured time-only forms (§4)
         "15:04:05",
-        "15:04:05+02:00",
-        "15:04:05,123Z",
         "25:04:05Z",
         // Unmeasured whitespace shapes (§4)
         "\r\n2026-12-02T15:04:05Z",
@@ -8090,7 +8267,7 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         assert!(!has(&report, "COREPROP-TIMESTAMP"), "unmeasured modified {val:?}: {:?}", report.findings);
     }
 
-    // dcterms:created must abstain outside §3.3 even on values refused for dcterms:modified (§2.5).
+    // dcterms:created must abstain outside its measured rows even on values refused for dcterms:modified.
     let unmeasured_created = [
         "2026-12-02T24:00:00Z",
         "2026-12-02T15:04:60Z",
@@ -8098,10 +8275,11 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         "2026-12-02T15:04:05+14:00",
         "2026-12-02T15:04:05GMT",
         "2026-12-02T15:04:05,123Z",
-        " 2026-12-02T15:04:05Z",
-        "\t2026-12-02T15:04:05Z",
+        "\r\n2026-12-02T15:04:05Z",
+        "\u{00A0}2026-12-02T15:04:05Z",
         "2026-12-02Z",
         "2025-02-29",
+        "2026-12-02T15:04:05.123456Z",
         "2026-12-02T15:04:05.1234567890Z",
         "2026-12-02T15:04:05.1234+02:00",
     ];
@@ -8113,15 +8291,30 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
 }
 
 #[test]
-fn coreprop_timestamp_truncated_capture_abstains_as_incomplete() {
-    for oversized in [" ".repeat(300), format!("2026-12-02T15:04:05Z{}", "x".repeat(300))] {
+fn coreprop_timestamp_truncated_and_structural_shapes_match_measured_boundaries() {
+    // On dcterms:modified, >256-byte values are measured refusals ([G82], [G86]).
+    for oversized in [" ".repeat(300), "1".repeat(300), format!("2026-12-02T15:04:05Z{}", "x".repeat(300))] {
         let report = validate(&doc_with_core_xml(&core_xml_with_modified(&oversized)));
-        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
-        assert!(!has(&report, "COREPROP-TIMESTAMP"), "truncated capture must never Error: {:?}", report.findings);
-        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "truncated scan must not claim completion: {report:?}");
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed));
+        assert!(f.message.starts_with("coreprops/dcterms-modified/overlong:"), "{:?}", f.message);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{report:?}");
+    }
+
+    // On dcterms:created, >256-byte values and nested children are unmeasured -> Incomplete (never silent Pass).
+    for (label, inner, expected_note) in [
+        ("created oversized", "1".repeat(300), "capture budget"),
+        ("created oversized + child", format!("{}<probe:child/>", "1".repeat(300)), "capture budget"),
+        ("created nested child", "2026-12-02T15:04:05Z<probe:child/>".to_string(), "nested child"),
+    ] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_created_probe(&inner)));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        assert!(!has(&report, "COREPROP-TIMESTAMP"), "{label}: {:?}", report.findings);
+        assert!(!report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {report:?}");
         assert!(
-            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("capture budget")),
-            "{:?}",
+            report.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains(expected_note)),
+            "{label}: {:?}",
             report.coverage_notes
         );
     }
@@ -8129,7 +8322,7 @@ fn coreprop_timestamp_truncated_capture_abstains_as_incomplete() {
 
 #[test]
 fn coreprop_timestamp_carriers_xml_features_and_self_closing_empty() {
-    // Out-of-scope carriers: cp:lastPrinted, untyped dcterms:modified, dc:description, nested child, and w:date.
+    // Out-of-scope carriers: cp:lastPrinted, untyped dcterms:modified, non-W3CDTF xsi:type, dc:description, and w:date.
     let core_out_of_scope = concat!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
         r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
@@ -8139,7 +8332,7 @@ fn coreprop_timestamp_carriers_xml_features_and_self_closing_empty() {
         r#"<dc:description>garbage</dc:description>"#,
         r#"<cp:lastPrinted>2026-12-02T25:04:05Z</cp:lastPrinted>"#,
         r#"<dcterms:modified>2026-12-02T25:04:05Z</dcterms:modified>"#,
-        r#"<dcterms:modified xsi:type="dcterms:W3CDTF"><child/>2026-12-02T25:04:05Z</dcterms:modified>"#,
+        r#"<dcterms:modified xsi:type="dc:other">2026-12-02T25:04:05Z</dcterms:modified>"#,
         r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#,
         r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
         r#"</cp:coreProperties>"#,
