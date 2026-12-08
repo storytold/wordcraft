@@ -3758,9 +3758,29 @@ fn unresolved_roles(id: &ElemId) -> u8 {
     }
 }
 
-/// The value of an attribute as a parser delivers it, when it holds references only to predefined entities, characters
-/// and plain-text internal entities of a resolved DOCTYPE subset (a bounded, non-recursive expansion); `None` otherwise.
-fn delivered_attribute_value(raw: &[u8], decls: &BTreeMap<String, String>) -> Option<String> {
+/// Result of reading `mc:Ignorable` at the `XML-UNDECLARED-PREFIX` grading boundary.
+enum IgnorableAttr {
+    /// Operative attribute value (clean, predefined XML escapes, or character references only).
+    Operative(String),
+    /// Deliberate general-entity expansion from a resolved DOCTYPE internal subset.
+    ///
+    /// Recorded decision (PR 3 / #10093): existing grading behaviour pinned by
+    /// `lib.rs::diagnostics_are_never_made_from_unknowns` grades this expanded value as
+    /// `XML-UNDECLARED-PREFIX` rather than withholding. Whether Word expands general entities in
+    /// `mc:Ignorable` inside a tolerated DOCTYPE part is unmeasured; follow-up measurement owed.
+    DeliberatelyExpandedEntity(String),
+    /// Unreadable value (obscured without a resolvable plain-text subset, or malformed reference).
+    Unreadable,
+}
+
+/// Deliberate plain-text general-entity expansion fallback for `mc:Ignorable` (bounded, non-recursive).
+///
+/// This is a taint-producing expansion retained by recorded decision (PR 3 / #10093) solely for the
+/// `mc:Ignorable` `XML-UNDECLARED-PREFIX` path pinned by `diagnostics_are_never_made_from_unknowns`,
+/// pending a Word measurement of entity-obscured `mc:Ignorable` prefixes in a tolerated part.
+/// Returns `None` on references outside predefined entities, character references, and plain-text
+/// internal entities of a resolved DOCTYPE subset, or past the output bound.
+fn deliberately_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, String>) -> Option<String> {
     observation_contract! {
         rules: "-";
         collections: "type.BTreeMap*1";
@@ -3806,6 +3826,27 @@ fn delivered_attribute_value(raw: &[u8], decls: &BTreeMap<String, String>) -> Op
     Some(out)
 }
 
+/// Read `mc:Ignorable` through the parse-level [`AttrValue`] taint boundary, making the deliberate
+/// general-entity expansion fallback explicit at the `XML-UNDECLARED-PREFIX` grading boundary.
+fn read_mc_ignorable(attr: &Attribute, entities: Option<&BTreeMap<String, String>>) -> IgnorableAttr {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1";
+        scope: "one mc:Ignorable attribute value and the declarations of a resolved internal subset";
+        loss: "a reference to anything but a predefined, character or plain internal entity; output bound";
+        fallback: "return Unreadable so the caller marks ignorable_unread";
+        package_loss: "independent";
+    }
+
+    if let Some(value) = crate::xml::attr_value(attr).and_then(AttrValue::into_operative) {
+        return IgnorableAttr::Operative(value);
+    }
+    match entities.and_then(|decls| deliberately_expand_ignorable_entities(&attr.value, decls)) {
+        Some(expanded) => IgnorableAttr::DeliberatelyExpandedEntity(expanded),
+        None => IgnorableAttr::Unreadable,
+    }
+}
+
 /// Detect attribute prefixes that are undeclared or referenced in `mc:Ignorable` without a namespace declaration.
 fn check_prefixes(
     declared: &[Vec<String>],
@@ -3827,16 +3868,20 @@ fn check_prefixes(
         match res.resolve_attribute(a.key).0 {
             ResolveResult::Unknown(p) => push_unknown_prefix(out, declared, extra, Some(&lossy(&p))),
             ResolveResult::Bound(Namespace(ns)) if ns == NS_MC.as_bytes() && a.key.local_name().as_ref() == b"Ignorable" => {
-                // The value is what the parser delivers: an entity of a resolved subset is read as its replacement text.
-                let delivered = crate::xml::attr_value_legacy(a).or_else(|| entities.and_then(|decls| delivered_attribute_value(&a.value, decls)));
-                if let Some(v) = delivered {
-                    for pfx in v.split_whitespace() {
-                        if pfx != "xml" && nearest_binding(declared, extra, pfx) == Binding::Undeclared {
-                            out.unknown_prefixes.push(pfx.to_string());
+                match read_mc_ignorable(a, entities) {
+                    // Recorded decision (PR 3 / #10093): grade both operative values and the
+                    // deliberate plain-text entity expansion (pinned by
+                    // `diagnostics_are_never_made_from_unknowns`; Word measurement owed).
+                    IgnorableAttr::Operative(v) | IgnorableAttr::DeliberatelyExpandedEntity(v) => {
+                        for pfx in v.split_whitespace() {
+                            if pfx != "xml" && nearest_binding(declared, extra, pfx) == Binding::Undeclared {
+                                out.unknown_prefixes.push(pfx.to_string());
+                            }
                         }
                     }
-                } else {
-                    out.ignorable_unread = true;
+                    IgnorableAttr::Unreadable => {
+                        out.ignorable_unread = true;
+                    }
                 }
             }
             _ => {}
