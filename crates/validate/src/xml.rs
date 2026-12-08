@@ -280,11 +280,6 @@ impl<'a> XmlReader<'a> {
         &self.resolver
     }
 
-    /// Current byte offset in the underlying XML input buffer.
-    pub(crate) fn buffer_position(&self) -> usize {
-        usize::try_from(self.reader.buffer_position()).unwrap_or(usize::MAX)
-    }
-
     pub(crate) fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> quick_xml::Result<Event<'b>> {
         observation_contract! {
             rules: "-";
