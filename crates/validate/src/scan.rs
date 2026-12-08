@@ -1900,14 +1900,27 @@ fn check_protection(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, r
     }
 }
 
-/// Handle element start tags: update structural flags, deletion depth, IDs, and element structure.
 /// Record the Word 97–2003 compatibility flag from a settings part. The
-/// `w:uiCompat97to2003` element is an on/off setting (ST_OnOff): presence
-/// with no `w:val`, or a val of true/1/on, sets it; an explicit false/0/off
-/// leaves it unset.
+/// `w:uiCompat97to2003` element is an on/off setting (`ST_OnOff`): presence
+/// with no `w:val`, or an operative `w:val` other than `false`/`0`/`off`, sets it.
+///
+/// Recorded decision (PR 3 / #10093): when `w:val` is present but obscured by a
+/// general entity or unreadable, this function intentionally keeps the legacy
+/// pre-PR-3 On branch rather than changing verdicts before a Word measurement on
+/// an entity-obscured compatibility flag in a tolerated settings part (follow-up
+/// measurement owed).
 fn record_compat_flag(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole) {
     if role.is_settings() && id.w() && id.local == "uiCompat97to2003" {
-        let off = matches!(attr_ns_legacy(attrs, res, NS_W, b"val").as_deref(), Some(v) if v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("off"));
+        let off = match attr_ns_value(attrs, res, NS_W, b"val") {
+            Some(val) => match val.operative() {
+                Some(v) => v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("off"),
+                // Recorded decision: obscured `w:val` (GENERAL_ENTITY) stays on the
+                // legacy On branch pending Word measurement; see follow-up issue.
+                None => false,
+            },
+            // Omitted `w:val` (or malformed escape): legacy On branch.
+            None => false,
+        };
         if !off {
             state.compat_97 = true;
         }
