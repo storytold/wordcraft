@@ -307,8 +307,7 @@ fn focus_screen_bar_offers_exit_focus_button() {
 /// The Options toggle hides the community pill in the title bar; the backstage menu's
 /// Discord link hides with it — one setting, everywhere the link shows.
 ///
-/// The File page fills the window in place of the title bar (`AppShell::page`, ch.C5), so the title bar's button is
-/// read in the editor window and the link on the File page.
+/// The title bar's pill and the File page's link honor the same setting when both are shown.
 #[test]
 fn the_community_button_off_hides_the_backstage_discord_link_too() {
     for show in [true, false] {
@@ -319,6 +318,7 @@ fn the_community_button_off_hides_the_backstage_discord_link_too() {
         assert_eq!(h.query_by_label(DISCORD_TITLE_NAME).is_some(), show, "show {show}: the title bar's community button follows the setting");
         h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
         h.run_steps(2);
+        assert_eq!(h.query_by_label(DISCORD_TITLE_NAME).is_some(), show, "show {show}: the title bar stays above the File page");
         assert_eq!(h.query_by_label(DISCORD_LINK_NAME).is_some(), show, "show {show}: the File page's link honors the same setting");
     }
 }

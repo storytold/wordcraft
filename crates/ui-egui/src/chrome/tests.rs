@@ -402,6 +402,11 @@ fn the_integrated_title_bar_moves_and_closes_the_window() {
         let mut h = integrated_harness(new_app());
         h.state_mut().run(command, params).unwrap();
         crate::test_harness::frames(&mut h, 4);
+        if command == "ui.backstage" {
+            let title = title_rect(&h);
+            let back = h.get_by_role_and_label(Role::Button, "Back").rect();
+            assert!(title.bottom() <= back.top(), "File opens below the title bar without covering it");
+        }
         assert!(drag_moves_the_window(&mut h, at), "{command}: the window still moves by its title bar");
     }
 
