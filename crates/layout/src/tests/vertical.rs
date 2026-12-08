@@ -400,10 +400,13 @@ fn right_to_left_paragraph_starts_at_the_top_of_a_turned_cell() {
 
 #[test]
 fn switching_to_vertical_keeps_bidi_run_order_without_reusing_horizontal_alignment() {
-    let text = "אבג abc";
+    let text = "אבג abc	ABC אבג  ";
     let mut doc = Document::from_text(text);
     doc.last_section.page_h = doc.last_section.page_w;
     doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.bidi = Some(true);
+    let level = wordcraft_doc::numbering::Level { text: "(%1) אבג ABC".into(), ..Default::default() };
+    let num = Arc::make_mut(&mut doc.numbering).try_add_levels(None, vec![level]).unwrap();
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
     let mut cache = LayoutCache::new();
     let options = LayoutOptions::default();
     let horizontal = layout(&doc, &mut cache, &options);
@@ -421,5 +424,13 @@ fn switching_to_vertical_keeps_bidi_run_order_without_reusing_horizontal_alignme
     let (horizontal, vertical) = (para(&horizontal.pages[0]), para(&vertical.pages[0]));
     assert!(horizontal.rp.bidi);
     assert!(!vertical.rp.bidi);
-    assert_eq!(vertical.bidi_levels, horizontal.bidi_levels);
+    let visual = |para: &ParaLayout| {
+        let line = &para.lines[0];
+        let mut positions: Vec<_> = line.vis.iter().enumerate().collect();
+        positions.sort_by(|(_, a), (_, b)| a.x.total_cmp(&b.x));
+        positions.into_iter().map(|(i, c)| (i, c.level)).collect::<Vec<_>>()
+    };
+    assert_eq!(visual(&vertical), visual(&horizontal), "visual order and tab/space levels");
+    let label_glyphs = |para: &ParaLayout| para.label.as_ref().unwrap().glyphs.iter().map(|g| g.gid).collect::<Vec<_>>();
+    assert_eq!(label_glyphs(&vertical), label_glyphs(&horizontal), "list label order");
 }

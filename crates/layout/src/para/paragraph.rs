@@ -31,6 +31,7 @@ struct Cx<'a> {
     p: &'a Paragraph,
     env: &'a ParaEnv<'a>,
     rp: &'a ResolvedPara,
+    text_bidi: bool,
     res: Resolver<'a>,
     math_props: wordcraft_doc::math::MathProps,
     /// The first character, if it is to be a drop cap.
@@ -581,7 +582,7 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
     // A Symbol/Wingdings bullet (U+F0B7…) is drawn as its Unicode equivalent when the font
     // isn't installed (shaping maps it); the label's text reads as that character too.
     let shown = |t: &str| -> String { wordcraft_doc::symbol_fonts::map_text(&rc.font, t) };
-    let cl = shape_label(b, text, &rc, rp.bidi);
+    let cl = shape_label(b, text, &rc, cx.text_bidi);
     let mut glyphs = Vec::new();
     let mut runs: Vec<LabelRun> = Vec::new();
     let mut ascent = 0.0f32;
@@ -714,8 +715,16 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         substituted: Vec::new(),
         metric_notices: Default::default(),
     };
-    let mut cx =
-        Cx { p, env, rp: &rp, res, math_props: doc.settings.math.clone().unwrap_or_default(), drop_first: drop_cap_char(p, &rp), shown: None };
+    let mut cx = Cx {
+        p,
+        env,
+        rp: &rp,
+        text_bidi,
+        res,
+        math_props: doc.settings.math.clone().unwrap_or_default(),
+        drop_first: drop_cap_char(p, &rp),
+        shown: None,
+    };
     cx.shown = shown_text(&cx);
     let mut sh = Shaped::new(b, env.eq_number);
     let mark_rc = cx.res.char(&p.mark);
@@ -764,6 +773,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         drop_cap,
         hyph_after: Vec::new(),
         bidi_levels: b.levels,
+        text_bidi,
         drop_cap_w,
         maths,
         check_boxes,
