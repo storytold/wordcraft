@@ -165,9 +165,10 @@ pub(crate) enum RelTargetMode {
     DefaultInternal,
     /// Explicit `TargetMode` attribute with parse-level reference taint.
     Explicit(AttrValue),
-    /// No `TargetMode` attribute was present in literal source bytes, and either content entity
-    /// substitution or an unmodelled DOCTYPE (`ATTLIST`, external subset, etc.) prevented
-    /// certifying the literal Internal default.
+    /// `TargetMode` could not be established from literal source bytes: omitted under content
+    /// entity substitution or an unmodelled DOCTYPE (`ATTLIST`, external subset, etc.), unreadable
+    /// due to an attribute syntax/iterator error (e.g. unquoted or duplicate attribute), or
+    /// sensitive to unmodelled DTD non-CDATA whitespace normalization (e.g. `NMTOKEN`).
     Unknown,
 }
 
@@ -2344,18 +2345,49 @@ fn push_rel(dir: &str, e: &BytesStart, prov: OpcElemProvenance, rels: &mut Vec<R
     complete
 }
 
-/// Classify a `<Relationship>` element's `TargetMode` with parse-level taint and DTD uncertainty.
-fn build_rel_target_mode(mode_raw: Option<AttrValue>, prov: OpcElemProvenance, extra: RefKindMask) -> RelTargetMode {
-    match mode_raw {
-        Some(v) => RelTargetMode::Explicit(v.with_kind(extra)),
-        None if prov.from_entity_expansion || prov.doctype_unmodelled => RelTargetMode::Unknown,
-        None => RelTargetMode::DefaultInternal,
+/// Whether XML 1.0 §3.3.3 non-CDATA DTD normalization (for `NMTOKEN`, `ID`, enumerations, etc.)
+/// would alter a CDATA-normalized attribute value by trimming leading/trailing spaces or
+/// collapsing consecutive `#x20` spaces.
+fn dtd_whitespace_sensitive(value: &str) -> bool {
+    value.starts_with(' ') || value.ends_with(' ') || value.as_bytes().windows(2).any(|pair| pair == b"  ")
+}
+
+/// Apply provenance taint, attribute-iterator error withholding, and DTD-normalization withholding
+/// to one required relationship attribute for the operative view.
+fn finalize_rel_attr(raw: Option<AttrValue>, attr_iter_err: bool, prov: OpcElemProvenance, extra: RefKindMask) -> Option<AttrValue> {
+    if attr_iter_err {
+        return None;
+    }
+    let val = raw?;
+    if prov.doctype_unmodelled && val.operative().is_some_and(dtd_whitespace_sensitive) {
+        return None;
+    }
+    Some(val.with_kind(extra))
+}
+
+/// Classify a `<Relationship>` element's `TargetMode` with parse-level taint, attribute-iterator
+/// error withholding, and DTD default / non-CDATA normalization uncertainty.
+fn build_rel_target_mode(mode_presence: PlainAttrPresence, attr_iter_err: bool, prov: OpcElemProvenance, extra: RefKindMask) -> RelTargetMode {
+    if attr_iter_err {
+        return RelTargetMode::Unknown;
+    }
+    match mode_presence {
+        PlainAttrPresence::Found(Some(v)) => {
+            if prov.doctype_unmodelled && v.operative().is_some_and(dtd_whitespace_sensitive) {
+                RelTargetMode::Unknown
+            } else {
+                RelTargetMode::Explicit(v.with_kind(extra))
+            }
+        }
+        PlainAttrPresence::Found(None) => RelTargetMode::Unknown,
+        PlainAttrPresence::Missing if prov.from_entity_expansion || prov.doctype_unmodelled => RelTargetMode::Unknown,
+        PlainAttrPresence::Missing => RelTargetMode::DefaultInternal,
     }
 }
 
 /// Parse attributes of a `<Relationship>` element into a [`Rel`] struct, resolving internal targets
-/// while preserving parse-level taint (including entity-expansion provenance and unmodelled-DTD
-/// uncertainty on omitted `TargetMode`).
+/// while preserving parse-level taint (including entity-expansion provenance, attribute-iterator
+/// errors, and unmodelled-DTD default / normalization uncertainty).
 fn parse_rel(dir: &str, e: &BytesStart, prov: OpcElemProvenance) -> Option<(Rel, bool)> {
     observation_contract! {
         rules: "-";
@@ -2378,16 +2410,21 @@ fn parse_rel(dir: &str, e: &BytesStart, prov: OpcElemProvenance) -> Option<(Rel,
     if unread(b"TargetMode") || unread(b"Target") {
         return None;
     }
-    let mode_raw = attr_plain_value(e, b"TargetMode");
+    let attr_iter_err = e.attributes().any(|a| a.is_err());
+    let mode_presence = attr_plain_presence(e, b"TargetMode");
+    let mode_raw = match &mode_presence {
+        PlainAttrPresence::Found(Some(v)) => Some(v),
+        PlainAttrPresence::Found(None) | PlainAttrPresence::Missing => None,
+    };
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let external = mode_raw.as_ref().and_then(AttrValue::operative).is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let external = mode_raw.and_then(AttrValue::operative).is_some_and(|m| m.eq_ignore_ascii_case("External"));
     let target_abs = (!external).then(|| resolve(dir, &target));
 
     let extra = if prov.from_entity_expansion { RefKindMask::GENERAL_ENTITY } else { RefKindMask::EMPTY };
-    let id_value = Some(id_raw.with_kind(extra));
-    let kind_value = kind_raw.map(|v| v.with_kind(extra));
-    let target_value = target_raw.map(|v| v.with_kind(extra));
-    let target_mode = build_rel_target_mode(mode_raw, prov, extra);
+    let id_value = finalize_rel_attr(Some(id_raw), attr_iter_err, prov, extra);
+    let kind_value = finalize_rel_attr(kind_raw, attr_iter_err, prov, extra);
+    let target_value = finalize_rel_attr(target_raw, attr_iter_err, prov, extra);
+    let target_mode = build_rel_target_mode(mode_presence, attr_iter_err, prov, extra);
     Some((
         Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external, id_value, kind_value, target_value, target_mode },
         complete,
@@ -2997,5 +3034,71 @@ mod tests {
         assert_eq!(rels[0].id_value(), Some(&AttrValue::Escaped("rLit".to_string(), RefKindMask::GENERAL_ENTITY)));
         assert_eq!(rels[0].target_mode(), &RelTargetMode::Unknown);
         assert_eq!(rels[0].target_abs_operative(), None);
+    }
+
+    #[test]
+    fn load_rels_withholds_dtd_normalized_and_unreadable_target_mode() {
+        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+
+        // (a) DTD NMTOKEN normalization turns " External " / "&#x20;External&#x20;" / "\tExternal\n"
+        // into "External" in Expat; operative view must withhold (Unknown), never deliver Internal.
+        let nmtoken_rels = format!(
+            concat!(
+                r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode NMTOKEN #IMPLIED Target NMTOKEN #IMPLIED>]>"#,
+                r#"<Relationships xmlns="{ns}">"#,
+                r#"<Relationship Id="rSpaced" Type="{ty}" Target="https://example.com/" TargetMode=" External "/>"#,
+                r#"<Relationship Id="rCharSpaced" Type="{ty}" Target="https://example.com/" TargetMode="&#x20;External&#x20;"/>"#,
+                "<Relationship Id=\"rRawTab\" Type=\"{ty}\" Target=\"https://example.com/\" TargetMode=\"\tExternal\n\"/>",
+                r#"<Relationship Id="rSpacedTarget" Type="{ty}" Target=" media/a.png " TargetMode="Internal"/>"#,
+                r#"<Relationship Id="rCleanExplicit" Type="{ty}" Target="https://example.com/" TargetMode="External"/>"#,
+                r#"</Relationships>"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+        );
+        let (pkg, _) = load_package_with_doc_rels(&nmtoken_rels, crate::Limits::default());
+        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        assert!(rp.is_some());
+        let Some(rp) = rp else { return };
+        assert_eq!(rp.rels.len(), 5);
+
+        // " External ", "&#x20;External&#x20;", and literal "\tExternal\n" are DTD-normalized -> Unknown.
+        for idx in [0, 1, 2] {
+            assert_eq!(rp.rels[idx].target_mode(), &RelTargetMode::Unknown, "rels[{idx}] must withhold under NMTOKEN");
+            assert_eq!(rp.rels[idx].external_operative(), None);
+            assert_eq!(rp.rels[idx].target_abs_operative(), None);
+        }
+        // Spaced Target under unmodelled ATTLIST withholds target_value() and target_abs_operative().
+        assert_eq!(rp.rels[3].target_value(), None);
+        assert_eq!(rp.rels[3].external_operative(), None);
+        assert_eq!(rp.rels[3].target_abs_operative(), None);
+        // Clean explicit "External" (no leading/trailing/repeated spaces) stays operative External.
+        assert_eq!(rp.rels[4].target_mode(), &RelTargetMode::Explicit(AttrValue::Clean("External".to_string())));
+        assert_eq!(rp.rels[4].external_operative(), Some(true));
+        assert_eq!(rp.rels[4].target_abs_operative(), None);
+
+        // (b) No DOCTYPE: unquoted TargetMode or duplicate TargetMode causes attribute iterator
+        // error; operative view must report Unknown and withhold, never DefaultInternal.
+        let unquoted = format!(
+            concat!(
+                r#"<Relationships xmlns="{ns}">"#,
+                r#"<Relationship Id="rUnq" Type="{ty}" Target="media/a.png" TargetMode=External/>"#,
+                r#"<Relationship Id="rDup" Type="{ty}" Target="media/b.png" TargetMode="Internal" TargetMode="External"/>"#,
+                r#"</Relationships>"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+        );
+        let (pkg, _) = load_package_with_doc_rels(&unquoted, crate::Limits::default());
+        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        assert!(rp.is_some());
+        let Some(rp) = rp else { return };
+        assert_eq!(rp.rels.len(), 2);
+        for idx in [0, 1] {
+            assert_eq!(rp.rels[idx].target_mode(), &RelTargetMode::Unknown, "rels[{idx}] must not default internal");
+            assert_eq!(rp.rels[idx].external_operative(), None);
+            assert_eq!(rp.rels[idx].target_abs_operative(), None);
+        }
     }
 }
