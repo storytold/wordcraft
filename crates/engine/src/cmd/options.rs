@@ -81,6 +81,15 @@ fn words_param(v: &Value, k: &str) -> Result<Vec<String>, CmdError> {
 }
 
 /// Open File › Options (or change settings programmatically via `file.options`).
+/// The `pane` param: one of [`PANES`], or `addin:<id>` for an add-in's own page (`general` when absent).
+fn pane_param(v: &Value) -> Result<&str, CmdError> {
+    match p::str(v, "pane") {
+        Some(name) if PANES.contains(&name) || name.strip_prefix("addin:").is_some_and(|id| !id.is_empty()) => Ok(name),
+        Some(name) => Err(CmdError::Params(format!("unknown pane `{name}`; one of {}", PANES.join(", ")))),
+        None => Ok("general"),
+    }
+}
+
 /// The `modules` param: each add-in id and whether it is to be on (none when absent).
 fn modules_param(v: &Value) -> Result<Vec<(String, bool)>, CmdError> {
     let mut module_values = Vec::new();
@@ -101,11 +110,7 @@ fn modules_param(v: &Value) -> Result<Vec<(String, bool)>, CmdError> {
 }
 
 fn options(s: &mut Session, v: &Value) -> CmdResult {
-    let pane = match p::str(v, "pane") {
-        Some(name) if PANES.contains(&name) || name.strip_prefix("addin:").is_some_and(|id| !id.is_empty()) => name,
-        Some(name) => return Err(CmdError::Params(format!("unknown pane `{name}`; one of {}", PANES.join(", ")))),
-        None => "general",
-    };
+    let pane = pane_param(v)?;
     // Read every setting first, so a bad one changes nothing.
     let author = match v.get("author") {
         None | Some(Value::Null) => None,
