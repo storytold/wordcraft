@@ -50,7 +50,7 @@ impl WordApp {
         }
         // Undo and Redo act on whole steps: a SmartArt typing run still open is folded into its one step first,
         // or Undo would take back only the last keystroke of it.
-        if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
+        if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo" | "edit.redoTo") {
             crate::dialogs_smart_art::close_typing_run(self);
         }
         // Comment text still being typed is written first, so a save or export has it and a
