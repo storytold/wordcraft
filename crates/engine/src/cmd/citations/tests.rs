@@ -982,3 +982,35 @@ fn a_ref_bookmark_before_a_page_break_reads_the_heading_page() {
     crate::cmd::references::update_fields_in(&mut s, true).unwrap();
     assert_eq!(pageref(&s).1, "2");
 }
+
+/// Update Field rebuilds the contents table first, which lays the document out; the table of
+/// figures then removes its old entries, and its captions' pages must be read from a layout
+/// made after that, not the one that still holds them (#9911).
+#[test]
+fn update_fields_keeps_a_table_of_figures_pages_beside_a_table_of_contents() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Front page"));
+    for page in 2..=5 {
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.pageBreak", &json!({})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": format!("Heading on page {page}")})).unwrap();
+        s.run("para.style", &json!({"style": "Heading 1"})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("para.style", &json!({"style": "Normal"})).unwrap();
+        s.run("references.caption", &json!({"label": "Table", "text": format!("On page {page}")})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+    }
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Table"})).unwrap();
+    let inserted = list_entries(&s);
+    assert_eq!(inserted.len(), 4, "{inserted:?}");
+    // Each caption is on its own page, 2 to 5: a page number that fell back to 1 would also stay
+    // the same through the update.
+    for (entry, page) in inserted.iter().zip(2..=5) {
+        assert!(entry.0.ends_with(&format!("\t{page}")), "{inserted:?}");
+    }
+    s.run("references.updateFields", &json!({"all": true})).unwrap();
+    assert_eq!(list_entries(&s), inserted);
+}
