@@ -18,6 +18,7 @@ pub struct WindowView {
     pending: Option<CharProps>,
     pending_at: Option<Pos>,
     goal_x: Option<f32>,
+    line_end: Option<Pos>,
     page_hint: usize,
     hf_return: Option<Selection>,
     hf_section: Option<usize>,
@@ -67,6 +68,7 @@ impl Session {
             pending: self.pending.take(),
             pending_at: self.pending_at.take(),
             goal_x: self.goal_x.take(),
+            line_end: self.line_end.take(),
             page_hint: take(&mut self.page_hint),
             hf_return: self.hf_return.take(),
             hf_section: self.hf_section.take(),
@@ -94,6 +96,7 @@ impl Session {
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
             goal_x: self.goal_x,
+            line_end: self.line_end.clone(),
             page_hint: self.page_hint,
             hf_return: self.hf_return.clone(),
             hf_section: self.hf_section,
@@ -127,6 +130,7 @@ impl Session {
             pending,
             pending_at,
             goal_x,
+            line_end,
             page_hint,
             hf_return,
             hf_section,
@@ -151,6 +155,7 @@ impl Session {
         self.pending = pending;
         self.pending_at = pending_at;
         self.goal_x = goal_x;
+        self.line_end = if current { line_end } else { None };
         self.page_hint = page_hint;
         self.column_mode = column_mode;
         self.math = math;

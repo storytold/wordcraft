@@ -1747,6 +1747,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-khmer"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=f39bff38ee9fb1bf080e5cc3646794d39c36ba21#f39bff38ee9fb1bf080e5cc3646794d39c36ba21"
+dependencies = [
+ "brotli 8.0.4",
+ "brotli-decompressor 5.0.3",
+ "crc32fast",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "craft-latex"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=476e89cae7da3095924a405860d376087ea8b6b2#476e89cae7da3095924a405860d376087ea8b6b2"
@@ -2026,8 +2039,9 @@ dependencies = [
 [[package]]
 name = "craft-proof"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=476e89cae7da3095924a405860d376087ea8b6b2#476e89cae7da3095924a405860d376087ea8b6b2"
+source = "git+https://github.com/storytold/craft-libs?rev=f39bff38ee9fb1bf080e5cc3646794d39c36ba21#f39bff38ee9fb1bf080e5cc3646794d39c36ba21"
 dependencies = [
+ "craft-khmer",
  "log",
  "miniz_oxide 0.9.1",
  "toml",
@@ -7056,6 +7070,8 @@ version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -9304,6 +9320,7 @@ version = "0.20.2"
 dependencies = [
  "base64 0.23.1",
  "craft-codepage",
+ "craft-khmer",
  "craft-zip",
  "log",
  "proptest",
