@@ -1,5 +1,6 @@
 use super::select::{edit_obj, has_picture, is_shape_or_canvas, obj_size, select_object, selected, target_objects, with_obj};
 use super::{CmdError, CmdResult, InlineObject, Pos, Rgb, Session, Value, Wrap, json, p};
+use wordcraft_doc::para::Float;
 use wordcraft_doc::picfx::PicFx;
 
 /// `picture.crop`: the crop, and optionally the new display size, as one edit. With a size, a
@@ -70,10 +71,15 @@ pub fn cropped_original_size(s: &Session, o: &InlineObject) -> Option<(f32, f32)
     Some((orig.w * part(crop[0], crop[2]), orig.h * part(crop[1], crop[3])))
 }
 
+/// A drawing's size on the hinted page when it has a page or margin share.
+/// A fixed or unplaced drawing keeps its stored frame.
+pub fn drawn_frame_size(s: &mut Session, pos: &Pos, (w, h, float): (f32, f32, &Float)) -> (f32, f32) {
+    if float.rel_w.is_some() || float.rel_h.is_some() { s.layout().object(pos, s.page_hint).map_or((w, h), |r| (r.rect.w, r.rect.h)) } else { (w, h) }
+}
+
 fn planned_size(s: &mut Session, pos: &Pos, o: &InlineObject, v: &Value) -> Result<(f32, f32), CmdError> {
     let lock = p::bool(v, "lockAspect").unwrap_or(true);
-    let has_share = o.frame().is_some_and(|(_, _, f)| f.rel_w.is_some() || f.rel_h.is_some());
-    let (w0, h0) = if has_share { s.layout().object(pos, s.page_hint).map_or_else(|| obj_size(o), |r| (r.rect.w, r.rect.h)) } else { obj_size(o) };
+    let (w0, h0) = o.frame().map_or_else(|| obj_size(o), |frame| drawn_frame_size(s, pos, frame));
     let (mut w, mut h) = (w0, h0);
     let scale = p::f32(v, "scale");
     let original = p::bool(v, "original").unwrap_or(false);
@@ -112,6 +118,13 @@ fn planned_size(s: &mut Session, pos: &Pos, o: &InlineObject, v: &Value) -> Resu
         (None, None) => true,
         _ => lock,
     };
+    // A side that keeps its page or margin share (one the call doesn't set, as `size_matching`
+    // decides) keeps its own length too, not the length the share draws it at (#9932).
+    let kept = |n: Option<f32>, other: Option<f32>| !original && scale.is_none() && n.is_none() && !(lock && other.is_some());
+    let (own_w, own_h) = match o.frame() {
+        Some((ow, oh, f)) => (f.rel_w.filter(|_| kept(nw, nh)).map(|_| ow), f.rel_h.filter(|_| kept(nh, nw)).map(|_| oh)),
+        None => (None, None),
+    };
     // Sides set in proportion (from the original, or from a size whose sides both have a length)
     // fit the limits together. Otherwise each side the call sets fits on its own, and a side it
     // leaves as it was keeps its size, a straight line's 0 too.
@@ -120,7 +133,7 @@ fn planned_size(s: &mut Session, pos: &Pos, o: &InlineObject, v: &Value) -> Resu
     } else {
         let (fw, fh) = fit_size(w, h, false);
         let left = |new: f32, old: f32| !original && new == old;
-        Ok((if left(w, w0) { w } else { fw }, if left(h, h0) { h } else { fh }))
+        Ok((own_w.unwrap_or(if left(w, w0) { w } else { fw }), own_h.unwrap_or(if left(h, h0) { h } else { fh })))
     }
 }
 
