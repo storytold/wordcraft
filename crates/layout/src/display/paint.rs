@@ -32,6 +32,17 @@ impl Paint {
             Paint::Radial { c, r, stops } => Paint::Radial { c: *c, r: *r, stops: fade(stops) },
         }
     }
+    /// Colour an outline's shadow or glow with its opacity profile, translated with the effect.
+    pub fn silhouette(&self, color: Rgb, alpha: f32, dx: f32, dy: f32) -> Paint {
+        let shifted = |(x, y): (f32, f32)| (x + dx, y + dy);
+        let tint = |stops: &[(f32, Rgb, f32)]| stops.iter().map(|(pos, _, a)| (*pos, color, a * alpha)).collect();
+        match self {
+            Paint::Solid(_, a) => Paint::Solid(color, a * alpha),
+            Paint::Linear { p0, p1, stops } => Paint::Linear { p0: shifted(*p0), p1: shifted(*p1), stops: tint(stops) },
+            Paint::Radial { c, r, stops } => Paint::Radial { c: shifted(*c), r: *r, stops: tint(stops) },
+        }
+    }
+
     /// Inset soft-edge paints. Solid bands composite to the fill's target opacity.
     pub fn soft_bands(&self, radius: f32) -> Vec<(f32, Paint)> {
         match self {

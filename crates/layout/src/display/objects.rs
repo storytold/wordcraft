@@ -73,7 +73,7 @@ pub fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32) -> Vec
                 rect: inside(r),
                 kind: *kind,
                 fill: fill.map(Paint::solid),
-                stroke: *stroke,
+                stroke: stroke.map(Paint::solid),
                 stroke_width: stroke_width * k,
                 effects: Default::default(),
                 corner: None,
@@ -195,7 +195,7 @@ pub(super) fn shape_draws(rect: Rect, look: &ShapeLook, opts: &DisplayOptions, o
             rect,
             kind,
             fill,
-            stroke,
+            stroke: outline_paint(stroke, extra, rect),
             stroke_width,
             effects,
             corner: extra.corner,
@@ -251,6 +251,10 @@ pub(super) fn shape_draws(rect: Rect, look: &ShapeLook, opts: &DisplayOptions, o
             }
         }
     }
+}
+
+fn outline_paint(stroke: Option<Rgb>, extra: &wordcraft_doc::connector::ShapeExtra, rect: Rect) -> Option<Paint> {
+    stroke.map(|color| extra.outline_fill.as_ref().and_then(|f| paint_for(f, rect)).unwrap_or_else(|| Paint::solid(color)))
 }
 
 // Dash lengths use the effective width used by both path painters.
@@ -335,7 +339,7 @@ fn line_draws(
                 rect: line,
                 kind,
                 fill: None,
-                stroke,
+                stroke: outline_paint(stroke, extra, rect),
                 stroke_width,
                 effects,
                 corner: None,
@@ -761,7 +765,7 @@ fn canvas_background(rect: Rect, c: &wordcraft_doc::para::CanvasStyle) -> Draw {
         rect,
         kind: ShapeKind::Rectangle,
         fill: c.fill.as_ref().and_then(|f| paint_for(f, rect)),
-        stroke: c.stroke,
+        stroke: c.stroke.map(Paint::solid),
         stroke_width: c.stroke_width,
         effects: Default::default(),
         corner: None,

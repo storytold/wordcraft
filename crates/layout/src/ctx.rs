@@ -436,7 +436,7 @@ impl Ctx<'_> {
             if float.wrap != Wrap::Inline || float.rot != 0.0 {
                 continue;
             }
-            if let Some(h) = self.fitted_height(*id, *w) {
+            if let Some(h) = self.fitted_height(*id, *w, o) {
                 out.push((k, h));
             }
         }
@@ -444,12 +444,12 @@ impl Ctx<'_> {
     }
 
     /// The height of text box `id`, `w` wide, when it resizes to fit its text (once per layout).
-    fn fitted_height(&mut self, id: u32, w: f32) -> Option<f32> {
+    fn fitted_height(&mut self, id: u32, w: f32, shape: &InlineObject) -> Option<f32> {
         let key = (id, w.to_bits(), self.fields.page_key());
         if let Some(h) = self.fitted.get(&key) {
             return *h;
         }
-        let h = textbox::fitted_height(self, id, w);
+        let h = textbox::fitted_height(self, id, w, shape);
         self.fitted.insert(key, h);
         h
     }
@@ -458,7 +458,7 @@ impl Ctx<'_> {
     /// fit its text is as tall as its text, anything else its own height.
     pub(crate) fn float_height(&mut self, o: &InlineObject, w: f32, h: f32) -> f32 {
         match o {
-            InlineObject::Shape { story: Some(id), .. } => self.fitted_height(*id, w).unwrap_or(h),
+            InlineObject::Shape { story: Some(id), .. } => self.fitted_height(*id, w, o).unwrap_or(h),
             _ => h,
         }
     }

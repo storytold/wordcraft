@@ -70,6 +70,23 @@ fn first_frame(l: &DocLayout, page: usize, id: u32) -> Rect {
     frames[0]
 }
 #[test]
+fn snipped_text_box_moves_its_story_below_the_cut() {
+    crate::test_fonts();
+    let mut doc = Document::from_text("x");
+    let id = text_box(&mut doc, 0, "Text", 144.0, 100.0, TextBody::default());
+    let offset = |doc: &Document| {
+        let layout = lay(doc);
+        lines(&layout, id)[0].1 - frame_of(&layout, id).y
+    };
+    let rectangular = offset(&doc);
+    let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    let InlineObject::Shape { kind, .. } = &mut p.objects[0] else { panic!("expected a shape") };
+    *kind = wordcraft_doc::para::ShapeKind::Snip1Rect;
+    p.touch();
+    assert!(offset(&doc) > rectangular);
+}
+
+#[test]
 fn align_text_and_text_direction_place_the_text_in_the_box() {
     crate::test_fonts();
     let at = |body: TextBody| {

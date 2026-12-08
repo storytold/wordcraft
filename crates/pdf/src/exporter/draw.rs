@@ -111,7 +111,7 @@ impl Exporter<'_> {
                 let can_fill = *kind != ShapeKind::Line;
                 let fx = effects.sanitized();
                 if !fx.is_empty() && (f.is_some() && can_fill || stroke.is_some()) {
-                    shape_effects(s, (*kind, *corner), rect, &fx, (f.is_some() && can_fill, stroke.is_some(), *stroke_width));
+                    shape_effects(s, (*kind, *corner), rect, &fx, (f.is_some() && can_fill, stroke.as_ref(), *stroke_width));
                 }
                 // Soft edges: the fill fades out toward the outline (which fades with it).
                 if let (Some(rad), Some(c), true) = (fx.soft_edge, f.as_ref(), can_fill) {
@@ -127,8 +127,9 @@ impl Exporter<'_> {
                     return;
                 }
                 s.set_fill(f.as_ref().filter(|_| can_fill).map(paint_fill));
-                s.set_stroke(stroke.map(|c| Stroke {
-                    paint: rgb::Color::new(c.0, c.1, c.2).into(),
+                s.set_stroke(stroke.as_ref().map(paint_fill).map(|p| Stroke {
+                    paint: p.paint,
+                    opacity: p.opacity,
                     width: if stroke_width.is_finite() { stroke_width.clamp(0.25, 200.0) } else { 0.75 },
                     dash: (!dash.is_empty()).then(|| StrokeDash { array: dash.clone(), offset: 0.0 }),
                     line_cap: pdf_line_cap(*cap),
