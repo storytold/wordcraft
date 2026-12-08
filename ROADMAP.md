@@ -470,6 +470,7 @@ Imported Word 97–2003 `.doc`/`.dot` files now ask for a supported DOCX target 
 | 2026-11-20 | trivial | Progress log: `wordcraft-cli mcp` needs both automation roots; `--connect` refused (#7124) |
 | 2026-11-17 | trivial | Progress log: file formats, codecs and protocols come from craft-libs (#778) |
 | 2026-11-15 | trivial | Progress log: Get the Missing Fonts (download pages for missing fonts their publisher gives away) |
+| 2026-11-15 | #4723: integrate current main, retaining both inherited-list/hanging-indent and previous-sentence regressions; command implementation and existing native qualification limits unchanged. |
 | 2026-11-07 | Narrow windows (#5886): the window can be made 600 pt wide (was 760 pt), enabling split-window layout and edge tiling on Wayland/GNOME and 1280 pt screens; the title bar's search box and Discord button condense, and status-bar texts (page, word count, language, Track Changes, Overtype) stop before the right controls or shorten ("…" for language) instead of overlapping Focus, views and zoom |
 | 2026-11-07 | Deleting a preceding empty paragraph keeps the following paragraph's style, outline and mark formatting rather than promoting body text to a heading (Leaf #152). Non-empty merges and section absorption retain their existing rules; synthetic model, command, DOCX and Undo/Redo coverage. |
 | 2026-11-07 | A brace or bracket shape in a `.doc` file is drawn without a fill unless the file gives it one, as in Word, instead of as a white box that hides the text behind it (#5943) |
@@ -1017,6 +1018,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-11-18 | trivial | DOCX validation warns once per duplicated folded font name, including case variants. |
 | 2026-11-18 | trivial | DOCX validation reports unattached custom XML schemas in coverage notes. Inline custom XML inside revision or move wrappers still fails under `CUSTOMXML-SCHEMA`. |
 | 2026-11-18 | trivial | Progress log: border boxes close their corners |
+| 2026-11-05 | trivial | PR #4723: resolve inherited list levels and table-aware hanging indents; preserve cancellation and no-op boundaries. Existing six synthetic Word Mac property controls and command/history/DOCX regressions remain the evidence. Styled-list direct overrides and native table acceptance remain limited; original #4322 credit retained. |
 | 2026-11-15 | trivial | Progress log: native, built-in and web picture choosers offer both TIFF extensions (`.tif`, `.tiff`); native drops, picked-file inbox dispatch and pasted picture paths recognize the same suffixes, with supported-compression limits retained (#6704). |
 | 2026-11-12 | minor | #5875 round 15: gate every owner root, report unresolved custom-property checks, suppress unused-comment absence on incomplete memberships, count unowned exclusions as out of scope, and harden the lexical contract gate; synthetic controls only, readiness estimates unchanged |
 | 2026-11-12 | minor | #5875 W2: roots, profile and supporting sources use explicit resolution states; content-type fallback rejects competing candidates. Remaining redesign work is outstanding; synthetic controls only. |
