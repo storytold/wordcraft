@@ -3130,6 +3130,11 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                     // Do not guess aliases or let the remaining canonical markers cause a Fail.
                     _ => state.fld_noncanonical = true,
                 }
+            } else if attrs.iter().any(|a| ns_matches(res.resolve_attribute(a.key).0, NS_W) && a.key.local_name().as_ref() == b"fldCharType") {
+                // Present w:fldCharType whose value is obscured (general entity) or rejected
+                // cannot be classified as canonical; suppress canonical balance failures just like
+                // other noncanonical spellings rather than treating the attribute as absent.
+                state.fld_noncanonical = true;
             }
         }
         "moveFromRangeStart" => {
@@ -5901,5 +5906,72 @@ mod tests {
         let scan = scan_part("word/document.xml", doc, PartRole::Main, &mut acc);
         assert!(scan.malformed.is_some(), "duplicate xmlns:p must report malformed XML");
         assert!(scan.unknown_prefixes.is_empty(), "duplicate xmlns:p must not report a false undeclared prefix: {:?}", scan.unknown_prefixes);
+    }
+
+    #[test]
+    fn fld_char_present_non_operative_type_suppresses_balance_while_absent_and_canonical_keep_checking() {
+        let scan_fields = |doctype: &str, body_runs: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{body_runs}</w:r></w:p></w:body></w:document>"#
+            );
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let _ = scan_part("word/document.xml", &xml, PartRole::Main, &mut acc);
+            acc.finish()
+        };
+
+        // 1. begin + fldChar with entity-tainted (or otherwise rejected) w:fldCharType + no end
+        //    sets fld_noncanonical and suppresses FLD-UNBALANCED.
+        let tainted_unclosed =
+            scan_fields(r#"<!DOCTYPE w:document [<!ENTITY e "end">]>"#, r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&e;"/>"#);
+        assert!(
+            !tainted_unclosed.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "entity-tainted w:fldCharType must suppress unclosed begin: {tainted_unclosed:?}"
+        );
+
+        let tainted_extra_end =
+            scan_fields(r#"<!DOCTYPE w:document [<!ENTITY b "begin">]>"#, r#"<w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="&b;"/>"#);
+        assert!(
+            !tainted_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "entity-tainted w:fldCharType must suppress extra end: {tainted_extra_end:?}"
+        );
+
+        let rejected_char_ref = scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="&#1;"/>"#);
+        assert!(
+            !rejected_char_ref.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "present-but-rejected w:fldCharType must suppress unclosed begin: {rejected_char_ref:?}"
+        );
+
+        // 2. fldChar with NO w:fldCharType attribute + unbalanced canonical markers keeps firing.
+        let absent_with_unclosed_begin = scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar/>"#);
+        assert!(
+            absent_with_unclosed_begin.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
+            "absent w:fldCharType must not suppress unclosed begin: {absent_with_unclosed_begin:?}"
+        );
+
+        let absent_with_extra_end = scan_fields("", r#"<w:fldChar/><w:fldChar w:fldCharType="end"/>"#);
+        assert!(
+            absent_with_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 w:fldChar end(s)")),
+            "absent w:fldCharType must not suppress extra end: {absent_with_extra_end:?}"
+        );
+
+        // 3. Canonical flows (begin/separate/end balanced and unbalanced) are unchanged.
+        let canonical_balanced =
+            scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/>"#);
+        assert!(
+            !canonical_balanced.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
+            "balanced canonical field must not report FLD-UNBALANCED: {canonical_balanced:?}"
+        );
+
+        let canonical_unclosed = scan_fields("", r#"<w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="separate"/>"#);
+        assert!(
+            canonical_unclosed.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 unclosed w:fldChar begin(s)")),
+            "unclosed canonical field must report FLD-UNBALANCED: {canonical_unclosed:?}"
+        );
+
+        let canonical_extra_end = scan_fields("", r#"<w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/>"#);
+        assert!(
+            canonical_extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED" && f.message.contains("1 w:fldChar end(s)")),
+            "canonical extra end must report FLD-UNBALANCED: {canonical_extra_end:?}"
+        );
     }
 }
