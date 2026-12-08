@@ -1581,7 +1581,7 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
 fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1,field.substituted_ranges*1,parser.parse_rels*1,type.Vec*3";
+        collections: "field.entries*1,parser.parse_rels*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1609,11 +1609,8 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
         // relationship facts as `GENERAL_ENTITY`-tainted rather than `Clean`. The part's decoded
         // source (what XML diagnostics and the duplicate-DOCTYPE check read) stays the original.
         let expanded = crate::scan::expand_content_entities(text);
-        let (parse_text, substituted) = match &expanded {
-            Some(exp) => (exp.text.as_str(), exp.substituted_ranges.as_slice()),
-            None => (text.as_str(), &[][..]),
-        };
-        let (parsed, c, complete, inventory_complete) = parse_rels(&dir, parse_text, substituted, cap, &mut guard);
+        let parse_text = expanded.as_deref().unwrap_or(text.as_str());
+        let (parsed, c, complete, inventory_complete) = parse_rels(&dir, parse_text, &[], cap, &mut guard);
         if c {
             acc.note(format!("{} declares more than {cap} relationships; later ones were not recorded", e.name));
             acc.set_incomplete();
@@ -2706,12 +2703,9 @@ mod tests {
 
     fn parse_rels_via_loader(xml: &str) -> (Vec<Rel>, bool, bool, bool) {
         let expanded = crate::scan::expand_content_entities(xml);
-        let (text, substituted) = match &expanded {
-            Some(exp) => (exp.text.as_str(), exp.substituted_ranges.as_slice()),
-            None => (xml, &[][..]),
-        };
+        let text = expanded.as_deref().unwrap_or(xml);
         let mut guard = ParseGuard::new(1000, 64);
-        parse_rels("word", text, substituted, 100, &mut guard)
+        parse_rels("word", text, &[], 100, &mut guard)
     }
 
     #[test]

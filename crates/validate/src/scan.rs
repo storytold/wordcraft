@@ -3783,10 +3783,13 @@ enum IgnorableAttr {
     /// `XML-UNDECLARED-PREFIX` rather than withholding. Whether Word expands general entities in
     /// `mc:Ignorable` inside a tolerated DOCTYPE part is unmeasured; follow-up measurement owed.
     DeliberatelyExpandedEntity(String),
-    /// Inherited fallback expansion when `xml::attr_value` returned `None` (e.g. a malformed
-    /// XML 1.0 character reference such as `&#0;` or `&#X...;`) while a resolved DOCTYPE internal
-    /// subset is present. Preserves pre-PR-3 `delivered_attribute_value` behaviour.
-    DeliberatelyExpandedMalformedRef(String),
+    /// Inherited fallback expansion when `xml::attr_value` returned `None` (e.g. a malformed or
+    /// XML-1.0-forbidden character reference such as `&#0;`, `&#1;`, or `&#X...;`) while a
+    /// resolved DOCTYPE internal subset is present. Because `deliberately_expand_ignorable_entities`
+    /// walks the raw bytes directly, any declared plain-text general entities present in the same
+    /// attribute value (e.g. `mc:Ignorable="&u; &#0;"`) are also expanded into this same legacy
+    /// grading branch. Preserves pre-PR-3 `delivered_attribute_value` behaviour.
+    DeliberatelyExpandedMalformedOrMixedFallback(String),
     /// Unreadable value (obscured without a resolvable plain-text subset, or unexpandable reference).
     Unreadable,
 }
@@ -3796,8 +3799,10 @@ enum IgnorableAttr {
 /// Reached whenever `xml::attr_value` withholds or rejects an `mc:Ignorable` value while a
 /// resolved DOCTYPE internal subset is present — both for declared plain-text general entities
 /// (recorded decision, PR 3 / #10093, pinned by `diagnostics_are_never_made_from_unknowns` pending
-/// a Word measurement) and for malformed XML 1.0 character references (such as `&#0;` or `&#X...;`)
-/// that `char::from_u32` still decodes (inherited pre-PR-3 behaviour).
+/// a Word measurement) and for malformed/forbidden XML 1.0 character references (such as `&#0;`,
+/// `&#1;`, or `&#X...;`, including mixed values like `&u; &#0;` where declared plain-text general
+/// entities in the same attribute are expanded alongside the character reference) that
+/// `char::from_u32` still decodes (inherited pre-PR-3 behaviour).
 /// Returns `None` on references outside predefined entities, character references, and plain-text
 /// internal entities of a resolved DOCTYPE subset, or past the output bound.
 fn deliberately_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, String>) -> Option<String> {
@@ -3848,7 +3853,8 @@ fn deliberately_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, S
 
 /// Read `mc:Ignorable` through the parse-level [`AttrValue`] taint boundary, distinguishing
 /// operative values, deliberate general-entity expansion from a resolved DOCTYPE subset, and the
-/// inherited malformed-character-reference fallback when a resolved subset is present.
+/// inherited malformed-char-ref or mixed-fallback expansion (which also expands any declared
+/// plain-text general entities in the same attribute value) when a resolved subset is present.
 fn read_mc_ignorable(attr: &Attribute, entities: Option<&BTreeMap<String, String>>) -> IgnorableAttr {
     observation_contract! {
         rules: "-";
@@ -3872,7 +3878,7 @@ fn read_mc_ignorable(attr: &Attribute, entities: Option<&BTreeMap<String, String
     };
     match entities.and_then(|decls| deliberately_expand_ignorable_entities(&attr.value, decls)) {
         Some(expanded) if has_general_entity => IgnorableAttr::DeliberatelyExpandedEntity(expanded),
-        Some(expanded) => IgnorableAttr::DeliberatelyExpandedMalformedRef(expanded),
+        Some(expanded) => IgnorableAttr::DeliberatelyExpandedMalformedOrMixedFallback(expanded),
         None => IgnorableAttr::Unreadable,
     }
 }
@@ -3902,10 +3908,10 @@ fn check_prefixes(
                     // Recorded decision (PR 3 / #10093): grade operative values, deliberate
                     // plain-text entity expansion (pinned by
                     // `diagnostics_are_never_made_from_unknowns`; Word measurement owed), and the
-                    // inherited malformed-char-ref fallback when a resolved subset is present.
+                    // inherited malformed-char-ref / mixed fallback when a resolved subset is present.
                     IgnorableAttr::Operative(v)
                     | IgnorableAttr::DeliberatelyExpandedEntity(v)
-                    | IgnorableAttr::DeliberatelyExpandedMalformedRef(v) => {
+                    | IgnorableAttr::DeliberatelyExpandedMalformedOrMixedFallback(v) => {
                         for pfx in v.split_whitespace() {
                             if pfx != "xml" && nearest_binding(declared, extra, pfx) == Binding::Undeclared {
                                 out.unknown_prefixes.push(pfx.to_string());
@@ -4284,25 +4290,17 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
     (declared, decl_texts)
 }
 
-/// Result of expanding plain internal general entities in element content, preserving the sorted,
-/// non-overlapping byte ranges in [`text`](Self::text) that were produced by entity substitution so
-/// downstream parsers can taint attributes on entity-supplied elements in `O(spans + events)`.
-pub(crate) struct ExpandedContent {
-    pub(crate) text: String,
-    /// Sorted, non-overlapping half-open byte ranges `[start, end)` in `text`, appended in
-    /// ascending order as top-level entity references are expanded.
-    pub(crate) substituted_ranges: Vec<(usize, usize)>,
-}
-
 /// Expand the internal general entities a part references in element CONTENT, so a part whose declarations are
-/// spelled through an entity (`<!ENTITY item '<Relationship .../>'>` ... `&item;`) is read as expat delivers it.
+/// spelled through an entity (`<!ENTITY item '<Relationship .../>'>` ... `&item;`) is read as expat delivers it
+/// (used for legacy `.rels` loading and `scan_part`'s `rels_content_modelled` check).
 /// `None` (the part is left as it is) when anything lies outside what this models: an external or parameter
 /// entity, a declaration other than `<!ENTITY>`, a reference inside a tag, an undeclared entity, a replacement
-/// text with a character reference, recursion, or an expansion past the bound.
-pub(crate) fn expand_content_entities(text: &str) -> Option<ExpandedContent> {
+/// text with a character reference, unbalanced element markup inside an entity, recursion, or an expansion past
+/// the bound.
+pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
     observation_contract! {
         rules: "-";
-        collections: "access.is_complete*1,parser.parse_doctype_entities*1,type.Vec*2";
+        collections: "access.is_complete*1,parser.parse_doctype_entities*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -4327,12 +4325,11 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<ExpandedContent> {
         buf.clear();
     };
     let mut out = String::from(text.get(..start)?);
-    let mut substituted_ranges = Vec::new();
     // Work bound: total bytes walked including intermediates, not just output size.
     let work_limit = text.len().saturating_mul(2).saturating_add(8192);
     let mut work_done = out.len();
-    expand_into(text.get(end..)?, &entities, 0, work_limit, &mut work_done, &mut out, &mut substituted_ranges)?;
-    Some(ExpandedContent { text: out, substituted_ranges })
+    expand_into(text.get(end..)?, &entities, 0, work_limit, &mut work_done, &mut out)?;
+    Some(out)
 }
 
 enum EntityTag<'a> {
@@ -4363,8 +4360,7 @@ fn classify_entity_tag(tag: &str) -> Option<EntityTag<'_>> {
 /// [`expand_content_entities`]); `None` when it cannot be done within the bounds or when an
 /// entity replacement text contains unbalanced element markup.
 /// `work_done` is incremented by the total bytes walked (source + intermediate expansions),
-/// and must not exceed `work_limit`. Top-level substituted output spans are recorded in
-/// `substituted_ranges`.
+/// and must not exceed `work_limit`.
 fn expand_into(
     src: &str,
     entities: &BTreeMap<String, String>,
@@ -4372,11 +4368,10 @@ fn expand_into(
     work_limit: usize,
     work_done: &mut usize,
     out: &mut String,
-    substituted_ranges: &mut Vec<(usize, usize)>,
 ) -> Option<()> {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,type.BTreeMap*1,type.Vec*2";
+        collections: "field.bytes*1,type.BTreeMap*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -4440,11 +4435,7 @@ fn expand_into(
                 if *work_done > work_limit {
                     return None;
                 }
-                let range_start = out.len();
-                expand_into(value, entities, depth + 1, work_limit, work_done, out, substituted_ranges)?;
-                if depth == 0 {
-                    substituted_ranges.push((range_start, out.len()));
-                }
+                expand_into(value, entities, depth + 1, work_limit, work_done, out)?;
                 at += semi + 1;
                 continue;
             }
@@ -5876,9 +5867,17 @@ mod tests {
 
         assert!(matches!(read_mc_ignorable(&attr(b"w14"), Some(&decls)), IgnorableAttr::Operative(ref v) if v == "w14"));
         assert!(matches!(read_mc_ignorable(&attr(b"&u;"), Some(&decls)), IgnorableAttr::DeliberatelyExpandedEntity(ref v) if v == "zz"));
-        assert!(matches!(read_mc_ignorable(&attr(b"&#0;"), Some(&decls)), IgnorableAttr::DeliberatelyExpandedMalformedRef(ref v) if v == "\0"));
+        assert!(matches!(
+            read_mc_ignorable(&attr(b"&#0;"), Some(&decls)),
+            IgnorableAttr::DeliberatelyExpandedMalformedOrMixedFallback(ref v) if v == "\0"
+        ));
+        assert!(matches!(
+            read_mc_ignorable(&attr(b"&u; &#0;"), Some(&decls)),
+            IgnorableAttr::DeliberatelyExpandedMalformedOrMixedFallback(ref v) if v == "zz \0"
+        ));
         assert!(matches!(read_mc_ignorable(&attr(b"&u;"), None), IgnorableAttr::Unreadable));
         assert!(matches!(read_mc_ignorable(&attr(b"&#0;"), None), IgnorableAttr::Unreadable));
+        assert!(matches!(read_mc_ignorable(&attr(b"&u; &#0;"), None), IgnorableAttr::Unreadable));
     }
 
     #[test]
