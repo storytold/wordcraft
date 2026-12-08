@@ -200,10 +200,12 @@ fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Part
             // is a body row, so its cells get TD and not TH.
             let header_rows = doc_table.map(|dt| dt.rows.iter().take_while(|r| r.props.header).count()).unwrap_or(0);
             // A table continued on a later page is split (`insert_into_nodes`): a row span stops
-            // where the table's next part starts.
+            // where the table's next part starts, but still reaches this part's last row, which the
+            // next part holds too when that row breaks across the page.
             let key = (t.story, t.path.clone());
             let later = !parts.seen.insert(key.clone());
-            let until = if copy { None } else { parts.starts.get_mut(&key).and_then(VecDeque::pop_front) };
+            let next = if copy { None } else { parts.starts.get_mut(&key).and_then(VecDeque::pop_front) };
+            let until = next.map(|first| t.rows.last().map_or(first, |r| first.max(r.index.saturating_add(1))));
             let row_nodes = t
                 .rows
                 .into_iter()

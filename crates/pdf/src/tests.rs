@@ -4375,7 +4375,8 @@ fn a_merge_across_a_split_table_spans_only_its_own_part() {
     head.blocks.insert(0, Arc::new(Block::Table(inner)));
     let plain = [vec![Cell::with_text("One"), Cell::with_text("1")], vec![Cell::with_text("Two"), Cell::with_text("2")]];
     assert!(with_header(head, plain) > 1, "each copy of a table in a repeated header row keeps its span");
-    // A middle row long enough to run over three pages: no part holds all three merged rows.
+    // A middle row long enough to run over three pages: the first part holds it and the row above,
+    // and no part holds all three merged rows.
     let mut long = Cell::with_text("");
     long.blocks = (0..120).map(|i| para_block(Paragraph::with_text(&format!("Line {i}"), CharProps::default()))).collect();
     let rows = [
@@ -4390,7 +4391,9 @@ fn a_merge_across_a_split_table_spans_only_its_own_part() {
     }
     let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
     assert!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len() >= 3, "the middle row runs over three pages");
-    assert_eq!(String::from_utf8_lossy(&bytes).matches("/RowSpan").count(), 0, "a span doesn't reach past its part's rows");
+    let raw = String::from_utf8_lossy(&bytes);
+    assert_eq!(raw.matches("/RowSpan").count(), 1, "the first part keeps its span over the row that breaks");
+    assert!(raw.contains("/RowSpan 2"), "a span doesn't reach past its part's rows");
 }
 
 /// Neighbouring table cells carrying the same link URL keep separate Link elements, MCIDs, and
