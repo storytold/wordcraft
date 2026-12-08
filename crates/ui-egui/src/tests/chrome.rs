@@ -1007,3 +1007,22 @@ fn recent_list_edits_work_without_a_document() {
     assert_eq!(a.run("ui.recentRemove", json!({"path": "/tmp/alpha.docx"})).unwrap()["removed"], 1);
     assert_eq!(a.run("ui.recentClear", json!({})).unwrap()["removed"], 0);
 }
+
+/// #10006: the frame that delivers a typed letter runs the window once, and the page's pictures of that pass are made
+/// from the layout with the letter in it (not from the layout before the key).
+#[test]
+fn a_typed_letter_takes_one_pass_and_its_pictures_show_it() {
+    let mut h = harness(app());
+    h.run_steps(6);
+    let before = h.state_mut().session.layout();
+    let passes = h.ctx.cumulative_pass_nr();
+    h.event(egui::Event::Text("q".into()));
+    h.step();
+    let ran = h.ctx.cumulative_pass_nr() - passes;
+    let a = h.state_mut();
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains('q'), "the key reached the page");
+    let fresh = a.session.layout();
+    assert!(!Arc::ptr_eq(&before, &fresh), "the letter changed the layout");
+    assert!(a.canvas.page_keys.is_for(&fresh), "the pictures were asked for from the layout with the letter");
+    assert_eq!(ran, 1, "a key that moves no page needs no second pass");
+}
