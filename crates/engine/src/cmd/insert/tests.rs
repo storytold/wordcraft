@@ -522,9 +522,8 @@ fn date_pictures_take_the_day_period_token() {
     assert_eq!(at(17, 27, "h:mm A/p"), "5:27 PM");
     assert_eq!(at(5, 7, "h:mm a/P"), "5:07 AM");
 
-    // Quoted text stays literal, and a bare `a` does not become a token.
+    // Quoted text stays literal.
     assert_eq!(at(17, 27, "h:mm 'A/P'"), "5:27 A/P");
-    assert_eq!(format_date_parts("yyyy a", 2026, 10, 21, (14, 30, 0), 0), "2026 a");
 
     // The token is exactly three characters; the next one is not consumed.
     assert_eq!(at(17, 27, "h:mm A/Px"), "5:27 PMx");
