@@ -8,7 +8,7 @@ use quick_xml::{
 };
 
 use crate::{
-    NS_MC, NS_W,
+    NS_MC, NS_R, NS_W,
     mce::{
         BudgetLimit, IGNORABLE_KEPT, IGNORABLE_STRIP_MEASURED, IgnorableAction, MceProjector, ProjectedEvent, REQUIRES_SUPPORTED,
         REQUIRES_UNSUPPORTED_MEASURED, RequiresSupport, UnresolvedReason, classify_ignorable, classify_requires,
@@ -86,6 +86,7 @@ fn reason_label(reason: UnresolvedReason) -> &'static str {
         UnresolvedReason::ChoiceRequires => "ChoiceRequires",
         UnresolvedReason::UnresolvedAlternateContent => "UnresolvedAlternateContent",
         UnresolvedReason::UnresolvedBranch => "UnresolvedBranch",
+        UnresolvedReason::FallbackOrder => "FallbackOrder",
         UnresolvedReason::IgnorableScope => "IgnorableScope",
         UnresolvedReason::ProcessContentScope => "ProcessContentScope",
     }
@@ -99,7 +100,7 @@ fn budget_label(limit: BudgetLimit) -> &'static str {
     }
 }
 
-fn project_with(mut projector: MceProjector<'_>) -> Result<Vec<Step>, String> {
+fn project_with_ref(projector: &mut MceProjector<'_>) -> Result<Vec<Step>, String> {
     let mut out = Vec::new();
     loop {
         match projector.next_event() {
@@ -132,6 +133,10 @@ fn project_with(mut projector: MceProjector<'_>) -> Result<Vec<Step>, String> {
         }
     }
     Ok(out)
+}
+
+fn project_with(mut projector: MceProjector<'_>) -> Result<Vec<Step>, String> {
+    project_with_ref(&mut projector)
 }
 
 fn project(xml: &str) -> Result<Vec<Step>, String> {
@@ -324,11 +329,14 @@ fn projector_multiple_choices_fallback_and_self_declared_xmlns() {
         vec![Step::Start(NS_W.to_string(), "p".to_string()), Step::End(NS_W.to_string(), "p".to_string())]
     );
 
-    // Choice-less Fallback -> Fallback projected.
+    // Choice-less Fallback -> Fallback projected cleanly once established as the only branch.
     let fb_only =
         format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><w:fb/></mc:Fallback></mc:AlternateContent></w:p>"#);
+    let mut fb_only_proj = MceProjector::new(&fb_only);
+    let fb_only_steps = project_with_ref(&mut fb_only_proj).expect("fallback only");
+    assert!(!fb_only_proj.saw_unresolved());
     assert_eq!(
-        project(&fb_only).expect("fallback only"),
+        fb_only_steps,
         vec![
             Step::Start(NS_W.to_string(), "p".to_string()),
             Step::Empty(NS_W.to_string(), "fb".to_string()),
@@ -343,6 +351,89 @@ fn projector_multiple_choices_fallback_and_self_declared_xmlns() {
     assert_eq!(
         project(&empty_choice).expect("empty supported choice"),
         vec![Step::Start(NS_W.to_string(), "p".to_string()), Step::End(NS_W.to_string(), "p".to_string())]
+    );
+}
+
+#[test]
+fn projector_leading_or_non_final_fallback_is_withheld_as_unresolved() {
+    // Review shape: leading mc:Fallback carrying w:headerReference under w:sectPr followed by a
+    // supported Choice (Requires="w"). Word's branch activation for Fallback-first order is
+    // unestablished (Mac s2/s2-int refused), so neither branch may be exposed as selected.
+    let leading_fb_sectpr = format!(
+        r#"<w:sectPr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><w:headerReference w:type="default" r:id="rId1"/></mc:Fallback><mc:Choice Requires="w"><w:headerReference w:type="default" r:id="rId2"/></mc:Choice></mc:AlternateContent><w:pgSz/></w:sectPr>"#
+    );
+    let mut proj = MceProjector::new(&leading_fb_sectpr);
+    let steps = project_with_ref(&mut proj).expect("leading fallback under sectPr");
+    assert!(proj.saw_unresolved(), "leading Fallback before Choice must set saw_unresolved()");
+    assert_eq!(
+        steps,
+        vec![
+            Step::Start(NS_W.to_string(), "sectPr".to_string()),
+            Step::Unresolved("FallbackOrder"),
+            Step::Empty(NS_W.to_string(), "pgSz".to_string()),
+            Step::End(NS_W.to_string(), "sectPr".to_string()),
+        ]
+    );
+
+    // Additional ambiguous Fallback-order shapes: empty leading Fallback + Choice,
+    // leading Fallback + unsupported Choice, unsupported Choice + Fallback + supported Choice,
+    // duplicate Fallback, and leading Fallback + unresolved-namespace Choice.
+    let ambiguous_cases = [
+        format!(
+            r#"<w:sectPr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback/><mc:Choice Requires="w"><w:headerReference r:id="rId2"/></mc:Choice></mc:AlternateContent></w:sectPr>"#
+        ),
+        format!(
+            r#"<w:sectPr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Fallback><w:headerReference r:id="rId1"/></mc:Fallback><mc:Choice Requires="mac"><w:headerReference r:id="rId2"/></mc:Choice></mc:AlternateContent></w:sectPr>"#
+        ),
+        format!(
+            r#"<w:sectPr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><w:c1/></mc:Choice><mc:Fallback><w:headerReference r:id="rId1"/></mc:Fallback><mc:Choice Requires="w"><w:headerReference r:id="rId2"/></mc:Choice></mc:AlternateContent></w:sectPr>"#
+        ),
+        format!(
+            r#"<w:sectPr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><w:headerReference r:id="rId1"/></mc:Fallback><mc:Fallback><w:headerReference r:id="rId2"/></mc:Fallback></mc:AlternateContent></w:sectPr>"#
+        ),
+        format!(
+            r#"<w:sectPr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}" xmlns:u="&mcns;"><mc:AlternateContent><mc:Fallback><w:headerReference r:id="rId1"/></mc:Fallback><u:Choice Requires="w"><w:headerReference r:id="rId2"/></u:Choice></mc:AlternateContent></w:sectPr>"#
+        ),
+    ];
+
+    for (idx, xml) in ambiguous_cases.iter().enumerate() {
+        let mut p = MceProjector::new(xml);
+        let got = project_with_ref(&mut p).expect("ambiguous fallback order");
+        assert!(p.saw_unresolved(), "case #{idx} must set saw_unresolved()");
+        assert_eq!(
+            got,
+            vec![
+                Step::Start(NS_W.to_string(), "sectPr".to_string()),
+                Step::Unresolved("FallbackOrder"),
+                Step::End(NS_W.to_string(), "sectPr".to_string()),
+            ],
+            "case #{idx} must withhold Fallback and trailing branches"
+        );
+    }
+
+    // Unclosed AlternateContent after leading Fallback -> FallbackOrder, never emitted as selected.
+    let unclosed = format!(
+        r#"<w:sectPr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><w:headerReference r:id="rId1"/></mc:Fallback>"#
+    );
+    let mut unclosed_proj = MceProjector::new(&unclosed);
+    let unclosed_steps = project_with_ref(&mut unclosed_proj).expect("unclosed fallback");
+    assert!(unclosed_proj.saw_unresolved());
+    assert_eq!(unclosed_steps, vec![Step::Start(NS_W.to_string(), "sectPr".to_string()), Step::Unresolved("FallbackOrder")]);
+
+    // Fallback-only AlternateContent (closed, sole branch) still emits cleanly.
+    let fb_only_sectpr = format!(
+        r#"<w:sectPr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><w:headerReference w:type="default" r:id="rId1"/></mc:Fallback></mc:AlternateContent></w:sectPr>"#
+    );
+    let mut only_proj = MceProjector::new(&fb_only_sectpr);
+    let only_steps = project_with_ref(&mut only_proj).expect("fallback-only under sectPr");
+    assert!(!only_proj.saw_unresolved());
+    assert_eq!(
+        only_steps,
+        vec![
+            Step::Start(NS_W.to_string(), "sectPr".to_string()),
+            Step::Empty(NS_W.to_string(), "headerReference".to_string()),
+            Step::End(NS_W.to_string(), "sectPr".to_string()),
+        ]
     );
 }
 

@@ -29,6 +29,7 @@ pub(crate) fn resolve_element<'r, 'n>(res: &'r NamespaceResolver, name: QName<'n
 }
 
 /// Keep the original events for diagnostics, but bind XML-normalized namespace values.
+#[derive(Clone)]
 pub(crate) struct XmlReader<'a> {
     reader: Reader<&'a [u8]>,
     resolver: NamespaceResolver,

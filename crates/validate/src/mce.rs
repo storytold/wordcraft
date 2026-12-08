@@ -212,6 +212,11 @@ pub(crate) enum UnresolvedReason {
     /// A direct child of `mc:AlternateContent` named `Choice` or `Fallback` had an
     /// unresolved namespace (`ResolveResult::Unknown`) before any branch was selected.
     UnresolvedBranch,
+    /// An `mc:Fallback` could not be established as the final branch of its
+    /// `mc:AlternateContent` (for example, a leading `mc:Fallback` followed by a
+    /// `Choice`, a second `mc:Fallback`, an unresolved branch sibling, or an unclosed
+    /// `mc:AlternateContent`).
+    FallbackOrder,
     /// An in-scope `mc:Ignorable` (or unknown-namespace `*:Ignorable`) attribute could
     /// not be completely resolved, leaving a strip-eligible or unknown-namespace
     /// element's inclusion undecided.
@@ -229,6 +234,7 @@ impl UnresolvedReason {
             Self::ChoiceRequires => "mc:Choice/@Requires could not be resolved",
             Self::UnresolvedAlternateContent => "AlternateContent element namespace could not be resolved",
             Self::UnresolvedBranch => "Choice/Fallback branch namespace could not be resolved",
+            Self::FallbackOrder => "mc:Fallback branch order could not be established",
             Self::IgnorableScope => "mc:Ignorable scope could not be resolved",
             Self::ProcessContentScope => "mc:ProcessContent scope could not be resolved",
         }
@@ -328,11 +334,22 @@ enum ChoiceEval {
     Unresolved,
 }
 
+enum FallbackCheck {
+    /// `mc:Fallback` is the final branch before `</mc:AlternateContent>` closes cleanly.
+    Final,
+    /// Followed by a `Choice`, a second `Fallback`, an unresolved `Choice`/`Fallback`,
+    /// or EOF before `</mc:AlternateContent>` closes.
+    Ambiguous,
+    /// Event or depth budget exhausted during sibling lookahead.
+    Budget(BudgetLimit),
+}
+
 enum ElementOutcome {
     Emit,
     Skip,
     PushFrame(FrameKind),
     Unresolved(UnresolvedReason),
+    BudgetExceeded(BudgetLimit),
 }
 
 /// Streaming MCE projector over [`XmlReader`].
@@ -351,6 +368,7 @@ pub(crate) struct MceProjector<'a> {
     max_events: usize,
     max_depth: usize,
     raw_events: usize,
+    lookahead_events: usize,
     skip_depth: usize,
     frames: Vec<Frame>,
     alt_stack: Vec<AltState>,
@@ -391,6 +409,7 @@ impl<'a> MceProjector<'a> {
             max_events,
             max_depth,
             raw_events: 0,
+            lookahead_events: 0,
             skip_depth: 0,
             frames: Vec::new(),
             alt_stack: Vec::new(),
@@ -589,7 +608,7 @@ impl<'a> MceProjector<'a> {
             return Ok(Some(ProjectedEvent::BudgetExceeded(limit)));
         }
 
-        match self.classify_open(&element, is_empty) {
+        match self.classify_open(&element, is_empty)? {
             ElementOutcome::Emit => {
                 if is_empty {
                     self.pending_empty_restore = Some(scope);
@@ -626,13 +645,18 @@ impl<'a> MceProjector<'a> {
                 }
                 Ok(Some(ProjectedEvent::Unresolved(reason)))
             }
+            ElementOutcome::BudgetExceeded(limit) => {
+                self.restore_scope(scope);
+                self.budget_limit = Some(limit);
+                Ok(Some(ProjectedEvent::BudgetExceeded(limit)))
+            }
         }
     }
 
-    fn classify_open(&mut self, element: &BytesStart<'_>, is_empty: bool) -> ElementOutcome {
+    fn classify_open(&mut self, element: &BytesStart<'_>, is_empty: bool) -> quick_xml::Result<ElementOutcome> {
         observation_contract! {
             rules: "-";
-            collections: "field.alt_stack*6,field.frames*1,field.ignorable_strip_uris*1,field.namespace_uri*1,field.process_content_rules*1";
+            collections: "field.alt_stack*1,field.frames*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -646,51 +670,146 @@ impl<'a> MceProjector<'a> {
         let is_unknown = matches!(&ns_res, ResolveResult::Unknown(_));
 
         if parent_is_alt {
-            let state = self.alt_stack.last().copied().unwrap_or(AltState::Unresolved);
-            return match state {
-                AltState::SelectedDone | AltState::Unresolved | AltState::InSelectedBranch => ElementOutcome::Skip,
-                AltState::Searching => {
-                    if is_mc && local == b"Choice" {
-                        match eval_choice_requires(element, self.reader.resolver()) {
-                            ChoiceEval::Supported => {
-                                if let Some(top) = self.alt_stack.last_mut() {
-                                    *top = if is_empty { AltState::SelectedDone } else { AltState::InSelectedBranch };
-                                }
-                                ElementOutcome::PushFrame(FrameKind::SelectedBranch)
-                            }
-                            ChoiceEval::Unsupported => ElementOutcome::Skip,
-                            ChoiceEval::Unresolved => {
-                                if let Some(top) = self.alt_stack.last_mut() {
-                                    *top = AltState::Unresolved;
-                                }
-                                ElementOutcome::Unresolved(UnresolvedReason::ChoiceRequires)
-                            }
-                        }
-                    } else if is_mc && local == b"Fallback" {
-                        if let Some(top) = self.alt_stack.last_mut() {
-                            *top = if is_empty { AltState::SelectedDone } else { AltState::InSelectedBranch };
-                        }
-                        ElementOutcome::PushFrame(FrameKind::SelectedBranch)
-                    } else if is_unknown && (local == b"Choice" || local == b"Fallback") {
-                        if let Some(top) = self.alt_stack.last_mut() {
-                            *top = AltState::Unresolved;
-                        }
-                        ElementOutcome::Unresolved(UnresolvedReason::UnresolvedBranch)
-                    } else {
-                        ElementOutcome::Skip
-                    }
-                }
-            };
+            return self.classify_alt_child(element, is_empty, is_mc, is_unknown, local);
         }
 
         if is_mc && local == b"AlternateContent" {
             if !is_empty {
                 self.alt_stack.push(AltState::Searching);
             }
-            return ElementOutcome::PushFrame(FrameKind::AlternateContent);
+            return Ok(ElementOutcome::PushFrame(FrameKind::AlternateContent));
         }
         if is_unknown && local == b"AlternateContent" {
-            return ElementOutcome::Unresolved(UnresolvedReason::UnresolvedAlternateContent);
+            return Ok(ElementOutcome::Unresolved(UnresolvedReason::UnresolvedAlternateContent));
+        }
+
+        Ok(self.classify_regular_element(ns_res, local))
+    }
+
+    fn classify_alt_child(
+        &mut self,
+        element: &BytesStart<'_>,
+        is_empty: bool,
+        is_mc: bool,
+        is_unknown: bool,
+        local: &[u8],
+    ) -> quick_xml::Result<ElementOutcome> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.alt_stack*6";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        let state = self.alt_stack.last().copied().unwrap_or(AltState::Unresolved);
+        if state != AltState::Searching {
+            return Ok(ElementOutcome::Skip);
+        }
+
+        if is_mc && local == b"Choice" {
+            return Ok(match eval_choice_requires(element, self.reader.resolver()) {
+                ChoiceEval::Supported => {
+                    if let Some(top) = self.alt_stack.last_mut() {
+                        *top = if is_empty { AltState::SelectedDone } else { AltState::InSelectedBranch };
+                    }
+                    ElementOutcome::PushFrame(FrameKind::SelectedBranch)
+                }
+                ChoiceEval::Unsupported => ElementOutcome::Skip,
+                ChoiceEval::Unresolved => {
+                    if let Some(top) = self.alt_stack.last_mut() {
+                        *top = AltState::Unresolved;
+                    }
+                    ElementOutcome::Unresolved(UnresolvedReason::ChoiceRequires)
+                }
+            });
+        }
+
+        if is_mc && local == b"Fallback" {
+            return Ok(match self.peek_fallback_is_final(is_empty)? {
+                FallbackCheck::Final => {
+                    if let Some(top) = self.alt_stack.last_mut() {
+                        *top = if is_empty { AltState::SelectedDone } else { AltState::InSelectedBranch };
+                    }
+                    ElementOutcome::PushFrame(FrameKind::SelectedBranch)
+                }
+                FallbackCheck::Ambiguous => {
+                    if let Some(top) = self.alt_stack.last_mut() {
+                        *top = AltState::Unresolved;
+                    }
+                    ElementOutcome::Unresolved(UnresolvedReason::FallbackOrder)
+                }
+                FallbackCheck::Budget(limit) => ElementOutcome::BudgetExceeded(limit),
+            });
+        }
+
+        if is_unknown && (local == b"Choice" || local == b"Fallback") {
+            if let Some(top) = self.alt_stack.last_mut() {
+                *top = AltState::Unresolved;
+            }
+            return Ok(ElementOutcome::Unresolved(UnresolvedReason::UnresolvedBranch));
+        }
+
+        Ok(ElementOutcome::Skip)
+    }
+
+    /// Look ahead from an `mc:Fallback` open tag to verify that no `Choice`, second
+    /// `Fallback`, or unresolved `Choice`/`Fallback` sibling follows before the enclosing
+    /// `mc:AlternateContent` closes. Bounded by `self.max_events` total lookahead events
+    /// across the projector's lifetime and `self.max_depth`.
+    fn peek_fallback_is_final(&mut self, is_empty: bool) -> quick_xml::Result<FallbackCheck> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.frames*1";
+            scope: "bounded sibling lookahead from mc:Fallback to closing mc:AlternateContent";
+            loss: "malformed XML or event or depth budget during lookahead";
+            fallback: "return read error, BudgetExceeded, or treat branch order as Ambiguous (Unresolved)";
+            package_loss: "independent";
+        }
+
+        let mut peek = self.reader.clone();
+        let mut rel_depth = usize::from(!is_empty);
+        loop {
+            if self.lookahead_events >= self.max_events {
+                return Ok(FallbackCheck::Budget(BudgetLimit::Events));
+            }
+            self.lookahead_events += 1;
+            match peek.read_event()? {
+                Event::Eof => return Ok(FallbackCheck::Ambiguous),
+                Event::Start(e) => {
+                    if self.frames.len().saturating_add(rel_depth) >= self.max_depth {
+                        return Ok(FallbackCheck::Budget(BudgetLimit::Depth));
+                    }
+                    if rel_depth == 0 && is_alt_branch_candidate(peek.resolver(), e.name()) {
+                        return Ok(FallbackCheck::Ambiguous);
+                    }
+                    rel_depth += 1;
+                }
+                Event::Empty(e) => {
+                    if rel_depth == 0 && is_alt_branch_candidate(peek.resolver(), e.name()) {
+                        return Ok(FallbackCheck::Ambiguous);
+                    }
+                }
+                Event::End(_) => {
+                    if rel_depth == 0 {
+                        return Ok(FallbackCheck::Final);
+                    }
+                    rel_depth -= 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn classify_regular_element(&self, ns_res: ResolveResult<'_>, local: &[u8]) -> ElementOutcome {
+        observation_contract! {
+            rules: "-";
+            collections: "field.ignorable_strip_uris*1,field.namespace_uri*1,field.process_content_rules*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
         }
 
         match ns_res {
@@ -815,6 +934,17 @@ impl<'a> MceProjector<'a> {
         }
         Ok(Ok(()))
     }
+}
+
+/// Whether `name` inside `mc:AlternateContent` is a resolved `mc:Choice`/`mc:Fallback`
+/// or an unresolved-namespace `Choice`/`Fallback` branch candidate.
+fn is_alt_branch_candidate(res: &NamespaceResolver, name: QName<'_>) -> bool {
+    let (ns_res, local_name) = resolve_element(res, name);
+    let local = local_name.as_ref();
+    if local != b"Choice" && local != b"Fallback" {
+        return false;
+    }
+    matches!(ns_res, ResolveResult::Bound(Namespace(uri)) if uri == NS_MC.as_bytes()) || matches!(ns_res, ResolveResult::Unknown(_))
 }
 
 /// Split an XML attribute value on XML 1.0 whitespace (`S` = SP, HTAB, CR, LF).
