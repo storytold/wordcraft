@@ -129,8 +129,10 @@ pub(crate) fn commit_template(s: &mut Session, edits: Vec<TemplateEdit>) -> Resu
     })
 }
 
-/// Re-read the template, change it with `f`, write it back. A missing or damaged template starts
-/// from the built-in formatting (a damaged one is replaced).
+/// Re-read the template, change it with `f`, write it back. A missing template, or one whose
+/// content is damaged, starts from the built-in formatting (a damaged one is replaced). One that
+/// can't be read at all (permissions, a sharing violation, too large) fails and writes nothing,
+/// so a passing fault never costs the saved defaults.
 fn update_template(s: &mut Session, f: impl FnOnce(&mut Document)) -> Result<(), CmdError> {
     let store = s.normal_store.clone().ok_or_else(|| {
         CmdError::Failed("this session has no Normal template (headless or without preferences): use \"scope\": \"document\"".into())
@@ -141,10 +143,7 @@ fn update_template(s: &mut Session, f: impl FnOnce(&mut Document)) -> Result<(),
             nt::empty()
         }),
         Ok(None) => nt::empty(),
-        Err(e) => {
-            log::warn!("Normal template unreadable ({e}); replacing it");
-            nt::empty()
-        }
+        Err(e) => return Err(CmdError::Failed(format!("the Normal template couldn't be read, so it was left as it was: {e}"))),
     };
     f(&mut t);
     nt::drop_unused_lists(&mut t);

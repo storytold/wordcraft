@@ -248,6 +248,31 @@ fn a_damaged_template_gives_built_in_defaults() {
     assert!(s.run("defaults.reset", &json!({})).is_err());
 }
 
+/// A template that can't be read (not one that reads as damaged) is never overwritten by Set As Default.
+#[test]
+fn an_unreadable_template_is_not_overwritten() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Locked(AtomicBool);
+    impl NormalStore for Locked {
+        fn load(&self) -> Result<Option<Vec<u8>>, String> {
+            Err("permission denied".into())
+        }
+        fn save(&self, _: &[u8]) -> Result<(), String> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn reset(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let store = Arc::new(Locked(AtomicBool::new(false)));
+    let mut s = Session::new(Document::new());
+    s.normal_store = Some(store.clone());
+    let err = s.run("format.setDefault", &json!({"props": {"font": "Georgia"}})).unwrap_err().to_string();
+    assert!(err.contains("permission denied"), "{err}");
+    assert!(!store.0.load(Ordering::SeqCst), "nothing was written");
+}
+
 /// Reset deletes the template: new documents are built in again; open ones keep their formatting.
 #[test]
 fn reset_restores_built_in_formatting() {
