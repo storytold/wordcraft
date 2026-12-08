@@ -445,8 +445,10 @@ impl WordApp {
     }
 }
 
-fn format_painter_double_click_key(ctx: &egui::Context) -> egui::Id {
-    egui::Id::unique(("wc_format_painter_double_click", ctx.viewport_id()))
+/// Not keyed by viewport: the ribbon sets the flag while drawing a window, but the command queue
+/// that drains it runs outside that window's pass, where the viewport id differs.
+fn format_painter_double_click_key(_ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique("wc_format_painter_double_click")
 }
 
 fn take_format_painter_double_click(ctx: &egui::Context) -> bool {
