@@ -348,6 +348,63 @@ fn core_properties_doctype_validation_distinguishes_malformed_bare_and_unevaluat
 }
 
 #[test]
+fn core_properties_combined_doctype_and_namespace_budget_emit_both_notes() {
+    let decl = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
+    let doctype = r#"<!DOCTYPE cp:coreProperties SYSTEM "x.dtd">"#;
+    let long_ns = format!("urn:example:{}", "a".repeat(4096));
+    let attrs: String = (1..=25).map(|i| format!(r#" p:a{i:02}="""#)).collect();
+    let subject = format!(r#"<dc:subject{attrs}/>"#);
+    let created = r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#;
+    let modified = r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#;
+
+    let build_doc = |inner: String| {
+        let xml = format!(
+            concat!(
+                r#"{decl}{doctype}"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+                r#"xmlns:p="{long_ns}">{inner}</cp:coreProperties>"#,
+            ),
+            decl = decl,
+            doctype = doctype,
+            long_ns = long_ns,
+            inner = inner,
+        );
+        let mut doc = Doc::minimal();
+        doc.add_with_override("docProps/core.bin", "application/octet-stream", xml);
+        let root_rels = String::from_utf8(package_rels_xml()).unwrap().replace(
+            "</Relationships>",
+            &format!(r#"<Relationship Id="rCore" Type="{REL_CORE_PROPS}" Target="docProps/core.bin"/></Relationships>"#),
+        );
+        doc.set("_rels/.rels", root_rels);
+        doc
+    };
+
+    for (label, inner, expected_budget_suffix) in [
+        ("subject before both timestamps", format!("{subject}{created}{modified}"), "COREPROP-TIMESTAMP was not checked"),
+        ("subject after completed timestamp", format!("{created}{subject}{modified}"), "later core-property timestamps were not checked"),
+    ] {
+        both_orders(build_doc(inner), |r| {
+            assert_eq!(r.verdict, Verdict::Incomplete, "{label}: {r:?}");
+            assert!(!r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{label}: {r:?}");
+            assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}: {r:?}");
+            assert!(
+                r.coverage_notes.iter().any(|n| n.contains("unevaluated DOCTYPE subset") && n.contains("COREPROP-TIMESTAMP")),
+                "{label}: {:?}",
+                r.coverage_notes
+            );
+            assert!(
+                r.coverage_notes.iter().any(|n| n.contains("namespace budget") && n.contains(expected_budget_suffix)),
+                "{label}: {:?}",
+                r.coverage_notes
+            );
+            assert!(!r.coverage_notes.iter().any(|n| n.contains("does not parse")), "{label}: {:?}", r.coverage_notes);
+        });
+    }
+}
+
+#[test]
 fn discarded_core_properties_relationship_reports_unknown_coverage() {
     let valid_core = concat!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,

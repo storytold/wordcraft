@@ -3854,20 +3854,14 @@ fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize,
     } else {
         None
     };
-    if let Some(kind) = budget
-        && timestamps.is_empty()
-    {
-        acc.note(format!("{part} exceeded the XML {kind} budget; COREPROP-TIMESTAMP was not checked"));
-        acc.set_incomplete();
-        return false;
-    }
     let any_incomplete = grade_coreprops_timestamps(&part, &timestamps, acc);
     if loss.doctype_unevaluated {
         acc.note(format!("{part} contains an unevaluated DOCTYPE subset; COREPROP-TIMESTAMP coverage is incomplete"));
         acc.set_incomplete();
     }
     if let Some(kind) = budget {
-        acc.note(format!("{part} exceeded the XML {kind} budget; later core-property timestamps were not checked"));
+        let suffix = if timestamps.is_empty() { "COREPROP-TIMESTAMP was not checked" } else { "later core-property timestamps were not checked" };
+        acc.note(format!("{part} exceeded the XML {kind} budget; {suffix}"));
         acc.set_incomplete();
     }
     if loss.capped {
