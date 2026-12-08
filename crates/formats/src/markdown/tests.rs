@@ -627,7 +627,8 @@ fn a_quote_of_several_paragraphs_stays_one_quote() {
     let md = export(&import(src));
     assert_eq!(md.trim_end(), "> Hi,\n>\n> First paragraph.\n>\n> Second paragraph.\n\nOutside.");
     assert_eq!(export(&import(&md)).trim_end(), md.trim_end(), "and stays so when read back");
-    // One quote, not three.
+    // Each quoted paragraph reads back as a Quote paragraph of its own; that they share one quote
+    // is checked by the blank lines below.
     let quotes = import(&md).body.iter().filter(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Quote"))).count();
     assert_eq!(quotes, 3, "three quoted paragraphs");
     assert_eq!(md.matches("\n\n").count(), 1, "one blank line only, before the text outside the quote");
@@ -654,6 +655,46 @@ fn a_list_inside_a_quote_stays_quoted() {
     let md = export(&import("> - a\n\n2. b\n"));
     assert_eq!(md.trim_end(), "> - a\n\n2. b");
     assert_eq!(export(&import(&md)).trim_end(), "> - a\n\n2. b", "and stays so when read back");
+}
+
+/// A paragraph that starts with a tab or two or three spaces after a list item stays a paragraph
+/// of its own, in a block quote and outside one: kept indented as far as the item's content, it
+/// was read back as a continuation paragraph of the item.
+#[test]
+fn an_indented_paragraph_after_a_list_item_stays_separate() {
+    for (quoted, ordered, level) in [(true, false, 0), (true, true, 0), (true, false, 1), (false, false, 0), (false, true, 0), (false, false, 1)] {
+        for lead in ["\t", "  ", "   "] {
+            let kind = if quoted { Kind::Quote } else { Kind::Normal };
+            let mut blocks = Vec::new();
+            for lv in 0..=level {
+                let mut item = Para::new(kind);
+                item.list = Some(ListInfo { ordered, level: lv, start: 1, ..Default::default() });
+                item.push_text("one", &Fmt::default());
+                blocks.push(FBlock::Para(item));
+            }
+            let mut after = Para::new(kind);
+            after.push_text(&format!("{lead}after"), &Fmt::default());
+            blocks.push(FBlock::Para(after));
+            let mut out = Vec::new();
+            write_blocks(&blocks, &mut out);
+            let md = out.join("\n");
+            let back = parse(&md);
+            let got: Vec<(Kind, bool, String)> =
+                back.blocks.iter().filter_map(|b| if let FBlock::Para(p) = b { Some((p.kind, p.list.is_some(), p.text())) } else { None }).collect();
+            let mut want: Vec<(Kind, bool, String)> = (0..=level).map(|_| (kind, true, "one".to_string())).collect();
+            want.push((kind, false, "after".to_string()));
+            assert_eq!(got, want, "{quoted:?} {ordered:?} {level} {lead:?} -> {md:?}");
+        }
+    }
+    // The quoted case stays one quote.
+    let mut item = Para::new(Kind::Quote);
+    item.list = Some(ListInfo { ordered: false, level: 0, start: 1, ..Default::default() });
+    item.push_text("one", &Fmt::default());
+    let mut after = Para::new(Kind::Quote);
+    after.push_text("   after", &Fmt::default());
+    let mut out = Vec::new();
+    write_blocks(&[FBlock::Para(item), FBlock::Para(after)], &mut out);
+    assert_eq!(out.join("\n").trim_end(), "> - one\n>\n> after");
 }
 
 #[test]

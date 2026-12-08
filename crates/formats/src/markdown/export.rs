@@ -335,12 +335,16 @@ pub(super) fn write_blocks(blocks: &[FBlock], out: &mut Vec<String>) {
     let mut counters = [0u32; 9];
     let mut prev_list = false;
     let mut prev_top_ordered = false;
+    // Whether the last block written is a list item: an indented paragraph after it would be read
+    // back as a continuation of the item.
+    let mut after_item = false;
     while let Some(b) = blocks.get(i) {
         match b {
             FBlock::Table(t) => {
                 table_md(t, out);
                 out.push(String::new());
                 prev_list = false;
+                after_item = false;
             }
             FBlock::Para(p) if p.kind == Kind::Code && p.list.is_none() => {
                 let mut lines = Vec::new();
@@ -360,6 +364,7 @@ pub(super) fn write_blocks(blocks: &[FBlock], out: &mut Vec<String>) {
                 out.push(fence);
                 out.push(String::new());
                 prev_list = false;
+                after_item = false;
                 continue;
             }
             FBlock::Para(p) => {
@@ -399,6 +404,7 @@ pub(super) fn write_blocks(blocks: &[FBlock], out: &mut Vec<String>) {
                         let line = if p.kind == Kind::Quote { format!("> {}", line.replace('\n', "\n> ")) } else { line };
                         out.push(line);
                         prev_list = true;
+                        after_item = true;
                         // A list going into or out of a block quote is a new block: without the
                         // blank line, an unquoted item would be read back into the quote.
                         let quoted = |k: Kind| k == Kind::Quote;
@@ -414,7 +420,7 @@ pub(super) fn write_blocks(blocks: &[FBlock], out: &mut Vec<String>) {
                             Kind::Title => format!("# {}", body.replace("\\\n", " ")),
                             Kind::Rule => "---".to_string(),
                             Kind::Quote => {
-                                let b = escape_lines(body);
+                                let b = unindent_after_item(escape_lines(body), after_item);
                                 format!("> {}", b.replace("\\\n", "\\\n> "))
                             }
                             _ => {
@@ -422,10 +428,11 @@ pub(super) fn write_blocks(blocks: &[FBlock], out: &mut Vec<String>) {
                                     i += 1;
                                     continue;
                                 }
-                                escape_lines(body)
+                                unindent_after_item(escape_lines(body), after_item)
                             }
                         };
                         out.push(line);
+                        after_item = false;
                         out.push(quote_gap(p, blocks.get(i + 1)));
                     }
                 }
@@ -433,6 +440,18 @@ pub(super) fn write_blocks(blocks: &[FBlock], out: &mut Vec<String>) {
         }
         i += 1;
     }
+}
+
+/// A paragraph right after a list item loses its leading indent: indented as far as the item's
+/// content (two columns after `- `, three after `1. `), Markdown reads it as a continuation
+/// paragraph of the item, inside a block quote too. The indent doesn't read back anyway (a
+/// paragraph's leading spaces are dropped), so nothing is lost.
+fn unindent_after_item(body: String, after_item: bool) -> String {
+    if !after_item {
+        return body;
+    }
+    let t = body.trim_start_matches([' ', '\t']);
+    if t.len() == body.len() { body } else { t.to_string() }
 }
 
 /// The line between a block and the next: blank, except inside a block quote, where quoted
