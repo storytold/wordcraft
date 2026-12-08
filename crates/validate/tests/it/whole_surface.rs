@@ -242,6 +242,47 @@ fn non_package_core_properties_relationship_does_not_classify_target_as_xml() {
     });
 }
 
+#[test]
+fn case_colliding_core_properties_or_package_rels_selection_is_zip_order_independent() {
+    let canonical = concat!(
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+        r#"</cp:coreProperties>"#,
+    );
+    let bad = canonical.replace("2026-12-02T15:04:05Z", "2026-12-02T25:04:05Z");
+
+    // Case-colliding target entries: docProps/core.xml vs docProps/CORE.XML.
+    let mut target_collision = core_properties_doc(canonical, false, false);
+    target_collision.set("docProps/CORE.XML", bad.clone());
+    let forward = validate_bytes(&target_collision.build());
+    target_collision.entries.reverse();
+    let reversed = validate_bytes(&target_collision.build());
+    assert_eq!(serde_json::to_vec(&forward).unwrap(), serde_json::to_vec(&reversed).unwrap());
+    for r in [&forward, &reversed] {
+        assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{r:?}");
+        assert!(!r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("ambiguous")), "{r:?}");
+    }
+
+    // Case-colliding package rels: _rels/.rels (links core.xml) vs _RELS/.RELS (no core-properties rel).
+    let mut rels_collision = core_properties_doc(&bad, false, false);
+    rels_collision.set("_RELS/.RELS", package_rels_xml());
+    let forward = validate_bytes(&rels_collision.build());
+    rels_collision.entries.reverse();
+    let reversed = validate_bytes(&rels_collision.build());
+    assert_eq!(serde_json::to_vec(&forward).unwrap(), serde_json::to_vec(&reversed).unwrap());
+    for r in [&forward, &reversed] {
+        assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{r:?}");
+        assert!(!r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("ambiguous")), "{r:?}");
+    }
+}
+
 /// Main establishes membership of comments before fanout exhausts the shared graph budget.
 fn graph_fanout(fanout: usize, genuine: bool) -> Doc {
     let mut d = Doc::minimal();

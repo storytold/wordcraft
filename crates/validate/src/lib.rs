@@ -3897,22 +3897,28 @@ fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], ac
 
 /// Select the package's core-properties part strictly through the package-level
 /// `core-properties` relationship in `_rels/.rels` (never by content type).
+/// Case-colliding `_rels/.rels` or target entries resolve to [`Resolution::Ambiguous`]
+/// rather than picking a winner by ZIP order.
 fn find_core_properties(pkg: &Package) -> Resolution<&package::Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.collapsed_names*2,field.rels*2,lookup.entry_by_name*1";
+        collections: "field.collapsed_names*2,field.entries*1,field.rels*2";
         scope: "package-level core-properties relationship selection from _rels/.rels only";
-        loss: "duplicate or unreadable _rels/.rels; incomplete package relationships; competing targets; duplicated or unexamined archive entries";
-        fallback: "Ambiguous on competing targets; Unknown on duplicate, unavailable, or incomplete _rels/.rels or target entry; Absent when no internal core-properties relationship or target is absent after complete discovery";
+        loss: "duplicate, case-colliding, or unreadable _rels/.rels; incomplete package relationships; competing or case-colliding targets; duplicated or unexamined archive entries";
+        fallback: "Ambiguous on competing targets or case-colliding _rels/.rels or target entries; Unknown on duplicate, unavailable, or incomplete _rels/.rels or target entry; Absent when no internal core-properties relationship or target is absent after complete discovery";
         package_loss: "independent";
     }
 
     if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels")) {
         return Resolution::Unknown("_rels/.rels is duplicated");
     }
-    let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) else {
+    let mut rels_matches = pkg.rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
+    let Some(rp) = rels_matches.next() else {
         return Resolution::discovered(None, !discovery_unavailable(pkg, Some("")));
     };
+    if rels_matches.next().is_some() {
+        return Resolution::Ambiguous("case-colliding _rels/.rels entries compete");
+    }
     let mut target: Option<&str> = None;
     for r in &rp.rels {
         if r.external || !package::is_core_properties_relationship(&r.kind) {
@@ -3935,12 +3941,14 @@ fn find_core_properties(pkg: &Package) -> Resolution<&package::Entry> {
     if pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(clean)) {
         return Resolution::Unknown("core-properties part is duplicated in the archive");
     }
-    match package::entry_by_name(pkg, name) {
-        Resolution::One(entry) => Resolution::One(entry),
-        Resolution::Absent => Resolution::discovered(None, !discovery_unavailable(pkg, Some(""))),
-        Resolution::Unknown(reason) => Resolution::Unknown(reason),
-        Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
+    let mut entry_matches = pkg.entries.iter().filter(|e| !e.is_dir && e.name.eq_ignore_ascii_case(clean));
+    let Some(entry) = entry_matches.next() else {
+        return Resolution::discovered(None, !discovery_unavailable(pkg, Some("")));
+    };
+    if entry_matches.next().is_some() {
+        return Resolution::Ambiguous("case-colliding core-properties entries compete");
     }
+    Resolution::One(entry)
 }
 
 /// The part whose effective content type is `ct`, if any. Supporting parts are found by type, not
