@@ -184,11 +184,16 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
         ui.multiply_opacity(opacity);
         members(app, ui, true);
     });
-    // Next frame measures from where this frame's bar actually showed.
-    if let Some((s, _, b, _)) = &mut app.canvas.mini_closest
+    // Next frame measures from where this frame's bar actually showed. Measured until now from a
+    // stand-in (the anchor, on the first frame), the closest distance starts again from that bar.
+    if let Some((s, _, b, c)) = &mut app.canvas.mini_closest
         && *s == app.session.sel
+        && *b != shown.output.rect
     {
         *b = shown.output.rect;
+        if let Some(p) = pointer {
+            *c = b.distance_to_pos(p);
+        }
     }
     if shown.output.closed {
         app.canvas.mini_dismissed = Some(app.session.sel.clone());

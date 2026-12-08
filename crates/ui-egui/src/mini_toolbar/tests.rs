@@ -821,8 +821,8 @@ fn a_clicked_member_holds_its_preview_until_the_pointer_leaves() {
 
 /// Off every button but near enough that the bar stays (moving far away puts it away).
 fn just_above_the_bar(h: &H) -> egui::Pos2 {
-    let anchor = h.state().canvas.mini_anchor.expect("the bar is anchored");
-    pos2(anchor.center().x, anchor.top() - 8.0)
+    let bar = bar_group(h).expect("the bar is up");
+    pos2(bar.center().x, bar.top() - 8.0)
 }
 
 /// The selection bar's group node, while it is up.
@@ -848,6 +848,22 @@ fn the_bar_fades_as_the_pointer_moves_away_and_goes_for_this_selection() {
     h.state_mut().run("select.text", json!({"text": "brown"})).unwrap();
     steps(&mut h);
     assert!(bar_group(&h).is_some(), "a new selection shows the bar");
+}
+
+/// The first frame measures from the anchor, which stands in until the bar is shown; then the
+/// closest distance is the bar's, so a pointer that stays put below the selection doesn't fade it.
+#[test]
+fn a_pointer_that_stays_put_is_measured_from_the_bar_not_its_anchor() {
+    let mut h = bar_over("quick");
+    let anchor = h.state().canvas.mini_anchor.expect("the bar is anchored");
+    let p = pos2(anchor.center().x, anchor.bottom() + 40.0);
+    // As when the pointer comes back from outside the window: measured afresh.
+    h.state_mut().canvas.mini_closest = None;
+    hover_at(&mut h, p);
+    steps(&mut h);
+    let Some((_, _, bar, closest)) = h.state().canvas.mini_closest.clone() else { panic!("the bar is measuring") };
+    assert!(closest >= bar.distance_to_pos(p), "the pointer has not moved away from where it came closest to the bar");
+    assert!(bar_group(&h).is_some(), "the bar stays");
 }
 
 /// The bar's centre, and the selection's first visible line (the anchor) it hangs from.
