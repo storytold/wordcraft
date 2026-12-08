@@ -3825,7 +3825,7 @@ fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize,
         rules: "COREPROP-TIMESTAMP";
         collections: "parser.parse_coreprops_timestamps*1";
         scope: "source-local bounded extraction from the relationship-selected core-properties part; raw text without trimming";
-        loss: "source unavailable or malformed; XML event/depth budget; element count cap; per-value capture cap";
+        loss: "source unavailable or malformed; XML event/depth/namespace budget; element count cap; per-value capture cap";
         fallback: "retain findings produced from complete prefix values; abstain on unmeasured shapes; return false so checks_run never claims an incomplete, malformed, or skipped scan";
         package_loss: "independent";
     }
@@ -3842,27 +3842,35 @@ fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize,
         return false;
     }
     let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
-    let Some((timestamps, capped)) = scan::parse_coreprops_timestamps(text, cap, &mut guard) else {
+    let Some((timestamps, loss)) = scan::parse_coreprops_timestamps(text, cap, &mut guard) else {
         acc.note(format!("{part} is present but does not parse; COREPROP-TIMESTAMP was not checked"));
         acc.set_incomplete();
         return false;
     };
-    let budget_exhausted = guard.exhausted();
-    if budget_exhausted && timestamps.is_empty() {
-        acc.note(format!("{part} exceeded the XML {} budget; COREPROP-TIMESTAMP was not checked", guard.budget()));
+    let budget = if guard.exhausted() {
+        Some(guard.budget())
+    } else if loss.ns_budget_exhausted {
+        Some("namespace")
+    } else {
+        None
+    };
+    if let Some(kind) = budget
+        && timestamps.is_empty()
+    {
+        acc.note(format!("{part} exceeded the XML {kind} budget; COREPROP-TIMESTAMP was not checked"));
         acc.set_incomplete();
         return false;
     }
     let any_incomplete = grade_coreprops_timestamps(&part, &timestamps, acc);
-    if budget_exhausted {
-        acc.note(format!("{part} exceeded the XML {} budget; later core-property timestamps were not checked", guard.budget()));
+    if let Some(kind) = budget {
+        acc.note(format!("{part} exceeded the XML {kind} budget; later core-property timestamps were not checked"));
         acc.set_incomplete();
     }
-    if capped {
+    if loss.capped {
         acc.note(format!("{part} exceeded the {cap}-entry budget; later core-property timestamps were not recorded"));
         acc.set_incomplete();
     }
-    xml.part_syntax_complete(&part) && !budget_exhausted && !capped && !any_incomplete
+    xml.part_syntax_complete(&part) && budget.is_none() && !loss.capped && !any_incomplete
 }
 
 enum CoreTimestampStructural {

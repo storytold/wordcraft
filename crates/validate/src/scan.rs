@@ -5144,6 +5144,13 @@ impl CorePropsWalk {
     }
 }
 
+/// Non-fatal coverage loss recorded during [`parse_coreprops_timestamps`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CorePropsLoss {
+    pub(crate) capped: bool,
+    pub(crate) ns_budget_exhausted: bool,
+}
+
 /// Well-formedness and walk state for [`parse_coreprops_timestamps`].
 struct CorePropsParseState {
     walk: CorePropsWalk,
@@ -5151,20 +5158,29 @@ struct CorePropsParseState {
     at_start: bool,
     doctype_seen: bool,
     namespace_work: usize,
+    ns_budget_exhausted: bool,
 }
 
 impl CorePropsParseState {
     /// Process one non-EOF XML event. Returns `None` on malformation, `Some((keep_going, finished))` otherwise.
     fn step(&mut self, event: Event<'_>, res: &NamespaceResolver, guard: &mut ParseGuard) -> Option<(bool, Option<CoreTimestamp>)> {
         let result = match event {
-            Event::Start(e) => {
-                coreprops_tag_well_formed(&e, res, &mut self.namespace_work).then_some(())?;
-                (self.walk.on_start(&e, res, guard, &mut self.alt)?, None)
-            }
-            Event::Empty(e) => {
-                coreprops_tag_well_formed(&e, res, &mut self.namespace_work).then_some(())?;
-                self.walk.on_empty(&e, res, guard, &mut self.alt)?
-            }
+            Event::Start(e) => match coreprops_tag_well_formed(&e, res, &mut self.namespace_work) {
+                crate::package::OpcAttributesStatus::Valid => (self.walk.on_start(&e, res, guard, &mut self.alt)?, None),
+                crate::package::OpcAttributesStatus::Malformed => return None,
+                crate::package::OpcAttributesStatus::BudgetExhausted => {
+                    self.ns_budget_exhausted = true;
+                    (false, None)
+                }
+            },
+            Event::Empty(e) => match coreprops_tag_well_formed(&e, res, &mut self.namespace_work) {
+                crate::package::OpcAttributesStatus::Valid => self.walk.on_empty(&e, res, guard, &mut self.alt)?,
+                crate::package::OpcAttributesStatus::Malformed => return None,
+                crate::package::OpcAttributesStatus::BudgetExhausted => {
+                    self.ns_budget_exhausted = true;
+                    (false, None)
+                }
+            },
             Event::End(e) => (true, self.walk.on_end(e.name().local_name().as_ref(), guard, &mut self.alt)),
             Event::Text(e) => {
                 check_coreprops_text(&e, self.walk.depth)?;
@@ -5198,10 +5214,11 @@ impl CorePropsParseState {
     }
 }
 
-fn coreprops_tag_well_formed(e: &BytesStart<'_>, res: &NamespaceResolver, namespace_work: &mut usize) -> bool {
-    !matches!(crate::xml::resolve_element(res, e.name()).0, ResolveResult::Unknown(_))
-        && crate::package::valid_element_name(e.name().as_ref())
-        && crate::package::opc_attributes_valid(res, e, namespace_work)
+fn coreprops_tag_well_formed(e: &BytesStart<'_>, res: &NamespaceResolver, namespace_work: &mut usize) -> crate::package::OpcAttributesStatus {
+    if matches!(crate::xml::resolve_element(res, e.name()).0, ResolveResult::Unknown(_)) || !crate::package::valid_element_name(e.name().as_ref()) {
+        return crate::package::OpcAttributesStatus::Malformed;
+    }
+    crate::package::opc_attributes_valid(res, e, namespace_work)
 }
 
 fn check_coreprops_text(e: &quick_xml::events::BytesText<'_>, depth: usize) -> Option<()> {
@@ -5216,12 +5233,12 @@ fn coreprops_pi_well_formed(e: &quick_xml::events::BytesPI<'_>) -> bool {
 /// Extract `dcterms:created` and `dcterms:modified` elements typed `dcterms:W3CDTF` under
 /// `cp:coreProperties` (capped). Raw text is preserved verbatim without trimming.
 /// Returns `None` if the XML does not parse or is not XML 1.0 well-formed.
-pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut ParseGuard) -> Option<(Vec<CoreTimestamp>, bool)> {
+pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut ParseGuard) -> Option<(Vec<CoreTimestamp>, CorePropsLoss)> {
     observation_contract! {
         rules: "COREPROP-TIMESTAMP";
         collections: "parser.parse_coreprops_timestamps*1,type.Vec*4";
         scope: "source-local bounded extraction of raw dcterms:W3CDTF element text; no trimming";
-        loss: "source unavailable or malformed; XML event/depth budget; element count cap; per-value capture cap";
+        loss: "source unavailable or malformed; XML event/depth/namespace budget; element count cap; per-value capture cap";
         fallback: "retain completed prefix elements on budget loss; abstain on truncated captures per Incomplete contract";
         package_loss: "independent";
     }
@@ -5239,6 +5256,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         at_start: true,
         doctype_seen: false,
         namespace_work: text.len().saturating_mul(16),
+        ns_budget_exhausted: false,
     };
 
     loop {
@@ -5249,7 +5267,8 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
             return None;
         };
         if matches!(event, Event::Eof) {
-            return (state.walk.depth == 0 && state.walk.roots == 1).then_some((out, capped));
+            let loss = CorePropsLoss { capped, ns_budget_exhausted: state.ns_budget_exhausted };
+            return (state.walk.depth == 0 && state.walk.roots == 1).then_some((out, loss));
         }
         let (keep_going, finished) = state.step(event, reader.resolver(), guard)?;
         if let Some(ts) = finished {
@@ -5264,7 +5283,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         }
         buf.clear();
     }
-    Some((out, capped))
+    Some((out, CorePropsLoss { capped, ns_budget_exhausted: state.ns_budget_exhausted }))
 }
 
 /// Append raw UTF-8 text or CDATA bytes to an active core-property timestamp element.

@@ -4,7 +4,7 @@
 use crate::common::{
     CT_COMMENTS, CT_CORE_PROPS, CT_CUSTOM_PROPS, CT_GLOSSARY, CT_HEADER, Doc, NS, REL_CORE_PROPS, document_xml, package_rels_xml, rels_xml,
 };
-use wordcraft_validate::{Report, Verdict, validate_bytes};
+use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
 
 fn rel(kind: &str, target: &str) -> String {
     format!(r#"<Relationship Id="{target}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
@@ -240,6 +240,55 @@ fn malformed_core_properties_or_package_rels_do_not_claim_timestamp_check_ran() 
             assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("unknown")), "{r:?}");
         });
     }
+}
+
+#[test]
+fn core_properties_namespace_budget_retains_prefix_findings_and_reports_coverage_loss() {
+    let long_ns = format!("urn:example:{}", "a".repeat(4096));
+    let attrs: String = (1..=25).map(|i| format!(r#" p:a{i:02}="""#)).collect();
+    let build = |timestamps: &str| {
+        format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+                r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+                r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+                r#"xmlns:p="{long_ns}">{timestamps}<dc:subject{attrs}/></cp:coreProperties>"#,
+            ),
+            long_ns = long_ns,
+            timestamps = timestamps,
+            attrs = attrs,
+        )
+    };
+
+    // Prefix refusal before namespace-budget exhaustion is retained as Observed Error (Verdict::Fail).
+    let refuse_core = build(r#"<dcterms:modified xsi:type="dcterms:W3CDTF">garbage</dcterms:modified>"#);
+    both_orders(core_properties_doc(&refuse_core, false, false), |r| {
+        assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+        assert!(
+            r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"
+                && f.part.as_deref() == Some("docProps/core.xml")
+                && f.severity == Severity::Error
+                && f.evidence == Evidence::Observed),
+            "{r:?}"
+        );
+        assert!(r.coverage_notes.iter().any(|n| n.contains("namespace budget")), "{r:?}");
+        assert!(!r.coverage_notes.iter().any(|n| n.contains("does not parse")), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+    });
+
+    // Canonical timestamps before namespace-budget exhaustion produce Verdict::Incomplete with budget note.
+    let canonical_core = build(concat!(
+        r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+    ));
+    both_orders(core_properties_doc(&canonical_core, false, false), |r| {
+        assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+        assert!(r.findings.is_empty(), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("namespace budget")), "{r:?}");
+        assert!(!r.coverage_notes.iter().any(|n| n.contains("does not parse")), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+    });
 }
 
 #[test]

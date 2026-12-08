@@ -1910,7 +1910,7 @@ fn parse_opc_children(
                 if inventory_complete {
                     inventory_complete = !matches!(&ns, ResolveResult::Unknown(_))
                         && valid_element_name(e.name().as_ref())
-                        && opc_attributes_valid(res, &e, &mut namespace_work);
+                        && opc_attributes_valid(res, &e, &mut namespace_work) == OpcAttributesStatus::Valid;
                 }
                 if depth == 0 {
                     roots += 1;
@@ -2014,8 +2014,16 @@ fn xml_space(byte: &u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
+/// Result of checking one OPC element's attributes and namespace resolution work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpcAttributesStatus {
+    Valid,
+    Malformed,
+    BudgetExhausted,
+}
+
 /// Ensure raw, unqualified and expanded names are unique and all values are observable.
-pub(crate) fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mut usize) -> bool {
+pub(crate) fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mut usize) -> OpcAttributesStatus {
     observation_contract! {
         rules: "-";
         collections: "type.HashSet*1";
@@ -2028,38 +2036,38 @@ pub(crate) fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart
     let mut names = HashSet::new();
     let mut raw = element.attributes_raw();
     for attr in element.attributes().with_checks(false) {
-        let Ok(attr) = attr else { return false };
-        let Some(tail) = opc_attribute_tail(raw, &attr) else { return false };
+        let Ok(attr) = attr else { return OpcAttributesStatus::Malformed };
+        let Some(tail) = opc_attribute_tail(raw, &attr) else { return OpcAttributesStatus::Malformed };
         raw = tail;
         let key = attr.key.into_inner();
         if !valid_qname(key) || attr.value.split(|&byte| byte == b'<').nth(1).is_some() {
-            return false;
+            return OpcAttributesStatus::Malformed;
         }
-        let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { return false };
+        let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { return OpcAttributesStatus::Malformed };
         if !value.chars().all(craft_xml::is_xml_char) {
-            return false;
+            return OpcAttributesStatus::Malformed;
         }
         if let Some(prefix) = attr.key.as_namespace_binding() {
             if illegal_binding(&prefix, value.as_ref()) || !names.insert((None, key)) {
-                return false;
+                return OpcAttributesStatus::Malformed;
             }
             continue;
         }
         let (ns, local) = res.resolve_attribute(attr.key);
         let uri = match ns {
             ResolveResult::Unbound => None,
-            ResolveResult::Unknown(_) => return false,
+            ResolveResult::Unknown(_) => return OpcAttributesStatus::Malformed,
             ResolveResult::Bound(uri) => {
-                let Some(left) = work.checked_sub(uri.as_ref().len()) else { return false };
+                let Some(left) = work.checked_sub(uri.as_ref().len()) else { return OpcAttributesStatus::BudgetExhausted };
                 *work = left;
                 Some(uri.into_inner())
             }
         };
         if !names.insert((uri, local.into_inner())) {
-            return false;
+            return OpcAttributesStatus::Malformed;
         }
     }
-    raw.iter().all(xml_space)
+    if raw.iter().all(xml_space) { OpcAttributesStatus::Valid } else { OpcAttributesStatus::Malformed }
 }
 
 pub(crate) fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
