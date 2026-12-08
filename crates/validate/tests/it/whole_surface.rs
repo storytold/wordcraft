@@ -243,6 +243,31 @@ fn malformed_core_properties_or_package_rels_do_not_claim_timestamp_check_ran() 
 }
 
 #[test]
+fn discarded_core_properties_relationship_reports_unknown_coverage() {
+    let valid_core = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+        r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:created>"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+        r#"</cp:coreProperties>"#,
+    );
+    let mut doc = Doc::minimal();
+    doc.add_with_override("docProps/core.xml", CT_CORE_PROPS, valid_core);
+    // Missing `Id` causes parse_rel to drop the declaration and set inventory_complete = false.
+    let root_rels = String::from_utf8(package_rels_xml())
+        .unwrap()
+        .replace("</Relationships>", &format!(r#"<Relationship Type="{REL_CORE_PROPS}" Target="docProps/core.xml"/></Relationships>"#));
+    doc.set("_rels/.rels", root_rels);
+    both_orders(doc, |r| {
+        assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+        assert!(r.findings.is_empty(), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("unknown")), "{r:?}");
+    });
+}
+
+#[test]
 fn non_package_core_properties_relationship_does_not_classify_target_as_xml() {
     let mut d = Doc::minimal();
     d.add_with_override("word/opaque.bin", "application/octet-stream", b"not xml at all <<<".to_vec());

@@ -3989,11 +3989,7 @@ fn find_core_properties<'a>(pkg: &'a Package, xml: &XmlScan) -> Resolution<&'a p
             target = Some(t);
         }
     }
-    if discovery_unavailable(pkg, Some(""))
-        || xml.part_malformed(&rp.name)
-        || !xml.part_syntax_complete(&rp.name)
-        || (target.is_some() && !rp.inventory_complete)
-    {
+    if discovery_unavailable(pkg, Some("")) || xml.part_malformed(&rp.name) || !xml.part_syntax_complete(&rp.name) || !rp.inventory_complete {
         return Resolution::Unknown("package relationships were malformed or not fully examined");
     }
     let Some(name) = target else {
