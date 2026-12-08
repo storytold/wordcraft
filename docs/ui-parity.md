@@ -125,6 +125,8 @@ Right-click and Shift+F10 keep the compact suggestions menu. The pane is shared 
 
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
+Options > Advanced > Display offers a default document zoom (#2080): 10–500%, One Page, Page Width or Text Width. New and opened documents use the preference; saved document zoom wins unless the explicit override is enabled. Use document zoom restores the existing behavior. Editing the preference does not change the current view or dirty a document. Closing the last document applies the preference to its blank replacement; independent open views retain their own zoom. Translations are proposed separately in craft-i18n#38. Keyboard shortcuts are outside this PR (#1237).
+
 ## Revision history
 
 | Date | Change | Summary |
@@ -137,6 +139,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-19 | minor | Page drawing can take the system's text settings; nothing reads them from the system yet (see the row "Page text and the system's text settings") |
 | 2026-11-19 | minor | Page text on macOS and Windows: baselines on whole device pixels; macOS stem darkening widens outlines sideways only, in one fill, instead of stroking them all round. New row "Page text on screen (macOS, Windows)" |
 | 2026-11-25 | trivial | Review › Comments › Delete is a split button: Delete, Delete All Comments in Document and Delete All Resolved Comments. The last deletes each resolved comment with its replies and keeps the open ones, in one undo step (#7818) |
+| 2026-11-02 | trivial | Default document zoom (#2080): preferences, saved-zoom precedence and independent views; readiness unchanged. |
 | 2026-11-17 | trivial | Format Shape pane adds Line section (No line, Solid line with color, width, dash type, and cap type) and Layout & Properties section (size, rotation, and text box direction and vertical alignment), routes active canvas text-box edits to the member while leaving grouped text boxes disabled, rejects unknown outline `dash`/`cap` values, and applies Line and Layout edits across multi-shape selections (#5896) |
 | 2026-11-17 | trivial | Format Page Numbers acts on the section of the page whose footer or header is being edited, including a linked one inherited from an earlier section, and Start at stays editable while Continue from previous section is chosen, taking a decimal, Roman or letter numeral (#5855) |
 | 2026-11-15 | trivial | Paste: a copied table pasted with the caret in a table cell inserts its rows above (caret in the first column, same width) or overwrites the cells from the caret's, adding rows and columns, as Word's Paste does; `edit.pasteNestedTable` (Paste as Nested Table) nests it (#6739). Pasted cells take the destination's cell formatting (Word keeps the source's: not done). Left as before: copies with merged cells, pictures or ragged rows, merged destinations, a one-column destination, Track Changes, PasteAppendTable. Paste into selected cells overwrites from the top-left for plain grids, even when the copied table is wider than the selection (#6742). |
