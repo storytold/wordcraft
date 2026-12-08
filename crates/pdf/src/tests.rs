@@ -4261,6 +4261,141 @@ fn header_and_footer_link_annotations_are_tagged_on_every_page() {
     assert_eq!(top_roles, vec!["Div", "P", "Div", "Div", "P", "Div"], "header link before body, footer link after body");
 }
 
+/// A two-row table whose tall first row pushes the second onto page 2, in a document whose header
+/// and footer hold links when `links` is set.
+fn two_page_table(rows: [Vec<wordcraft_doc::Cell>; 2], links: bool) -> Document {
+    use wordcraft_doc::Row;
+    use wordcraft_doc::props::{HeightRule, RowProps};
+
+    let mut d = Document::new();
+    if links {
+        let header_props = CharProps { link: Some("https://header.example.com".into()), ..Default::default() };
+        let footer_props = CharProps { link: Some("https://footer.example.com".into()), ..Default::default() };
+        let header_id = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Header site", header_props))]);
+        let footer_id = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(Paragraph::with_text("Footer site", footer_props))]);
+        d.last_section.headers.default = Some(header_id);
+        d.last_section.footers.default = Some(footer_id);
+    }
+    let [first, second] = rows;
+    let grid = vec![200.0; first.len()];
+    let tall =
+        Row { props: RowProps { height: Some(640.0), height_rule: HeightRule::Exact, ..Default::default() }, cells: first, ..Default::default() };
+    let next = Row { cells: second, ..Default::default() };
+    d.body = vec![Arc::new(Block::Table(Table { grid, rows: vec![tall, next], ..Default::default() }))];
+    d
+}
+
+/// A table that continues onto the next page: the rows there are read after page 1's footer link
+/// and page 2's header link, as a continued paragraph is (#8928).
+#[test]
+fn table_rows_on_the_next_page_are_read_after_the_footer_and_header_links() {
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::Cell;
+
+    let d = two_page_table([vec![Cell::with_text("Page one")], vec![Cell::with_text("Page two")]], true);
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2, "the second row goes to page 2");
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+    fn kids<'a>(d: &Dict<'a>) -> Vec<Dict<'a>> {
+        match d.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        }
+    }
+    let mut tops: Vec<Dict> = kids(&struct_tree);
+    while let [only] = tops.as_slice()
+        && only.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document")
+    {
+        tops = kids(only);
+    }
+    let top_roles: Vec<String> = tops.iter().map(|d| d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()).collect();
+    // Page 1 header link, page 1 rows, page 1 footer link, page 2 header link, page 2 rows,
+    // page 2 footer link.
+    assert_eq!(top_roles, vec!["Div", "Table", "Div", "Div", "Table", "Div"], "page 2's rows come after the links between the pages");
+}
+
+/// A cell merged down across that split keeps no row span reaching into the next page's table,
+/// and keeps its span when the table stays whole.
+#[test]
+fn a_merge_across_a_split_table_spans_only_its_own_part() {
+    use wordcraft_doc::Cell;
+    use wordcraft_doc::props::VMerge;
+
+    let merged = |vmerge, text| {
+        let mut c = Cell::with_text(text);
+        c.props.vmerge = vmerge;
+        c
+    };
+    let row_spans = |rows, links| {
+        let d = two_page_table(rows, links);
+        let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap()).into_owned();
+        raw.matches("/RowSpan").count()
+    };
+    let one_merge =
+        || [vec![merged(VMerge::Restart, "Merged"), Cell::with_text("Page one")], vec![merged(VMerge::Continue, ""), Cell::with_text("Page two")]];
+    assert!(row_spans(one_merge(), false) > 0, "the whole table keeps its row span");
+    assert_eq!(row_spans(one_merge(), true), 0, "a split table's first part doesn't span into the second");
+    // A row of only merged cells has no content of its own to tag.
+    let all_merged =
+        [vec![merged(VMerge::Restart, "A"), merged(VMerge::Restart, "B")], vec![merged(VMerge::Continue, ""), merged(VMerge::Continue, "")]];
+    assert!(row_spans(all_merged, false) > 0, "a merge over a row of only merged cells keeps its span");
+
+    // A header row repeated at the top of page 2: the table's rows are `head`, two body rows and
+    // a tall last row on page 2.
+    use wordcraft_doc::props::{HeightRule, RowProps};
+    use wordcraft_doc::{Row, Table};
+    let with_header = |head: Cell, body: [Vec<Cell>; 2]| {
+        let mut d = two_page_table([vec![Cell::with_text("Head")], vec![Cell::with_text("Page two")]], true);
+        if let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) {
+            let row = |cells, props| Row { cells, props, ..Default::default() };
+            let [one, two] = body;
+            t.grid = vec![200.0, 200.0];
+            t.rows = vec![
+                row(vec![head, Cell::with_text("Col")], RowProps { header: true, ..Default::default() }),
+                row(one, RowProps::default()),
+                row(two, RowProps::default()),
+                row(
+                    vec![Cell::with_text("Page two"), Cell::with_text("Three")],
+                    RowProps { height: Some(600.0), height_rule: HeightRule::Exact, ..Default::default() },
+                ),
+            ];
+        }
+        let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+        assert_eq!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len(), 2, "the last row goes to page 2");
+        String::from_utf8_lossy(&bytes).matches("/RowSpan").count()
+    };
+    let spans = with_header(Cell::with_text("Head"), one_merge());
+    assert!(spans > 0, "a repeated header row doesn't cut a merge wholly on page 1");
+    // A table in the header row is drawn whole on each page: each copy keeps its own span.
+    let mut head = Cell::with_text("");
+    let inner = Table { grid: vec![80.0, 80.0], rows: one_merge().map(|cells| Row { cells, ..Default::default() }).to_vec(), ..Default::default() };
+    head.blocks.insert(0, Arc::new(Block::Table(inner)));
+    let plain = [vec![Cell::with_text("One"), Cell::with_text("1")], vec![Cell::with_text("Two"), Cell::with_text("2")]];
+    assert!(with_header(head, plain) > 1, "each copy of a table in a repeated header row keeps its span");
+    // A middle row long enough to run over three pages: the first part holds it and the row above,
+    // and no part holds all three merged rows.
+    let mut long = Cell::with_text("");
+    long.blocks = (0..120).map(|i| para_block(Paragraph::with_text(&format!("Line {i}"), CharProps::default()))).collect();
+    let rows = [
+        vec![merged(VMerge::Restart, "Merged"), Cell::with_text("Top")],
+        vec![merged(VMerge::Continue, ""), long],
+        vec![merged(VMerge::Continue, ""), Cell::with_text("Bottom")],
+    ];
+    let mut d = two_page_table([vec![Cell::with_text("x")], vec![Cell::with_text("y")]], true);
+    if let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) {
+        t.grid = vec![200.0, 200.0];
+        t.rows = rows.into_iter().map(|cells| Row { cells, ..Default::default() }).collect();
+    }
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    assert!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len() >= 3, "the middle row runs over three pages");
+    let raw = String::from_utf8_lossy(&bytes);
+    assert_eq!(raw.matches("/RowSpan").count(), 1, "the first part keeps its span over the row that breaks");
+    assert!(raw.contains("/RowSpan 2"), "a span doesn't reach past its part's rows");
+}
+
 /// Neighbouring table cells carrying the same link URL keep separate Link elements, MCIDs, and
 /// OBJRs inside their own TD cells (both in RTL tables and when a right-aligned first cell puts
 /// the two runs within one em of each other).
