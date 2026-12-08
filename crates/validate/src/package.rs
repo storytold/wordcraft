@@ -192,28 +192,32 @@ pub(crate) struct Rel {
     /// Resolved package path for internal targets (legacy view); `None` for external ones.
     target_abs: Option<String>,
     external: bool,
-    /// Parse-level taint-carrying attribute values (carrying `GENERAL_ENTITY` when the element
-    /// came from content entity substitution in `load_rels`).
-    id_value: AttrValue,
-    kind_value: AttrValue,
-    target_value: AttrValue,
+    /// Parse-level taint-carrying attribute values (`None` when the required attribute was
+    /// omitted, unreadable, or subject to unmodelled DTD normalization; carrying
+    /// `GENERAL_ENTITY` when the element came from content entity substitution in `load_rels`).
+    id_value: Option<AttrValue>,
+    kind_value: Option<AttrValue>,
+    target_value: Option<AttrValue>,
     target_mode: RelTargetMode,
 }
 
 impl Rel {
-    /// The `Id` attribute value with parse-level taint (including entity-expansion provenance).
-    pub(crate) fn id_value(&self) -> &AttrValue {
-        &self.id_value
+    /// The `Id` attribute value with parse-level taint (`None` if omitted, unreadable, or
+    /// unestablished).
+    pub(crate) fn id_value(&self) -> Option<&AttrValue> {
+        self.id_value.as_ref()
     }
 
-    /// The `Type` attribute value with parse-level taint (including entity-expansion provenance).
-    pub(crate) fn kind_value(&self) -> &AttrValue {
-        &self.kind_value
+    /// The `Type` attribute value with parse-level taint (`None` if omitted, unreadable, or
+    /// unestablished — never a synthetic `Clean("")` placeholder).
+    pub(crate) fn kind_value(&self) -> Option<&AttrValue> {
+        self.kind_value.as_ref()
     }
 
-    /// The `Target` attribute value with parse-level taint (including entity-expansion provenance).
-    pub(crate) fn target_value(&self) -> &AttrValue {
-        &self.target_value
+    /// The `Target` attribute value with parse-level taint (`None` if omitted, unreadable, or
+    /// unestablished — never a synthetic `Clean("")` placeholder).
+    pub(crate) fn target_value(&self) -> Option<&AttrValue> {
+        self.target_value.as_ref()
     }
 
     /// The `TargetMode` state with parse-level taint and DTD/ATTLIST uncertainty.
@@ -222,10 +226,13 @@ impl Rel {
     }
 
     /// Whether this relationship is operatively external (`Some(true)`), operatively internal
-    /// (`Some(false)`), or unknown/obscured (`None`) when any relationship attribute came from
-    /// entity substitution or `TargetMode` was omitted under an unmodelled DOCTYPE/ATTLIST.
+    /// (`Some(false)`), or unknown/obscured (`None`) when any required relationship attribute is
+    /// missing, unreadable, or entity-tainted, or `TargetMode` is unknown/obscured.
     pub(crate) fn external_operative(&self) -> Option<bool> {
-        if self.id_value().is_obscured() || self.kind_value().is_obscured() || self.target_value().is_obscured() {
+        let id_ok = self.id_value.as_ref().is_some_and(AttrValue::is_operative);
+        let kind_ok = self.kind_value.as_ref().is_some_and(AttrValue::is_operative);
+        let target_ok = self.target_value.as_ref().is_some_and(AttrValue::is_operative);
+        if !id_ok || !kind_ok || !target_ok {
             return None;
         }
         self.target_mode().operative_is_external()
@@ -2371,9 +2378,9 @@ fn parse_rel(dir: &str, e: &BytesStart, prov: OpcElemProvenance) -> Option<(Rel,
     let target_abs = (!external).then(|| resolve(dir, &target));
 
     let extra = if prov.from_entity_expansion { RefKindMask::GENERAL_ENTITY } else { RefKindMask::EMPTY };
-    let id_value = id_raw.with_kind(extra);
-    let kind_value = kind_raw.unwrap_or_else(|| AttrValue::Clean(String::new())).with_kind(extra);
-    let target_value = target_raw.unwrap_or_else(|| AttrValue::Clean(String::new())).with_kind(extra);
+    let id_value = Some(id_raw.with_kind(extra));
+    let kind_value = kind_raw.map(|v| v.with_kind(extra));
+    let target_value = target_raw.map(|v| v.with_kind(extra));
     let target_mode = build_rel_target_mode(mode_raw, prov, extra);
     Some((
         Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external, id_value, kind_value, target_value, target_mode },
@@ -2567,8 +2574,8 @@ mod tests {
         assert!(inventory_complete);
         assert_eq!(rels.len(), 2);
 
-        assert_eq!(rels[0].id_value(), &AttrValue::Escaped("r1".to_string(), RefKindMask::CHAR_REF));
-        assert_eq!(rels[0].target_value(), &AttrValue::Escaped("media/a.png".to_string(), RefKindMask::CHAR_REF));
+        assert_eq!(rels[0].id_value(), Some(&AttrValue::Escaped("r1".to_string(), RefKindMask::CHAR_REF)));
+        assert_eq!(rels[0].target_value(), Some(&AttrValue::Escaped("media/a.png".to_string(), RefKindMask::CHAR_REF)));
         assert_eq!(rels[0].target_mode(), &RelTargetMode::Explicit(AttrValue::Escaped("External".to_string(), RefKindMask::CHAR_REF)));
         assert_eq!(rels[0].external_operative(), Some(true));
         assert_eq!(rels[0].target_abs_operative(), None);
@@ -2613,16 +2620,16 @@ mod tests {
         assert_eq!(rels.len(), 3);
 
         // Literal relationship stays Clean and operative.
-        assert_eq!(rels[0].id_value(), &AttrValue::Clean("rLit".to_string()));
-        assert_eq!(rels[0].target_value(), &AttrValue::Clean("media/lit.png".to_string()));
+        assert_eq!(rels[0].id_value(), Some(&AttrValue::Clean("rLit".to_string())));
+        assert_eq!(rels[0].target_value(), Some(&AttrValue::Clean("media/lit.png".to_string())));
         assert_eq!(rels[0].target_mode(), &RelTargetMode::DefaultInternal);
         assert_eq!(rels[0].external_operative(), Some(false));
         assert_eq!(rels[0].target_abs_operative(), Some("word/media/lit.png"));
 
         // Entity-supplied relationship with omitted TargetMode carries GENERAL_ENTITY and withholds.
-        assert_eq!(rels[1].id_value(), &AttrValue::Escaped("rEntInt".to_string(), RefKindMask::GENERAL_ENTITY));
-        assert_eq!(rels[1].kind_value(), &AttrValue::Escaped(rel_type.to_string(), RefKindMask::GENERAL_ENTITY));
-        assert_eq!(rels[1].target_value(), &AttrValue::Escaped("media/drawn.png".to_string(), RefKindMask::GENERAL_ENTITY));
+        assert_eq!(rels[1].id_value(), Some(&AttrValue::Escaped("rEntInt".to_string(), RefKindMask::GENERAL_ENTITY)));
+        assert_eq!(rels[1].kind_value(), Some(&AttrValue::Escaped(rel_type.to_string(), RefKindMask::GENERAL_ENTITY)));
+        assert_eq!(rels[1].target_value(), Some(&AttrValue::Escaped("media/drawn.png".to_string(), RefKindMask::GENERAL_ENTITY)));
         assert_eq!(rels[1].target_mode(), &RelTargetMode::Unknown);
         assert_eq!(rels[1].external_operative(), None);
         assert_eq!(rels[1].target_abs_operative(), None);
@@ -2647,7 +2654,7 @@ mod tests {
         assert!(complete);
         assert!(inventory_complete);
         assert_eq!(rels.len(), 1);
-        assert_eq!(rels[0].id_value(), &AttrValue::Clean("r1".to_string()));
+        assert_eq!(rels[0].id_value(), Some(&AttrValue::Clean("r1".to_string())));
         assert_eq!(rels[0].target_mode(), &RelTargetMode::DefaultInternal);
         assert_eq!(rels[0].target_abs_operative(), Some("word/media/note.png"));
 
@@ -2813,7 +2820,7 @@ mod tests {
 
         // Both elements from `&pair;` share one substituted range and both remain tainted.
         for pair_idx in [0, 1] {
-            assert!(rp.rels[pair_idx].target_value().is_obscured(), "pair[{pair_idx}] must be GENERAL_ENTITY tainted");
+            assert!(rp.rels[pair_idx].target_value().is_some_and(AttrValue::is_obscured), "pair[{pair_idx}] must be GENERAL_ENTITY tainted");
             assert_eq!(rp.rels[pair_idx].target_mode(), &RelTargetMode::Unknown);
             assert_eq!(rp.rels[pair_idx].target_abs_operative(), None);
         }
@@ -2833,5 +2840,80 @@ mod tests {
         let (tight_pkg, _) = load_package_with_doc_rels(&few_events_rels, crate::Limits { events: 200, ..crate::Limits::default() });
         let tight_rp = tight_pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
         assert!(tight_rp.is_some_and(|r| r.incomplete && r.rels.is_empty()), "event budget must charge provenance span cursor work");
+    }
+
+    #[test]
+    fn load_rels_withholds_omitted_or_unreadable_required_attributes() {
+        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+
+        // ATTLIST default for omitted Target with explicit TargetMode="Internal":
+        // operative view must withhold (None), never fabricate Clean("") or resolve to "word".
+        let omitted_target_attlist = format!(
+            concat!(
+                r#"<!DOCTYPE Relationships [<!ATTLIST Relationship Target CDATA "media/real.png">]>"#,
+                r#"<Relationships xmlns="{ns}">"#,
+                r#"<Relationship Id="rNoTarget" Type="{ty}" TargetMode="Internal"/>"#,
+                r#"</Relationships>"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+        );
+        let (pkg, _) = load_package_with_doc_rels(&omitted_target_attlist, crate::Limits::default());
+        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        assert!(rp.is_some());
+        let Some(rp) = rp else { return };
+        assert!(rp.incomplete);
+        assert_eq!(rp.rels.len(), 1);
+        assert_eq!(rp.rels[0].target_value(), None);
+        assert_eq!(rp.rels[0].external_operative(), None);
+        assert_eq!(rp.rels[0].target_abs_operative(), None);
+        // Legacy path stays pinned.
+        assert_eq!(rp.rels[0].target_abs_legacy(), Some("word"));
+
+        // ATTLIST default for omitted Type with explicit Target and TargetMode="Internal":
+        // kind_value() must be None and operative target must withhold.
+        let omitted_type_attlist = format!(
+            concat!(
+                r#"<!DOCTYPE Relationships [<!ATTLIST Relationship Type CDATA "{ty}">]>"#,
+                r#"<Relationships xmlns="{ns}">"#,
+                r#"<Relationship Id="rNoType" Target="media/a.png" TargetMode="Internal"/>"#,
+                r#"</Relationships>"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+        );
+        let (pkg, _) = load_package_with_doc_rels(&omitted_type_attlist, crate::Limits::default());
+        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        assert!(rp.is_some());
+        let Some(rp) = rp else { return };
+        assert_eq!(rp.rels.len(), 1);
+        assert_eq!(rp.rels[0].kind_value(), None);
+        assert_eq!(rp.rels[0].external_operative(), None);
+        assert_eq!(rp.rels[0].target_abs_operative(), None);
+
+        // Even without a DOCTYPE, omitted Target is None (not Clean("")), while an explicitly
+        // present empty Target="" stays Clean(""), and a malformed Type="&#0;" withholds.
+        let plain = format!(
+            concat!(
+                r#"<Relationships xmlns="{ns}">"#,
+                r#"<Relationship Id="rOmit" Type="{ty}" TargetMode="Internal"/>"#,
+                r#"<Relationship Id="rEmpty" Type="{ty}" Target="" TargetMode="Internal"/>"#,
+                r#"<Relationship Id="rBadType" Type="&#0;" Target="media/a.png" TargetMode="Internal"/>"#,
+                r#"</Relationships>"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+        );
+        let (pkg, _) = load_package_with_doc_rels(&plain, crate::Limits::default());
+        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        assert!(rp.is_some());
+        let Some(rp) = rp else { return };
+        assert_eq!(rp.rels.len(), 3);
+        assert_eq!(rp.rels[0].target_value(), None);
+        assert_eq!(rp.rels[0].target_abs_operative(), None);
+        assert_eq!(rp.rels[1].target_value(), Some(&AttrValue::Clean(String::new())));
+        assert_eq!(rp.rels[2].kind_value(), None);
+        assert_eq!(rp.rels[2].target_abs_operative(), None);
     }
 }
