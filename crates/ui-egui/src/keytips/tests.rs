@@ -450,48 +450,66 @@ fn alt_then_q_opens_search() {
     assert!(h.state().dialog_host.open_dialogs().is_empty(), "Q does not open the Search dialog while Backstage is open");
 }
 
-/// #4960: Alt (or F10), then F opens the Backstage with painted badges on its pages; Alt, F, P
-/// (and the older Alt, F, V alias) open the Print page.
-#[test]
-fn file_keytips_reach_the_backstage_pages() {
-    let fast_harness = |a: WordApp| {
-        let mut h = crate::test_harness::builder().with_size(egui::vec2(1024.0, 600.0)).build_ui_state(
-            |ui, app: &mut WordApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            a,
-        );
-        crate::test_harness::frame(&mut h);
-        let ctx = h.ctx.clone();
-        h.state_mut().canvas.focus_page(&ctx);
-        crate::test_harness::frame(&mut h);
-        h
-    };
+fn fast_backstage_harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1024.0, 600.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    crate::test_harness::frame(&mut h);
+    h
+}
 
-    let activate_and_file = |h: &mut egui_kittest::Harness<'static, WordApp>, use_alt: bool| {
-        if use_alt && !cfg!(target_os = "macos") {
-            let alt = egui::Modifiers { alt: true, ..Default::default() };
-            h.input_mut().events.extend([key_event(egui::Key::AltLeft, true, egui::Modifiers::NONE), egui::Event::ModifiersChanged(alt)]);
-            crate::test_harness::frame(h);
-            h.input_mut().events.extend([key_event(egui::Key::AltLeft, false, alt), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
-            crate::test_harness::frame(h);
-        } else {
-            h.input_mut().events.push(key_event(egui::Key::F10, true, egui::Modifiers::NONE));
-            crate::test_harness::frame(h);
-        }
-        assert!(h.state().keytips_active, "activating keytips shows tab badges");
+fn activate_and_file(h: &mut egui_kittest::Harness<'static, WordApp>, use_alt: bool) {
+    if use_alt && !cfg!(target_os = "macos") {
+        let alt = egui::Modifiers { alt: true, ..Default::default() };
+        h.input_mut().events.extend([key_event(egui::Key::AltLeft, true, egui::Modifiers::NONE), egui::Event::ModifiersChanged(alt)]);
+        crate::test_harness::frame(h);
+        h.input_mut().events.extend([key_event(egui::Key::AltLeft, false, alt), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        crate::test_harness::frame(h);
+    } else {
+        h.input_mut().events.push(key_event(egui::Key::F10, true, egui::Modifiers::NONE));
+        crate::test_harness::frame(h);
+    }
+    assert!(h.state().keytips_active, "activating keytips shows tab badges");
 
-        h.input_mut().events.extend([key_event(egui::Key::F, true, egui::Modifiers::NONE), egui::Event::Text("f".into())]);
-        crate::test_harness::frames(h, 2);
-        assert!(h.state().ui.backstage, "F opens the Backstage");
-        assert!(h.state().keytips_active, "Backstage keytips activate");
-    };
+    h.input_mut().events.extend([key_event(egui::Key::F, true, egui::Modifiers::NONE), egui::Event::Text("f".into())]);
+    crate::test_harness::frames(h, 2);
+    assert!(h.state().ui.backstage, "F opens the Backstage");
+    assert!(h.state().keytips_active, "Backstage keytips activate");
+}
 
+fn check_backstage_page_keytips(pairs: &[(egui::Key, &str, &str)]) {
     let files = std::sync::Arc::new(craft::host::ScriptedFiles::held());
     let host = craft::host::Host::builder(crate::APP).files(files.clone()).build();
-    let mut h = fast_harness(app().with_host(std::sync::Arc::new(host)));
+    let mut h = fast_backstage_harness(app().with_host(std::sync::Arc::new(host)));
+
+    for &(second, text, page) in pairs {
+        if h.state().ui.backstage {
+            h.state_mut().run("ui.backstage", serde_json::json!({"value": false})).unwrap();
+            assert!(!h.state().ui.backstage);
+        }
+
+        activate_and_file(&mut h, false);
+        h.input_mut().events.extend([key_event(second, true, egui::Modifiers::NONE), egui::Event::Text(text.into())]);
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!((h.state().ui.backstage, h.state().ui.backstage_page.as_str()), (true, page), "{second:?}");
+        assert!(!h.state().keytips_active, "badge letter completes and ends keytips");
+        assert!(files.requests().is_empty(), "no native file picker requested");
+        assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).is_empty(), "{second:?} did not type into the document");
+    }
+}
+
+/// #4960: Alt (or F10), then F opens the Backstage with painted badges on its pages; unmapped
+/// letters stay in keytips and Escape dismisses badges while keeping Backstage open.
+#[test]
+fn file_keytips_reach_the_backstage_pages() {
+    let mut h = fast_backstage_harness(app());
 
     // Painted badges stay visible while waiting and cover every page in KEYTIPS (without drawing V).
     activate_and_file(&mut h, true);
@@ -514,22 +532,30 @@ fn file_keytips_reach_the_backstage_pages() {
     h.input_mut().events.push(key_event(egui::Key::Escape, true, egui::Modifiers::NONE));
     crate::test_harness::frames(&mut h, 2);
     assert_eq!((h.state().keytips_active, h.state().ui.backstage, h.state().ui.backstage_page.as_str()), (false, true, page.as_str()));
+}
 
-    for (second, text, page) in
-        [(egui::Key::P, "p", "print"), (egui::Key::V, "v", "print"), (egui::Key::A, "a", "saveAs"), (egui::Key::T, "t", "options")]
-    {
-        // Leave Backstage before starting the next F10, F sequence.
-        h.state_mut().run("ui.backstage", serde_json::json!({"value": false})).unwrap();
-        assert!(!h.state().ui.backstage);
+/// #4960: Alt/F10, F, P opens the Print page.
+#[test]
+fn file_keytips_reach_print() {
+    check_backstage_page_keytips(&[(egui::Key::P, "p", "print")]);
+}
 
-        activate_and_file(&mut h, false);
-        h.input_mut().events.extend([key_event(second, true, egui::Modifiers::NONE), egui::Event::Text(text.into())]);
-        crate::test_harness::frames(&mut h, 2);
-        assert_eq!((h.state().ui.backstage, h.state().ui.backstage_page.as_str()), (true, page), "{second:?}");
-        assert!(!h.state().keytips_active, "badge letter completes and ends keytips");
-        assert!(files.requests().is_empty(), "no native file picker requested");
-        assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).is_empty(), "{second:?} did not type into the document");
-    }
+/// #4960: Alt/F10, F, V (the older Print Preview alias) also opens the Print page.
+#[test]
+fn file_keytips_v_alias_reaches_print() {
+    check_backstage_page_keytips(&[(egui::Key::V, "v", "print")]);
+}
+
+/// #4960: Alt/F10, F, A opens Save As.
+#[test]
+fn file_keytips_reach_save_as() {
+    check_backstage_page_keytips(&[(egui::Key::A, "a", "saveAs")]);
+}
+
+/// #4960: Alt/F10, F, T opens Options.
+#[test]
+fn file_keytips_reach_options() {
+    check_backstage_page_keytips(&[(egui::Key::T, "t", "options")]);
 }
 
 #[test]
@@ -909,4 +935,16 @@ fn backstage_unnamed_save_navigates_to_save_as_without_dialog() {
     assert_eq!(a.ui.backstage_page, "saveAs", "unnamed document falls back to saveAs page");
     assert!(!a.file_dialog_open(), "unnamed fallback must not open file dialog");
     assert!(files.requests().is_empty(), "no file dialog requested for unnamed save");
+}
+
+#[test]
+fn backstage_document_only_page_without_document_falls_back_to_home() {
+    let mut a = app();
+    a.run("file.close", serde_json::json!({})).unwrap();
+    assert!(!a.has_document());
+    a.ui.backstage_page = "options".into();
+    let res = a.run("ui.backstage", serde_json::json!({"value": true, "page": "info"})).unwrap();
+    assert_eq!(res["backstage"], true);
+    assert_eq!(res["page"], "home");
+    assert_eq!(a.ui.backstage_page, "home");
 }

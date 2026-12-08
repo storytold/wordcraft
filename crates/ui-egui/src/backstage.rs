@@ -332,6 +332,7 @@ fn page_rows(ui: &mut Ui, current: &str, has_document: bool) {
 /// pages that work without one open.
 pub(crate) fn go_to_page(app: &mut WordApp, id: &str) {
     if !app.has_document() && !works_without_document(id) {
+        app.ui.backstage_page = "home".into();
         return;
     }
     match id {

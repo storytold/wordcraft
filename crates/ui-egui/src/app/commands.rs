@@ -695,7 +695,7 @@ impl WordApp {
                 if let Some(pane) = s("pane") {
                     self.ui.options_pane = pane.into();
                 }
-                json!({"backstage": self.ui.backstage})
+                json!({"backstage": self.ui.backstage, "page": self.ui.backstage_page})
             }
             "ui.dialog" if s("name") == Some("colors") => {
                 // The font colour's More Colors… (#606); `tab`: standard or custom.
