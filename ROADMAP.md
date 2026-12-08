@@ -35,6 +35,8 @@ agent control. This page is the summary; the assessment is
 
 > **Printing update:** 2026-10-12 · direct desktop printing through craft-print; details below.
 
+Table Sort refuses tables with vertically merged cells before moving any rows (#5535). Ordinary and horizontally merged tables keep their sorting behavior. Readiness estimates are unchanged.
+
 ## Headline numbers (2026-10-10)
 
 | Number | Value | Kind |
@@ -1087,6 +1089,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-11-04 | trivial | Progress log: ODT checked against 220 files from other applications (gap 19) |
 | 2026-11-04 | trivial | Progress log: OpenDocument files shown in Microsoft Word style or LibreOffice style (gap 19) |
 | 2026-11-04 | trivial | PR #4609: relative REF keeps context already displayed by the own or a needed ancestor label; six synthetic legal-template cases and separate-list context follow the Word for Windows measurements reported by @pakiat in PR discussion. Existing unknown-switch/cache boundaries and readiness estimates unchanged; no new native Word run. |
+| 2026-11-04 | trivial | Table Sort refuses vertical merges before row reordering (#5535); ordinary and horizontal-merge sorting remains available. |
 | 2026-11-03 | trivial | Progress log: the title bar's Search box takes the typing in place (#5398) |
 | 2026-11-03 | trivial | Progress log: Language pack languages in every language list (CP4.3) |
 | 2026-11-03 | trivial | Progress log: the missing-pack bar on a fresh install, the caret's typing language, and the spelling menu heading in the interface language (CP4.3) |
