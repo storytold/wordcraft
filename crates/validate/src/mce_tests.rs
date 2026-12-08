@@ -706,3 +706,40 @@ fn projector_text_empty_ignorable_query_malformed_and_budgets() {
     let steps = project_with(MceProjector::with_limits(&deep_skipped, 100, 4)).expect("depth budget");
     assert_eq!(steps, vec![Step::Start(NS_W.to_string(), "p".to_string()), Step::Budget("Depth")]);
 }
+
+#[test]
+fn projector_state_accessors_and_scope_budget_work_cleanly() {
+    let xml = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="&req;"><w:x/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    let mut proj = MceProjector::new(&xml);
+    assert!(!proj.saw_unresolved());
+    assert!(proj.budget_exceeded().is_none());
+    assert_eq!(proj.depth(), 0);
+    assert!(matches!(proj.next_event().expect("start"), ProjectedEvent::Event(Event::Start(_))));
+    assert_eq!(proj.depth(), 1);
+    match proj.next_event().expect("unresolved") {
+        ProjectedEvent::Unresolved(reason) => assert!(!reason.description().is_empty()),
+        _ => panic!("expected Unresolved"),
+    }
+    assert!(proj.saw_unresolved());
+    assert!(matches!(proj.next_event().expect("end"), ProjectedEvent::Event(Event::End(_))));
+    assert_eq!(proj.depth(), 0);
+    assert!(matches!(proj.next_event().expect("eof"), ProjectedEvent::Event(Event::Eof)));
+    assert!(proj.raw_events() > 4);
+
+    // Scope-table budget triggers BudgetLimit::Scope and subsequent calls terminate with Eof.
+    let many_rules: String = (0..4_100).map(|i| format!("zz:e{i}")).collect::<Vec<_>>().join(" ");
+    let scope_xml =
+        format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz" mc:Ignorable="zz" mc:ProcessContent="{many_rules}"/>"#);
+    let mut bounded = MceProjector::new(&scope_xml);
+    match bounded.next_event().expect("scope budget") {
+        ProjectedEvent::BudgetExceeded(limit) => {
+            assert!(limit == BudgetLimit::Scope);
+            assert_eq!(limit.description(), "MCE scope");
+        }
+        _ => panic!("expected BudgetExceeded(Scope)"),
+    }
+    assert!(bounded.budget_exceeded() == Some(BudgetLimit::Scope));
+    assert!(matches!(bounded.next_event().expect("post-budget eof"), ProjectedEvent::Event(Event::Eof)));
+}

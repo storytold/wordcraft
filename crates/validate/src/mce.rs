@@ -222,6 +222,19 @@ pub(crate) enum UnresolvedReason {
     ProcessContentScope,
 }
 
+impl UnresolvedReason {
+    /// Short, stable description suitable for validator coverage notes.
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::ChoiceRequires => "mc:Choice/@Requires could not be resolved",
+            Self::UnresolvedAlternateContent => "AlternateContent element namespace could not be resolved",
+            Self::UnresolvedBranch => "Choice/Fallback branch namespace could not be resolved",
+            Self::IgnorableScope => "mc:Ignorable scope could not be resolved",
+            Self::ProcessContentScope => "mc:ProcessContent scope could not be resolved",
+        }
+    }
+}
+
 /// Which projector resource bound stopped streaming before EOF.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BudgetLimit {
@@ -231,6 +244,17 @@ pub(crate) enum BudgetLimit {
     Depth,
     /// Active MCE scope table (`mc:Ignorable` / `mc:ProcessContent` entries) exhausted.
     Scope,
+}
+
+impl BudgetLimit {
+    /// Short budget name matching validator coverage-note wording (`"event"`, `"depth"`, `"MCE scope"`).
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Events => "event",
+            Self::Depth => "depth",
+            Self::Scope => "MCE scope",
+        }
+    }
 }
 
 /// One step yielded by [`MceProjector::next_event`].
@@ -335,7 +359,8 @@ pub(crate) struct MceProjector<'a> {
     unresolved_ignorable_depth: usize,
     unresolved_process_content_depth: usize,
     pending_empty_restore: Option<ScopeSnapshot>,
-    budget_hit: bool,
+    saw_unresolved: bool,
+    budget_limit: Option<BudgetLimit>,
 }
 
 impl<'a> MceProjector<'a> {
@@ -374,7 +399,8 @@ impl<'a> MceProjector<'a> {
             unresolved_ignorable_depth: 0,
             unresolved_process_content_depth: 0,
             pending_empty_restore: None,
-            budget_hit: false,
+            saw_unresolved: false,
+            budget_limit: None,
         }
     }
 
@@ -400,6 +426,16 @@ impl<'a> MceProjector<'a> {
         }
 
         self.frames.len()
+    }
+
+    /// Whether any [`ProjectedEvent::Unresolved`] outcome has been encountered so far.
+    pub(crate) fn saw_unresolved(&self) -> bool {
+        self.saw_unresolved
+    }
+
+    /// The first resource bound hit by this projector, if streaming stopped early due to a limit.
+    pub(crate) fn budget_exceeded(&self) -> Option<BudgetLimit> {
+        self.budget_limit
     }
 
     /// Whether `ns` is currently in an active `mc:Ignorable` strip scope (useful for callers
@@ -431,13 +467,13 @@ impl<'a> MceProjector<'a> {
         if let Some(snapshot) = self.pending_empty_restore.take() {
             self.restore_scope(snapshot);
         }
-        if self.budget_hit {
+        if self.budget_limit.is_some() {
             return Ok(ProjectedEvent::Event(Event::Eof));
         }
 
         loop {
             if self.raw_events >= self.max_events {
-                self.budget_hit = true;
+                self.budget_limit = Some(BudgetLimit::Events);
                 return Ok(ProjectedEvent::BudgetExceeded(BudgetLimit::Events));
             }
             self.raw_events += 1;
@@ -531,7 +567,7 @@ impl<'a> MceProjector<'a> {
         if self.skip_depth > 0 {
             if !is_empty {
                 if self.frames.len() >= self.max_depth {
-                    self.budget_hit = true;
+                    self.budget_limit = Some(BudgetLimit::Depth);
                     return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
                 }
                 self.skip_depth += 1;
@@ -542,14 +578,14 @@ impl<'a> MceProjector<'a> {
         }
 
         if !is_empty && self.frames.len() >= self.max_depth {
-            self.budget_hit = true;
+            self.budget_limit = Some(BudgetLimit::Depth);
             return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
         }
 
         let scope = self.snapshot();
         if let Err(limit) = self.push_scope_attrs(&element)? {
             self.restore_scope(scope);
-            self.budget_hit = true;
+            self.budget_limit = Some(limit);
             return Ok(Some(ProjectedEvent::BudgetExceeded(limit)));
         }
 
@@ -581,6 +617,7 @@ impl<'a> MceProjector<'a> {
                 Ok(None)
             }
             ElementOutcome::Unresolved(reason) => {
+                self.saw_unresolved = true;
                 if is_empty {
                     self.restore_scope(scope);
                 } else {
