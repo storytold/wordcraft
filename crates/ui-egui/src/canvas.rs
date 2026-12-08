@@ -932,10 +932,16 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 caret_after = fresh.caret_on(&preview_sel(app).unwrap_or(app.session.sel_ends()).focus, app.session.page_hint);
                 // A selected floating object is drawn where it is placed, which can be far from the paragraph that
                 // anchors it and holds the caret: the follow goes to the object (#9954).
-                let floating = wordcraft_engine::cmd::objects::selected(&app.session)
-                    .and_then(|(pos, _)| fresh.object(&pos, app.session.page_hint))
+                // Only an object that is itself the selection: a text selection that runs over one follows its focus.
+                let floating = crate::objects::selected(app)
+                    .map(|(pos, _)| pos)
+                    .and_then(|pos| fresh.object(&pos, app.session.page_hint))
                     .filter(|o| o.floating())
-                    .map(|o| wordcraft_layout::hit::Caret { page: o.page, x: o.rect.x, top: o.rect.y, height: o.rect.h, width: o.rect.w });
+                    .map(|o| {
+                        // What it covers once turned, not its frame before the turn.
+                        let r = o.bounds();
+                        wordcraft_layout::hit::Caret { page: o.page, x: r.x, top: r.y, height: r.h, width: r.w }
+                    });
                 if app.canvas.scroll_to_caret
                     && !held
                     && let Some(c) = &floating.or(caret_after)

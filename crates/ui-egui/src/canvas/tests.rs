@@ -3746,4 +3746,13 @@ fn moving_a_wrapped_picture_keeps_the_view_on_it() {
     h.state_mut().run("arrange.nudge", json!({"dx": 2.0, "dy": 0.0})).unwrap();
     steps(&mut h, 10);
     assert_eq!(h.state().canvas.view.offset, before, "the view stays on the picture after a command");
+
+    // #9966 review: a text selection that runs over the picture is not the picture's selection. It
+    // follows its focus, here in the first paragraph, above the window.
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    let end = Pos { off: pos.off + obj, ..pos.clone() };
+    h.state_mut().run("select.range", json!({"anchor": end, "focus": Pos::body(0, obj)})).unwrap();
+    assert!(crate::objects::selected(h.state()).is_none() && !h.state().session.sel.is_collapsed());
+    steps(&mut h, 10);
+    assert!(h.state().canvas.view.offset.1 < before.1, "a text selection over the picture follows its focus up the page");
 }
