@@ -1,3 +1,4 @@
+use super::picture::DEFAULT_BORDER_WEIGHT;
 use super::*;
 use wordcraft_doc::picfx::PicFx;
 
@@ -551,6 +552,527 @@ fn picture_border_applies_to_every_selected_picture() {
     assert_eq!(media(&s), [true, true]);
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(media(&s), [false, false]);
+}
+
+/// The border of the selected picture, as the look has it.
+fn picture_border(s: &Session) -> Option<PictureBorder> {
+    let (_, o) = selected(s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    s.picture_looks.get(&media).and_then(|l| l.border.clone())
+}
+
+/// The bitmap the selected picture shows now.
+fn picture_bitmap(s: &Session) -> image::RgbaImage {
+    let (_, o) = selected(s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8()
+}
+
+/// The band's thickness in the picture's own bitmap, in pixels: on the sides and on the
+/// top. The band is the border's own colour, which the picture's pixels are not.
+fn band_px(s: &Session) -> (f32, f32) {
+    let img = picture_bitmap(s);
+    let color = picture_border(s).map(|b| b.color).unwrap_or(Rgb::BLACK);
+    let (mid_x, mid_y) = (img.width() / 2, img.height() / 2);
+    let band = |p: &image::Rgba<u8>| p.0[0] == color.0 && p.0[1] == color.1 && p.0[2] == color.2;
+    let sides = (0..img.width()).take_while(|x| band(img.get_pixel(*x, mid_y))).count() as f32;
+    let top = (0..img.height()).take_while(|y| band(img.get_pixel(mid_x, *y))).count() as f32;
+    (sides, top)
+}
+
+/// The band's thickness on the page, in points: the band's own pixels, scaled to the
+/// picture's size on the page.
+fn band_on_page(s: &Session) -> (f32, f32) {
+    let (_, o) = selected(s).unwrap();
+    let InlineObject::Image { w, h, .. } = o else { panic!("a picture") };
+    let img = picture_bitmap(s);
+    let (sides, top) = band_px(s);
+    (sides * w / img.width() as f32, top * h / img.height() as f32)
+}
+
+/// #9231: Picture Border takes a colour, which keeps the picture's border weight, and a null
+/// colour, which takes the border away.
+#[test]
+fn picture_border_colour_keeps_the_weight_and_null_removes_the_border() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 6})).unwrap();
+    let before = picture_border(&s).expect("a border");
+    assert_eq!(before.color, Rgb::BLACK, "a border of the default colour");
+    s.run("picture.border", &json!({"color": "FF0000"})).unwrap();
+    let after = picture_border(&s).expect("a border");
+    assert_eq!(after.color, Rgb(255, 0, 0), "the colour that was picked");
+    assert_eq!(after.weight, before.weight, "the colour keeps the weight");
+    // The band drawn around the picture is the colour that was picked.
+    assert_eq!(picture_bitmap(&s).get_pixel(0, 0).0, [255, 0, 0, 255], "the band's corner is the border colour");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert!(picture_border(&s).is_none(), "No Outline takes the border away");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(picture_border(&s).map(|b| b.color), Some(Rgb(255, 0, 0)), "one undo step brings the border back");
+}
+
+/// #9231: the command invoked without params draws a border: command search and saved macros
+/// send it bare, and a picture without a border used to get one. Here that is the default
+/// weight in points, which is what this pull request's Weight list offers.
+#[test]
+fn picture_border_without_params_draws_the_default_border() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    assert!(picture_border(&s).is_none(), "the picture has no border");
+    s.run("picture.border", &json!({})).unwrap();
+    let border = picture_border(&s).expect("a bare invocation draws a border");
+    assert_eq!(border.color, Rgb::BLACK, "the default colour");
+    assert_eq!(border.weight, DEFAULT_BORDER_WEIGHT, "the default weight");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert!(picture_border(&s).is_none(), "a null colour still takes the border away");
+}
+
+/// #9231: a width pick keeps the picture's border colour, and the band is as thick in the
+/// picture's own pixels as the width that was asked for.
+#[test]
+fn picture_border_width_keeps_the_colour() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "00FF00"})).unwrap();
+    s.run("picture.border", &json!({"width": 3})).unwrap();
+    let after = picture_border(&s).expect("a border");
+    assert_eq!(after.color, Rgb(0, 255, 0), "the width keeps the colour");
+    assert_eq!(band_px(&s), (3.0, 3.0), "the band is three pixels of the picture's own thick");
+    let img = picture_bitmap(&s);
+    assert_eq!(img.get_pixel(0, 0).0, [0, 255, 0, 255], "the band's corner is the border colour");
+}
+
+/// #9231: a colour that is not a colour is refused, and the picture keeps its border.
+#[test]
+fn picture_border_refuses_a_colour_it_cannot_read() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 4})).unwrap();
+    let before = picture_border(&s).expect("a border");
+    let e = s.run("picture.border", &json!({"color": "not a colour"})).unwrap_err().to_string();
+    assert!(e.contains("RRGGBB"), "{e}");
+    assert_eq!(picture_border(&s), Some(before.clone()), "the border is as it was");
+}
+
+/// #9231: the colour drop-down reads the border colour of the selected pictures, and none when
+/// they differ or have no border.
+#[test]
+fn the_selected_pictures_border_colour_is_read_for_the_colour_menu() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    assert_eq!(selected_border_color(&s), None, "no border, no colour");
+    s.run("picture.border", &json!({"color": "123456"})).unwrap();
+    assert_eq!(selected_border_color(&s), Some(Rgb(0x12, 0x34, 0x56)), "the border's colour");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert_eq!(selected_border_color(&s), None, "No Outline: no colour to pick from");
+}
+
+/// #9231: a weight in points draws a band that thick on the page, whatever the picture's own
+/// resolution: the same weight on a picture twice as wide in pixels is the same on the page.
+#[test]
+fn picture_border_weight_is_the_same_on_the_page_at_any_resolution() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(20, 10))})).unwrap();
+    s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(40, 20))})).unwrap();
+    // Both pictures are the same size on the page; the second one has twice the pixels.
+    for index in 0..2 {
+        s.run("select.objects", &json!({"index": index})).unwrap();
+        s.run("picture.size", &json!({"width": 15.0, "height": 7.5, "lockAspect": false})).unwrap();
+        s.run("picture.border", &json!({"weight": 3.0})).unwrap();
+    }
+    // The band is drawn in the bitmap's pixels and shown at the picture's width on the page.
+    let thick = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, w, .. } = o else { panic!("a picture") };
+        let img = picture_bitmap(s);
+        let base = s.picture_looks.get(&media).expect("a look").base.clone();
+        let base_w = wordcraft_render::image_size(s.doc.media.get(&base).unwrap().as_slice()).unwrap().0;
+        let band = (img.width() - base_w) as f32 / 2.0;
+        band * w / img.width() as f32
+    };
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    let first = thick(&s);
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    let second = thick(&s);
+    assert!((first - 3.0).abs() < 0.5, "the band is {first} pt thick on the page");
+    assert!((first - second).abs() < 0.5, "the same weight on both pictures: {first} pt and {second} pt");
+}
+
+/// #9231: a resize keeps the border's weight in points: the band is drawn again, so it is
+/// as thick on the page as it was, and the weight the menu reads is the one that was picked.
+#[test]
+fn picture_border_keeps_its_weight_on_the_page_after_a_resize() {
+    let data = super::super::insert::base64_encode(&png(400, 200));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 100.0})).unwrap();
+    s.run("picture.border", &json!({"weight": 3.0})).unwrap();
+    let before = band_on_page(&s);
+    s.run("picture.size", &json!({"width": 200.0})).unwrap();
+    let after = band_on_page(&s);
+    assert!((before.0 - 3.0).abs() < 0.5, "the border is {} pt thick on the page", before.0);
+    assert!((after.0 - before.0).abs() < 0.5, "the border keeps its thickness: {} pt and {} pt", before.0, after.0);
+    let weight = picture_border(&s).expect("a border").weight;
+    assert!((weight - 3.0).abs() < 0.01, "the weight is the one that was picked: {weight} pt");
+}
+
+/// #9231: two pictures of the same image keep their own border weights: the border of one
+/// is not the border of the other, even when they draw the same band.
+#[test]
+fn picture_border_weights_are_the_pictures_own() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    // The second picture is twice as wide on the page, so the same band is a different
+    // weight; the two pictures draw the same band of the same image.
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("picture.size", &json!({"width": 30.0})).unwrap();
+    s.run("picture.border", &json!({"weight": 6.0})).unwrap();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("picture.border", &json!({"weight": 3.0})).unwrap();
+    assert_eq!(picture_border(&s).expect("a border").weight, 3.0, "the first picture's own weight");
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    assert_eq!(picture_border(&s).expect("a border").weight, 6.0, "the second picture's own weight");
+}
+
+/// #9231: a border is as thick on the page on every side, even when the picture is squashed
+/// on the page.
+#[test]
+fn picture_border_is_as_thick_on_the_page_on_both_axes() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    // The picture is square on the page, but its image is twice as wide as it is tall.
+    s.run("picture.size", &json!({"width": 30.0, "height": 30.0, "lockAspect": false})).unwrap();
+    s.run("picture.border", &json!({"weight": 2.0})).unwrap();
+    let (sides, top) = band_on_page(&s);
+    assert!((sides - top).abs() < 0.2, "the border is {sides} pt on the sides and {top} pt on top");
+}
+
+/// #9231: a style that grows the picture's bitmap is measured against: the border is as
+/// thick on the page as the weight that was picked.
+#[test]
+fn picture_border_measures_the_bitmap_a_style_grew() {
+    let data = super::super::insert::base64_encode(&png(400, 400));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 200.0})).unwrap();
+    s.run("picture.style", &json!({"style": "thickFrame"})).unwrap();
+    s.run("picture.border", &json!({"weight": 6.0})).unwrap();
+    let (sides, top) = band_on_page(&s);
+    assert!((sides - 6.0).abs() < 0.25, "the border is {sides} pt thick on the page");
+    assert!((top - 6.0).abs() < 0.25, "the border is {top} pt thick on the top");
+}
+
+/// #9231: a round dot is a disc, not a square: the corner of the band is not painted.
+#[test]
+fn picture_border_round_dot_is_not_square() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "weight": 2.0, "dash": "dot"})).unwrap();
+    let img = picture_bitmap(&s);
+    let corner = img.get_pixel(0, 0).0[3];
+    assert!(corner < 255, "the corner of the band is not square: {corner}");
+    let top: Vec<u8> = (0..img.width()).map(|x| img.get_pixel(x, 0).0[3]).collect();
+    assert!(top.iter().any(|a| *a > 0), "the dots are painted");
+    // The dot's soft edge is laid over the picture, not over its pixels: the picture's own
+    // area stays opaque. The band's own thickness is the one a solid border of the same
+    // weight draws, so it is measured on a second picture.
+    let mut solid = Session::new(wordcraft_doc::Document::new());
+    solid.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(20, 10))})).unwrap();
+    solid.run("picture.border", &json!({"color": "FF0000", "weight": 2.0})).unwrap();
+    let (bx, by) = band_px(&solid);
+    let mut picture_area = (by as u32..img.height() - by as u32).flat_map(|y| (bx as u32..img.width() - bx as u32).map(move |x| (x, y)));
+    assert!(picture_area.all(|(x, y)| img.get_pixel(x, y).0[3] == 255), "the picture's own pixels stay opaque under the dots");
+}
+
+/// #9231: a resize that changes the picture's scale by a large factor draws a dotted band
+/// again, even when the ratio between the two axes' scale is small.
+#[test]
+fn picture_border_pixel_dots_are_drawn_again_after_a_large_scale_change() {
+    let data = super::super::insert::base64_encode(&png(400, 400));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 4.0, "height": 4000.0, "lockAspect": false})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "width": 4, "dash": "dot"})).unwrap();
+    let before = picture_bitmap(&s);
+    s.run("picture.size", &json!({"width": 40.0, "height": 4000.0, "lockAspect": false})).unwrap();
+    let after = picture_bitmap(&s);
+    assert_ne!(before.as_raw(), after.as_raw(), "the dotted band is drawn again for the new scale");
+}
+
+/// #9231: a round dot is round on the page, even when the picture is squashed on it: the dot's
+/// own pixels are an ellipse then, so that it comes out a circle.
+#[test]
+fn picture_border_round_dot_is_round_on_a_squashed_picture() {
+    let data = super::super::insert::base64_encode(&png(400, 200));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 100.0, "height": 50.0, "lockAspect": false})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "weight": 3.0, "dash": "dot"})).unwrap();
+    let img = picture_bitmap(&s);
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { w, h, .. } = o else { panic!("a picture") };
+    // The band on the top, in the picture's own pixels: the rows above the picture's own
+    // pixels, which the border's colour is not.
+    let middle = img.width() / 2;
+    let band = (0..img.height())
+        .find(|y| {
+            let p = img.get_pixel(middle, *y).0;
+            p[3] == 255 && !(p[0] == 255 && p[1] == 0 && p[2] == 0)
+        })
+        .expect("the picture's own pixels");
+    let painted = |x: u32, y: u32| img.get_pixel(x, y).0[3] > 0;
+    // The first dot on the top edge: the stretch of painted pixels at the left.
+    let first = (0..img.width()).find(|x| (0..band).any(|y| painted(*x, y))).expect("a dot");
+    let mut last = first;
+    while last + 1 < img.width() && (0..band).any(|y| painted(last + 1, y)) {
+        last += 1;
+    }
+    let middle = (first + last) / 2;
+    let rows = (0..band).filter(|y| painted(middle, *y)).count() as f32;
+    // The dot's own size on the page: it is a circle there.
+    let wide = (last - first + 1) as f32 * w / img.width() as f32;
+    let tall = rows * h / img.height() as f32;
+    let mean = (wide + tall) / 2.0;
+    assert!((wide - tall).abs() < 0.2 * mean, "the dot is {wide} pt wide and {tall} pt tall on the page");
+    assert_eq!(img.get_pixel(middle, band / 2).0[3], 255, "the middle of the dot is fully opaque: the page does not show through it");
+}
+
+/// #9231: a band in the older pixels keeps its own thickness, and the weight it is thick on
+/// the page follows the picture's size, an undo included.
+#[test]
+fn picture_border_pixel_width_follows_the_picture_size() {
+    let data = super::super::insert::base64_encode(&png(400, 200));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 100.0})).unwrap();
+    s.run("picture.border", &json!({"width": 4})).unwrap();
+    let before = super::selected_border(&s).expect("a border").weight;
+    s.run("picture.size", &json!({"width": 200.0})).unwrap();
+    let after = super::selected_border(&s).expect("a border").weight;
+    assert!((after - 2.0 * before).abs() < 0.01, "the band is twice as thick on the page: {before} pt and {after} pt");
+    assert_eq!(band_px(&s), (4.0, 4.0), "the band keeps its own pixels");
+    s.run("edit.undo", &json!({})).unwrap();
+    let undone = super::selected_border(&s).expect("a border").weight;
+    assert!((undone - before).abs() < 0.01, "the weight follows the picture back: {undone} pt");
+}
+
+/// #9231: a band in the older pixels is drawn again when a resize changes the ratio between the
+/// page's scale on the two axes: it keeps its own pixels, and its dots come out round on the
+/// page at the new size.
+#[test]
+fn picture_border_pixel_dots_are_drawn_again_when_the_picture_is_squashed() {
+    let data = super::super::insert::base64_encode(&png(400, 200));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 100.0})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "width": 4, "dash": "dot"})).unwrap();
+    // The picture is twice as wide on the page and as tall as it was: the scale on the two
+    // axes is no longer the same ratio, so the dots drawn for the old one are not round here.
+    s.run("picture.size", &json!({"width": 200.0, "height": 50.0, "lockAspect": false})).unwrap();
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, w, h, .. } = o else { panic!("a picture") };
+    let img = picture_bitmap(&s);
+    let base = s.picture_looks.get(&media).expect("a look").base.clone();
+    let (base_w, base_h) = wordcraft_render::image_size(s.doc.media.get(&base).unwrap().as_slice()).unwrap();
+    assert_eq!((img.width() - base_w, img.height() - base_h), (8, 8), "the band keeps its four pixels on both axes");
+    // The band on the top, in the picture's own pixels: the rows above the picture's own
+    // pixels, which the border's colour is not.
+    let middle = img.width() / 2;
+    let band = (0..img.height())
+        .find(|y| {
+            let p = img.get_pixel(middle, *y).0;
+            p[3] == 255 && !(p[0] == 255 && p[1] == 0 && p[2] == 0)
+        })
+        .expect("the picture's own pixels");
+    // The dot as coverage, its soft edge included: a band four pixels thick holds a dot two
+    // pixels wide, and counting whole pixels could not tell that one from one three wide.
+    let cover = |x: u32, y: u32| img.get_pixel(x, y).0[3] as f32 / 255.0;
+    let column = |x: u32| (0..band).map(|y| cover(x, y)).fold(0.0f32, f32::max);
+    let first = (0..img.width()).find(|x| column(*x) > 0.0).expect("a dot");
+    let mut last = first;
+    while last + 1 < img.width() && column(last + 1) > 0.0 {
+        last += 1;
+    }
+    let wide_px: f32 = (first..=last).map(column).sum();
+    let tall_px: f32 = (0..band).map(|y| (first..=last).map(|x| cover(x, y)).fold(0.0f32, f32::max)).sum();
+    // The dot's own size on the page: it is a circle there, to within the picture's own pixel
+    // on the wider axis, which is as wide as the dot's soft edge.
+    let wide = wide_px * w / img.width() as f32;
+    let tall = tall_px * h / img.height() as f32;
+    let pixel = w / img.width() as f32;
+    assert!((wide - tall).abs() <= pixel + 0.001, "the dot is {wide} pt wide and {tall} pt tall on the page");
+}
+
+/// #9231: a style that grows the bitmap is measured against for a band in the older pixels too:
+/// the band keeps its own pixels, and the weight it is thick on the page is its share of the
+/// drawn bitmap, the style and both bands included.
+#[test]
+fn picture_border_pixel_width_follows_the_bitmap_a_style_grew() {
+    let data = super::super::insert::base64_encode(&png(400, 200));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.size", &json!({"width": 100.0})).unwrap();
+    s.run("picture.style", &json!({"style": "thickFrame"})).unwrap();
+    s.run("picture.border", &json!({"width": 4})).unwrap();
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { w, .. } = o else { panic!("a picture") };
+    let img = picture_bitmap(&s);
+    assert_eq!(band_px(&s), (4.0, 4.0), "the band keeps its own pixels");
+    let weight = super::selected_border(&s).expect("a border").weight;
+    let on_page = 4.0 * w / img.width() as f32;
+    assert!((weight - on_page).abs() < 0.01, "the weight is the band's thickness on the page: {weight} pt and {on_page} pt");
+}
+
+/// #9231: an edit that starts from the picture's current bitmap (Compress Pictures) draws
+/// the border again on its result, so No Outline still takes the border away afterwards.
+#[test]
+fn picture_border_survives_an_edit_that_derives_a_new_bitmap() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "width": 4})).unwrap();
+    let corner = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8();
+        img.get_pixel(0, 0).0
+    };
+    assert_eq!(corner(&s), [255, 0, 0, 255], "the band's corner is the border colour");
+    s.run("picture.compress", &json!({"maxPixels": 32})).unwrap();
+    assert_eq!(corner(&s), [255, 0, 0, 255], "the compressed picture keeps the border");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert_ne!(corner(&s), [255, 0, 0, 255], "No Outline takes the border away after the compression");
+}
+
+/// #9231: No Outline after Compress Pictures leaves the picture on the compressed bitmap, and
+/// that bitmap still chains onto the original: Reset Picture and the original size find it.
+#[test]
+fn picture_border_removal_after_compression_keeps_the_original_size() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 6})).unwrap();
+    s.run("picture.compress", &json!({"maxPixels": 32})).unwrap();
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    let original = super::picture::original_media(&s).unwrap();
+    let bytes = s.doc.media.get(&original).cloned().expect("the original bitmap is still in the document");
+    let img = wordcraft_geom::picture::decode_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (100, 50), "the original bitmap, not the compressed one");
+}
+
+/// #9231: Compress Pictures brings what the picture shows within the limit, border included:
+/// the border is drawn again on the result, so it stays a border.
+#[test]
+fn picture_compress_keeps_the_border_within_the_limit() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "width": 4})).unwrap();
+    s.run("picture.compress", &json!({"maxPixels": 32})).unwrap();
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8();
+    assert!(img.width().max(img.height()) <= 32, "the picture shows {}x{} pixels", img.width(), img.height());
+    assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255], "the border is drawn again on the compressed picture");
+    assert!(picture_border(&s).is_some(), "and can still be taken away");
+}
+
+/// #9231: a limit the border alone does not fit in is refused, and the picture is left as it was,
+/// rather than a compression that comes back over the limit.
+#[test]
+fn picture_compress_refuses_a_limit_the_border_does_not_fit_in() {
+    let data = super::super::insert::base64_encode(&png(100, 50));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"width": 20})).unwrap();
+    let shown = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        let img = wordcraft_geom::picture::decode_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap();
+        (media, img.width(), img.height())
+    };
+    let before = shown(&s);
+    let e = s.run("picture.compress", &json!({"maxPixels": 32})).unwrap_err().to_string();
+    assert!(e.contains("border"), "{e}");
+    assert_eq!(shown(&s), before, "the picture is as it was");
+}
+
+/// #9231: a width that is not a number is refused, and a width out of range is clamped: the
+/// picture keeps its border colour either way.
+#[test]
+fn picture_border_refuses_a_width_it_cannot_read() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "00FF00"})).unwrap();
+    assert!(s.run("picture.border", &json!({"width": "wide"})).is_err(), "a width that is not a number is refused");
+    let border = super::selected_border(&s).expect("a border");
+    assert_eq!(border.color, Rgb(0, 255, 0), "the border keeps its colour");
+    s.run("picture.border", &json!({"width": -1})).unwrap();
+    let border = super::selected_border(&s).expect("a border");
+    assert_eq!(border.px, Some(1), "a negative width is the narrowest border");
+    s.run("picture.border", &json!({"width": 5000})).unwrap();
+    let border = super::selected_border(&s).expect("a border");
+    assert_eq!(border.px, Some(200), "a width out of range is clamped");
+}
+
+/// #9231: a crop that changes the size draws the border again, and the command returns the
+/// picture as it is afterwards.
+#[test]
+fn picture_crop_with_a_size_returns_the_picture_after_the_border_is_drawn() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"weight": 2.0})).unwrap();
+    let out = s.run("picture.crop", &json!({"width": 40.0, "height": 20.0})).unwrap();
+    let (_, o) = selected(&s).unwrap();
+    let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+    let returned = out.get("object").and_then(|o| o.get("media")).and_then(Value::as_str);
+    assert_eq!(returned, Some(media.as_str()), "the command returns the picture as it is, in the envelope it returns without a size");
+}
+
+/// #9231: a dash pick draws the border in dashes, with the gaps left empty, and keeps the
+/// picture's border colour and weight.
+#[test]
+fn picture_border_dash_leaves_the_gaps_empty() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "weight": 2.0})).unwrap();
+    let before = picture_border(&s).expect("a border");
+    assert!(before.dash.is_solid(), "a border is solid until a dash is picked");
+    s.run("picture.border", &json!({"dash": "dash"})).unwrap();
+    let after = picture_border(&s).expect("a border");
+    assert_eq!(after.color, before.color, "the dash keeps the colour");
+    assert_eq!(after.weight, before.weight, "the dash keeps the weight");
+    assert!(!after.dash.is_solid(), "the dash is the one that was picked");
+    // The band along the top is painted in stretches, with gaps left empty.
+    let img = picture_bitmap(&s);
+    let band: Vec<u8> = (0..img.width()).map(|x| img.get_pixel(x, 0).0[3]).collect();
+    assert!(band.contains(&255), "the dashes are painted");
+    assert!(band.contains(&0), "the gaps are empty");
+}
+
+/// #9231: a dash the engine does not know is refused, and the picture keeps its border.
+#[test]
+fn picture_border_refuses_a_dash_it_cannot_read() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("picture.border", &json!({"weight": 2.0})).unwrap();
+    let before = picture_border(&s).expect("a border");
+    let e = s.run("picture.border", &json!({"dash": "zigzag"})).unwrap_err().to_string();
+    assert!(e.contains("unknown dash"), "{e}");
+    assert_eq!(picture_border(&s), Some(before.clone()), "the border is as it was");
 }
 
 /// #2019: Insert › Shapes adds each new shape beside the selected one, as Word draws it, so
