@@ -694,6 +694,9 @@ fn interrupted_in_place_save_backup_is_discovered_restored_and_discarded() {
         destination: dest.clone(),
         name: "contract.docx".into(),
         saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
     };
     fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
 
@@ -725,6 +728,9 @@ fn interrupted_in_place_save_backup_is_discovered_restored_and_discarded() {
         destination: dest.clone(),
         name: "contract.docx".into(),
         saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
     };
     fs::write(ip_dir2.join("manifest.json"), serde_json::to_vec(&manifest2).unwrap()).unwrap();
 
@@ -756,8 +762,16 @@ fn in_place_backup_survives_failed_snapshot_save_and_prunes_on_commit() {
     let ip_dir = in_place_dir(&profile.0).join(&id);
     private_dir(&ip_dir).unwrap();
     fs::write(ip_dir.join("backup.bin"), &orig_bytes).unwrap();
-    let manifest =
-        InPlaceBackupManifest { version: 1, id: id.clone(), destination: dest.clone(), name: "report.docx".into(), saved_at: crate::cmd::now_iso() };
+    let manifest = InPlaceBackupManifest {
+        version: 1,
+        id: id.clone(),
+        destination: dest.clone(),
+        name: "report.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
+    };
     fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
 
     // Exhaust disk budget via another record so Store::save fails before committing.
@@ -806,6 +820,9 @@ fn in_place_discovery_accepts_up_to_300_mib_and_rejects_above() {
         destination: profile.0.join("big.docx"),
         name: "big.docx".into(),
         saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
     };
     fs::write(dir_ok.join("manifest.json"), serde_json::to_vec(&m_ok).unwrap()).unwrap();
 
@@ -825,6 +842,9 @@ fn in_place_discovery_accepts_up_to_300_mib_and_rejects_above() {
         destination: profile.0.join("too-big.docx"),
         name: "too-big.docx".into(),
         saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
     };
     fs::write(dir_over.join("manifest.json"), serde_json::to_vec(&m_over).unwrap()).unwrap();
 
@@ -852,6 +872,9 @@ fn committing_snapshot_retires_in_place_backup_while_keeping_staged_separately_r
         destination: dest.clone(),
         name: "contract.docx".into(),
         saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
     };
     fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
 
@@ -898,6 +921,9 @@ fn scan_in_place_ignores_would_block_and_reports_non_contention_lock_errors() {
         destination: profile.0.join("note.docx"),
         name: "note.docx".into(),
         saved_at: crate::cmd::now_iso(),
+        external_backup: None,
+        expires_at_unix_secs: None,
+        routine_retention: false,
     };
     fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
 
@@ -930,4 +956,113 @@ fn scan_in_place_ignores_would_block_and_reports_non_contention_lock_errors() {
     fs::create_dir(&reg_lock_path).unwrap();
     let mut store_reg_err = Store::new(profile.0.clone()).unwrap();
     assert!(store_reg_err.scan().is_err());
+}
+
+#[test]
+fn retained_move_aside_backup_expires_on_scan_and_is_reclaimable_via_file_recover() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("contract.docx");
+    let orig_bytes = crate::io::save_bytes("contract.docx", &Document::from_text("Retained original.")).unwrap();
+
+    // 1. Active routine retained backup: does not pollute recovery_documents(), counts as retained, and is reclaimable.
+    let active_dir = files.0.join(".wordcraft-save-backup-dir-100-1.tmp");
+    private_dir(&active_dir).unwrap();
+    let active_orig = active_dir.join("backup.orig");
+    fs::write(&active_orig, &orig_bytes).unwrap();
+    let active_id = new_id().unwrap();
+    let active_ip_dir = in_place_dir(&profile.0).join(&active_id);
+    private_dir(&active_ip_dir).unwrap();
+    let active_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: active_id,
+        destination: dest.clone(),
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(active_orig),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: true,
+    };
+    fs::write(active_ip_dir.join("manifest.json"), serde_json::to_vec(&active_manifest).unwrap()).unwrap();
+
+    // 2. Expired retained backup: swept automatically during initial scan().
+    let expired_dir = files.0.join(".wordcraft-save-backup-dir-100-2.tmp");
+    private_dir(&expired_dir).unwrap();
+    let expired_orig = expired_dir.join("backup.orig");
+    fs::write(&expired_orig, &orig_bytes).unwrap();
+    let expired_id = new_id().unwrap();
+    let expired_ip_dir = in_place_dir(&profile.0).join(&expired_id);
+    private_dir(&expired_ip_dir).unwrap();
+    let expired_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: expired_id,
+        destination: dest.clone(),
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(expired_orig),
+        expires_at_unix_secs: Some(1),
+        routine_retention: true,
+    };
+    fs::write(expired_ip_dir.join("manifest.json"), serde_json::to_vec(&expired_manifest).unwrap()).unwrap();
+
+    // 3. Stale registration whose external backup was already pruned: swept automatically on scan().
+    let stale_id = new_id().unwrap();
+    let stale_ip_dir = in_place_dir(&profile.0).join(&stale_id);
+    private_dir(&stale_ip_dir).unwrap();
+    let stale_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: stale_id,
+        destination: dest.clone(),
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(files.0.join(".wordcraft-save-backup-dir-100-3.tmp").join("backup.orig")),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: true,
+    };
+    fs::write(stale_ip_dir.join("manifest.json"), serde_json::to_vec(&stale_manifest).unwrap()).unwrap();
+
+    let mut s = session(&profile.0);
+    assert!(!expired_dir.exists(), "expired backup dir must be removed on scan");
+    assert!(!expired_ip_dir.exists(), "expired recovery registration must be removed on scan");
+    assert!(!stale_ip_dir.exists(), "stale registration must be removed on scan");
+    assert!(s.recovery_documents().is_empty(), "routine retained backup must not trigger crash recovery list");
+    assert_eq!(s.recovery_retained_backup_count(), 1);
+
+    let status = s.run("file.recover", &json!({})).unwrap();
+    assert_eq!(status["retainedBackupCount"], 1);
+
+    s.run("file.recover", &json!({"reclaimBackups": true})).unwrap();
+    settle(&mut s);
+    assert_eq!(s.recovery_retained_backup_count(), 0);
+    assert!(!active_dir.exists(), "reclaiming backups must remove retained backup folder");
+    assert!(!active_ip_dir.exists(), "reclaiming backups must remove recovery registration");
+
+    // 4. Non-routine retained backup (e.g. concurrent modification): listed in recovery_documents() and discardable.
+    let conflict_dir = files.0.join(".wordcraft-save-backup-dir-100-4.tmp");
+    private_dir(&conflict_dir).unwrap();
+    let conflict_orig = conflict_dir.join("backup.orig");
+    fs::write(&conflict_orig, &orig_bytes).unwrap();
+    let conflict_id = new_id().unwrap();
+    let conflict_ip_dir = in_place_dir(&profile.0).join(&conflict_id);
+    private_dir(&conflict_ip_dir).unwrap();
+    let conflict_manifest = InPlaceBackupManifest {
+        version: 1,
+        id: conflict_id.clone(),
+        destination: dest,
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(conflict_orig),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: false,
+    };
+    fs::write(conflict_ip_dir.join("manifest.json"), serde_json::to_vec(&conflict_manifest).unwrap()).unwrap();
+
+    let mut s2 = session(&profile.0);
+    assert_eq!(s2.recovery_retained_backup_count(), 0);
+    assert_eq!(s2.recovery_documents().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec![conflict_id.as_str()]);
+    s2.run("file.recover", &json!({"discard": conflict_id})).unwrap();
+    settle(&mut s2);
+    assert!(s2.recovery_documents().is_empty());
+    assert!(!conflict_dir.exists(), "discarding a conflicted retained backup must remove its folder");
+    assert!(!conflict_ip_dir.exists(), "discarding must remove recovery registration");
 }

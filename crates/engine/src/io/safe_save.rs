@@ -22,6 +22,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::recovery::{InPlaceBackupManifest, MAX_IN_PLACE_BACKUP_BYTES, in_place_dir, lock_in_place_registration, new_record_id};
 
+/// Maximum lifetime for retained sibling move-aside backup folders before automatic expiry.
+const RETAINED_BACKUP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// Minimum age before cleaning an empty/probe-only leftover backup folder so concurrent probes are not interrupted.
+const RETAINED_PROBE_ORPHAN_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+/// Maximum number of retained move-aside backup folders kept per destination folder.
+const MAX_RETAINED_BACKUP_DIRS_PER_FOLDER: usize = 2;
+
 /// Specific destination files on confirmed network volumes where replacement already failed and
 /// deleting the sibling staged temporary file after an in-place commit was denied
 /// (`PermissionDenied`, e.g. a Create+Write without Delete share). Tracked per-destination with
@@ -652,7 +659,7 @@ fn reusable_undeletable_in_place_record(destination: &Path, ops: &impl SaveOps) 
         clear_undeletable_in_place_record(&record);
         return None;
     };
-    if !meta.is_file() || meta.file_type().is_symlink() || (cfg!(windows) && meta.permissions().readonly()) {
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.permissions().readonly() {
         clear_undeletable_in_place_record(&record);
         return None;
     }
@@ -668,7 +675,7 @@ fn reusable_undeletable_in_place_record(destination: &Path, ops: &impl SaveOps) 
     }
     if matches!(fs::symlink_metadata(&record.leftover_temp), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         if let Some(dir) = &record.leftover_dir {
-            cleanup_probe_dir(dir, ops);
+            let _ = cleanup_backup_dir(dir, ops);
         }
         clear_undeletable_in_place_record(&record);
         return None;
@@ -680,14 +687,14 @@ fn reusable_undeletable_in_place_record(destination: &Path, ops: &impl SaveOps) 
     match ops.remove_file(&record.leftover_temp) {
         Ok(()) => {
             if let Some(dir) = &record.leftover_dir {
-                cleanup_probe_dir(dir, ops);
+                let _ = cleanup_backup_dir(dir, ops);
             }
             clear_undeletable_in_place_record(&record);
             None
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(dir) = &record.leftover_dir {
-                cleanup_probe_dir(dir, ops);
+                let _ = cleanup_backup_dir(dir, ops);
             }
             clear_undeletable_in_place_record(&record);
             None
@@ -731,16 +738,115 @@ fn opened_destination_matches_record(_dst: &File, destination: &Path, original_m
     true
 }
 
-fn cleanup_probe_dir(dir: &Path, ops: &impl SaveOps) {
-    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+fn is_backup_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.starts_with(".wordcraft-save-backup-dir-") && n.ends_with(".tmp"))
+}
+
+fn backup_dir_seq_key(path: &Path) -> Option<(u64, u64)> {
+    let name = path.file_name()?.to_str()?;
+    let inner = name.strip_prefix(".wordcraft-save-backup-dir-")?.strip_suffix(".tmp")?;
+    let (pid, seq) = inner.rsplit_once('-')?;
+    Some((pid.parse().ok()?, seq.parse().ok()?))
+}
+
+fn is_backup_file_locked(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) else {
+            return false;
+        };
+        matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn cleanup_backup_dir(dir: &Path, ops: &impl SaveOps) -> bool {
+    let Some(name) = dir.file_name() else {
+        return false;
+    };
+    if !is_backup_dir_name(name) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    for file_name in ["backup.orig", "probe-1", "probe-2"] {
+        let file_path = dir.join(file_name);
+        if let Err(e) = ops.remove_file(&file_path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return false;
+        }
+    }
+    match ops.remove_dir(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn prune_retained_backup_dirs(destination: &Path, keep_dir: Option<&Path>, ops: &impl SaveOps) {
+    let parent = match destination.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
-    if !name.starts_with(".wordcraft-save-backup-dir-") {
-        return;
+    let now = std::time::SystemTime::now();
+    let mut retained_with_orig: Vec<(std::time::SystemTime, Option<(u64, u64)>, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_backup_dir_name(&entry.file_name()) || keep_dir.is_some_and(|k| k == path) {
+            continue;
+        }
+        let Ok(dir_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+            continue;
+        }
+        let orig_path = path.join("backup.orig");
+        match fs::symlink_metadata(&orig_path) {
+            Ok(orig_meta) => {
+                if !orig_meta.is_file() || orig_meta.file_type().is_symlink() {
+                    continue;
+                }
+                if is_backup_file_locked(&orig_path) {
+                    continue;
+                }
+                let activity_time = match (dir_meta.modified().ok(), orig_meta.modified().ok()) {
+                    (Some(d), Some(f)) => d.max(f),
+                    (Some(t), None) | (None, Some(t)) => t,
+                    (None, None) => std::time::UNIX_EPOCH,
+                };
+                if now.duration_since(activity_time).is_ok_and(|age| age >= RETAINED_BACKUP_MAX_AGE) {
+                    let _ = cleanup_backup_dir(&path, ops);
+                } else {
+                    retained_with_orig.push((activity_time, backup_dir_seq_key(&path), path));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if dir_meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= RETAINED_PROBE_ORPHAN_MIN_AGE) {
+                    let _ = cleanup_backup_dir(&path, ops);
+                }
+            }
+            Err(_) => {}
+        }
     }
-    let _ = ops.remove_file(&dir.join("probe-1"));
-    let _ = ops.remove_file(&dir.join("probe-2"));
-    let _ = ops.remove_dir(dir);
+    retained_with_orig.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+    let keep_others = MAX_RETAINED_BACKUP_DIRS_PER_FOLDER.saturating_sub(usize::from(keep_dir.is_some()));
+    for (_, _, dir) in retained_with_orig.into_iter().skip(keep_others) {
+        let _ = cleanup_backup_dir(&dir, ops);
+    }
 }
 
 fn record_undeletable_in_place_dest_with_dir(destination: &Path, leftover_temp: &Path, leftover_dir: Option<PathBuf>) {
@@ -1112,7 +1218,16 @@ impl PrivateBackup {
             let mut manifest_file = open_private_file_rw(&manifest_path, true)?;
             let name = destination.file_name().map_or_else(|| destination.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
             let canonical_dest = fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
-            let manifest = InPlaceBackupManifest { version: 1, id, destination: canonical_dest, name, saved_at: crate::cmd::now_iso() };
+            let manifest = InPlaceBackupManifest {
+                version: 1,
+                id,
+                destination: canonical_dest,
+                name,
+                saved_at: crate::cmd::now_iso(),
+                external_backup: None,
+                expires_at_unix_secs: None,
+                routine_retention: false,
+            };
             let encoded = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
             manifest_file.write_all(&encoded)?;
             manifest_file.flush()?;
@@ -1158,6 +1273,73 @@ impl PrivateBackup {
         drop(self.owner_lock.take());
         self.backup_path
     }
+}
+
+fn register_retained_move_aside_backup(
+    recovery_root: Option<&Path>,
+    destination: &Path,
+    backup_file: &Path,
+    routine_retention: bool,
+    ttl: std::time::Duration,
+) {
+    let Some(recovery_root) = recovery_root else {
+        return;
+    };
+    let res = (|| -> io::Result<()> {
+        let base = resolve_private_backup_base(Some(recovery_root))?;
+        let mut reg_lock = Some(lock_in_place_registration(&base)?);
+        let (id, record_dir) = create_exclusive_backup_dir(&base)?;
+        let result = (|| -> io::Result<()> {
+            #[cfg(unix)]
+            verify_unix_private_dir(&record_dir, &base)?;
+            let lock_path = record_dir.join("owner.lock");
+            let owner_lock = open_private_file_rw(&lock_path, true)?;
+            owner_lock.try_lock().map_err(|e| io::Error::other(format!("cannot lock backup registration: {e}")))?;
+            drop(reg_lock.take());
+
+            let manifest_path = record_dir.join("manifest.json");
+            let mut manifest_file = open_private_file_rw(&manifest_path, true)?;
+            let name = destination.file_name().map_or_else(|| destination.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+            let canonical_dest = fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+            let canonical_backup = fs::canonicalize(backup_file).unwrap_or_else(|_| backup_file.to_path_buf());
+            let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let manifest = InPlaceBackupManifest {
+                version: 1,
+                id,
+                destination: canonical_dest,
+                name,
+                saved_at: crate::cmd::now_iso(),
+                external_backup: Some(canonical_backup),
+                expires_at_unix_secs: Some(now_secs.saturating_add(ttl.as_secs())),
+                routine_retention,
+            };
+            let encoded = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
+            manifest_file.write_all(&encoded)?;
+            manifest_file.flush()?;
+            sync_file(&manifest_file)?;
+            drop(manifest_file);
+            let _ = sync_dir(&record_dir);
+            let _ = sync_dir(&base);
+            drop(owner_lock);
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&record_dir);
+        }
+        result
+    })();
+    if let Err(e) = res {
+        log::warn!(
+            "saved to {}, and retained backup at {}, but registering it with recovery failed ({e})",
+            destination.display(),
+            backup_file.display()
+        );
+    }
+}
+
+fn retain_move_aside_backup(recovery_root: Option<&Path>, destination: &Path, holder: &BackupHolder, routine_retention: bool, ops: &impl SaveOps) {
+    register_retained_move_aside_backup(recovery_root, destination, holder.path(), routine_retention, RETAINED_BACKUP_MAX_AGE);
+    prune_retained_backup_dirs(destination, Some(&holder.dir), ops);
 }
 
 enum WriteNewError {
@@ -1255,6 +1437,10 @@ fn open_protected_destination_handle(destination: &Path) -> io::Result<(File, fs
     if !eligible_existing_regular_file(destination) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "destination is not a writable regular file"));
     }
+    let pre_meta = fs::symlink_metadata(destination)?;
+    if pre_meta.permissions().readonly() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file is read-only"));
+    }
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     #[cfg(unix)]
@@ -1290,7 +1476,7 @@ fn open_protected_destination_handle(destination: &Path) -> io::Result<(File, fs
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "destination is not a writable regular file"));
         }
     }
-    if cfg!(windows) && meta.permissions().readonly() {
+    if meta.permissions().readonly() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file is read-only"));
     }
     Ok((file, meta))
@@ -1841,7 +2027,7 @@ impl Temporary {
         {
             return Err(self.discard_reporting(err, ops));
         }
-        let leftover_dir = match self.try_backup_rename(destination, check, ops) {
+        let leftover_dir = match self.try_backup_rename(destination, save.recovery_root, check, ops) {
             BackupRename::Committed => {
                 clear_undeletable_in_place_dest(destination);
                 return Ok(meta);
@@ -1890,6 +2076,7 @@ impl Temporary {
     fn try_backup_rename(
         &mut self,
         destination: &Path,
+        recovery_root: Option<&Path>,
         check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
         ops: &impl SaveOps,
     ) -> BackupRename {
@@ -1945,12 +2132,15 @@ impl Temporary {
                                             holder.path().display()
                                         );
                                     }
+                                    prune_retained_backup_dirs(destination, None, ops);
                                 } else {
                                     log::warn!(
-                                        "saved to {}, and preserved the backup at {} because Unix locks cannot exclude writers that already opened the original",
+                                        "saved to {}, and preserved the backup at {} for up to {}h because Unix locks cannot exclude writers that already opened the original",
                                         destination.display(),
-                                        holder.path().display()
+                                        holder.path().display(),
+                                        RETAINED_BACKUP_MAX_AGE.as_secs() / 3600
                                     );
+                                    retain_move_aside_backup(recovery_root, destination, &holder, true, ops);
                                 }
                             }
                             Ok(_) => {
@@ -1959,6 +2149,7 @@ impl Temporary {
                                     destination.display(),
                                     holder.path().display()
                                 );
+                                retain_move_aside_backup(recovery_root, destination, &holder, false, ops);
                             }
                             Err(verify_err) => {
                                 log::warn!(
@@ -1966,6 +2157,7 @@ impl Temporary {
                                     destination.display(),
                                     holder.path().display()
                                 );
+                                retain_move_aside_backup(recovery_root, destination, &holder, false, ops);
                             }
                         }
                     }
@@ -1976,10 +2168,12 @@ impl Temporary {
                             destination.display(),
                             holder.path().display()
                         );
+                        retain_move_aside_backup(recovery_root, destination, &holder, false, ops);
                     }
                     (_, None) => {
                         drop(state);
                         log::warn!("saved to {}, and preserved the unverified backup at {}", destination.display(), holder.path().display());
+                        retain_move_aside_backup(recovery_root, destination, &holder, false, ops);
                     }
                 }
                 BackupRename::Committed
@@ -3368,5 +3562,89 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"Replacement.");
         let backup_dir = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).expect("backup dir should be kept");
         assert_eq!(fs::read(backup_dir.join("backup.orig")).unwrap(), b"Original locked.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_open_protected_destination_handle_rejects_readonly_while_move_aside_allows_it() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Read-only on Unix.").unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+
+        assert!(eligible_existing_regular_file(&path), "move-aside must remain eligible for read-only files on Unix");
+        let err = open_protected_destination_handle(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("read-only"), "{err}");
+
+        let mut writable = fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+        let _ = fs::set_permissions(&path, writable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_aside_bounds_retained_unix_backups_by_count_and_age_and_cleans_backup_orig() {
+        struct NoReplaceRenameOps {
+            destination: PathBuf,
+        }
+        impl SaveOps for NoReplaceRenameOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && to.exists() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Version 0.").unwrap();
+
+        let expired_dir = d.0.join(".wordcraft-save-backup-dir-old-0.tmp");
+        fs::create_dir(&expired_dir).unwrap();
+        let expired_file = expired_dir.join("backup.orig");
+        fs::write(&expired_file, b"Expired original.").unwrap();
+        let old_time = std::time::SystemTime::now() - RETAINED_BACKUP_MAX_AGE - std::time::Duration::from_secs(60);
+        File::options().write(true).open(&expired_file).unwrap().set_modified(old_time).unwrap();
+        File::open(&expired_dir).unwrap().set_modified(old_time).unwrap();
+
+        let mut ops = NoReplaceRenameOps { destination: path.clone() };
+        let save = SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: false, recovery_root: None };
+        for i in 1..=5 {
+            let content = format!("Version {i}.");
+            write_checked_with_ops(&path, content.as_bytes(), save, |_| Ok(()), &mut ops).unwrap();
+        }
+        assert!(!expired_dir.exists(), "expired backup dir and backup.orig must be cleaned up");
+        let backup_dirs: Vec<PathBuf> = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
+        assert_eq!(backup_dirs.len(), MAX_RETAINED_BACKUP_DIRS_PER_FOLDER);
+        let retained_contents: Vec<Vec<u8>> = backup_dirs.iter().map(|dir| fs::read(dir.join("backup.orig")).unwrap()).collect();
+        assert!(retained_contents.iter().any(|b| b == b"Version 4."), "latest overwritten version should remain protected");
+
+        let probe_and_orig = d.0.join(".wordcraft-save-backup-dir-mix-9.tmp");
+        fs::create_dir(&probe_and_orig).unwrap();
+        fs::write(probe_and_orig.join("backup.orig"), b"orig").unwrap();
+        fs::write(probe_and_orig.join("probe-1"), b"1").unwrap();
+        fs::write(probe_and_orig.join("probe-2"), b"2").unwrap();
+        assert!(cleanup_backup_dir(&probe_and_orig, &RealOps));
+        assert!(!probe_and_orig.exists());
     }
 }

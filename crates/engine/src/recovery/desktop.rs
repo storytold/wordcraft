@@ -64,6 +64,12 @@ pub(crate) struct InPlaceBackupManifest {
     pub destination: PathBuf,
     pub name: String,
     pub saved_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_backup: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_secs: Option<u64>,
+    #[serde(default)]
+    pub routine_retention: bool,
 }
 #[derive(Clone)]
 struct InPlaceEntry {
@@ -105,6 +111,65 @@ pub(crate) fn lock_in_place_registration(base: &Path) -> io::Result<File> {
 }
 pub(crate) fn new_record_id() -> Result<String, String> {
     new_id()
+}
+fn unix_secs_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+fn is_valid_external_backup_path(path: &Path) -> bool {
+    if !path.is_absolute() || path.file_name() != Some(std::ffi::OsStr::new("backup.orig")) {
+        return false;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !dir_name.starts_with(".wordcraft-save-backup-dir-") || !dir_name.ends_with(".tmp") {
+        return false;
+    }
+    if fs::symlink_metadata(dir).is_ok_and(|m| !m.is_dir() || m.file_type().is_symlink()) {
+        return false;
+    }
+    if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file() || m.file_type().is_symlink()) {
+        return false;
+    }
+    true
+}
+fn cleanup_external_backup(path: &Path, check_lock: bool) -> io::Result<()> {
+    if !is_valid_external_backup_path(path) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid retained backup path"));
+    }
+    let Some(dir) = path.parent() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "retained backup missing parent folder"));
+    };
+    #[cfg(unix)]
+    if check_lock {
+        use std::os::unix::fs::OpenOptionsExt;
+        match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+            Ok(file) => {
+                if let Err(fs::TryLockError::WouldBlock) = file.try_lock() {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = check_lock;
+    for file_path in [path.to_path_buf(), dir.join("probe-1"), dir.join("probe-2")] {
+        if let Err(e) = fs::remove_file(&file_path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+    }
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 fn private_dir(path: &Path) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
@@ -404,10 +469,61 @@ impl Store {
             }
             return Ok(None);
         }
-        let backup_path = dir.join("backup.bin");
         let manifest = read_in_place_manifest(&manifest_path, id).map_err(|err| {
             log::warn!("recovery: unreadable {}: {err}", manifest_path.display());
         })?;
+        if let Some(ext_path) = &manifest.external_backup {
+            if !is_valid_external_backup_path(ext_path) {
+                log::warn!("recovery: invalid retained backup path {}", ext_path.display());
+                drop(guard);
+                return Err(());
+            }
+            match fs::symlink_metadata(ext_path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let parent_folder_exists = ext_path.parent().and_then(Path::parent).is_some_and(Path::exists);
+                    let expired = manifest.expires_at_unix_secs.is_some_and(|exp| unix_secs_now() >= exp);
+                    drop(guard);
+                    if (parent_folder_exists || expired)
+                        && let Err(err) = self.discard_in_place_dir(id, dir)
+                    {
+                        log::warn!("recovery: cannot clean stale retained backup registration: {err}");
+                    }
+                    return Ok(None);
+                }
+                Err(e) => {
+                    drop(guard);
+                    log::warn!("recovery: unreadable retained backup {}: {e}", ext_path.display());
+                    return Err(());
+                }
+                Ok(m) => {
+                    if !m.is_file() || m.file_type().is_symlink() {
+                        drop(guard);
+                        log::warn!("recovery: invalid retained backup {}", ext_path.display());
+                        return Err(());
+                    }
+                }
+            }
+            if manifest.expires_at_unix_secs.is_some_and(|exp| unix_secs_now() >= exp) {
+                match cleanup_external_backup(ext_path, true) {
+                    Ok(()) => {
+                        drop(guard);
+                        if let Err(err) = self.discard_in_place_dir(id, dir) {
+                            log::warn!("recovery: cannot clean expired retained backup registration: {err}");
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        log::warn!("recovery: cannot clean expired retained backup {}: {e}", ext_path.display());
+                    }
+                }
+            }
+            drop(guard);
+            let backup_path = ext_path.clone();
+            let info = RecoveryInfo { id: id.to_owned(), name: manifest.name.clone(), saved_at: manifest.saved_at.clone() };
+            return Ok(Some(InPlaceEntry { info, manifest, dir: dir.to_path_buf(), backup_path }));
+        }
+        let backup_path = dir.join("backup.bin");
         let valid_backup =
             fs::symlink_metadata(&backup_path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= MAX_IN_PLACE_BACKUP_BYTES);
         drop(guard);
@@ -423,10 +539,18 @@ impl Store {
             .entries
             .values()
             .map(|e| e.info.clone())
-            .chain(self.in_place_entries.iter().filter(|(id, _)| !self.entries.contains_key(*id)).map(|(_, e)| e.info.clone()))
+            .chain(
+                self.in_place_entries
+                    .iter()
+                    .filter(|(id, e)| !e.manifest.routine_retention && !self.entries.contains_key(*id))
+                    .map(|(_, e)| e.info.clone()),
+            )
             .collect();
         v.sort_by(|a, b| b.saved_at.cmp(&a.saved_at).then(a.id.cmp(&b.id)));
         v
+    }
+    fn retained_backup_count(&self) -> usize {
+        self.in_place_entries.values().filter(|e| e.manifest.routine_retention).count()
     }
     fn disk_used(&self) -> Result<u64, String> {
         let mut used = 0u64;
@@ -436,6 +560,9 @@ impl Store {
             }
         }
         for e in self.in_place_entries.values() {
+            if e.manifest.external_backup.is_some() {
+                continue;
+            }
             for p in [&e.backup_path, &e.dir.join("staged.bin")] {
                 if let Ok(m) = fs::metadata(p) {
                     used = used.saturating_add(m.len());
@@ -564,12 +691,15 @@ impl Store {
         let (staged_id, staged_dir) = loop {
             let candidate_id = new_id()?;
             let candidate_dir = base.join(&candidate_id);
-            let mut b = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let b = {
                 use std::os::unix::fs::DirBuilderExt;
+                let mut b = fs::DirBuilder::new();
                 b.mode(0o700);
-            }
+                b
+            };
+            #[cfg(not(unix))]
+            let b = fs::DirBuilder::new();
             match b.create(&candidate_dir) {
                 Ok(()) => break (candidate_id, candidate_dir),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -585,6 +715,9 @@ impl Store {
                 destination: manifest.destination,
                 name: manifest.name,
                 saved_at: manifest.saved_at,
+                external_backup: None,
+                expires_at_unix_secs: None,
+                routine_retention: false,
             };
             let encoded = serde_json::to_vec(&staged_manifest).map_err(|e| e.to_string())?;
             let mut manifest_file = private_file(&staged_dir.join("manifest.json"), true).map_err(|e| e.to_string())?;
@@ -629,6 +762,13 @@ impl Store {
             return Ok(());
         }
         self.acquire_in_place(id, dir)?;
+        let manifest_path = dir.join("manifest.json");
+        if manifest_path.exists()
+            && let Ok(manifest) = read_in_place_manifest(&manifest_path, id)
+            && let Some(ext_path) = &manifest.external_backup
+        {
+            cleanup_external_backup(ext_path, false).map_err(|e| e.to_string())?;
+        }
         self.discard_in_place_files(dir)?;
         self.in_place_entries.remove(id);
         self.locks.remove(&(LockKind::InPlace, id.to_string()));
@@ -653,6 +793,22 @@ impl Store {
         let ip_dir = in_place_dir(&self.root).join(id);
         self.discard_in_place_dir(id, &ip_dir)?;
         Ok(())
+    }
+    fn reclaim_retained_backups(&mut self) -> Result<(), String> {
+        let targets: Vec<(String, PathBuf)> =
+            self.in_place_entries.iter().filter(|(_, e)| e.manifest.routine_retention).map(|(id, e)| (id.clone(), e.dir.clone())).collect();
+        let mut first_err = None;
+        for (id, dir) in targets {
+            if let Err(e) = self.discard_in_place_dir(&id, &dir)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
     fn discard_snapshot_dir(&mut self, id: &str, dir: &Path) -> Result<(), String> {
         self.acquire(id)?;
@@ -726,6 +882,7 @@ enum Job {
     /// Delete a record: an open document's copy it no longer needs, a closed document's, or one
     /// from an earlier run that the user discarded (`None`).
     Discard(String, Option<u64>),
+    ReclaimRetainedBackups,
 }
 enum Outcome {
     Done,
@@ -734,6 +891,7 @@ enum Outcome {
 }
 pub(crate) struct Event {
     documents: Vec<RecoveryInfo>,
+    retained_backup_count: usize,
     outcome: Result<Outcome, String>,
     /// The failure would repeat for the same document; see [`SaveError`].
     permanent: bool,
@@ -829,6 +987,7 @@ pub(crate) struct Recovery {
     rx: mpsc::Receiver<Event>,
     /// Every record the store found or wrote, this process's own included.
     pub documents: Vec<RecoveryInfo>,
+    pub retained_backup_count: usize,
     pub ready: bool,
     pub busy: bool,
     pub error: Option<String>,
@@ -852,13 +1011,30 @@ impl Recovery {
                 let mut store = match Store::new(store_root) {
                     Ok(s) => s,
                     Err(e) => {
-                        let _ = events.send(Event { documents: Vec::new(), outcome: Err(e), permanent: false, document: None, discard: None });
+                        let _ = events.send(Event {
+                            documents: Vec::new(),
+                            retained_backup_count: 0,
+                            outcome: Err(e),
+                            permanent: false,
+                            document: None,
+                            discard: None,
+                        });
                         wake();
                         return;
                     }
                 };
                 let initial = store.scan().map(|_| Outcome::Done);
-                if events.send(Event { documents: store.inventory(), outcome: initial, permanent: false, document: None, discard: None }).is_err() {
+                if events
+                    .send(Event {
+                        documents: store.inventory(),
+                        retained_backup_count: store.retained_backup_count(),
+                        outcome: initial,
+                        permanent: false,
+                        document: None,
+                        discard: None,
+                    })
+                    .is_err()
+                {
                     return;
                 }
                 wake();
@@ -881,18 +1057,41 @@ impl Recovery {
                             discard = Some(id);
                             r
                         }
+                        Job::ReclaimRetainedBackups => store.reclaim_retained_backups().map(|_| Outcome::Done),
                     };
                     if result.is_ok() {
                         (document, discard) = (None, None);
                     }
-                    if events.send(Event { documents: store.inventory(), outcome: result, permanent, document, discard }).is_err() {
+                    if events
+                        .send(Event {
+                            documents: store.inventory(),
+                            retained_backup_count: store.retained_backup_count(),
+                            outcome: result,
+                            permanent,
+                            document,
+                            discard,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                     wake();
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { root, tx, rx, documents: Vec::new(), ready: false, busy: true, error: None, alive: true, closed: Vec::new(), held: None })
+        Ok(Self {
+            root,
+            tx,
+            rx,
+            documents: Vec::new(),
+            retained_backup_count: 0,
+            ready: false,
+            busy: true,
+            error: None,
+            alive: true,
+            closed: Vec::new(),
+            held: None,
+        })
     }
     fn queue(&mut self, job: Job) -> Result<(), String> {
         if !self.alive {
@@ -922,6 +1121,7 @@ impl Recovery {
                 self.busy = false;
                 self.ready = true;
                 self.documents.clone_from(&e.documents);
+                self.retained_backup_count = e.retained_backup_count;
                 Some(e)
             }
             Err(mpsc::TryRecvError::Empty) => None,
@@ -1066,6 +1266,9 @@ impl Recovery {
     }
     pub fn refresh(&mut self) -> Result<(), String> {
         self.queue(Job::Scan)
+    }
+    pub fn reclaim_retained_backups(&mut self) -> Result<(), String> {
+        self.queue(Job::ReclaimRetainedBackups)
     }
 }
 

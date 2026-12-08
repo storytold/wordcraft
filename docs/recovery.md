@@ -82,9 +82,9 @@ interval, English fallback for new labels, and no cloud, version-history or brow
 
 ## Commands and verification
 
-`file.recover={}` reads cached `{enabled,busy,documents,error}`. Each document has `id`, `name`
-and `savedAt`. `{"refresh":true}`, `{"restore":"id"}` and `{"discard":"id"}` queue worker
-operations, and accept only listed ids. Poll until `busy` is false; inspect `error` for failure.
+`file.recover={}` reads cached `{enabled,busy,documents,retainedBackupCount,error}`. Each document has `id`, `name`
+and `savedAt`. `{"refresh":true}`, `{"restore":"id"}`, `{"discard":"id"}` and `{"reclaimBackups":true}` queue worker
+operations, and `restore`/`discard` accept only listed ids. Poll until `busy` is false; inspect `error` for failure.
 A restore asked for in an untouched blank document replaces it once that document is active,
 and is cancelled if the document changes or closes while the copy loads. Restores never open
 dialogs.

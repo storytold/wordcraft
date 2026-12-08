@@ -57,6 +57,13 @@ impl Session {
         }
         false
     }
+    pub fn recovery_retained_backup_count(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(r) = &self.recovery {
+            return r.retained_backup_count;
+        }
+        0
+    }
     pub fn recovery_error(&self) -> Option<&str> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = &self.recovery {
@@ -201,10 +208,11 @@ impl Session {
     pub(crate) fn recover(&mut self, v: &Value) -> CmdResult {
         let restore = v.get("restore");
         let discard = v.get("discard");
-        if restore.is_some() && discard.is_some() {
-            return Err(CmdError::Params("choose restore or discard".into()));
+        let reclaim = v.get("reclaimBackups");
+        if [restore.is_some(), discard.is_some(), reclaim.is_some()].into_iter().filter(|&b| b).count() > 1 {
+            return Err(CmdError::Params("choose restore, discard, or reclaimBackups".into()));
         }
-        if restore.is_some() || discard.is_some() || v.get("refresh").is_some() {
+        if restore.is_some() || discard.is_some() || reclaim.is_some() || v.get("refresh").is_some() {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let request =
@@ -220,6 +228,12 @@ impl Session {
                     r.restore(&known(id.as_str(), "restore")?, request).map_err(CmdError::Failed)?;
                 } else if let Some(id) = discard {
                     r.discard(&known(id.as_str(), "discard")?).map_err(CmdError::Failed)?;
+                } else if let Some(val) = reclaim {
+                    if val.as_bool() == Some(true) {
+                        r.reclaim_retained_backups().map_err(CmdError::Failed)?;
+                    } else {
+                        return Err(CmdError::Params("reclaimBackups must be true".into()));
+                    }
                 } else if v.get("refresh").and_then(Value::as_bool) == Some(true) {
                     r.refresh().map_err(CmdError::Failed)?;
                 } else {
@@ -230,7 +244,7 @@ impl Session {
             return Err(CmdError::Disabled("local recovery is available on desktop only".into()));
         }
         Ok(
-            json!({"enabled": self.recovery_ready(), "busy": self.recovery_busy(), "documents": self.recovery_documents(), "error": self.recovery_error()}),
+            json!({"enabled": self.recovery_ready(), "busy": self.recovery_busy(), "documents": self.recovery_documents(), "retainedBackupCount": self.recovery_retained_backup_count(), "error": self.recovery_error()}),
         )
     }
 }
