@@ -5,10 +5,11 @@
 //! through `tools.customizeKeyboard`, so agents get the same result without the dialog.
 
 use craft::keymap::{Binding, CommandDef, Keymap, Overrides};
-use craft::menu::shortcuts::{DialogState, Layout, Options, Outcome, ShortcutsDialog};
+use craft::menu::shortcuts::{Area, DialogState, Layout, Options, Outcome, ShortcutsDialog};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use egui::{Context, Ui};
 use serde_json::{Value, json};
+use wordcraft_engine::ribbon::{CONTEXTUAL_TABS, TABS};
 
 use super::host::{DialogHooks, Settle, open_with};
 use crate::WordApp;
@@ -49,11 +50,65 @@ fn assignable(binding: &Binding) -> bool {
     chord.mods.cmd || chord.mods.ctrl || chord.mods.alt || chord.is_function_key()
 }
 
+fn tab_with(def: &CommandDef, linked_tab: impl FnOnce(&str) -> Option<&'static str>) -> &str {
+    def.paths.first().and_then(|path| path.first()).map(String::as_str).or_else(|| linked_tab(&def.command.id)).unwrap_or_default()
+}
+
+/// The ribbon tab a command lives on, in English (the first part of its path).
+fn tab(def: &CommandDef) -> &str {
+    tab_with(def, crate::app::command_board::linked_command_tab)
+}
+
+/// Tabs that come up with the selection or a view, besides the engine's contextual ones; they share one Categories entry.
+const EXTRA_CONTEXT_TABS: [&str; 4] = ["Header & Footer", "Outlining", "Reading", "Read Mode"];
+
+fn in_tab<const N: usize>(def: &CommandDef) -> bool {
+    tab(def) == TABS[N]
+}
+
+fn in_context_tab(def: &CommandDef) -> bool {
+    CONTEXTUAL_TABS.contains(&tab(def)) || EXTRA_CONTEXT_TABS.contains(&tab(def))
+}
+
+fn in_no_tab(def: &CommandDef) -> bool {
+    !TABS.contains(&tab(def)) && !in_context_tab(def)
+}
+
+/// One filter per entry of `TABS` (the array's length makes the compiler check it).
+const TAB_FILTERS: [fn(&CommandDef) -> bool; TABS.len()] = [
+    in_tab::<0>,
+    in_tab::<1>,
+    in_tab::<2>,
+    in_tab::<3>,
+    in_tab::<4>,
+    in_tab::<5>,
+    in_tab::<6>,
+    in_tab::<7>,
+    in_tab::<8>,
+    in_tab::<9>,
+    in_tab::<10>,
+    in_tab::<11>,
+    in_tab::<12>,
+];
+
+/// Categories as Word lists them: the ribbon tabs (not the framework's menu and panel ids), the contextual tabs, the
+/// rest, then All Commands.
+fn areas() -> Vec<Area> {
+    let mut areas: Vec<Area> = TABS.iter().copied().zip(TAB_FILTERS).map(|(name, rows)| Area::new(name, tl!(name), rows)).collect();
+    areas.push(Area::new("Contextual Tabs", tl!("Contextual Tabs"), in_context_tab));
+    areas.push(Area::new("Other", tl!("Other"), in_no_tab));
+    areas.push(Area::new("All Commands", tl!("All Commands"), |_| true));
+    areas
+}
+
 /// The framework dialog's options: the command-list layout, sorted by label, with the assign rule above.
 fn options() -> Options {
     Options::default().with(|o| {
         o.layout = Layout::CommandLists;
         o.sort_by_label = true;
+        o.own_areas = true;
+        o.size = Some(egui::vec2(720.0, 700.0));
+        o.areas = areas();
         o.title = Some(tl!("Customize Keyboard").to_string());
         o.accept = Some(Box::new(|_: &CommandDef, binding: &Binding| {
             if assignable(binding) { Ok(()) } else { Err(tl!("Use a key combination with Ctrl, Alt or a function key.").to_string()) }
@@ -246,5 +301,179 @@ mod tests {
         select(&mut h, &unbound_id);
         let unbound_labels = keys_list_labels(&h);
         assert!(unbound_labels.iter().any(|t| t == "None"), "empty keys list says None: {unbound_labels:?}");
+    }
+
+    /// #7971: Categories are the ribbon tabs a command is on, not menu or panel ids; a command with no tab is under Other,
+    /// and every command is under All Commands.
+    #[test]
+    fn categories_are_ribbon_tabs() {
+        use craft::keymap::{CommandDef, Scope};
+        let on = |path: &[&str]| {
+            let mut def = CommandDef::new(CommandRef::new("x"), "X", Scope::app());
+            if !path.is_empty() {
+                def = def.with_path(path.iter().map(|part| part.to_string()).collect());
+            }
+            def
+        };
+        let areas = super::areas();
+        let listing = |def: &CommandDef| areas.iter().filter(|a| (a.rows)(def)).map(|a| a.id).collect::<Vec<_>>();
+        assert_eq!(listing(&on(&["Home", "Font"])), ["Home", "All Commands"]);
+        assert_eq!(listing(&on(&["Help", "Support"])), ["Help", "All Commands"], "every ribbon tab has its entry");
+        assert_eq!(listing(&on(&["Table Design", "Styles"])), ["Contextual Tabs", "All Commands"]);
+        assert_eq!(listing(&on(&[])), ["Other", "All Commands"]);
+        // Explicit paths still take precedence for linked commands, and unrelated pathless
+        // commands never inherit a location from the edit set.
+        let copy = CommandDef::new(CommandRef::new("edit.copy"), "Copy", Scope::app()).with_path(vec!["Insert".into()]);
+        assert_eq!(listing(&copy), ["Insert", "All Commands"]);
+        assert_eq!(listing(&CommandDef::new(CommandRef::new("format.bold"), "Bold", Scope::app())), ["Other", "All Commands"]);
+        assert_eq!(areas.last().map(|a| a.id), Some("All Commands"), "All Commands comes last");
+    }
+
+    /// #9401 / #9183: a linked edit command's fallback tab comes from the registry location, so moving
+    /// `edit.copy` to another tab in the registry moves its Customize Keyboard category too.
+    #[test]
+    fn linked_command_tab_follows_the_registry_location() {
+        use craft::keymap::{CommandDef, Scope};
+        use wordcraft_engine::{CommandSpec, Registry};
+
+        let copy = CommandDef::new(CommandRef::new("edit.copy"), "Copy", Scope::app());
+        let builtin = wordcraft_engine::cmd::registry();
+        assert_eq!(super::tab_with(&copy, |id| crate::app::command_board::linked_command_tab_in(id, &builtin)), "Home");
+
+        let moved_spec = builtin.get("edit.copy").expect("edit.copy in registry");
+        let moved = Registry::new(vec![CommandSpec { location: "Review › Clipboard", ..*moved_spec }]);
+        assert_eq!(super::tab_with(&copy, |id| crate::app::command_board::linked_command_tab_in(id, &moved)), "Review");
+    }
+
+    /// #7971: under another language, and for the SmartArt tab that shows as "Diagram Design", commands still land
+    /// under their tab (the catalog keeps English paths; only the display is translated).
+    #[test]
+    fn commands_stay_under_their_tab_in_another_language() {
+        let ctx = egui::Context::default();
+        crate::i18n::fixture_host(&ctx, "x-fixture", "\tHome\tHome-FX\n\tFont\tFont-FX\n\tDiagram Design\tDiagram-FX\n");
+        let mut a = app();
+        let catalog = a.catalog().expect("catalog");
+        let areas = super::areas();
+        let under = |id: &str, area: &str| {
+            let def = catalog.defs().iter().find(|def| def.command == CommandRef::new(id)).unwrap_or_else(|| panic!("{id} in catalog"));
+            areas.iter().any(|a| a.id == area && (a.rows)(def))
+        };
+        assert!(under("format.bold", "Home"), "Bold is under Home in a translated interface");
+        assert!(!under("format.bold", "Other"));
+        let smart = a.session.registry.all().iter().find(|spec| spec.location.starts_with("SmartArt Design")).expect("a SmartArt command");
+        assert!(under(smart.id, "Contextual Tabs") && !under(smart.id, "Other"), "{} is under the contextual tabs", smart.id);
+    }
+
+    #[test]
+    fn unimplemented_commands_keep_their_catalog_categories_and_disabled_state() {
+        let mut a = app();
+        let _ = a.command_input();
+        let catalog = a.catalog().expect("catalog");
+        let areas = super::areas();
+
+        for (id, tab, group, category) in [
+            ("insert.video", "Insert", "Media", "Insert"),
+            ("draw.inkToMath", "Draw", "Convert", "Draw"),
+            ("view.readLayout", "Read Mode", "View", "Contextual Tabs"),
+        ] {
+            let command = CommandRef::new(id);
+            assert!(a.session.registry.get(id).is_none(), "{id} is still unimplemented");
+            let def = catalog.defs().iter().find(|def| def.command == command).unwrap_or_else(|| panic!("{id} in catalog"));
+            assert_eq!(def.paths, [vec![tab.to_owned(), group.to_owned()]], "{id} keeps its full ribbon path");
+            let categories: Vec<_> = areas.iter().filter(|area| (area.rows)(def)).map(|area| area.id).collect();
+            assert_eq!(categories, [category, "All Commands"], "{id} is filed under its ribbon category");
+            assert!(def.defaults.is_empty(), "{id} has no default chord");
+            let state = a.command_states.get(&command);
+            assert!(state.is_some_and(|state| !state.is_enabled()), "{id} publishes an explicit disabled state");
+        }
+    }
+
+    /// #7971: the board's catalog files each engine command under its ribbon tab.
+    #[test]
+    fn catalog_paths_follow_the_ribbon_location() {
+        let mut a = app();
+        let catalog = a.catalog().expect("catalog");
+        let bold = catalog.defs().iter().find(|def| def.command == CommandRef::new("format.bold")).expect("format.bold");
+        assert_eq!(bold.paths.first().and_then(|p| p.first()).map(String::as_str), Some("Home"));
+    }
+
+    /// The shortcut capture field has a name and reports the combination it records.
+    #[test]
+    fn shortcut_capture_exposes_its_name_and_current_value() {
+        use craft::ui::dialog::StackDialog;
+
+        use super::CustomizeKeyboardDialog;
+
+        let mut a = app();
+        super::open(&mut a, KEY, &json!({}), None).expect("dialog opens");
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 600.0)).build_eframe(|_| a);
+        h.run_steps(2);
+
+        let id = dialog_id(KEY);
+        assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.id == id), "customizeKeyboard is open");
+
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "command", json!("format.bold")).unwrap();
+        h.run_steps(2);
+
+        let input = h.get_by_role_and_label(Role::Button, "New shortcut: None");
+        assert_eq!(input.value().as_deref(), Some(""));
+        input.click();
+        h.run_steps(2);
+
+        let rec = h.get_by_role_and_label(Role::Button, "New shortcut: press keys");
+        assert!(rec.is_focused(), "recorder is focused before F7");
+
+        // F6 is intercepted as pane-move by craft-libs' input hook ahead of the recorder; F7 exercises
+        // the real click -> focus -> key_press -> capture path inside WordApp.
+        h.key_press(egui::Key::F7);
+        h.run_steps(2);
+
+        let fields = h.state().dialog_host.get_by_id::<CustomizeKeyboardDialog>(id).and_then(|d| d.json_fields()).unwrap();
+        assert_eq!(fields["pressed"], "F7", "recorder exposed the captured shortcut in fields");
+        let captured = h.get_by_role_and_label(Role::Button, "New shortcut: F7");
+        assert_eq!(captured.value().as_deref(), Some("F7"));
+    }
+
+    #[test]
+    fn linked_clipboard_commands_are_listed_once_under_home() {
+        let mut a = app();
+        a.ui.language = "en".into();
+        let app_catalog = a.catalog().expect("app catalog");
+        super::open(&mut a, KEY, &json!({}), None).expect("dialog opens");
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+        h.run_steps(2);
+        let keymap = craft::ui::runtime::commands::keymap(&h.ctx).expect("command board installs a keymap");
+        let areas = super::areas();
+
+        for (id, category, shortcut) in [
+            ("edit.cut", "Home", "Mod+X"),
+            ("edit.copy", "Home", "Mod+C"),
+            ("edit.paste", "Home", "Mod+V"),
+            ("edit.undo", "Other", "Mod+Z"),
+            ("edit.redo", "Other", "Mod+Y"),
+        ] {
+            let command = CommandRef::new(id);
+            assert!(app_catalog.defs().iter().all(|def| def.command != command), "{id} is owned by the linked set");
+            let mut rows = keymap.catalog().iter().filter(|def| def.command == command);
+            let row = rows.next().unwrap_or_else(|| panic!("{id} is listed"));
+            assert!(rows.next().is_none(), "{id} is listed once");
+            let categories: Vec<_> = areas.iter().filter(|area| (area.rows)(row)).map(|area| area.id).collect();
+            assert_eq!(categories, [category, "All Commands"], "{id} is filed under the expected tab");
+            let shortcut = Binding::parse(shortcut).unwrap();
+            assert!(keymap.bindings(&command).iter().any(|binding| binding.trigger == shortcut.trigger), "{id} retains its shortcut");
+        }
+        let ctx = h.ctx.clone();
+        let dlg = dialog_id(KEY);
+        let set = |h: &mut egui_kittest::Harness<'_, WordApp>, field: &str, value: &str| {
+            h.state_mut().dialog_host.set_json_field(&ctx, dlg, field, json!(value)).expect("dialog field");
+            h.run_steps(2);
+        };
+        let copies = |h: &egui_kittest::Harness<'_, WordApp>| h.query_all(By::new().role(Role::ListItem).label("Copy")).count();
+        set(&mut h, "search", "Copy");
+        set(&mut h, "area", "Home");
+        assert_eq!(copies(&h), 1, "Home shows exactly one Copy row in the dialog");
+        set(&mut h, "area", "Other");
+        assert_eq!(copies(&h), 0, "Other does not show Copy");
     }
 }
