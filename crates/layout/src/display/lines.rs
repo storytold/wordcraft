@@ -90,12 +90,13 @@ fn is_inline_object(c: &crate::para::Cluster) -> bool {
     matches!(c.kind, ClKind::Object(_)) && c.obj_h + c.obj_d > 0.0
 }
 
-fn collect_glyph_run(
-    ctx: &LineContext<'_, '_, '_>,
-    start: usize,
-    style_index: u32,
-    style: &crate::para::StyleRun,
-) -> (usize, Vec<(u32, f32, f32)>, String, Vec<std::ops::Range<usize>>) {
+struct GlyphSegment {
+    glyphs: Vec<(u32, f32, f32)>,
+    text: String,
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+fn collect_glyph_run(ctx: &LineContext<'_, '_, '_>, start: usize, style_index: u32, style: &crate::para::StyleRun) -> (usize, Vec<GlyphSegment>) {
     let (pl, para, line, x, base) = (ctx.pl, ctx.para, ctx.line, ctx.x, ctx.base);
     let si = style_index;
     let st = style;
@@ -103,19 +104,36 @@ fn collect_glyph_run(
     let run = pl.clusters.get(start..line.c1.min(pl.clusters.len())).unwrap_or_default();
     let (n_glyphs, n_bytes) = run
         .iter()
-        .take_while(|cluster| cluster.style == si && !is_inline_object(cluster))
+        .take_while(|cluster| cluster.style == si)
         .filter(|cluster| matches!(cluster.kind, ClKind::Text | ClKind::Space))
         .fold((0usize, 0usize), |(glyphs, bytes), cluster| {
             (glyphs + cluster.g1.saturating_sub(cluster.g0) as usize, bytes + cluster.end.saturating_sub(cluster.start))
         });
+    let mut segments = Vec::new();
     let mut glyphs = Vec::with_capacity(n_glyphs);
     let mut text = String::with_capacity(n_bytes);
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(n_glyphs);
     let symbol_font = wordcraft_doc::symbol_fonts::is_symbol_font(&st.rc.font);
     while k < line.c1 {
         let Some(c) = pl.clusters.get(k) else { break };
-        if c.style != si || is_inline_object(c) {
+        if c.style != si {
             break;
+        }
+        // Split `Draw::Glyphs` at inline objects so PDF text link rectangles never span across
+        // an object, while keeping the full style run intact for underline/revision decorations.
+        if is_inline_object(c) {
+            if !glyphs.is_empty() {
+                segments.push(GlyphSegment {
+                    glyphs: std::mem::take(&mut glyphs),
+                    text: std::mem::take(&mut text),
+                    ranges: std::mem::take(&mut ranges),
+                });
+            } else {
+                text.clear();
+                ranges.clear();
+            }
+            k += 1;
+            continue;
         }
         let cx = x + line.cl_left(k).unwrap_or(0.0);
         if matches!(c.kind, ClKind::Text | ClKind::Space) {
@@ -188,7 +206,10 @@ fn collect_glyph_run(
         }
         k += 1;
     }
-    (k, glyphs, text, ranges)
+    if !glyphs.is_empty() {
+        segments.push(GlyphSegment { glyphs, text, ranges });
+    }
+    (k, segments)
 }
 
 fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
@@ -197,17 +218,13 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     let mut k = line.c0;
     while k < line.c1 {
         let Some(c) = pl.clusters.get(k) else { break };
-        if is_inline_object(c) {
-            k += 1;
-            continue;
-        }
         let si = c.style;
         let Some(st) = pl.styles.get(si as usize) else {
             k += 1;
             continue;
         };
         let run_start = k;
-        let (run_end, mut glyphs, text, ranges) = collect_glyph_run(ctx, run_start, si, st);
+        let (run_end, mut segments) = collect_glyph_run(ctx, run_start, si, st);
         k = run_end.max(run_start + 1);
         let rc = &st.rc;
         let m = &opts.revisions;
@@ -271,8 +288,10 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         if del_mark == Some(DeleteMark::Hash) {
             // Each deleted character shows as #.
             let gid = st.face.glyph_for('#');
-            for g in &mut glyphs {
-                g.0 = gid;
+            for seg in &mut segments {
+                for g in &mut seg.glyphs {
+                    g.0 = gid;
+                }
             }
         }
         let synth_bold = st.synth_bold || ins_mark == Some(InsertMark::Bold) || del_mark == Some(DeleteMark::Bold);
@@ -281,35 +300,38 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         // the PDF's text. Not for colour glyphs (no outlines), top-to-bottom text with upright
         // characters (their outlines would lie on their side), `#` deletion marks, or WordArt
         // in revision colours.
-        let upright = down && text.chars().any(upright_in_vertical);
-        let art =
-            (!upright && !glyphs.is_empty() && del_mark != Some(DeleteMark::Hash) && (rc.text_effects.is_none() || ins.is_none() && del.is_none()))
-                .then(|| crate::wordart::run_effects(rc, color))
-                .flatten()
-                .filter(|_| !st.face.has_color_glyphs());
+        let has_glyphs = segments.iter().any(|seg| !seg.glyphs.is_empty());
+        let upright = down && segments.iter().any(|seg| seg.text.chars().any(upright_in_vertical));
+        let art = (!upright && has_glyphs && del_mark != Some(DeleteMark::Hash) && (rc.text_effects.is_none() || ins.is_none() && del.is_none()))
+            .then(|| crate::wordart::run_effects(rc, color))
+            .flatten()
+            .filter(|_| !st.face.has_color_glyphs());
         let has_art = art.is_some();
         if let Some(mut fx) = art {
             if synth_bold {
                 crate::wordart::embolden(&mut fx, color, st.size);
             }
-            let path = crate::wordart::glyph_path(&st.face, st.size, &glyphs, synth_italic);
+            let combined: Vec<(u32, f32, f32)> = segments.iter().flat_map(|seg| seg.glyphs.iter().copied()).collect();
+            let path = crate::wordart::glyph_path(&st.face, st.size, &combined, synth_italic);
             out.push(Draw::Art { path, fx: Box::new(fx), color, alpha, text_bg });
         }
-        if !glyphs.is_empty() {
-            out.push(Draw::Glyphs {
-                face: st.face,
-                size: st.size,
-                glyphs,
-                color,
-                alpha: if has_art { 0.0 } else { alpha },
-                synth_bold,
-                synth_italic,
-                text,
-                link: rc.link.clone(),
-                ranges,
-                text_bg,
-                x_scale: rc.scale / 100.0,
-            });
+        for GlyphSegment { glyphs, text, ranges } in segments {
+            if !glyphs.is_empty() {
+                out.push(Draw::Glyphs {
+                    face: st.face,
+                    size: st.size,
+                    glyphs,
+                    color,
+                    alpha: if has_art { 0.0 } else { alpha },
+                    synth_bold,
+                    synth_italic,
+                    text,
+                    link: rc.link.clone(),
+                    ranges,
+                    text_bg,
+                    x_scale: rc.scale / 100.0,
+                });
+            }
         }
         // Decorations across the run (underline skips trailing spaces of the line). Right-to-left
         // text inside a run can split it into several visual spans.

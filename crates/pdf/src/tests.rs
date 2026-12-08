@@ -3950,6 +3950,69 @@ fn pdf_inline_object_links_handle_invisible_graphics_adjacent_text_and_table_tag
 }
 
 #[test]
+fn pdf_rtl_text_link_keeps_intervening_object_separate_and_merges_adjacent_runs() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::para::ShapeKind;
+    use wordcraft_doc::props::Rgb;
+
+    let rect_shape = |w, h| InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w,
+        h,
+        fill: Some(Fill::solid(Rgb(40, 100, 180))),
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+
+    let mut doc = Document::new();
+    let text_url = "https://example.com/rtl-text";
+    let shape_url = "https://example.com/rtl-shape";
+    let merged_url = "https://example.com/rtl-merged";
+    let text_props = CharProps { link: Some(text_url.into()), ..Default::default() };
+    let shape_props = CharProps { link: Some(shape_url.into()), ..Default::default() };
+
+    // 1. RTL paragraph: text + narrow inline shape (smaller than font size) + text.
+    //    The two text links must not merge across the intervening object.
+    let mut p_sep = Paragraph::with_text("שלום", text_props.clone());
+    p_sep.props.bidi = Some(true);
+    p_sep.insert_object(p_sep.len(), rect_shape(6.0, 16.0), &shape_props).unwrap();
+    p_sep.insert_text(p_sep.len(), "עולם", &text_props).unwrap();
+
+    // 2. RTL paragraph: two adjacent styled runs sharing one URL without an intervening object
+    //    still merge into one link annotation.
+    let mut p_merge = Paragraph::with_text("שלום", CharProps { link: Some(merged_url.into()), ..Default::default() });
+    p_merge.props.bidi = Some(true);
+    p_merge.insert_text(p_merge.len(), "עולם", &CharProps { link: Some(merged_url.into()), bold: Some(true), ..Default::default() }).unwrap();
+
+    doc.body = vec![para_block(p_sep), para_block(p_merge)];
+
+    let bytes = export(&doc, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let mut annots = Vec::new();
+    for page in pdf.pages().iter() {
+        let Some(arr) = page.raw().get::<Array>(b"Annots") else { continue };
+        for annot in arr.iter::<Dict>() {
+            let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+            let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
+            annots.push((String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3])));
+        }
+    }
+    let uris: Vec<&str> = annots.iter().map(|(u, _)| u.as_str()).collect();
+    assert_eq!(uris, [shape_url, text_url, text_url, merged_url], "RTL runs split across shape and merge when adjacent: {annots:?}");
+    let shape_r = annots[0].1;
+    let first_rtl = annots[1].1;
+    let second_rtl = annots[2].1;
+    assert!(first_rtl.x0 >= shape_r.x1 - 0.5, "right RTL text {first_rtl:?} overlapped shape {shape_r:?}");
+    assert!(second_rtl.x1 <= shape_r.x0 + 0.5, "left RTL text {second_rtl:?} overlapped shape {shape_r:?}");
+}
+
+#[test]
 fn only_safe_link_targets_become_annotations() {
     use hayro_syntax::object::{Array, Dict, String as PdfString};
 
