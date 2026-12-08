@@ -524,6 +524,100 @@ fn escape_reverts_a_comment_draft() {
     assert_eq!(comment_text(h.state(), id), "Original", "and nothing is written later");
 }
 
+/// #10027: creating a comment from Insert > Comment, Review > New Comment, right-click > New Comment,
+/// or Ctrl+Alt+M keeps the full Comments pane closed, selects the new balloon as a top-level comment,
+/// and focuses its box so immediate typing never overwrites the selected text.
+#[test]
+fn inserting_a_comment_shows_and_focuses_the_new_balloon_across_entry_points() {
+    use egui::accesskit::Role;
+
+    #[derive(Clone, Copy)]
+    enum Entry {
+        InsertTab,
+        ReviewTab,
+        ContextMenu,
+        Shortcut,
+    }
+
+    for (entry, target, note) in [
+        (Entry::InsertTab, "AlphaTarget", "Insert note"),
+        (Entry::ReviewTab, "BetaTarget", "Review note"),
+        (Entry::ContextMenu, "GammaTarget", "Menu note"),
+        (Entry::Shortcut, "DeltaTarget", "Shortcut note"),
+    ] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("text.insert", json!({"text": format!("ExistingOne ExistingTwo {target} End.")})).unwrap();
+        for existing in ["ExistingOne", "ExistingTwo"] {
+            a.run("select.text", json!({"text": existing})).unwrap();
+            a.run("review.newComment", json!({"text": format!("Note for {existing}")})).unwrap();
+        }
+        a.run("select.text", json!({"text": target})).unwrap();
+        assert!(!a.session.view.comments_pane, "precondition: Comments pane starts closed");
+
+        let mut h = window_dt(a, Some(0.08));
+        // Give the document canvas focus, as after selecting text.
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        steps(&mut h, 2);
+        let before_ids: std::collections::BTreeSet<u32> = h.state().session.doc.comments.keys().copied().collect();
+
+        match entry {
+            Entry::InsertTab => {
+                let insert_tab = h.get_by_role_and_label(Role::Tab, "Insert").rect().center();
+                click_at(&mut h, insert_tab);
+                steps(&mut h, 2);
+                let comment_btn = h.get_by_role_and_label(Role::Button, "Comment").rect().center();
+                click_at(&mut h, comment_btn);
+                steps(&mut h, 3);
+            }
+            Entry::ReviewTab => {
+                let review_tab = h.get_by_role_and_label(Role::Tab, "Review").rect().center();
+                click_at(&mut h, review_tab);
+                steps(&mut h, 2);
+                let comment_btn = h
+                    .query_all_by_role_and_label(Role::Button, "New\nComment")
+                    .chain(h.query_all_by_role_and_label(Role::Button, "New Comment"))
+                    .next()
+                    .expect("Review > New Comment button")
+                    .rect()
+                    .center();
+                click_at(&mut h, comment_btn);
+                steps(&mut h, 3);
+            }
+            Entry::ContextMenu => {
+                let caret = crate::canvas::cursor::caret_screen(h.state_mut()).expect("caret screen pos").0;
+                right_click(&mut h, caret);
+                pick(&mut h, &["New Comment"]);
+                steps(&mut h, 3);
+            }
+            Entry::Shortcut => {
+                let mods = egui::Modifiers { ctrl: true, alt: true, ..Default::default() };
+                h.event(egui::Event::Key { key: egui::Key::M, physical_key: None, pressed: true, repeat: false, modifiers: mods });
+                h.app_frame();
+                h.event(egui::Event::Key { key: egui::Key::M, physical_key: None, pressed: false, repeat: false, modifiers: mods });
+                steps(&mut h, 3);
+            }
+        }
+
+        assert!(!h.state().session.view.comments_pane, "{note}: must not open the full Comments pane");
+        let after_ids: Vec<u32> = h.state().session.doc.comments.keys().copied().filter(|id| !before_ids.contains(id)).collect();
+        assert_eq!(after_ids.len(), 1, "{note}: created exactly one new comment");
+        let new_id = after_ids[0];
+        assert_eq!(h.state().session.doc.comments[&new_id].parent, None, "{note}: top-level comment, not a reply");
+        assert_eq!(h.state().canvas.selected_balloon(), Some(new_id), "{note}: new balloon is selected");
+        assert!(edit_field(&h).is_some_and(|n| n.is_focused()), "{note}: new comment Edit field has keyboard focus");
+
+        type_in(&mut h, note);
+        let body = h.state().session.doc.plain_text(StoryRef::Body);
+        assert!(body.contains(target), "{note}: selected document text {target:?} was preserved: {body:?}");
+        assert!(!body.contains(note), "{note}: typed comment text did not land in the document body: {body:?}");
+        assert!(edit_field(&h).and_then(|n| n.value()).is_some_and(|v| v.contains(note)), "{note}: typed text entered the balloon field");
+
+        leave_field(&mut h);
+        assert_eq!(comment_text(h.state(), new_id), note, "{note}: comment text saved");
+    }
+}
+
 /// #9218: the balloon's check reads the text its card paints, not the window's accessible names. A card scrolled out of
 /// the balloon column keeps the name it takes from the stored comment while it paints none of it, so a name search
 /// would pass with nothing drawn.
