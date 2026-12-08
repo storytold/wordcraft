@@ -2604,6 +2604,43 @@ fn size_command_uses_drawn_size_and_clears_share_even_at_own_size() {
     assert!((resized[3] - page_h / 2.0).abs() < 0.5, "{resized:?}");
 }
 
+/// #9932: a side a size call leaves keeps its share and its own length, not the length the share
+/// draws it at, so removing the share later gives back the size it had.
+#[test]
+fn size_command_keeps_the_own_length_of_a_side_that_keeps_its_share() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let half_page = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+    for (params, kept) in [
+        (json!({"width": 200, "lockAspect": false}), (false, true)),
+        (json!({"height": 80, "lockAspect": false}), (true, false)),
+        (json!({"lockAspect": false}), (true, true)),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "one"})).unwrap();
+        s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+        s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+        super::select::with_obj(&mut s, |o| {
+            if let Some(f) = o.float_mut() {
+                f.rel_w = half_page;
+                f.rel_h = half_page;
+            }
+        })
+        .unwrap();
+        s.touch();
+        s.run("shape.size", &params).unwrap();
+        let (_, o) = selected(&s).unwrap();
+        let (w, h, f) = o.frame().unwrap();
+        assert_eq!((f.rel_w.is_some(), f.rel_h.is_some()), kept, "{params}");
+        if kept.0 {
+            assert_eq!(w, 100.0, "{params}: the width keeps its own length");
+        }
+        if kept.1 {
+            assert_eq!(h, 50.0, "{params}: the height keeps its own length");
+        }
+    }
+}
+
 /// One header drawing can have two sizes. Resize must start from the copy on the selected page.
 #[test]
 fn size_command_uses_the_hinted_pages_header_frame() {
