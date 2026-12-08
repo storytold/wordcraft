@@ -10,8 +10,8 @@ use quick_xml::{
 use crate::{
     NS_MC, NS_R, NS_W,
     mce::{
-        BudgetLimit, IGNORABLE_KEPT, IGNORABLE_STRIP_MEASURED, IgnorableAction, MceProjector, ProjectedEvent, REQUIRES_SUPPORTED,
-        REQUIRES_UNSUPPORTED_MEASURED, RequiresSupport, UnresolvedReason, classify_ignorable, classify_requires,
+        BudgetLimit, IGNORABLE_KEPT, IGNORABLE_STRIP_MEASURED, IgnorableAction, IgnorableScopeStatus, MceProjector, ProjectedEvent,
+        REQUIRES_SUPPORTED, REQUIRES_UNSUPPORTED_MEASURED, RequiresSupport, UnresolvedReason, classify_ignorable, classify_requires,
     },
     xml::resolve_element,
 };
@@ -899,15 +899,18 @@ fn projector_text_empty_ignorable_query_malformed_and_budgets() {
         ]
     );
 
-    // Empty element's own mc:Ignorable stays active for is_ignorable_stripped() until the next call.
+    // Empty element's own mc:Ignorable stays active for ignorable_scope_status() until the next call.
     let empty_ign = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz"><w:r mc:Ignorable="zz"/><w:after/></w:p>"#);
     let mut proj = MceProjector::new(&empty_ign);
     assert!(matches!(proj.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
-    assert!(!proj.is_ignorable_stripped(b"urn:example:zz"));
+    assert!(proj.ignorable_scope_status(b"urn:example:zz") == IgnorableScopeStatus::Kept);
     assert!(matches!(proj.next_event().expect("r"), ProjectedEvent::Event(Event::Empty(_))));
-    assert!(proj.is_ignorable_stripped(b"urn:example:zz"), "empty element's own mc:Ignorable must remain visible while inspecting it");
+    assert!(
+        proj.ignorable_scope_status(b"urn:example:zz") == IgnorableScopeStatus::Stripped,
+        "empty element's own mc:Ignorable must remain visible while inspecting it"
+    );
     assert!(matches!(proj.next_event().expect("after"), ProjectedEvent::Event(Event::Empty(_))));
-    assert!(!proj.is_ignorable_stripped(b"urn:example:zz"), "empty element's mc:Ignorable must pop on the next event");
+    assert!(proj.ignorable_scope_status(b"urn:example:zz") == IgnorableScopeStatus::Kept, "empty element's mc:Ignorable must pop on the next event");
 
     // Malformed XML inside a skipped branch still reports an XML error.
     let malformed_skipped = format!(
@@ -965,4 +968,95 @@ fn projector_state_accessors_and_scope_budget_work_cleanly() {
     }
     assert!(bounded.budget_exceeded() == Some(BudgetLimit::Scope));
     assert!(matches!(bounded.next_event().expect("post-budget eof"), ProjectedEvent::Event(Event::Eof)));
+}
+
+#[test]
+fn projector_ignorable_scope_accessor_reports_uncertainty_without_discarding_element() {
+    // Review shape: <w:p mc:Ignorable="&ign;" z:val="x"/> keeps the element itself (NS_W is kept)
+    // and leaves saw_unresolved() false, while the scope query reports Unresolved for strip-eligible
+    // and unknown-namespace attributes, and Kept for kept namespaces and unbound attributes.
+    let xml = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:other" xmlns:u="&uri;"><w:p mc:Ignorable="&ign;" z:val="x" u:val="y" plain="1"/><w:after/></w:body>"#
+    );
+    let mut proj = MceProjector::new(&xml);
+    assert!(matches!(proj.next_event().expect("body"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(proj.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Kept);
+
+    let p_elem = match proj.next_event().expect("p") {
+        ProjectedEvent::Event(Event::Empty(e)) => e,
+        _ => panic!("kept <w:p> must still be emitted even when its mc:Ignorable cannot be read"),
+    };
+    assert!(!proj.saw_unresolved(), "element itself was not discarded or undecided");
+    assert!(proj.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Unresolved);
+    assert!(proj.ignorable_scope_status(NS_W.as_bytes()) == IgnorableScopeStatus::Kept);
+    assert!(proj.ignorable_scope_status(CHARTEX_2016_5_11.as_bytes()) == IgnorableScopeStatus::Kept);
+    assert!(proj.ignorable_scope_status(NS_MC.as_bytes()) == IgnorableScopeStatus::Kept);
+
+    let mut saw_z = false;
+    let mut saw_u = false;
+    let mut saw_plain = false;
+    for attr in p_elem.attributes() {
+        let attr = attr.expect("well-formed attribute");
+        let (ns, local) = proj.resolver().resolve_attribute(attr.key);
+        match local.as_ref() {
+            b"val" if matches!(ns, ResolveResult::Bound(Namespace(b"urn:other"))) => {
+                saw_z = true;
+                assert!(proj.ignorable_attr_status(&ns) == IgnorableScopeStatus::Unresolved);
+            }
+            b"val" if matches!(ns, ResolveResult::Unknown(_)) => {
+                saw_u = true;
+                assert!(proj.ignorable_attr_status(&ns) == IgnorableScopeStatus::Unresolved);
+            }
+            b"plain" => {
+                saw_plain = true;
+                assert!(proj.ignorable_attr_status(&ns) == IgnorableScopeStatus::Kept);
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_z && saw_u && saw_plain);
+
+    // After the empty <w:p/> scope pops on the next event, the scope returns to Kept.
+    assert!(matches!(proj.next_event().expect("after"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(proj.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Kept);
+}
+
+#[test]
+fn projector_ignorable_scope_accessor_mixed_and_known_strip_scopes() {
+    // Mixed valid + unresolved tokens in mc:Ignorable (resolved z + undeclared ghost): resolved
+    // strip URI stays Stripped while other strip-eligible URIs report Unresolved.
+    let mixed = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:other" mc:Ignorable="z ghost"/>"#);
+    let mut p_mixed = MceProjector::new(&mixed);
+    assert!(matches!(p_mixed.next_event().expect("mixed p"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(p_mixed.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Stripped);
+    assert!(p_mixed.ignorable_scope_status(b"urn:another") == IgnorableScopeStatus::Unresolved);
+    assert!(p_mixed.ignorable_attr_status(&ResolveResult::Unknown(Vec::new())) == IgnorableScopeStatus::Unresolved);
+
+    // Outer known mc:Ignorable="z" + inner entity-obscured mc:Ignorable="&ign;": inherited known
+    // strip URI stays Stripped while other strip-eligible URIs report Unresolved.
+    let nested_mixed =
+        format!(r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:other" mc:Ignorable="z"><w:p mc:Ignorable="&ign;"/></w:body>"#);
+    let mut p_nested = MceProjector::new(&nested_mixed);
+    assert!(matches!(p_nested.next_event().expect("body"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(p_nested.next_event().expect("p"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(p_nested.ignorable_scope_status(b"urn:other") == IgnorableScopeStatus::Stripped);
+    assert!(p_nested.ignorable_scope_status(b"urn:another") == IgnorableScopeStatus::Unresolved);
+
+    // Known mc:Ignorable="z" (fully readable) also makes an unknown-namespace attribute Unresolved.
+    let known = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:other" xmlns:u="&uri;" mc:Ignorable="z" u:val="y"/>"#);
+    let mut p_known = MceProjector::new(&known);
+    let known_p = match p_known.next_event().expect("known p") {
+        ProjectedEvent::Event(Event::Empty(e)) => e,
+        _ => panic!("expected <w:p/>"),
+    };
+    let mut checked_u = false;
+    for attr in known_p.attributes() {
+        let attr = attr.expect("attr");
+        let (ns, local) = p_known.resolver().resolve_attribute(attr.key);
+        if local.as_ref() == b"val" {
+            checked_u = true;
+            assert!(p_known.ignorable_attr_status(&ns) == IgnorableScopeStatus::Unresolved);
+        }
+    }
+    assert!(checked_u);
 }
