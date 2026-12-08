@@ -103,6 +103,14 @@ pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: V
     open_prompt(app, None, Ask::Open { name: name.to_owned(), then: then.to_owned(), params }, None)
 }
 
+/// Whether a Password dialog is asking for a file whose password runs `then`: while none is,
+/// a caller holding that file's bytes for the answer can let them go.
+pub(crate) fn asks_password_for(app: &WordApp, then: &str) -> bool {
+    app.dialog_host.open_dialogs().into_iter().any(
+        |d| matches!(app.dialog_host.get_by_id::<PasswordPrompt>(d.id), Some(PasswordPrompt { ask: Ask::Open { then: t, .. }, .. }) if t == then),
+    )
+}
+
 fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     let Some(result) = app.dialog_host.take_by_id::<PasswordPrompt>(id) else {
         return Settle::Keep;

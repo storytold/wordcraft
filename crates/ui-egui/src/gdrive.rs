@@ -61,6 +61,10 @@ pub struct DriveLink {
     pub consent_url: Option<String>,
     pub files: Vec<Listed>,
     pub next_page: Option<String>,
+    /// The search the listed files answer (`None`: the recent files). Show More continues this
+    /// one, not whatever the search box holds now.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    listed_search: Option<String>,
     /// The page's search box.
     pub search: String,
     /// The last conflict, so the page can offer Save a Copy.
@@ -389,7 +393,7 @@ fn setup_guide(app: &mut WordApp, ui: &mut egui::Ui, open: bool) {
         ui.horizontal(|ui| {
             if ui.button(tl!("Import downloaded file")).clicked() {
                 match app.run("ui.drive.importClient", json!({})) {
-                    Ok(_) => app.status(tl!("Imported the app registration and removed the downloaded file").to_string()),
+                    Ok(v) => app.status(imported_message(&v)),
                     Err(e) => app.status(e),
                 }
             }
@@ -538,13 +542,54 @@ pub fn page(app: &mut WordApp, ui: &mut egui::Ui) {
     if app.drive.next_page.is_some() {
         ui.add_space(8.0);
         if ui.add_enabled(busy.is_none(), egui::Button::new(tl!("Show more"))).clicked() {
-            let _ = app.run("ui.drive.list", json!({"search": app.drive.search.clone(), "more": true}));
+            let _ = app.run("ui.drive.list", json!({"more": true}));
         }
     }
     ui.add_space(24.0);
     if ui.add_enabled(busy.is_none(), egui::Button::new(tl!("Sign out"))).clicked() {
         let _ = app.run("ui.drive.signOut", json!({}));
     }
+}
+
+/// What Import says after `ui.drive.importClient` answered `v`. The downloaded file holds the
+/// client's secret, so a file that couldn't be deleted is named, never reported gone.
+fn imported_message(v: &Value) -> String {
+    if v.get("removed").and_then(Value::as_bool) == Some(true) {
+        return tl!("Imported the app registration and removed the downloaded file").to_string();
+    }
+    let file = v.get("imported").and_then(Value::as_str).unwrap_or("client_secret_….json");
+    crate::i18n::fmt(
+        tl!("Imported the app registration, but couldn't delete {file} from Downloads. Delete it yourself: it holds the app's secret."),
+        &[("file", file)],
+    )
+}
+
+/// What `ui.drive.list` asks Drive for: the search and the page token. More of a list always
+/// continues the search that list answered, whatever the search box holds now; a `search` given
+/// with `more` must be that one.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn list_request(
+    search: Option<String>,
+    search_given: bool,
+    more: bool,
+    next_page: Option<&str>,
+    listed_search: Option<&str>,
+) -> Result<(Option<String>, Option<String>), String> {
+    if !more {
+        return Ok((search, None));
+    }
+    let Some(page) = next_page else { return Err("there are no more files to list".into()) };
+    if search_given && search.as_deref() != listed_search {
+        return Err("`more` continues the last list; to search for something else, list without `more`".into());
+    }
+    Ok((listed_search.map(str::to_owned), Some(page.to_owned())))
+}
+
+/// Whether a Drive save was given a name of its own. A blank one isn't: the document saves back
+/// to the file it came from.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn named(given: Option<&str>) -> bool {
+    given.is_some_and(|g| !g.trim().is_empty())
 }
 
 /// Names a document saves to Drive under: the Drive name, else the document's name, as `.docx`
@@ -772,15 +817,15 @@ mod native {
                     Some(Value::String(s)) => Some(s.chars().take(200).collect::<String>()),
                     Some(_) => return Err("`search` must be a string".into()),
                 };
-                let page = if more {
-                    match app.drive.next_page.clone() {
-                        Some(p) => Some(p),
-                        None => return Err("there are no more files to list".into()),
-                    }
-                } else {
-                    None
-                };
-                send(app, Job::List { search, page }, if more { "listMore" } else { "list" })
+                let given = params.get("search").is_some_and(|s| !s.is_null());
+                let (search, page) = super::list_request(search, given, more, app.drive.next_page.as_deref(), app.drive.listed_search.as_deref())?;
+                let r = send(app, Job::List { search: search.clone(), page }, if more { "listMore" } else { "list" })?;
+                if !more {
+                    // The old list's token can't continue this search.
+                    app.drive.next_page = None;
+                    app.drive.listed_search = search;
+                }
+                Ok(r)
             }
             "open" => {
                 let Some(id) = params.get("id").and_then(Value::as_str) else {
@@ -842,7 +887,7 @@ mod native {
         }
         // Refused before anything changes: the worker takes one job at a time.
         idle(app)?;
-        let target = save_target(origin, copy, given.is_some(), &name);
+        let target = save_target(origin, copy, super::named(given), &name);
         // A save with a password encrypts this and later saves, as `file.save`'s `password` does.
         if let Some(pw) = params.get("password").filter(|v| !v.is_null()) {
             if !wordcraft_engine::io::can_encrypt(&name) || pw.as_str().is_none_or(str::is_empty) {
@@ -956,6 +1001,10 @@ mod native {
     pub fn poll(app: &mut WordApp) {
         while let Some(event) = app.drive.worker.as_ref().and_then(|w| w.events.try_recv().ok()) {
             apply(app, event);
+        }
+        // The Password dialog was cancelled or closed: the downloaded bytes aren't kept for it.
+        if app.drive.pending_open.is_some() && !crate::dialogs::prompts::asks_password_for(app, "ui.drive.openProtected") {
+            app.drive.pending_open = None;
         }
     }
 

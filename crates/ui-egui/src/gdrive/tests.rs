@@ -455,3 +455,60 @@ fn a_failed_drive_export_is_said_on_the_export_page() {
     super::native::apply(&mut a, super::native::Event::Failed { what: "list", error, doc: None });
     assert!(a.export_error.is_empty());
 }
+
+/// Preferences saved before Google Drive existed load as they were, with Drive off.
+#[test]
+fn old_preferences_load_with_drive_off() {
+    let old = json!({"tab": "Insert", "backstagePage": "export"});
+    let p: crate::prefs::Prefs = serde_json::from_value(old).unwrap();
+    assert!(!p.google_drive);
+    assert_eq!((p.tab.as_str(), p.backstage_page.as_str()), ("Insert", "export"), "the other settings are kept");
+}
+
+/// Import says the downloaded file is gone only when it is: it holds the client's secret.
+#[test]
+fn import_names_a_secret_file_it_couldnt_delete() {
+    let kept = super::imported_message(&json!({"imported": "client_secret_1.json", "removed": false}));
+    assert!(kept.contains("client_secret_1.json") && kept.contains("couldn't delete"), "{kept}");
+    assert!(super::imported_message(&json!({"imported": "client_secret_1.json", "removed": true})).contains("removed"));
+}
+
+/// Show More continues the search the list answered, not text typed in the box since.
+#[test]
+fn more_continues_the_listed_search() {
+    let req = super::list_request;
+    let s = |t: &str| Some(t.to_owned());
+    assert_eq!(req(s("draft"), true, false, Some("t1"), Some("old")), Ok((s("draft"), None)), "a new list starts over");
+    assert_eq!(req(None, false, true, Some("t1"), Some("old")), Ok((s("old"), s("t1"))), "more of the last search");
+    assert_eq!(req(s("old"), true, true, Some("t1"), Some("old")), Ok((s("old"), s("t1"))));
+    assert!(req(s("edited"), true, true, Some("t1"), Some("old")).is_err(), "never the old token with a new search");
+    assert!(req(None, false, true, None, None).is_err(), "nothing more");
+}
+
+/// A blank name saves back to the Drive file, not to a new one.
+#[test]
+fn a_blank_name_is_no_name() {
+    assert!(!super::named(None));
+    assert!(!super::named(Some("")));
+    assert!(!super::named(Some("   ")));
+    assert!(super::named(Some("Report.docx")));
+}
+
+/// Cancelling the Password dialog lets the downloaded file go.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelling_the_password_drops_the_download() {
+    let mut src = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+    src.run("text.insert", &json!({"text": "secret words"})).unwrap();
+    let opts = wordcraft_engine::cmd::file::export_options(&src, &json!({}));
+    let bytes = wordcraft_engine::io::save_bytes_with("Essay.docx", &src.doc, Some("pa55word"), &opts).unwrap();
+    let mut a = app();
+    super::native::apply(&mut a, super::native::Event::Opened { file: drive_file(), bytes });
+    super::poll(&mut a);
+    assert!(a.drive.pending_open.is_some(), "kept while the dialog asks");
+    let id = a.dialog_host.open_dialogs().into_iter().next_back().unwrap().id;
+    a.dialog_host.cancel_by_id(&egui::Context::default(), id);
+    super::poll(&mut a);
+    assert!(a.drive.pending_open.is_none());
+    assert!(a.execute("ui.drive.openProtected", json!({"password": "pa55word"})).is_err(), "nothing left to open");
+}
