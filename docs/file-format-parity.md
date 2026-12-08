@@ -16,9 +16,10 @@ occasional.
 
 ## Drawing payloads
 
-Each uncached chart or SmartArt drawing size charges its source part's bytes, plus the
-drawing relationship part for SmartArt, before construction. Output items and path segments
-still count across the document and its nested DOCX chunks. A last build may finish the remaining budget; later uncached sizes stay empty.
+A chart or SmartArt drawing part built again at another size charges its source part's bytes,
+plus the drawing relationship part for SmartArt, before construction; a part's first build
+doesn't, so many different charts still render. Output items and path segments
+still count across the document and its nested DOCX chunks. A last build may finish the remaining budget; later uncached ones stay empty.
 Previously cached sizes remain available. Every object retains its dimensions and original
 source parts for saving, including graphics left empty by the work limit. Ordinary chart
 layout is still built separately for each size rather than scaled from a single rendering.

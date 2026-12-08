@@ -71,7 +71,7 @@ fn graphic_input_work_bounds_size_variants_and_keeps_cached_sizes() {
     assert_eq!(gs.len(), 81);
     assert!(!gs[0].items.is_empty());
     // One 234 KB input part must not be rebuilt eighty times just because its output is small.
-    assert!(gs[..80].iter().filter(|g| !g.items.is_empty()).count() < 10);
+    assert!(gs[1..80].iter().filter(|g| !g.items.is_empty()).count() < 10);
     assert!(gs[79].items.is_empty());
     assert!(Arc::ptr_eq(gs[0], gs[80]), "a cached size remains usable after exhaustion");
     for (i, g) in gs[..80].iter().enumerate() {
@@ -145,11 +145,38 @@ fn diagram_relationship_input_also_bounds_repeated_empty_builds() {
 fn a_single_chart_may_finish_the_remaining_work_budget() {
     let chart = chart(50_000);
     assert!(chart.len() > 2_000_000);
-    let frames = frame(2_540_000, false) + &frame(3_810_000, false) + &frame(2_540_000, false);
+    let frames = [2_540_000, 3_810_000, 5_080_000, 2_540_000].map(|width| frame(width, false)).concat();
     let doc = wordcraft_docx::read(&package(&frames, &chart, "", "")).unwrap();
     let gs = graphics(&doc);
-    assert!(!gs[0].items.is_empty(), "the last permitted build is still rendered");
-    assert!(gs[1].items.is_empty());
-    assert!(gs[1].source.is_some());
-    assert!(Arc::ptr_eq(gs[0], gs[2]));
+    assert!(!gs[0].items.is_empty());
+    assert!(!gs[1].items.is_empty(), "the last permitted build is still rendered");
+    assert!(gs[2].items.is_empty());
+    assert!(gs[2].source.is_some());
+    assert!(Arc::ptr_eq(gs[0], gs[3]));
+}
+
+#[test]
+fn many_different_charts_all_render() {
+    // Together far more input than the work budget, but no part is built twice.
+    let chart = chart(5000);
+    let count = 20;
+    assert!(chart.len() * count > 4_000_000);
+    let frames: String = (0..count).map(|i| frame(2_540_000, false).replace(r#"r:id="chart""#, &format!(r#"r:id="chart{i}""#))).collect();
+    let doc = format!(
+        r#"<w:document xmlns:w="{NS}wordprocessingml/2006/main" xmlns:r="{NS}officeDocument/2006/relationships" xmlns:wp="{NS}drawingml/2006/wordprocessingDrawing" xmlns:a="{NS}drawingml/2006/main" xmlns:c="{NS}drawingml/2006/chart"><w:body>{frames}<w:sectPr/></w:body></w:document>"#
+    );
+    let root = format!(
+        r#"<Relationships xmlns="{NS}package/2006/relationships"><Relationship Id="main" Type="{NS}officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#
+    );
+    let entries: String = (0..count)
+        .map(|i| format!(r#"<Relationship Id="chart{i}" Type="{NS}officeDocument/2006/relationships/chart" Target="charts/chart{i}.xml"/>"#))
+        .collect();
+    let rels = format!(r#"<Relationships xmlns="{NS}package/2006/relationships">{entries}</Relationships>"#);
+    let names: Vec<String> = (0..count).map(|i| format!("word/charts/chart{i}.xml")).collect();
+    let mut files = vec![("_rels/.rels", root.as_bytes()), ("word/document.xml", doc.as_bytes()), ("word/_rels/document.xml.rels", rels.as_bytes())];
+    files.extend(names.iter().map(|name| (name.as_str(), chart.as_bytes())));
+    let doc = wordcraft_docx::read(&zip(&files)).unwrap();
+    let gs = graphics(&doc);
+    assert_eq!(gs.len(), count);
+    assert!(gs.iter().all(|g| !g.items.is_empty()));
 }

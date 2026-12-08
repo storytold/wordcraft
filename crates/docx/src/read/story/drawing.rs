@@ -205,8 +205,9 @@ impl Reader<'_> {
 
     /// The chart or SmartArt diagram in an `a:graphicData`, as items in points from its top-left
     /// corner. Charts are drawn from their cached data, SmartArt diagrams from the drawing Word
-    /// stores beside them. Built once per part and size; input and output both spend the file's
-    /// graphic budget. Later uncached sizes are empty, but keep their source for saving.
+    /// stores beside them. Built once per part and size; output, and the input of a part built
+    /// again at another size, spend the file's graphic budget. Once it is spent, later uncached
+    /// ones are empty, but keep their source for saving.
     fn graphic(&mut self, kind: GraphicKind, gd: &El, rels: &Rels, w: f32, h: f32, source: Option<Arc<Embedded>>) -> Arc<Graphic> {
         let part = match kind {
             GraphicKind::Chart => gd.child("c:chart").and_then(|c| c.attr("r:id")).and_then(|id| crate::read::part_of(rels, id, rt::CHART)),
@@ -222,10 +223,13 @@ impl Reader<'_> {
             Vec::new()
         } else {
             // Few (or no) drawing items can still require scanning a large part on each size
-            // miss. Charge before building, including diagram relationships read by the build.
-            let input = self.pkg.get(&key.1).map_or(1, |bytes| bytes.len().max(1));
-            let rels = if kind == GraphicKind::Diagram { self.pkg.get(&crate::package::rels_path(&key.1)).map_or(0, <[u8]>::len) } else { 0 };
-            self.chunks.graphic = self.chunks.graphic.saturating_sub(input.saturating_add(rels));
+            // miss, so charge a part parsed before for its input, including diagram relationships
+            // read by the build. A first build is free: the package's size limits bound it.
+            if self.graphic_parts.contains_key(&key.1) {
+                let input = self.pkg.get(&key.1).map_or(1, |bytes| bytes.len().max(1));
+                let rels = if kind == GraphicKind::Diagram { self.pkg.get(&crate::package::rels_path(&key.1)).map_or(0, <[u8]>::len) } else { 0 };
+                self.chunks.graphic = self.chunks.graphic.saturating_sub(input.saturating_add(rels));
+            }
             self.graphic_items(kind, &key.1, w, h)
         };
         self.chunks.graphic = self.chunks.graphic.saturating_sub(graphic_work(&items));
