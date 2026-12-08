@@ -31,8 +31,11 @@ pub mod a11y_pane;
 pub mod backstage;
 pub mod canvas;
 pub mod caret_glide;
+pub mod chat_ui;
 pub mod chrome;
 // PLAN: the `colors` module line stays because `more_colors` (ribbon-w11, rb.A4) names `colors::Target`; the sheet's removal list assumed the dialog went with it.
+mod clock;
+pub mod collab_ui;
 pub mod colors;
 pub mod content_controls;
 pub mod control;
@@ -54,11 +57,15 @@ mod local_time;
 pub mod md_source;
 pub mod mini_toolbar;
 pub mod objects;
+pub mod office_dialog;
+pub mod office_pane;
 pub mod options;
 /// The window identity of the channel this build runs as (stable or Nightly).
 pub mod os_window;
 pub mod panes;
 pub mod paste_picture;
+pub mod plugin_dialog;
+pub mod plugin_ui;
 pub mod prefs;
 pub mod previews;
 pub mod print_page;
@@ -67,6 +74,8 @@ pub mod proofing_pane;
 pub mod read_aloud;
 mod restrict_pane;
 pub mod ribbon;
+pub mod ribbon_fit;
+pub mod rtl;
 mod save_types;
 pub mod screen_text;
 pub mod scroll;
@@ -93,6 +102,7 @@ use wordcraft_engine::Session;
 pub use dialogs::dialogs_bullet;
 pub use dialogs::dialogs_chart;
 pub use dialogs::dialogs_controls;
+pub use dialogs::dialogs_developer;
 pub use dialogs::dialogs_insert;
 pub use dialogs::dialogs_layout;
 pub use dialogs::dialogs_lists;
@@ -115,7 +125,8 @@ mod state;
 pub(crate) use app::works_without_document;
 // PLAN: assumed shell-w13 leaves `HostSaveFn` and `Inbox` out of `services` (sh.A14 removes `host_save` and `inbox`).
 pub use app::fonts::ui_fonts;
-pub use services::Services;
+pub use clock::now_ms;
+pub use services::{HostRequest, Services};
 pub use state::{AutoSaveBlock, keeps_everything};
 
 /// A status-bar message and when it stops showing.
@@ -127,7 +138,6 @@ pub(crate) struct Status {
     /// The tone it reads in; failures are `Bad`.
     pub tone: craft::theme::variant::Tone,
 }
-
 /// A save the browser's picker hasn't finished.
 struct SaveInFlight {
     ticket: craft::host::PickId,
@@ -431,6 +441,8 @@ pub struct WordApp {
     pub(crate) status: Option<Status>,
     /// The latest formatting shortcut announcement for the active window.
     pub(crate) announcement: Option<announce::Announcement>,
+    /// Live sessions: others' edits highlighted, the recovery timer.
+    pub collab: collab_ui::CollabUi,
     pub previews: previews::Previews,
     /// Media key of the picture a pending Change Picture replaces (#147).
     pub change_picture_target: Option<String>,
@@ -447,6 +459,15 @@ pub struct WordApp {
     /// Focus (#1678): the ribbon is dropped down from the Focus bar, over the page. The shell
     /// owns the flag while it draws; the app reads it back after each pass.
     pub(crate) ribbon_dropped: bool,
+    /// Installing an add-in from GitHub (File › Options › Add-ins, Insert › Add-ins).
+    pub plugin_install: plugin_ui::Install,
+    /// Office add-ins' task panes.
+    pub office: office_pane::Panes,
+    /// The document (`document_id`) whose "macros disabled" bar was closed or acted on.
+    pub macro_bar_done: Option<u64>,
+    /// The dialog open in its own window (the Developer dialogs, Add-ins, an add-in's dialog,
+    /// Share): the framework's `DialogHost` doesn't host these (they keep their own titles).
+    pub dialog: Option<office_dialog::OfficeDialog>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) updates_rt: updates_ui::Runtime,
     /// The documents (by id) the missing-fonts download box has been considered for
@@ -495,6 +516,8 @@ pub struct WordApp {
     /// Escape may leave full screen. Read before anything handles the frame's keys.
     escape_free: bool,
     pub quit_requested: bool,
+    /// Add-ins have been told the documents close with the app ([`WordApp::closing`]).
+    closing_told: bool,
     /// A quit ([`WordApp::quit`]) went ahead with nothing unsaved. The root close that ends it checks once more,
     /// because a focused field's typed text commits to its document only on that close (#8790).
     pub(crate) quit_recheck: bool,
@@ -618,5 +641,8 @@ pub(crate) fn rust_sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 mod file_browser;
 #[cfg(test)]
 mod test_harness;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(test)]
 mod tests;

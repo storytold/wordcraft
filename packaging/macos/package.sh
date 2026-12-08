@@ -121,6 +121,10 @@ cp "$WORK/bin/wordcraft" "$APP/Contents/MacOS/WordCraft"
 # finds `wordcraft-cli` beside the app's executable, and `wordcraft-cli mcp` opens the app from
 # there (`open -a`). The CLI zip below still ships it on its own.
 cp "$WORK/bin/wordcraft-cli" "$APP/Contents/MacOS/wordcraft-cli"
+# Office add-ins' library for task panes (`cargo xtask office-js`), when it was built.
+if [ -f "$CARGO_TARGET_DIR/office-js/office_js_bg.wasm" ]; then
+  cp -R "$CARGO_TARGET_DIR/office-js" "$APP/Contents/Resources/office-js"
+fi
 cp "$ROOT/assets/app-icon/wordcraft.icns" "$APP/Contents/Resources/WordCraft.icns"
 # Licences of the embedded craft-fonts fonts (only when built with CRAFT_FONTS_DIR).
 copy_docs "$APP/Contents/Resources"

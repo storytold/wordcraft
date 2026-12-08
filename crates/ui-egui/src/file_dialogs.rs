@@ -32,6 +32,7 @@ pub fn open_filters(purpose: &str) -> &'static [(&'static str, &'static [&'stati
         "picture" => &[("Pictures", PICTURES)],
         "font" => &[("Fonts", wordcraft_fonts::FONT_FILE_EXTS)],
         "sources" => &[("Word sources", &["xml"]), ("All files", &["*"])],
+        "addin" => &[("Add-in manifest", &["json"])],
         "recipients" => &[("Recipient lists", wordcraft_engine::cmd::mailings::RECIPIENT_EXTENSIONS), ("All files", &["*"])],
         _ => &[("Documents", DOCUMENTS), ("Word document", &["docx"]), ("All files", &["*"])],
     }
@@ -79,6 +80,8 @@ pub(crate) enum AfterPick {
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
     Sources,
+    /// Load the add-in whose `plugin.json` was picked (File › Options › Add-ins).
+    AddIn,
 }
 
 /// What to do once Save As has written the document.
@@ -418,6 +421,12 @@ impl WordApp {
                 }
                 r
             }
+            AfterPick::AddIn => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                let r = self.run("plugins.load", json!({"path": path}));
+                self.plugin_install.outcome = Some(r.clone().map(|info| crate::plugin_ui::loaded_message(&info)));
+                r
+            }
             AfterPick::Recipients => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.load_recipients(json!({"path": path}))
@@ -665,6 +674,11 @@ impl WordApp {
         } else {
             self.status(tl!("All system fonts are already available."));
         }
+    }
+
+    /// Pick an add-in's `plugin.json` to load (the desktop app; the web can't run add-ins).
+    pub(crate) fn pick_addin(&mut self) {
+        let _ = self.ask_file(with_open_filters(PickRequest::open("addin"), "addin"), AfterPick::AddIn);
     }
 }
 

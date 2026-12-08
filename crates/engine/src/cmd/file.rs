@@ -92,11 +92,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("file.new", "New", "File", new).key("Mod+N").params(r#"{"template"?: "blank|sample|letter|resume|report"}"#).pure(),
         CommandSpec::new("file.open", "Open", "File", open)
             .key("Mod+O / Mod+F12 / Mod+Alt+F2")
-            .params(r#"{"path": string, "data"?: base64 (the file's bytes; `path` then only names it), "password"?: string (for a password-protected Word or OpenDocument text file)}"#)
+            .params(r#"{"path": string, "data"?: base64 (the file's bytes; `path` then only names it), "password"?: string (for a password-protected Word or OpenDocument text file), "label"?: string (where the document came from, shown as its location: an add-in's `open`, at most 200 characters)}"#)
             .pure(),
         CommandSpec::new("file.save", "Save", "File", save)
             .key("Mod+S / Shift+F12 / Alt+Shift+F2")
-            .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
+            .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "autosave"?: bool (an AutoSave write: add-ins aren't told of it), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
             .pure(),
         CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save)}"#).pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
@@ -279,6 +279,12 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
         s.md_file = markdown_file_text(path, v);
     }
+    s.location_label =
+        p::str(v, "label").map(|l| wordcraft_plugin::dialog::cut(l.trim(), wordcraft_plugin::dialog::MAX_TITLE)).filter(|l| !l.is_empty());
+    // Add-ins hear that this document opened from its file.
+    if p::str(v, "data").is_none() {
+        super::plugins::notify(wordcraft_plugin::DocumentEvent::Opened, std::path::Path::new(path), &s.plugin_document_id());
+    }
     // Like Word, a document opened with a password is saved with it again.
     if encrypted {
         s.password = password.map(crate::io::Password::new);
@@ -438,6 +444,21 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     if as_copy && v.get("password").is_some_and(|pw| !pw.is_null()) {
         return Err(CmdError::Params("`password` changes the document's own saves, so it can't come with `copy` (use file.encrypt)".into()));
     }
+    // Macros need a macro-enabled format: Notes.docx is saved as Notes.docm (the .docx is left alone).
+    let asked = path.clone();
+    let path = crate::io::macro_enabled_path(&s.doc, &asked).unwrap_or(path);
+    let renamed = (path != asked).then(|| asked.to_string_lossy().into_owned());
+    // Whoever asked agreed to replace the name they gave, not the macro-enabled one: another
+    // file already there under that name is left alone. This comes before the password is
+    // taken, so a refused save leaves the password as it was.
+    // The current path is allowed only for an ordinary save that adopts it: a copy redirected
+    // onto the document's own file would overwrite the file it copies (#8297).
+    if renamed.is_some() && (as_copy || s.path.as_deref() != Some(path.as_path())) && crate::io::is_regular_file(&path).is_some() {
+        return Err(CmdError::Failed(format!(
+            "this document has macros, so it is saved as {}, and a file with that name already exists: choose another name",
+            path.display()
+        )));
+    }
     if let Some(pw) = v.get("password").filter(|pw| !pw.is_null()) {
         let Some(pw) = pw.as_str().filter(|pw| !pw.is_empty()) else {
             return Err(CmdError::Params("`password` must be a non-empty string (file.encrypt removes a password)".into()));
@@ -514,6 +535,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let own_file = s.path.as_deref() == Some(path.as_path());
     let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
     if own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str()) {
+        // Saved somewhere else, the document isn't where an add-in's label said any more.
+        if !own_file {
+            s.location_label = None;
+        }
         s.path = Some(path.clone());
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
@@ -522,7 +547,17 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         // What the file holds now.
         s.md_file = super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path)));
     }
+    if renamed.is_some() {
+        let ext = asked.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        s.push_ui_request(json!({"status": format!("This document has macros, which a .{ext} file can't hold, so it was saved as {name}.")}));
+    }
+    // Add-ins hear of the save (protocol 1.2), not of AutoSave's writes.
+    if !p::bool(v, "autosave").unwrap_or(false) {
+        super::plugins::notify(wordcraft_plugin::DocumentEvent::Saved, &path, &s.plugin_document_id());
+    }
     result["rewritten"] = json!(rewritten);
+    result["renamedFrom"] = json!(renamed);
     Ok(result)
 }
 
@@ -720,6 +755,7 @@ fn info(s: &mut Session, _: &Value) -> CmdResult {
     let l = s.layout();
     Ok(json!({
         "path": s.path.as_ref().map(|p| p.to_string_lossy().to_string()),
+        "location": s.location_label,
         "dirty": s.dirty,
         "pages": l.pages.len(),
         "words": s.doc.word_count(),

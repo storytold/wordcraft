@@ -359,10 +359,28 @@ impl WordApp {
         input.states(&self.command_states)
     }
 
+    /// Whether an open popover holds the keyboard: a collapsed ribbon group's drop-down stays open while its
+    /// controls run their commands (as in Word), so a command fired inside one leaves focus where the popover put
+    /// it instead of pulling it back to the page, which would close the popover by its focus rule.
+    fn popover_holds_focus(ctx: &egui::Context) -> bool {
+        use craft::behavior::OwnerClass;
+        use craft::ui::runtime::overlay::{self, Rank};
+        let mut at = overlay::top(ctx);
+        while let Some(id) = at {
+            let Some(entry) = overlay::entry(ctx, id) else { break };
+            if entry.rank == Rank::Popup && entry.keys == OwnerClass::Popup && !entry.exiting {
+                return true;
+            }
+            at = entry.parent;
+        }
+        false
+    }
+
     /// Run what the runtime fired this frame, in order, in the window that is active. Automation
     /// goes through [`WordApp::execute`] (never asks), every other source through
     /// [`WordApp::run`]. A command fired from anything but a key hands focus back to the page,
-    /// except the interface commands, which have their own target.
+    /// except the interface commands, which have their own target, and commands fired inside an
+    /// open popover (`popover_holds_focus`).
     pub(crate) fn run_fired(&mut self, ctx: &egui::Context, output: &FrameOutput) {
         for fired in &output.fired {
             if let Some(window) = self.windows.active() {
@@ -385,6 +403,15 @@ impl WordApp {
                 self.edits = host;
                 self.edits_gesture = None;
             }
+            // Share: a live session's dialog or the Share dialog when a transport is loaded; otherwise the toolbar
+            // opens File › Export, as the old ribbon's Share did.
+            if id == "ui.backstage"
+                && params.get("page").and_then(Value::as_str) == Some("export")
+                && (self.session.active_room().is_some() || !wordcraft_plugin::transports().is_empty())
+            {
+                self.dialog = Some(crate::office_dialog::OfficeDialog::Share(crate::collab_ui::ShareDialog::new(self, false)));
+                continue;
+            }
             let result = if fired.source == FireSource::Automation { self.execute(id, params) } else { self.run(id, params) };
             if from_key && result.is_ok() {
                 crate::announce::after_shortcut(self, id, ctx);
@@ -392,7 +419,7 @@ impl WordApp {
             if let Err(error) = result {
                 log::debug!("command {id}: {error}");
             }
-            if !from_key && !id.starts_with("ui.") {
+            if !from_key && !id.starts_with("ui.") && !Self::popover_holds_focus(ctx) {
                 self.canvas.focus_page(ctx);
             }
         }

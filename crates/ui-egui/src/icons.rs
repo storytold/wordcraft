@@ -6,8 +6,9 @@ use std::borrow::Cow;
 use craft::behavior::IconId;
 mod glyphs;
 
-use craft::ui::primitives::{AppIcons, Glyph, IconSpec, register_app_icons};
-use craft::ui::style::UiTokens;
+use craft::ui::primitives::{AppIcons, Glyph, IconSpec, paint_icon, register_app_icons};
+use craft::ui::runtime::env::Env;
+use craft::ui::style::{StyleColor, UiTokens};
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 
 /// One row per file in `crates/ui-egui/icons/`, in sorted order: the icon's name and its document.
@@ -416,6 +417,12 @@ pub fn spec(name: &'static str) -> IconSpec<'static> {
     }
 }
 
+/// [`spec`] for a name known only at run time (an add-in's manifest icon, a document's saved
+/// `imageMso`).
+pub fn spec_owned(name: &str) -> IconSpec<'static> {
+    spec_for(name)
+}
+
 /// The icon a command's button shows outside its own ribbon group (custom groups, the Quick
 /// Access Toolbar): the one its ribbon button uses, which is usually named after the id's last
 /// part. A name the set doesn't have draws the framework's fallback tile.
@@ -492,6 +499,41 @@ impl Glyph for LibraryGlyph {
             }
         }
     }
+}
+
+/// Paints the icon `name` into `r`: the app's set where it has one, the framework's catalog
+/// elsewhere (a name neither has draws the framework's fallback tile).
+/// `c` is the ink the caller wants (a disabled label's, a drop-down marker's), which replaces the
+/// root tokens' icon ink; `a` is that caller's accent, which the framework's SVG painting resolves
+/// from the tokens itself (there is no public `IconSpec` accent override).
+pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32, a: Color32) {
+    let _ = a;
+    let env = Env::of_root(p.ctx());
+    paint_icon(p, &env.tokens, env.direction, r, &spec_for(name).color(StyleColor(c)));
+}
+
+/// [`paint`], but a name the sets don't have gets icon `fallback` instead of the tile: the items
+/// of an add-in's dialog, whose icons come from its manifest (a generic file icon).
+pub fn paint_or(p: &Painter, r: Rect, name: &str, fallback: &str, c: Color32, a: Color32) {
+    paint(p, r, if has(name) { name } else { fallback }, c, a);
+}
+
+/// Whether an icon set has `name`: the app's own rows, then the framework's catalog.
+fn has(name: &str) -> bool {
+    WORDCRAFT_ICONS_TABLE.iter().any(|(n, _)| *n == name) || craft::ui::primitives::icon_names().contains(&name)
+}
+
+/// The icon `name` shows when it is drawn into a painter: its text glyph where the glyph set has
+/// one, else its SVG document (the app's own of a catalog name where the catalog also has it).
+fn spec_for(name: &str) -> IconSpec<'static> {
+    if let Some(glyph) = glyphs::ICONS.iter().find(|icon| icon.0 == name) {
+        return IconSpec::glyph(glyph);
+    }
+    let id = match OWN_OVER_CATALOG.iter().find(|(plain, _)| *plain == name) {
+        Some((_, own)) => IconId::new(own),
+        None => IconId::from(Cow::Owned(name.to_owned())),
+    };
+    IconSpec::svg(id)
 }
 
 #[cfg(test)]

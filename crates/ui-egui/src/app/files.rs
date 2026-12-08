@@ -518,6 +518,21 @@ impl WordApp {
         saved
     }
 
+    /// The app is quitting: add-ins that listen hear that the open documents close (protocol
+    /// 1.2's documentClosed), waiting at most 5 s for them. Once; best effort.
+    pub fn closing(&mut self) {
+        if std::mem::replace(&mut self.closing_told, true) {
+            return;
+        }
+        let paths: Vec<_> = self.session.documents().into_iter().filter_map(|d| d.path.map(|p| (p, d.id))).collect();
+        for (path, id) in &paths {
+            wordcraft_engine::cmd::plugins::notify(wordcraft_plugin::DocumentEvent::Closed, path, &wordcraft_engine::plugin_document_id(*id));
+        }
+        if !paths.is_empty() {
+            wordcraft_plugin::wait_for_events(wordcraft_plugin::DocumentEvent::Closed.timeout());
+        }
+    }
+
     /// The window's close button (or the system) asked to quit. Returns true to let the window
     /// close; with unsaved changes it asks first and returns false.
     pub fn close_requested(&mut self) -> bool {
@@ -777,11 +792,18 @@ impl WordApp {
     pub(crate) fn autosave_tick(&mut self, now: f64) {
         if self.autosaves() && self.session.dirty && now - self.last_autosave > 2500.0 && self.canvas.glide.since_restart_ms(now) > 1500.0 {
             self.last_autosave = now;
-            if let Err(e) = self.session.run("file.save", &json!({"ifUnchanged": true})) {
+            // AutoSave's writes aren't saves add-ins hear of (`autosave`).
+            if let Err(e) = self.session.run("file.save", &json!({"autosave": true, "ifUnchanged": true})) {
                 log::warn!("AutoSave failed: {e}");
                 self.autosave_path = None;
                 self.autosave_choice = None;
                 self.status(i18n::fmt(tl!("AutoSave failed: {error}. Save the document to turn AutoSave back on."), &[("error", &e.to_string())]));
+            } else {
+                // The engine may have redirected a macro document to its macro-enabled sibling and
+                // adopted that path; follow it, or the next tick calls the document NotSavedHere
+                // and AutoSave stops with nothing said (#8297).
+                self.autosave_path = self.session.path.clone();
+                self.read_from = self.session.path.clone();
             }
         }
     }

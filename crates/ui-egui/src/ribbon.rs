@@ -3,9 +3,11 @@
 use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::RibbonLook;
-use craft::menu::{Ribbon, RibbonOutput, RibbonRow, RibbonTab};
+use craft::menu::{Ribbon, RibbonGroup, RibbonOutput, RibbonRow, RibbonTab};
 use craft::theme::Variant;
-use craft::ui::contract::{Bind, Entry};
+use craft::ui::buttons::{Arrangement, Button};
+use craft::ui::contract::{Bind, Entry, Gap, Props as _, Show as _, ShowContainer as _};
+use craft::ui::layout_components::Stack;
 use craft::ui::primitives::IconSpec;
 use craft::ui::tabs::StripEnd;
 use egui::Ui;
@@ -121,6 +123,15 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     let user_tabs = app.session.ribbon.tabs().into_owned();
     let mut names: Vec<(String, bool)> = vec![("File".to_string(), false)];
     names.extend(user_tabs.iter().filter(|e| !e.hidden).map(|e| (e.name.clone(), e.custom)));
+    // Add-in tabs, then the document's own (its macro buttons run their macros), as the old ribbon showed them.
+    for tab in crate::plugin_ui::extra_tabs().into_iter().chain(crate::dialogs_developer::book_tabs(app)) {
+        if tab != "File"
+            && !wordcraft_engine::ribbon::CONTEXTUAL_TABS.contains(&tab.as_str())
+            && !names.iter().any(|(n, _)| n.eq_ignore_ascii_case(&tab))
+        {
+            names.push((tab, true));
+        }
+    }
     for ct in contextual_tabs(&app.session) {
         if ct == "Outlining" {
             names.insert(1.min(names.len()), (ct.to_string(), false));
@@ -186,16 +197,21 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         .launcher_icon(IconId::new("launcher"))
         .show(ui, |row, key| {
             let entry = user_tabs.iter().find(|e| e.name == *key);
-            match entry {
-                // Every tab hidden: nothing to show.
-                Some(e) if e.hidden => return,
-                Some(e) if e.custom => return custom_groups(row, app, &e.groups),
-                _ => {}
+            // Every tab hidden: nothing to show.
+            if entry.is_some_and(|e| e.hidden) || key == "File" {
+                return;
             }
-            tab_body(row, app, key.as_str());
-            if let Some(e) = entry {
+            if let Some(e) = entry.filter(|e| e.custom) {
+                custom_groups(row, app, &e.groups);
+            } else if is_builtin_tab(key) {
+                tab_body(row, app, key.as_str());
+            }
+            if let Some(e) = entry.filter(|e| !e.custom) {
                 custom_groups(row, app, &e.groups);
             }
+            // Add-in groups at the end of a built-in tab or the whole of an add-in's tab, then the document's buttons.
+            addin_groups(row, key);
+            book_groups(row, app, key);
         });
     if !ui.is_sizing_pass() {
         app.chrome.ribbon_context_menu = context_open.get();
@@ -252,3 +268,67 @@ fn tab_body(row: &mut RibbonRow<'_>, app: &mut WordApp, tab: &str) {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether `tab` is one of the app's own tabs (so it has a built-in body to draw before any add-in or document groups).
+fn is_builtin_tab(tab: &str) -> bool {
+    matches!(
+        tab,
+        "Home"
+            | "Insert"
+            | "Draw"
+            | "Design"
+            | "Layout"
+            | "References"
+            | "Mailings"
+            | "Review"
+            | "View"
+            | "Developer"
+            | "Citations"
+            | "Help"
+            | "Table Design"
+            | "Table Layout"
+            | "Equation"
+            | "Picture Format"
+            | "Shape Format"
+            | "SmartArt Design"
+            | "Outlining"
+            | "Chart Design"
+    )
+}
+
+/// Draws the add-in groups declared for `tab`, as the old ribbon did: large buttons, small ones stacked.
+fn addin_groups(row: &mut RibbonRow<'_>, tab: &str) {
+    for (name, buttons) in crate::plugin_ui::groups(tab) {
+        let icon = buttons.first().map_or_else(|| crate::icons::spec("addins"), |b| crate::icons::spec_owned(&b.icon));
+        let group = RibbonGroup::new(("addin", tab, name.as_str()), name.clone(), icon);
+        row.group(group, |ui| {
+            for b in &buttons {
+                let button = Button::command(CommandRef::with_params("plugins.run", b.run_params()))
+                    .icon(crate::icons::spec_owned(&b.icon))
+                    .label(b.label.clone())
+                    .tooltip(b.tooltip.clone());
+                let button = if b.small { button } else { button.arrangement(Arrangement::Stacked) };
+                button.show(ui);
+            }
+        });
+    }
+}
+
+/// Draws the document's own ribbon groups for `tab` (its macro buttons), after the tab's own.
+fn book_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, tab: &str) {
+    for g in crate::dialogs_developer::book_groups(app, tab) {
+        let title = if g.label.trim().is_empty() { g.id.clone() } else { g.label.clone() };
+        let group = RibbonGroup::new(("document", tab, g.id.as_str()), title, crate::icons::spec("macros"));
+        row.group(group, |ui| {
+            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                for b in &g.buttons {
+                    let button = Button::command(CommandRef::with_params("developer.pressRibbonButton", json!({"id": b.id})))
+                        .icon(crate::icons::spec(crate::dialogs_developer::picture(b.image.as_deref())))
+                        .label(b.label.clone());
+                    let button = if b.large { button.arrangement(Arrangement::Stacked) } else { button };
+                    button.show(ui);
+                }
+            });
+        });
+    }
+}

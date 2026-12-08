@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 wordcraft-doc = { workspace = true }
 wordcraft-engine = { workspace = true }
+wordcraft-plugin = { workspace = true }
 wordcraft-proof = { workspace = true }
 # Fonts the user added (#582) load from the settings folder at start-up.
 wordcraft-fonts = { workspace = true }
@@ -68,6 +69,11 @@ winit = { version = "0.30", default-features = false, features = ["x11"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # Retain X11 fallback; draw Wayland client-side controls without bundled title fonts.
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland-csd-adwaita-notitle"] }
+
+# Office add-ins' task panes (`office_web.rs`): the system web view (WKWebView, WebView2). Linux
+# and FreeBSD need WebKitGTK 4.1 for it, which the packages don't carry yet.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+wry = { version = "=0.57.0", default-features = false }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 # Check that the libraries winit's X11 backend opens are installed before choosing XWayland (see

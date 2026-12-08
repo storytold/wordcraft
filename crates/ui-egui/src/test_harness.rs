@@ -18,15 +18,7 @@
 use craft::ui::InstallSpec;
 use egui_kittest::HarnessBuilder;
 
-use crate::i18n::Lang;
-
-/// The install spec the app's tests run on: the framework's test spec (the running build's shell, no OS windows or
-/// services) without the gallery stories' command sets. `craft::ui::testing::install_spec` loads those sets
-/// (`InstallSpec::stories`), and their default chords then hold app chords in every test window: the palette story's
-/// Search takes Mod+F from Find. The app installs no stories, so neither do its tests.
-pub(crate) fn install_spec() -> InstallSpec {
-    InstallSpec::new(craft::host::target::ShellInfo::default(), std::sync::Arc::new(craft::ui::testing::windows::NoWindows))
-}
+pub(crate) use crate::test_support::install_spec;
 
 /// A harness builder whose context has the craft runtime installed with the app's test spec
 /// ([`install_spec`]). Generic over the harness state, which `build_ui_state` fixes.
@@ -36,11 +28,7 @@ pub(crate) fn builder<S>() -> HarnessBuilder<S> {
 
 /// Like [`builder`], with the install spec `spec` makes (called when the context is set up).
 pub(crate) fn builder_with<S>(spec: impl FnOnce() -> InstallSpec + 'static) -> HarnessBuilder<S> {
-    egui_kittest::Harness::builder().with_context_setup(move |ctx| {
-        // A frame may draw a file name or language name in CJK on its first pass; a CI runner has no CJK font.
-        cjk_stand_in(ctx);
-        craft::ui::shell::embed::install(ctx, spec(), &crate::ui_fonts(Lang::EN)).expect("the craft runtime installs on a fresh test context");
-    })
+    egui_kittest::Harness::builder().with_context_setup(move |ctx| crate::test_support::install_with(ctx, spec()))
 }
 
 /// Like [`builder`], with custom interface fonts (e.g. a recording `FontCandidates` spy).
@@ -98,7 +86,7 @@ impl craft::ui::fonts::FontCandidates for RecordingCandidates {
 /// `embed::before_input(ctx, |out| app.frame_input(out))`.
 pub(crate) fn context() -> egui::Context {
     let ctx = egui::Context::default();
-    craft::ui::shell::embed::install(&ctx, install_spec(), &crate::ui_fonts(Lang::EN)).expect("the craft runtime installs on a fresh test context");
+    crate::test_support::install(&ctx);
     ctx
 }
 
@@ -106,7 +94,7 @@ pub(crate) fn context() -> egui::Context {
 /// once per context, so a test that wants its own spec makes the context here, not by installing on [`context`]'s.
 pub(crate) fn context_with(spec: impl FnOnce() -> InstallSpec) -> egui::Context {
     let ctx = egui::Context::default();
-    craft::ui::shell::embed::install(&ctx, spec(), &crate::ui_fonts(Lang::EN)).expect("the craft runtime installs on a fresh test context");
+    crate::test_support::install_with(&ctx, spec());
     ctx
 }
 
@@ -122,39 +110,7 @@ pub(crate) fn frame(h: &mut egui_kittest::Harness<'_, crate::WordApp>) {
     h.step();
 }
 
-/// Draws a one-pixel stand-in for CJK characters on `ctx`. Kittest's missing-glyph policy panics, which is right for
-/// the characters the interface's own fonts must carry; but craft-fonts is optional and a CI Linux runner has no CJK
-/// system font, while the language menu and the ribbon name languages in their own script (日本語, 中文…). Only
-/// Han, kana, Hangul and CJK punctuation are stood in for; any other missing glyph still panics.
-pub(crate) fn cjk_stand_in(ctx: &egui::Context) {
-    fn cjk(c: char) -> bool {
-        matches!(
-            u32::from(c),
-            0x1100..=0x11FF
-                | 0x2E80..=0x2FDF
-                | 0x3000..=0x30FF
-                | 0x3130..=0x318F
-                | 0x3400..=0x4DBF
-                | 0x4E00..=0x9FFF
-                | 0xA960..=0xA97F
-                | 0xAC00..=0xD7FF
-                | 0xF900..=0xFAFF
-                | 0xFF00..=0xFFEF
-                | 0x20000..=0x2FA1F
-        )
-    }
-    ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("wordcraft::test_harness::cjk", |req| {
-        let wanted = !req.cluster.is_empty() && req.cluster.chars().all(cjk);
-        wanted.then(|| egui::RasterizedGlyph {
-            bitmap: egui::GlyphBitmap {
-                image: egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
-                offset_px: egui::vec2(0.0, 0.0),
-                is_color: false,
-            },
-            advance_px: req.font_size_px.max(1.0),
-        })
-    }));
-}
+pub(crate) use crate::test_support::cjk_stand_in;
 
 /// [`frame`] under the name some tests use.
 pub(crate) fn step(h: &mut egui_kittest::Harness<'_, crate::WordApp>) {

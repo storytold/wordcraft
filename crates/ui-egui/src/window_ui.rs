@@ -160,6 +160,12 @@ impl WordApp {
             print_feedback_seen: _,
             print_gen: _,
             font_generation: _,
+            plugin_install: _,
+            // A live session is the session's, whichever window shows it.
+            collab: _,
+            office: _,
+            macro_bar_done: _,
+            dialog: _,
             #[cfg(test)]
                 font_catalog: _,
             updates_rt: _,
@@ -184,6 +190,7 @@ impl WordApp {
             applied_editing: _,
             frame_ms: _,
             quit_requested: _,
+            closing_told: _,
             quit_recheck: _,
             autosave: _,
             zotero: _,

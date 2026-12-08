@@ -13,9 +13,9 @@ craft-docx = { workspace = true }
 craft-wordmodel = { workspace = true }
 wordcraft-doc = { workspace = true }
 craft-xml = { workspace = true }
+log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-log = { workspace = true }
 
 [dev-dependencies]
 wordcraft-doc = { workspace = true, features = ["test-support"] }
@@ -25,3 +25,4 @@ cfb = { workspace = true }
 proptest = { workspace = true }
 image = { workspace = true }
 craft-zip = { workspace = true }
+zip = { workspace = true }

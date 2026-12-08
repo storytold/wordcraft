@@ -916,6 +916,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             crate::table_mouse::show(app, ui, layout, body);
             crate::table_resize::show(app, ui, layout, body);
             crate::ink::show(app, ui, layout, body);
+            paint_live_session(app, ui.painter(), layout);
             crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
             if let Some(pass) = body.pass {
                 ran = true;
@@ -1113,3 +1114,13 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
 
 #[cfg(test)]
 mod tests;
+
+/// Others in a live session: their selections, carets and recent edits.
+fn paint_live_session(app: &WordApp, painter: &egui::Painter, layout: &DocLayout) {
+    if app.session.active_room().is_none() {
+        return;
+    }
+    let rects = app.canvas.laid_page_rects();
+    let scale = |pi: usize, pr: Rect| layout.pages.get(pi).map_or(1.0, |page| pages::page_screen_scale(pr, page, 1.0));
+    crate::collab_ui::paint_remote(app, painter, layout, rects, &scale);
+}

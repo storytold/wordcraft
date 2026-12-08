@@ -418,9 +418,18 @@ fn runtime_data_is_exempt_and_wording_is_not() {
 /// with `--nocapture`; `cargo xtask test` and `ci` run it that way instead of in the main test run.
 /// It can also run with the other tests: input is synthetic and timed by `TIME`, Read Aloud never
 /// starts a speech thread, and process-wide names other tests change are gathered every frame.
+/// A test context whose frames paint no egui duplicate-ID debug text: the audit reads every
+/// painted string, and that overlay is diagnosis in the debug layer, not interface text (the UI
+/// tests own ID clashes).
+fn audit_context() -> egui::Context {
+    let ctx = crate::test_harness::context();
+    ctx.options_mut(|o| o.warn_on_id_clash = false);
+    ctx
+}
+
 #[test]
 fn untranslated_interface_text() {
-    let ctx = crate::test_harness::context();
+    let ctx = audit_context();
     super::embedded_host(&ctx);
     let mut app = pseudo_app(&ctx);
     let math_placeholders = math_placeholders(&ctx);
@@ -483,6 +492,7 @@ fn untranslated_interface_text() {
         "tableOfFigures",
         "sourceManager",
         "createSource",
+        "addIns",
     ];
     for name in dialogs {
         let _ = app.run("ui.dialog", json!({"name": name}));
@@ -540,7 +550,7 @@ fn untranslated_interface_text() {
     // (Escape, for one, leaves an equation and takes the Equation tab with it).
     let contextual = ["Table Design", "Table Layout", "Equation", "Chart Design", "SmartArt Design"];
     let open = |tab: &str| {
-        let ctx = crate::test_harness::context();
+        let ctx = audit_context();
         let mut app = pseudo_app(&ctx);
         match tab {
             "Table Design" | "Table Layout" => drop(app.run("insert.table", json!({"rows": 2, "cols": 2}))),

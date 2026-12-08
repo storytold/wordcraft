@@ -194,6 +194,43 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
 
 /// Developer › Controls: content controls.
 pub(super) fn developer(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+    // VBA macros, once an add-in that runs them (craft-vba) is loaded.
+    if crate::dialogs_developer::visible() {
+        let recording = app.session.recording.is_some();
+        row.group(RibbonGroup::new("Code", tl!("Code").to_string(), crate::icons::spec("macros")), |ui| {
+            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                Button::command(CommandRef::with_params("ui.dialog", json!({"name": "visualBasic"})))
+                    .label(tl!("Visual Basic").to_string())
+                    .icon(crate::icons::spec("macros"))
+                    .show(ui);
+                Button::command(CommandRef::with_params("ui.dialog", json!({"name": "vbaMacros"})))
+                    .label(tl!("Macros").to_string())
+                    .icon(crate::icons::spec("macros"))
+                    .show(ui);
+                let label = if recording { tl!("Stop Recording").to_string() } else { tl!("Record Macro").to_string() };
+                Button::command(CommandRef::with_params("developer.recordMacro", json!({"stop": recording})))
+                    .label(label)
+                    .icon(crate::icons::spec("macros"))
+                    .show(ui);
+                Button::command(CommandRef::with_params("ui.dialog", json!({"name": "macroSecurity"})))
+                    .label(tl!("Macro Security").to_string())
+                    .icon(crate::icons::spec("protect"))
+                    .show(ui);
+                Button::command(CommandRef::with_params("ui.dialog", json!({"name": "ribbonButtons"})))
+                    .label(tl!("Ribbon Buttons").to_string())
+                    .icon(crate::icons::spec("plus"))
+                    .show(ui);
+            });
+        });
+    }
+    row.group(RibbonGroup::new("Add-ins", tl!("Add-ins").to_string(), crate::icons::spec("addins")), |ui| {
+        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+            Button::command(CommandRef::with_params("ui.dialog", json!({"name": "addIns"})))
+                .label(tl!("Add-ins").to_string())
+                .icon(crate::icons::spec("addins"))
+                .show(ui);
+        });
+    });
     let design = app.session.view.design_mode;
     row.group(RibbonGroup::new("developer.controls", tl!("Controls").to_string(), crate::icons::spec("ccRichText")), |ui| {
         let rows: [[(&'static str, &str); 3]; 3] = [

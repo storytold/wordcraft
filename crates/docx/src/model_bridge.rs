@@ -259,6 +259,8 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
     document.glossary = glossary.into_iter().map(|g| glossary_value_from_shared(g, &mut graphics)).collect::<Result<_, _>>()?;
     document.missing_pictures = missing_pictures_from_shared(missing_pictures)?;
     document.fit_state = fit_state;
+    // The chat and the ribbon the file brought, out of the kept parts and into the model.
+    take_modelled_parts(&mut document);
     Ok(document)
 }
 
@@ -434,6 +436,9 @@ pub fn to_shared_model(source: &wordcraft_doc::Document) -> Result<craft_wordmod
     document.glossary = source.glossary.iter().map(glossary_value_to_shared).collect::<Result<_, _>>()?;
     document.missing_pictures = missing_pictures_to_shared(&source.missing_pictures)?;
 
+    // The ribbon and the chat, from the model into the parts `craft-docx` carries verbatim.
+    push_modelled_parts(source, &mut document);
+
     // Handle fit_state preservation through custom XML passthrough
     if let Some(fit) = &source.fit_state {
         let xml = crate::fit::write(fit)?;
@@ -469,6 +474,145 @@ pub fn to_shared_model(source: &wordcraft_doc::Document) -> Result<craft_wordmod
     }
 
     Ok(document)
+}
+
+/// `craft-docx`'s bookkeeping in `Document::passthrough`: the parts it carries verbatim with
+/// their content types and relationships, `P\tpart\ttype` and `R\tpart\tid\ttype\ttarget\tI|E`
+/// lines (its `EmbeddedManifest`).
+const EMBEDDED_PARTS: &str = "wordcraft:embedded.parts";
+
+/// The parts the model holds out of the kept ones: the document chat and the ribbon are parsed
+/// into the model and taken out of `passthrough`, so a save writes the model's copy rather than
+/// the file's bytes twice over. A chat that doesn't parse is dropped with a warning (the
+/// document opens all the same); a ribbon richer than tabs, groups and macro buttons — one with
+/// relationships of its own — stays kept, and its buttons are still found through
+/// [`crate::custom_ui::parse_buttons`].
+fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
+    let Some(roots) = doc.passthrough.get(crate::custom_ui::UNMODELLED_ROOTS).cloned() else { return };
+    let mut chat: Option<String> = None;
+    let mut ribbons: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(&roots).lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if let ["P", kind, target] = f.as_slice() {
+            if *kind == wordcraft_doc::chat::RELATIONSHIP {
+                chat = Some((*target).to_string());
+            } else if crate::custom_ui::is_ribbon_rel(kind) {
+                ribbons.push((*target).to_string());
+            }
+        }
+    }
+    // The document chat (craft-collab `docs/chat.md`): modelled, never kept as a part as well.
+    if let Some(target) = chat {
+        if let Some(bytes) = doc.passthrough.get(&target) {
+            match wordcraft_doc::chat::Chat::from_part_bytes(bytes) {
+                Ok(chat) => doc.chat = Arc::new(chat),
+                Err(e) => log::warn!("docx: ignoring the chat part {target}: {e}"),
+            }
+        }
+        drop_kept_part(doc, &target);
+    }
+    if ribbons.is_empty() {
+        return;
+    }
+    // The document's ribbon (tabs, groups, macro buttons), modelled when that is all it holds:
+    // the Office 2010 part wins over the Office 2007 one. A part with relationships of its own
+    // (pictures) isn't only tabs, groups and buttons.
+    let manifest = doc.passthrough.get(EMBEDDED_PARTS).cloned();
+    let own_rels = |part: &str| {
+        manifest
+            .as_deref()
+            .is_some_and(|m| String::from_utf8_lossy(m).lines().any(|l| l.strip_prefix("R\t").and_then(|r| r.split('\t').next()) == Some(part)))
+    };
+    let chosen = ribbons.iter().find(|t| doc.passthrough.get(t.as_str()).is_some_and(|b| crate::custom_ui::is_v14(b))).or_else(|| ribbons.first());
+    let Some(chosen) = chosen else { return };
+    if own_rels(chosen) {
+        return;
+    }
+    let ribbon = match doc.passthrough.get(chosen.as_str()) {
+        Some(bytes) => crate::custom_ui::parse_exact(bytes),
+        None => return,
+    };
+    let Some(ribbon) = ribbon else { return };
+    if !ribbon.is_empty() {
+        doc.ribbon = Some(ribbon);
+    }
+    if ribbons.len() > 1 {
+        log::info!("docx: the ribbon's Office 2007 copy is replaced by its Office 2010 one on save");
+    }
+    for part in &ribbons {
+        drop_kept_part(doc, part);
+    }
+}
+
+/// Take a part out of the kept ones: its bytes, its line in the unmodelled-roots manifest and
+/// its lines in the embedded manifest, so nothing writes it back.
+fn drop_kept_part(doc: &mut wordcraft_doc::Document, part: &str) {
+    let _ = doc.passthrough.remove(part);
+    let roots = crate::custom_ui::UNMODELLED_ROOTS;
+    if let Some(text) = doc.passthrough.get(roots).map(|v| String::from_utf8_lossy(v).into_owned()) {
+        let kept: String = text.lines().filter(|l| l.split('\t').nth(2) != Some(part)).map(|l| format!("{l}\n")).collect();
+        put_manifest_text(doc, roots, kept);
+    }
+    if let Some(text) = doc.passthrough.get(EMBEDDED_PARTS).map(|v| String::from_utf8_lossy(v).into_owned()) {
+        let kept: String = text.lines().filter(|l| l.split('\t').nth(1) != Some(part)).map(|l| format!("{l}\n")).collect();
+        put_manifest_text(doc, EMBEDDED_PARTS, kept);
+    }
+}
+
+/// `text` back into `passthrough` under `key`; nothing left of it means the key goes too.
+fn put_manifest_text(doc: &mut wordcraft_doc::Document, key: &str, text: String) {
+    if text.is_empty() {
+        let _ = doc.passthrough.remove(key);
+    } else {
+        doc.passthrough.insert(key.to_string(), Arc::new(text.into_bytes()));
+    }
+}
+
+/// The parts written from the model rather than kept: the document's ribbon and its chat, handed
+/// to `craft-docx` as it carries a kept part (bytes, content type, package relationship), so its
+/// writer writes them with the package.
+fn push_modelled_parts(source: &wordcraft_doc::Document, document: &mut craft_wordmodel::Document) {
+    // The document's ribbon, unless the file kept a richer one of its own (both would clash).
+    if let Some(r) = source.ribbon.as_ref().filter(|r| !r.is_empty() && !crate::custom_ui::has_kept_ribbon(source)) {
+        let part = crate::custom_ui::PART_CUSTOM_UI14;
+        if part_taken(document, part) {
+            log::warn!("docx: {part} is taken by a kept part; the document's ribbon is left out");
+        } else {
+            keep_modelled_part(document, part, crate::custom_ui::write(r).into_bytes(), "application/xml", crate::custom_ui::REL_CUSTOM_UI14);
+        }
+    }
+    // The document chat (craft-collab `docs/chat.md`); an empty chat writes no part.
+    if !source.chat.is_empty() {
+        let part = wordcraft_doc::chat::PART_NAME;
+        if part_taken(document, part) {
+            log::warn!("docx: {part} is taken by a kept part; the chat is left out");
+        } else {
+            keep_modelled_part(document, part, source.chat.to_part_bytes(), wordcraft_doc::chat::CONTENT_TYPE, wordcraft_doc::chat::RELATIONSHIP);
+        }
+    }
+}
+
+/// Whether some kept part already goes by `part` (part names are case-insensitive).
+fn part_taken(document: &craft_wordmodel::Document, part: &str) -> bool {
+    document.passthrough.keys().any(|k| k.eq_ignore_ascii_case(part))
+}
+
+/// One modelled part as `craft-docx` carries a kept one: its bytes, its content type in the
+/// embedded manifest, and the package relationship that reaches it in the unmodelled-roots one.
+fn keep_modelled_part(document: &mut craft_wordmodel::Document, part: &str, bytes: Vec<u8>, content_type: &str, relationship: &str) {
+    document.passthrough.insert(part.to_string(), Arc::new(bytes));
+    push_manifest_line(document, EMBEDDED_PARTS, &format!("P\t{part}\t{content_type}"));
+    push_manifest_line(document, crate::custom_ui::UNMODELLED_ROOTS, &format!("P\t{relationship}\t{part}"));
+}
+
+/// `line` into the manifest kept under `key`, once.
+fn push_manifest_line(document: &mut craft_wordmodel::Document, key: &str, line: &str) {
+    let mut text = document.passthrough.get(key).map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
+    if !text.lines().any(|l| l == line) {
+        text.push_str(line);
+        text.push('\n');
+    }
+    document.passthrough.insert(key.to_string(), Arc::new(text.into_bytes()));
 }
 
 #[cfg(test)]

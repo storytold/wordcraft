@@ -13,11 +13,15 @@ impl Session {
         if let Some(at) = self.order.iter_mut().find(|d| **d == replaced) {
             *at = self.document_id;
         }
+        // Add-in settings belong to the document that saved them, not the one taking its place.
+        crate::cmd::office::forget_document(replaced);
         self.note_body_replaced();
         self.bib_style = doc_bib_style(&doc);
         self.doc = doc;
         self.doc.ensure_nonempty();
         self.password = None;
+        self.macros_enabled = false;
+        self.location_label = None;
         self.file_name = None;
         // The file the old document was read from or saved to is not this one's (file.open stamps its own).
         self.disk_stamp = None;
@@ -174,6 +178,13 @@ impl Session {
             math_normal_text: _,
             // The save password, like the file path: not an edit to the document.
             password: _,
+            // The user's Enable Content: a decision about the document, not an edit to it.
+            macros_enabled: _,
+            // Like the file path: where the document is, not part of it.
+            location_label: _,
+            // A live session is where the document is shared, not part of it.
+            collab: _,
+            depth: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery: _,
             #[cfg(not(target_arch = "wasm32"))]
@@ -237,7 +248,12 @@ impl Session {
         }
         self.undo_evicted = evicted;
         self.autocap = None;
+        let chat = self.doc.chat.clone();
+        // The chat stays (its changes may have been shared already): a message the snapshot
+        // doesn't hold is the document's unsaved change (#8297).
+        let chat_changed = doc.chat != chat;
         self.doc = doc;
+        self.doc.chat = chat;
         self.sel = sel;
         self.pending = pending;
         self.pending_at = pending_at;
@@ -252,7 +268,7 @@ impl Session {
         self.ime_body_epoch = ime_body_epoch;
         self.join_anchor = join_anchor;
         self.touch();
-        self.dirty = dirty;
+        self.dirty = dirty || chat_changed;
     }
 
     /// Make the selection valid for the current document.

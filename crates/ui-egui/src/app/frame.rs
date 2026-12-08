@@ -26,6 +26,12 @@ impl WordApp {
     }
 
     /// Sets a temporary status message in the bottom status bar.
+    /// The status bar's message as it stands, its text alone: what a test or an agent reads
+    /// back after a command that reported something.
+    pub fn status_text(&self) -> Option<String> {
+        self.status.as_ref().map(|s| s.text.clone())
+    }
+
     pub fn status(&mut self, s: impl Into<String>) {
         self.post_status(s.into(), STATUS_MS, Tone::Neutral);
     }
@@ -127,6 +133,12 @@ impl WordApp {
             // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
             // the default size (one options bar high) clips it, so a press on it reached nothing.
             .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), |_| None, language_packs::pack_bar)
+            // As tall as the bar: the macros-disabled warning under the ribbon.
+            .top(
+                Slot::new("macroBar").size(SlotSize::Content).visible(crate::dialogs_developer::macro_bar_offer(self)),
+                |_| None,
+                crate::dialogs_developer::macro_bar_slot,
+            )
             .status(true, WordApp::status_bar_slot_version, chrome::status_bar::show)
             .body(|ui, _cx, app: &mut WordApp| {
                 if stale(app) {
@@ -139,6 +151,8 @@ impl WordApp {
                     crate::canvas::empty_state(app, ui);
                     return;
                 }
+                // Office add-ins' task panes: their web views follow the panes drawn this frame.
+                crate::office_pane::show(app, ui);
                 panes::show(app, ui, |ui, _cx, app| {
                     if app.session.md_source.is_some() {
                         crate::md_source::show(app, ui);
@@ -216,6 +230,14 @@ impl WordApp {
         crate::dialogs::chrome::apply_modal_nudge(self, ui);
         if moved(self) {
             return;
+        }
+        // The dialogs that keep their own window (the Developer ones, Add-ins, an add-in's
+        // dialog, Share).
+        crate::office_dialog::show(self, ctx);
+        // The add-in's task panes hide while the Backstage, an empty window or a screen mode
+        // (Focus, Full Screen) covers the page: their web views would sit over it.
+        if self.ui.backstage || !self.has_document() || self.screen_mode() != craft::ui::shell::ScreenMode::Standard {
+            crate::office_pane::covered(self);
         }
         if had_dialogs && self.dialog_host.is_empty() && !self.file_dialog_open() && !self.ui.backstage {
             self.canvas.focus_page(ctx);
