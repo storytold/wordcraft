@@ -1948,8 +1948,37 @@ struct OpcElemProvenance {
     doctype_unmodelled: bool,
 }
 
-fn overlaps_ranges(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
-    ranges.iter().any(|&(s, e)| start < e && s < end)
+/// Monotonic cursor over sorted, non-overlapping substituted byte ranges.
+/// Each overlap check advances forward and charges `guard.tick()` per span comparison,
+/// bounding provenance matching across the OPC walk to `O(spans + events)`.
+struct RangeCursor<'a> {
+    ranges: &'a [(usize, usize)],
+    index: usize,
+}
+
+impl<'a> RangeCursor<'a> {
+    fn new(ranges: &'a [(usize, usize)]) -> Self {
+        Self { ranges, index: 0 }
+    }
+
+    /// Return `Some(true)` if `[start, end)` overlaps any span, `Some(false)` if not,
+    /// or `None` if charging span comparisons exhausted `guard`.
+    fn overlaps(&mut self, start: usize, end: usize, guard: &mut ParseGuard) -> Option<bool> {
+        while let Some(&(_, span_end)) = self.ranges.get(self.index) {
+            if !guard.tick() {
+                return None;
+            }
+            if span_end <= start {
+                self.index += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(&(span_start, _)) = self.ranges.get(self.index) else {
+            return Some(false);
+        };
+        Some(span_start < end)
+    }
 }
 
 /// Visit only namespace-qualified direct children of the expected OPC root container.
@@ -1991,6 +2020,7 @@ fn parse_opc_children(
     // Hashing expanded attribute names can rescan an inherited URI. Bound that work
     // separately from reading namespace declarations, which are expanded once.
     let mut namespace_work = text.len().saturating_mul(16);
+    let mut range_cursor = RangeCursor::new(substituted_ranges);
     loop {
         if !guard.tick() {
             return (false, false);
@@ -2023,10 +2053,10 @@ fn parse_opc_children(
                     valid_root = recognized && local.as_ref() == container;
                 } else if valid_root && recognized {
                     if depth == 1 {
-                        let prov = OpcElemProvenance {
-                            from_entity_expansion: overlaps_ranges(substituted_ranges, event_start, event_end),
-                            doctype_unmodelled,
+                        let Some(from_entity_expansion) = range_cursor.overlaps(event_start, event_end, guard) else {
+                            return (false, false);
                         };
+                        let prov = OpcElemProvenance { from_entity_expansion, doctype_unmodelled };
                         inventory_complete &= visit(&e, prov);
                     } else if container == b"Relationships" && local.as_ref() == b"Relationship" {
                         // A known declaration in the wrong location was discarded.
@@ -2698,5 +2728,110 @@ mod tests {
         assert_eq!(ct.of_value("word/mixed.xml"), Some(&AttrValue::Clean("application/xml".to_string())));
         assert_eq!(ct.of("word/mixed.xml"), Some("application/xml"));
         assert!(ct.dup_overrides.is_empty());
+    }
+
+    fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in entries {
+            assert!(writer.start_file(*name, opts).is_ok());
+            assert!(writer.write_all(data).is_ok());
+        }
+        writer.finish().map(Cursor::into_inner).unwrap_or_default()
+    }
+
+    fn load_package_with_doc_rels(doc_rels: &str, limits: crate::Limits) -> (Package, Acc) {
+        let ct = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="{main}"/>"#,
+                r#"</Types>"#,
+            ),
+            main = MAIN_CONTENT_TYPE,
+        );
+        let root_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
+        let zip_bytes = build_test_zip(&[
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+        ]);
+        let mut acc = Acc::with_limits(limits);
+        let pkg = load(&zip_bytes, &mut acc);
+        assert!(pkg.is_some(), "expected test package to load");
+        let Some(pkg) = pkg else {
+            unreachable!("asserted pkg.is_some()");
+        };
+        (pkg, acc)
+    }
+
+    #[test]
+    fn load_rels_monotonic_cursor_bounds_many_substitutions_and_literals() {
+        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+        // 400 disjoint substitutions (`&sp;` separated by a literal space so ranges stay distinct),
+        // followed by a single entity supplying two Relationships, followed by 400 literal
+        // Relationships. A quadratic scan would perform >160,000 span checks; the monotonic cursor
+        // charges O(spans + events) and stays well inside `events: 1500`.
+        let mut body = String::new();
+        for _ in 0..400 {
+            body.push_str("&sp; ");
+        }
+        body.push_str("&pair;");
+        for i in 0..400 {
+            body.push_str(&format!(r#"<Relationship Id="rL{i}" Type="{rel_type}" Target="media/l{i}.png"/>"#));
+        }
+        let doc_rels = format!(
+            concat!(
+                r#"<!DOCTYPE Relationships ["#,
+                r#"<!ENTITY sp " ">"#,
+                r#"<!ENTITY pair '<Relationship Id="rP1" Type="{ty}" Target="media/p1.png"/><Relationship Id="rP2" Type="{ty}" Target="media/p2.png"/>'>"#,
+                r#"]>"#,
+                r#"<Relationships xmlns="{ns}">{body}</Relationships>"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+            body = body,
+        );
+
+        let (pkg, _) = load_package_with_doc_rels(&doc_rels, crate::Limits { events: 1500, ..crate::Limits::default() });
+        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        assert!(rp.is_some(), "expected word/_rels/document.xml.rels");
+        let Some(rp) = rp else { return };
+        assert!(!rp.incomplete, "O(spans + events) walk must complete within 1500 event budget");
+        assert_eq!(rp.rels.len(), 402);
+
+        // Both elements from `&pair;` share one substituted range and both remain tainted.
+        for pair_idx in [0, 1] {
+            assert!(rp.rels[pair_idx].target_value().is_obscured(), "pair[{pair_idx}] must be GENERAL_ENTITY tainted");
+            assert_eq!(rp.rels[pair_idx].target_mode(), &RelTargetMode::Unknown);
+            assert_eq!(rp.rels[pair_idx].target_abs_operative(), None);
+        }
+        // All 400 following literal declarations stay Clean and operative.
+        assert_eq!(rp.rels[2].target_abs_operative(), Some("word/media/l0.png"));
+        assert_eq!(rp.rels[401].target_abs_operative(), Some("word/media/l399.png"));
+
+        // Proves the event budget actually charges span matching work: 400 prior spans + 1 literal
+        // element only produces ~5 XML events, yet exceeds a 200-tick budget when spans are charged.
+        let mut few_events_body = String::new();
+        for _ in 0..400 {
+            few_events_body.push_str("&sp; ");
+        }
+        few_events_body.push_str(&format!(r#"<Relationship Id="rOnly" Type="{rel_type}" Target="media/only.png"/>"#));
+        let few_events_rels =
+            format!(r#"<!DOCTYPE Relationships [<!ENTITY sp " ">]><Relationships xmlns="{rels_ns}">{few_events_body}</Relationships>"#);
+        let (tight_pkg, _) = load_package_with_doc_rels(&few_events_rels, crate::Limits { events: 200, ..crate::Limits::default() });
+        let tight_rp = tight_pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        assert!(tight_rp.is_some_and(|r| r.incomplete && r.rels.is_empty()), "event budget must charge provenance span cursor work");
     }
 }

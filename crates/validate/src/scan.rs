@@ -4258,11 +4258,13 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
     (declared, decl_texts)
 }
 
-/// Result of expanding plain internal general entities in element content, preserving the byte
-/// ranges in [`text`](Self::text) that were produced by entity substitution so downstream parsers
-/// can taint attributes on entity-supplied elements instead of treating them as literal source.
+/// Result of expanding plain internal general entities in element content, preserving the sorted,
+/// non-overlapping byte ranges in [`text`](Self::text) that were produced by entity substitution so
+/// downstream parsers can taint attributes on entity-supplied elements in `O(spans + events)`.
 pub(crate) struct ExpandedContent {
     pub(crate) text: String,
+    /// Sorted, non-overlapping half-open byte ranges `[start, end)` in `text`, appended in
+    /// ascending order as top-level entity references are expanded.
     pub(crate) substituted_ranges: Vec<(usize, usize)>,
 }
 
