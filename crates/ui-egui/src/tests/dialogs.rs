@@ -21,7 +21,7 @@ fn app_over(files: &Arc<ScriptedFiles>, document: wordcraft_doc::Document) -> Wo
 #[cfg(not(target_arch = "wasm32"))]
 fn drop_file(a: &mut WordApp, path: &std::path::Path) {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    drop_files(a, vec![craft::platform::open::DroppedFile { path: Some(path.to_path_buf()), name, bytes: None }]);
+    drop_files(a, vec![craft::platform::open::DroppedFile { path: Some(path.to_path_buf()), name, bytes: None, handle: None }]);
 }
 
 /// The key of the dialog the host has open, if any.
@@ -694,4 +694,33 @@ fn find_next_after_nav_pane_search_keeps_nav_pane_highlights() {
         assert_eq!(found_count(&mut h), 3, "{command}: stepping through the pane's hits keeps the highlights");
         assert!(h.query_by_label("3 results").is_some(), "{command}: Results tab still lists the matches");
     }
+}
+
+/// #9929: Find Next runs the pane's search again. After an edit has moved the matches, they are
+/// still the pane's: the highlights and the Results list show them where they now are.
+#[test]
+fn find_next_after_an_edit_keeps_the_nav_pane_highlights_and_results() {
+    let mut app =
+        WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. kilns cool. Kilnstones warm.")), Services::default());
+    app.session.view.nav_pane = true;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    h.run_steps(2);
+    let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+        let lay = h.state_mut().session.layout();
+        crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+    };
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.event(egui::Event::Text("Kilns".into()));
+    h.run_steps(2);
+    assert_eq!(found_count(&mut h), 3);
+    let before = h.state().session.find.results.clone();
+
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "Two "})).unwrap();
+    h.state_mut().run("edit.findNext", json!({})).unwrap();
+    h.run_steps(2);
+    assert_ne!(h.state().session.find.results, before, "the edit moved the matches");
+    assert_eq!(found_count(&mut h), 3, "the refreshed matches are still the pane's");
+    assert!(h.query_by_label("3 results").is_some(), "the Results tab lists them");
 }

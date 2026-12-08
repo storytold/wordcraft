@@ -108,9 +108,11 @@ fn collect_glyph_run(
     let mut text = String::with_capacity(n_bytes);
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(n_glyphs);
     let symbol_font = wordcraft_doc::symbol_fonts::is_symbol_font(&st.rc.font);
+    // On a bidirectional line a run also ends where the direction does, so each piece reads one way.
+    let level = |k: usize| k.checked_sub(line.c0).and_then(|i| line.vis.get(i)).map(|v| v.level);
     while k < line.c1 {
         let Some(c) = pl.clusters.get(k) else { break };
-        if c.style != si {
+        if c.style != si || level(k) != level(start) {
             break;
         }
         let cx = x + line.cl_left(k).unwrap_or(0.0);
