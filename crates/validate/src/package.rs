@@ -2228,11 +2228,19 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     }
     let key = attr_plain_legacy(e, b"PartName").or_else(|| attr_plain_legacy(e, b"Extension"));
     let Some(key) = key else { return };
-    let Some(value) = attr_plain_value(e, b"ContentType").filter(AttrValue::is_operative) else { return };
+    let Some(value) = attr_plain_value(e, b"ContentType") else { return };
     let key = key.trim_start_matches('/').to_ascii_lowercase();
     let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
-    if map.insert(key.clone(), value).is_some() {
-        dups.insert(key);
+    if value.is_operative() {
+        if let Some(prev) = map.insert(key.clone(), value)
+            && prev.is_operative()
+        {
+            dups.insert(key);
+        }
+    } else {
+        // Preserve general-entity provenance for `ContentTypes::of_value` without overwriting
+        // an operative declaration or changing `CT-DUP-OVERRIDE`/`CT-DUP-DEFAULT` semantics.
+        map.entry(key).or_insert(value);
     }
 }
 
@@ -2453,8 +2461,11 @@ mod tests {
         );
         assert_eq!(ct.of("word/combo.xml"), Some("application/xml+a&b"));
 
-        // Entity-obscured ContentType is withheld (neither recorded nor treated as operative).
-        assert_eq!(ct.of_value("word/entity.xml"), None);
+        // Entity-obscured ContentType retains GENERAL_ENTITY provenance in `of_value`
+        // (distinguishable from a part with no recorded Override), while legacy `of` withholds.
+        assert_eq!(ct.of_value("word/entity.xml"), Some(&AttrValue::Escaped("&ct;".to_string(), RefKindMask::GENERAL_ENTITY)));
         assert_eq!(ct.of("word/entity.xml"), None);
+        assert_eq!(ct.of_value("word/no-override.xml"), None);
+        assert_eq!(ct.of("word/no-override.xml"), None);
     }
 }
