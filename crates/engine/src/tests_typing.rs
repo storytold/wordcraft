@@ -1246,6 +1246,19 @@ fn pasted_html_keeps_first_paragraph_character_formatting() {
     }
 }
 
+#[test]
+fn reject_all_restores_the_style_of_a_paragraph_a_tracked_rich_paste_restyled() {
+    let mut s = s();
+    run(&mut s, "para.style", json!({"style": "Normal"}));
+    run(&mut s, "text.insert", json!({"text": "Before ", "raw": true}));
+    let before = para_formats(&s);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "edit.paste", json!({"html": "<h2>First</h2><h2>Second</h2>"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Before First\nSecond");
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(para_formats(&s), before);
+}
+
 /// Plain text from another program pastes as Keep Text Only does, as in Word: every pasted line
 /// becomes a paragraph formatted like the paragraph it lands in. Paste gave the lines after the
 /// first default formatting, and the text after the caret went with the last line, so a

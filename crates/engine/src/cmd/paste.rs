@@ -367,7 +367,16 @@ pub fn insert(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
         && let Some(Block::Para(first)) = frag.blocks.first()
     {
         let p = s.doc.para_mut(at.story, &at.path)?;
+        let before = p.props.clone();
         p.props = first.props.clone();
+        if let Some(r) = rid {
+            // Tracked: the paragraph keeps its own formatting as the one a reject restores.
+            p.props.fmt_change = before.fmt_change.clone();
+            p.props.num_change = before.num_change.clone();
+            if p.props.fmt_change.is_none() && p.props.formatting() != before.formatting() {
+                p.props.fmt_change = wordcraft_doc::props::PropChange::boxed(r, before.formatting());
+            }
+        }
         p.touch();
     }
     // The paragraph marks the paste added are inserted too, so rejecting it joins the
