@@ -599,6 +599,26 @@ fn nav_pane_switching_tabs_keeps_search_highlights() {
     }
 }
 
+/// A formatting filter set over MCP (#6147) does not limit what is typed into the Navigation pane's search box.
+#[test]
+fn nav_pane_search_ignores_a_format_filter_set_over_mcp() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. Kilns cool.")), Services::default());
+    app.session.view.nav_pane = true;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    for _ in 0..2 {
+        h.step();
+    }
+    h.state_mut().run("edit.find", json!({"text": "", "format": {"bold": true}})).unwrap();
+    assert!(h.state().session.find.format.is_some());
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.event(egui::Event::Text("Kilns".into()));
+    h.step();
+    h.step();
+    assert!(h.state().session.find.format.is_none());
+    assert_eq!(h.state().session.find.results.len(), 2);
+}
+
 #[test]
 fn find_next_from_dialog_does_not_paint_nav_pane_highlights_when_pane_query_differs() {
     let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. Kilns cool.")), Services::default());

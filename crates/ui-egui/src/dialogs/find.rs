@@ -17,7 +17,7 @@ pub(crate) fn find_in_navigation_pane(app: &mut WordApp, ctx: &egui::Context, te
     app.ui.nav_tab = "results".into();
     let _ = app.run("view.navigationPane", json!({"value": true}));
     if !text.is_empty() {
-        let _ = app.run("edit.find", json!({"text": text}));
+        let _ = app.run("edit.find", json!({"text": text, "format": null}));
         app.nav_results_gen = Some(app.session.find.results_gen);
     } else {
         app.session.find.clear_results();
@@ -39,4 +39,22 @@ pub(super) fn goto_page(text: &str) -> Option<Value> {
         return t.parse::<i64>().ok().map(|n| json!({"pageBy": n}));
     }
     t.parse::<u64>().ok().filter(|n| *n >= 1).map(|n| json!({"page": n}))
+}
+
+#[cfg(test)]
+mod tests {
+    use wordcraft_engine::Session;
+
+    use super::*;
+    use crate::Services;
+
+    /// Search's "Find … in the document" is a UI search: a formatting filter set over MCP does not limit it.
+    #[test]
+    fn find_in_navigation_pane_ignores_a_format_filter_set_over_mcp() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("plain words")), Services::default());
+        app.run("edit.find", json!({"text": "", "format": {"bold": true}})).unwrap();
+        find_in_navigation_pane(&mut app, &egui::Context::default(), "plain");
+        assert!(app.session.find.format.is_none());
+        assert_eq!(app.session.find.results.len(), 1);
+    }
 }

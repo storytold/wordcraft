@@ -181,6 +181,7 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
 - 2026-11-17: File formats, codecs and protocols now come from the shared libraries (storytold/craft-libs#778): legacy code pages (craft-codepage, #6785), plain-text encoding detection (craft-mime, #6950), the ZIP entry-count guard (craft-zip, #6948), Read Aloud's Speech Dispatcher wire format (craft-ssip, #6951), picture probes for clipboard DIBs, JPEG memory, PNG and WebP (craft-image-codecs, #6949, #6955) and the MCP stdio server (craft-mcp-server, #6956), all with craft-libs pinned at main `93dac78c` (#6954, #6960). Opening documents and pictures behaves as before, except that large non-interleaved JPEGs are refused sooner (a 4:4:4 picture from about 60 Mpx, was 67 Mpx), invalid PNGs are refused more strictly, a lossless WebP's transparency is now seen, and MCP clients get tool errors for unknown or mistyped arguments and a 1,000-message batch cap (docs/mcp.md). The old code stays as test-only references the shared code is checked against.
 - 2026-11-17: DOCX charts keep each series' fill, line, markers, smooth lines, data labels and number format, and each axis's title, bounds, number format, gridlines, labels and line, through an open and a save; a vertical axis title is drawn turned. Change Chart Type between a pie or doughnut chart and another type gives the value axis the new type's gridlines and axis line unless it was changed. Picture frame shapes open as rectangles, and a gutter set at the top (`w:gutterAtTop`) is kept on save; layout does not move the gutter to the top. Readiness unchanged.
 - 2026-11-16: Layout: a row of hyphens after a gap wraps at any hyphen, as in Word (it fills the line and its rest goes on the next), where the whole row moved to the next line.
+- 2026-11-15: Find and Replace by formatting (#6147, #6385): the find and replace commands take a `format` filter (bold, italic, underline, strike, small caps, all caps, hidden, super/subscript, font, size, colour, highlight, paragraph or character style) and Replace takes `withFormat`. With empty text a search finds the stretches of text that have the formatting, partial words included; with text, every character of a match must have it; the formatting is what the text shows, so a style's bold counts. Replace All with only formats changes the formatting and is one undo step. Not yet: the dialog's Format button, paragraph formatting and language as search criteria. Readiness estimates unchanged.
 - 2026-11-15: Native, built-in and web Insert/Change Picture choosers offer both TIFF extensions (`.tif`, `.tiff`) alongside other supported pictures; native drops, picked-file inbox dispatch and pasted picture paths recognize the same suffixes (#6704). TIFF decoding remains limited to supported compression.
 
 
@@ -984,6 +985,8 @@ MATH glyphs that reference the same construction now share its immutable variant
 ## Revision history
 
 > 2026-12-04 · Progress log: a document window can be maximized and taken full screen again on Windows (#8838).
+>
+> 2026-11-15 · Progress log: Find and Replace by formatting through the commands (#6147).
 >
 > 2026-11-08 · Progress log: `convert --strict` refuses a PDF or PNG that would silently lack a character or a picture (#6005).
 >
