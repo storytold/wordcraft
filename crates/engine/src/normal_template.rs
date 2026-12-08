@@ -223,7 +223,6 @@ pub fn apply_to_import(d: &mut Document, t: &Document) {
     }
 }
 
-/// Theme fonts, colours and name from `from`.
 /// Drops lists no style numbers with, so saving the same styles again (which copies their lists
 /// afresh) doesn't grow the template.
 // ponytail: only styles are checked; the template's body is never used, so its paragraphs don't count.
@@ -235,6 +234,7 @@ pub(crate) fn drop_unused_lists(t: &mut Document) {
     numbering.abstracts.retain(|a| abstracts.contains(&a.id));
 }
 
+/// Theme fonts, colours and name from `from`.
 pub(crate) fn copy_theme(to: &mut wordcraft_doc::Settings, from: &wordcraft_doc::Settings) {
     to.major_font = from.major_font.clone();
     to.minor_font = from.minor_font.clone();
