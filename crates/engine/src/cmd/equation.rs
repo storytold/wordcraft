@@ -167,10 +167,21 @@ fn nesting_cost(nodes: &[MNode]) -> usize {
     deepest
 }
 
+/// Nested containers serde_json reads in native JSON (its recursion limit is 128).
+const NATIVE_JSON_DEPTH: usize = 127;
+/// Native JSON containers around an equation's nodes in a secondary story (a body paragraph
+/// takes two fewer).
+const NATIVE_EQUATION_FRAME: usize = 8;
+/// Native JSON containers each enclosing table adds (table, rows, row, cells, cell, blocks).
+const NATIVE_TABLE_COST: usize = 6;
+
 fn check_nesting(before: &[MNode], after: &[MNode], at: &Pos) -> Result<(), CmdError> {
-    // DOCX's math reader spends two levels per fraction; native JSON also needs room for
-    // the containing document. Each enclosing table adds six JSON containers.
-    let limit = (wordcraft_doc::math::MAX_DEPTH / 2).saturating_sub(at.path.depth().saturating_mul(3));
+    // DOCX's math reader spends two levels per fraction, which bounds equations outside
+    // tables. Native JSON spends two containers per nesting level; enclosing tables take
+    // their own containers from the same reader limit, so only deep tables lower the bound.
+    let tables = at.path.depth().saturating_mul(NATIVE_TABLE_COST);
+    let native = NATIVE_JSON_DEPTH.saturating_sub(NATIVE_EQUATION_FRAME).saturating_sub(tables) / 2;
+    let limit = (wordcraft_doc::math::MAX_DEPTH / 2).min(native);
     let depth = nesting_cost(after);
     if depth > limit && depth >= nesting_cost(before) {
         return Err(CmdError::Params("equation nesting limit exceeded".into()));
@@ -205,7 +216,8 @@ fn with_eq<R>(s: &mut Session, at: &Pos, f: impl FnOnce(&mut Math, &mut bool) ->
     let cached_linear_before = linear.clone();
     let omml_before_nonempty = !math.omml.is_empty();
     let r = f(&mut candidate, &mut next_display);
-    if normalized || candidate.nodes != *nodes_before {
+    // Materializing cached linear text alone deepens nothing: check only a changed tree.
+    if candidate.nodes != *nodes_before {
         check_nesting(&math.nodes, &candidate.nodes, at)?;
     }
     let new_linear = if candidate.linear { plain(&candidate.nodes) } else { to_linear(&candidate.nodes) };
