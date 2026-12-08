@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Cursor, Read};
 
-use crate::xml::XmlReader;
+use crate::xml::{AttrValue, XmlReader};
 use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, PrefixDeclaration, ResolveResult};
 
@@ -90,10 +90,10 @@ pub(crate) struct Entry {
 /// Duplicate declarations are recorded too, for `CT-DUP-DEFAULT`/`CT-DUP-OVERRIDE`.
 #[derive(Default)]
 pub(crate) struct ContentTypes {
-    overrides: HashMap<String, String>,
+    overrides: HashMap<String, AttrValue>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
-    defaults: HashMap<String, String>,
+    defaults: HashMap<String, AttrValue>,
     /// Extensions with more than one Default entry (lowercased).
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
@@ -101,8 +101,9 @@ pub(crate) struct ContentTypes {
 }
 
 impl ContentTypes {
-    /// The effective content type of `part` (a package path, leading `/` ignored).
-    pub fn of(&self, part: &str) -> Option<&str> {
+    /// The effective content type of `part` (a package path, leading `/` ignored), preserving
+    /// parse-level reference taint on the `ContentType` attribute value.
+    pub(crate) fn of_value(&self, part: &str) -> Option<&AttrValue> {
         observation_contract! {
             rules: "-";
             collections: "field.defaults*1,field.incomplete*1,field.overrides*1";
@@ -121,7 +122,12 @@ impl ContentTypes {
             return None;
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
-        self.defaults.get(ext).map(String::as_str)
+        self.defaults.get(ext)
+    }
+
+    /// The effective content type of `part` (a package path, leading `/` ignored).
+    pub fn of(&self, part: &str) -> Option<&str> {
+        self.of_value(part).and_then(AttrValue::operative)
     }
 }
 
@@ -2023,12 +2029,12 @@ fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mu
         if !valid_qname(key) || attr.value.split(|&byte| byte == b'<').nth(1).is_some() {
             return false;
         }
-        let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { return false };
+        let Some(value) = crate::xml::attr_value_legacy(&attr) else { return false };
         if !value.chars().all(craft_xml::is_xml_char) {
             return false;
         }
         if let Some(prefix) = attr.key.as_namespace_binding() {
-            if illegal_binding(&prefix, value.as_ref()) || !names.insert((None, key)) {
+            if illegal_binding(&prefix, value.as_str()) || !names.insert((None, key)) {
                 return false;
             }
             continue;
@@ -2102,9 +2108,9 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     if l != b"Override" && l != b"Default" {
         return;
     }
-    let key = attr_plain(e, b"PartName").or_else(|| attr_plain(e, b"Extension"));
+    let key = attr_plain_legacy(e, b"PartName").or_else(|| attr_plain_legacy(e, b"Extension"));
     let Some(key) = key else { return };
-    let Some(value) = attr_plain(e, b"ContentType") else { return };
+    let Some(value) = attr_plain_value(e, b"ContentType").filter(AttrValue::is_operative) else { return };
     let key = key.trim_start_matches('/').to_ascii_lowercase();
     let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
     if map.insert(key.clone(), value).is_some() {
@@ -2169,32 +2175,38 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
         package_loss: "independent";
     }
 
-    let id = attr_plain(e, b"Id")?;
-    let kind = attr_plain(e, b"Type").unwrap_or_default();
-    let target = attr_plain(e, b"Target").unwrap_or_default();
+    let id = attr_plain_legacy(e, b"Id")?;
+    let kind = attr_plain_legacy(e, b"Type").unwrap_or_default();
+    let target = attr_plain_legacy(e, b"Target").unwrap_or_default();
     // A value this walk could not read (an entity it does not expand) is unknown, not absent: neither the mode nor the
     // target of such a declaration is established, so the declaration is not recorded (the part is then incomplete).
-    let unread = |name: &[u8]| {
-        e.attributes().any(|a| a.is_ok_and(|a| a.key.as_ref() == name && a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err()))
-    };
+    let unread = |name: &[u8]| e.attributes().any(|a| a.is_ok_and(|a| a.key.as_ref() == name && crate::xml::attr_value_legacy(&a).is_none()));
     if unread(b"TargetMode") || unread(b"Target") {
         return None;
     }
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let external = attr_plain(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let external = attr_plain_legacy(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
     let target_abs = (!external).then(|| resolve(dir, &target));
     Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external }, complete))
 }
 
-/// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.
-fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
+/// An unqualified OPC attribute with parse-level reference taint; foreign qualified lookalikes
+/// never declare OPC metadata.
+pub(crate) fn attr_plain_value(e: &BytesStart, name: &[u8]) -> Option<AttrValue> {
     for a in e.attributes() {
         let a = a.ok()?;
         if a.key.as_ref() == name {
-            return a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|c| c.into_owned());
+            return crate::xml::attr_value(&a);
         }
     }
     None
+}
+
+/// Legacy unqualified OPC attribute accessor returning the normalized string for operative values
+/// and `None` for general entities or malformed escapes. New checks must use [`attr_plain_value`]
+/// instead.
+pub(crate) fn attr_plain_legacy(e: &BytesStart, name: &[u8]) -> Option<String> {
+    attr_plain_value(e, name).and_then(AttrValue::into_operative)
 }
 
 #[cfg(test)]

@@ -1,10 +1,241 @@
-//! Namespace-aware reader for already decoded XML parts.
+//! Namespace-aware reader for already decoded XML parts, plus parse-level attribute taint.
 
 use quick_xml::{
-    Reader, XmlVersion,
-    events::{BytesStart, Event},
+    Reader,
+    events::{BytesStart, Event, attributes::Attribute},
     name::{LocalName, Namespace, NamespaceError, NamespaceResolver, PrefixDeclaration, QName, ResolveResult},
 };
+
+/// Bitmask of XML reference kinds present in a raw attribute value.
+///
+/// Measured semantics (Windows Word):
+/// - [`PREDEFINED_XML`](Self::PREDEFINED_XML) (`&lt;`, `&gt;`, `&amp;`, `&apos;`, `&quot;`) and
+///   [`CHAR_REF`](Self::CHAR_REF) (`&#...;`, `&#x...;`) are operative: Word expands them and
+///   grades/binds on the normalized value.
+/// - [`GENERAL_ENTITY`](Self::GENERAL_ENTITY) (`&name;`) is never resolved by Word in carrier
+///   attributes: an entity-obscured value is unknown to Word, so consumers that ask must withhold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct RefKindMask(u8);
+
+impl RefKindMask {
+    /// No references appeared in the raw attribute value.
+    pub(crate) const EMPTY: Self = Self(0);
+    /// One of the five predefined XML 1.0 entity references (`lt`, `gt`, `amp`, `apos`, `quot`).
+    pub(crate) const PREDEFINED_XML: Self = Self(1 << 0);
+    /// A numeric character reference (`&#...;` or `&#x...;`).
+    pub(crate) const CHAR_REF: Self = Self(1 << 1);
+    /// A named general entity reference (`&name;`).
+    pub(crate) const GENERAL_ENTITY: Self = Self(1 << 2);
+
+    /// Whether no reference kinds are recorded.
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every flag in `other` is set in `self`.
+    pub(crate) const fn has(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Whether the raw attribute value contained any general entity reference (`&name;`).
+    pub(crate) const fn has_general_entity(self) -> bool {
+        self.has(Self::GENERAL_ENTITY)
+    }
+}
+
+impl std::ops::BitOr for RefKindMask {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for RefKindMask {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl std::ops::BitAnd for RefKindMask {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// Parse-level taint-carrying attribute value.
+///
+/// - [`AttrValue::Clean`] holds the XML 1.0 normalized value when the raw attribute source
+///   contained no references (`&...;`).
+/// - [`AttrValue::Escaped`] holds `(normalized, kinds)` when the raw attribute source contained
+///   one or more references. Predefined XML escapes and character references are operative
+///   (expanded by Word); general entities ([`RefKindMask::GENERAL_ENTITY`]) are obscured (never
+///   resolved by Word in carrier attributes) and remain unexpanded in `normalized`.
+///
+/// `Escaped` uses a tuple variant rather than a struct variant so production code can match it
+/// within the observation recognizer's closed grammar, which forbids named-field patterns.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AttrValue {
+    Clean(String),
+    Escaped(String, RefKindMask),
+}
+
+impl AttrValue {
+    /// Parse a raw UTF-8 XML 1.0 attribute value slice into a taint-carrying [`AttrValue`].
+    /// Returns `None` on unterminated references, invalid character references, or malformed
+    /// entity names.
+    pub(crate) fn from_raw(raw: &str) -> Option<Self> {
+        let (normalized, kinds) = normalize_xml10_raw(raw)?;
+        if kinds.is_empty() { Some(Self::Clean(normalized)) } else { Some(Self::Escaped(normalized, kinds)) }
+    }
+
+    /// Parse a `quick-xml` attribute into a taint-carrying [`AttrValue`].
+    /// Returns `None` on invalid UTF-8 or malformed references.
+    pub(crate) fn from_attribute(attr: &Attribute<'_>) -> Option<Self> {
+        let raw = std::str::from_utf8(attr.value.as_ref()).ok()?;
+        Self::from_raw(raw)
+    }
+
+    /// The mask of XML reference kinds present in the raw attribute value.
+    pub(crate) fn kinds(&self) -> RefKindMask {
+        match self {
+            Self::Clean(_) => RefKindMask::EMPTY,
+            Self::Escaped(_, kinds) => *kinds,
+        }
+    }
+
+    /// Whether the attribute value is obscured by at least one general entity reference (`&name;`).
+    pub(crate) fn is_obscured(&self) -> bool {
+        self.kinds().has_general_entity()
+    }
+
+    /// Whether the attribute value is operative in Word (clean, predefined XML escapes, or
+    /// character references only — no general entity references).
+    pub(crate) fn is_operative(&self) -> bool {
+        !self.is_obscured()
+    }
+
+    /// Return the normalized value if it is operative in Word, or `None` if obscured by a general
+    /// entity reference. Fails closed so callers cannot silently consume entity-obscured values.
+    pub(crate) fn operative(&self) -> Option<&str> {
+        if !self.is_operative() {
+            return None;
+        }
+        match self {
+            Self::Clean(s) | Self::Escaped(s, _) => Some(s.as_str()),
+        }
+    }
+
+    /// Consume `self` and return the normalized string if operative in Word, or `None` if obscured
+    /// by a general entity reference.
+    pub(crate) fn into_operative(self) -> Option<String> {
+        if !self.is_operative() {
+            return None;
+        }
+        match self {
+            Self::Clean(s) | Self::Escaped(s, _) => Some(s),
+        }
+    }
+}
+
+/// Read one XML attribute with parse-level reference taint.
+pub(crate) fn attr_value(attr: &Attribute<'_>) -> Option<AttrValue> {
+    AttrValue::from_attribute(attr)
+}
+
+/// Legacy single-attribute accessor returning only the normalized string for operative values
+/// (clean, predefined XML escapes, and character references) and `None` for general entities or
+/// malformed escapes. New checks must read [`AttrValue`] through [`attr_value`] instead.
+pub(crate) fn attr_value_legacy(attr: &Attribute<'_>) -> Option<String> {
+    attr_value(attr).and_then(AttrValue::into_operative)
+}
+
+/// Decode the body of an XML 1.0 numeric character reference (`&#...;` with `&#` stripped),
+/// matching XML 1.0 §4.1 and `quick-xml`'s `XmlVersion::Implicit1_0` normalization rules.
+fn decode_char_ref(num: &str) -> Option<char> {
+    let (digits, radix) = match num.strip_prefix('x') {
+        Some(hex) => (hex, 16),
+        None => (num, 10),
+    };
+    if digits.starts_with(['+', '-']) {
+        return None;
+    }
+    let code = u32::from_str_radix(digits, radix).ok()?;
+    if code == 0 {
+        return None;
+    }
+    char::from_u32(code)
+}
+
+/// Decode one `&pat;` reference into `out` and record its kind in `kinds`.
+/// General entity references are kept verbatim in `out` and flagged with
+/// [`RefKindMask::GENERAL_ENTITY`].
+fn decode_reference(pat: &str, out: &mut String, kinds: &mut RefKindMask) -> Option<()> {
+    if let Some(num) = pat.strip_prefix('#') {
+        out.push(decode_char_ref(num)?);
+        *kinds |= RefKindMask::CHAR_REF;
+        return Some(());
+    }
+    let predefined = match pat {
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "amp" => Some('&'),
+        "apos" => Some('\''),
+        "quot" => Some('"'),
+        _ => None,
+    };
+    if let Some(ch) = predefined {
+        out.push(ch);
+        *kinds |= RefKindMask::PREDEFINED_XML;
+        return Some(());
+    }
+    if !craft_xml::is_name(pat) {
+        return None;
+    }
+    out.push('&');
+    out.push_str(pat);
+    out.push(';');
+    *kinds |= RefKindMask::GENERAL_ENTITY;
+    Some(())
+}
+
+/// Normalize a raw XML 1.0 attribute value in a single pass while collecting [`RefKindMask`].
+fn normalize_xml10_raw(raw: &str) -> Option<(String, RefKindMask)> {
+    let bytes = raw.as_bytes();
+    let mut normalized = String::with_capacity(raw.len());
+    let mut kinds = RefKindMask::EMPTY;
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'\t' | b'\n' => {
+                normalized.push_str(raw.get(pos..i)?);
+                normalized.push(' ');
+                i += 1;
+                pos = i;
+            }
+            b'\r' => {
+                normalized.push_str(raw.get(pos..i)?);
+                normalized.push(' ');
+                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                pos = i;
+            }
+            b'&' => {
+                normalized.push_str(raw.get(pos..i)?);
+                let after = raw.get(i + 1..)?;
+                let rel_semi = after.find(';')?;
+                decode_reference(after.get(..rel_semi)?, &mut normalized, &mut kinds)?;
+                i += 1 + rel_semi + 1;
+                pos = i;
+            }
+            _ => i += 1,
+        }
+    }
+    normalized.push_str(raw.get(pos..)?);
+    Some((normalized, kinds))
+}
 
 /// The binding recorded for a default namespace declaration whose value could not be resolved.
 /// The NUL byte cannot occur in a namespace URI, so it never equals one. Resolve elements through
@@ -103,11 +334,11 @@ impl<'a> XmlReader<'a> {
             // A value that cannot be fully resolved (an entity or character reference that does not
             // expand, bad encoding) is not a namespace. Its spelling is never bound: a prefix becomes
             // unknown, so consumers can neither match nor refute a URI with it.
-            let normalized = attr.normalized_value(XmlVersion::Implicit1_0);
-            let value: &[u8] = match (&normalized, &prefix) {
-                (Ok(uri), _) => uri.as_bytes(),
-                (Err(_), PrefixDeclaration::Default) => UNRESOLVED_DEFAULT,
-                (Err(_), PrefixDeclaration::Named(_)) => b"",
+            let attr_val = attr_value(&attr);
+            let value: &[u8] = match (attr_val.as_ref().and_then(AttrValue::operative), &prefix) {
+                (Some(uri), _) => uri.as_bytes(),
+                (None, PrefixDeclaration::Default) => UNRESOLVED_DEFAULT,
+                (None, PrefixDeclaration::Named(_)) => b"",
             };
             self.resolver.add(prefix, Namespace(value))?;
         }
