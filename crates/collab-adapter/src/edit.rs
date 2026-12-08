@@ -16,14 +16,20 @@
 //! Each applied edit reports its inverse ([`Effect::inverse`]), which is what a per-user undo stack
 //! stores. The inverses of this increment are exact for formatting and for the table structure:
 //! [`Edit::SetFormat`] carries the previous runs, paragraph mark and paragraph properties;
-//! [`Edit::RemoveRow`] hands the removed row back whole; [`Edit::InsertColumn`] and
-//! [`Edit::RemoveColumn`] are exact inverses of one another while the column only holds empty
-//! cells. The text inverses of the first increment still restore text only, and the
-//! fragment-carrying inverse (`collab-doc` on the collaboration branch) remains the next step.
+//! [`Edit::RemoveRow`] hands the removed row back whole, with the ids its nodes already had;
+//! [`Edit::InsertColumn`] and [`Edit::RemoveColumn`] are exact inverses of one another on a plain
+//! rectangular grid of empty cells of one width, and refuse everything else. Nothing in a row or
+//! column inverse mints an id, so replaying one spends nothing from the replica's slice. The text
+//! inverses of the first increment still restore text only, and the fragment-carrying inverse
+//! (`collab-doc` on the collaboration branch) remains the next step: a deletion that would take an
+//! inline object with it is refused until it lands.
 
-use wordcraft_doc::props::{CharProps, ParaProps};
-use wordcraft_doc::table::{MAX_COLS, MAX_ROWS};
-use wordcraft_doc::{Block, Document, Paragraph, Path, Pos, Row, Run, StoryRef, Table};
+use std::collections::HashSet;
+
+use wordcraft_doc::para::OBJ;
+use wordcraft_doc::props::{CellProps, CharProps, ParaProps, VMerge};
+use wordcraft_doc::table::{MAX_COLS, MAX_ROWS, MAX_TABLE_DEPTH};
+use wordcraft_doc::{Block, Cell, Document, Paragraph, Path, Pos, Row, Run, StoryRef, Table};
 
 use crate::ids::{BlockId, IdMap, cell_paths, row_paths};
 
@@ -60,8 +66,10 @@ pub enum Edit {
     /// Insert a grid column at grid index `index`; `ids` names the cell and the paragraph each row
     /// that gains a cell receives (two ids per row, in row order).
     InsertColumn { table: BlockId, index: usize, ids: Vec<BlockId> },
-    /// Remove grid column `index`. Exact while the cells it takes away are empty, which is what an
-    /// undo of [`Edit::InsertColumn`] removes; content-carrying removal arrives with the
+    /// Remove grid column `index`. Exact while the grid is plain and rectangular and the cells it
+    /// takes away are empty (`Cell::empty()` with the column's width), which is exactly what an
+    /// undo of [`Edit::InsertColumn`] removes; the inverse carries the removed cells' ids.
+    /// Content-carrying, merged or unevenly wide columns are refused and arrive with the
     /// fragment-carrying inverse.
     RemoveColumn { table: BlockId, index: usize },
 }
@@ -87,6 +95,20 @@ impl Edit {
                 | Edit::InsertColumn { .. }
                 | Edit::RemoveColumn { .. }
         )
+    }
+
+    /// The table whose row or column geometry this edit names, when it names one.
+    ///
+    /// A row or column is named by its position, so such an edit means one row only against the
+    /// table shape its author saw; the relay refuses it when the table changed shape after the
+    /// author's version.
+    pub fn container(&self) -> Option<BlockId> {
+        match self {
+            Edit::InsertRow { table, .. } | Edit::RemoveRow { table, .. } | Edit::InsertColumn { table, .. } | Edit::RemoveColumn { table, .. } => {
+                Some(*table)
+            }
+            _ => None,
+        }
     }
 
     /// The text the author typed, when the edit carries some.
@@ -167,8 +189,9 @@ fn insert_text(doc: &mut Document, ids: &mut IdMap, block: BlockId, at: usize, t
     let path = resolve(ids, block)?;
     let para = paragraph(doc, &path)?;
     check_offset(para, at)?;
-    doc.insert_text(&Pos::new(StoryRef::Body, Path(path), at), text, &CharProps::default()).map_err(|_| EditError::BadOffset)?;
-    let end = at.saturating_add(text.len());
+    // The paragraph filters U+FFFC out of the text it inserts, so the end of what landed is the
+    // offset the primitive reports, not `at` plus the length of the caller's string.
+    let end = doc.insert_text(&Pos::new(StoryRef::Body, Path(path), at), text, &CharProps::default()).map_err(|_| EditError::BadOffset)?.off;
     Ok(Effect { inverse: Edit::DeleteRange { block, from: at, to: end }, touched: vec![block] })
 }
 
@@ -180,7 +203,14 @@ fn delete_range(doc: &mut Document, ids: &mut IdMap, block: BlockId, from: usize
     }
     check_offset(para, from)?;
     check_offset(para, to)?;
-    let text = para.plain_text().get(from..to).map(str::to_owned).ok_or(EditError::BadOffset)?;
+    // The offsets name the paragraph's stored bytes — the coordinates `delete_range` edits in,
+    // object placeholders included — so the text to put back is the same span.
+    let text = para.text.get(from..to).ok_or(EditError::BadOffset)?.to_owned();
+    if text.contains(OBJ) {
+        // Putting an object back is the fragment-carrying inverse, which this increment does not
+        // have; restoring its placeholder as text would lose the object.
+        return Err(EditError::Unsupported);
+    }
     doc.delete_range(&Pos::new(StoryRef::Body, Path(path.clone()), from), &Pos::new(StoryRef::Body, Path(path), to))
         .map_err(|_| EditError::BadOffset)?;
     Ok(Effect { inverse: Edit::InsertText { block, at: from, text }, touched: vec![block] })
@@ -195,6 +225,12 @@ fn remove_paragraph(doc: &mut Document, ids: &mut IdMap, block: BlockId) -> Resu
     let para = paragraph(doc, &path)?;
     if doc.body.len() <= 1 {
         return Err(EditError::LastParagraph);
+    }
+    // `Document::remove_block` appends a blank paragraph when the block it leaves last is a table.
+    // That paragraph is born without an id, so a session could not edit it and the inverse would
+    // leave it behind: refuse until the replacement's identity travels with the edit.
+    if index + 1 == doc.body.len() && index > 0 && doc.body.get(index - 1).is_some_and(|block| matches!(block.as_ref(), Block::Table(_))) {
+        return Err(EditError::Unsupported);
     }
     let text = para.plain_text();
     let after = index.checked_sub(1).and_then(|i| ids.id_at(i));
@@ -260,10 +296,16 @@ fn insert_row(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize,
         }
         index.min(table.rows.len())
     };
+    // `Document::insert_block` refuses a table that would nest deeper than `MAX_TABLE_DEPTH`; a
+    // row reaches the same limit through the nested tables it carries, below its own table.
+    if Path(path.clone()).depth().saturating_add(row_table_height(row)) > MAX_TABLE_DEPTH {
+        return Err(EditError::Unsupported);
+    }
     let paths = row_paths(row);
     if paths.len() != minted.len() {
         return Err(EditError::Mismatch);
     }
+    check_minted(ids, minted)?;
     let at_u32 = u32::try_from(at).map_err(|_| EditError::BadOffset)?;
     ids.shift(&path, at_u32, 1);
     doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.rows.insert(at, row.clone());
@@ -278,13 +320,25 @@ fn insert_row(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize,
 
 fn remove_row(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize) -> Result<Effect, EditError> {
     let path = resolve(ids, table)?;
-    if index >= table_at(doc, &path)?.rows.len() {
-        return Err(EditError::Gone);
-    }
-    let removed = doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.rows.remove(index);
-    let minted = ids.allocate_many(row_paths(&removed).len()).map_err(|_| EditError::Exhausted)?;
+    let row = {
+        let table = table_at(doc, &path)?;
+        if index >= table.rows.len() {
+            return Err(EditError::Gone);
+        }
+        if table.rows.len() <= 1 {
+            // `Table::insert_row` copies an existing row: a table with none cannot get one back,
+            // so the removal would not be undoable through its inverse.
+            return Err(EditError::Unsupported);
+        }
+        table.rows.get(index).ok_or(EditError::Gone)?.clone()
+    };
+    // The row's nodes already have ids on every replica; the inverse hands those back instead of
+    // minting new ones, so replaying a removal spends nothing from a replica's slice and the
+    // restored nodes keep the identities the session knew.
+    let restored = row_ids(ids, &path, index, &row)?;
+    doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.rows.remove(index);
     ids.remove(&path, u32::try_from(index).map_err(|_| EditError::BadOffset)?);
-    Ok(Effect { inverse: Edit::InsertRow { table, index, row: removed, ids: minted }, touched: Vec::new() })
+    Ok(Effect { inverse: Edit::InsertRow { table, index, row, ids: restored }, touched: Vec::new() })
 }
 
 fn insert_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize, minted: &[BlockId]) -> Result<Effect, EditError> {
@@ -297,18 +351,22 @@ fn insert_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usi
         if index > table.grid.len() {
             return Err(EditError::BadOffset);
         }
+        plain_grid(table)?;
         column_insert_plan(table, index)
     };
     if minted.len() != column_cells_created_from(&plan).saturating_mul(2) {
         return Err(EditError::Mismatch);
     }
+    check_minted(ids, minted)?;
+    let shifts = column_shifts(&path, &plan)?;
     doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.insert_col(index);
+    // Every row that gains a cell moves its cells at or after it in one pass, not one scan each.
+    ids.shift_many(&shifts);
     let mut minted = minted.iter();
     for (r, at) in plan.into_iter().enumerate() {
         let Some(at) = at else { continue };
         let row = u32::try_from(r).map_err(|_| EditError::BadOffset)?;
         let cell = u32::try_from(at).map_err(|_| EditError::BadOffset)?;
-        ids.shift(&with_tail(&path, row), cell, 1);
         let mut cell_path = with_tail(&path, row);
         cell_path.push(cell);
         let Some(cell_id) = minted.next() else { return Err(EditError::Mismatch) };
@@ -323,7 +381,7 @@ fn insert_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usi
 
 fn remove_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize) -> Result<Effect, EditError> {
     let path = resolve(ids, table)?;
-    let cells = {
+    let (removals, restored) = {
         let table = table_at(doc, &path)?;
         if table.grid.len() <= 1 {
             return Err(EditError::Unsupported);
@@ -331,49 +389,96 @@ fn remove_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usi
         if index >= table.grid.len() {
             return Err(EditError::BadOffset);
         }
-        column_removal_cells(table, index)?
+        let cells = column_removal_cells(table, index)?;
+        let mut removals = Vec::with_capacity(cells.len());
+        let mut restored = Vec::with_capacity(cells.len().saturating_mul(2));
+        for (r, cell) in cells.into_iter().enumerate() {
+            let row = u32::try_from(r).map_err(|_| EditError::BadOffset)?;
+            let cell = u32::try_from(cell).map_err(|_| EditError::BadOffset)?;
+            let mut cell_path = with_tail(&path, row);
+            cell_path.push(cell);
+            // The cells are plain and empty, so the inverse's two ids per row are the cell and its
+            // one paragraph; they are already numbered, and the inverse hands them back rather
+            // than minting new ones.
+            restored.push(ids.id_for(&cell_path).ok_or(EditError::Unsupported)?);
+            let mut block_path = cell_path;
+            block_path.push(0);
+            restored.push(ids.id_for(&block_path).ok_or(EditError::Unsupported)?);
+            removals.push((with_tail(&path, row), cell));
+        }
+        (removals, restored)
     };
-    let minted = ids.allocate_many(cells.len().saturating_mul(2)).map_err(|_| EditError::Exhausted)?;
-    doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.delete_col(index);
-    for (r, cell) in cells.iter().enumerate().rev() {
-        let row = u32::try_from(r).map_err(|_| EditError::BadOffset)?;
-        ids.remove(&with_tail(&path, row), u32::try_from(*cell).map_err(|_| EditError::BadOffset)?);
-    }
-    Ok(Effect { inverse: Edit::InsertColumn { table, index, ids: minted }, touched: Vec::new() })
+    doc.table_mut(StoryRef::Body, &Path(path)).map_err(|_| EditError::Unsupported)?.delete_col(index);
+    ids.remove_many(&removals);
+    Ok(Effect { inverse: Edit::InsertColumn { table, index, ids: restored }, touched: Vec::new() })
 }
 
 /// The cell each row loses when grid column `g` is removed.
 ///
-/// Only a plain rectangular grid is accepted: every row covers the column with a single-span cell,
-/// and no row loses its last cell. That is the shape whose removal `insert_col` reverses exactly,
-/// which is what keeps [`Edit::RemoveColumn`]'s inverse honest. A merged cell, a row that does not
-/// reach the column and a cell that holds content are refused rather than half-restored.
+/// Only a plain rectangular grid of empty cells is accepted — the shape whose removal
+/// [`Table::insert_col`] reverses exactly, which is what keeps [`Edit::RemoveColumn`]'s inverse
+/// honest. A merged cell, a row that does not reach the column, a cell that holds content and a
+/// grid whose widths the inverse would restore differently are refused rather than half-restored.
 fn column_removal_cells(table: &Table, g: usize) -> Result<Vec<usize>, EditError> {
-    let mut cells = Vec::with_capacity(table.rows.len());
+    plain_grid(table)?;
+    let removed = table.grid.get(g).copied().ok_or(EditError::BadOffset)?;
+    // `insert_col` copies the width of the column now at `g`; a uniform grid therefore brings the
+    // removed width back, and any other grid is refused instead of restored with new geometry.
+    let mut rest = table.grid.clone();
+    rest.remove(g);
+    let width = rest.get(g.min(rest.len().saturating_sub(1))).copied().unwrap_or(72.0);
+    if width != removed {
+        return Err(EditError::Unsupported);
+    }
     for row in &table.rows {
-        let mut x = 0usize;
-        let mut found = None;
-        for (i, cell) in row.cells.iter().enumerate() {
-            if g < x.saturating_add(cell.span()) {
-                found = Some(i);
-                break;
-            }
-            x = x.saturating_add(cell.span());
-        }
-        let Some(cell) = found else { return Err(EditError::Unsupported) };
-        if row.cells.len() <= 1 || row.cells[cell].span() > 1 || cell_holds_content(&row.cells[cell]) {
+        let cell = row.cells.get(g).ok_or(EditError::Unsupported)?;
+        if !is_plain_empty_cell(cell, removed) {
             return Err(EditError::Unsupported);
         }
-        cells.push(cell);
     }
-    Ok(cells)
+    Ok(vec![g; table.rows.len()])
 }
 
-fn cell_holds_content(cell: &wordcraft_doc::Cell) -> bool {
-    cell.blocks.iter().any(|block| match block.as_ref() {
-        Block::Para(para) => !para.text.is_empty() || !para.objects.is_empty(),
-        _ => true,
-    })
+/// The grid must be a plain rectangle for a column edit and its inverse to be the same change
+/// backwards: every row covers the grid with single-span cells, no vertical merge, no `gridBefore`
+/// or `gridAfter` offset. `insert_col` widens a spanning cell instead of adding one, and the
+/// removal of a widened cell has no single-cell inverse, so merged and ragged grids are refused
+/// before either edit.
+fn plain_grid(table: &Table) -> Result<(), EditError> {
+    if table.grid.len() > MAX_COLS {
+        return Err(EditError::Unsupported);
+    }
+    for row in &table.rows {
+        if row.first_grid() != 0 || row.grid_after() != 0 || row.cells.len() != table.grid.len() {
+            return Err(EditError::Unsupported);
+        }
+        for cell in &row.cells {
+            if cell.span() != 1 || cell.props.vmerge != VMerge::None {
+                return Err(EditError::Unsupported);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The cell `insert_col` creates for a grid column of width `w`: one empty paragraph, default cell
+/// properties but the width, and no content controls.
+fn is_plain_empty_cell(cell: &Cell, width: f32) -> bool {
+    cell.controls.is_empty()
+        && cell.props == CellProps { width: Some(width), span: 1, ..CellProps::default() }
+        && cell.blocks.len() == 1
+        && cell.blocks.first().is_some_and(|block| block.as_para() == Some(&Paragraph::new()))
+}
+
+/// Where every row that gains a cell has to move its cells, in one batch.
+fn column_shifts(table_path: &[u32], plan: &[Option<usize>]) -> Result<Vec<(Vec<u32>, u32, i64)>, EditError> {
+    let mut shifts = Vec::with_capacity(plan.len());
+    for (r, at) in plan.iter().enumerate() {
+        let Some(at) = at else { continue };
+        let row = u32::try_from(r).map_err(|_| EditError::BadOffset)?;
+        shifts.push((with_tail(table_path, row), u32::try_from(*at).map_err(|_| EditError::BadOffset)?, 1));
+    }
+    Ok(shifts)
 }
 
 /// How many rows gain a fresh cell when grid column `g` is inserted: one empty cell each, two ids
@@ -433,9 +538,11 @@ fn table_at<'a>(doc: &'a Document, path: &[u32]) -> Result<&'a Table, EditError>
     doc.table(StoryRef::Body, &Path(path.to_vec())).ok_or(EditError::Unsupported)
 }
 
+/// An offset must be a byte boundary of the paragraph's stored text: the coordinates every
+/// document primitive takes, where an inline object is one three-byte placeholder and not its
+/// rendered text.
 fn check_offset(para: &Paragraph, at: usize) -> Result<(), EditError> {
-    let text = para.plain_text();
-    if at > text.len() || !text.is_char_boundary(at) {
+    if at > para.text.len() || !para.text.is_char_boundary(at) {
         return Err(EditError::BadOffset);
     }
     Ok(())
@@ -463,6 +570,51 @@ fn check_runs(runs: &[Run], text: &str) -> Result<(), EditError> {
     Ok(())
 }
 
+/// An edit that carries ids for the nodes it creates must not take an id that is still live:
+/// [`IdMap::put`] would move that id off the node that holds it and leave the node unaddressable.
+/// The ids of removed nodes are no longer live, which is how a restoration hands them back.
+fn check_minted(ids: &IdMap, minted: &[BlockId]) -> Result<(), EditError> {
+    let mut seen = HashSet::with_capacity(minted.len());
+    for id in minted {
+        if !seen.insert(*id) || ids.path(*id).is_some() {
+            return Err(EditError::Mismatch);
+        }
+    }
+    Ok(())
+}
+
+/// The ids the row at `index` already has, in the order [`row_paths`] walks them.
+fn row_ids(ids: &IdMap, table_path: &[u32], index: usize, row: &Row) -> Result<Vec<BlockId>, EditError> {
+    let at = u32::try_from(index).map_err(|_| EditError::BadOffset)?;
+    let mut out = Vec::new();
+    for relative in row_paths(row) {
+        let mut node = table_path.to_vec();
+        node.push(at);
+        node.extend(relative);
+        out.push(ids.id_for(node.as_slice()).ok_or(EditError::Unsupported)?);
+    }
+    Ok(out)
+}
+
+/// How many tables deep the row nests, below the table it is inserted into: 0 when it carries no
+/// table, and one unit per table level, the way [`Path::depth`] and `Document::insert_block` count.
+fn row_table_height(row: &Row) -> usize {
+    let mut most = 0;
+    let mut stack: Vec<(&Block, usize)> = row.cells.iter().flat_map(|cell| cell.blocks.iter().map(|block| (block.as_ref(), 1))).collect();
+    while let Some((block, depth)) = stack.pop() {
+        if let Block::Table(table) = block {
+            most = most.max(depth);
+            let next = depth.saturating_add(1);
+            for r in &table.rows {
+                for cell in &r.cells {
+                    stack.extend(cell.blocks.iter().map(|block| (block.as_ref(), next)));
+                }
+            }
+        }
+    }
+    most
+}
+
 /// The relative paths of the nodes a cell introduces (the cell, then its blocks). Kept next to
 /// [`row_paths`] so a caller that builds an [`Edit::InsertRow`] uses the same walk the adapter
 /// records ids by.
@@ -475,8 +627,9 @@ pub fn cell_node_paths(index: usize, cell: &wordcraft_doc::Cell) -> Vec<Vec<u32>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{GENERATED_BASE, IDS_PER_REPLICA};
     use wordcraft_doc::props::CharProps;
-    use wordcraft_doc::{Paragraph, Table};
+    use wordcraft_doc::{InlineObject, Paragraph, Table};
 
     fn document(texts: &[&str]) -> Document {
         let mut doc = Document::new();
@@ -485,6 +638,24 @@ mod tests {
             doc.body.push(std::sync::Arc::new(Block::Para(Paragraph::with_text(text, CharProps::default()))));
         }
         doc
+    }
+
+    fn table_only(rows: usize, cols: usize) -> Document {
+        let mut doc = Document::new();
+        doc.body.clear();
+        doc.body.push(std::sync::Arc::new(Block::Table(Table::new(rows, cols, 200.0))));
+        doc
+    }
+
+    /// A table nested `depth` times, one cell wide, with an empty paragraph at the bottom.
+    fn nested_table(depth: usize) -> Table {
+        let mut table = Table::new(1, 1, 200.0);
+        for _ in 1..depth {
+            let mut outer = Table::new(1, 1, 200.0);
+            outer.rows[0].cells[0].blocks = vec![std::sync::Arc::new(Block::Table(table))];
+            table = outer;
+        }
+        table
     }
 
     fn body_text(doc: &Document) -> Vec<String> {
@@ -627,5 +798,192 @@ mod tests {
         apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
         assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid.len(), 2);
         assert_eq!(ids.path(right_cell), Some(&[0, 0, 1, 0][..]));
+    }
+
+    #[test]
+    fn a_typed_placeholder_does_not_widen_the_inverse() {
+        let mut doc = document(&["abcde"]);
+        let mut ids = IdMap::bind(&doc, 1);
+        let block = ids.id_at(0).expect("an id");
+        // The paragraph drops U+FFFC from typed text; the inverse must delete what landed.
+        let effect = apply(&mut doc, &mut ids, &Edit::InsertText { block, at: 0, text: format!("X{OBJ}") }).expect("it lands");
+        assert_eq!(body_text(&doc), ["Xabcde"]);
+        assert_eq!(effect.inverse, Edit::DeleteRange { block, from: 0, to: 1 });
+        apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
+        assert_eq!(body_text(&doc), ["abcde"]);
+    }
+
+    #[test]
+    fn text_offsets_are_stored_bytes_and_an_object_range_is_refused() {
+        let mut doc = document(&["abcdef"]);
+        let mut ids = IdMap::bind(&doc, 1);
+        let block = ids.id_at(0).expect("an id");
+        let object = InlineObject::Opaque { format: "docx".into(), xml: String::new(), text: String::new() };
+        doc.para_mut(StoryRef::Body, &Path::top(0))
+            .expect("the paragraph")
+            .insert_object(2, object, &CharProps::default())
+            .expect("the object lands");
+        // Stored text is now `ab<obj>cdef`: the placeholder is one character, three bytes.
+        assert_eq!(body_text(&doc), ["abcdef"], "the placeholder adds no plain text");
+        assert_eq!(
+            apply(&mut doc, &mut ids, &Edit::DeleteRange { block, from: 2, to: 5 }),
+            Err(EditError::Unsupported),
+            "a range over an object needs the fragment-carrying inverse"
+        );
+        assert!(
+            apply(&mut doc, &mut ids, &Edit::InsertText { block, at: 9, text: "!".into() }).is_ok(),
+            "the stored end of the paragraph is a valid offset"
+        );
+        let effect = apply(&mut doc, &mut ids, &Edit::DeleteRange { block, from: 5, to: 6 }).expect("the byte after the object is a character");
+        assert_eq!(effect.inverse, Edit::InsertText { block, at: 5, text: "c".into() });
+        assert_eq!(body_text(&doc), ["abdef!"]);
+    }
+
+    #[test]
+    fn the_paragraph_after_a_trailing_table_is_not_removed() {
+        let mut doc = Document::new();
+        doc.body.clear();
+        doc.body.push(std::sync::Arc::new(Block::Table(Table::new(1, 1, 200.0))));
+        doc.body.push(std::sync::Arc::new(Block::Para(Paragraph::with_text("after", CharProps::default()))));
+        let mut ids = IdMap::bind(&doc, 1);
+        let block = ids.id_at(1).expect("an id");
+        // Removing it makes the document append a fresh, unnumbered paragraph; the inverse would
+        // leave that paragraph behind.
+        assert_eq!(apply(&mut doc, &mut ids, &Edit::RemoveParagraph { block }), Err(EditError::Unsupported));
+        assert_eq!(doc.body.len(), 2);
+        assert_eq!(ids.index(block), Some(1));
+    }
+
+    #[test]
+    fn a_row_that_would_nest_tables_past_the_limit_is_refused() {
+        let mut doc = table_only(2, 1);
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        let row_with = |depth: usize| {
+            let mut host = Table::new(1, 1, 200.0);
+            host.rows[0].cells[0].blocks = vec![std::sync::Arc::new(Block::Table(nested_table(depth)))];
+            host.rows.remove(0)
+        };
+        let refused = row_with(MAX_TABLE_DEPTH + 1);
+        let minted = ids.allocate_many(row_paths(&refused).len()).expect("room");
+        assert_eq!(apply(&mut doc, &mut ids, &Edit::InsertRow { table, index: 0, row: refused, ids: minted }), Err(EditError::Unsupported));
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").rows.len(), 2, "nothing was inserted");
+
+        let accepted = row_with(MAX_TABLE_DEPTH);
+        let minted = ids.allocate_many(row_paths(&accepted).len()).expect("room");
+        apply(&mut doc, &mut ids, &Edit::InsertRow { table, index: 0, row: accepted, ids: minted })
+            .expect("a row reaching the depth limit still lands");
+    }
+
+    #[test]
+    fn an_inserted_row_cannot_take_an_id_that_is_live() {
+        let mut doc = table_only(2, 2);
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        let live = ids.id_for(&[0, 0, 0, 0]).expect("a cell paragraph");
+        let row = Table::new(1, 2, 200.0).rows.remove(0);
+        let mut minted = ids.allocate_many(row_paths(&row).len()).expect("room");
+        minted[0] = live;
+        assert_eq!(apply(&mut doc, &mut ids, &Edit::InsertRow { table, index: 0, row, ids: minted }), Err(EditError::Mismatch));
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").rows.len(), 2, "nothing was inserted");
+        assert_eq!(ids.path(live), Some(&[0, 0, 0, 0][..]), "the live node still holds its id");
+
+        let row = Table::new(1, 2, 200.0).rows.remove(0);
+        let dup = ids.allocate_many(1).expect("room").remove(0);
+        let minted = vec![dup; row_paths(&row).len()];
+        assert_eq!(apply(&mut doc, &mut ids, &Edit::InsertRow { table, index: 0, row, ids: minted }), Err(EditError::Mismatch));
+    }
+
+    #[test]
+    fn the_last_row_is_not_removed() {
+        let mut doc = table_only(1, 2);
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        assert_eq!(apply(&mut doc, &mut ids, &Edit::RemoveRow { table, index: 0 }), Err(EditError::Unsupported));
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").rows.len(), 1);
+    }
+
+    #[test]
+    fn replaying_a_removal_spends_no_ids() {
+        let mut doc = table_only(2, 2);
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        // Spend the replica's whole slice: the next allocation is refused, and a removal still
+        // lands because its inverse hands the removed nodes' own ids back.
+        let last = BlockId(GENERATED_BASE.saturating_add(IDS_PER_REPLICA.saturating_mul(2)).saturating_sub(1));
+        ids.put_index(9, last);
+        assert!(ids.allocate().is_err(), "the slice is spent");
+        let effect = apply(&mut doc, &mut ids, &Edit::RemoveRow { table, index: 1 }).expect("replay does not allocate");
+        let restored = match &effect.inverse {
+            Edit::InsertRow { ids, .. } => ids.clone(),
+            _ => Vec::new(),
+        };
+        assert!(!restored.is_empty(), "the inverse carries the removed nodes' ids");
+        apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse hands the ids back");
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").rows.len(), 2);
+        assert!(restored.iter().all(|id| ids.path(*id).is_some()), "the restored nodes kept their ids");
+    }
+
+    #[test]
+    fn a_column_edit_on_a_merged_grid_is_refused() {
+        let mut doc = table_only(1, 2);
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        {
+            let table_mut = doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
+            table_mut.rows[0].cells[1].props.span = 2;
+        }
+        let minted = ids.allocate_many(2).expect("room");
+        assert_eq!(apply(&mut doc, &mut ids, &Edit::InsertColumn { table, index: 0, ids: minted }), Err(EditError::Unsupported));
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid.len(), 2);
+        assert_eq!(apply(&mut doc, &mut ids, &Edit::RemoveColumn { table, index: 0 }), Err(EditError::Unsupported));
+
+        let mut doc = table_only(1, 2);
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        {
+            let table_mut = doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
+            table_mut.rows[0].props.grid_before = 1;
+        }
+        let minted = ids.allocate_many(2).expect("room");
+        assert_eq!(apply(&mut doc, &mut ids, &Edit::InsertColumn { table, index: 0, ids: minted }), Err(EditError::Unsupported));
+    }
+
+    #[test]
+    fn a_column_of_another_width_is_not_removed() {
+        let mut doc = table_only(1, 2);
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        {
+            let table_mut = doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
+            table_mut.grid = vec![60.0, 120.0];
+        }
+        // `insert_col` copies the width now at the index; here that would be 120, not the removed
+        // 60, so the inverse would restore a different grid.
+        assert_eq!(apply(&mut doc, &mut ids, &Edit::RemoveColumn { table, index: 0 }), Err(EditError::Unsupported));
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid, vec![60.0, 120.0]);
+    }
+
+    #[test]
+    fn a_column_insert_and_its_removal_keep_widths_cells_and_ids() {
+        let mut doc = table_only(1, 2);
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        let widths = doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid.clone();
+        let right_cell = ids.id_for(&[0, 0, 1]).expect("the cell right of the insertion");
+        let minted = ids.allocate_many(2).expect("one row gains one cell");
+        let effect = apply(&mut doc, &mut ids, &Edit::InsertColumn { table, index: 1, ids: minted.clone() }).expect("the column lands");
+        let removal = apply(&mut doc, &mut ids, &effect.inverse).expect("the column goes");
+        assert_eq!(removal.inverse, Edit::InsertColumn { table, index: 1, ids: minted.clone() }, "the inverse hands the removed ids back");
+        let table_now = doc.table(StoryRef::Body, &Path::top(0)).expect("the table");
+        assert_eq!(table_now.grid, widths, "the removed column's width came back");
+        assert_eq!(table_now.rows[0].cells.len(), 2);
+        assert_eq!(ids.path(minted[0]), None, "the removed cell's id is gone");
+        assert_eq!(ids.id_for(&[0, 0, 1]), Some(right_cell), "the cell it displaced moved back");
+        apply(&mut doc, &mut ids, &removal.inverse).expect("the column comes back with its ids");
+        assert_eq!(ids.id_for(&[0, 0, 1]), Some(minted[0]));
+        assert_eq!(ids.id_for(&[0, 0, 1, 0]), Some(minted[1]));
+        assert_eq!(ids.path(right_cell), Some(&[0, 0, 2][..]), "the displaced cell moved right again");
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid, vec![100.0, 100.0, 100.0]);
     }
 }

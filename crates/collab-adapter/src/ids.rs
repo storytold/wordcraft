@@ -194,41 +194,69 @@ impl IdMap {
     /// A node's whole subtree moves with it because every key is a full path. The keys are moved
     /// through a scratch list, so a shift by one cannot overwrite a key it has not moved yet.
     pub fn shift(&mut self, container: &[u32], at: u32, by: i64) {
-        let moved = self.moved_children(container, at, by);
+        self.shift_many(&[(container.to_vec(), at, by)]);
+    }
+
+    /// Shift the children of many containers in one pass over the map.
+    ///
+    /// A column edit moves one entry of every row: a thousand rows would otherwise scan the whole
+    /// map a thousand times, with the room lock held. A node moves at most once, through the first
+    /// container that reaches it; the containers this adapter passes are siblings and disjoint.
+    pub fn shift_many(&mut self, shifts: &[(Vec<u32>, u32, i64)]) {
+        if shifts.is_empty() {
+            return;
+        }
+        let mut moved = Vec::new();
+        for (path, id) in &self.by_path {
+            for (container, at, by) in shifts {
+                if path.len() <= container.len() || !path.starts_with(container) {
+                    continue;
+                }
+                let child = path[container.len()];
+                if child < *at {
+                    continue;
+                }
+                let shifted = i64::from(child).saturating_add(*by);
+                let Ok(shifted) = u32::try_from(shifted) else { continue };
+                let mut key = path.clone();
+                key[container.len()] = shifted;
+                moved.push((key, *id));
+                break;
+            }
+        }
         self.apply_moves(moved);
     }
 
     /// Remove the child of `container` at `index` with its whole subtree, and shift the children
     /// after it up one.
     pub fn remove(&mut self, container: &[u32], index: u32) {
-        let mut prefix = container.to_vec();
-        prefix.push(index);
-        let gone: Vec<(Vec<u32>, BlockId)> =
-            self.by_path.iter().filter(|(path, _)| path.starts_with(&prefix)).map(|(path, id)| (path.clone(), *id)).collect();
+        self.remove_many(&[(container.to_vec(), index)]);
+    }
+
+    /// Remove a child of each container, with its subtree, and shift the children after it up one:
+    /// two map passes for the whole set instead of two per removal.
+    pub fn remove_many(&mut self, removals: &[(Vec<u32>, u32)]) {
+        if removals.is_empty() {
+            return;
+        }
+        let mut prefixes = Vec::with_capacity(removals.len());
+        for (container, index) in removals {
+            let mut prefix = container.clone();
+            prefix.push(*index);
+            prefixes.push(prefix);
+        }
+        let gone: Vec<(Vec<u32>, BlockId)> = self
+            .by_path
+            .iter()
+            .filter(|(path, _)| prefixes.iter().any(|prefix| path.starts_with(prefix)))
+            .map(|(path, id)| (path.clone(), *id))
+            .collect();
         for (path, id) in gone {
             self.by_path.remove(&path);
             self.by_id.remove(&id);
         }
-        self.shift(container, index.saturating_add(1), -1);
-    }
-
-    fn moved_children(&self, container: &[u32], at: u32, by: i64) -> Vec<(Vec<u32>, BlockId)> {
-        let mut moved = Vec::new();
-        for (path, id) in &self.by_path {
-            if path.len() <= container.len() || !path.starts_with(container) {
-                continue;
-            }
-            let child = path[container.len()];
-            if child < at {
-                continue;
-            }
-            let shifted = i64::from(child).saturating_add(by);
-            let Ok(shifted) = u32::try_from(shifted) else { continue };
-            let mut key = path.clone();
-            key[container.len()] = shifted;
-            moved.push((key, *id));
-        }
-        moved
+        let shifts: Vec<(Vec<u32>, u32, i64)> = removals.iter().map(|(container, index)| (container.clone(), index.saturating_add(1), -1)).collect();
+        self.shift_many(&shifts);
     }
 
     fn apply_moves(&mut self, moved: Vec<(Vec<u32>, BlockId)>) {
@@ -248,6 +276,11 @@ impl IdMap {
 }
 
 /// Number a block list: every block, and inside a table every row, cell and cell block.
+///
+/// `depth` counts the enclosing tables the way [`wordcraft_doc::Path::depth`] does — one unit per
+/// table, not one per table plus one per cell level — so the walk reaches every node of a chain
+/// that the document itself accepts ([`MAX_TABLE_DEPTH`] tables) instead of stopping at the
+/// ninth.
 fn index_blocks(ids: &mut IdMap, path: &mut Vec<u32>, blocks: &Blocks, depth: usize, counter: &mut u32) {
     if depth > MAX_TABLE_DEPTH {
         return;
@@ -280,7 +313,7 @@ fn index_row(ids: &mut IdMap, table_path: &mut Vec<u32>, index: usize, row: &Row
         table_path.push(u32::try_from(c).unwrap_or(u32::MAX));
         ids.put(table_path.clone(), BlockId(*counter));
         *counter = counter.saturating_add(1);
-        index_blocks(ids, table_path, &cell.blocks, depth.saturating_add(1), counter);
+        index_blocks(ids, table_path, &cell.blocks, depth, counter);
         table_path.pop();
     }
     table_path.pop();
@@ -322,6 +355,7 @@ fn block_paths(prefix: &[u32], blocks: &Blocks, out: &mut Vec<Vec<u32>>, depth: 
     }
 }
 
+/// The paths inside a nested table; `depth` already counts this table, as [`Path::depth`] does.
 fn table_paths(table_path: &[u32], table: &wordcraft_doc::Table, out: &mut Vec<Vec<u32>>, depth: usize) {
     if depth > MAX_TABLE_DEPTH {
         return;
@@ -336,7 +370,7 @@ fn table_paths(table_path: &[u32], table: &wordcraft_doc::Table, out: &mut Vec<V
             let mut cell_path = row_path.clone();
             cell_path.push(c);
             out.push(cell_path.clone());
-            block_paths(&cell_path, &cell.blocks, out, depth.saturating_add(1));
+            block_paths(&cell_path, &cell.blocks, out, depth);
         }
     }
 }
@@ -345,6 +379,7 @@ fn table_paths(table_path: &[u32], table: &wordcraft_doc::Table, out: &mut Vec<V
 mod tests {
     use super::*;
     use wordcraft_doc::props::CharProps;
+    use wordcraft_doc::table::MAX_TABLE_DEPTH;
     use wordcraft_doc::{Paragraph, Table};
 
     fn three_paragraphs() -> Document {
@@ -472,5 +507,60 @@ mod tests {
         assert_eq!(ids.path(second), Some(&[1, 2][..]), "the row below moved");
         assert_eq!(ids.path(cell), Some(&[1, 2, 1, 0][..]), "its cells moved with it");
         assert_eq!(row_paths(&row).len(), 1, "an empty row carries only itself");
+    }
+
+    /// A table nested `depth` times, one cell wide.
+    fn nested_table(depth: usize) -> Table {
+        let mut table = Table::new(1, 1, 200.0);
+        for _ in 1..depth {
+            let mut outer = Table::new(1, 1, 200.0);
+            outer.rows[0].cells[0].blocks = vec![std::sync::Arc::new(Block::Table(table))];
+            table = outer;
+        }
+        table
+    }
+
+    #[test]
+    fn the_deepest_supported_cell_paragraph_gets_an_id() {
+        let mut doc = Document::new();
+        doc.body.clear();
+        doc.body.push(std::sync::Arc::new(Block::Table(nested_table(MAX_TABLE_DEPTH))));
+        let ids = IdMap::bind(&doc, 1);
+        // `[0]` is the outer table; each further level adds `[row, cell, block]`.
+        let mut path = vec![0u32];
+        for _ in 0..MAX_TABLE_DEPTH {
+            path.extend([0, 0, 0]);
+        }
+        let deepest = ids.id_for(&path).expect("the innermost paragraph is addressed");
+        assert_eq!(ids.path(deepest), Some(path.as_slice()));
+        assert!(ids.id_for(&[0, 0, 0, 0]).is_some(), "the second table is addressed too");
+    }
+
+    #[test]
+    fn shifting_and_removing_many_rows_in_one_pass_matches_one_at_a_time() {
+        let doc = table_document();
+        let mut one = IdMap::bind(&doc, 1);
+        let mut many = IdMap::bind(&doc, 1);
+        let left = one.id_for(&[1, 0, 1, 0]).expect("a cell paragraph of row 0");
+        let lower = one.id_for(&[1, 1, 1, 0]).expect("a cell paragraph of row 1");
+        // Make room for a cell in each row at index 1: two containers, one pass.
+        let shifts: Vec<(Vec<u32>, u32, i64)> = vec![(vec![1, 0], 1, 1), (vec![1, 1], 1, 1)];
+        many.shift_many(&shifts);
+        for (container, at, by) in &shifts {
+            one.shift(container, *at, *by);
+        }
+        assert_eq!(many.id_for(&[1, 0, 2, 0]), Some(left), "row 0's cell moved");
+        assert_eq!(many.id_for(&[1, 1, 2, 0]), Some(lower), "row 1's cell moved");
+        assert_eq!(many.len(), one.len(), "both passes move the same nodes");
+
+        let mut one = IdMap::bind(&doc, 1);
+        let mut many = IdMap::bind(&doc, 1);
+        let removals: Vec<(Vec<u32>, u32)> = vec![(vec![1, 0], 0), (vec![1, 1], 0)];
+        many.remove_many(&removals);
+        for (container, index) in &removals {
+            one.remove(container, *index);
+        }
+        assert_eq!(many.len(), one.len(), "both passes forget the same nodes");
+        assert_eq!(many.id_for(&[1, 0, 0, 0]), one.id_for(&[1, 0, 0, 0]), "and move the rest alike");
     }
 }

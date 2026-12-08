@@ -140,6 +140,8 @@ struct Room {
     journal: Vec<Delivery>,
     /// The version that last changed each block's text, for the stale rule.
     touched: BTreeMap<BlockId, u64>,
+    /// The version that last changed each table's shape, for the positional-table rule.
+    restructured: BTreeMap<BlockId, u64>,
     roles: BTreeMap<String, Role>,
     presence: BTreeMap<String, Option<String>>,
     replicas: BTreeMap<String, u8>,
@@ -154,6 +156,7 @@ impl Room {
             head: 0,
             journal: Vec::new(),
             touched: BTreeMap::new(),
+            restructured: BTreeMap::new(),
             roles: BTreeMap::new(),
             presence: BTreeMap::new(),
             replicas: BTreeMap::new(),
@@ -194,12 +197,24 @@ impl Room {
         {
             return Err(Refusal::new(RefusalCode::Stale, format!("the paragraph {} changed after version {base}", block)));
         }
+        // A row or column is named by its position, which means one row only against the table
+        // shape its author saw. A shape change after their version makes the index point at a
+        // different row, and the edit is refused rather than applied to the wrong one; edits that
+        // address a block by id stay valid across an unrelated text change.
+        if let Some(container) = edit.container()
+            && self.restructured.get(&container).is_some_and(|version| *version > base)
+        {
+            return Err(Refusal::new(RefusalCode::Stale, format!("the table {container} changed shape after version {base}")));
+        }
         match apply(&mut self.doc, &mut self.ids, &edit) {
             Ok(_) => {
                 self.head = self.head.saturating_add(1);
                 let version = self.head;
                 if let Some(block) = edit.text_block() {
                     self.touched.insert(block, version);
+                }
+                if let Some(container) = edit.container() {
+                    self.restructured.insert(container, version);
                 }
                 self.journal.push(Delivery { version, author: peer.to_owned(), edit });
                 Ok(Accepted { version })
@@ -246,10 +261,10 @@ fn lock(room: &Arc<Mutex<Room>>) -> Result<MutexGuard<'_, Room>, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::IdMap;
+    use crate::ids::{IdMap, row_paths};
     use crate::seam::Role;
     use wordcraft_doc::props::CharProps;
-    use wordcraft_doc::{Block, Paragraph};
+    use wordcraft_doc::{Block, Paragraph, Table};
 
     fn document(texts: &[&str]) -> Document {
         let mut doc = Document::new();
@@ -329,5 +344,37 @@ mod tests {
         let mut extra = relay.connect("peer-256");
         let refused = extra.join(Role::Viewer, None).expect_err("no replica number is left");
         assert_eq!(refused.code, RefusalCode::NoReplica);
+    }
+
+    #[test]
+    fn a_positional_row_edit_is_refused_after_the_table_changed_shape() {
+        let mut base = Document::new();
+        base.body.clear();
+        base.body.push(Arc::new(Block::Para(Paragraph::with_text("above", CharProps::default()))));
+        base.body.push(Arc::new(Block::Table(Table::new(2, 1, 200.0))));
+        let ids = IdMap::bind(&base, 0);
+        let table = ids.id_for(&[1]).expect("the table");
+        let paragraph = ids.id_at(0).expect("the paragraph above");
+        let relay = MockRelay::new(base);
+        let mut alice = relay.connect("alice");
+        alice.join(Role::Editor, None).expect("alice joins");
+        let mut bob = relay.connect("bob");
+        bob.join(Role::Editor, None).expect("bob joins");
+
+        // Alice adds a row at the top from version 0: row index 1 now names a different row.
+        let row = Table::new(2, 1, 200.0).rows.remove(0);
+        let minted: Vec<BlockId> = (0..row_paths(&row).len()).map(|i| BlockId(crate::ids::GENERATED_BASE.saturating_add(100 + i as u32))).collect();
+        alice.submit(Edit::InsertRow { table, index: 0, row, ids: minted }, 0).expect("alice inserts a row");
+
+        let refused = bob.submit(Edit::RemoveRow { table, index: 1 }, 0).expect_err("bob's index names another row now");
+        assert_eq!(refused.code, RefusalCode::Stale);
+        assert_eq!(relay.head(), 1, "nothing was sequenced for the obsolete index");
+
+        // A text edit that addresses its block by id stays valid across the structural change.
+        bob.submit(Edit::InsertText { block: paragraph, at: 0, text: "A ".into() }, 0).expect("a text edit is not positional");
+
+        // Once bob has the new shape, the same row edit lands.
+        bob.submit(Edit::RemoveRow { table, index: 1 }, 1).expect("the index is current at version 1");
+        assert_eq!(relay.head(), 3);
     }
 }
