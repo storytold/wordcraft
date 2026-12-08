@@ -3403,7 +3403,7 @@ fn the_caret_blinks_only_while_the_window_is_active() {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("text.insert", json!({"text": "Some text"})).unwrap();
     // No glide or fade: the caret's frames are the blink's alone.
-    a.ui.animations = crate::theme::Animations::Off;
+    a.run("ui.animations", json!({"value": "off"})).unwrap();
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
@@ -3508,7 +3508,7 @@ fn non_animating_caret_does_not_request_fade_frames_on_blink() {
     let delay = delay_during_blink_fade(&mut h);
     assert!(delay > fade_frame && delay <= blink, "software drawing under System skips 16 ms fade frames and waits for the 530 ms blink: {delay:?}");
 
-    h.state_mut().ui.animations = crate::theme::Animations::On;
+    h.state_mut().run("ui.animations", json!({"value": "on"})).unwrap();
     settle(&mut h);
     let delay = delay_during_blink_fade(&mut h);
     assert!(delay <= fade_frame, "explicit Animations::On still fades in software: {delay:?}");
@@ -3775,7 +3775,7 @@ fn mouse_wheel_notch_scrolls_document_line_distance_and_accelerates_on_flick() {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("text.insert", json!({"text": "lorem ipsum dolor sit amet consectetur ".repeat(2000)})).unwrap();
     a.run("caret.docStart", json!({})).unwrap();
-    a.ui.animations = crate::theme::Animations::Off;
+    a.run("ui.animations", json!({"value": "off"})).unwrap();
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_step_dt(1.0 / 60.0).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
@@ -3807,7 +3807,7 @@ fn mouse_wheel_notch_scrolls_document_line_distance_and_accelerates_on_flick() {
     );
 
     // With animations on, a single notch eases to the same distance, and a rapid flick accelerates past it.
-    h.state_mut().ui.animations = crate::theme::Animations::On;
+    h.state_mut().run("ui.animations", json!({"value": "on"})).unwrap();
     h.state_mut().canvas.view.offset.1 = 0.0;
     steps(&mut h, 4);
     let eased_start = h.state().canvas.view.offset.1;

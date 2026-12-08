@@ -39,9 +39,13 @@ impl WordApp {
         self.ui.font_picker.recent = recent_fonts;
         let mut seen_recent = std::collections::HashSet::with_capacity(self.ui.recent.len());
         self.ui.recent = self.ui.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
-        // Settings from before the theme setting: their dark-mode switch picks Dark or Light.
-        if let Some(dark) = self.ui.legacy_dark.take() {
-            self.ui.theme = if dark { theme::Appearance::Dark } else { theme::Appearance::Light };
+        // The interface theme, the dark-mode switch before it and the animation setting now live in the suite's choice:
+        // what the person chose is copied into WordCraft's own entry at the next frame, and the keys leave the file.
+        if let Some(change) = self.take_legacy_appearance() {
+            self.legacy_appearance = Some(match self.legacy_appearance.take() {
+                Some(earlier) => earlier.then(change),
+                None => change,
+            });
         }
         // Settings from before #822: the interface size was on top of the display scale, so it
         // becomes absolute on the first frame that knows that scale (`logic`). A chosen `uiScale`

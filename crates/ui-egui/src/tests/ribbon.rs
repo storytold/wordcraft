@@ -103,13 +103,13 @@ fn picking_a_wordart_style_hands_the_keyboard_back_to_the_page() {
 fn startup_opens_on_home_not_the_saved_tab() {
     let mut a = app();
     a.ui.tab = "Review".into();
-    a.ui.theme = theme::Appearance::Dark;
+    a.ui.mini_toolbar = false;
     let saved = serde_json::to_string(&a.prefs()).unwrap();
     assert!(saved.contains(r#""tab":"Review""#), "{saved}");
     let mut b = app();
     b.apply_prefs(serde_json::from_str(&saved).unwrap());
     assert_eq!(b.ui.tab, DEFAULT_TAB, "the saved tab is not restored");
-    assert_eq!(b.ui.theme, theme::Appearance::Dark, "the other preferences are");
+    assert!(!b.ui.mini_toolbar, "the other preferences are");
 }
 
 /// Going File and back to the editor returns to the tab that was showing, contextual tabs

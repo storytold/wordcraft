@@ -31,6 +31,7 @@ mod review;
 mod shape;
 mod table;
 mod tabs;
+mod theme_menu;
 mod underline;
 mod view;
 

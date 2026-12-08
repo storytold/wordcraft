@@ -493,6 +493,14 @@ pub struct WordApp {
     /// that knows the display's scale, to become the absolute size it drew at
     /// ([`theme::migrate_legacy_interface_size`]).
     legacy_interface_size: Option<f64>,
+    /// What WordCraft shows of the suite's appearance: the mode, theme, size, text size, contrast and motion
+    /// ([`app::suite`]).
+    pub(crate) suite: craft::ui::shell::SuiteFollow,
+    /// The mode and motion older preferences held, to write into WordCraft's own suite choice at the next frame
+    /// ([`WordApp::take_legacy_appearance`]).
+    legacy_appearance: Option<craft::theme_store::SelectionChange>,
+    /// What the Appearance group of File › Options edits between a change and its commit: where the next change goes.
+    pub(crate) appearance_draft: craft::theme_store::AppearanceDraft,
     /// The interface language and the editing language the session last got for it
     /// ([`i18n::Lang::editing_lang`], or for English the region's English).
     applied_editing: Option<(i18n::Lang, Option<String>)>,

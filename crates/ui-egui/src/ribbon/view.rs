@@ -123,14 +123,7 @@ pub(super) fn view(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .arrangement(Arrangement::Stacked)
             .show(ui);
         let face = Button::new(tl!("Interface\nTheme").to_string()).icon(IconId::new("interfaceTheme")).arrangement(Arrangement::Stacked);
-        menu_button(ui, face, tl!("Interface Theme").to_string(), None, |ui, _| {
-            for a in crate::theme::Appearance::ALL {
-                MenuItem::command(CommandRef::with_params("view.interfaceTheme", json!({"value": a.code()})))
-                    .label(tl!(a.label()).to_string())
-                    .radio_mark(app.ui.theme == a)
-                    .show(ui);
-            }
-        });
+        menu_button(ui, face, tl!("Interface Theme").to_string(), None, |ui, _| super::theme_menu::appearance_menu(ui, app));
     });
     row.group(RibbonGroup::new("view.window", tl!("Window").to_string(), IconId::new("wordcraft.more").into()), |ui| {
         Button::command(CommandRef::new("view.newWindow"))

@@ -10,77 +10,6 @@ use egui::{Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily,
 pub const APP_COLOR: Color32 = Color32::from_rgb(0x3B, 0x5B, 0xDB);
 pub const APP_INK: Color32 = Color32::from_rgb(0x2B, 0x47, 0xB5);
 
-/// The interface theme setting (File › Options › General, View › Interface Theme): a fixed light or
-/// dark palette, or `System`, which follows the OS light/dark appearance live (#115). Dark page
-/// (View › Switch Modes) is separate: it changes how pages are drawn, never the interface (#312).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(from = "String", into = "String")]
-pub enum Appearance {
-    Light,
-    Dark,
-    #[default]
-    System,
-}
-
-impl Appearance {
-    /// In menu order.
-    pub const ALL: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
-
-    /// The value used in `ui.json` and by the `ui.theme` command.
-    pub fn code(self) -> &'static str {
-        match self {
-            Appearance::Light => "light",
-            Appearance::Dark => "dark",
-            Appearance::System => "system",
-        }
-    }
-
-    pub fn from_code(code: &str) -> Option<Appearance> {
-        Appearance::ALL.into_iter().find(|a| a.code().eq_ignore_ascii_case(code.trim()))
-    }
-
-    /// The English label (translated with `tl!` where shown).
-    pub fn label(self) -> &'static str {
-        match self {
-            Appearance::Light => "Light",
-            Appearance::Dark => "Dark",
-            Appearance::System => "Use system setting",
-        }
-    }
-
-    /// Whether the interface is dark, given the OS appearance egui reports (`Context::system_theme`).
-    /// `System` falls back to light when the OS reports none.
-    pub fn is_dark(self, system: Option<egui::Theme>) -> bool {
-        match self {
-            Appearance::Light => false,
-            Appearance::Dark => true,
-            Appearance::System => system == Some(egui::Theme::Dark),
-        }
-    }
-
-    /// The egui theme preference: `System` stays automatic rather than resolving to a fixed theme.
-    pub fn preference(self) -> egui::ThemePreference {
-        match self {
-            Appearance::Light => egui::ThemePreference::Light,
-            Appearance::Dark => egui::ThemePreference::Dark,
-            Appearance::System => egui::ThemePreference::System,
-        }
-    }
-}
-
-/// An unknown saved value reads as the default rather than discarding the whole `ui.json`.
-impl From<String> for Appearance {
-    fn from(s: String) -> Self {
-        Appearance::from_code(&s).unwrap_or_default()
-    }
-}
-
-impl From<Appearance> for String {
-    fn from(a: Appearance) -> Self {
-        a.code().to_string()
-    }
-}
-
 /// Interface size (File › Options › General, `ui.interfaceSize`): how large the ribbon, menus, panes
 /// and dialogs are drawn, through egui's zoom factor. Document zoom (View › Zoom) is a separate
 /// setting and never changes with it.
@@ -203,72 +132,6 @@ pub fn legacy_interface_percent(v: &serde_json::Value) -> Option<f64> {
 /// and keeps drawing there.
 pub fn migrate_legacy_interface_size(old: f64, native: f32) -> InterfaceSize {
     InterfaceSize::from_percent(old * f64::from(usable_scale(native))).unwrap_or_default()
-}
-
-/// The Animation effects setting (File › Options › Accessibility, `ui.animations`): on, off, or
-/// `System`, which follows the system's own setting as the host reports it
-/// ([`Services::animations_enabled`](crate::Services::animations_enabled): Windows' Animation
-/// effects, macOS' Reduce motion, the Linux/BSD desktop's setting, a browser's
-/// `prefers-reduced-motion`).
-/// Off: wheel notches scroll and zoom at once ([`crate::scroll`]) and nothing fades or glides
-/// ([`apply_animations`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(from = "String", into = "String")]
-pub enum Animations {
-    #[default]
-    System,
-    On,
-    Off,
-}
-
-impl Animations {
-    /// In menu order.
-    pub const ALL: [Animations; 3] = [Animations::System, Animations::On, Animations::Off];
-
-    /// The value used in `ui.json` and by the `ui.animations` command.
-    pub fn code(self) -> &'static str {
-        match self {
-            Animations::System => "system",
-            Animations::On => "on",
-            Animations::Off => "off",
-        }
-    }
-
-    pub fn from_code(code: &str) -> Option<Animations> {
-        Animations::ALL.into_iter().find(|a| a.code().eq_ignore_ascii_case(code.trim()))
-    }
-
-    /// The English label (translated with `tl!` where shown).
-    pub fn label(self) -> &'static str {
-        match self {
-            Animations::System => "Use system setting",
-            Animations::On => "On",
-            Animations::Off => "Off",
-        }
-    }
-
-    /// Whether animation effects are on, given what the system reports (`None`: it doesn't say).
-    /// `System` falls back to on when the system reports nothing.
-    pub fn enabled(self, system: Option<bool>) -> bool {
-        match self {
-            Animations::System => system.unwrap_or(true),
-            Animations::On => true,
-            Animations::Off => false,
-        }
-    }
-}
-
-/// An unknown saved value reads as the default rather than discarding the whole `ui.json`.
-impl From<String> for Animations {
-    fn from(s: String) -> Self {
-        Animations::from_code(&s).unwrap_or_default()
-    }
-}
-
-impl From<Animations> for String {
-    fn from(a: Animations) -> Self {
-        a.code().to_string()
-    }
 }
 
 /// Every colour the UI uses; widgets never hard-code colours.
@@ -668,33 +531,6 @@ fn tracked_job(text: &str, font: &FontId, tracking: f32, color: Color32) -> egui
     egui::text::LayoutJob::single_section(text.to_string(), format)
 }
 
-/// Apply the interface theme setting to egui. Both palettes go in, our light one as egui's light
-/// style and our dark one as its dark style, and egui picks between them each frame: `System`
-/// leaves egui's theme preference on `System`, so it follows the OS appearance it reports (light
-/// when the OS reports none, like [`Appearance::is_dark`]) and the native window keeps its own
-/// appearance; a manual Light or Dark pins egui (and the window decorations) to that theme.
-/// Setting a concrete theme for `System` would pin the native window too, and macOS then stops
-/// reporting appearance changes (#311).
-pub fn apply(ctx: &egui::Context, appearance: Appearance) {
-    ctx.set_visuals_of(egui::Theme::Light, visuals(&Tokens::light()));
-    ctx.set_visuals_of(egui::Theme::Dark, visuals(&Tokens::dark()));
-    ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(6.0, 4.0);
-        s.spacing.button_padding = egui::vec2(8.0, 3.0);
-        s.spacing.interact_size = egui::vec2(24.0, 22.0);
-        s.spacing.menu_margin = egui::Margin::same(6);
-        s.text_styles.insert(egui::TextStyle::Body, regular(12.5));
-        s.text_styles.insert(egui::TextStyle::Button, regular(12.5));
-        s.text_styles.insert(egui::TextStyle::Small, regular(10.5));
-        s.text_styles.insert(egui::TextStyle::Heading, semibold(17.0));
-        s.interaction.tooltip_delay = 0.45;
-    });
-    ctx.options_mut(|o| {
-        o.fallback_theme = egui::Theme::Light;
-        o.theme_preference = appearance.preference();
-    });
-}
-
 /// Turn egui's own animations on or off: hover and press fades, menus, tooltips and windows fading
 /// in, sections sliding open, and the glide when a scroll area brings the caret or a list item
 /// into view. Off, each of them happens at once.
@@ -770,57 +606,6 @@ pub fn c32(c: wordcraft_doc::Rgb) -> Color32 {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-
-    /// Ink of a line of interface text at 1.45x (a 145 % desktop) in `appearance`, drawn in the
-    /// palette's text colour extremes (black on white, white on black) so the two compare.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn interface_text_ink(appearance: super::Appearance) -> u64 {
-        let dark = matches!(appearance, super::Appearance::Dark);
-        let (fg, bg) = if dark { (egui::Color32::WHITE, egui::Color32::BLACK) } else { (egui::Color32::BLACK, egui::Color32::WHITE) };
-        let mut h = crate::test_harness::builder().with_size(egui::vec2(560.0, 40.0)).with_pixels_per_point(1.45).wgpu().build_ui_state(
-            move |ui, set: &mut bool| {
-                if !*set {
-                    super::apply(ui.ctx(), appearance);
-                    ui.ctx().set_fonts(super::font_definitions());
-                    *set = true;
-                }
-                egui::Frame::new().fill(bg).inner_margin(8.0).show(ui, |ui| {
-                    ui.label(egui::RichText::new("Every Thursday evening the old print shop").font(egui::FontId::proportional(12.5)).color(fg));
-                });
-            },
-            false,
-        );
-        // Give the craft runtime the test's mode (#3589 keeps the curve `super::apply` set on that mode's style).
-        let mode = if dark { craft::theme::ModeChoice::Dark } else { craft::theme::ModeChoice::Light };
-        craft::ui::shell::embed::before_input(&h.ctx, |_| {
-            craft::ui::runtime::frame::FrameInput::new(craft::ui::runtime::env::RootEnv::new().mode(mode))
-        });
-        h.step();
-        h.run();
-        let img = h.render().unwrap();
-        // Ink: how far each pixel, laid over the background (the window outside the frame is
-        // transparent), is from the background.
-        let back = u64::from(bg.r());
-        img.pixels()
-            .map(|p| {
-                let (v, a) = (u64::from(p.0[0]), u64::from(p.0[3]));
-                let shown = (v * a + back * (255 - a)) / 255;
-                shown.abs_diff(back)
-            })
-            .sum()
-    }
-
-    #[test]
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn dark_interface_text_is_only_a_little_heavier_than_light_interface_text() {
-        // egui's dark default added about a fifth more ink than FreeType gives the same text in
-        // Firefox on Linux (semi-bold); plain coverage, Firefox's weight, looked soft on the dark
-        // tab row. The light boost chosen side by side adds about 7 %.
-        let (light, dark) = (interface_text_ink(super::Appearance::Light), interface_text_ink(super::Appearance::Dark));
-        assert!(light > 0);
-        let ratio = dark as f64 / light as f64;
-        assert!((1.03..1.12).contains(&ratio), "light {light}, dark {dark}: {ratio:.3}");
-    }
 
     /// WCAG contrast ratio between two opaque colours.
     pub(super) fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {

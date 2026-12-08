@@ -217,7 +217,7 @@ mod tests {
     fn tab_underline_slides_and_can_reverse_mid_motion() {
         let ctx = crate::test_harness::context();
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
-        app.ui.animations = crate::theme::Animations::On;
+        app.run("ui.animations", serde_json::json!({"value": "on"})).unwrap();
 
         let mut now = 1.0;
         for _ in 0..5 {

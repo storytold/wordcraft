@@ -129,6 +129,9 @@ pub fn start() {
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
                     app.autosave = false;
+                    // SUITE-STORE (web): the one call that opens the suite. The browser has no folder until craft-libs gives
+                    // `SuiteDir::resolve` a browser-storage backend; until then this is the in-memory suite.
+                    app.open_suite(&ctx);
                     app.tell_about_font_downloads();
                     // The first blank document, like every other: the Normal template's formatting
                     // (#4237), on the paper of the region chosen in File › Options, else the

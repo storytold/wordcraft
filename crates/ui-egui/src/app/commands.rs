@@ -590,12 +590,12 @@ impl WordApp {
         }
         // #1861: the registered Interface Theme command drives the same setting as Options.
         if let Some(name) = req.get("interfaceTheme").and_then(Value::as_str)
-            && let Some(a) = theme::Appearance::from_code(name)
+            && let Some(mode) = super::parse_mode(name)
         {
-            self.ui.theme = a;
+            self.set_interface_mode(mode);
         }
         if req.get("toggle").and_then(Value::as_str) == Some("interfaceTheme") {
-            self.ui.theme = if self.ui_is_dark() { theme::Appearance::Light } else { theme::Appearance::Dark };
+            self.set_interface_mode(if self.ui_is_dark() { craft::theme::ModeChoice::Light } else { craft::theme::ModeChoice::Dark });
         }
         if let Some(what) = req.get("open").and_then(Value::as_str) {
             match what {
@@ -765,18 +765,18 @@ impl WordApp {
             "ui.dark" => {
                 // A manual Light/Dark switch (toggles what is shown when no value is given).
                 let dark = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui_is_dark());
-                self.ui.theme = if dark { theme::Appearance::Dark } else { theme::Appearance::Light };
-                json!({"dark": dark, "theme": self.ui.theme.code()})
+                self.set_interface_mode(if dark { craft::theme::ModeChoice::Dark } else { craft::theme::ModeChoice::Light });
+                json!({"dark": dark, "theme": super::mode_code(self.interface_mode())})
             }
             "ui.theme" => {
                 // `light`, `dark` or `system` (follow the OS appearance); no value reads it.
                 if let Some(v) = s("value") {
-                    match theme::Appearance::from_code(v) {
-                        Some(a) => self.ui.theme = a,
+                    match super::parse_mode(v) {
+                        Some(mode) => self.set_interface_mode(mode),
                         None => return Some(Err(format!("unknown theme {v:?}; use light, dark or system"))),
                     }
                 }
-                json!({"theme": self.ui.theme.code(), "dark": self.ui_is_dark()})
+                json!({"theme": super::mode_code(self.interface_mode()), "dark": self.ui_is_dark()})
             }
             // The chord Mod+Shift+0 is this command's default; the keymap decides a user's binding.
             "ui.resetInterfaceSize" => return self.ui_command("ui.interfaceSize", &json!({"value": "auto"})),
@@ -811,13 +811,15 @@ impl WordApp {
                 // `system` (follow the system's animation setting), `on` or `off`; no value reads
                 // it. `enabled` is what that comes to now, `system` what the system reports.
                 if let Some(v) = s("value") {
-                    match theme::Animations::from_code(v) {
-                        Some(a) => self.ui.animations = a,
+                    match super::parse_motion(v) {
+                        Some(motion) => self.set_interface_motion(motion),
                         None => return Some(Err(format!("unknown animations setting {v:?}; use system, on or off"))),
                     }
                 }
-                json!({"animations": self.ui.animations.code(), "enabled": self.animations_on(), "system": self.system_animations()})
+                json!({"animations": super::motion_code(self.interface_motion()), "enabled": self.animations_on(), "system": self.system_animations()})
             }
+            // The Appearance menu's rows (`craft::menu::ThemeMenu`): a mode, a theme, Next Mode, Import or Settings.
+            "app.theme" => return Some(self.theme_command(p)),
             "ui.statusCount" => {
                 // `words` (the default), `characters` or `charactersNoSpaces`: what the status
                 // bar's live count shows; no value reads it (#2797).
@@ -1372,6 +1374,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.keytips"
             | "ui.dark"
             | "ui.theme"
+            | "app.theme"
             | "ui.interfaceSize"
             | "ui.resetInterfaceSize"
             | "ui.animations"

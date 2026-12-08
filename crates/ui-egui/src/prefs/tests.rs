@@ -25,7 +25,7 @@ fn a_legacy_ui_json_is_imported_with_its_junk_reset_to_defaults() {
             "statusCount": "paragraphs", "recentFonts": ["Arial", 3, null, "Georgia"],
             "editing": {"measurementUnits": "furlongs", "typingReplacesSelection": false, "marks": {"tabs": "yes", "spaces": true}}}"#;
     let (ui, errors) = legacy_ui_json(junk).unwrap();
-    assert_eq!(ui.theme, crate::theme::Appearance::Dark);
+    assert_eq!(ui.legacy_theme, Some(crate::prefs::LegacyMode::Dark));
     assert_eq!((ui.recent_count, ui.print_backgrounds, ui.options_pane.as_str()), (12, false, "general"));
     assert_eq!(ui.status_count, StatusCount::Words);
     assert_eq!(ui.legacy_dark, Some(true));
@@ -93,10 +93,9 @@ fn the_old_window_entry_reaches_the_restore_store() {
 #[test]
 fn a_setting_changed_by_command_survives_a_restart() {
     type Check = fn(&WordApp) -> bool;
-    let rows: [(&str, serde_json::Value, Check); 5] = [
+    let rows: [(&str, serde_json::Value, Check); 4] = [
         ("ui.alignmentGuides", json!({"value": false}), |a| !a.ui.alignment_guides),
         ("ui.interfaceSize", json!({"percent": 150}), |a| a.ui.interface_size.percent() == Some(150)),
-        ("ui.theme", json!({"value": "Dark"}), |a| a.ui.theme == crate::theme::Appearance::Dark),
         ("file.options", json!({"initials": "VK"}), |a| a.session.initials == "VK"),
         // #8812: File › Options › Advanced › Numerals.
         ("view.numeral", json!({"value": "hindi"}), |a| a.session.view.numeral == wordcraft_layout::NumeralMode::Hindi),
@@ -154,19 +153,60 @@ fn recently_used_fonts_refuse_overlong_names_and_huge_lists() {
     assert_eq!(b.ui.font_picker.recent, ["Arial"]);
 }
 
-/// #115: the old dark-mode switch migrates to Light/Dark when applied.
+/// The interface theme, the dark-mode switch before it and the animation setting live in the suite's choice now:
+/// what the person chose is copied once into WordCraft's own entry, `system` is not copied, and the keys leave the
+/// saved file.
 #[test]
-fn interface_theme_migrates_and_survives_a_restart() {
-    use crate::theme::Appearance;
-    for (saved, want) in [(r#"{"dark": false}"#, Appearance::Light), (r#"{"dark": true}"#, Appearance::Dark), ("{}", Appearance::System)] {
+fn the_old_theme_and_animation_settings_are_copied_into_the_suite_choice_once() {
+    use craft::theme::{ModeChoice, MotionChoice};
+    type Case = (&'static str, Option<ModeChoice>, Option<MotionChoice>);
+    let cases: [Case; 6] = [
+        (r#"{"dark": false}"#, Some(ModeChoice::Light), None),
+        (r#"{"dark": true}"#, Some(ModeChoice::Dark), None),
+        (r#"{"theme": "dark", "animations": "off"}"#, Some(ModeChoice::Dark), Some(MotionChoice::Reduced)),
+        (r#"{"theme": "light", "animations": "on"}"#, Some(ModeChoice::Light), Some(MotionChoice::Full)),
+        (r#"{"theme": "system", "animations": "system"}"#, None, None),
+        ("{}", None, None),
+    ];
+    for (saved, mode, motion) in cases {
+        let ctx = crate::test_harness::context();
         let mut a = app();
         a.apply_prefs(legacy_ui_json(saved.as_bytes()).unwrap().0);
-        assert_eq!(a.ui.theme, want, "{saved}");
+        for _ in 0..3 {
+            crate::test_harness::pass(&ctx, &mut a, egui::RawInput::default());
+        }
+        let own = a.suite.view().own;
+        assert_eq!((own.mode, own.motion), (mode, motion), "{saved}");
+        let written = serde_json::to_string(&a.prefs()).unwrap();
+        assert!(!written.contains(r#""theme""#) && !written.contains(r#""animations""#), "the keys are not written again: {written}");
     }
-    let mut a = app();
-    a.run("ui.theme", json!({"value": "System"})).unwrap();
-    let saved = serde_json::to_string(&a.prefs()).unwrap();
-    assert!(saved.contains(r#""theme":"system""#) && !saved.contains(r#""dark":"#), "{saved}");
+}
+
+/// The file's `theme` and `animations` keys are removed by the save after the copy, and a second start copies nothing.
+#[test]
+fn the_old_theme_keys_leave_the_file_after_the_copy() {
+    let dir = store_dir("old-theme-keys");
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let mut prefs = Prefs::default();
+        prefs.legacy_theme = Some(crate::prefs::LegacyMode::Dark);
+        prefs.legacy_animations = Some(crate::prefs::LegacyMotion::Off);
+        let shared = open(&dir);
+        shared.lock().set(prefs);
+        shared.lock().flush().unwrap();
+    }
+    let ctx = crate::test_harness::context();
+    let mut a = app().with_settings(open(&dir));
+    for _ in 0..3 {
+        crate::test_harness::pass(&ctx, &mut a, egui::RawInput::default());
+    }
+    assert!(matches!(a.flush_prefs(), Some(Ok(()))), "the preferences save");
+    let file =
+        std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| std::fs::read_to_string(e.path()).unwrap_or_default()).collect::<String>();
+    assert!(!file.lines().any(|l| l.starts_with("theme") || l.starts_with("animations")), "both keys left the file:\n{file}");
+    let b = app().with_settings(open(&dir));
+    assert!(b.legacy_appearance.is_none(), "a second start copies nothing");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #822: a `ui.json` from before saved `interfaceSize` on top of the display scale; it becomes

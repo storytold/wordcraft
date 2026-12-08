@@ -871,6 +871,11 @@ fn main() -> eframe::Result {
         }
         let spool = Spool::new(host.jobs_shared().clone());
         let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
+        // The suite folder the other Craft apps share (the mode, theme, size and motion); a Nightly build or a profile
+        // without saved preferences keeps the in-memory suite and never touches the stable one.
+        if !nightly && prefs::enabled() {
+            app.open_suite(&ctx);
+        }
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();

@@ -12,18 +12,18 @@ fn app() -> WordApp {
 }
 
 /// Runs `f` over a model of `app` inside one frame of a headless harness.
-fn with_model<R: 'static>(app: &mut WordApp, motion_full: bool, f: impl FnOnce(&mut OptionsModel<'_>) -> R + 'static) -> R {
+fn with_model<R: 'static>(app: &mut WordApp, f: impl FnOnce(&mut OptionsModel<'_>) -> R + 'static) -> R {
     struct State<R> {
         app: WordApp,
-        job: Option<Box<dyn FnOnce(&mut WordApp, bool) -> R>>,
+        job: Option<Box<dyn FnOnce(&mut WordApp) -> R>>,
         out: Option<R>,
     }
-    let job: Box<dyn FnOnce(&mut WordApp, bool) -> R> = Box::new(move |app, full| f(&mut OptionsModel::new(app, 1.0, full)));
+    let job: Box<dyn FnOnce(&mut WordApp) -> R> = Box::new(move |app| f(&mut OptionsModel::new(app, 1.0)));
     let state = State { app: std::mem::replace(app, self::app()), job: Some(job), out: None };
     let mut h = crate::test_harness::builder().build_ui_state(
         move |_ui, st: &mut State<R>| {
             if let Some(job) = st.job.take() {
-                st.out = Some(job(&mut st.app, motion_full));
+                st.out = Some(job(&mut st.app));
             }
         },
         state,
@@ -38,10 +38,10 @@ fn row_enabled(model: &OptionsModel<'_>, key: &str) -> bool {
     model.pages().iter().flat_map(|p| p.groups.iter()).flat_map(|g| g.rows.iter()).find(|r| r.key == key).map(|r| r.enabled).expect("row exists")
 }
 
-/// The app showing File › Options on the Accessibility page.
+/// The app showing File › Options on the page `pane`.
 /// The runtime is installed over `system`, the reader it resolves the system's motion from.
-fn options_harness(mut a: WordApp, system: craft::platform::appearance::SystemReader) -> egui_kittest::Harness<'static, WordApp> {
-    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "accessibility"})).unwrap();
+fn options_harness(mut a: WordApp, system: craft::platform::appearance::SystemReader, pane: &str) -> egui_kittest::Harness<'static, WordApp> {
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": pane})).unwrap();
     let mut h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().system(system)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
@@ -70,12 +70,6 @@ fn system_reducing_motion(reduced: bool) -> craft::platform::appearance::SystemR
     reader
 }
 
-/// The help line the Animation effects row shows while the system's setting is followed.
-fn system_help(h: &egui_kittest::Harness<'static, WordApp>) -> Option<String> {
-    use egui_kittest::kittest::{NodeT, Queryable};
-    h.query_by_label_contains("Your system has animation effects").and_then(|n| n.accesskit_node().label()).map(|s| s.to_string())
-}
-
 /// Deserializing settings with thousands of unknown keys runs in linear time and does not fail.
 #[test]
 fn unknown_settings_keys_load_in_linear_time() {
@@ -94,9 +88,9 @@ fn unknown_settings_keys_load_in_linear_time() {
 #[test]
 fn user_name_field_disables_when_protection_starts() {
     let mut a = app();
-    assert!(with_model(&mut a, true, |m| row_enabled(m, "general.userName")));
+    assert!(with_model(&mut a, |m| row_enabled(m, "general.userName")));
     a.run("review.restrict", json!({"mode": "readOnly"})).unwrap();
-    assert!(!with_model(&mut a, true, |m| row_enabled(m, "general.userName")));
+    assert!(!with_model(&mut a, |m| row_enabled(m, "general.userName")));
 }
 
 /// The dictionaries folder (#1063) is saved with the settings and searched again after a
@@ -173,7 +167,7 @@ fn options_panes_open_and_change_settings() {
     for (key, read) in table {
         for on in [true, false] {
             let mut a = app();
-            with_model(&mut a, true, move |m| m.set(key, PrefValue::Bool(on)));
+            with_model(&mut a, move |m| m.set(key, PrefValue::Bool(on)));
             assert_eq!(read(&a), on, "{key} set to {on}");
         }
     }
@@ -243,17 +237,17 @@ fn autosave_option_enables_saved_files_without_authorizing_open_only_files() {
     a.run("file.autosave", json!({"value": false})).unwrap();
     assert!(!a.autosaves());
     let enable = |m: &mut OptionsModel<'_>| m.set("save.autosave", PrefValue::Bool(true));
-    with_model(&mut a, true, enable);
+    with_model(&mut a, enable);
     assert!(a.autosaves(), "Options re-enables an explicitly saved file");
 
     let mut opened = app();
     opened.run("file.open", json!({"path": path})).unwrap();
-    with_model(&mut opened, true, enable);
+    with_model(&mut opened, enable);
     assert!(!opened.autosaves(), "Options must not grant permission to write an opened file");
     opened.run("file.autosave", json!({"value": true})).unwrap();
     assert!(opened.autosaves(), "the document's switch may explicitly grant permission");
     opened.run("file.autosave", json!({"value": false})).unwrap();
-    with_model(&mut opened, true, enable);
+    with_model(&mut opened, enable);
     assert!(!opened.autosaves(), "Options must not restore a withdrawn grant for an opened file");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -271,8 +265,8 @@ fn autosave_option_retick_keeps_the_switch_approval_of_an_opened_file() {
     opened.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
     opened.run("file.autosave", json!({"value": true})).unwrap();
     assert!(opened.autosaves(), "the document's switch grants permission");
-    with_model(&mut opened, true, |m| m.set("save.autosave", PrefValue::Bool(false)));
-    with_model(&mut opened, true, |m| m.set("save.autosave", PrefValue::Bool(true)));
+    with_model(&mut opened, |m| m.set("save.autosave", PrefValue::Bool(false)));
+    with_model(&mut opened, |m| m.set("save.autosave", PrefValue::Bool(true)));
     assert!(opened.autosaves(), "ticking the Options box again keeps the approval");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -281,83 +275,56 @@ fn autosave_option_retick_keeps_the_switch_approval_of_an_opened_file() {
 #[test]
 fn save_privacy_checkboxes_set_the_privacy_options() {
     let mut a = app();
-    with_model(&mut a, true, |m| m.set("save.removePersonalInfo", PrefValue::Bool(true)));
+    with_model(&mut a, |m| m.set("save.removePersonalInfo", PrefValue::Bool(true)));
     assert!(a.session.doc.settings.remove_personal_info);
     assert!(!a.session.doc.settings.remove_date_time);
-    with_model(&mut a, true, |m| m.set("save.removeDateTime", PrefValue::Bool(true)));
+    with_model(&mut a, |m| m.set("save.removeDateTime", PrefValue::Bool(true)));
     let privacy = a.session.run("file.privacy", &json!({})).unwrap();
     assert_eq!(privacy, json!({"removePersonalInfo": true, "removeDateTime": true}));
-    with_model(&mut a, true, |m| m.set("save.removePersonalInfo", PrefValue::Bool(false)));
+    with_model(&mut a, |m| m.set("save.removePersonalInfo", PrefValue::Bool(false)));
     assert!(!a.session.doc.settings.remove_personal_info, "and off again");
 
-    with_model(&mut a, true, |m| m.set("display.statusCount", PrefValue::Choice("characters".into())));
+    with_model(&mut a, |m| m.set("display.statusCount", PrefValue::Choice("characters".into())));
     assert_eq!(a.ui.status_count, StatusCount::Characters);
-    with_model(&mut a, true, |m| m.set("advanced.units", PrefValue::Choice("millimeters".into())));
+    with_model(&mut a, |m| m.set("advanced.units", PrefValue::Choice("millimeters".into())));
     assert_eq!(a.session.units(), Unit::Millimeters);
-    with_model(&mut a, true, |m| m.set("advanced.units", PrefValue::Choice("auto".into())));
+    with_model(&mut a, |m| m.set("advanced.units", PrefValue::Choice("auto".into())));
     assert_eq!(a.session.prefs.units, None);
-    with_model(&mut a, true, |m| m.set("advanced.region", PrefValue::Choice("pl-PL".into())));
+    with_model(&mut a, |m| m.set("advanced.region", PrefValue::Choice("pl-PL".into())));
     assert_eq!(a.session.prefs.region.as_deref(), Some("pl-PL"));
 }
 
-/// File › Options › Accessibility › Animation effects: the help line reports the system setting
-/// while System is chosen and hardware is drawing.
+/// #8364: a window drawn by the processor says why motion that follows the system is off; any choice of its own
+/// removes the line.
 #[test]
-fn animation_effects_is_an_accessibility_option() {
-    use crate::theme::Animations;
-    // The runtime holds its reader, so each answer of the system is its own install.
-    let reduced = options_harness(app(), system_reducing_motion(true));
-    assert_eq!(reduced.state().ui.animations, Animations::System);
-    let full = options_harness(app(), system_reducing_motion(false));
-    let (reduced_help, full_help) = (system_help(&reduced), system_help(&full));
-    assert!(reduced_help.is_some() && full_help.is_some(), "the page says what the system answered while it is followed");
-    assert_ne!(reduced_help, full_help, "the line follows the system's answer");
-    let mut h = reduced;
-    h.state_mut().run("ui.animations", json!({"value": "on"})).unwrap();
-    assert_eq!(h.state().ui.animations, Animations::On);
-    options_frames(&mut h, 3);
-    assert_eq!(system_help(&h), None, "only said while the system is followed");
-}
-
-/// #8364: Software drawing provides a separate reason when the system allows animations.
-#[test]
-fn animation_help_distinguishes_software_drawing_from_the_system_setting() {
+fn software_drawing_says_why_motion_is_off() {
     use egui_kittest::kittest::Queryable;
 
-    const SOFTWARE_HELP: &str = "Animation effects are turned off because the window is drawn using software rendering.";
-    const GENERAL_HELP: &str = "Smooth scrolling and zooming, and menus and buttons that fade in. Off shows every change at once.";
+    const CAPTION: &str = "Motion is off because the window is drawn using software rendering.";
     let mut a = app();
     a.set_software_drawing(true);
-    let mut h = options_harness(a, system_reducing_motion(false));
-    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_some());
-    assert_eq!(system_help(&h), None);
-
+    let mut h = options_harness(a, system_reducing_motion(false), "general");
+    assert!(h.query_by_label_contains(CAPTION).is_some());
     for choice in ["on", "off"] {
         h.state_mut().run("ui.animations", json!({"value": choice})).unwrap();
         options_frames(&mut h, 3);
-        assert!(h.query_by_label_contains(GENERAL_HELP).is_some(), "{choice}: general help");
-        assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none(), "{choice}: no software restriction help");
-        assert_eq!(system_help(&h), None, "{choice}: no system setting help");
+        assert!(h.query_by_label_contains(CAPTION).is_none(), "{choice}: the person chose, so nothing is held back");
     }
-
-    let mut a = app();
-    a.set_software_drawing(true);
-    let h = options_harness(a, system_reducing_motion(true));
-    assert_eq!(system_help(&h).as_deref(), Some("Your system has animation effects turned off."));
-    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none());
+    let h = options_harness(app(), system_reducing_motion(false), "general");
+    assert!(h.query_by_label_contains(CAPTION).is_none(), "a graphics card animates");
 }
 
 /// #2221: a window drawn by the processor stops the animations that follow the system; On still plays.
 #[test]
 fn software_drawing_stops_animations_that_follow_the_system() {
-    use crate::theme::Animations;
     use craft::behavior::MotionMode;
+    use craft::theme::MotionChoice;
     let mut a = app();
-    assert_eq!(a.ui.animations, Animations::System);
+    assert_eq!(a.interface_motion(), MotionChoice::System);
     assert_ne!(a.resolved_root().motion, MotionMode::Off, "a graphics card animates");
     a.set_software_drawing(true);
     assert_eq!(a.resolved_root().motion, MotionMode::Off);
-    a.ui.animations = Animations::On;
+    a.run("ui.animations", json!({"value": "on"})).unwrap();
     assert_eq!(a.resolved_root().motion, MotionMode::Full, "the person's own choice stands");
 }
 
@@ -409,10 +376,10 @@ fn screen_text_smoothing_options_round_trip_and_work_without_a_document() {
     let mut b = app();
     b.apply_prefs(serde_json::from_slice::<Prefs>(&saved).unwrap());
     assert_eq!(b.session.prefs.text_smoothing, TextSmoothing::Grayscale);
-    with_model(&mut b, true, |m| m.set("general.textSmoothing", PrefValue::Choice("subpixel".into())));
+    with_model(&mut b, |m| m.set("general.textSmoothing", PrefValue::Choice("subpixel".into())));
     assert_eq!(b.session.prefs.text_smoothing, TextSmoothing::Subpixel);
     // A value the option doesn't have changes nothing.
-    with_model(&mut b, true, |m| m.set("general.textSmoothing", PrefValue::Choice("lcd".into())));
+    with_model(&mut b, |m| m.set("general.textSmoothing", PrefValue::Choice("lcd".into())));
     assert_eq!(b.session.prefs.text_smoothing, TextSmoothing::Subpixel);
 }
 
@@ -426,7 +393,7 @@ fn screen_paper_color_options_round_trip_and_work_without_a_document() {
     let mut b = app();
     b.apply_prefs(serde_json::from_slice::<Prefs>(&saved).unwrap());
     assert_eq!(b.session.prefs.paper_color, PaperColor::Green);
-    with_model(&mut b, true, |m| m.set("general.paperColor", PrefValue::Choice("cream".into())));
+    with_model(&mut b, |m| m.set("general.paperColor", PrefValue::Choice("cream".into())));
     assert_eq!(b.session.prefs.paper_color, PaperColor::Cream);
 }
 
@@ -434,7 +401,7 @@ fn screen_paper_color_options_round_trip_and_work_without_a_document() {
 #[test]
 fn proofing_custom_dictionary_file_setting_is_visible() {
     let mut a = app();
-    let found = with_model(&mut a, true, |m| {
+    let found = with_model(&mut a, |m| {
         m.pages().iter().flat_map(|p| p.groups.iter()).flat_map(|g| g.rows.iter()).any(|r| r.key == "proofing.customDictionaryFile")
     });
     assert!(found);
@@ -510,15 +477,15 @@ fn proofing_custom_dictionary_interaction() {
     let mut a = app();
 
     // An invalid path is refused and not applied to the preferences.
-    with_model(&mut a, true, |m| m.set("proofing.customDictionaryFile", PrefValue::Text("/invalid/path/nonexistent.dic".into())));
+    with_model(&mut a, |m| m.set("proofing.customDictionaryFile", PrefValue::Text("/invalid/path/nonexistent.dic".into())));
     assert_eq!(a.session.prefs.custom_dictionary, None, "invalid path was not applied to prefs");
 
     let path = valid_path_str.clone();
-    with_model(&mut a, true, move |m| m.set("proofing.customDictionaryFile", PrefValue::Text(path)));
+    with_model(&mut a, move |m| m.set("proofing.customDictionaryFile", PrefValue::Text(path)));
     assert_eq!(a.session.prefs.custom_dictionary.as_deref(), Some(&valid_path_str[..]));
 
     // Empty reverts to the default dictionary.
-    with_model(&mut a, true, |m| m.set("proofing.customDictionaryFile", PrefValue::Text(String::new())));
+    with_model(&mut a, |m| m.set("proofing.customDictionaryFile", PrefValue::Text(String::new())));
     assert_eq!(a.session.prefs.custom_dictionary, None, "empty reverts custom dictionary to default");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -675,7 +642,7 @@ fn escape_does_not_commit_the_custom_dictionary_path() {
 #[test]
 fn read_aloud_speed_is_a_slider() {
     use egui_kittest::kittest::Queryable;
-    let h = options_harness(app(), system_reducing_motion(false));
+    let h = options_harness(app(), system_reducing_motion(false), "accessibility");
     let _ = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Speed");
 }
 
@@ -704,7 +671,7 @@ fn agents_page_has_one_heading() {
 #[test]
 fn display_and_save_hints_sit_under_their_rows() {
     let mut a = app();
-    let (display, save, privacy) = with_model(&mut a, true, |m| {
+    let (display, save, privacy) = with_model(&mut a, |m| {
         let pages = m.pages();
         let help_of = |page: &str, key: &str| {
             let p = pages.iter().find(|p| p.id == page).expect("page");
@@ -787,4 +754,75 @@ fn empty_initials_box_paints_the_default_initials() {
         texts
     };
     assert!(shown().iter().any(|t| t == "ZQ"), "empty box paints the default initials");
+}
+
+/// The General page's first group is the suite's Appearance group; the rows it replaces are gone.
+#[test]
+fn the_general_page_opens_with_the_shared_appearance_group() {
+    let mut a = app();
+    let keys: Vec<String> =
+        with_model(&mut a, |m| m.pages().iter().flat_map(|p| p.groups.iter()).flat_map(|g| g.rows.iter()).map(|r| r.key.to_string()).collect());
+    let at = |key: &str| keys.iter().position(|k| k == key);
+    assert!(at("general.appearance") < at("general.interfaceSize"), "the group comes before WordCraft's own rows: {keys:?}");
+    assert!(at("general.appearance").is_some() && at("general.theme").is_none() && at("accessibility.animations").is_none());
+}
+
+/// A change the Appearance group's draft holds is written to WordCraft's own choice; with All Apps as the target it
+/// goes to the suite's choice and clears WordCraft's own field. The target stays for the next change.
+#[test]
+fn the_appearance_draft_is_written_to_the_apps_own_choice_or_to_the_suite() {
+    use craft::theme::ModeChoice;
+    use craft::theme_store::{AppearanceDraft, SelectionChange, Target};
+    let mut a = app();
+    a.appearance_draft.change = SelectionChange::mode(ModeChoice::Dark);
+    a.commit_appearance();
+    a.suite.sync();
+    let view = a.suite.view();
+    assert_eq!((view.own.mode, view.suite.mode), (Some(ModeChoice::Dark), None), "this app only");
+    assert_eq!(a.interface_mode(), ModeChoice::Dark);
+
+    a.appearance_draft = AppearanceDraft { target: Target::AllApps, change: SelectionChange::mode(ModeChoice::Light), ..AppearanceDraft::default() };
+    a.commit_appearance();
+    a.suite.sync();
+    let view = a.suite.view();
+    assert_eq!((view.own.mode, view.suite.mode), (None, Some(ModeChoice::Light)), "All Apps reaches this app too");
+    assert_eq!(a.interface_mode(), ModeChoice::Light);
+    assert_eq!(a.appearance_draft.target, Target::AllApps, "the next change goes where this one went");
+}
+
+/// The Appearance menu's rows run `app.theme`: a pick writes WordCraft's own choice (a theme under Sync keeps Sync),
+/// Next Mode steps the mode, Settings opens the General page, and an unknown row is refused.
+#[test]
+fn the_appearance_menu_command_writes_the_apps_own_choice() {
+    use craft::theme::ModeChoice;
+    let mut a = app();
+    a.run("app.theme", json!({"mode": "dark"})).unwrap();
+    assert_eq!(a.interface_mode(), ModeChoice::Dark);
+    a.run("app.theme", json!({"mode": "next"})).unwrap();
+    assert_eq!(a.interface_mode(), ModeChoice::System, "Dark steps to Sync with System");
+    a.run("app.theme", json!({"theme": "craft.pro", "dark": false})).unwrap();
+    assert_eq!(a.interface_mode(), ModeChoice::System, "a theme under Sync keeps Sync");
+    assert_eq!(a.suite.selection().theme.light.as_str(), "craft.pro");
+    a.run("app.theme", json!({"action": "settings"})).unwrap();
+    assert!(a.ui.backstage && a.ui.backstage_page == "options" && a.ui.options_pane == "general");
+    assert!(a.run("app.theme", json!({"mode": "sepia"})).is_err());
+}
+
+/// WordCraft's own suite choice is kept in the suite folder: a second start over the same folder shows it. The
+/// watches answer inside each call, so nothing waits.
+#[test]
+fn the_interface_mode_is_kept_in_the_suite_folder() {
+    use craft::theme::ModeChoice;
+    use craft::theme_store::{Store, StoreOptions, SuiteDir, SuiteWatch};
+    let dir = std::env::temp_dir().join(format!("wc-suite-mode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let open = |name: &str| SuiteWatch::inline(Store::open(&SuiteDir::at(&dir), StoreOptions::new(name)), || {});
+    let mut first = app();
+    first.follow_watch(open("first"));
+    first.run("ui.theme", json!({"value": "dark"})).unwrap();
+    let mut second = app();
+    second.follow_watch(open("second"));
+    second.suite.sync();
+    assert_eq!(second.interface_mode(), ModeChoice::Dark, "it survives a restart");
+    let _ = std::fs::remove_dir_all(&dir);
 }
