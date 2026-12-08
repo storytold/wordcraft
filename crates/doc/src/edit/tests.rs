@@ -1565,3 +1565,81 @@ fn copy_range_from_cell_into_para_after_table() {
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
+
+/// A 3 x 2 table in a body of one paragraph, with the first column's top two cells merged.
+fn merged_column() -> Document {
+    let mut d = doc(&["before"]);
+    let mut t = Table::new(3, 2, 200.0);
+    t.merge(0, 1, 0, 0);
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
+    d
+}
+
+fn at_cell(row: u32, cell: u32) -> Pos {
+    Pos { story: StoryRef::Body, path: Path(vec![1, row, cell, 0]), off: 0 }
+}
+
+fn text_in(d: &Document, row: u32, cell: u32) -> String {
+    d.para(StoryRef::Body, &at_cell(row, cell).path).map(|p| p.text.clone()).unwrap_or_default()
+}
+
+#[test]
+fn text_typed_into_a_cell_a_merged_cell_covers_goes_to_the_merged_cell() {
+    let mut d = merged_column();
+    // The cell below the merged one is covered: row 1, cell 0.
+    let at = d.insert_text(&at_cell(1, 0), "typed", &Default::default()).unwrap();
+    assert_eq!(text_in(&d, 0, 0), "typed", "the merged cell shows what was typed");
+    assert_eq!(text_in(&d, 1, 0), "", "the covered cell holds nothing");
+    assert_eq!(at.path, at_cell(0, 0).path, "the caret follows the text");
+    // A cell that is not covered takes its own text.
+    d.insert_text(&at_cell(2, 0), "plain", &Default::default()).unwrap();
+    assert_eq!(text_in(&d, 2, 0), "plain");
+}
+
+#[test]
+fn a_paragraph_break_or_an_object_is_refused_in_a_covered_cell() {
+    let mut d = merged_column();
+    assert!(d.split_paragraph(&at_cell(1, 0)).is_err());
+    let object = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+    assert!(d.insert_object(&at_cell(1, 0), object, &Default::default()).is_err());
+    assert_eq!(text_in(&d, 1, 0), "");
+}
+
+#[test]
+fn typing_in_a_continuation_cell_with_no_merged_cell_above_returns() {
+    // Insert a row above the merge: its continuation cell has nothing above it.
+    let mut d = merged_column();
+    if let Some(Block::Table(t)) = d.story_mut(StoryRef::Body).ok().and_then(|b| b.get_mut(1)).map(Arc::make_mut) {
+        t.insert_row(0, 1);
+    }
+    // Run on a thread so a regression ends in a stack overflow rather than a hung test run.
+    let worker = std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
+        let r = d.insert_text(&at_cell(0, 0), "typed", &Default::default());
+        (r.is_ok(), text_in(&d, 0, 0))
+    });
+    let (ok, text) = worker.unwrap().join().expect("insert_text returns");
+    assert!(ok);
+    assert_eq!(text, "typed", "an orphan continuation takes its own text");
+}
+
+#[test]
+fn typing_in_a_covered_cell_whose_merged_cell_starts_with_a_table_is_refused() {
+    let mut d = merged_column();
+    // A nested table placed before the merged cell's paragraph.
+    d.insert_block(StoryRef::Body, &Path(vec![1, 0, 0, 0]), Block::Table(Table::new(1, 1, 50.0))).unwrap();
+    assert!(d.insert_text(&at_cell(1, 0), "typed", &Default::default()).is_err());
+    assert_eq!(text_in(&d, 1, 0), "", "the covered cell holds nothing");
+}
+
+#[test]
+fn each_of_two_continuation_cells_with_no_merged_cell_above_takes_its_own_text() {
+    let mut d = merged_column();
+    let mut t = Table::new(2, 1, 100.0);
+    for row in &mut t.rows {
+        row.cells[0].props.vmerge = crate::props::VMerge::Continue;
+    }
+    d.insert_block(StoryRef::Body, &Path::top(2), Block::Table(t)).unwrap();
+    let pos = Pos { story: StoryRef::Body, path: Path(vec![2, 1, 0, 0]), off: 0 };
+    let at = d.insert_text(&pos, "typed", &Default::default()).unwrap();
+    assert_eq!(at.path, pos.path, "the text stays in the cell it was typed in");
+}
