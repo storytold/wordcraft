@@ -7,11 +7,12 @@ use craft::ui::patterns::form_dialogs::FormCx;
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::sections::Section;
+use craft::ui::text::NumberField;
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use wordcraft_engine::cmd::objects::fit_size;
+use wordcraft_engine::cmd::objects::{drawn_frame_size, fit_size};
 
 use super::{DialogId, WordApp, length_field, percent_field, points};
 use crate::dialogs::host::{Asks, FormHost, WordForm, captioned, labelled};
@@ -47,13 +48,17 @@ pub struct SizeForm {
     /// The user's length unit, which only the app knows; read with the form.
     #[serde(skip)]
     lengths: Option<LengthUnits>,
+    /// Sides changed in this dialog, so OK sends only edited sides and leaves unchanged shares alone (#9845).
+    #[serde(skip)]
+    dirty_w: bool,
+    #[serde(skip)]
+    dirty_h: bool,
 }
 
-/// An object's picture, crop and size, bit for bit: what [`SizeForm::follow`] compares.
+/// An object's picture, crop and shown size, bit for bit: what [`SizeForm::follow`] compares.
 type Seen = (String, [u32; 4], [u32; 2]);
 
-fn seen(o: &wordcraft_doc::para::InlineObject) -> Seen {
-    let (w, h) = o.frame().map_or((0.0, 0.0), |(w, h, _)| (w, h));
+fn seen(o: &wordcraft_doc::para::InlineObject, (w, h): (f32, f32)) -> Seen {
     match o {
         wordcraft_doc::para::InlineObject::Image { media, crop, .. } => (media.clone(), crop.map(f32::to_bits), [w.to_bits(), h.to_bits()]),
         _ => (String::new(), [0; 4], [w.to_bits(), h.to_bits()]),
@@ -62,10 +67,10 @@ fn seen(o: &wordcraft_doc::para::InlineObject) -> Seen {
 
 impl SizeForm {
     /// The selected picture's or shape's size; None when nothing that has one is selected.
-    pub fn read(app: &WordApp) -> Option<SizeForm> {
+    pub fn read(app: &mut WordApp) -> Option<SizeForm> {
         use wordcraft_doc::para::InlineObject;
         let (at, o) = wordcraft_engine::cmd::objects::selected(&app.session)?;
-        let (w, h, _) = o.frame()?;
+        let (w, h) = drawn_frame_size(&mut app.session, &at, o.frame()?);
         let full = match &o {
             InlineObject::Image { media, .. } => wordcraft_engine::cmd::objects::original_size(&app.session, media),
             _ => None,
@@ -81,8 +86,10 @@ impl SizeForm {
             original,
             uncropped: full.map(|f| (f.w, f.h)),
             pixels: full.and_then(|f| f.pixels),
-            seen: seen(&o),
+            seen: seen(&o, (w, h)),
             lengths: Some(crate::options::lengths(app.session.units())),
+            dirty_w: false,
+            dirty_h: false,
         })
     }
 
@@ -90,10 +97,12 @@ impl SizeForm {
     /// and the ribbon or the handles may crop, change or resize this one. The form then starts over
     /// on what is selected, or there is nothing to size (false: close the dialog). OK and Reset
     /// never work from numbers read from another object or an older state of this one.
-    pub fn follow(&mut self, app: &WordApp) -> bool {
+    pub fn follow(&mut self, app: &mut WordApp) -> bool {
         match wordcraft_engine::cmd::objects::selected(&app.session) {
-            Some((at, o)) if at == self.at && seen(&o) == self.seen => true,
-            Some(_) => SizeForm::read(app).map(|f| *self = f).is_some(),
+            Some((at, o)) => match o.frame().map(|frame| drawn_frame_size(&mut app.session, &at, frame)) {
+                Some(drawn) if at == self.at && seen(&o, drawn) == self.seen => true,
+                _ => SizeForm::read(app).map(|f| *self = f).is_some(),
+            },
             None => false,
         }
     }
@@ -117,8 +126,11 @@ impl SizeForm {
     pub fn set_width(&mut self, w: f32) {
         if self.lock && self.width > 0.0 {
             (self.width, self.height) = fit_size(w, self.height * w / self.width, true);
+            self.dirty_w = true;
+            self.dirty_h = true;
         } else {
             self.width = fit_size(w, self.height, false).0;
+            self.dirty_w = true;
         }
     }
 
@@ -126,8 +138,11 @@ impl SizeForm {
     pub fn set_height(&mut self, h: f32) {
         if self.lock && self.height > 0.0 {
             (self.width, self.height) = fit_size(self.width * h / self.height, h, true);
+            self.dirty_w = true;
+            self.dirty_h = true;
         } else {
             self.height = fit_size(self.width, h, false).1;
+            self.dirty_h = true;
         }
     }
 
@@ -146,12 +161,22 @@ impl SizeForm {
     pub fn reset(&mut self) {
         if let Some((w, h)) = self.original {
             (self.width, self.height) = fit_size(w, h, true);
+            self.dirty_w = true;
+            self.dirty_h = true;
         }
     }
 
-    /// `picture.size` parameters: both sides, as set here.
+    /// `picture.size` parameters: only the sides changed here.
     pub fn params(&self) -> Value {
-        json!({"width": self.width, "height": self.height, "lockAspect": false})
+        let mut map = serde_json::Map::new();
+        if self.dirty_w {
+            map.insert("width".into(), json!(self.width));
+        }
+        if self.dirty_h {
+            map.insert("height".into(), json!(self.height));
+        }
+        map.insert("lockAspect".into(), json!(false));
+        Value::Object(map)
     }
 }
 
@@ -207,13 +232,16 @@ impl WordForm for SizeForm {
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
+        if !self.dirty_w && !self.dirty_h {
+            return Vec::new();
+        }
         vec![("picture.size".to_string(), self.params())]
     }
 }
 
 /// Runs `follow` on the form of the open dialog `id`, writing it back only when it changed, so what the user is
 /// typing survives a pass that follows nothing. False when the dialog has no form or `follow` says to close.
-fn follow_form<F: WordForm>(app: &mut WordApp, id: DialogId, follow: impl FnOnce(&mut F, &WordApp) -> bool) -> bool {
+fn follow_form<F: WordForm>(app: &mut WordApp, id: DialogId, follow: impl FnOnce(&mut F, &mut WordApp) -> bool) -> bool {
     let Some(mut form) = app.dialog_host.get_by_id::<FormHost<F>>(id).map(|h| h.form().clone()) else {
         return false;
     };
@@ -257,6 +285,8 @@ pub struct PageNumbersForm {
     pub format: String,
     pub cont: bool,
     pub start: u32,
+    #[serde(skip)]
+    before_edit: Option<(usize, u32, bool)>,
 }
 
 impl PageNumbersForm {
@@ -268,6 +298,7 @@ impl PageNumbersForm {
             format: sp.page_num_format.ooxml().to_string(),
             cont: sp.page_num_start.is_none(),
             start: sp.page_num_start.unwrap_or(1).min(100_000),
+            before_edit: None,
         }
     }
 
@@ -288,6 +319,59 @@ impl PageNumbersForm {
     }
 }
 
+/// Parse a starting page number typed into `Start at:`: a decimal number, or a Roman numeral or
+/// letter sequence (`i`, `iv`, `a`, `aa`…).
+pub(super) fn parse_page_start(s: &str, format: &str) -> Option<f64> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<f64>() {
+        return (n.is_finite() && n.fract() == 0.0).then_some(n);
+    }
+    if matches!(format, "lowerLetter" | "upperLetter") {
+        parse_letters(s).or_else(|| parse_roman(s)).map(f64::from)
+    } else {
+        parse_roman(s).or_else(|| parse_letters(s)).map(f64::from)
+    }
+}
+
+/// Parse a canonical Roman numeral (`i`..`mmmcmxcix`, case-insensitive) into its page number.
+fn parse_roman(s: &str) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let val = |b: u8| match b.to_ascii_lowercase() {
+        b'i' => Some(1u32),
+        b'v' => Some(5),
+        b'x' => Some(10),
+        b'l' => Some(50),
+        b'c' => Some(100),
+        b'd' => Some(500),
+        b'm' => Some(1000),
+        _ => None,
+    };
+    let mut total = 0u32;
+    let mut prev = 0u32;
+    for &b in s.as_bytes().iter().rev() {
+        let v = val(b)?;
+        if v < prev {
+            total = total.checked_sub(v)?;
+        } else {
+            total = total.checked_add(v)?;
+            prev = v;
+        }
+    }
+    (total > 0 && wordcraft_doc::section::roman(total).eq_ignore_ascii_case(s)).then_some(total)
+}
+
+/// Parse a repeated-letter page numeral (`a`..`z`, `aa`..`zz`, case-insensitive) into its page number.
+fn parse_letters(s: &str) -> Option<u32> {
+    let first = s.chars().next()?.to_ascii_lowercase();
+    if !first.is_ascii_lowercase() || !s.chars().all(|c| c.eq_ignore_ascii_case(&first)) {
+        return None;
+    }
+    let count = u32::try_from(s.len()).ok()?;
+    (1..=30).contains(&count).then(|| (count - 1) * 26 + u32::from(first as u8 - b'a') + 1)
+}
+
 impl WordForm for PageNumbersForm {
     fn key(&self) -> &'static str {
         "pageNumbers"
@@ -301,6 +385,7 @@ impl WordForm for PageNumbersForm {
         let formats: Vec<Entry<String>> =
             crate::dialogs_notes::FORMATS.iter().map(|(v, l)| Entry::new((*v).to_string(), tl!(l).to_string())).collect();
         labelled(ui, tl!("Number format").to_string(), |name, ui| Select::new(name, Bind::bound(&mut self.format), &formats).show(ui));
+        let cont_before_radio = self.cont;
         captioned(ui, tl!("Page numbering").to_string(), |name, ui| {
             RadioGroup::new(name, Bind::bound(&mut self.cont)).show(ui, |ui, _| {
                 Stack::new().show(ui, |ui, cx| {
@@ -315,7 +400,43 @@ impl WordForm for PageNumbersForm {
                 });
             })
         });
-        super::count_box(ui, tl!("Start at:"), &mut self.start, 0..=100_000, !self.cont);
+        let radio_changed = self.cont != cont_before_radio;
+        if radio_changed {
+            self.before_edit = None;
+        }
+        let fmt = self.format.clone();
+        let codec = craft::behavior::NumberCodec::new(craft::behavior::Reader::new(), 0).or_parse(move |s| parse_page_start(s, &fmt));
+        let out =
+            NumberField::new(tl!("Start at:").to_string(), Bind::given(Some(f64::from(self.start)))).codec(codec).range(0.0..=100_000.0).show(ui);
+        let clamp_start = |n: f64| (n.round().max(0.0) as u32).clamp(0, 100_000);
+        for event in out.edit.events.iter() {
+            match event {
+                craft::behavior::EditEvent::Begin { .. } => {
+                    self.before_edit = Some((self.section, self.start, self.cont));
+                }
+                craft::behavior::EditEvent::Update { value: Some(n), .. } => {
+                    self.before_edit.get_or_insert((self.section, self.start, self.cont));
+                    self.start = clamp_start(*n);
+                    self.cont = false;
+                }
+                craft::behavior::EditEvent::Commit { after, .. } | craft::behavior::EditEvent::Set { after, .. } => {
+                    self.before_edit = None;
+                    if !radio_changed && let Some(n) = after {
+                        self.start = clamp_start(*n);
+                        self.cont = false;
+                    }
+                }
+                craft::behavior::EditEvent::Cancel { .. } => {
+                    if let Some((sec, start, cont)) = self.before_edit.take()
+                        && sec == self.section
+                    {
+                        self.start = start;
+                        self.cont = cont;
+                    }
+                }
+                _ => {}
+            }
+        }
         true
     }
 
