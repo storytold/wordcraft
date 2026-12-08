@@ -695,3 +695,32 @@ fn find_next_after_nav_pane_search_keeps_nav_pane_highlights() {
         assert!(h.query_by_label("3 results").is_some(), "{command}: Results tab still lists the matches");
     }
 }
+
+/// #9929: Find Next runs the pane's search again. After an edit has moved the matches, they are
+/// still the pane's: the highlights and the Results list show them where they now are.
+#[test]
+fn find_next_after_an_edit_keeps_the_nav_pane_highlights_and_results() {
+    let mut app =
+        WordApp::new(Session::new(wordcraft_doc::Document::from_text("Kilns fire clay. kilns cool. Kilnstones warm.")), Services::default());
+    app.session.view.nav_pane = true;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 500.0)).build_eframe(|_| app);
+    h.run_steps(2);
+    let found_count = |h: &mut egui_kittest::Harness<WordApp>| {
+        let lay = h.state_mut().session.layout();
+        crate::canvas::mark_areas(h.state_mut(), &lay, &[]).iter().filter(|m| m.kind == craft::pages::ui::MarkKind::Found).count()
+    };
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").focus();
+    h.step();
+    h.event(egui::Event::Text("Kilns".into()));
+    h.run_steps(2);
+    assert_eq!(found_count(&mut h), 3);
+    let before = h.state().session.find.results.clone();
+
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "Two "})).unwrap();
+    h.state_mut().run("edit.findNext", json!({})).unwrap();
+    h.run_steps(2);
+    assert_ne!(h.state().session.find.results, before, "the edit moved the matches");
+    assert_eq!(found_count(&mut h), 3, "the refreshed matches are still the pane's");
+    assert!(h.query_by_label("3 results").is_some(), "the Results tab lists them");
+}
