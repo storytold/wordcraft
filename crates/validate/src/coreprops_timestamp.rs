@@ -4,7 +4,9 @@
 //! - Every `TimestampOutcome::Refuse(reason)` -> `COREPROP-TIMESTAMP` Error (`Observed`) is backed
 //!   by a family-level predicate measured against desktop Word (Windows Word, probe v2) on its own
 //!   syntactic branch, with bracketed cliffs + persistence samples, mechanism separation (unseparated
-//!   slices such as `+12:61..=+12:99` / `-11:61..=-11:99` abstain), and validated-slot invariance.
+//!   slices such as `+12:61..=+12:99` / `-11:61..=-11:99`, and on dot-fraction datetimes the
+//!   `+13:01..=+14:00` / `-14:00..=-12:01` band and `±13:61..=±13:99` carry-over spellings, abstain),
+//!   and validated-slot invariance.
 //! - Measured opening cells return `TimestampOutcome::Open` (no finding).
 //! - Everything outside the measured predicates returns `TimestampOutcome::Unprobed` (abstains;
 //!   no finding). There is no catch-all lexical fallback and no library RFC 3339 / chrono
@@ -221,6 +223,20 @@ fn is_measured_refuse_colon_offset(sign: i32, hh: u8, mm: u8, total: i32) -> boo
     }
 }
 
+/// Out-of-range colon offset refused after a dot fraction: strictly beyond ±14:00 under both
+/// signed total-minute arithmetic (`|total| > 840`) and lexicographic `(hh, mm)` comparison
+/// (`(hh, mm) > (14, 0)`), bounded by the measured refusal envelope (`-25:00..=+26:39`).
+/// Abstains on the unseparated disagreement band (`+13:01..=+14:00` / `-14:00..=-12:01`) and
+/// carry-over spellings (`+12:61..=+12:99`, `-11:61..=-11:99`, `+13:61..=+13:99`, `-13:61..=-13:99`).
+fn is_measured_refuse_fraction_colon_offset(sign: i32, hh: u8, mm: u8, total: i32) -> bool {
+    let beyond_14h = (hh == 14 && mm >= 1) || hh >= 15;
+    match sign {
+        1 => beyond_14h && total <= OFFSET_REFUSE_POS_MAX_MINUTES,
+        -1 => beyond_14h && total >= OFFSET_REFUSE_NEG_MIN_MINUTES,
+        _ => false,
+    }
+}
+
 fn classify_colon_offset_tail(tail: &str) -> Option<TimestampOutcome> {
     let (sign, hh, mm, total) = decode_colon_offset(tail.as_bytes())?;
     if (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total) {
@@ -263,7 +279,7 @@ fn classify_dot_fraction_tail(tail: &str) -> Option<TimestampOutcome> {
     if (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total) {
         return Some(if digits <= 3 { TimestampOutcome::Open } else { TimestampOutcome::Refuse(RefuseReason::Fraction) });
     }
-    is_measured_refuse_colon_offset(sign, hh, mm, total).then_some(TimestampOutcome::Refuse(RefuseReason::Timezone))
+    is_measured_refuse_fraction_colon_offset(sign, hh, mm, total).then_some(TimestampOutcome::Refuse(RefuseReason::Timezone))
 }
 
 fn match_modified_invalid_calendar_or_clock(raw: &str) -> Option<TimestampOutcome> {
@@ -838,6 +854,10 @@ mod tests {
             "2026-12-02T15:04:05.12345678z",
             "2026-12-02T15:04:05.123456789z",
             "2026-12-02T15:04:05.1234567890123456z",
+            "2026-12-02T15:04:05.1+14:01",
+            "2026-12-02T15:04:05.1-14:01",
+            "2026-12-02T15:04:05.1234+14:01",
+            "2026-12-02T15:04:05.1234-14:01",
             "2026-12-02T15:04:05.1+25:00",
             "2026-12-02T15:04:05.1234+25:00",
         ] {
@@ -849,7 +869,16 @@ mod tests {
                 "{time_only_comma}"
             );
         }
-        for unprobed in ["2026-12-02T15:04:05.", "2026-12-02T15:04:05.abcZ"] {
+        for unprobed in [
+            "2026-12-02T15:04:05.",
+            "2026-12-02T15:04:05.abcZ",
+            "2026-12-02T15:04:05.1+13:01",
+            "2026-12-02T15:04:05.1-12:01",
+            "2026-12-02T15:04:05.1234+14:00",
+            "2026-12-02T15:04:05.1234-14:00",
+            "2026-12-02T15:04:05.1+13:61",
+            "2026-12-02T15:04:05.1-13:61",
+        ] {
             assert!(classify_timestamp(CoreTimestampKind::Modified, unprobed) == TimestampOutcome::Unprobed, "{unprobed}");
         }
     }

@@ -8433,6 +8433,11 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         "2026-12-02T15:04:05\u{2212}05:00",
         "2026-12-02T15:04:05+27:00",
         "2026-12-02T15:04:05-26:00",
+        // Unseparated dot-fraction × out-of-range offset disagreement band (+13:01..=+14:00, -14:00..=-12:01)
+        "2026-12-02T15:04:05.1+13:01",
+        "2026-12-02T15:04:05.1-12:01",
+        "2026-12-02T15:04:05.1234+14:00",
+        "2026-12-02T15:04:05.1234-14:00",
         // Unmeasured reduced-precision suffixes (§4)
         "2026+02:00",
         "2026z",

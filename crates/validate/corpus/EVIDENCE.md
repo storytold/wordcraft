@@ -656,9 +656,13 @@ and unit-qualified coordinate measures are preserved.
   **bracketed cliff + persistence sample** — every scalar threshold in that branch is pinned on
   both sides in two fresh sessions and checked for persistence past the cliff; (3) **mechanism
   separation** — any sub-slice where plausible constant-complexity parser laws consistent with
-  all measurements disagree (specifically the 78 carry-over spellings `+12:61..=+12:99` and
-  `-11:61..=-11:99`, where lexicographic `(hh, mm)` comparison and signed total-minute arithmetic
-  disagree) abstains until probed; and (4) **validated-slot invariance + honest disclosure** —
+  all measurements disagree — specifically the 78 carry-over spellings `+12:61..=+12:99` and
+  `-11:61..=-11:99` where lexicographic `(hh, mm)` comparison and signed total-minute arithmetic
+  disagree, and on dot-fraction datetimes the unseparated offset disagreement band
+  `+13:01..=+14:00` (`780 < total <= 840`) / `-14:00..=-12:01` (`-840 <= total < -720`) plus
+  `±14:00` carry-over spellings `+13:61..=+13:99` / `-13:61..=-13:99` where a shared
+  `-12:00..=+13:00` offset check and a separate fractional parser with a `±14:00` limit disagree —
+  abstains until probed; and (4) **validated-slot invariance + honest disclosure** —
   orthogonal already-validated sub-slots vary without Cartesian cross-product fixtures and are
   explicitly enumerated below alongside length-persistence extrapolations. Structural checks run
   before lexical grading: on `dcterms:modified`, nested child elements (`[G83–85]`) and values
@@ -695,7 +699,7 @@ and unit-qualified coordinate measures are preserved.
 | `calendar` | Year `0000` (`[G10–11]`), month `00`/`13` (`[G07–09]`), day `00`/`32` (`[G04–06]`) on datetime; Feb 29 in any non-leap year under the Gregorian leap-year rule on datetime (`1900`, `2023`, `2025`, `2026`, `2100` `[B, G12–14]`) and date-only (`1900`, `2025`, `2026` `[B3, G15–16]`); Feb 30 on datetime (`[T, G02–03]`) and date-only (`[G17]`); Apr 31 on datetime (`[B, G01]`) and date-only (`[G18]`); year-month `0000-MM`, `YYYY-00`, `YYYY-13` (`[B, G50–52]`) | `[T]`, `[B]`, `[B3]`, `[G01–18]`, `[G50–52]` |
 | `time-range` | Hour `24:00:00`, hour `25` (`[G20–21]`), hour `26` (`[G22]`), minute `60` (`[G23]`), second `60` (incl. leap second `23:59:60`, `[G24]`), second `61` (`[G25]`) on canonical UTC datetime; time-only `25:04:05+02:00` (`[B28]`) | `[T]`, `[B]`, `[B28]`, `[G20–25]` |
 | `fraction` | **Dot + `Z`:** `>=9` digits refuse — **measured at 9, 10, 11, 12, 13, 16 digits with no falloff at sampled lengths through 16** (`[T]`, `[B]`, `[G47]`, `[H01–05]`; 14–15 and `>16` up to the 256-byte cap are explicit length-persistence extrapolations). **Dot + no timezone:** `>=10` digits refuse (separate cliff, one digit later than `Z`) — **measured at 10 and 16 digits with no falloff at sampled lengths through 16** (`[H13–14]`; 11–15 and `>16` up to the 256-byte cap are explicit length-persistence extrapolations). **Dot + in-range colon offset (`-12:00..=+13:00`):** `>=4` digits refuse — **measured at 4–11 and 16 digits for both `+02:00` and `-05:00` with no falloff at sampled lengths through 16** (`[F: R4–R5]`, `[A]`, `[Top-up 2026-12-04]`, `[G37–40]`, `[H06–11]`), plus 6 digits at `+02:60`/`+02:99` and 4 digits at `+13:00`/`-12:00` (`[G48–49]`; 12–15, `>16` up to the 256-byte cap, and in-range colon offsets `-12:00..=+13:00` across `>=4` digits are explicitly disclosed below). **Comma + `Z`:** refuses at every measured digit count on both carriers — datetime **measured at 1, 2, 3, 4, 9 digits** (`[T]`, `[G26–29]`) and time-only **measured at 1, 2, 3, 9 digits** (`[G88]`, `[H19–21]`; intermediate counts and `>9` up to the 256-byte cap are explicit length-persistence extrapolations). **Trailing dot:** `.Z` (`[T]`). | `[T]`, `[A]`, `[B]`, `[F: R4–R5]`, `[Top-up 2026-12-04]`, `[G26–29]`, `[G37–40]`, `[G47–49]`, `[G88]`, `[H01–11]`, `[H13–14]`, `[H19–21]` |
-| `timezone` | Lowercase `z`, `UTC`, `GMT`, `ZZ`, `+02`, `+2:00`, `+2500`, `+02:100`, `+99:99`; separated out-of-range colon offsets (`+13:01..=+26:39` i.e. `(hh == 13 && mm >= 1) \|\| hh >= 14` with total `<= +1599` min, and `-25:00..=-12:01` i.e. `(hh == 12 && mm >= 1) \|\| hh >= 13` with total `>= -1500` min; probed at `+13:01`, `+13:30`, `+13:45`, `+13:59`, `+14:00`, `+14:59`, `+15:00`, `+24:00`, `+25:00`, `+25:99`, `+26:00`, `+26:30` `[G45]`, `+26:39` `[G46]`, `-12:01`, `-12:30`, `-12:59`, `-13:00`, `-13:59`, `-14:00`, `-20:00`, `-25:00`; unseparated carry-over spellings `+12:61..=+12:99` and `-11:61..=-11:99` abstain); **dot fraction + lowercase `z`:** refuses at every positive digit count — **measured at 1, 2, 3, 7, 8, 9, 16 digits with no falloff at sampled lengths through 16** (`[A/B]`, `[G41–42]`, `[H15–18]`; intermediate counts and `>16` up to the 256-byte cap are explicit length-persistence extrapolations); **dot fraction + separated out-of-range colon offset:** **measured at 1, 4, 7 digits at `+25:00`** (`[A/B]`, `[G43–44]`; other positive digit counts up to the 256-byte cap and other separated out-of-range colon offsets in `+13:01..=+26:39` / `-25:00..=-12:01` are explicitly disclosed below, while `+12:61..=+12:99` and `-11:61..=-11:99` abstain); reduced precision with timezone (`2026Z`, `2026-12Z`, `2026-12+02:00`, `2026-12-05:00` `[B27]`, `2026-12-02Z`, `2026-12-02z`, `2026-12-02+02:00`, `2026-12-02+0200` `[B25]`); time-only lowercase `z` for any valid time (`[B29, G30–32]`) | `[T]`, `[A]`, `[B]`, `[B25]`, `[B27]`, `[B29]`, `[T+]`, `[N]`, `[F]`, `[M]`, `[G30–32]`, `[G41–46]`, `[H15–18]` |
+| `timezone` | Lowercase `z`, `UTC`, `GMT`, `ZZ`, `+02`, `+2:00`, `+2500`, `+02:100`, `+99:99`; separated out-of-range colon offsets (`+13:01..=+26:39` i.e. `(hh == 13 && mm >= 1) \|\| hh >= 14` with total `<= +1599` min, and `-25:00..=-12:01` i.e. `(hh == 12 && mm >= 1) \|\| hh >= 13` with total `>= -1500` min; probed at `+13:01`, `+13:30`, `+13:45`, `+13:59`, `+14:00`, `+14:59`, `+15:00`, `+24:00`, `+25:00`, `+25:99`, `+26:00`, `+26:30` `[G45]`, `+26:39` `[G46]`, `-12:01`, `-12:30`, `-12:59`, `-13:00`, `-13:59`, `-14:00`, `-20:00`, `-25:00`; unseparated carry-over spellings `+12:61..=+12:99` and `-11:61..=-11:99` abstain); **dot fraction + lowercase `z`:** refuses at every positive digit count — **measured at 1, 2, 3, 7, 8, 9, 16 digits with no falloff at sampled lengths through 16** (`[A/B]`, `[G41–42]`, `[H15–18]`; intermediate counts and `>16` up to the 256-byte cap are explicit length-persistence extrapolations); **dot fraction + separated out-of-range colon offset:** **measured at 1, 4, 7 digits at `+25:00`** (`[A/B]`, `[G43–44]`; other positive digit counts up to the 256-byte cap and other separated out-of-range colon offsets beyond `±14:00` in `+14:01..=+26:39` / `-25:00..=-14:01` — requiring `(hh == 14 && mm >= 1) \|\| hh >= 15` with `-1500 <= total <= +1599` — are explicitly disclosed below, while the unseparated disagreement band `+13:01..=+14:00` / `-14:00..=-12:01` and carry-over spellings `+12:61..=+12:99`, `-11:61..=-11:99`, `+13:61..=+13:99`, `-13:61..=-13:99` abstain); reduced precision with timezone (`2026Z`, `2026-12Z`, `2026-12+02:00`, `2026-12-05:00` `[B27]`, `2026-12-02Z`, `2026-12-02z`, `2026-12-02+02:00`, `2026-12-02+0200` `[B25]`); time-only lowercase `z` for any valid time (`[B29, G30–32]`) | `[T]`, `[A]`, `[B]`, `[B25]`, `[B27]`, `[B29]`, `[T+]`, `[N]`, `[F]`, `[M]`, `[G30–32]`, `[G41–46]`, `[H15–18]` |
 | `nested-child` | Nested child element inside `dcterms:modified` at any text length: 300 digits + `<probe:child/>` (`[G83]`), canonical text + `<probe:child/>` (`[G84]`), `<probe:child/>` only (`[G85]`) | `[G83–85]` |
 | `overlong` | Text value exceeding the 256-byte capture budget inside `dcterms:modified`: 300 digits (`[G82]`), canonical prefix + 260 trailing digits (`[G86]`); applies before lexical grading regardless of ASCII/non-ASCII content | `[G82]`, `[G86]` |
 
@@ -731,7 +735,9 @@ and unit-qualified coordinate measures are preserved.
   enumerated above, such as June 31, month 14, day 33, hour 27, minute 61, second 62, or invalid
   fields combined with unprobed suffixes); `1..=5`-digit bare no-timezone fractions and malformed
   dot fractions (bare `.`, `.abcZ`); unmeasured offset spellings (the 78 unseparated carry-over
-  spellings `+12:61..=+12:99` and `-11:61..=-11:99` both bare and with dot fractions, compact
+  spellings `+12:61..=+12:99` and `-11:61..=-11:99` both bare and with dot fractions; on dot-fraction
+  datetimes, the unseparated offset disagreement band `+13:01..=+14:00` / `-14:00..=-12:01` and
+  `±14:00` carry-over spellings `+13:61..=+13:99` / `-13:61..=-13:99`; compact
   offsets other than `+0200`/`+2500`, sign-only, single-digit hours other than `+2:00`, malformed
   colons, colon offsets beyond `+26:39` (`+1599` min) or `-25:00` (`-1500` min) except `+99:99`); reduced-precision values with unenumerated
   suffixes; bare `HH:MM:SS` or `25:04:05Z` time-only forms; whitespace shapes beyond each
@@ -769,8 +775,11 @@ and unit-qualified coordinate measures are preserved.
     `5–8` on datetime comma+`Z` and `4–8` on time-only comma+`Z`) and beyond the sampled ceiling
     (16 digits for dot fractions, 9 digits for comma fractions) up to the 256-byte cap.
     (6) Dot fraction + separated out-of-range colon offset across all positive digit counts up to
-    the 256-byte cap and all separated out-of-range colon offsets (`+13:01..=+26:39`,
-    `-25:00..=-12:01`; measured at 1, 4, 7 digits with `+25:00`), while abstaining on the 78
-    unseparated carry-over spellings `+12:61..=+12:99` and `-11:61..=-11:99`.
+    the 256-byte cap and all separated out-of-range colon offsets beyond `±14:00`
+    (`+14:01..=+26:39`, `-25:00..=-14:01`, requiring `(hh == 14 && mm >= 1) || hh >= 15` with
+    `-1500 <= total <= +1599`; measured at 1, 4, 7 digits with `+25:00`), while abstaining on the
+    unseparated disagreement band `+13:01..=+14:00` (`780 < total <= 840`) / `-14:00..=-12:01`
+    (`-840 <= total < -720`) and the carry-over spellings `+12:61..=+12:99`, `-11:61..=-11:99`,
+    `+13:61..=+13:99`, and `-13:61..=-13:99`.
     (7) `modified` all-space length (`"   "` measured) and newline-wrapped space-indent count
     (`0, 2, 4, 8` spaces measured).
