@@ -2604,6 +2604,87 @@ fn size_command_uses_drawn_size_and_clears_share_even_at_own_size() {
     assert!((resized[3] - page_h / 2.0).abs() < 0.5, "{resized:?}");
 }
 
+/// #9932: a side a size call leaves keeps its share and its own length, not the length the share
+/// draws it at, so removing the share later gives back the size it had.
+#[test]
+fn size_command_keeps_the_own_length_of_a_side_that_keeps_its_share() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let half_page = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+    for (params, kept) in [
+        (json!({"width": 200, "lockAspect": false}), (false, true)),
+        (json!({"height": 80, "lockAspect": false}), (true, false)),
+        (json!({"lockAspect": false}), (true, true)),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "one"})).unwrap();
+        s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+        s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+        super::select::with_obj(&mut s, |o| {
+            if let Some(f) = o.float_mut() {
+                f.rel_w = half_page;
+                f.rel_h = half_page;
+            }
+        })
+        .unwrap();
+        s.touch();
+        s.run("shape.size", &params).unwrap();
+        let (_, o) = selected(&s).unwrap();
+        let (w, h, f) = o.frame().unwrap();
+        assert_eq!((f.rel_w.is_some(), f.rel_h.is_some()), kept, "{params}");
+        if kept.0 {
+            assert_eq!(w, 100.0, "{params}: the width keeps its own length");
+        }
+        if kept.1 {
+            assert_eq!(h, 50.0, "{params}: the height keeps its own length");
+        }
+    }
+}
+
+/// One header drawing can have two sizes. Resize must start from the copy on the selected page.
+#[test]
+fn size_command_uses_the_hinted_pages_header_frame() {
+    use wordcraft_doc::para::{RelSize, SizeFrom, Wrap};
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First section\nSecond section"));
+    s.doc.last_section.page_w = 500.0;
+    s.doc.last_section.page_h = 650.0;
+    s.run("insert.editHeader", &json!({})).unwrap();
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 50.0})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 72.0, "y": 25.0})).unwrap();
+    with_obj(&mut s, |o| {
+        let f = o.float_mut().unwrap();
+        f.wrap = Wrap::InFrontOfText;
+        f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 25_000 });
+        f.rel_h = Some(RelSize { from: SizeFrom::Margin, pct: 12_500 });
+    })
+    .unwrap();
+    let (pos, shape) = selected(&s).unwrap();
+    let first = s.doc.last_section.clone();
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(first));
+    s.doc.last_section.headers = Default::default();
+    s.doc.last_section.page_w = 600.0;
+    s.doc.last_section.page_h = 800.0;
+    s.touch();
+
+    let layout = s.layout();
+    let first = layout.object(&pos, 0).unwrap();
+    let second = layout.object(&pos, 1).unwrap();
+    assert_eq!((first.page, second.page), (0, 1));
+    assert!(second.rect.w > first.rect.w && second.rect.h > first.rect.h);
+    s.set_page_hint(second.page);
+    let frame = shape.frame().unwrap();
+    assert_eq!(drawn_frame_size(&mut s, &pos, frame), (second.rect.w, second.rect.h));
+    let unplaced = Pos::body(0, 0);
+    assert!(layout.object(&unplaced, 1).is_none());
+    assert_eq!(drawn_frame_size(&mut s, &unplaced, frame), (frame.0, frame.1));
+
+    s.run("shape.size", &json!({"scale": 50})).unwrap();
+    let size = obj_size(&selected(&s).unwrap().1);
+    assert!((size.0 - second.rect.w * 0.5).abs() < 0.01, "{size:?}");
+    assert!((size.1 - second.rect.h * 0.5).abs() < 0.01, "{size:?}");
+}
+
 /// #9830 review: in Web view a share is of the page as wide as the window, so ungrouping a
 /// share-sized group there works its members' shares out from that page: they keep their sizes.
 #[test]
