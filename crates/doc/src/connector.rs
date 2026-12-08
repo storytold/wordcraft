@@ -452,7 +452,7 @@ pub fn reroute_group(group: &mut InlineObject) -> bool {
                 // Rendering scales the rectangle before spinning it. Undo only the group scale
                 // so route can rebuild an unrotated child frame without moving fallback ends.
                 let (x, y) = (fin(c.x) * sx, fin(c.y) * sy);
-                let (cw, ch) = ((fin(*w) * sx).clamp(0.0, 4000.0), (fin(*h) * sy).clamp(0.0, 4000.0));
+                let (cw, ch) = ((fin(*w) * sx).clamp(0.0, crate::para::MAX_SHARE_LEN), (fin(*h) * sy).clamp(0.0, crate::para::MAX_SHARE_LEN));
                 let (cx, cy) = (x + cw / 2.0, y + ch / 2.0);
                 let spin = float.spin();
                 let s0 = spin.apply(cx, cy, x, y);

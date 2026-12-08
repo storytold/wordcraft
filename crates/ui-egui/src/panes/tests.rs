@@ -533,6 +533,87 @@ mod comment_wrapping {
         assert_eq!(doc.plain_text(StoryRef::Part(reply.part)), "A reply. Typed.");
         assert!(!crate::panes::has_comment_drafts(h.state()));
     }
+
+    /// #9390: a script resolving one thread writes only that thread's drafts. A comment edit and a half-typed reply
+    /// in another thread stay drafts.
+    #[test]
+    fn resolving_a_thread_leaves_another_threads_drafts_alone() {
+        use craft::behavior::Selection;
+        use craft::review::ThreadId;
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        const SECOND: &str = "Second comment.";
+        let mut h = pane(&["First comment.".to_owned(), SECOND.to_owned()]);
+        let ids: Vec<u32> = h.state().session.doc.comments.keys().copied().collect();
+        let field = field_lines(&h, "Comment", SECOND).0.center();
+        click_at(&mut h, field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Typed.");
+        let app = h.state_mut();
+        app.canvas.comments.selected = Selection::single(ThreadId(u64::from(ids[1])));
+        app.canvas.comments.reply = "Half a reply".into();
+
+        app.execute("review.resolveComment", json!({"id": ids[0]})).unwrap();
+        let doc = &app.session.doc;
+        assert!(doc.comments[&ids[0]].resolved);
+        assert_eq!(doc.plain_text(StoryRef::Part(doc.comments[&ids[1]].part)), SECOND);
+        assert!(doc.comments.values().all(|c| c.parent != Some(ids[1])), "no reply was posted to the other thread");
+        assert!(app.canvas.comments.editing.is_some());
+        assert_eq!(app.canvas.comments.reply, "Half a reply");
+    }
+
+    /// #9389: a refused `review.resolveComment` (missing comment at caret, bad id, or unknown id)
+    /// must not commit pending comment drafts or push undo steps.
+    #[test]
+    fn refused_resolve_comment_leaves_drafts_and_undo_alone() {
+        use serde_json::json;
+        use wordcraft_doc::StoryRef;
+
+        let mut h = pane(&["First comment.".to_owned()]);
+        let id = *h.state().session.doc.comments.keys().next().expect("a comment");
+        h.state_mut().run("review.reply", json!({"id": id, "text": "A reply."})).unwrap();
+        // Move the caret into the second paragraph (`Beta`), which has no comment, so `resolveComment` without an id fails.
+        h.state_mut().run("select.text", json!({"text": "Beta"})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        // 1. Comment draft stays uncommitted and undo depth unchanged across all three refusal paths.
+        let field = field_lines(&h, "Comment", "First comment.").0.center();
+        click_at(&mut h, field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Draft.");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        let undo_before = h.state().session.undo_depth();
+        assert!(h.state_mut().execute("review.resolveComment", json!({})).is_err());
+        assert!(h.state_mut().execute("review.resolveComment", json!({"id": "bad"})).is_err());
+        assert!(h.state_mut().execute("review.resolveComment", json!({"id": 999_999})).is_err());
+
+        let doc = &h.state().session.doc;
+        assert_eq!(doc.plain_text(StoryRef::Part(doc.comments[&id].part)), "First comment.");
+        assert!(!doc.comments[&id].resolved);
+        assert_eq!(h.state().session.undo_depth(), undo_before);
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        // 2. Reply draft also stays uncommitted and undo depth unchanged on refused resolve.
+        let reply_field = field_lines(&h, "Comment", "A reply.").0.center();
+        click_at(&mut h, reply_field);
+        press_key(&mut h, egui::Key::End);
+        type_text(&mut h, " Reply draft.");
+        assert!(crate::panes::has_comment_drafts(h.state()));
+
+        let undo_before_reply = h.state().session.undo_depth();
+        assert!(h.state_mut().execute("review.resolveComment", json!({})).is_err());
+        assert!(h.state_mut().execute("review.resolveComment", json!({"id": "bad"})).is_err());
+        assert!(h.state_mut().execute("review.resolveComment", json!({"id": 999_999})).is_err());
+
+        let doc = &h.state().session.doc;
+        let reply = doc.comments.values().find(|c| c.parent == Some(id)).expect("the reply");
+        assert_eq!(doc.plain_text(StoryRef::Part(reply.part)), "A reply.");
+        assert!(!doc.comments[&id].resolved);
+        assert_eq!(h.state().session.undo_depth(), undo_before_reply);
+        assert!(crate::panes::has_comment_drafts(h.state()));
+    }
 }
 
 /// Numbered headings are listed with the number they show, and numbered body paragraphs in

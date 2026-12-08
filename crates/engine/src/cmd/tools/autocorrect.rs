@@ -274,6 +274,7 @@ pub(super) struct PronounCap {
     story: wordcraft_doc::StoryRef,
     path: wordcraft_doc::Path,
     start: usize,
+    caret: usize,
     backspaced: bool,
 }
 
@@ -320,8 +321,8 @@ impl AutoCap {
         }
     }
 
-    pub(super) fn record_pronoun(slot: &mut Option<Self>, story: wordcraft_doc::StoryRef, path: wordcraft_doc::Path, start: usize) {
-        let pronoun = PronounCap { depth: u64::MAX, story, path: path.clone(), start, backspaced: false };
+    pub(super) fn record_pronoun(slot: &mut Option<Self>, story: wordcraft_doc::StoryRef, path: wordcraft_doc::Path, start: usize, caret: usize) {
+        let pronoun = PronounCap { depth: u64::MAX, story, path: path.clone(), start, caret, backspaced: false };
         if let Some(c) = slot.as_mut().filter(|c| !c.prev.is_empty() || c.two_caps.is_some()) {
             c.pronoun = Some(pronoun);
         } else {
@@ -348,6 +349,20 @@ impl AutoCap {
             && p.start.checked_add(1) == Some(a.off)
             && p.depth.checked_add(1) == Some(undo_steps))
         .then(|| Pos { off: p.start, ..f.clone() })
+    }
+
+    /// Drop the pending pronoun restore once the caret moves away or a selection is made (#9392).
+    pub(crate) fn drop_stale_pronoun(&mut self, sel: &crate::Selection) {
+        if let Some(p) = &self.pronoun
+            && !p.backspaced
+            && (!sel.is_collapsed() || sel.focus.story != p.story || sel.focus.path != p.path || sel.focus.off != p.caret)
+        {
+            self.pronoun = None;
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.prev.is_empty() && self.two_caps.is_none() && self.pronoun.is_none()
     }
 
     pub(crate) fn add_exceptions(self, ac: &mut AutoCorrectPrefs) {

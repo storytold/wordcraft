@@ -121,8 +121,14 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
     // Every numbered paragraph advances the list counters, so an entry carries the number its
     // heading shows (`1.1`), followed by the level's separator, as Word writes it.
     let mut counters = Counters::default();
+    // The paragraph before ended a section: the lists that start over there do (#7382).
+    let mut section_ended = false;
     for path in s.doc.para_paths(StoryRef::Body) {
+        if std::mem::take(&mut section_ended) {
+            counters.section_break(&s.doc.numbering);
+        }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        section_ended = p.section.is_some();
         let number = p
             .props
             .numbering
