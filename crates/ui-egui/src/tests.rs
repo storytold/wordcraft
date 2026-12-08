@@ -107,7 +107,7 @@ fn a_suggested_name_is_the_first_words_of_the_text() {
     assert_eq!(stem("Plan: phase one").as_deref(), Some("Plan"));
     assert_eq!(stem("Q3 / Q4 \"draft\" <final> *v2* | a\\b").as_deref(), Some("Q3 Q4 draft final v2 a b"));
     assert_eq!(stem("  Leading   and   inner   spaces  ").as_deref(), Some("Leading and inner spaces"));
-    assert_eq!(stem("日本語の文書。続きの文").as_deref(), Some("日本語の文書"));
+    assert_eq!(stem("日本語の文書\u{3002}続きの文").as_deref(), Some("日本語の文書"));
     let long = "Annual report of the regional committee on transport and infrastructure planning";
     let got = stem(long).unwrap();
     assert!(got.chars().count() <= 50 && long.starts_with(&got) && long[got.len()..].starts_with(' '), "{got:?}");

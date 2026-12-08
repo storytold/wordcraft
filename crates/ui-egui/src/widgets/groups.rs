@@ -34,7 +34,7 @@ pub fn group_titled(ui: &mut Ui, id_title: &str, title: &str, launcher: Option<&
                 egui::PopupCloseBehavior::CloseOnClickOutside,
                 |ui, app| {
                     ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag("ribbon_group_popup")), |ui| {
-                        if id_title == "Drawing Tools" {
+                        if matches!(id_title, "Drawing Tools" | "Document Formatting") {
                             egui::ScrollArea::horizontal().max_width(ui.available_width()).show(ui, |ui| {
                                 ui.horizontal_top(|ui| controls(ui, app));
                             });

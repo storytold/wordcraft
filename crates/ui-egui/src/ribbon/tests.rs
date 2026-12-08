@@ -1077,12 +1077,43 @@ fn single_line_drawing_tools_scrolls_to_last_custom_pen() {
     h.run_steps(2);
     h.get_by_label(&label).click_accesskit();
     h.run_steps(2);
-    h.get_by_label(&format!("Pen: {} pt, #000018", wordcraft_engine::cmd::draw::MAX_PENS)).click();
-    h.run_steps(2);
+    assert!(!egui::Popup::is_any_open(&h.ctx), "selecting a pen closes Drawing Tools");
 
     let settings = h.state().session.view.draw.settings(InkTool::Pen);
     assert_eq!(settings.width, wordcraft_engine::cmd::draw::MAX_PENS as f32);
     assert_eq!(settings.color.hex(), "000018");
+}
+
+/// The Document Formatting popup remains horizontally scrollable at narrow window widths.
+#[test]
+fn single_line_document_formatting_scrolls_at_narrow_width() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    app.run("ui.singleLineRibbon", json!({"value": true})).unwrap();
+    app.run("ui.tab", json!({"tab": "Design"})).unwrap();
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(300.0, 600.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    h.get_by_label("Document Formatting").click();
+    h.run_steps(2);
+    h.event(egui::Event::PointerMoved(pos2(150.0, 120.0)));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(-500.0, 0.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run_steps(2);
+    h.get_by_label("Paragraph Spacing").scroll_to_me();
+    h.run_steps(2);
+    let spacing = h.get_by_label("Paragraph Spacing").rect();
+    assert!(spacing.left() >= 0.0 && spacing.right() <= 300.0, "the control scrolls into view: {spacing:?}");
 }
 
 /// One row reuses normal commands and keeps galleries in popups at wide and narrow sizes.

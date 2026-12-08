@@ -504,6 +504,5 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
 
 /// Custom groups (Customize Ribbon, #379): up to three commands as large buttons, more as small
 /// labelled buttons in columns of three. Each shows the command's own icon and label.
-
 #[cfg(test)]
 mod tests;
