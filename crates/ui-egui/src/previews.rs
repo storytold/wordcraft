@@ -297,9 +297,10 @@ pub(crate) fn math_picture<'a>(label: impl Into<Label>, key: u64, thumbnails: &'
 /// [`math_image`], redrawn smaller while the ink reaches within a margin of the picture's edge, so a glyph
 /// wider than the tile in this platform's font is shrunk to fit and narrow ones keep `pt`. Measured, not assumed.
 fn math_image_fitted(nodes: &wordcraft_doc::math::Arg, display: bool, pt: f32, w: f32, h: f32, ppp: f32) -> Option<ColorImage> {
+    const MIN_FIT_PT: f32 = 3.0;
     let mut pt = pt;
     let mut img = math_image(nodes, display, pt, w, h, ppp)?;
-    for _ in 0..4 {
+    for _ in 0..24 {
         let [iw, ih] = img.size;
         let mx = (iw / 16).max(2);
         let my = (ih / 16).max(2);
@@ -320,7 +321,7 @@ fn math_image_fitted(nodes: &wordcraft_doc::math::Arg, display: bool, pt: f32, w
         }
         let fit_x = x_lo >= mx && x_hi + mx < iw;
         let fit_y = y_lo >= my && y_hi + my < ih;
-        if fit_x && fit_y {
+        if (fit_x && fit_y) || pt <= MIN_FIT_PT {
             break;
         }
         // Clipped ink under-measures, so always step down by at least a tenth.
@@ -333,7 +334,11 @@ fn math_image_fitted(nodes: &wordcraft_doc::math::Arg, display: bool, pt: f32, w
             let room_y = ih.saturating_sub(2 * my) as f32 / (y_hi - y_lo + 1) as f32;
             scale = scale.min(room_y);
         }
-        pt *= scale;
+        let next = (pt * scale).max(MIN_FIT_PT);
+        if (next - pt).abs() < 0.01 {
+            break;
+        }
+        pt = next;
         img = math_image(nodes, display, pt, w, h, ppp)?;
     }
     Some(img)
