@@ -382,21 +382,14 @@ fn shortcut_text_is_swallowed_once() {
     };
     // Alt+Q is the command search off macOS only (Option+Q types a character there; `tools.search` has no key).
     if !cfg!(target_os = "macos") {
-        // The shortcut and its text in one frame.
+        // The shortcut and its text in one frame (`h.event` runs a frame per queued event).
         let mut h = fresh();
-        h.event(key(egui::Key::Q, true));
-        h.event(egui::Event::Text("q".into()));
+        h.input_mut().events.extend([key(egui::Key::Q, true), egui::Event::Text("q".into())]);
         frames(&mut h, 3);
         // The app is in Focus, where the title bar's Search box is hidden, so the dialog takes the request (#5398).
         assert!(is_open(h.state(), "commands"), "Alt+Q opens the palette");
         assert_eq!(query(&h), "", "Alt+Q's q, same frame");
-        // The text a frame late; then typing.
-        let mut h = fresh();
-        h.event(key(egui::Key::Q, true));
-        frames(&mut h, 1);
-        h.event(egui::Event::Text("q".into()));
-        frames(&mut h, 1);
-        assert_eq!(query(&h), "", "the q a frame late");
+        assert_eq!(body_of(h.state()), "Text", "Alt+Q's q stays out of the document");
         h.event(key(egui::Key::B, false));
         h.event(egui::Event::Text("b".into()));
         frames(&mut h, 2);

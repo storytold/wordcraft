@@ -2,6 +2,7 @@
 use craft::behavior::editor::{EditorInput, SurroundingUnit};
 use craft::behavior::intent::{EditCommand, Granularity, MoveMods, NavMove};
 use craft::ui::canvas::ToolPass;
+use craft::ui::contract::EditorStep;
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
 
 use super::ime::{
@@ -32,9 +33,10 @@ struct Batch {
     committing: bool,
 }
 
-/// The page's editor input of one pass: text, editing keys, clipboard and IME, in the order they
-/// arrived. While keytips are showing every key belongs to them, so nothing here runs.
-pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ctx: &egui::Context) {
+/// The page's editor input of one pass: text, editing keys, clipboard, IME and key-fired app
+/// commands, in the order their events arrived. While keytips are showing every key belongs to them,
+/// so nothing here runs.
+pub fn page_input(app: &mut WordApp, pass: &ToolPass, ctx: &egui::Context) {
     if app.keytips_active {
         return;
     }
@@ -44,8 +46,9 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         pass.ime_application_change(ctx);
     }
     let window = app.windows.shown();
+    let doc = app.session.document_id();
     if app.session.view.read_mode {
-        read_mode_input(app, ctx, inputs, window);
+        read_mode_input(app, ctx, &pass.editor_input, window, doc);
         return;
     }
     // The erased text's formatting is carried only for a replacement in this list. The undo join
@@ -59,54 +62,74 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
     if !app.session.ime_text_join_pending() {
         app.canvas.ime_join_text = None;
     }
+    let steps = pass.editor_steps(ctx);
     let mut batch = Batch {
         drop_equation_replacement: ReplacementDrop::None,
         interrupted_preedit: std::mem::take(&mut app.canvas.ime_interrupted_preedit),
         interrupted_replacement: ReplacementDrop::None,
         committing: false,
     };
-    for e in inputs {
-        // A key closed the window (Mod+W) or brought another forward: the pass's other inputs
-        // were typed in this one and are dropped.
-        if app.windows.shown() != window {
+    for step in steps {
+        // A key closed the window (Mod+W), closed or switched the document, or opened a modal
+        // dialog or Backstage: the pass's remaining inputs were typed before that change and are
+        // dropped.
+        if app.windows.shown() != window
+            || app.session.document_id() != doc
+            || !app.has_document()
+            || app.modal_open()
+            || app.ui.backstage
+            || app.session.view.read_mode
+            || app.session.md_source.is_some()
+            || app.keytips_active
+        {
             break;
         }
-        if stale_composition(app, e, &mut batch) {
-            continue;
+        match step {
+            EditorStep::Command(_, fired) => {
+                app.canvas.ime_join_text = None;
+                app.session.clear_ime_text_join();
+                app.run_fired_command(ctx, &fired, None);
+            }
+            EditorStep::Input(ref e) => {
+                if stale_composition(app, e, &mut batch) {
+                    continue;
+                }
+                if ignored_paste(app, ctx, e) {
+                    continue;
+                }
+                if is_key_input(e) || matches!(e, EditorInput::Text(_)) {
+                    app.canvas.ignore_next_paste = false;
+                    app.canvas.paste_wait_since = None;
+                }
+                if is_key_input(e) {
+                    app.canvas.ime_join_text = None;
+                    // A key between a deletion and its text means that text is fresh input, not the
+                    // replacement the deletion promised (even when the key runs no command).
+                    app.session.clear_ime_text_join();
+                }
+                // Escape stops a running Ink Replay before anything else takes it.
+                if matches!(e, EditorInput::Cancel) && crate::ink::stop_replay(app) {
+                    continue;
+                }
+                // Enter and Escape leave crop mode keeping the crop (`crop` docs). The canvas takes the page's
+                // keys as editor input before the crop overlay's own pass reads its Submit and Cancel, so they
+                // end it here, and neither types a paragraph over the selected picture.
+                if matches!(e, EditorInput::Newline { .. } | EditorInput::Cancel) && crate::crop::active(app).is_some() {
+                    crate::crop::leave(app);
+                    continue;
+                }
+                if drop_refused_replacement(app, e, &mut batch) || equation_input(app, ctx, pass, e, &mut batch) {
+                    continue;
+                }
+                handle_input(app, ctx, pass, e, &mut batch);
+            }
+            _ => {}
         }
-        if ignored_paste(app, ctx, e) {
-            continue;
-        }
-        if is_key_input(e) || matches!(e, EditorInput::Text(_)) {
-            app.canvas.ignore_next_paste = false;
-            app.canvas.paste_wait_since = None;
-        }
-        if is_key_input(e) {
-            app.canvas.ime_join_text = None;
-            // A key between a deletion and its text means that text is fresh input, not the
-            // replacement the deletion promised (even when the key runs no command).
-            app.session.clear_ime_text_join();
-        }
-        // Escape stops a running Ink Replay before anything else takes it.
-        if matches!(e, EditorInput::Cancel) && crate::ink::stop_replay(app) {
-            continue;
-        }
-        // Enter and Escape leave crop mode keeping the crop (`crop` docs). The canvas takes the page's
-        // keys as editor input before the crop overlay's own pass reads its Submit and Cancel, so they
-        // end it here, and neither types a paragraph over the selected picture.
-        if matches!(e, EditorInput::Newline { .. } | EditorInput::Cancel) && crate::crop::active(app).is_some() {
-            crate::crop::leave(app);
-            continue;
-        }
-        if drop_refused_replacement(app, e, &mut batch) || equation_input(app, ctx, pass, e, &mut batch) {
-            continue;
-        }
-        handle_input(app, ctx, pass, e, &mut batch);
     }
     // A request refused during this pass leaves the platform's surrounding snapshot stale: the page asks the
     // framework for the interrupt itself, in the pass of the commit's receipt, so the commit keeps its input-method
     // cause (the old canvas set the interrupt directly).
-    if std::mem::take(&mut app.canvas.ime_interrupt_now) {
+    if app.windows.shown() == window && app.session.document_id() == doc && std::mem::take(&mut app.canvas.ime_interrupt_now) {
         pass.ime_interrupt(ctx);
     }
 }
@@ -186,9 +209,9 @@ fn is_key_input(e: &EditorInput) -> bool {
 /// Read Mode is for navigation and selection, not typing into the document. The ribbon's Edit
 /// Document button or Escape returns to Print Layout before editing; page turns are the reading
 /// view's own keys.
-fn read_mode_input(app: &mut WordApp, ctx: &egui::Context, inputs: &[EditorInput], window: u64) {
+fn read_mode_input(app: &mut WordApp, ctx: &egui::Context, inputs: &[EditorInput], window: u64, doc: u64) {
     for e in inputs {
-        if app.windows.shown() != window {
+        if app.windows.shown() != window || app.session.document_id() != doc || !app.has_document() {
             break;
         }
         match e {
