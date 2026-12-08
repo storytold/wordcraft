@@ -540,6 +540,8 @@ pub struct WordApp {
     pub(crate) closing: Option<app::Closing>,
     /// The file dialog the host is showing, and what its answer is for ([`file_dialogs`]).
     file_dialog: Option<file_dialogs::PendingDialog>,
+    /// Desktop hosts that parent native panels by window submit one pick at a time.
+    file_panel_queue: Option<file_dialogs::FilePanelQueue>,
     /// Whether the in-app file chooser is forced in place of the system one.
     pub(crate) fallback_chooser: bool,
     /// File › Info: the property field being typed in and the document revision after its last

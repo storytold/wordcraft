@@ -595,6 +595,12 @@ fn update_fields(s: &mut Session) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Whether the output at `path` is written as a copy (`file.save`'s `copy`): one that can't carry
+/// the document's password stays plain, as the usage text says, where a save is refused (#7593).
+fn plain_copy(path: &str) -> bool {
+    !wordcraft_engine::io::can_encrypt(path)
+}
+
 /// `convert <in> <out>`: `rest` is the command line after `convert`, `open` opens the input.
 fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Session, Failure>) -> Result<(), Failure> {
     validate_options("convert", rest, CONVERT_OPTIONS)?;
@@ -630,6 +636,12 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
         }
         if to_pdf {
             params["metricFontNotices"] = json!(true);
+        }
+        // `convert` writes a separate file and never re-saves the input, so an output that can't
+        // carry the password (pdf, html, txt) is a copy and stays plain, as the help says; one
+        // that can is still written with it.
+        if s.password.is_some() && !wordcraft_engine::io::can_encrypt(&o) {
+            params["copy"] = json!(true);
         }
         s.run("file.save", &params)
     };
@@ -841,7 +853,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                     }
                     s.run("file.exportPng", &v)
                 } else {
-                    s.run("file.save", &json!({"path": out}))
+                    s.run("file.save", &json!({"path": out, "copy": plain_copy(&out)}))
                 };
                 r.map_err(engine_error)?;
                 // A reader that hung up only loses the confirmation; the remaining saves still run.
@@ -917,7 +929,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             }
             eprintln!("{} calls, {}", out.calls, if out.completed { "completed" } else { "ended without completing (cancelled?)" });
             if let Some(o) = arg_value(&rest, "--save") {
-                s.run("file.save", &json!({"path": o})).map_err(engine_error)?;
+                s.run("file.save", &json!({"path": o, "copy": plain_copy(&o)})).map_err(engine_error)?;
                 write_stdout(|w| writeln!(w, "wrote {o}"))?;
             }
             Ok(())
