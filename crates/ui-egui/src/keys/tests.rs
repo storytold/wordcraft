@@ -1521,3 +1521,27 @@ fn typing_with_smart_art_selected_types_into_an_item() {
     let g = wordcraft_engine::cmd::smart_art::selected_smart_art(&h.state().session).expect("still there");
     assert_eq!(g.items[0].text, "Ada", "one undo step for the typing");
 }
+
+/// #9875: Shift+Enter breaks the line inside the paragraph; Enter alone starts a new one. In a
+/// table cell too.
+#[test]
+fn shift_enter_breaks_the_line_and_enter_starts_a_paragraph() {
+    for in_table in [false, true] {
+        let mut h = app_harness(new_app());
+        if in_table {
+            run(&mut h, "insert.table", json!({"rows": 1, "cols": 1}));
+        }
+        let story = h.state().session.sel.focus.story;
+        let paragraphs = |h: &H| h.state().session.doc.para_paths(story).len();
+        let start = paragraphs(&h);
+        batch_frame(&mut h, vec![egui::Event::Text("one".into())]);
+        batch_frame(&mut h, vec![key_event(Key::Enter, true, Modifiers::SHIFT), key_event(Key::Enter, false, Modifiers::SHIFT)]);
+        batch_frame(&mut h, vec![egui::Event::Text("two".into())]);
+        assert_eq!(paragraphs(&h), start, "table {in_table}: Shift+Enter stays in the paragraph");
+        let at = h.state().session.sel.focus.clone();
+        let text = h.state().session.doc.para(at.story, &at.path).unwrap().plain_text();
+        assert!(text.starts_with("one") && text.ends_with("two") && text.len() > "onetwo".len(), "a break between the two: {text:?}");
+        batch_frame(&mut h, vec![key_event(Key::Enter, true, Modifiers::NONE), key_event(Key::Enter, false, Modifiers::NONE)]);
+        assert_eq!(paragraphs(&h), start + 1, "table {in_table}: Enter starts a paragraph");
+    }
+}

@@ -1997,6 +1997,47 @@ fn the_custom_properties_dialog_leaves_imported_non_text_properties_alone() {
     assert_eq!(kinds, [("Status", "lpwstr"), ("Count", "i4")], "Cancel leaves the imported property as it was");
 }
 
+/// #6745: drawing Compare never checks the default folder; Browse does, and starts there. The
+/// picked file lands in the row.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compare_checks_the_default_folder_only_when_browsing() {
+    use crate::file_dialogs::DEFAULT_FOLDER_CHECKS;
+
+    let folder = std::path::absolute(std::env::temp_dir().join(format!("wordcraft-compare-default-folder-{}", std::process::id()))).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::held());
+    let host =
+        craft::host::Host::builder(craft::host::AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(files.clone()).build();
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default()).with_host(std::sync::Arc::new(host));
+    a.session.prefs.default_file_location = Some(folder.to_string_lossy().into_owned());
+    let mut h = app_harness(a);
+    let frames = |h: &mut egui_kittest::Harness<'_, WordApp>, count: usize| (0..count).for_each(|_| crate::test_harness::frame(h));
+    let checks = || DEFAULT_FOLDER_CHECKS.with(std::cell::Cell::get);
+    frames(&mut h, 4);
+
+    // Draw the dialog for several frames without browsing
+    let before = checks();
+    super::open(h.state_mut(), "compare", &json!({})).expect("compare opens");
+    frames(&mut h, 6);
+    assert_eq!(checks(), before, "drawing the dialog does not check the folder");
+    assert!(files.requests().is_empty());
+
+    // Browse next to Revised document checks the folder once and starts there
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Browse…").last().expect("the revised row has Browse").click();
+    frames(&mut h, 3);
+    assert_eq!(checks(), before + 1, "Browse checks the folder once");
+    let requests = files.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].default_directory.as_deref(), Some(folder.as_path()), "Browse starts in the default folder");
+
+    // The picked file lands in the row
+    files.answer(craft::host::Picked::Paths(vec![folder.join("revised.docx")]));
+    frames(&mut h, 3);
+    assert_eq!(fields_of(h.state(), "compare")["revised"], json!(folder.join("revised.docx").to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 // ---------------------------------------------------------------- modality and names
 
 /// #3859: a dialog is modal, as in Word. While Font is open, typing (from the frame it opens),
@@ -3072,4 +3113,184 @@ fn manage_styles_opens_on_caret_style() {
 
     open_named(&mut h, "manageStyles", json!({"style": "Heading1"}));
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
+}
+
+// ---------------------------------------------------------------- Normal template (#4237)
+
+type Store = std::sync::Arc<wordcraft_engine::normal_template::MemoryStore>;
+
+/// An app on a one-paragraph document with the Normal template in memory.
+fn app_with_template() -> (WordApp, Store) {
+    let store = wordcraft_engine::normal_template::MemoryStore::new();
+    let mut app = app_with("Lanterns");
+    app.session.normal_store = Some(store.clone());
+    (app, store)
+}
+
+/// The first blank document of a new session on `store`, as after a restart.
+fn restarted(store: &Store) -> wordcraft_doc::Document {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.normal_store = Some(store.clone());
+    s.normal_document()
+}
+
+/// The Normal style's font and size in `doc`.
+fn normal_font(doc: &wordcraft_doc::Document) -> (String, f32) {
+    let r = doc.styles.resolve_char(Some("Normal"), &Default::default());
+    (r.font, r.size)
+}
+
+/// Opens Font with Georgia 15 typed in and presses its Set As Default, so the question is open over it.
+fn ask_from_font(h: &mut egui_kittest::Harness<'_, WordApp>) {
+    let id = open_named(h, "font", json!({}));
+    if let Some(host) = h.state_mut().dialog_host.get_mut_by_id::<FontHost>(id) {
+        host.form_mut().font = "Georgia".into();
+        host.form_mut().size = Some(15.0);
+    }
+    h.run_steps(2);
+    press(h, "Set As Default");
+    assert!(is_open(h.state(), "setDefault"), "it asks");
+}
+
+/// Font's Set As Default asks first; answering "all documents" saves every field for new documents and the open one,
+/// closes Font without applying direct formatting. Setting `all` as an agent does keeps the question's command.
+#[test]
+fn font_set_as_default_asks_then_saves_for_new_documents() {
+    let (app, store) = app_with_template();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    ask_from_font(&mut h);
+    assert!(store.get().is_none(), "nothing is saved before the answer");
+    set_field(&mut h, "setDefault", "all", json!(true));
+    press(&mut h, "OK");
+    h.run_steps(3);
+    assert!(h.state().dialog_host.is_empty(), "Font closes with the question: {:?}", open_keys(h.state()));
+    assert_eq!(normal_font(&h.state().session.doc), ("Georgia".into(), 15.0), "the open document changes too");
+    assert_eq!(normal_font(&restarted(&store)), ("Georgia".into(), 15.0));
+    assert_eq!(char_props_at_start(h.state()).font, None, "no direct formatting came with it");
+}
+
+/// "This document only" changes the open document and leaves the template alone.
+#[test]
+fn font_set_as_default_for_this_document_leaves_the_template() {
+    let (app, store) = app_with_template();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    ask_from_font(&mut h);
+    press(&mut h, "OK");
+    assert_eq!(normal_font(&h.state().session.doc), ("Georgia".into(), 15.0));
+    assert!(store.get().is_none(), "not saved for new documents");
+    assert!(!is_open(h.state(), "font"), "Font closes with the question: {:?}", open_keys(h.state()));
+}
+
+/// Cancel on the question goes back to Font with its edits; nothing is saved.
+#[test]
+fn cancelling_set_as_default_returns_to_the_dialog() {
+    let (app, store) = app_with_template();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    ask_from_font(&mut h);
+    press(&mut h, "Cancel");
+    assert!(is_open(h.state(), "font") && !is_open(h.state(), "setDefault"), "back in Font: {:?}", open_keys(h.state()));
+    assert_eq!(fields_of(h.state(), "font")["size"], json!(15.0), "with its edits");
+    assert!(store.get().is_none());
+}
+
+/// The question's × is Cancel.
+#[test]
+fn closing_set_as_default_returns_to_the_dialog() {
+    let (app, store) = app_with_template();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    ask_from_font(&mut h);
+    let id = id_of(h.state(), "setDefault");
+    cancel(&mut h, id);
+    assert!(is_open(h.state(), "font") && !is_open(h.state(), "setDefault"));
+    assert_eq!(fields_of(h.state(), "font")["font"], json!("Georgia"), "with its edits");
+    assert!(store.get().is_none());
+}
+
+/// The Design ribbon's Set as Default opens the question; nothing is saved until its OK.
+#[test]
+fn design_ribbon_set_as_default_asks_first() {
+    let (app, store) = app_with_template();
+    let mut h = app_harness(app);
+    h.state_mut().run("ui.tab", json!({"tab": "Design"})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Set as Default").click();
+    // Frames as the app's driver runs them: the clicked command reaches the app through the input hook.
+    crate::test_harness::frames(&mut h, 3);
+    assert!(is_open(h.state(), "designSetDefault"), "the question opens");
+    assert!(store.get().is_none(), "and nothing is saved yet");
+    press(&mut h, "OK");
+    assert!(store.get().is_some(), "OK saves");
+}
+
+/// Design › Set as Default asks before saving; Cancel saves nothing and OK saves the theme.
+#[test]
+fn design_set_as_default_asks_first() {
+    let (app, store) = app_with_template();
+    let mut h = app_harness(app);
+    h.state_mut().run("design.theme", json!({"name": "Studio"})).unwrap();
+    open_named(&mut h, "designSetDefault", json!({}));
+    press(&mut h, "Cancel");
+    assert!(store.get().is_none(), "Cancel saves nothing");
+    open_named(&mut h, "designSetDefault", json!({}));
+    press(&mut h, "OK");
+    assert_eq!(restarted(&store).settings.theme_name, "Studio");
+}
+
+/// Modify Style's "New documents based on this template" saves the style; Options › Advanced › Reset asks first.
+#[test]
+fn modify_style_for_new_documents_and_reset() {
+    let (app, store) = app_with_template();
+    let mut h = app_harness(app);
+    open_named(&mut h, "modifyStyle", json!({"style": "Normal"}));
+    set_field(&mut h, "modifyStyle", "italic", json!(true));
+    set_field(&mut h, "modifyStyle", "newDocuments", json!(true));
+    press(&mut h, "OK");
+    assert_eq!(restarted(&store).styles.get("Normal").and_then(|s| s.chr.italic), Some(true));
+
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "options"})).unwrap();
+    h.state_mut().ui.options_pane = "advanced".into();
+    h.run_steps(3);
+    press(&mut h, "Reset…");
+    assert!(is_open(h.state(), "resetDefaults"), "Reset asks first");
+    press(&mut h, "Cancel");
+    assert!(store.get().is_some(), "Cancel keeps it");
+    press(&mut h, "Reset…");
+    press(&mut h, "Reset");
+    assert!(store.get().is_none(), "Reset deletes it");
+}
+
+/// A template that can't be saved changes nothing (style, undo, template) and keeps Modify Style open with the edits.
+#[test]
+fn modify_style_for_new_documents_with_a_read_only_template() {
+    use wordcraft_engine::normal_template::NormalStore;
+    struct ReadOnly;
+    impl NormalStore for ReadOnly {
+        fn load(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+        fn save(&self, _: &[u8]) -> Result<(), String> {
+            Err("read-only".into())
+        }
+        fn reset(&self) -> Result<(), String> {
+            Err("read-only".into())
+        }
+    }
+    let (mut app, _) = app_with_template();
+    app.session.normal_store = Some(std::sync::Arc::new(ReadOnly));
+    let mut h = app_harness(app);
+    let styles = h.state().session.doc.styles.clone();
+    let undo = h.state().session.undo_labels();
+    open_named(&mut h, "modifyStyle", json!({"style": "Normal"}));
+    set_field(&mut h, "modifyStyle", "italic", json!(true));
+    set_field(&mut h, "modifyStyle", "newDocuments", json!(true));
+    press(&mut h, "OK");
+    assert_eq!(h.state().session.doc.styles, styles, "the style is unchanged");
+    assert_eq!(h.state().session.undo_labels(), undo, "no undo step");
+    assert!(is_open(h.state(), "modifyStyle"), "the dialog stays open");
+    let fields = fields_of(h.state(), "modifyStyle");
+    assert_eq!((&fields["italic"], &fields["newDocuments"]), (&json!(true), &json!(true)), "with the user's edits");
 }

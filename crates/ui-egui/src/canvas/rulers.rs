@@ -35,7 +35,12 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
     let (Some(page), Some(placed)) = (layout.pages.get(pi), out.pages.iter().find(|p| p.page == pi)) else { return };
     let sect = app.session.doc.sections().get(page.section).map(|(_, s)| (*s).clone()).unwrap_or_default();
     let focus = app.session.sel.focus.clone();
-    let rp = app.session.doc.para_at(&focus).map(|para| app.session.doc.styles.resolve_para(&para.props));
+    // As the page draws it: a list level's indents are in the layout's formatting, not in the styles' (#8135).
+    let rp = layout
+        .para_props_at(&focus, pi)
+        .cloned()
+        .or_else(|| app.session.doc.para_at(&focus).map(|para| app.session.doc.styles.resolve_para(&para.props)));
+    let padding = rp.as_ref().map_or((0.0, 0.0), |rp| side_padding(&app.session.doc, rp));
     let rtl = rp.as_ref().is_some_and(|rp| rp.bidi);
     // The caret paragraph's column: in a table the cell's text, else the body.
     let (col_x, w) = text_area(app, layout, pi).unwrap_or((page.body.x, page.body.w));
@@ -107,7 +112,7 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         let _ = app.run("para.tabs", json!({}));
     }
     drive(app, &output.ruler.edit.events, |app, id, v, last| {
-        if let Some(p) = indent_params(&values, v, col_x, w) {
+        if let Some(p) = indent_params(&values, v, col_x, w, padding) {
             live(app, id, |a| {
                 let _ = a.run("para.indents", p);
             });
@@ -236,21 +241,31 @@ fn settle(app: &mut WordApp, undo: bool) {
     }
 }
 
+/// The room an ODF paragraph's padding takes at its (start, end): the layout counts it into the indents it draws
+/// with, so the markers show it, and an indent set from a marker is that much less. Nothing in other documents.
+fn side_padding(doc: &wordcraft_doc::Document, rp: &wordcraft_doc::resolve::ResolvedPara) -> (f32, f32) {
+    if doc.settings.odf.is_none() {
+        return (0.0, 0.0);
+    }
+    let [_, left, _, right] = rp.padding;
+    if rp.bidi { (right, left) } else { (left, right) }
+}
+
 /// `para.indents` params for the indents `v` moved from `shown`, snapped to 1/16 inch; the left indent stays within
-/// the column and leaves room for text.
-fn indent_params(shown: &RulerValues, v: &RulerValues, col_x: f32, w: f32) -> Option<Value> {
+/// the column and leaves room for text. `padding` is what the shown start and end indents hold besides the indent.
+fn indent_params(shown: &RulerValues, v: &RulerValues, col_x: f32, w: f32, padding: (f32, f32)) -> Option<Value> {
     let moved = |a: f32, b: f32| (a - b).abs() > 1e-3;
     let snap = |x: f32| (x / INDENT_SNAP).round() * INDENT_SNAP;
     let mut p = Map::new();
     if moved(shown.left_indent, v.left_indent) {
         let most = (w - MIN_INDENT_ROOM).max(-col_x);
-        p.insert("left".into(), Value::from(snap(v.left_indent.min(most).max(-col_x))));
+        p.insert("left".into(), Value::from(snap(v.left_indent.min(most).max(-col_x)) - padding.0));
     }
     if moved(shown.first_line_indent, v.first_line_indent) {
         p.insert("firstLine".into(), Value::from(snap(v.first_line_indent)));
     }
     if moved(shown.right_indent, v.right_indent) {
-        p.insert("right".into(), Value::from(snap(v.right_indent)));
+        p.insert("right".into(), Value::from(snap(v.right_indent) - padding.1));
     }
     (!p.is_empty()).then_some(Value::Object(p))
 }

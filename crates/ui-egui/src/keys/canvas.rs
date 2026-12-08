@@ -582,9 +582,10 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             };
             let _ = app.run(id, json!({}));
         }
-        EditorInput::Newline { .. } => {
+        // Shift+Enter breaks the line and stays in the paragraph (#9875).
+        EditorInput::Newline { shift, .. } => {
             if !crate::objects::key(app, Key::Enter, Modifiers::NONE) {
-                let _ = app.run("text.newParagraph", json!({}));
+                let _ = app.run(if *shift { "text.lineBreak" } else { "text.newParagraph" }, json!({}));
             }
         }
         EditorInput::Tab => {

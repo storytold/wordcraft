@@ -131,7 +131,8 @@ impl Exporter<'_> {
             }
         }
         let upem = face.upem.max(1.0) as f32;
-        let needs_reorder = is_rtl && !left_to_right(glyphs);
+        // Spaces and punctuation alone between right-to-left words come in reading order too.
+        let needs_reorder = (is_rtl || !txt.chars().any(char::is_alphanumeric)) && !left_to_right(glyphs);
         let has_thai_or_lao_clusters = is_thai_or_lao && ranges.windows(2).any(|w| w[0] == w[1]);
         let can_write_actual = para_tag.is_some() && self.opts.tagged;
         let (order, ranges, txt, actual_spans) = if !needs_reorder && !has_thai_or_lao_clusters {
