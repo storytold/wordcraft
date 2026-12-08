@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use wordcraft_doc::table::MAX_TABLE_DEPTH;
-use wordcraft_doc::{Block, Blocks, Cell, Document, Row};
+use wordcraft_doc::{Block, Blocks, Cell, Document, Row, StoryRef};
 
 use crate::seam::{Refusal, RefusalCode};
 
@@ -42,13 +42,21 @@ impl std::fmt::Display for BlockId {
     }
 }
 
-/// The id of every node of the body, and the path each one is at now.
+/// The story a node lives in and its path there (`[block]`, `[block, row, cell, block]`, …).
+///
+/// The body is the default story. A footnote, endnote, text box or comment is a part with its own
+/// block list; addressing it the same way the body is addressed lets an ordinary text edit reach
+/// the paragraph inside it. The story is part of the key, so a body node and a part node with the
+/// same path never collide.
+pub type NodePath = (StoryRef, Vec<u32>);
+
+/// The id of every node of the document's stories, and the path each one is at now.
 #[derive(Clone, Debug)]
 pub struct IdMap {
-    /// Path inside the body (`[block]`, `[block, row, cell, block]`, …) → id.
-    by_path: HashMap<Vec<u32>, BlockId>,
-    /// Id → the path that node is at now.
-    by_id: HashMap<BlockId, Vec<u32>>,
+    /// Story and path inside it → id.
+    by_path: HashMap<NodePath, BlockId>,
+    /// Id → the story and path that node is at now.
+    by_id: HashMap<BlockId, NodePath>,
     replica: u8,
     next: u32,
 }
@@ -64,7 +72,14 @@ impl IdMap {
         let mut map = IdMap { by_path: HashMap::new(), by_id: HashMap::new(), replica, next: 0 };
         let mut counter = 1u32;
         let mut path = Vec::new();
-        index_blocks(&mut map, &mut path, &doc.body, 0, &mut counter);
+        index_blocks(&mut map, StoryRef::Body, &mut path, &doc.body, 0, &mut counter);
+        // Parts are a secondary story each: a footnote, an endnote, a text box or a comment. They
+        // are numbered after the body, in part-id order (`BTreeMap`), so every replica walks them
+        // alike.
+        for (&part, part_data) in &doc.parts {
+            let mut path = Vec::new();
+            index_blocks(&mut map, StoryRef::Part(part), &mut path, &part_data.blocks, 0, &mut counter);
+        }
         map
     }
 
@@ -109,19 +124,34 @@ impl IdMap {
         id.0.checked_sub(self.slice_base()).filter(|within| *within < IDS_PER_REPLICA)
     }
 
-    /// The path the id is at now, or `None` when the node is gone.
-    pub fn path(&self, id: BlockId) -> Option<&[u32]> {
-        self.by_id.get(&id).map(Vec::as_slice)
+    /// The story and path the id is at now, or `None` when the node is gone.
+    pub fn address(&self, id: BlockId) -> Option<(StoryRef, &[u32])> {
+        self.by_id.get(&id).map(|(story, path)| (*story, path.as_slice()))
     }
 
-    /// The id of the node at `path`, when the path is addressed.
+    /// The story the id lives in, or `None` when the node is gone.
+    pub fn story(&self, id: BlockId) -> Option<StoryRef> {
+        self.by_id.get(&id).map(|(story, _)| *story)
+    }
+
+    /// The path the id is at now, or `None` when the node is gone.
+    pub fn path(&self, id: BlockId) -> Option<&[u32]> {
+        self.by_id.get(&id).map(|(_, path)| path.as_slice())
+    }
+
+    /// The id of the node at `path` in `story`, when the path is addressed.
+    pub fn id_for_story(&self, story: StoryRef, path: &[u32]) -> Option<BlockId> {
+        self.by_path.get(&(story, path.to_vec())).copied()
+    }
+
+    /// The id of the node at [`StoryRef::Body`] `path`, when the path is addressed.
     pub fn id_for(&self, path: &[u32]) -> Option<BlockId> {
-        self.by_path.get(path).copied()
+        self.id_for_story(StoryRef::Body, path)
     }
 
     /// The top-level index the id is at, or `None` when the node is gone or nested.
     pub fn index(&self, id: BlockId) -> Option<usize> {
-        let path = self.by_id.get(&id)?;
+        let (_, path) = self.by_id.get(&id)?;
         match path.as_slice() {
             [index] => usize::try_from(*index).ok(),
             _ => None,
@@ -151,13 +181,19 @@ impl IdMap {
     /// counter has to remember what it gave out before the replica went away — otherwise the next
     /// insertion would mint an id a delayed edit still names.
     pub fn put(&mut self, path: Vec<u32>, id: BlockId) {
-        if let Some(previous) = self.by_path.insert(path.clone(), id)
+        self.put_in(StoryRef::Body, path, id);
+    }
+
+    /// Put a node at `path` in `story` and record its id.
+    pub fn put_in(&mut self, story: StoryRef, path: Vec<u32>, id: BlockId) {
+        let key = (story, path);
+        if let Some(previous) = self.by_path.insert(key.clone(), id)
             && previous != id
         {
             self.by_id.remove(&previous);
         }
-        if let Some(old_path) = self.by_id.insert(id, path.clone())
-            && old_path != path
+        if let Some(old_path) = self.by_id.insert(id, key.clone())
+            && old_path != key
         {
             self.by_path.remove(&old_path);
         }
@@ -194,20 +230,33 @@ impl IdMap {
     /// A node's whole subtree moves with it because every key is a full path. The keys are moved
     /// through a scratch list, so a shift by one cannot overwrite a key it has not moved yet.
     pub fn shift(&mut self, container: &[u32], at: u32, by: i64) {
-        self.shift_many(&[(container.to_vec(), at, by)]);
+        self.shift_in(StoryRef::Body, container, at, by);
     }
 
-    /// Shift the children of many containers in one pass over the map.
+    /// Shift the children of `container` in `story` at or after `at` by `by` places.
+    pub fn shift_in(&mut self, story: StoryRef, container: &[u32], at: u32, by: i64) {
+        self.shift_many_in(story, &[(container.to_vec(), at, by)]);
+    }
+
+    /// Shift the children of many containers of the body in one pass over the map.
+    pub fn shift_many(&mut self, shifts: &[(Vec<u32>, u32, i64)]) {
+        self.shift_many_in(StoryRef::Body, shifts);
+    }
+
+    /// Shift the children of many containers of one story in one pass over the map.
     ///
     /// A column edit moves one entry of every row: a thousand rows would otherwise scan the whole
     /// map a thousand times, with the room lock held. A node moves at most once, through the first
     /// container that reaches it; the containers this adapter passes are siblings and disjoint.
-    pub fn shift_many(&mut self, shifts: &[(Vec<u32>, u32, i64)]) {
+    pub fn shift_many_in(&mut self, story: StoryRef, shifts: &[(Vec<u32>, u32, i64)]) {
         if shifts.is_empty() {
             return;
         }
         let mut moved = Vec::new();
-        for (path, id) in &self.by_path {
+        for ((node_story, path), id) in &self.by_path {
+            if *node_story != story {
+                continue;
+            }
             for (container, at, by) in shifts {
                 if path.len() <= container.len() || !path.starts_with(container) {
                     continue;
@@ -220,7 +269,7 @@ impl IdMap {
                 let Ok(shifted) = u32::try_from(shifted) else { continue };
                 let mut key = path.clone();
                 key[container.len()] = shifted;
-                moved.push((key, *id));
+                moved.push(((story, key), *id));
                 break;
             }
         }
@@ -230,7 +279,12 @@ impl IdMap {
     /// Remove the child of `container` at `index` with its whole subtree, and shift the children
     /// after it up one.
     pub fn remove(&mut self, container: &[u32], index: u32) {
-        self.remove_many(&[(container.to_vec(), index)]);
+        self.remove_in(StoryRef::Body, container, index);
+    }
+
+    /// Remove the child of `container` in `story` at `index` with its whole subtree.
+    pub fn remove_in(&mut self, story: StoryRef, container: &[u32], index: u32) {
+        self.remove_many_in(story, &[(container.to_vec(), index)]);
     }
 
     /// Forget everything inside `container` without shifting or replacing the container itself.
@@ -240,21 +294,33 @@ impl IdMap {
     /// that is not part of the new content leaves no stale path behind. The container's own entry
     /// is kept; the caller puts the replaced root back (usually the same id at the same path).
     pub fn forget_subtree(&mut self, container: &[u32]) {
-        let gone: Vec<(Vec<u32>, BlockId)> = self
+        self.forget_subtree_in(StoryRef::Body, container);
+    }
+
+    /// Forget everything inside `container` of `story`, keeping the container's own entry.
+    pub fn forget_subtree_in(&mut self, story: StoryRef, container: &[u32]) {
+        let gone: Vec<BlockId> = self
             .by_path
             .iter()
-            .filter(|(path, _)| path.len() > container.len() && path.starts_with(container))
-            .map(|(path, id)| (path.clone(), *id))
+            .filter(|((node_story, path), _)| *node_story == story && path.len() > container.len() && path.starts_with(container))
+            .map(|(_, id)| *id)
             .collect();
-        for (path, id) in gone {
-            self.by_path.remove(&path);
-            self.by_id.remove(&id);
+        for id in gone {
+            if let Some(key) = self.by_id.remove(&id) {
+                self.by_path.remove(&key);
+            }
         }
     }
 
     /// Remove a child of each container, with its subtree, and shift the children after it up one:
     /// two map passes for the whole set instead of two per removal.
     pub fn remove_many(&mut self, removals: &[(Vec<u32>, u32)]) {
+        self.remove_many_in(StoryRef::Body, removals);
+    }
+
+    /// Remove a child of each container of `story`, with its subtree, and shift the children after
+    /// it up one: two map passes for the whole set instead of two per removal.
+    pub fn remove_many_in(&mut self, story: StoryRef, removals: &[(Vec<u32>, u32)]) {
         if removals.is_empty() {
             return;
         }
@@ -264,32 +330,33 @@ impl IdMap {
             prefix.push(*index);
             prefixes.push(prefix);
         }
-        let gone: Vec<(Vec<u32>, BlockId)> = self
+        let gone: Vec<BlockId> = self
             .by_path
             .iter()
-            .filter(|(path, _)| prefixes.iter().any(|prefix| path.starts_with(prefix)))
-            .map(|(path, id)| (path.clone(), *id))
+            .filter(|((node_story, path), _)| *node_story == story && prefixes.iter().any(|prefix| path.starts_with(prefix)))
+            .map(|(_, id)| *id)
             .collect();
-        for (path, id) in gone {
-            self.by_path.remove(&path);
-            self.by_id.remove(&id);
+        for id in gone {
+            if let Some(key) = self.by_id.remove(&id) {
+                self.by_path.remove(&key);
+            }
         }
         let shifts: Vec<(Vec<u32>, u32, i64)> = removals.iter().map(|(container, index)| (container.clone(), index.saturating_add(1), -1)).collect();
-        self.shift_many(&shifts);
+        self.shift_many_in(story, &shifts);
     }
 
-    fn apply_moves(&mut self, moved: Vec<(Vec<u32>, BlockId)>) {
+    fn apply_moves(&mut self, moved: Vec<(NodePath, BlockId)>) {
         if moved.is_empty() {
             return;
         }
         let ids: Vec<BlockId> = moved.iter().map(|(_, id)| *id).collect();
         for id in ids {
-            if let Some(path) = self.by_id.remove(&id) {
-                self.by_path.remove(&path);
+            if let Some(key) = self.by_id.remove(&id) {
+                self.by_path.remove(&key);
             }
         }
-        for (path, id) in moved {
-            self.put(path, id);
+        for ((story, path), id) in moved {
+            self.put_in(story, path, id);
         }
     }
 }
@@ -300,39 +367,39 @@ impl IdMap {
 /// table, not one per table plus one per cell level — so the walk reaches every node of a chain
 /// that the document itself accepts ([`MAX_TABLE_DEPTH`] tables) instead of stopping at the
 /// ninth.
-fn index_blocks(ids: &mut IdMap, path: &mut Vec<u32>, blocks: &Blocks, depth: usize, counter: &mut u32) {
+fn index_blocks(ids: &mut IdMap, story: StoryRef, path: &mut Vec<u32>, blocks: &Blocks, depth: usize, counter: &mut u32) {
     if depth > MAX_TABLE_DEPTH {
         return;
     }
     for (index, block) in blocks.iter().enumerate() {
         path.push(u32::try_from(index).unwrap_or(u32::MAX));
-        ids.put(path.clone(), BlockId(*counter));
+        ids.put_in(story, path.clone(), BlockId(*counter));
         *counter = counter.saturating_add(1);
         if let Block::Table(table) = block.as_ref() {
-            index_table(ids, path, table, depth.saturating_add(1), counter);
+            index_table(ids, story, path, table, depth.saturating_add(1), counter);
         }
         path.pop();
     }
 }
 
-fn index_table(ids: &mut IdMap, table_path: &mut Vec<u32>, table: &wordcraft_doc::Table, depth: usize, counter: &mut u32) {
+fn index_table(ids: &mut IdMap, story: StoryRef, table_path: &mut Vec<u32>, table: &wordcraft_doc::Table, depth: usize, counter: &mut u32) {
     if depth > MAX_TABLE_DEPTH {
         return;
     }
     for (r, row) in table.rows.iter().enumerate() {
-        index_row(ids, table_path, r, row, depth, counter);
+        index_row(ids, story, table_path, r, row, depth, counter);
     }
 }
 
-fn index_row(ids: &mut IdMap, table_path: &mut Vec<u32>, index: usize, row: &Row, depth: usize, counter: &mut u32) {
+fn index_row(ids: &mut IdMap, story: StoryRef, table_path: &mut Vec<u32>, index: usize, row: &Row, depth: usize, counter: &mut u32) {
     table_path.push(u32::try_from(index).unwrap_or(u32::MAX));
-    ids.put(table_path.clone(), BlockId(*counter));
+    ids.put_in(story, table_path.clone(), BlockId(*counter));
     *counter = counter.saturating_add(1);
     for (c, cell) in row.cells.iter().enumerate() {
         table_path.push(u32::try_from(c).unwrap_or(u32::MAX));
-        ids.put(table_path.clone(), BlockId(*counter));
+        ids.put_in(story, table_path.clone(), BlockId(*counter));
         *counter = counter.saturating_add(1);
-        index_blocks(ids, table_path, &cell.blocks, depth, counter);
+        index_blocks(ids, story, table_path, &cell.blocks, depth, counter);
         table_path.pop();
     }
     table_path.pop();

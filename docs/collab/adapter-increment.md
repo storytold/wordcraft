@@ -29,15 +29,16 @@ So this crate names the seam itself, in the RFC's vocabulary, and nothing else:
 | module | lines | what it does |
 |---|---|---|
 | `seam` | 170 | the trait: join at a role and a sequence point, ordered submission against the version applied, the operations after that version, presence per peer, the text a removal orphaned. `RefusalCode` says why a submission did not land. |
-| `ids` | 500 | session node ids: every node of the body — a block, a table row, a cell and the paragraphs inside it — numbered alike on every replica; a peer's own ids minted in the space the relay grants it (RFC-0020 constraint 3); paths rebased by id after a structural edit; a gone id is refused, never re-pointed. |
-| `edit` | 970 | the edits — text, a fragment, a paragraph or block, formatting, table geometry, a list — applied through the document's own primitives; each reports the inverse a per-user undo stack stores; every refusal is decided before the document changes. |
-| `relay` | 380 | the in-process backend the cases run against: one sequence number that outlives a peer's handle, the journal a reconnect replays, one authoritative role per peer, presence latest-wins, and scope locks: the last version that wrote a paragraph or a table's shape refuses an edit built before it as `Stale`, never applied out of order. |
-| `session` | 260 | a replica: joins, applies what the relay sequenced in that order, submits against the version it applied, replays only the tail on reconnect, rebuilds from the document only when the journal refuses the point, refuses a viewer before a submission leaves the process, and resolves the list id a list edit carries. |
+| `ids` | 680 | session node ids: every node of every story — a body or part block, a table row, a cell and the paragraphs inside it — numbered alike on every replica; a peer's own ids minted in the space the relay grants it (RFC-0020 constraint 3); paths rebased by id after a structural edit; a gone id is refused, never re-pointed. |
+| `edit` | 2049 | the edits — text, a fragment, a paragraph or block, formatting, table geometry, a list, a comment, a tracked change — applied through the document's own primitives; each reports the inverse a per-user undo stack stores; every refusal is decided before the document changes. |
+| `relay` | 410 | the in-process backend the cases run against: one sequence number that outlives a peer's handle, the journal a reconnect replays, one authoritative role per peer, presence latest-wins, and scope locks: the last version that wrote a paragraph or a table's shape refuses an edit built before it as `Stale`, never applied out of order. |
+| `session` | 447 | a replica: joins, applies what the relay sequenced in that order, submits against the version it applied, replays only the tail on reconnect, rebuilds from the document only when the journal refuses the point, refuses a viewer before a submission leaves the process, and mints the ids and part/comment/list definitions an edit carries. |
 
 The document model is `wordcraft_doc::Document`; nothing here re-encodes a part it does not model.
-The body only: part stories (footnotes, text boxes) are not edited directly; an object that a
-session or an undo carries keeps the story id it had, and a part the model does not read still
-round-trips byte for byte.
+The first four increments addressed the body only: part stories (footnotes, text boxes, comments)
+are not re-encoded, an object that a session or an undo carries keeps the story id it had, and a
+part the model does not read still round-trips byte for byte. Increment 5 addresses the parts that
+are stories, so a footnote or a text box is typed into like a body paragraph.
 
 ## The first five cases (`tests/conformance.rs`)
 
@@ -186,10 +187,52 @@ conformance (three new: a merge crossing the relay and its inverse restoring the
 content-carrying column removal crossing the relay and restoring; a paragraph inserted in a cell,
 typed into by the other peer by its id and converging).
 
+## The fifth increment: part stories, comments and tracked changes (2026-12-08)
+
+A document has more than one story, and the session now reaches them all. The id map is keyed by a
+`(StoryRef, path)` pair, so a body block and a part block with the same path never collide; `bind`
+numbers the body first and then every part in part-id order (`BTreeMap`), and `put_in`/`shift_in`/
+`remove_in`/`forget_subtree_in` keep a part's nodes in the same identity space. Three changes ride
+on that:
+
+- **Part stories are ordinary text targets.** Footnotes, endnotes, text boxes and comment texts are
+  `Document::parts` with their own block list, and a paragraph in one is addressed by the same id
+  as a body paragraph. A text, fragment, formatting or paragraph edit names the block id and the
+  adapter reads the story from the map; `InsertParagraph` and `InsertBlock` carry the story they
+  insert into, so a paragraph is inserted at the start of a note or a text box as well as in the
+  body. A table inside a part keeps its geometry edits: the story travels with the table id.
+- **Comments are operations.** `Edit::InsertComment` carries the comment id, its `Comment` entry,
+  its text story and that story's node ids, plus the two anchors. `Edit::RemoveComment` carries the
+  anchors it removes, so the relay orders it against text edits of the same paragraph by the same
+  scope lock and its inverse restores the markers and the story exactly;
+  `Edit::SetCommentResolved` flips the flag with its own inverse. A comment anchor is carried in
+  the stable frame "the paragraph without this comment's own two markers", so insertion and
+  removal are inverses of each other even after other edits; `apply` adds or takes out the start
+  placeholder when it reads or writes the stored text. The comment's text is addressed like any
+  other story paragraph, so `DocSession::comment_paragraph` is all a caller needs to edit it. A
+  comment with replies is refused until thread removal is modelled, and a reply is removed before
+  its parent.
+- **Tracked changes are operations.** `Edit::TrackInsert` inserts text whose run carries
+  `ins = Some(revision)`; `Edit::TrackDelete` marks a span `del = Some(revision)` without removing
+  it. The revision is appended to `Document::revisions` on every replica in the same order, so the
+  marker's index converges without travelling on the wire. The inverse of a tracked deletion is the
+  new `Edit::SetRevisionMarks`, which puts back the exact `ins`/`del` values of each run segment
+  (and whose own inverse is the marks it found), so undo and redo are exact; a tracked insertion's
+  inverse is the ordinary `DeleteRange`, whose fragment inverse brings the tracked run back. Accept
+  and reject themselves remain the app's review commands: this increment records and reverses the
+  change, it does not decide it.
+
+Tests: 46 unit (four new: a footnote paragraph addressed and typed into, a paragraph inserted at
+the start of a part and removed, a comment created/edited/removed/restored, tracked marks set,
+cleared and re-set) and 15 conformance (three new: a comment crosses the relay, its text is edited
+by the other peer and it is removed leaving no marker; a footnote story is typed into from both
+sides; a tracked insertion and deletion converge with their revisions).
+
 ## What the next increment owes
 
 1. The shared contract supersedes `seam::Session`; the adapter delegates instead of declaring.
-2. Part stories (footnotes, text boxes) addressed like the body, comments and tracked changes.
+2. Accept and reject of a revision as an operation (the app's review commands today), and comment
+   replies/thread removal.
 3. The `crdt.*` passthrough for text once `Texts` exists.
 4. The cabinet commit surface (`commit` → `committed {version, etag}`, a stale etag refused, a
    `409` offering the room's bytes as a copy) and the lease, in the web/desktop wiring.

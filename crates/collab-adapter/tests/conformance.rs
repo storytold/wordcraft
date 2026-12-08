@@ -504,7 +504,9 @@ fn a_paragraph_inside_a_cell_crosses_the_relay_and_keeps_its_id() {
     let mut bob = attach(&relay, "bob", Role::Editor, &base);
 
     let minted = alice.next_block_id().expect("room for the paragraph");
-    alice.submit(Edit::InsertParagraph { after: Some(cell_a), id: minted, text: "second".into() }).expect("the paragraph lands in the cell");
+    alice
+        .submit(Edit::InsertParagraph { story: StoryRef::Body, after: Some(cell_a), id: minted, text: "second".into() })
+        .expect("the paragraph lands in the cell");
     bob.sync().expect("bob syncs");
     assert_eq!(cell_text(&bob.doc, 0, 0), "A\nsecond", "the cell holds both paragraphs on bob");
     assert_eq!(bob.ids.path(minted), Some(&[1, 0, 0, 1][..]), "bob addresses the new paragraph by the id alice minted");
@@ -516,4 +518,97 @@ fn a_paragraph_inside_a_cell_crosses_the_relay_and_keeps_its_id() {
     assert_eq!(cell_text(&alice.doc, 0, 0), "A\nsecond!", "the text landed inside the cell");
     assert_eq!(alice.text(), bob.text());
     assert_eq!(body_text(&relay.document().expect("the relay document")), body_text(&alice.doc));
+}
+
+fn note_text(doc: &Document, part: u32) -> String {
+    doc.para(StoryRef::Part(part), &Path::top(0)).map(Paragraph::plain_text).unwrap_or_default()
+}
+
+#[test]
+fn a_comment_crosses_the_relay_and_its_text_is_editable() {
+    let base = document(&["hello world"]);
+    let seed = IdMap::bind(&base, 0);
+    let block = seed.id_at(0).expect("the paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    let id = alice
+        .add_comment(
+            block,
+            0,
+            5,
+            "why?",
+            wordcraft_collab_adapter::session::CommentDraft { author: "alice", initials: "A", date: "2026-12-08T00:00:00Z" },
+        )
+        .expect("the comment is added");
+    assert_eq!(bob.sync().expect("bob syncs"), 1);
+    assert_eq!(bob.doc.comments.get(&id), alice.doc.comments.get(&id), "the comment metadata agrees");
+    let part = alice.doc.comments.get(&id).expect("the comment").part;
+    assert_eq!(note_text(&bob.doc, part), "why?", "the comment text travels in its own story");
+
+    // The comment's paragraph is an ordinary text target on every replica.
+    let paragraph = bob.comment_paragraph(id).expect("the comment paragraph has an id");
+    bob.submit(Edit::InsertText { block: paragraph, at: 4, text: "!".into() }).expect("bob edits the comment");
+    alice.sync().expect("alice syncs");
+    assert_eq!(note_text(&alice.doc, part), "why?!");
+    assert_eq!(note_text(&relay.document().expect("the relay document"), part), "why?!");
+
+    bob.set_comment_resolved(id, true).expect("bob resolves the comment");
+    alice.sync().expect("alice syncs");
+    assert!(alice.doc.comments.get(&id).is_some_and(|comment| comment.resolved));
+
+    alice.remove_comment(id).expect("alice removes the comment");
+    bob.sync().expect("bob syncs");
+    assert!(!alice.doc.comments.contains_key(&id));
+    assert!(!bob.doc.comments.contains_key(&id));
+    assert_eq!(body_text(&alice.doc), ["hello world"], "both markers went with the comment");
+    assert_eq!(body_text(&bob.doc), body_text(&alice.doc));
+    assert_eq!(relay.document().expect("the relay document").comments.len(), 0);
+}
+
+#[test]
+fn a_footnote_story_is_typed_into_across_the_relay() {
+    let mut base = document(&["body"]);
+    let part = base.add_part(wordcraft_doc::PartKind::Footnote, vec![Arc::new(Block::Para(Paragraph::with_text("note", CharProps::default())))]);
+    let ids = IdMap::bind(&base, 0);
+    let note = ids.id_for_story(StoryRef::Part(part), &[0]).expect("the footnote paragraph has an id");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    alice.submit(Edit::InsertText { block: note, at: 4, text: " added".into() }).expect("alice types in the note");
+    bob.sync().expect("bob syncs");
+    assert_eq!(note_text(&bob.doc, part), "note added");
+    assert_eq!(note_text(&relay.document().expect("the relay document"), part), "note added");
+
+    bob.submit(Edit::InsertText { block: note, at: 0, text: "a ".into() }).expect("bob types at the note's start");
+    alice.sync().expect("alice syncs");
+    assert_eq!(note_text(&alice.doc, part), "a note added");
+    assert_eq!(note_text(&alice.doc, part), note_text(&bob.doc, part));
+}
+
+#[test]
+fn tracked_changes_cross_the_relay_with_their_revisions() {
+    let base = document(&["hello"]);
+    let ids = IdMap::bind(&base, 0);
+    let block = ids.id_at(0).expect("the paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    alice.track_insert(block, 0, "> ", "alice", "2026-12-08T00:00:00Z").expect("alice types a tracked insertion");
+    bob.sync().expect("bob syncs");
+    assert_eq!(alice.doc.revisions.len(), 1, "the insertion made one revision");
+    assert_eq!(bob.doc.revisions, alice.doc.revisions, "the revision entry converges");
+    let para = bob.doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+    assert!(para.run_ranges().any(|(range, props)| range.start == 0 && props.ins.is_some()), "the typed run is marked inserted");
+
+    alice.track_delete(block, 2, 5, "alice", "2026-12-08T00:01:00Z").expect("alice marks a tracked deletion");
+    bob.sync().expect("bob syncs");
+    assert_eq!(bob.doc.revisions.len(), 2);
+    assert_eq!(bob.doc.revisions, alice.doc.revisions);
+    let para = bob.doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+    assert_eq!(para.deleted_ranges(), vec![2..5], "the deleted span is marked, not removed");
+    assert_eq!(Paragraph::plain_text(para), "> hello", "the stored text keeps the deletion for review");
 }

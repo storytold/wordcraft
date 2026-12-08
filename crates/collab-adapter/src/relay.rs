@@ -257,7 +257,7 @@ impl Room {
 fn recoverable(edit: &Edit) -> Option<(BlockId, &str)> {
     match edit {
         Edit::InsertText { block, text, .. } => Some((*block, text.as_str())),
-        Edit::InsertParagraph { id, text, after: Some(_) } => Some((*id, text.as_str())),
+        Edit::InsertParagraph { id, text, after: Some(_), .. } => Some((*id, text.as_str())),
         _ => None,
     }
 }
@@ -276,7 +276,7 @@ mod tests {
     use crate::ids::{IdMap, row_paths};
     use crate::seam::Role;
     use wordcraft_doc::props::CharProps;
-    use wordcraft_doc::{Block, ListKind, Paragraph, Table};
+    use wordcraft_doc::{Block, ListKind, Paragraph, StoryRef, Table};
 
     fn document(texts: &[&str]) -> Document {
         let mut doc = Document::new();
@@ -300,7 +300,7 @@ mod tests {
 
         alice.submit(Edit::RemoveParagraph { block: two }, 0).expect("alice removes the anchor");
         let minted = BlockId(crate::ids::GENERATED_BASE);
-        let refused = bob.submit(Edit::InsertParagraph { after: Some(two), id: minted, text: "typed".into() }, 0);
+        let refused = bob.submit(Edit::InsertParagraph { story: StoryRef::Body, after: Some(two), id: minted, text: "typed".into() }, 0);
         assert_eq!(refused.expect_err("the anchor is gone").code, RefusalCode::Gone);
 
         let recovered = bob.recovered();

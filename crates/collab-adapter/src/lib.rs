@@ -31,7 +31,9 @@
 //! the fragments a deletion and a block removal put back: the removed runs and inline objects, and
 //! the removed block with the ids its nodes had. [`edit::Scope`] names the parts two commands may
 //! not share, and the relay refuses an edit built before the last writer as `Stale`. Part stories
-//! are carried through fragments but not edited directly.
+//! (footnotes, text boxes, comment texts) are addressed like the body, comments and tracked changes
+//! are operations of their own with exact inverses, and a part the model does not read is still
+//! carried through fragments and round-trips byte for byte.
 //!
 //! ## The conformance cases
 //!
@@ -50,7 +52,7 @@ pub mod relay;
 pub mod seam;
 pub mod session;
 
-pub use edit::{Edit, EditError, Effect, FormatPatch, Scope, TextFragment, apply};
+pub use edit::{CommentAnchor, Edit, EditError, Effect, FormatPatch, Scope, TextFragment, apply};
 pub use ids::{BlockId, IdMap};
 pub use relay::{MockClient, MockRelay};
 pub use seam::{Accepted, Delivery, Join, Peer, Recovered, Refusal, RefusalCode, Role, Session};

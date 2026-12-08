@@ -34,7 +34,9 @@ use wordcraft_doc::numbering::{AbstractNum, ListKind, Num, levels_for};
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::props::{CharProps, NumRef, ParaProps};
 use wordcraft_doc::table::{MAX_COLS, MAX_ROWS, MAX_TABLE_DEPTH};
-use wordcraft_doc::{Block, Document, InlineObject, Paragraph, Path, Pos, Row, Run, StoryRef, Table};
+use wordcraft_doc::{
+    Block, Blocks, Comment, Document, InlineObject, Paragraph, Part, PartKind, Path, Pos, Revision, RevisionKind, Row, Run, StoryRef, Table,
+};
 
 use crate::ids::{BlockId, IdMap, block_node_paths, cell_paths, row_paths};
 
@@ -62,6 +64,23 @@ pub struct TextFragment {
     pub objects: Vec<InlineObject>,
 }
 
+/// One end of a comment's range: a byte offset in a paragraph, with the start or the end of the
+/// comment at it. The anchor is carried, not looked up, so removal is ordered against text edits of
+/// the same paragraph by the relay's scope lock and restoration inserts the markers where they were.
+///
+/// `at` is the offset in the paragraph's stored text **as if this comment's own two markers were
+/// not there**: the start is where it will be, the end is where it will be with the start's
+/// placeholder taken out. That frame is stable across insertion and removal, so an inverse can put
+/// the same anchors back; `apply` adds or takes out the start's one placeholder when it reads the
+/// markers in the stored text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentAnchor {
+    pub block: BlockId,
+    pub at: usize,
+    /// `true` for the end of the range, `false` for its start.
+    pub end: bool,
+}
+
 /// A part of the document that two commands may not share: the edits that name the same scope do
 /// not commute, so the relay orders them by refusing one built on a version behind the last writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -83,15 +102,17 @@ pub enum Edit {
     DeleteRange { block: BlockId, from: usize, to: usize },
     /// Remove the top-level paragraph and with it everything the model holds for it.
     RemoveParagraph { block: BlockId },
-    /// Insert a new top-level paragraph, carrying the id every replica will know it by.
-    InsertParagraph { after: Option<BlockId>, id: BlockId, text: String },
-    /// Remove a top-level block, a paragraph or a table, with everything inside it. The inverse
-    /// carries the block whole and the ids every node already had, so a replay mints nothing.
+    /// Insert a new paragraph into `story` after `after` (or at the start of the story), carrying
+    /// the id every replica will know it by. `after` names a block in the same story; the body is
+    /// the story when it is absent.
+    InsertParagraph { story: StoryRef, after: Option<BlockId>, id: BlockId, text: String },
+    /// Remove a block, a paragraph or a table, with everything inside it. The inverse carries the
+    /// block whole and the ids every node already had, so a replay mints nothing.
     RemoveBlock { block: BlockId },
-    /// Restore a removed block with its content and the ids it had. `ids` follows
+    /// Restore a removed block into `story` with its content and the ids it had. `ids` follows
     /// [`crate::ids::block_node_paths`]: the block itself first, then a table's rows, cells and
     /// the blocks inside them. The inverse is [`Edit::RemoveBlock`].
-    InsertBlock { after: Option<BlockId>, block: Box<Block>, ids: Vec<BlockId> },
+    InsertBlock { story: StoryRef, after: Option<BlockId>, block: Box<Block>, ids: Vec<BlockId> },
     /// Replace a paragraph's runs, paragraph mark and/or paragraph properties with the values the
     /// author computed. `None` leaves that part as it is; at least one field changes something.
     SetFormat { block: BlockId, patch: Box<FormatPatch> },
@@ -127,15 +148,44 @@ pub enum Edit {
     /// replica replaces the table and records the inverse, which is the exact previous table and
     /// the ids its nodes had. This is the inverse of [`Edit::RemoveColumn`] too.
     ReplaceTable { table: BlockId, content: Box<Table>, ids: Vec<BlockId> },
+    /// Insert a comment: its text story (`comment.part`) with `blocks` and the ids its nodes get,
+    /// its entry in `Document::comments`, and the two `CommentStart`/`CommentEnd` markers at
+    /// `anchors`. Every value is the author's, so every replica creates the same comment id, part
+    /// and nodes. The inverse is [`Edit::RemoveComment`] with the same anchors.
+    InsertComment { id: u32, comment: Box<Comment>, blocks: Box<Blocks>, ids: Vec<BlockId>, anchors: Vec<CommentAnchor> },
+    /// Remove a comment: the `CommentStart`/`CommentEnd` markers at `anchors`, its entry and its
+    /// text story. The anchors travel with the edit (the author read them from its document), so
+    /// the relay orders the removal against text edits of the same paragraph and the inverse can
+    /// put every marker back exactly.
+    RemoveComment { id: u32, anchors: Vec<CommentAnchor> },
+    /// Set a comment's resolved flag. The inverse is the same edit with the previous value.
+    SetCommentResolved { id: u32, resolved: bool },
+    /// Insert `text` at `at` as a tracked insertion: the new run carries the revision `revision`
+    /// (appended to `Document::revisions` on every replica). The inverse is a plain
+    /// [`Edit::DeleteRange`]; its own inverse brings the tracked run back.
+    TrackInsert { block: BlockId, at: usize, text: String, revision: Box<Revision> },
+    /// Mark `from..to` as a tracked deletion without removing the text: the runs covering the span
+    /// carry `del = Some(index)` of the revision. The inverse is [`Edit::SetRevisionMarks`] with
+    /// the markers the span had, so undo and redo are exact.
+    TrackDelete { block: BlockId, from: usize, to: usize, revision: Box<Revision> },
+    /// Set the `ins`/`del` markers of subranges of a paragraph exactly: `(from, to, ins, del)`.
+    /// This is the inverse mechanism of the tracked-change edits, the way [`Edit::InsertFragment`]
+    /// is the inverse of a deletion. The edit's own inverse carries the previous markers.
+    SetRevisionMarks { block: BlockId, marks: Vec<(usize, usize, Option<u32>, Option<u32>)> },
 }
 
 impl Edit {
     /// The block whose text this edit changes, when it changes one.
     pub fn text_block(&self) -> Option<BlockId> {
         match self {
-            Edit::InsertText { block, .. } | Edit::DeleteRange { block, .. } | Edit::SetFormat { block, .. } | Edit::InsertFragment { block, .. } => {
-                Some(*block)
-            }
+            Edit::InsertText { block, .. }
+            | Edit::DeleteRange { block, .. }
+            | Edit::SetFormat { block, .. }
+            | Edit::InsertFragment { block, .. }
+            | Edit::TrackInsert { block, .. }
+            | Edit::TrackDelete { block, .. }
+            | Edit::SetRevisionMarks { block, .. } => Some(*block),
+            Edit::InsertComment { anchors, .. } | Edit::RemoveComment { anchors, .. } => anchors.first().map(|anchor| anchor.block),
             _ => None,
         }
     }
@@ -147,9 +197,20 @@ impl Edit {
     /// the node it names or be refused `Gone`.
     pub fn scopes(&self) -> Vec<Scope> {
         match self {
-            Edit::InsertText { block, .. } | Edit::DeleteRange { block, .. } | Edit::SetFormat { block, .. } | Edit::InsertFragment { block, .. } => {
-                vec![Scope::Paragraph(*block)]
+            Edit::InsertText { block, .. }
+            | Edit::DeleteRange { block, .. }
+            | Edit::SetFormat { block, .. }
+            | Edit::InsertFragment { block, .. }
+            | Edit::TrackInsert { block, .. }
+            | Edit::TrackDelete { block, .. }
+            | Edit::SetRevisionMarks { block, .. } => vec![Scope::Paragraph(*block)],
+            Edit::InsertComment { anchors, .. } | Edit::RemoveComment { anchors, .. } => {
+                let mut scopes: Vec<Scope> = anchors.iter().map(|anchor| Scope::Paragraph(anchor.block)).collect();
+                scopes.sort_unstable();
+                scopes.dedup();
+                scopes
             }
+            Edit::SetCommentResolved { .. } => Vec::new(),
             Edit::ApplyList { blocks, .. } => blocks.iter().map(|block| Scope::Paragraph(*block)).collect(),
             Edit::RestoreList { refs, .. } => refs.iter().map(|(block, _)| Scope::Paragraph(*block)).collect(),
             Edit::InsertRow { table, .. }
@@ -177,6 +238,8 @@ impl Edit {
                 | Edit::InsertColumn { .. }
                 | Edit::RemoveColumn { .. }
                 | Edit::ReplaceTable { .. }
+                | Edit::InsertComment { .. }
+                | Edit::RemoveComment { .. }
         )
     }
 
@@ -197,7 +260,7 @@ impl Edit {
     /// The text the author typed, when the edit carries some.
     pub fn typed_text(&self) -> Option<&str> {
         match self {
-            Edit::InsertText { text, .. } | Edit::InsertParagraph { text, .. } => Some(text),
+            Edit::InsertText { text, .. } | Edit::InsertParagraph { text, .. } | Edit::TrackInsert { text, .. } => Some(text),
             _ => None,
         }
     }
@@ -208,8 +271,8 @@ impl Edit {
 pub enum EditError {
     /// The node is gone: a structural edit that was sequenced first removed it.
     Gone,
-    /// The edit addresses something this increment does not model (a part, a foreign node kind),
-    /// or it is a no-op a caller should not have built.
+    /// The edit addresses something this increment does not model (a node kind it does not edit, a
+    /// comment with replies), or it is a no-op a caller should not have built.
     Unsupported,
     /// An offset past the paragraph or inside a character.
     BadOffset,
@@ -263,9 +326,9 @@ pub fn apply(doc: &mut Document, ids: &mut IdMap, edit: &Edit) -> Result<Effect,
         Edit::InsertText { block, at, text } => insert_text(doc, ids, *block, *at, text),
         Edit::DeleteRange { block, from, to } => delete_range(doc, ids, *block, *from, *to),
         Edit::RemoveParagraph { block } => remove_paragraph(doc, ids, *block),
-        Edit::InsertParagraph { after, id, text } => insert_paragraph(doc, ids, *after, *id, text),
+        Edit::InsertParagraph { story, after, id, text } => insert_paragraph(doc, ids, *story, *after, *id, text),
         Edit::RemoveBlock { block } => remove_block(doc, ids, *block),
-        Edit::InsertBlock { after, block, ids: minted } => insert_block(doc, ids, *after, block, minted),
+        Edit::InsertBlock { story, after, block, ids: minted } => insert_block(doc, ids, *story, *after, block, minted),
         Edit::SetFormat { block, patch } => set_format(doc, ids, *block, patch),
         Edit::InsertFragment { block, at, fragment } => insert_fragment(doc, ids, *block, *at, fragment),
         Edit::InsertRow { table, index, row, ids: minted } => insert_row(doc, ids, *table, *index, row, minted),
@@ -277,22 +340,28 @@ pub fn apply(doc: &mut Document, ids: &mut IdMap, edit: &Edit) -> Result<Effect,
             restore_list(doc, ids, refs, ListState { level: *level, kind: *kind, num: *num, abstract_id: *abstract_id, created: *created })
         }
         Edit::ReplaceTable { table, content, ids: minted } => replace_table(doc, ids, *table, content.as_ref(), minted),
+        Edit::InsertComment { id, comment, blocks, ids: minted, anchors } => insert_comment(doc, ids, *id, comment, blocks, minted, anchors),
+        Edit::RemoveComment { id, anchors } => remove_comment(doc, ids, *id, anchors),
+        Edit::SetCommentResolved { id, resolved } => set_comment_resolved(doc, *id, *resolved),
+        Edit::TrackInsert { block, at, text, revision } => track_insert(doc, ids, *block, *at, text, revision),
+        Edit::TrackDelete { block, from, to, revision } => track_delete(doc, ids, *block, *from, *to, revision),
+        Edit::SetRevisionMarks { block, marks } => set_revision_marks(doc, ids, *block, marks),
     }
 }
 
 fn insert_text(doc: &mut Document, ids: &mut IdMap, block: BlockId, at: usize, text: &str) -> Result<Effect, EditError> {
-    let path = resolve(ids, block)?;
-    let para = paragraph(doc, &path)?;
+    let (story, path) = resolve(ids, block)?;
+    let para = paragraph(doc, story, &path)?;
     check_offset(para, at)?;
     // The paragraph filters U+FFFC out of the text it inserts, so the end of what landed is the
     // offset the primitive reports, not `at` plus the length of the caller's string.
-    let end = doc.insert_text(&Pos::new(StoryRef::Body, Path(path), at), text, &CharProps::default()).map_err(|_| EditError::BadOffset)?.off;
+    let end = doc.insert_text(&Pos::new(story, Path(path), at), text, &CharProps::default()).map_err(|_| EditError::BadOffset)?.off;
     Ok(Effect { inverse: Edit::DeleteRange { block, from: at, to: end }, touched: vec![block] })
 }
 
 fn delete_range(doc: &mut Document, ids: &mut IdMap, block: BlockId, from: usize, to: usize) -> Result<Effect, EditError> {
-    let path = resolve(ids, block)?;
-    let para = paragraph(doc, &path)?;
+    let (story, path) = resolve(ids, block)?;
+    let para = paragraph(doc, story, &path)?;
     if from > to {
         return Err(EditError::BadOffset);
     }
@@ -302,8 +371,7 @@ fn delete_range(doc: &mut Document, ids: &mut IdMap, block: BlockId, from: usize
     // object placeholders included — so the span to put back is the same one, with its runs and
     // its objects.
     let fragment = text_fragment(para, from, to)?;
-    doc.delete_range(&Pos::new(StoryRef::Body, Path(path.clone()), from), &Pos::new(StoryRef::Body, Path(path), to))
-        .map_err(|_| EditError::BadOffset)?;
+    doc.delete_range(&Pos::new(story, Path(path.clone()), from), &Pos::new(story, Path(path), to)).map_err(|_| EditError::BadOffset)?;
     Ok(Effect { inverse: Edit::InsertFragment { block, at: from, fragment: Box::new(fragment) }, touched: vec![block] })
 }
 
@@ -340,8 +408,8 @@ fn text_fragment(para: &Paragraph, from: usize, to: usize) -> Result<TextFragmen
 }
 
 fn insert_fragment(doc: &mut Document, ids: &mut IdMap, block: BlockId, at: usize, fragment: &TextFragment) -> Result<Effect, EditError> {
-    let path = resolve(ids, block)?;
-    let para = paragraph(doc, &path)?;
+    let (story, path) = resolve(ids, block)?;
+    let para = paragraph(doc, story, &path)?;
     check_offset(para, at)?;
     check_fragment(fragment)?;
     let end = at.checked_add(fragment.text.len()).ok_or(EditError::BadOffset)?;
@@ -349,7 +417,7 @@ fn insert_fragment(doc: &mut Document, ids: &mut IdMap, block: BlockId, at: usiz
     // The fragment is spliced into the paragraph directly, not pasted through `insert_fragment`:
     // a paste gives text boxes a new story of their own, while an undo has to put the object back
     // with the story id it had, and with the run formatting it carried.
-    let para = doc.para_mut(StoryRef::Body, &Path(path)).map_err(|_| EditError::Unsupported)?;
+    let para = doc.para_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
     let tail = para.split_off(at).map_err(|_| EditError::BadOffset)?;
     let props = para.props.clone();
     para.append(inserted);
@@ -381,84 +449,95 @@ fn check_fragment(fragment: &TextFragment) -> Result<(), EditError> {
 }
 
 fn remove_paragraph(doc: &mut Document, ids: &mut IdMap, block: BlockId) -> Result<Effect, EditError> {
-    let path = resolve(ids, block)?;
-    if path.is_empty() || paragraph(doc, &path).is_err() {
+    let (story, path) = resolve(ids, block)?;
+    if path.is_empty() || paragraph(doc, story, &path).is_err() {
         return Err(EditError::Unsupported);
     }
     let container = path.split_last().map(|(_, prefix)| prefix.to_vec()).ok_or(EditError::Unsupported)?;
     let index = last_index(&path)?;
     // A container keeps at least one block: the body keeps its last paragraph, a cell keeps a
-    // paragraph to write in. `Document::remove_block` would append a blank paragraph that no
-    // session id names, so the edit is refused before anything moves.
-    let len = doc.container(StoryRef::Body, &Path(path.clone())).map(|blocks| blocks.len()).ok_or(EditError::Unsupported)?;
+    // paragraph to write in, a part keeps a paragraph its text can live in.
+    let (len, last_is_table) = {
+        let blocks = doc.container(story, &Path(path.clone())).ok_or(EditError::Unsupported)?;
+        let last_is_table = path.len() == 1
+            && index + 1 == blocks.len()
+            && index > 0
+            && blocks.get(index - 1).is_some_and(|block| matches!(block.as_ref(), Block::Table(_)));
+        (blocks.len(), last_is_table)
+    };
     if len <= 1 {
         return Err(EditError::LastParagraph);
     }
     // At the top level `remove_block` also appends a blank paragraph when the block it leaves
     // last is a table; that replacement has no id either.
-    if path.len() == 1
-        && index + 1 == doc.body.len()
-        && index > 0
-        && doc.body.get(index - 1).is_some_and(|block| matches!(block.as_ref(), Block::Table(_)))
-    {
+    if last_is_table {
         return Err(EditError::Unsupported);
     }
-    let removed = doc.block(StoryRef::Body, &Path(path.clone())).ok_or(EditError::Unsupported)?.clone();
+    let removed = doc.block(story, &Path(path.clone())).ok_or(EditError::Unsupported)?.clone();
     // The anchor is the previous sibling, or the cell itself when the removed block was first in
     // it: [`insertion_point`] reads a cell id as "the start of this cell".
     let after = if index == 0 {
-        if container.is_empty() { None } else { Some(ids.id_for(&container).ok_or(EditError::Unsupported)?) }
+        if container.is_empty() { None } else { Some(ids.id_for_story(story, &container).ok_or(EditError::Unsupported)?) }
     } else {
         let mut previous = container.clone();
         previous.push(u32::try_from(index - 1).map_err(|_| EditError::BadOffset)?);
-        Some(ids.id_for(&previous).ok_or(EditError::Unsupported)?)
+        Some(ids.id_for_story(story, &previous).ok_or(EditError::Unsupported)?)
     };
-    let restored = node_ids(ids, &path, &removed)?;
-    doc.remove_block(StoryRef::Body, &Path(path)).map_err(|_| EditError::Unsupported)?;
+    let restored = node_ids(ids, story, &path, &removed)?;
+    doc.remove_block(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
     let at = u32::try_from(index).map_err(|_| EditError::BadOffset)?;
-    ids.remove(&container, at);
-    Ok(Effect { inverse: Edit::InsertBlock { after, block: Box::new(removed), ids: restored.clone() }, touched: restored })
+    ids.remove_in(story, &container, at);
+    Ok(Effect { inverse: Edit::InsertBlock { story, after, block: Box::new(removed), ids: restored.clone() }, touched: restored })
 }
 
 /// The ids the block at `path` already has, in the order [`block_node_paths`] walks it.
-fn node_ids(ids: &IdMap, path: &[u32], block: &Block) -> Result<Vec<BlockId>, EditError> {
+fn node_ids(ids: &IdMap, story: StoryRef, path: &[u32], block: &Block) -> Result<Vec<BlockId>, EditError> {
     let mut out = Vec::new();
     for relative in block_node_paths(block) {
         let mut node = path.to_vec();
         node.extend(relative);
-        out.push(ids.id_for(&node).ok_or(EditError::Unsupported)?);
+        out.push(ids.id_for_story(story, &node).ok_or(EditError::Unsupported)?);
     }
     Ok(out)
 }
 
 fn remove_block(doc: &mut Document, ids: &mut IdMap, block: BlockId) -> Result<Effect, EditError> {
-    let path = resolve(ids, block)?;
+    let (story, path) = resolve(ids, block)?;
     if path.len() != 1 {
         return Err(EditError::Unsupported);
     }
     let index = index_of(&path)?;
-    if doc.body.len() <= 1 {
+    let len = doc.story(story).map(|blocks| blocks.len()).ok_or(EditError::Unsupported)?;
+    if len <= 1 {
         return Err(EditError::LastParagraph);
     }
     // `Document::remove_block` appends a blank paragraph when the block it leaves last is a table.
     // That paragraph is born without an id, so a session could not edit it and the inverse would
     // leave it behind: refuse until the replacement's identity travels with the edit.
-    if index + 1 == doc.body.len() && index > 0 && doc.body.get(index - 1).is_some_and(|block| matches!(block.as_ref(), Block::Table(_))) {
+    let blocks = doc.story(story).ok_or(EditError::Unsupported)?;
+    if index + 1 == blocks.len() && index > 0 && blocks.get(index - 1).is_some_and(|block| matches!(block.as_ref(), Block::Table(_))) {
         return Err(EditError::Unsupported);
     }
     // The removed nodes already have ids on every replica; the inverse hands those back instead
     // of minting new ones, so a replay spends nothing from a replica's slice and the restored
     // paragraph keeps the identities the session knew.
-    let removed = doc.block(StoryRef::Body, &Path(path.clone())).ok_or(EditError::Unsupported)?.clone();
-    let restored = block_ids(ids, index, &removed)?;
-    let after = index.checked_sub(1).and_then(|i| ids.id_at(i));
-    doc.remove_block(StoryRef::Body, &Path::top(index)).map_err(|_| EditError::Unsupported)?;
-    ids.removed(index);
-    Ok(Effect { inverse: Edit::InsertBlock { after, block: Box::new(removed), ids: restored.clone() }, touched: restored })
+    let removed = doc.block(story, &Path(path.clone())).ok_or(EditError::Unsupported)?.clone();
+    let restored = block_ids(ids, story, index, &removed)?;
+    let after = index.checked_sub(1).and_then(|i| u32::try_from(i).ok()).and_then(|i| ids.id_for_story(story, &[i]));
+    doc.remove_block(story, &Path::top(index)).map_err(|_| EditError::Unsupported)?;
+    ids.remove_in(story, &[], u32::try_from(index).map_err(|_| EditError::BadOffset)?);
+    Ok(Effect { inverse: Edit::InsertBlock { story, after, block: Box::new(removed), ids: restored.clone() }, touched: restored })
 }
 
-fn insert_block(doc: &mut Document, ids: &mut IdMap, after: Option<BlockId>, block: &Block, minted: &[BlockId]) -> Result<Effect, EditError> {
-    let (container, index) = insertion_point(ids, after)?;
+fn insert_block(
+    doc: &mut Document,
+    ids: &mut IdMap,
+    story: StoryRef,
+    after: Option<BlockId>,
+    block: &Block,
+    minted: &[BlockId],
+) -> Result<Effect, EditError> {
+    let (container, index) = insertion_point(ids, story, after)?;
     let paths = block_node_paths(block);
     if paths.len() != minted.len() {
         return Err(EditError::Mismatch);
@@ -467,12 +546,12 @@ fn insert_block(doc: &mut Document, ids: &mut IdMap, after: Option<BlockId>, blo
     let at = u32::try_from(index).map_err(|_| EditError::BadOffset)?;
     let mut target = container.clone();
     target.push(at);
-    doc.insert_block(StoryRef::Body, &Path(target.clone()), block.clone()).map_err(|_| EditError::Unsupported)?;
-    ids.shift(&container, at, 1);
+    doc.insert_block(story, &Path(target.clone()), block.clone()).map_err(|_| EditError::Unsupported)?;
+    ids.shift_in(story, &container, at, 1);
     for (relative, id) in paths.into_iter().zip(minted) {
         let mut node = target.clone();
         node.extend(relative);
-        ids.put(node, *id);
+        ids.put_in(story, node, *id);
     }
     let id = *minted.first().ok_or(EditError::Mismatch)?;
     Ok(Effect { inverse: Edit::RemoveBlock { block: id }, touched: minted.to_vec() })
@@ -483,10 +562,10 @@ fn insert_block(doc: &mut Document, ids: &mut IdMap, after: Option<BlockId>, blo
 /// `after` names the block to insert after, in the block list that holds it, or a cell to insert
 /// at the cell's first block. `None` is the start of the body. The cell case is how an undo of the
 /// removal of a cell's first paragraph describes a position that has no block before it.
-fn insertion_point(ids: &IdMap, after: Option<BlockId>) -> Result<(Vec<u32>, usize), EditError> {
+fn insertion_point(ids: &IdMap, story: StoryRef, after: Option<BlockId>) -> Result<(Vec<u32>, usize), EditError> {
     let Some(anchor) = after else { return Ok((Vec::new(), 0)) };
-    let path = resolve(ids, anchor)?;
-    if path.is_empty() {
+    let (anchor_story, path) = resolve(ids, anchor)?;
+    if anchor_story != story || path.is_empty() {
         return Err(EditError::Unsupported);
     }
     // A cell path is a multiple of three long: `[table, row, cell]`, or the same tail on a nested
@@ -499,8 +578,15 @@ fn insertion_point(ids: &IdMap, after: Option<BlockId>) -> Result<(Vec<u32>, usi
     Ok((container, index))
 }
 
-fn insert_paragraph(doc: &mut Document, ids: &mut IdMap, after: Option<BlockId>, id: BlockId, text: &str) -> Result<Effect, EditError> {
-    let (container, index) = insertion_point(ids, after)?;
+fn insert_paragraph(
+    doc: &mut Document,
+    ids: &mut IdMap,
+    story: StoryRef,
+    after: Option<BlockId>,
+    id: BlockId,
+    text: &str,
+) -> Result<Effect, EditError> {
+    let (container, index) = insertion_point(ids, story, after)?;
     if ids.path(id).is_some() {
         return Err(EditError::Unsupported);
     }
@@ -508,27 +594,28 @@ fn insert_paragraph(doc: &mut Document, ids: &mut IdMap, after: Option<BlockId>,
     let mut target = container.clone();
     target.push(at);
     let block = Block::Para(Paragraph::with_text(text, CharProps::default()));
-    doc.insert_block(StoryRef::Body, &Path(target.clone()), block).map_err(|_| EditError::BadOffset)?;
-    ids.shift(&container, at, 1);
-    ids.put(target, id);
+    doc.insert_block(story, &Path(target.clone()), block).map_err(|_| EditError::BadOffset)?;
+    ids.shift_in(story, &container, at, 1);
+    ids.put_in(story, target, id);
     Ok(Effect { inverse: Edit::RemoveParagraph { block: id }, touched: vec![id] })
 }
 
-/// The ids the block at top-level `index` already has, in the order [`block_node_paths`] walks it.
-fn block_ids(ids: &IdMap, index: usize, block: &Block) -> Result<Vec<BlockId>, EditError> {
+/// The ids the block at top-level `index` of `story` already has, in the order
+/// [`block_node_paths`] walks it.
+fn block_ids(ids: &IdMap, story: StoryRef, index: usize, block: &Block) -> Result<Vec<BlockId>, EditError> {
     let at = u32::try_from(index).map_err(|_| EditError::BadOffset)?;
     let mut out = Vec::new();
     for relative in block_node_paths(block) {
         let mut node = vec![at];
         node.extend(relative);
-        out.push(ids.id_for(&node).ok_or(EditError::Unsupported)?);
+        out.push(ids.id_for_story(story, &node).ok_or(EditError::Unsupported)?);
     }
     Ok(out)
 }
 
 fn set_format(doc: &mut Document, ids: &mut IdMap, block: BlockId, patch: &FormatPatch) -> Result<Effect, EditError> {
-    let path = resolve(ids, block)?;
-    let para = paragraph(doc, &path)?;
+    let (story, path) = resolve(ids, block)?;
+    let para = paragraph(doc, story, &path)?;
     if let Some(runs) = &patch.runs {
         check_runs(runs, &para.text)?;
     }
@@ -539,7 +626,7 @@ fn set_format(doc: &mut Document, ids: &mut IdMap, block: BlockId, patch: &Forma
         block,
         patch: Box::new(FormatPatch { runs: Some(para.runs.clone()), mark: Some(para.mark.clone()), props: Some(para.props.clone()) }),
     };
-    let para = doc.para_mut(StoryRef::Body, &Path(path)).map_err(|_| EditError::Unsupported)?;
+    let para = doc.para_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
     if let Some(runs) = &patch.runs {
         para.runs = runs.clone();
     }
@@ -554,9 +641,9 @@ fn set_format(doc: &mut Document, ids: &mut IdMap, block: BlockId, patch: &Forma
 }
 
 fn insert_row(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize, row: &Row, minted: &[BlockId]) -> Result<Effect, EditError> {
-    let path = resolve(ids, table)?;
+    let (story, path) = resolve(ids, table)?;
     let at = {
-        let table = table_at(doc, &path)?;
+        let table = table_at(doc, story, &path)?;
         if table.rows.len() >= MAX_ROWS {
             return Err(EditError::Unsupported);
         }
@@ -573,21 +660,21 @@ fn insert_row(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize,
     }
     check_minted(ids, minted)?;
     let at_u32 = u32::try_from(at).map_err(|_| EditError::BadOffset)?;
-    ids.shift(&path, at_u32, 1);
-    doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.rows.insert(at, row.clone());
+    ids.shift_in(story, &path, at_u32, 1);
+    doc.table_mut(story, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.rows.insert(at, row.clone());
     for (relative, id) in paths.into_iter().zip(minted) {
         let mut node = path.clone();
         node.push(at_u32);
         node.extend(relative);
-        ids.put(node, *id);
+        ids.put_in(story, node, *id);
     }
     Ok(Effect { inverse: Edit::RemoveRow { table, index: at }, touched: Vec::new() })
 }
 
 fn remove_row(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize) -> Result<Effect, EditError> {
-    let path = resolve(ids, table)?;
+    let (story, path) = resolve(ids, table)?;
     let row = {
-        let table = table_at(doc, &path)?;
+        let table = table_at(doc, story, &path)?;
         if index >= table.rows.len() {
             return Err(EditError::Gone);
         }
@@ -601,16 +688,16 @@ fn remove_row(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize)
     // The row's nodes already have ids on every replica; the inverse hands those back instead of
     // minting new ones, so replaying a removal spends nothing from a replica's slice and the
     // restored nodes keep the identities the session knew.
-    let restored = row_ids(ids, &path, index, &row)?;
-    doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.rows.remove(index);
-    ids.remove(&path, u32::try_from(index).map_err(|_| EditError::BadOffset)?);
+    let restored = row_ids(ids, story, &path, index, &row)?;
+    doc.table_mut(story, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.rows.remove(index);
+    ids.remove_in(story, &path, u32::try_from(index).map_err(|_| EditError::BadOffset)?);
     Ok(Effect { inverse: Edit::InsertRow { table, index, row, ids: restored }, touched: Vec::new() })
 }
 
 fn insert_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize, minted: &[BlockId]) -> Result<Effect, EditError> {
-    let path = resolve(ids, table)?;
+    let (story, path) = resolve(ids, table)?;
     let plan = {
-        let table = table_at(doc, &path)?;
+        let table = table_at(doc, story, &path)?;
         if table.grid.len() >= MAX_COLS {
             return Err(EditError::Unsupported);
         }
@@ -626,9 +713,9 @@ fn insert_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usi
     }
     check_minted(ids, minted)?;
     let shifts = column_shifts(&path, &plan)?;
-    doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.insert_col(index);
+    doc.table_mut(story, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.insert_col(index);
     // Every row that gains a cell moves its cells at or after it in one pass, not one scan each.
-    ids.shift_many(&shifts);
+    ids.shift_many_in(story, &shifts);
     let mut minted = minted.iter();
     for (r, at) in plan.into_iter().enumerate() {
         let Some(at) = at else { continue };
@@ -637,18 +724,18 @@ fn insert_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usi
         let mut cell_path = with_tail(&path, row);
         cell_path.push(cell);
         let Some(cell_id) = minted.next() else { return Err(EditError::Mismatch) };
-        ids.put(cell_path.clone(), *cell_id);
+        ids.put_in(story, cell_path.clone(), *cell_id);
         let Some(block_id) = minted.next() else { return Err(EditError::Mismatch) };
         let mut block_path = cell_path;
         block_path.push(0);
-        ids.put(block_path, *block_id);
+        ids.put_in(story, block_path, *block_id);
     }
     Ok(Effect { inverse: Edit::RemoveColumn { table, index }, touched: Vec::new() })
 }
 
 fn remove_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize) -> Result<Effect, EditError> {
-    let path = resolve(ids, table)?;
-    let before = table_at(doc, &path)?.clone();
+    let (story, path) = resolve(ids, table)?;
+    let before = table_at(doc, story, &path)?.clone();
     if before.grid.len() <= 1 {
         return Err(EditError::Unsupported);
     }
@@ -658,7 +745,7 @@ fn remove_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usi
     // The inverse is the table whole, so every removed cell (with its text, runs, inline objects
     // and a nested table) comes back exactly, and a vertically merged cell that the removal cut
     // is restored as it was. The author's ids are the ones already on those nodes.
-    let before_ids = table_ids(ids, &path, &before)?;
+    let before_ids = table_ids(ids, story, &path, &before)?;
     let mut after = before.clone();
     after.delete_col(index);
     if after == before {
@@ -691,16 +778,16 @@ fn remove_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usi
             x = x.saturating_add(span);
         }
     }
-    *doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)? = after;
+    *doc.table_mut(story, &Path(path.clone())).map_err(|_| EditError::Unsupported)? = after;
     // A cell removal shifts only cells after it in the same row; rows are independent. Rows the
     // removal empties are then dropped from the end, so an earlier row's index is still its own.
     for (r, i) in cell_removals {
         let row = u32::try_from(r).map_err(|_| EditError::BadOffset)?;
         let cell = u32::try_from(i).map_err(|_| EditError::BadOffset)?;
-        ids.remove(&with_tail(&path, row), cell);
+        ids.remove_in(story, &with_tail(&path, row), cell);
     }
     for r in dropped_rows.into_iter().rev() {
-        ids.remove(&path, u32::try_from(r).map_err(|_| EditError::BadOffset)?);
+        ids.remove_in(story, &path, u32::try_from(r).map_err(|_| EditError::BadOffset)?);
     }
     Ok(Effect { inverse: Edit::ReplaceTable { table, content: Box::new(before), ids: before_ids }, touched: Vec::new() })
 }
@@ -709,46 +796,46 @@ fn remove_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usi
 /// carried; a carried id that already belongs to a node of this table is reused (a restoration),
 /// one that is still live outside it is a collision and the edit is refused before any change.
 fn replace_table(doc: &mut Document, ids: &mut IdMap, table: BlockId, content: &Table, minted: &[BlockId]) -> Result<Effect, EditError> {
-    let path = resolve(ids, table)?;
-    let before = table_at(doc, &path)?.clone();
-    let before_ids = table_ids(ids, &path, &before)?;
+    let (story, path) = resolve(ids, table)?;
+    let before = table_at(doc, story, &path)?.clone();
+    let before_ids = table_ids(ids, story, &path, &before)?;
     let paths = block_node_paths(&Block::Table(content.clone()));
     if paths.len() != minted.len() || minted.first() != Some(&table) {
         return Err(EditError::Mismatch);
     }
-    check_replaceable(ids, &path, minted)?;
-    *doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)? = content.clone();
-    ids.forget_subtree(&path);
+    check_replaceable(ids, story, &path, minted)?;
+    *doc.table_mut(story, &Path(path.clone())).map_err(|_| EditError::Unsupported)? = content.clone();
+    ids.forget_subtree_in(story, &path);
     for (relative, id) in paths.into_iter().zip(minted) {
         let mut node = path.clone();
         node.extend(relative);
-        ids.put(node, *id);
+        ids.put_in(story, node, *id);
     }
     Ok(Effect { inverse: Edit::ReplaceTable { table, content: Box::new(before), ids: before_ids }, touched: vec![table] })
 }
 
 /// The ids the nodes of `table` already have, in the order [`block_node_paths`] walks them.
-fn table_ids(ids: &IdMap, table_path: &[u32], table: &Table) -> Result<Vec<BlockId>, EditError> {
+fn table_ids(ids: &IdMap, story: StoryRef, table_path: &[u32], table: &Table) -> Result<Vec<BlockId>, EditError> {
     let block = Block::Table(table.clone());
     let mut out = Vec::new();
     for relative in block_node_paths(&block) {
         let mut node = table_path.to_vec();
         node.extend(relative);
-        out.push(ids.id_for(&node).ok_or(EditError::Unsupported)?);
+        out.push(ids.id_for_story(story, &node).ok_or(EditError::Unsupported)?);
     }
     Ok(out)
 }
 
 /// A replacement may reuse the ids of the table it replaces (surviving or moved nodes) and mint
 /// new ones, but an id another live node holds would be taken from it: refuse the whole edit.
-fn check_replaceable(ids: &IdMap, table_path: &[u32], minted: &[BlockId]) -> Result<(), EditError> {
+fn check_replaceable(ids: &IdMap, story: StoryRef, table_path: &[u32], minted: &[BlockId]) -> Result<(), EditError> {
     let mut seen = HashSet::with_capacity(minted.len());
     for id in minted {
         if !seen.insert(*id) {
             return Err(EditError::Mismatch);
         }
-        if let Some(current) = ids.path(*id)
-            && !(current.len() >= table_path.len() && current.starts_with(table_path))
+        if let Some((current_story, current)) = ids.address(*id)
+            && !(current_story == story && current.len() >= table_path.len() && current.starts_with(table_path))
         {
             return Err(EditError::Mismatch);
         }
@@ -775,17 +862,17 @@ fn apply_list(
         if !seen.insert(*block) {
             return Err(EditError::Mismatch);
         }
-        let path = resolve(ids, *block)?;
-        let para = paragraph(doc, &path)?;
+        let (story, path) = resolve(ids, *block)?;
+        let para = paragraph(doc, story, &path)?;
         refs.push((*block, para.props.numbering));
-        paths.push(path);
+        paths.push((story, path));
     }
     // Every refusal is decided before the document changes: a taken id of another kind is stale,
     // not something to overwrite.
     let created = ensure_list(doc, kind, num, abstract_id)?;
     let reference = NumRef { num, level };
-    for path in paths {
-        let para = doc.para_mut(StoryRef::Body, &Path(path)).map_err(|_| EditError::Unsupported)?;
+    for (story, path) in paths {
+        let para = doc.para_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
         para.props.numbering = Some(reference);
         para.touch();
     }
@@ -849,14 +936,14 @@ fn restore_list(doc: &mut Document, ids: &mut IdMap, refs: &[(BlockId, Option<Nu
         if !seen.insert(*block) {
             return Err(EditError::Mismatch);
         }
-        let path = resolve(ids, *block)?;
-        if paragraph(doc, &path).is_err() {
+        let (story, path) = resolve(ids, *block)?;
+        if paragraph(doc, story, &path).is_err() {
             return Err(EditError::Unsupported);
         }
-        paths.push(path);
+        paths.push((story, path));
     }
-    for ((_, previous), path) in refs.iter().zip(paths) {
-        let para = doc.para_mut(StoryRef::Body, &Path(path)).map_err(|_| EditError::Unsupported)?;
+    for ((_, previous), (story, path)) in refs.iter().zip(paths) {
+        let para = doc.para_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
         para.props.numbering = *previous;
         para.touch();
     }
@@ -951,8 +1038,8 @@ fn with_tail(path: &[u32], tail: u32) -> Vec<u32> {
     full
 }
 
-fn resolve(ids: &IdMap, block: BlockId) -> Result<Vec<u32>, EditError> {
-    ids.path(block).map(<[u32]>::to_vec).ok_or(EditError::Gone)
+fn resolve(ids: &IdMap, block: BlockId) -> Result<(StoryRef, Vec<u32>), EditError> {
+    ids.address(block).map(|(story, path)| (story, path.to_vec())).ok_or(EditError::Gone)
 }
 
 fn index_of(path: &[u32]) -> Result<usize, EditError> {
@@ -967,12 +1054,12 @@ fn last_index(path: &[u32]) -> Result<usize, EditError> {
     path.last().copied().and_then(|index| usize::try_from(index).ok()).ok_or(EditError::Unsupported)
 }
 
-fn paragraph<'a>(doc: &'a Document, path: &[u32]) -> Result<&'a Paragraph, EditError> {
-    doc.para(StoryRef::Body, &Path(path.to_vec())).ok_or(EditError::Unsupported)
+fn paragraph<'a>(doc: &'a Document, story: StoryRef, path: &[u32]) -> Result<&'a Paragraph, EditError> {
+    doc.para(story, &Path(path.to_vec())).ok_or(EditError::Unsupported)
 }
 
-fn table_at<'a>(doc: &'a Document, path: &[u32]) -> Result<&'a Table, EditError> {
-    doc.table(StoryRef::Body, &Path(path.to_vec())).ok_or(EditError::Unsupported)
+fn table_at<'a>(doc: &'a Document, story: StoryRef, path: &[u32]) -> Result<&'a Table, EditError> {
+    doc.table(story, &Path(path.to_vec())).ok_or(EditError::Unsupported)
 }
 
 /// An offset must be a byte boundary of the paragraph's stored text: the coordinates every
@@ -1021,14 +1108,14 @@ fn check_minted(ids: &IdMap, minted: &[BlockId]) -> Result<(), EditError> {
 }
 
 /// The ids the row at `index` already has, in the order [`row_paths`] walks them.
-fn row_ids(ids: &IdMap, table_path: &[u32], index: usize, row: &Row) -> Result<Vec<BlockId>, EditError> {
+fn row_ids(ids: &IdMap, story: StoryRef, table_path: &[u32], index: usize, row: &Row) -> Result<Vec<BlockId>, EditError> {
     let at = u32::try_from(index).map_err(|_| EditError::BadOffset)?;
     let mut out = Vec::new();
     for relative in row_paths(row) {
         let mut node = table_path.to_vec();
         node.push(at);
         node.extend(relative);
-        out.push(ids.id_for(node.as_slice()).ok_or(EditError::Unsupported)?);
+        out.push(ids.id_for_story(story, node.as_slice()).ok_or(EditError::Unsupported)?);
     }
     Ok(out)
 }
@@ -1059,6 +1146,254 @@ pub fn cell_node_paths(index: usize, cell: &wordcraft_doc::Cell) -> Vec<Vec<u32>
     let mut paths = Vec::new();
     cell_paths(index, cell, &mut paths, 0);
     paths
+}
+
+/// The relative paths of every node a story's block list holds, in the order [`block_node_paths`]
+/// walks each block. A part's blocks are addressed like the body's, one story deep.
+fn story_node_paths(blocks: &Blocks) -> Vec<Vec<u32>> {
+    let mut out = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let Ok(index) = u32::try_from(index) else { continue };
+        for relative in block_node_paths(block) {
+            let mut path = Vec::with_capacity(relative.len() + 1);
+            path.push(index);
+            path.extend(relative);
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// The ids the nodes of a story's blocks already have, in the order [`story_node_paths`] walks
+/// them.
+fn story_ids(ids: &IdMap, story: StoryRef, blocks: &Blocks) -> Result<Vec<BlockId>, EditError> {
+    story_node_paths(blocks).into_iter().map(|path| ids.id_for_story(story, &path).ok_or(EditError::Unsupported)).collect()
+}
+
+/// Append `revision` to the document's revisions and return the index the markers refer to.
+///
+/// Every replica applies the same edits in the same order, so the index is the same on all of
+/// them without carrying it on the wire. Revisions are never removed (a marker would then point at
+/// another entry), so an undo clears the marker instead.
+fn register_revision(doc: &mut Document, revision: &Revision) -> Result<u32, EditError> {
+    let index = u32::try_from(doc.revisions.len()).map_err(|_| EditError::Exhausted)?;
+    doc.revisions.push(revision.clone());
+    Ok(index)
+}
+
+fn track_insert(doc: &mut Document, ids: &mut IdMap, block: BlockId, at: usize, text: &str, revision: &Revision) -> Result<Effect, EditError> {
+    if text.is_empty() || revision.kind != RevisionKind::Insert {
+        return Err(EditError::Unsupported);
+    }
+    let (story, path) = resolve(ids, block)?;
+    let para = paragraph(doc, story, &path)?;
+    check_offset(para, at)?;
+    let index = register_revision(doc, revision)?;
+    let props = CharProps { ins: Some(index), ..CharProps::default() };
+    let end = doc.insert_text(&Pos::new(story, Path(path), at), text, &props).map_err(|_| EditError::BadOffset)?.off;
+    Ok(Effect { inverse: Edit::DeleteRange { block, from: at, to: end }, touched: vec![block] })
+}
+
+fn track_delete(doc: &mut Document, ids: &mut IdMap, block: BlockId, from: usize, to: usize, revision: &Revision) -> Result<Effect, EditError> {
+    if revision.kind != RevisionKind::Delete {
+        return Err(EditError::Unsupported);
+    }
+    let (story, path) = resolve(ids, block)?;
+    let previous = {
+        let para = paragraph(doc, story, &path)?;
+        if from > to {
+            return Err(EditError::BadOffset);
+        }
+        check_offset(para, from)?;
+        check_offset(para, to)?;
+        if from == to {
+            return Err(EditError::Unsupported);
+        }
+        marks_in(para, from, to)
+    };
+    let index = register_revision(doc, revision)?;
+    let para = doc.para_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
+    para.format(from, to, &|props| props.del = Some(index)).map_err(|_| EditError::BadOffset)?;
+    Ok(Effect { inverse: Edit::SetRevisionMarks { block, marks: previous }, touched: vec![block] })
+}
+
+fn set_revision_marks(
+    doc: &mut Document,
+    ids: &mut IdMap,
+    block: BlockId,
+    marks: &[(usize, usize, Option<u32>, Option<u32>)],
+) -> Result<Effect, EditError> {
+    let (story, path) = resolve(ids, block)?;
+    let (text_len, previous) = {
+        let para = paragraph(doc, story, &path)?;
+        let mut previous = Vec::new();
+        let mut end = 0usize;
+        for (from, to, _, _) in marks {
+            if from >= to || *from < end {
+                return Err(EditError::Mismatch);
+            }
+            check_offset(para, *from)?;
+            check_offset(para, *to)?;
+            end = *to;
+            previous.extend(marks_in(para, *from, *to));
+        }
+        (para.text.len(), previous)
+    };
+    let _ = text_len;
+    let para = doc.para_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
+    for (from, to, ins, del) in marks {
+        para.format(*from, *to, &|props| {
+            props.ins = *ins;
+            props.del = *del;
+        })
+        .map_err(|_| EditError::BadOffset)?;
+    }
+    Ok(Effect { inverse: Edit::SetRevisionMarks { block, marks: previous }, touched: vec![block] })
+}
+
+/// The tracked marks of `from..to`, in run order, clipped to the span: what
+/// [`Edit::SetRevisionMarks`] has to put back.
+fn marks_in(para: &Paragraph, from: usize, to: usize) -> Vec<(usize, usize, Option<u32>, Option<u32>)> {
+    let mut out = Vec::new();
+    for (range, props) in para.run_ranges() {
+        let a = range.start.max(from);
+        let b = range.end.min(to);
+        if a < b {
+            out.push((a, b, props.ins, props.del));
+        }
+    }
+    out
+}
+
+fn insert_comment(
+    doc: &mut Document,
+    ids: &mut IdMap,
+    id: u32,
+    comment: &Comment,
+    blocks: &Blocks,
+    minted: &[BlockId],
+    anchors: &[CommentAnchor],
+) -> Result<Effect, EditError> {
+    if comment.part == 0 || doc.comments.contains_key(&id) || doc.parts.contains_key(&comment.part) || blocks.is_empty() {
+        return Err(EditError::Unsupported);
+    }
+    let mut starts = 0usize;
+    let mut ends = 0usize;
+    for anchor in anchors {
+        let (story, path) = resolve(ids, anchor.block)?;
+        let para = paragraph(doc, story, &path)?;
+        check_offset(para, anchor.at)?;
+        if anchor.end { ends += 1 } else { starts += 1 }
+    }
+    if starts != 1 || ends != 1 {
+        return Err(EditError::Mismatch);
+    }
+    let start = anchors.iter().find(|anchor| !anchor.end).ok_or(EditError::Mismatch)?;
+    let end = anchors.iter().find(|anchor| anchor.end).ok_or(EditError::Mismatch)?;
+    if start.at > end.at {
+        return Err(EditError::BadOffset);
+    }
+    let paths = story_node_paths(blocks);
+    if paths.len() != minted.len() {
+        return Err(EditError::Mismatch);
+    }
+    check_minted(ids, minted)?;
+    doc.parts.insert(comment.part, Part { kind: PartKind::Comment, blocks: blocks.clone(), body: Default::default() });
+    doc.comments.insert(id, comment.clone());
+    for (path, node) in paths.into_iter().zip(minted) {
+        ids.put_in(StoryRef::Part(comment.part), path, *node);
+    }
+    // The end goes in first, then the start: inserting the start at or before it moves the end's
+    // stored offset by one placeholder, which is exactly the frame the anchors are read in. Two
+    // markers at one offset leave the start first in object order (the order a comment is read in).
+    for anchor in anchors.iter().filter(|anchor| anchor.end).chain(anchors.iter().filter(|anchor| !anchor.end)) {
+        let (story, path) = resolve(ids, anchor.block)?;
+        let object = if anchor.end { InlineObject::CommentEnd { id } } else { InlineObject::CommentStart { id } };
+        doc.insert_object(&Pos::new(story, Path(path), anchor.at), object, &CharProps::default()).map_err(|_| EditError::BadOffset)?;
+    }
+    // The inverse reads the markers as they now sit and converts them back to the stable frame, so
+    // a removal after other edits still names the right offsets.
+    let inverse_anchors = text_anchors(doc, ids, id)?;
+    Ok(Effect { inverse: Edit::RemoveComment { id, anchors: inverse_anchors }, touched: Vec::new() })
+}
+
+/// The stored markers of comment `id`, converted to [`CommentAnchor`]'s frame (the paragraph text
+/// without this comment's own two markers).
+fn text_anchors(doc: &Document, ids: &IdMap, id: u32) -> Result<Vec<CommentAnchor>, EditError> {
+    let mut start: Option<(BlockId, usize)> = None;
+    let mut end: Option<(BlockId, usize)> = None;
+    let stories = std::iter::once(StoryRef::Body).chain(doc.parts.keys().map(|part| StoryRef::Part(*part)));
+    for story in stories {
+        for path in doc.para_paths(story) {
+            let Some(para) = doc.para(story, &path) else { continue };
+            let Some(block) = ids.id_for_story(story, &path.0) else { continue };
+            for (at, object) in para.objects_with_offsets() {
+                match object {
+                    InlineObject::CommentStart { id: found } if *found == id => start = Some((block, at)),
+                    InlineObject::CommentEnd { id: found } if *found == id => end = Some((block, at)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let (start_block, start_at) = start.ok_or(EditError::Unsupported)?;
+    let (end_block, end_stored) = end.ok_or(EditError::Unsupported)?;
+    let end_at = if start_block == end_block && start_at <= end_stored {
+        end_stored.checked_sub(OBJ.len_utf8()).ok_or(EditError::BadOffset)?
+    } else {
+        end_stored
+    };
+    Ok(vec![CommentAnchor { block: start_block, at: start_at, end: false }, CommentAnchor { block: end_block, at: end_at, end: true }])
+}
+
+fn remove_comment(doc: &mut Document, ids: &mut IdMap, id: u32, anchors: &[CommentAnchor]) -> Result<Effect, EditError> {
+    let comment = doc.comments.get(&id).cloned().ok_or(EditError::Gone)?;
+    // A reply whose parent is gone would be unaddressable; a thread is removed bottom-up.
+    if doc.comments.values().any(|other| other.parent == Some(id)) {
+        return Err(EditError::Unsupported);
+    }
+    let blocks = doc.parts.get(&comment.part).map(|part| part.blocks.clone()).ok_or(EditError::Unsupported)?;
+    let part_ids = story_ids(ids, StoryRef::Part(comment.part), &blocks)?;
+    let start = anchors.iter().find(|anchor| !anchor.end).ok_or(EditError::Mismatch)?;
+    let end = anchors.iter().find(|anchor| anchor.end).ok_or(EditError::Mismatch)?;
+    // The markers must still be where the anchors say: a marker another edit moved or a deletion
+    // took is stale, never removed at an offset that now holds a different object. The end's
+    // stored offset is one placeholder past its anchor when the start precedes it in that
+    // paragraph.
+    let mut resolved = Vec::with_capacity(2);
+    for (anchor, extra) in [(start, 0usize), (end, usize::from(start.block == end.block && start.at <= end.at) * OBJ.len_utf8())] {
+        let (story, path) = resolve(ids, anchor.block)?;
+        let para = paragraph(doc, story, &path)?;
+        let stored = anchor.at.checked_add(extra).ok_or(EditError::BadOffset)?;
+        check_offset(para, stored)?;
+        let want = if anchor.end { InlineObject::CommentEnd { id } } else { InlineObject::CommentStart { id } };
+        if para.object_at(stored) != Some(&want) {
+            return Err(EditError::Stale);
+        }
+        resolved.push((story, path, stored));
+    }
+    // Remove from the highest offset down, so an earlier offset in the same paragraph is valid.
+    resolved.sort_by_key(|(_, _, at)| std::cmp::Reverse(*at));
+    for (story, path, at) in resolved {
+        let para = doc.para_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
+        para.delete(at, at.saturating_add(OBJ.len_utf8())).map_err(|_| EditError::BadOffset)?;
+    }
+    doc.parts.remove(&comment.part);
+    doc.comments.remove(&id);
+    // The comment story's nodes are gone with it; a restoration registers the same ids again.
+    ids.forget_subtree_in(StoryRef::Part(comment.part), &[]);
+    Ok(Effect {
+        inverse: Edit::InsertComment { id, comment: Box::new(comment), blocks: Box::new(blocks), ids: part_ids, anchors: anchors.to_vec() },
+        touched: Vec::new(),
+    })
+}
+
+fn set_comment_resolved(doc: &mut Document, id: u32, resolved: bool) -> Result<Effect, EditError> {
+    let previous = doc.comments.get(&id).ok_or(EditError::Gone)?.resolved;
+    if let Some(comment) = doc.comments.get_mut(&id) {
+        comment.resolved = resolved;
+    }
+    Ok(Effect { inverse: Edit::SetCommentResolved { id, resolved: previous }, touched: Vec::new() })
 }
 
 #[cfg(test)]
@@ -1505,7 +1840,7 @@ mod tests {
         let mut ids = IdMap::bind(&doc, 1);
         let cell_paragraph = ids.id_for(&[0, 0, 0, 0]).expect("cell A");
         let minted = ids.allocate().expect("room");
-        apply(&mut doc, &mut ids, &Edit::InsertParagraph { after: Some(cell_paragraph), id: minted, text: "second".into() })
+        apply(&mut doc, &mut ids, &Edit::InsertParagraph { story: StoryRef::Body, after: Some(cell_paragraph), id: minted, text: "second".into() })
             .expect("the paragraph lands inside the cell");
         assert_eq!(ids.path(minted), Some(&[0, 0, 0, 1][..]), "the new paragraph took the next cell slot");
         let cell = &doc.table(StoryRef::Body, &Path::top(0)).expect("the table").rows[0].cells[0];
@@ -1585,5 +1920,130 @@ mod tests {
         apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
         assert_eq!(ids.path(old_b), Some(&[0, 0, 1, 0][..]), "the inverse restores the old identity");
         assert_eq!(cell_text_one(&doc, 0), "A", "and its content");
+    }
+}
+
+#[cfg(test)]
+mod increment5_tests {
+    use super::*;
+    use crate::ids::IdMap;
+    use std::sync::Arc;
+    use wordcraft_doc::props::CharProps;
+    use wordcraft_doc::{Block, Comment, Paragraph, PartKind, Revision, RevisionKind};
+
+    fn document(texts: &[&str]) -> Document {
+        let mut doc = Document::new();
+        doc.body.clear();
+        for text in texts {
+            doc.body.push(Arc::new(Block::Para(Paragraph::with_text(text, CharProps::default()))));
+        }
+        doc
+    }
+
+    fn note_document(text: &str) -> (Document, u32) {
+        let mut doc = document(&["body"]);
+        let part = doc.add_part(PartKind::Footnote, vec![Arc::new(Block::Para(Paragraph::with_text(text, CharProps::default())))]);
+        (doc, part)
+    }
+
+    #[test]
+    fn a_footnote_paragraph_is_addressed_like_a_body_one() {
+        let (mut doc, part) = note_document("note");
+        let mut ids = IdMap::bind(&doc, 1);
+        let note = ids.id_for_story(StoryRef::Part(part), &[0]).expect("the footnote paragraph has an id");
+        assert_eq!(ids.story(note), Some(StoryRef::Part(part)));
+        let effect = apply(&mut doc, &mut ids, &Edit::InsertText { block: note, at: 4, text: " added".into() }).expect("typing in the note lands");
+        assert_eq!(doc.para(StoryRef::Part(part), &Path::top(0)).expect("the note").plain_text(), "note added");
+        apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
+        assert_eq!(doc.para(StoryRef::Part(part), &Path::top(0)).expect("the note").plain_text(), "note");
+    }
+
+    #[test]
+    fn a_paragraph_is_inserted_at_the_start_of_a_part_and_removed_again() {
+        let (mut doc, part) = note_document("second");
+        let mut ids = IdMap::bind(&doc, 1);
+        let second = ids.id_for_story(StoryRef::Part(part), &[0]).expect("the note paragraph");
+        let minted = ids.allocate().expect("room");
+        let effect = apply(&mut doc, &mut ids, &Edit::InsertParagraph { story: StoryRef::Part(part), after: None, id: minted, text: "first".into() })
+            .expect("the paragraph lands at the start of the note");
+        let blocks = &doc.parts.get(&part).expect("the part").blocks;
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].as_para().map(Paragraph::plain_text).as_deref(), Some("first"));
+        assert_eq!(ids.id_for_story(StoryRef::Part(part), &[0]), Some(minted));
+        assert_eq!(ids.id_for_story(StoryRef::Part(part), &[1]), Some(second), "the old paragraph moved down and kept its id");
+        apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
+        assert_eq!(ids.id_for_story(StoryRef::Part(part), &[0]), Some(second), "the old id is back on its node");
+    }
+
+    #[test]
+    fn a_comment_is_created_edited_and_restored_exactly() {
+        let mut doc = document(&["hello world"]);
+        let mut ids = IdMap::bind(&doc, 1);
+        let block = ids.id_at(0).expect("the paragraph");
+        let part = wordcraft_doc::free_id(doc.parts.keys().next_back().copied(), doc.parts.keys().copied(), 1).expect("a free part id");
+        let comment = Comment { author: "alice".into(), initials: "A".into(), date: "2026-12-08T00:00:00Z".into(), part, ..Comment::default() };
+        let blocks = vec![Arc::new(Block::Para(Paragraph::with_text("why?", CharProps::default())))];
+        let minted = ids.allocate_many(1).expect("room for the comment paragraph");
+        let anchors = vec![CommentAnchor { block, at: 0, end: false }, CommentAnchor { block, at: 5, end: true }];
+        let created = apply(
+            &mut doc,
+            &mut ids,
+            &Edit::InsertComment {
+                id: 9,
+                comment: Box::new(comment.clone()),
+                blocks: Box::new(blocks),
+                ids: minted.clone(),
+                anchors: anchors.clone(),
+            },
+        )
+        .expect("the comment lands");
+        assert!(doc.comments.contains_key(&9));
+        assert_eq!(ids.id_for_story(StoryRef::Part(part), &[0]), Some(minted[0]), "the comment paragraph is addressed");
+        let body = doc.para(StoryRef::Body, &Path::top(0)).expect("the body paragraph");
+        assert!(matches!(body.object_at(0), Some(InlineObject::CommentStart { id: 9 })));
+        assert!(matches!(body.object_at(8), Some(InlineObject::CommentEnd { id: 9 })), "the end sits after 'hello', one placeholder past its anchor");
+
+        // The comment's text is an ordinary paragraph edit.
+        apply(&mut doc, &mut ids, &Edit::InsertText { block: minted[0], at: 4, text: "!".into() }).expect("the comment text changes");
+        assert_eq!(doc.para(StoryRef::Part(part), &Path::top(0)).expect("the comment").plain_text(), "why?!");
+
+        let removed = apply(&mut doc, &mut ids, &created.inverse).expect("the comment is removed");
+        assert!(!doc.comments.contains_key(&9));
+        assert!(!doc.parts.contains_key(&part));
+        assert_eq!(doc.para(StoryRef::Body, &Path::top(0)).expect("the body").objects, Vec::new(), "both markers are gone");
+        apply(&mut doc, &mut ids, &removed.inverse).expect("the inverse puts the comment back");
+        assert!(doc.comments.contains_key(&9));
+        assert_eq!(doc.para(StoryRef::Part(part), &Path::top(0)).expect("the comment").plain_text(), "why?!", "the text came back");
+        let body = doc.para(StoryRef::Body, &Path::top(0)).expect("the body paragraph");
+        assert!(matches!(body.object_at(0), Some(InlineObject::CommentStart { id: 9 })));
+    }
+
+    #[test]
+    fn tracked_changes_mark_and_clear_through_their_inverses() {
+        let mut doc = document(&["abcdef"]);
+        let mut ids = IdMap::bind(&doc, 1);
+        let block = ids.id_at(0).expect("the paragraph");
+
+        let deletion = Revision::new(RevisionKind::Delete, "alice", "2026-12-08T00:00:00Z");
+        let marked =
+            apply(&mut doc, &mut ids, &Edit::TrackDelete { block, from: 1, to: 4, revision: Box::new(deletion) }).expect("the deletion is marked");
+        let para = doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+        assert_eq!(para.deleted_ranges(), vec![1..4], "the span is marked, not removed");
+        assert_eq!(doc.revisions.len(), 1);
+        let cleared = apply(&mut doc, &mut ids, &marked.inverse).expect("the marks are cleared");
+        assert!(doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph").deleted_ranges().is_empty());
+        apply(&mut doc, &mut ids, &cleared.inverse).expect("the undo of the undo re-marks");
+        assert_eq!(doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph").deleted_ranges(), vec![1..4]);
+
+        let insertion = Revision::new(RevisionKind::Insert, "bob", "2026-12-08T00:01:00Z");
+        let inserted = apply(&mut doc, &mut ids, &Edit::TrackInsert { block, at: 6, text: "ghi".into(), revision: Box::new(insertion) })
+            .expect("the insertion is marked");
+        let para = doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+        assert!(para.run_ranges().any(|(range, props)| range.end == 9 && props.ins.is_some()), "the typed run carries the revision");
+        let undone = apply(&mut doc, &mut ids, &inserted.inverse).expect("the insertion is undoed");
+        assert_eq!(doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph").plain_text(), "abcdef");
+        apply(&mut doc, &mut ids, &undone.inverse).expect("the redo restores the tracked run");
+        let para = doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+        assert!(para.run_ranges().any(|(range, props)| range.end == 9 && props.ins.is_some()));
     }
 }

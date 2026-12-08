@@ -20,11 +20,21 @@
 //! caller rebuilds the edit against the paragraph's text after syncing — resubmitting the same
 //! bytes can address characters somebody else inserted.
 
-use wordcraft_doc::{Block, Document, ListKind, Path, StoryRef, Table, free_id};
+use wordcraft_doc::{Block, Comment, Document, ListKind, Paragraph, Path, Revision, RevisionKind, StoryRef, Table, free_id, para_block};
 
-use crate::edit::{Edit, apply, column_cells_created};
+use crate::edit::{CommentAnchor, Edit, apply, column_cells_created};
 use crate::ids::{BlockId, IdMap, block_node_paths, row_paths};
 use crate::seam::{Delivery, Peer, Recovered, Refusal, RefusalCode, Role, Session};
+
+/// Who wrote a comment: the fields RFC-0020 carries with it in a deployment (the session's own
+/// identity and clock). Grouped so [`DocSession::add_comment`] keeps a readable signature.
+#[derive(Clone, Copy, Debug)]
+pub struct CommentDraft<'a> {
+    pub author: &'a str,
+    pub initials: &'a str,
+    /// ISO 8601.
+    pub date: &'a str,
+}
 
 /// A joined replica of the document.
 pub struct DocSession {
@@ -112,10 +122,17 @@ impl DocSession {
         Ok(self.version)
     }
 
-    /// Insert a paragraph after `after` (or at the top), minting its id first.
+    /// Insert a paragraph after `after` (or at the start of its story), minting its id first.
     pub fn insert_paragraph(&mut self, after: Option<BlockId>, text: &str) -> Result<BlockId, Refusal> {
+        let story = after.and_then(|id| self.ids.story(id)).unwrap_or(StoryRef::Body);
+        self.insert_paragraph_in(story, after, text)
+    }
+
+    /// Insert a paragraph into `story` after `after` (or at its start), minting its id first. A
+    /// footnote, text box or comment paragraph is inserted the same way a body one is.
+    pub fn insert_paragraph_in(&mut self, story: StoryRef, after: Option<BlockId>, text: &str) -> Result<BlockId, Refusal> {
         let id = self.next_block_id()?;
-        self.submit(Edit::InsertParagraph { after, id, text: text.to_owned() })?;
+        self.submit(Edit::InsertParagraph { story, after, id, text: text.to_owned() })?;
         Ok(id)
     }
 
@@ -123,8 +140,8 @@ impl DocSession {
     /// (formatting and cell widths from row `like`, empty text), and mint the ids of everything
     /// the row holds.
     pub fn insert_row(&mut self, table: BlockId, index: usize, like: usize) -> Result<usize, Refusal> {
-        let path = self.ids.path(table).ok_or_else(|| Refusal::new(RefusalCode::Gone, "the table is gone"))?.to_vec();
-        let current = self.doc.table(StoryRef::Body, &Path(path)).ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the node is not a table"))?;
+        let (story, path) = self.address(table)?;
+        let current = self.doc.table(story, &Path(path)).ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the node is not a table"))?;
         let mut copy = current.clone();
         copy.insert_row(index, like);
         let row = copy.rows.get(index).cloned().ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "the row index is past the table"))?;
@@ -135,8 +152,8 @@ impl DocSession {
 
     /// Insert a grid column at `index`, minting the ids of every cell it creates.
     pub fn insert_column(&mut self, table: BlockId, index: usize) -> Result<usize, Refusal> {
-        let path = self.ids.path(table).ok_or_else(|| Refusal::new(RefusalCode::Gone, "the table is gone"))?.to_vec();
-        let current = self.doc.table(StoryRef::Body, &Path(path)).ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the node is not a table"))?;
+        let (story, path) = self.address(table)?;
+        let current = self.doc.table(story, &Path(path)).ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the node is not a table"))?;
         let ids = self.ids.allocate_many(column_cells_created(current, index).saturating_mul(2))?;
         self.submit(Edit::InsertColumn { table, index, ids })?;
         Ok(index)
@@ -195,8 +212,13 @@ impl DocSession {
     }
 
     fn table_copy(&self, table: BlockId) -> Result<Table, Refusal> {
-        let path = self.ids.path(table).ok_or_else(|| Refusal::new(RefusalCode::Gone, "the table is gone"))?;
-        self.doc.table(StoryRef::Body, &Path(path.to_vec())).cloned().ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the node is not a table"))
+        let (story, path) = self.address(table)?;
+        self.doc.table(story, &Path(path)).cloned().ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the node is not a table"))
+    }
+
+    /// The story and path the id is at, or `Gone`.
+    fn address(&self, id: BlockId) -> Result<(StoryRef, Vec<u32>), Refusal> {
+        self.ids.address(id).map(|(story, path)| (story, path.to_vec())).ok_or_else(|| Refusal::new(RefusalCode::Gone, "the node is gone"))
     }
 
     /// The list an application of `kind` should use: an existing list of that kind, or the ids of
@@ -227,6 +249,116 @@ impl DocSession {
     pub fn apply_list(&mut self, blocks: &[BlockId], kind: ListKind, level: u8) -> Result<u64, Refusal> {
         let (num, abstract_id) = self.list_target(kind)?;
         self.submit(Edit::ApplyList { blocks: blocks.to_vec(), level, kind, num, abstract_id })
+    }
+
+    /// Add a comment on `from..to` of a paragraph, with `text` as its story.
+    ///
+    /// The part id, the comment id and the ids of the comment paragraph are this replica's
+    /// choices, carried by the edit, so every replica creates the same comment. The text can be
+    /// edited afterwards through [`DocSession::comment_paragraph`] like any other paragraph.
+    pub fn add_comment(&mut self, block: BlockId, from: usize, to: usize, text: &str, who: CommentDraft<'_>) -> Result<u32, Refusal> {
+        let (story, path) = self.address(block)?;
+        let para =
+            self.doc.para(story, &Path(path)).ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the comment anchor is not a paragraph"))?;
+        if from > to || to > para.text.len() || !para.text.is_char_boundary(from) || !para.text.is_char_boundary(to) {
+            return Err(Refusal::new(RefusalCode::BadRequest, "the comment range is past the paragraph or inside a character"));
+        }
+        let part = free_id(self.doc.parts.keys().next_back().copied(), self.doc.parts.keys().copied(), 1)
+            .ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "no free part id"))?;
+        let id = free_id(self.doc.comments.keys().next_back().copied(), self.doc.comments.keys().copied(), 0)
+            .ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "no free comment id"))?;
+        let ids = self.ids.allocate_many(1)?;
+        let comment = Comment {
+            author: who.author.to_owned(),
+            initials: who.initials.to_owned(),
+            date: who.date.to_owned(),
+            date_utc: Some(who.date.to_owned()),
+            parent: None,
+            resolved: false,
+            part,
+            ..Comment::default()
+        };
+        let blocks = vec![para_block(Paragraph::with_text(text, Default::default()))];
+        let anchors = vec![CommentAnchor { block, at: from, end: false }, CommentAnchor { block, at: to, end: true }];
+        self.submit(Edit::InsertComment { id, comment: Box::new(comment), blocks: Box::new(blocks), ids, anchors })?;
+        Ok(id)
+    }
+
+    /// The id of the paragraph that holds comment `id`'s text, for a text or formatting edit.
+    pub fn comment_paragraph(&self, id: u32) -> Option<BlockId> {
+        let part = self.doc.comments.get(&id)?.part;
+        self.ids.id_for_story(StoryRef::Part(part), &[0])
+    }
+
+    /// Remove comment `id`, with its anchors and its text story. A comment with replies is refused
+    /// until thread removal is modelled: deleting a parent would leave a reply whose parent id is
+    /// gone.
+    pub fn remove_comment(&mut self, id: u32) -> Result<u64, Refusal> {
+        if !self.doc.comments.contains_key(&id) {
+            return Err(Refusal::new(RefusalCode::Gone, "the comment is gone"));
+        }
+        if self.doc.comments.values().any(|comment| comment.parent == Some(id)) {
+            return Err(Refusal::new(RefusalCode::Unsupported, "the comment has replies; remove them first"));
+        }
+        let anchors = self.comment_anchors(id)?;
+        self.submit(Edit::RemoveComment { id, anchors })
+    }
+
+    /// Mark comment `id` resolved or unresolved.
+    pub fn set_comment_resolved(&mut self, id: u32, resolved: bool) -> Result<u64, Refusal> {
+        self.submit(Edit::SetCommentResolved { id, resolved })
+    }
+
+    /// The anchors of comment `id` in every story, in text order.
+    fn comment_anchors(&self, id: u32) -> Result<Vec<CommentAnchor>, Refusal> {
+        let stories = std::iter::once(StoryRef::Body).chain(self.doc.parts.keys().map(|part| StoryRef::Part(*part)));
+        let mut anchors = Vec::new();
+        for story in stories {
+            for path in self.doc.para_paths(story) {
+                let Some(para) = self.doc.para(story, &path) else { continue };
+                let block =
+                    self.ids.id_for_story(story, &path.0).ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "a comment anchor has no id"))?;
+                for (at, object) in para.objects_with_offsets() {
+                    match object {
+                        wordcraft_doc::InlineObject::CommentStart { id: found } if *found == id => {
+                            anchors.push(CommentAnchor { block, at, end: false });
+                        }
+                        wordcraft_doc::InlineObject::CommentEnd { id: found } if *found == id => {
+                            anchors.push(CommentAnchor { block, at, end: true });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if anchors.is_empty() {
+            return Err(Refusal::new(RefusalCode::Unsupported, "the comment has no anchor the adapter can address"));
+        }
+        // `CommentAnchor` is read in the frame without this comment's own two markers: the end
+        // loses one placeholder when the start precedes it in the same paragraph.
+        let start =
+            anchors.iter().find(|anchor| !anchor.end).ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the comment has no start anchor"))?;
+        let end = anchors.iter().find(|anchor| anchor.end).ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the comment has no end anchor"))?;
+        let mut out = vec![start.clone(), end.clone()];
+        if start.block == end.block
+            && start.at <= end.at
+            && let Some(anchor) = out.get_mut(1)
+        {
+            anchor.at = anchor.at.saturating_sub(wordcraft_doc::para::OBJ.len_utf8());
+        }
+        Ok(out)
+    }
+
+    /// Insert `text` at `at` as a tracked insertion by `author` at `date`.
+    pub fn track_insert(&mut self, block: BlockId, at: usize, text: &str, author: &str, date: &str) -> Result<u64, Refusal> {
+        let revision = Revision::new(RevisionKind::Insert, author, date);
+        self.submit(Edit::TrackInsert { block, at, text: text.to_owned(), revision: Box::new(revision) })
+    }
+
+    /// Mark `from..to` as a tracked deletion by `author` at `date`, keeping the text.
+    pub fn track_delete(&mut self, block: BlockId, from: usize, to: usize, author: &str, date: &str) -> Result<u64, Refusal> {
+        let revision = Revision::new(RevisionKind::Delete, author, date);
+        self.submit(Edit::TrackDelete { block, from, to, revision: Box::new(revision) })
     }
 
     /// Apply every operation the relay sequenced after this replica's version.
