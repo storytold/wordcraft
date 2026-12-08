@@ -896,6 +896,25 @@ mod editing_tests {
         }
     }
 
+    /// #9943 review: Shift+Enter (`text.lineBreak`) in a one-line control adds no line, and in a
+    /// multi-line one it breaks the line.
+    #[test]
+    fn a_line_break_does_nothing_in_a_one_line_control() {
+        for (multi_line, breaks) in [(false, 0), (true, 1)] {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            run(&mut s, "text.insert", json!({"text": "Name: "}));
+            run(&mut s, "developer.plainText", json!({"title": "Name", "tag": "name"}));
+            run(&mut s, "developer.properties", json!({"control": "name", "multiLine": multi_line}));
+            run(&mut s, "caret.right", json!({}));
+            run(&mut s, "text.insert", json!({"text": "Ada"}));
+            run(&mut s, "text.lineBreak", json!({}));
+            run(&mut s, "text.insert", json!({"text": "Lovelace"}));
+            let text = s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().plain_text();
+            assert_eq!(text.matches('\n').count(), breaks, "multi-line control: {multi_line}: {text:?}");
+            assert!(text.contains("Ada") && text.contains("Lovelace"));
+        }
+    }
+
     #[test]
     fn typing_replaces_the_placeholder_and_emptying_brings_it_back() {
         let mut s = Session::new(wordcraft_doc::Document::new());

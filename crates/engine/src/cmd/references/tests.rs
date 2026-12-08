@@ -1310,3 +1310,37 @@ fn output_gives_every_reference_its_bookmarks_text() {
     assert_eq!(results, expected);
     assert_eq!(results, ["First target", "Second target", "First target", REFERENCE_NOT_FOUND, "First target"]);
 }
+
+/// #9927: a file from elsewhere may not define the contents and caption styles. The commands that
+/// put paragraphs in them bring them in, so no paragraph names a style the document lacks.
+#[test]
+fn a_contents_table_and_a_caption_bring_the_styles_they_use() {
+    let mut doc = wordcraft_doc::Document::new();
+    let gone: Vec<String> =
+        doc.styles.styles.iter().map(|st| st.id.clone()).filter(|id| id.starts_with("TOC") || id == "Caption" || id == "Heading1").collect();
+    for id in &gone {
+        std::sync::Arc::make_mut(&mut doc.styles).remove(id);
+    }
+    let mut s = Session::new(doc);
+    for (text, style) in [("One", "Heading 2"), ("Two", "Heading 3"), ("Body", "Normal")] {
+        s.run("text.insert", &json!({"text": text})).unwrap();
+        s.run("para.style", &json!({"style": style})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+    }
+    s.run("references.caption", &json!({"label": "Table", "text": "A caption"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    let used: std::collections::BTreeSet<String> =
+        s.doc.para_paths(StoryRef::Body).iter().filter_map(|p| s.doc.para(StoryRef::Body, p)?.props.style.clone()).collect();
+    for id in ["TOCHeading", "TOC2", "TOC3", "Caption"] {
+        assert!(used.contains(id), "{id} is used: {used:?}");
+    }
+    let undefined: Vec<&String> = used.iter().filter(|id| s.doc.styles.get(id).is_none()).collect();
+    assert!(undefined.is_empty(), "styles used without a definition: {undefined:?}");
+    // The contents heading's style is based on Heading 1, which comes with it; a level with no
+    // entry stays out.
+    assert!(s.doc.styles.get("Heading1").is_some());
+    assert!(s.doc.styles.get("TOC1").is_none() && s.doc.styles.get("TOC4").is_none());
+    let indent = |id: &str| s.doc.styles.get(id).and_then(|st| st.para.indent_left).unwrap_or(0.0);
+    assert!(indent("TOC3") > indent("TOC2"), "a deeper level is indented further");
+}
