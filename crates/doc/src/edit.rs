@@ -814,7 +814,7 @@ impl Document {
     /// start of the merged cell, since a covered cell shows nothing and a file has no place for
     /// what it holds. `Ok(None)` when no cell on the way to `pos` is covered (a continuation with no
     /// merged cell above it is not), an error when the merged cell has no paragraph to start with.
-    fn covered_target(&self, pos: &Pos) -> Result<Option<Pos>> {
+    pub fn covered_target(&self, pos: &Pos) -> Result<Option<Pos>> {
         let Some(mut blocks) = self.story(pos.story) else { return Ok(None) };
         let path: &[u32] = &pos.path.0;
         for (depth, step) in pos.path.parent().chunks(3).enumerate() {

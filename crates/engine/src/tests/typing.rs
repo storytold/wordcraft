@@ -2680,6 +2680,38 @@ fn typing_rtl_letters_into_an_empty_paragraph_makes_it_rtl() {
     assert!(x < 300.0, "left-to-right paragraph: caret at {x}");
 }
 
+/// Arabic typed into a cell that a merged cell covers goes to the merged cell's first paragraph,
+/// so the right-to-left rule looks at that paragraph, not the empty covered one: letters already
+/// there, or a direction, keep the paragraph as it is.
+#[test]
+fn typing_rtl_letters_into_a_covered_cell_follows_the_merged_paragraph() {
+    use wordcraft_doc::{Block, Path, Table};
+    let cell = |row: u32| Pos { story: StoryRef::Body, path: Path(vec![0, row, 0, 0]), off: 0 };
+    // Types into the covered cell under a merged cell holding `start` with direction `bidi`;
+    // returns the merged paragraph's text and direction afterwards.
+    let typed_under = |start: &str, bidi: Option<bool>| {
+        let mut d = wordcraft_doc::Document::new();
+        let mut t = Table::new(2, 1, 200.0);
+        t.merge(0, 1, 0, 0);
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+        d.insert_text(&cell(0), start, &Default::default()).unwrap();
+        let p = d.para_mut(StoryRef::Body, &cell(0).path).unwrap();
+        p.props.bidi = bidi;
+        p.touch();
+        let mut s = Session::new(d);
+        s.sel = crate::Selection::caret(cell(1));
+        typ(&mut s, "سلام");
+        let p = s.doc.para(StoryRef::Body, &cell(0).path).unwrap();
+        (p.text.clone(), p.props.bidi)
+    };
+    // Empty and without a direction, as any empty paragraph: the first letter makes it right to left.
+    assert_eq!(typed_under("", None), ("سلام".to_string(), Some(true)));
+    // Latin letters already in it: the direction stays unset.
+    assert_eq!(typed_under("abc", None).1, None);
+    // An explicit left-to-right direction stays.
+    assert_eq!(typed_under("", Some(false)).1, Some(false));
+}
+
 /// Select All then Delete or Backspace empties the document, tables included (Word, #1198):
 /// whether the text starts with a table or with a paragraph.
 #[test]

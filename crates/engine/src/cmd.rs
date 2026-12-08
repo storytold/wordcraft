@@ -437,7 +437,9 @@ fn insert_text(s: &mut Session, text: &str, enter: bool, language: Option<&str>)
         let part = part.replace('\u{000B}', "\n");
         if !part.is_empty() {
             inserted = true;
-            let starts_para = direction_unset(s, &at);
+            // Judged on the paragraph that takes the text: in a covered cell that is the merged cell's.
+            let dest = s.doc.covered_target(&at)?.unwrap_or_else(|| at.clone());
+            let starts_para = direction_unset(s, &dest);
             at = s.doc.insert_text(&at, &part, &props)?;
             // Typing Arabic, Hebrew… as the first letters of a paragraph whose direction nothing
             // sets makes it a right-to-left paragraph, so the caret and text start at the right
