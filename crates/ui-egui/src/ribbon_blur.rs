@@ -210,7 +210,7 @@ pub fn update(app: &mut WordApp, ctx: &Context) {
     let preview = crate::canvas::table_preview_active(app);
     let preview_thumbs = refresh_thumbs(app, view.min.y, preview);
     let Some((layer, idx, ribbon)) = slot else { return };
-    let t = if app.session.view.dark_mode { crate::theme::Tokens::dark() } else { crate::theme::Tokens::light() };
+    let t = if app.ui_is_dark() { crate::theme::Tokens::dark() } else { crate::theme::Tokens::light() };
     let paper = paper_of(app);
     let shift = vec2(0.0, ribbon.max.y - view.min.y);
     let pages: Vec<PageView> = app
