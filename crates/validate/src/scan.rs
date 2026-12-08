@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::xml::XmlReader;
+use crate::xml::{AttrValue, XmlReader};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceResolver, QName, ResolveResult};
@@ -1907,7 +1907,7 @@ fn check_protection(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, r
 /// leaves it unset.
 fn record_compat_flag(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole) {
     if role.is_settings() && id.w() && id.local == "uiCompat97to2003" {
-        let off = matches!(attr_ns(attrs, res, NS_W, b"val").as_deref(), Some(v) if v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("off"));
+        let off = matches!(attr_ns_legacy(attrs, res, NS_W, b"val").as_deref(), Some(v) if v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("off"));
         if !off {
             state.compat_97 = true;
         }
@@ -1943,9 +1943,9 @@ fn record_note_pr(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
         state.note_loss |= if is_end { NOTE_LIST_E } else { NOTE_LIST_F };
     }
     if ((is_end && role.is_endnotes()) || (!is_end && role.is_footnotes()))
-        && let Some(t) = attr_ns(attrs, res, NS_W, b"type")
+        && let Some(t) = attr_ns_legacy(attrs, res, NS_W, b"type")
         && matches!(t.as_str(), "separator" | "continuationSeparator" | "continuationNotice")
-        && let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse)
+        && let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse)
     {
         if state.special_notes.len() >= state.fact_cap {
             state.note_capped = true;
@@ -1957,7 +1957,7 @@ fn record_note_pr(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
         && let Some(parent) = state.frames.last()
     {
         let listed = if is_end { parent.is_endnote_pr } else { parent.is_footnote_pr };
-        if listed && let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
+        if listed && let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
             let list = if is_end { &mut state.note_listings_e } else { &mut state.note_listings_f };
             if list.len() >= state.fact_cap {
                 state.note_capped = true;
@@ -2048,17 +2048,24 @@ enum CoordLiteral {
     OtherInvalid,
 }
 
-/// Return `(raw_source, normalized)` for an unprefixed attribute by exact name.
+/// Return `(raw_source, value)` for an unprefixed attribute by exact name, carrying parse-level
+/// reference taint.
 ///
 /// `raw_source` is the undecoded UTF-8 attribute slice from the XML source (preserving character
 /// references, entity references, and literal `\t`/`\r`/`\n` before XML 1.0 attribute-value
-/// normalization), while `normalized` is `Some` when XML 1.0 normalization succeeds and `None`
-/// when normalization fails (for example, on a DOCTYPE-declared or unresolvable entity reference).
-fn dml_attr_values<'a>(attrs: &'a [Attribute<'a>], name: &[u8]) -> Option<(&'a str, Option<String>)> {
+/// normalization), while `value` carries [`AttrValue`] (or `None` on malformed escapes).
+pub(crate) fn dml_attr_value<'a>(attrs: &'a [Attribute<'a>], name: &[u8]) -> Option<(&'a str, Option<AttrValue>)> {
     let attr = attrs.iter().find(|a| a.key.as_ref() == name)?;
     let raw_source = std::str::from_utf8(attr.value.as_ref()).ok()?;
-    let normalized = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(std::borrow::Cow::into_owned);
-    Some((raw_source, normalized))
+    Some((raw_source, crate::xml::attr_value(attr)))
+}
+
+/// Legacy DML attribute accessor returning `(raw_source, normalized)` where `normalized` is
+/// `Some` for operative values and `None` for general entities or malformed escapes. New checks
+/// must use [`dml_attr_value`] instead.
+pub(crate) fn dml_attr_values_legacy<'a>(attrs: &'a [Attribute<'a>], name: &[u8]) -> Option<(&'a str, Option<String>)> {
+    let (raw_source, value) = dml_attr_value(attrs, name)?;
+    Some((raw_source, value.and_then(AttrValue::into_operative)))
 }
 
 /// Whether `raw_source` (undecoded, unnormalized XML attribute value) belongs to the
@@ -2280,7 +2287,10 @@ fn choice_requires_state(attrs: &[Attribute], res: &NamespaceResolver, declared:
     let Some(attr) = attrs.iter().find(|a| a.key.as_ref() == b"Requires") else {
         return ChoiceState::Supported;
     };
-    let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+    let Some(attr_val) = crate::xml::attr_value(attr) else {
+        return ChoiceState::Unresolved;
+    };
+    let Some(value) = attr_val.operative() else {
         return ChoiceState::Unresolved;
     };
     let mut saw_prefix = false;
@@ -2365,7 +2375,7 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
     let is_path = id.local == "path"
         && state.frames.iter().rev().find(|frame| !frame.alt && frame.alt_branch_prev.is_none()).is_some_and(|frame| frame.is_path_lst);
     for &(attr_name, kind) in dml_coord_spec(&id.local, is_path) {
-        let Some((raw_source, normalized)) = dml_attr_values(attrs, attr_name.as_bytes()) else { continue };
+        let Some((raw_source, normalized)) = dml_attr_values_legacy(attrs, attr_name.as_bytes()) else { continue };
         let warning_evidence = match classify_dml_coord(raw_source, normalized.as_deref(), kind) {
             CoordLiteral::Valid => continue,
             CoordLiteral::MeasuredDecimalFraction if is_observed_decimal_attr(&id.local, attr_name) => {
@@ -2560,8 +2570,8 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
     if !role.is_story() {
         return;
     }
-    let para = attr_ns(attrs, res, NS_W14, b"paraId").map(HexId::parse);
-    let text = attr_ns(attrs, res, NS_W14, b"textId").map(HexId::parse);
+    let para = attr_ns_legacy(attrs, res, NS_W14, b"paraId").map(HexId::parse);
+    let text = attr_ns_legacy(attrs, res, NS_W14, b"textId").map(HexId::parse);
     if let Some(raw) = &para {
         if raw.out_of_range() {
             acc.add(
@@ -2768,7 +2778,7 @@ fn record_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespa
     record_reference_ids(state, id, attrs, res, role, part);
     if id.wp() && id.local == "docPr" {
         let cap = state.fact_cap;
-        push_capped(&mut state.facts.docpr, cap, &mut state.fact_capped, attr_plain(attrs, b"id").map(DecimalId::parse), part);
+        push_capped(&mut state.facts.docpr, cap, &mut state.fact_capped, attr_plain_legacy(attrs, b"id").map(DecimalId::parse), part);
     }
 }
 
@@ -2833,10 +2843,22 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
     let cap = state.fact_cap;
     match id.local.as_str() {
         "comment" if id.w() && role.is_comments() => {
-            push_capped(&mut state.facts.comment_defs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.comment_defs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         "commentReference" if id.w() => {
-            push_capped(&mut state.facts.comment_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.comment_refs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         "commentRangeStart" if id.w() => {
             state.facts.comment_range_starts += 1;
@@ -2845,7 +2867,7 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
                     &mut state.comment_range_start_ids,
                     state.fact_cap,
                     &mut state.fact_capped,
-                    attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                    attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
                 );
             }
         }
@@ -2855,7 +2877,7 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
                     &mut state.comment_range_end_ids,
                     state.fact_cap,
                     &mut state.fact_capped,
-                    attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                    attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
                 );
             }
         }
@@ -2864,7 +2886,7 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
                 &mut state.facts.comment_para_ids,
                 cap,
                 &mut state.fact_capped,
-                attr_ns(attrs, res, NS_W14, b"paraId").map(HexId::parse),
+                attr_ns_legacy(attrs, res, NS_W14, b"paraId").map(HexId::parse),
                 part,
             );
         }
@@ -2886,16 +2908,40 @@ fn record_note_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Na
     let cap = state.fact_cap;
     match id.local.as_str() {
         "footnoteReference" if id.w() => {
-            push_capped(&mut state.facts.footnote_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.footnote_refs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         "endnoteReference" if id.w() => {
-            push_capped(&mut state.facts.endnote_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.endnote_refs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         "footnote" if id.w() && role.is_footnotes() => {
-            push_capped(&mut state.facts.footnote_defs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.footnote_defs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         "endnote" if id.w() && role.is_endnotes() => {
-            push_capped(&mut state.facts.endnote_defs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+            push_capped(
+                &mut state.facts.endnote_defs,
+                cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+                part,
+            );
         }
         _ => {}
     }
@@ -2921,13 +2967,13 @@ fn record_bookmark_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res:
                 state.fact_capped = true;
                 return;
             }
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 state.bookmark_starts.insert(x.clone());
                 push_capped(&mut state.facts.bookmarks, state.fact_cap, &mut state.fact_capped, Some(x), part);
             }
         }
         "bookmarkEnd" if id.w() => {
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 if state.bookmark_ends.len() >= state.fact_cap {
                     state.fact_capped = true;
                 } else {
@@ -2953,7 +2999,13 @@ fn record_revision_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res:
     let is_revision =
         matches!(id.local.as_str(), "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange" | "pPrChange" | "sectPrChange" | "cellIns" | "cellDel");
     if id.w() && is_revision {
-        push_capped(&mut state.facts.revisions, state.fact_cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse), part);
+        push_capped(
+            &mut state.facts.revisions,
+            state.fact_cap,
+            &mut state.fact_capped,
+            attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+            part,
+        );
     }
 }
 
@@ -2971,16 +3023,16 @@ fn record_reference_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res
     let cap = state.fact_cap;
     match id.local.as_str() {
         "headerReference" if id.w() && role.is_main() => {
-            push_capped(&mut state.facts.header_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_R, b"id").map(RelId::from), part);
+            push_capped(&mut state.facts.header_refs, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_R, b"id").map(RelId::from), part);
         }
         "footerReference" if id.w() && role.is_main() => {
-            push_capped(&mut state.facts.footer_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_R, b"id").map(RelId::from), part);
+            push_capped(&mut state.facts.footer_refs, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_R, b"id").map(RelId::from), part);
         }
         "pStyle" | "rStyle" if id.w() => {
-            push_capped(&mut state.facts.style_refs, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"val").map(StyleId::from), part);
+            push_capped(&mut state.facts.style_refs, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"val").map(StyleId::from), part);
         }
         "numId" if id.w() => {
-            push_capped(&mut state.facts.num_ids, cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"val").map(DecimalId::parse), part);
+            push_capped(&mut state.facts.num_ids, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"val").map(DecimalId::parse), part);
         }
         _ => {}
     }
@@ -3045,7 +3097,7 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
     }
     match id.local.as_str() {
         "fldChar" => {
-            if let Some(t) = attr_ns(attrs, res, NS_W, b"fldCharType") {
+            if let Some(t) = attr_ns_legacy(attrs, res, NS_W, b"fldCharType") {
                 match t.as_str() {
                     "begin" => state.fld_depth += 1,
                     "end" => {
@@ -3069,7 +3121,7 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
         }
         "moveFromRangeStart" => {
             state.facts.move_range_starts += 1;
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 if state.move_from_start.len() >= state.fact_cap || state.move_start_ids.len() >= state.fact_cap {
                     state.fact_capped = true;
                 } else {
@@ -3077,14 +3129,19 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                     state.move_start_ids.push(x);
                 }
             }
-            insert_name(&mut state.move_from_names, state.fact_cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"name"));
+            insert_name(&mut state.move_from_names, state.fact_cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"name"));
         }
         "moveFromRangeEnd" => {
-            insert_name(&mut state.move_from_end, state.fact_cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse));
+            insert_name(
+                &mut state.move_from_end,
+                state.fact_cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+            );
         }
         "moveToRangeStart" => {
             state.facts.move_range_starts += 1;
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse) {
                 if state.move_to_start.len() >= state.fact_cap || state.move_start_ids.len() >= state.fact_cap {
                     state.fact_capped = true;
                 } else {
@@ -3092,10 +3149,15 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                     state.move_start_ids.push(x);
                 }
             }
-            insert_name(&mut state.move_to_names, state.fact_cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"name"));
+            insert_name(&mut state.move_to_names, state.fact_cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_W, b"name"));
         }
         "moveToRangeEnd" => {
-            insert_name(&mut state.move_to_end, state.fact_cap, &mut state.fact_capped, attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse));
+            insert_name(
+                &mut state.move_to_end,
+                state.fact_cap,
+                &mut state.fact_capped,
+                attr_ns_legacy(attrs, res, NS_W, b"id").map(DecimalId::parse),
+            );
         }
         "ins" | "del" | "moveFrom" | "moveTo" => {
             if !empty {
@@ -3144,7 +3206,7 @@ fn collect_content_part(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolve
 
     if id.w()
         && id.local == "contentPart"
-        && let Some(v) = attr_ns(attrs, res, NS_R, b"id")
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_R, b"id")
     {
         if out.len() >= cap {
             *capped = true;
@@ -3167,7 +3229,7 @@ fn collect_ink_content_part(id: &ElemId, attrs: &[Attribute], res: &NamespaceRes
 
     if id.ns == Some(NS_W14.as_bytes())
         && id.local == "contentPart"
-        && let Some(value) = attr_ns(attrs, res, NS_R, b"id")
+        && let Some(value) = attr_ns_legacy(attrs, res, NS_R, b"id")
     {
         if out.ink_content_parts.len() >= cap {
             out.ink_content_part_capped = true;
@@ -3220,7 +3282,7 @@ fn collect_refs(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, out: 
             out.drawing_refs_complete = false;
             continue;
         }
-        let Ok(v) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+        let Some(v) = crate::xml::attr_value_legacy(a) else {
             out.drawing_refs_complete = false;
             continue;
         };
@@ -3228,7 +3290,7 @@ fn collect_refs(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, out: 
             *capped = true;
             return;
         }
-        out.refs.push(RefFact { attr: String::from_utf8_lossy(l).into_owned(), value: v.into_owned().into(), image: image_elem });
+        out.refs.push(RefFact { attr: String::from_utf8_lossy(l).into_owned(), value: v.into(), image: image_elem });
     }
 }
 
@@ -3539,7 +3601,7 @@ fn attr_unknown(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, local: 
             && a.key.local_name().as_ref() == local
             && match res.resolve_attribute(a.key).0 {
                 ResolveResult::Unknown(_) => true,
-                r => ns_matches(r, uri) && a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err(),
+                r => ns_matches(r, uri) && crate::xml::attr_value_legacy(a).is_none(),
             }
     })
 }
@@ -3766,11 +3828,7 @@ fn check_prefixes(
             ResolveResult::Unknown(p) => push_unknown_prefix(out, declared, extra, Some(&lossy(&p))),
             ResolveResult::Bound(Namespace(ns)) if ns == NS_MC.as_bytes() && a.key.local_name().as_ref() == b"Ignorable" => {
                 // The value is what the parser delivers: an entity of a resolved subset is read as its replacement text.
-                let delivered = a
-                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                    .ok()
-                    .map(|v| v.into_owned())
-                    .or_else(|| entities.and_then(|decls| delivered_attribute_value(&a.value, decls)));
+                let delivered = crate::xml::attr_value_legacy(a).or_else(|| entities.and_then(|decls| delivered_attribute_value(&a.value, decls)));
                 if let Some(v) = delivered {
                     for pfx in v.split_whitespace() {
                         if pfx != "xml" && nearest_binding(declared, extra, pfx) == Binding::Undeclared {
@@ -3843,10 +3901,10 @@ fn declarations(attrs: &[Attribute]) -> Vec<String> {
             v.push(lossy(p));
             // The declaration exists but its value cannot be expanded: unknown, not undeclared. An empty
             // value un-declares the prefix for the scope it opens.
-            match a.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
-                Err(_) => v.push(format!("{UNRESOLVED_MARK}{}", lossy(p))),
-                Ok(value) if value.is_empty() => v.push(format!("{RESET_MARK}{}", lossy(p))),
-                Ok(_) => {}
+            match crate::xml::attr_value_legacy(a) {
+                None => v.push(format!("{UNRESOLVED_MARK}{}", lossy(p))),
+                Some(value) if value.is_empty() => v.push(format!("{RESET_MARK}{}", lossy(p))),
+                Some(_) => {}
             }
         }
     }
@@ -3934,12 +3992,16 @@ fn namespace_unresolved(id: &ElemId, declared: &[Vec<String>], extra: &[String])
     id.unknown.as_deref().is_some_and(|prefix| prefix.is_empty() || nearest_binding(declared, extra, prefix) == Binding::Unresolved)
 }
 
-/// Find an attribute with the given namespace URI and local name, returning its normalized value.
-fn attr_ns(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, name: &[u8]) -> Option<String> {
-    attrs
-        .iter()
-        .find(|a| ns_matches(res.resolve_attribute(a.key).0, uri) && a.key.local_name().as_ref() == name)
-        .and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|c| c.into_owned()))
+/// Find an attribute with the given namespace URI and local name, returning its taint-carrying value.
+pub(crate) fn attr_ns_value(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, name: &[u8]) -> Option<AttrValue> {
+    attrs.iter().find(|a| ns_matches(res.resolve_attribute(a.key).0, uri) && a.key.local_name().as_ref() == name).and_then(crate::xml::attr_value)
+}
+
+/// Legacy namespaced attribute accessor returning only the normalized string for operative values
+/// and `None` for general entities or malformed escapes. New checks must use [`attr_ns_value`]
+/// instead.
+pub(crate) fn attr_ns_legacy(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, name: &[u8]) -> Option<String> {
+    attr_ns_value(attrs, res, uri, name).and_then(AttrValue::into_operative)
 }
 
 /// Check whether a namespace resolve result matches the expected URI.
@@ -3947,15 +4009,22 @@ fn ns_matches(r: ResolveResult<'_>, uri: &str) -> bool {
     matches!(r, ResolveResult::Bound(Namespace(ns)) if ns == uri.as_bytes())
 }
 
-/// Find an unprefixed attribute by exact name, returning its normalized value.
-fn attr_plain(attrs: &[Attribute], name: &[u8]) -> Option<String> {
+/// Find an unprefixed attribute by exact name, returning its taint-carrying value.
+pub(crate) fn attr_plain_value(attrs: &[Attribute], name: &[u8]) -> Option<AttrValue> {
     attrs
         .iter()
         .find(|a| {
             let k = a.key.as_ref();
-            !k.contains(&b':') && k == name
+            k.iter().all(|&b| b != b':') && k == name
         })
-        .and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|c| c.into_owned()))
+        .and_then(crate::xml::attr_value)
+}
+
+/// Legacy unprefixed attribute accessor returning only the normalized string for operative values
+/// and `None` for general entities or malformed escapes. New checks must use [`attr_plain_value`]
+/// instead.
+pub(crate) fn attr_plain_legacy(attrs: &[Attribute], name: &[u8]) -> Option<String> {
+    attr_plain_value(attrs, name).and_then(AttrValue::into_operative)
 }
 
 /// Convert a byte slice to a UTF-8 String, replacing invalid sequences lossily.
@@ -4558,8 +4627,7 @@ fn aux_open<'a>(
         && id.w()
         && attrs.iter().any(|a| {
             a.key.as_namespace_binding().is_none()
-                && (matches!(res.resolve_attribute(a.key).0, ResolveResult::Unknown(_))
-                    || a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err())
+                && (matches!(res.resolve_attribute(a.key).0, ResolveResult::Unknown(_)) || crate::xml::attr_value_legacy(a).is_none())
         });
     Some(AuxOpen::Process(id, attrs))
 }
@@ -4651,7 +4719,7 @@ fn numbering_open(
     }
     match id.local.as_str() {
         "abstractNum" => {
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"abstractNumId").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"abstractNumId").map(DecimalId::parse) {
                 if defs.abstract_ids.len() >= cap {
                     defs.capped = true;
                 } else {
@@ -4661,7 +4729,7 @@ fn numbering_open(
             false
         }
         "num" => {
-            if let Some(x) = attr_ns(attrs, res, NS_W, b"numId").map(DecimalId::parse) {
+            if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"numId").map(DecimalId::parse) {
                 if defs.num_ids.len() >= cap {
                     defs.capped = true;
                     *in_num = None;
@@ -4679,7 +4747,7 @@ fn numbering_open(
             }
         }
         "abstractNumId" => {
-            if let (Some(i), Some(v)) = (*in_num, attr_ns(attrs, res, NS_W, b"val").map(DecimalId::parse))
+            if let (Some(i), Some(v)) = (*in_num, attr_ns_legacy(attrs, res, NS_W, b"val").map(DecimalId::parse))
                 && let Some(slot) = defs.num_to_abstract.get_mut(i)
             {
                 slot.1 = Some(v);
@@ -4755,7 +4823,7 @@ fn push_style_num_id(out: &mut Vec<DecimalId>, capped: &mut bool, id: &ElemId, a
 
     if id.w()
         && id.local == "numId"
-        && let Some(v) = attr_ns(attrs, res, NS_W, b"val").map(DecimalId::parse)
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_W, b"val").map(DecimalId::parse)
     {
         if out.len() >= cap {
             *capped = true;
@@ -4887,8 +4955,8 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                         if id.w() && id.local == "style" && depth == 2 {
                             total += 1;
                             current = Some(StyleDef {
-                                id: attr_ns(&attrs, reader.resolver(), NS_W, b"styleId").map(StyleId::from),
-                                style_type: attr_ns(&attrs, reader.resolver(), NS_W, b"type"),
+                                id: attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"styleId").map(StyleId::from),
+                                style_type: attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"type"),
                                 ..StyleDef::default()
                             });
                         } else if id.w()
@@ -4898,7 +4966,7 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                             && !def.name_seen
                         {
                             def.name_seen = true;
-                            def.name = attr_ns(&attrs, reader.resolver(), NS_W, b"val");
+                            def.name = attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"val");
                         }
                     }
                 }
@@ -4918,8 +4986,8 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                                 capped = true;
                             } else {
                                 defs.push(StyleDef {
-                                    id: attr_ns(&attrs, reader.resolver(), NS_W, b"styleId").map(StyleId::from),
-                                    style_type: attr_ns(&attrs, reader.resolver(), NS_W, b"type"),
+                                    id: attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"styleId").map(StyleId::from),
+                                    style_type: attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"type"),
                                     ..StyleDef::default()
                                 });
                             }
@@ -4930,7 +4998,7 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                             && !def.name_seen
                         {
                             def.name_seen = true;
-                            def.name = attr_ns(&attrs, reader.resolver(), NS_W, b"val");
+                            def.name = attr_ns_legacy(&attrs, reader.resolver(), NS_W, b"val");
                         }
                     }
                 }
@@ -5021,7 +5089,7 @@ fn parse_part_names(text: &str, cap: usize, guard: &mut ParseGuard, ns: &str, el
         }
         let handle = |id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, names: &mut Vec<String>, capped: &mut bool| {
             if id.ns == Some(ns.as_bytes()) && id.local == elem {
-                let value = if namespaced_attr { attr_ns(attrs, res, NS_W, b"name") } else { attr_plain(attrs, b"name") };
+                let value = if namespaced_attr { attr_ns_legacy(attrs, res, NS_W, b"name") } else { attr_plain_legacy(attrs, b"name") };
                 if let Some(v) = value {
                     if names.len() >= cap {
                         *capped = true;
@@ -5079,7 +5147,7 @@ fn push_style_id(defs: &mut HashSet<StyleId>, capped: &mut bool, id: &ElemId, at
 
     if id.w()
         && id.local == "style"
-        && let Some(v) = attr_ns(attrs, res, NS_W, b"styleId")
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_W, b"styleId")
     {
         if defs.len() >= cap {
             *capped = true;
@@ -5152,7 +5220,7 @@ fn push_attached_schema(out: &mut Vec<String>, capped: &mut bool, id: &ElemId, a
 
     if id.w()
         && id.local == "attachedSchema"
-        && let Some(v) = attr_ns(attrs, res, NS_W, b"val")
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_W, b"val")
     {
         if out.len() >= cap {
             *capped = true;
@@ -5224,7 +5292,7 @@ fn push_custom_xml_schema(out: &mut Vec<String>, capped: &mut bool, id: &ElemId,
 
     if id.local_w(NS_DS)
         && id.local == "schemaRef"
-        && let Some(v) = attr_ns(attrs, res, NS_DS, b"uri")
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_DS, b"uri")
     {
         if out.len() >= cap {
             *capped = true;
@@ -5304,10 +5372,10 @@ fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &
 
     if id.local_w(NS_W15)
         && id.local == "commentEx"
-        && let Some(para) = attr_ns(attrs, res, NS_W15, b"paraId")
+        && let Some(para) = attr_ns_legacy(attrs, res, NS_W15, b"paraId")
     {
         let para = HexId::parse(para);
-        let parent = attr_ns(attrs, res, NS_W15, b"paraIdParent").map(HexId::parse);
+        let parent = attr_ns_legacy(attrs, res, NS_W15, b"paraIdParent").map(HexId::parse);
         if out.entries.len() >= cap {
             out.capped = true;
         } else {
@@ -5380,7 +5448,7 @@ fn push_comment_id(out: &mut Vec<HexId>, capped: &mut bool, id: &ElemId, attrs: 
 
     if id.local_w(NS_W16CID)
         && id.local == "commentId"
-        && let Some(v) = attr_ns(attrs, res, NS_W16CID, b"paraId")
+        && let Some(v) = attr_ns_legacy(attrs, res, NS_W16CID, b"paraId")
     {
         if out.len() >= cap {
             *capped = true;
