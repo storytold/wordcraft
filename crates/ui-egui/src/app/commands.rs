@@ -277,6 +277,21 @@ impl WordApp {
         }
         // Web: saving and exporting become downloads.
         if self.browser_saves() && matches!(id, "file.save" | "file.saveAs" | "file.exportPdf" | "file.exportPng") {
+            // A copy goes where its `path` says, as the engine's `file.save` requires; no name is
+            // made up for it.
+            if matches!(id, "file.save" | "file.saveAs")
+                && params.get("copy").and_then(Value::as_bool) == Some(true)
+                && params.get("path").and_then(Value::as_str).is_none()
+            {
+                return Err("`copy` needs a `path`: the copy has to go somewhere".into());
+            }
+            // Edits still pending in Markdown Source view go into the document first, as the
+            // engine does before its own save; text that can't be read leaves nothing saved.
+            wordcraft_engine::cmd::md_source::apply(&mut self.session);
+            if self.session.md_source.as_ref().is_some_and(|src| src.is_pending()) {
+                let why = if self.session.status.is_empty() { "the Markdown source can't be read" } else { self.session.status.as_str() };
+                return Err(format!("not saved: {why}"));
+            }
             let name = params.get("path").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.web_save_name(id));
             // Inspect only the suffix bytes: no full-name allocation or UTF-8 slicing.
             let has_pdf_suffix = name.as_bytes().last_chunk::<4>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".pdf"));
