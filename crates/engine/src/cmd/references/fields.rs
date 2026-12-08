@@ -29,6 +29,7 @@ pub const CHAPTER_SEPARATORS: [&str; 5] = ["-", ".", ":", "\u{2014}", "\u{2013}"
 pub(super) fn caption(s: &mut Session, v: &Value) -> CmdResult {
     let (story, at) = caption_site(s, v);
     let text = p::str(v, "text").unwrap_or("");
+    crate::cmd::para::ensure_builtin_style(s, "Caption");
     s.doc.insert_block(story, &at, Block::Para(caption_paragraph(v, text)?))?;
     update_seq(s)?;
     let off = s.doc.para(story, &at).map_or(0, |p| p.len());
