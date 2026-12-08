@@ -188,7 +188,7 @@ pub struct Settings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub remove_date_time: bool,
     /// Hide spelling errors in this document only (`w:hideSpellingErrors`): no squiggles under
-    /// misspelled words.
+    /// misspelled words. Spelling & Grammar (F7) still finds them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_spelling_errors: bool,
     /// Hide grammar errors in this document only (`w:hideGrammaticalErrors`).
