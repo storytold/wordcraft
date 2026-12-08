@@ -8279,9 +8279,13 @@ fn coreprop_timestamp_abstains_outside_measured_table() {
         "\u{00A0}2026-12-02T15:04:05Z",
         "2026-12-02Z",
         "2025-02-29",
-        "2026-12-02T15:04:05.123456Z",
+        "2026-12-02T15:04:05.1234Z",
         "2026-12-02T15:04:05.1234567890Z",
         "2026-12-02T15:04:05.1234+02:00",
+        "   ",
+        "2026-12-02T15:04:05Z\t",
+        "2026-12-02\t15:04:05Z",
+        "\n  2026-12-02T15:04:05Z\n",
     ];
     for val in unmeasured_created {
         let report = validate(&doc_with_core_xml(&core_xml_with_created(val)));

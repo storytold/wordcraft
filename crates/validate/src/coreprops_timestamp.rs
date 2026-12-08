@@ -546,7 +546,7 @@ const CREATED_TAIL_LITERALS: &[(&str, TimestampOutcome)] = &[
 ];
 
 fn classify_created(raw: &str) -> TimestampOutcome {
-    if let Some(outcome) = match_empty_or_whitespace(raw) {
+    if let Some(outcome) = match_created_empty_or_whitespace(raw) {
         return outcome;
     }
     if raw == "garbage" {
@@ -570,6 +570,22 @@ fn classify_created(raw: &str) -> TimestampOutcome {
     TimestampOutcome::Unprobed
 }
 
+/// Measured empty and raw whitespace shapes on `dcterms:created` (`[A §6]`, `[G81]`, `[H22-26]`).
+fn match_created_empty_or_whitespace(raw: &str) -> Option<TimestampOutcome> {
+    if raw.is_empty() {
+        return Some(TimestampOutcome::Refuse(RefuseReason::Empty));
+    }
+    if raw.strip_prefix(' ').is_some_and(is_canonical_utc)
+        || raw.strip_suffix(' ').is_some_and(is_canonical_utc)
+        || raw.strip_prefix('\t').is_some_and(is_canonical_utc)
+        || raw.strip_prefix('\n').is_some_and(is_canonical_utc)
+        || raw.strip_suffix('\n').is_some_and(is_canonical_utc)
+    {
+        return Some(TimestampOutcome::Refuse(RefuseReason::Whitespace));
+    }
+    None
+}
+
 fn match_created_canonical_datetime(raw: &str) -> Option<TimestampOutcome> {
     let b = raw.as_bytes();
     if b.len() < 19 || b[10] != b'T' || !is_valid_date(&b[..10]) || !is_valid_time(&b[11..19]) {
@@ -586,7 +602,7 @@ fn match_created_canonical_datetime(raw: &str) -> Option<TimestampOutcome> {
         return None;
     }
     match frac.len() {
-        3 | 5 => Some(TimestampOutcome::Open),                       // [A §6] 3-digit, [G80] 5-digit
+        3 | 5..=8 => Some(TimestampOutcome::Open),                   // [A §6] 3-digit, [G80] 5-digit, [H27-29] 6-8 digits
         9 => Some(TimestampOutcome::Refuse(RefuseReason::Fraction)), // [B36] 9-digit fraction
         _ => None,
     }
@@ -819,9 +835,25 @@ mod tests {
 
     #[test]
     fn created_carrier_only_grades_its_own_measured_rows() {
-        assert!(classify_timestamp(CoreTimestampKind::Created, "2026-12-02T15:04:05.12345Z") == TimestampOutcome::Open);
+        for open in [
+            "2026-12-02T15:04:05.123Z",
+            "2026-12-02T15:04:05.12345Z",
+            "2026-12-02T15:04:05.123456Z",
+            "2026-12-02T15:04:05.1234567Z",
+            "2026-12-02T15:04:05.12345678Z",
+        ] {
+            assert!(classify_timestamp(CoreTimestampKind::Created, open) == TimestampOutcome::Open, "{open:?}");
+        }
         assert!(classify_timestamp(CoreTimestampKind::Created, "2026-12-02T15:04:05.123456789Z") == TimestampOutcome::Refuse(RefuseReason::Fraction));
-        assert!(classify_timestamp(CoreTimestampKind::Created, " 2026-12-02T15:04:05Z") == TimestampOutcome::Refuse(RefuseReason::Whitespace));
+        for ws in [
+            " 2026-12-02T15:04:05Z",
+            "2026-12-02T15:04:05Z ",
+            "\t2026-12-02T15:04:05Z",
+            "\n2026-12-02T15:04:05Z",
+            "2026-12-02T15:04:05Z\n",
+        ] {
+            assert!(classify_timestamp(CoreTimestampKind::Created, ws) == TimestampOutcome::Refuse(RefuseReason::Whitespace), "{ws:?}");
+        }
         for unprobed_on_created in [
             "2026-12-02T24:00:00Z",
             "2026-12-02T15:04:60Z",
@@ -831,9 +863,13 @@ mod tests {
             "2026-12-02T15:04:05,123Z",
             "2026-12-02Z",
             "2025-02-29",
-            "2026-12-02T15:04:05.123456Z",
+            "2026-12-02T15:04:05.1234Z",
             "2026-12-02T15:04:05.1234567890Z",
             "2026-12-02T15:04:05.1234+02:00",
+            "   ",
+            "2026-12-02T15:04:05Z\t",
+            "2026-12-02\t15:04:05Z",
+            "\n  2026-12-02T15:04:05Z\n",
         ] {
             assert!(
                 classify_timestamp(CoreTimestampKind::Created, unprobed_on_created) == TimestampOutcome::Unprobed,
