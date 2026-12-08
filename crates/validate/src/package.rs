@@ -1930,19 +1930,20 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
 
     let mut count = 0usize;
     let mut capped = false;
-    let (complete, _) = parse_opc_children(text, &[], b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e, _| {
+    let mut lost = false;
+    let (complete, _) = parse_opc_children(text, &[], b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e, prov| {
         if !matches!(e.local_name().as_ref(), b"Default" | b"Override") {
             return true;
         }
         if count >= cap {
             capped = true;
         } else {
-            record_content_type(e, ct);
+            lost |= !record_content_type(e, prov, ct);
             count += 1;
         }
         !capped
     });
-    ct.incomplete |= capped || !complete;
+    ct.incomplete |= capped || !complete || lost;
     capped
 }
 
@@ -2254,8 +2255,52 @@ fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
     next.is_none()
 }
 
+/// Result of reading the manifest key (`PartName` or fallback `Extension`) on `<Override>` / `<Default>`.
+enum ManifestKey {
+    /// Operative key established cleanly from literal source bytes.
+    Operative(String),
+    /// Neither `PartName` nor `Extension` was present on a syntactically readable element.
+    Missing,
+    /// A key attribute was present but unreadable/malformed/entity-obscured/DTD-whitespace-sensitive,
+    /// or the attribute iterator reported an error: the manifest is incomplete so Defaults cannot certify.
+    Unestablished,
+}
+
+/// Extract a manifest key while ensuring unreadable, entity-obscured, or DTD-normalized keys
+/// mark the manifest incomplete instead of letting a Default certify over a lost declaration.
+fn extract_manifest_key(e: &BytesStart, prov: OpcElemProvenance) -> ManifestKey {
+    if e.attributes().any(|a| a.is_err()) {
+        return ManifestKey::Unestablished;
+    }
+    // When `PartName` is present on the element (even if obscured by a general entity or
+    // malformed), never fall through to `Extension` — doing so would bind a different attribute's
+    // value to the manifest key. The absent-`PartName` branch preserves pre-PR-3 fallback to
+    // `Extension` on non-entity inputs.
+    let attr = match attr_plain_presence(e, b"PartName") {
+        PlainAttrPresence::Found(Some(val)) => Some(val),
+        PlainAttrPresence::Found(None) => return ManifestKey::Unestablished,
+        PlainAttrPresence::Missing => match attr_plain_presence(e, b"Extension") {
+            PlainAttrPresence::Found(Some(val)) => Some(val),
+            PlainAttrPresence::Found(None) => return ManifestKey::Unestablished,
+            PlainAttrPresence::Missing => None,
+        },
+    };
+    let Some(val) = attr else {
+        return ManifestKey::Missing;
+    };
+    let Some(key) = val.into_operative() else {
+        return ManifestKey::Unestablished;
+    };
+    if prov.doctype_unmodelled && dtd_whitespace_sensitive(&key) {
+        return ManifestKey::Unestablished;
+    }
+    ManifestKey::Operative(key)
+}
+
 /// Extract and record an `Override` or `Default` content type declaration from an XML element.
-fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
+/// Returns `false` when an unreadable, entity-obscured, or DTD-whitespace-sensitive key or
+/// `ContentType` left the declaration unestablished (marking the manifest incomplete).
+fn record_content_type(e: &BytesStart, prov: OpcElemProvenance, ct: &mut ContentTypes) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.overrides*1";
@@ -2268,18 +2313,21 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     let local = e.local_name();
     let l = local.as_ref();
     if l != b"Override" && l != b"Default" {
-        return;
+        return true;
     }
-    // When `PartName` is present on the element (even if obscured by a general entity or
-    // malformed), never fall through to `Extension` — doing so would bind a different attribute's
-    // value to the manifest key. The absent-`PartName` branch preserves pre-PR-3 fallback to
-    // `Extension` on non-entity inputs.
-    let key = match attr_plain_presence(e, b"PartName") {
-        PlainAttrPresence::Found(val) => val.and_then(AttrValue::into_operative),
-        PlainAttrPresence::Missing => attr_plain_legacy(e, b"Extension"),
+    let key = match extract_manifest_key(e, prov) {
+        ManifestKey::Operative(k) => k,
+        ManifestKey::Missing => return true,
+        ManifestKey::Unestablished => return false,
     };
-    let Some(key) = key else { return };
-    let Some(value) = attr_plain_value(e, b"ContentType") else { return };
+    let value = match attr_plain_presence(e, b"ContentType") {
+        PlainAttrPresence::Found(Some(val)) => val,
+        PlainAttrPresence::Found(None) => return false,
+        PlainAttrPresence::Missing => return true,
+    };
+    if prov.doctype_unmodelled && value.operative().is_some_and(dtd_whitespace_sensitive) {
+        return false;
+    }
     let key = key.trim_start_matches('/').to_ascii_lowercase();
     let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
     if value.is_operative() {
@@ -2293,6 +2341,7 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
         // an operative declaration or changing `CT-DUP-OVERRIDE`/`CT-DUP-DEFAULT` semantics.
         map.entry(key).or_insert(value);
     }
+    true
 }
 
 /// Parse a `.rels` part. Returns `(relationships, capped, complete, inventory_complete)` where `capped` is set when the budget
@@ -3099,6 +3148,97 @@ mod tests {
             assert_eq!(rp.rels[idx].target_mode(), &RelTargetMode::Unknown, "rels[{idx}] must not default internal");
             assert_eq!(rp.rels[idx].external_operative(), None);
             assert_eq!(rp.rels[idx].target_abs_operative(), None);
+        }
+    }
+
+    #[test]
+    fn load_content_types_withholds_default_on_rejected_unreadable_or_dtd_normalized_override() {
+        let root_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
+
+        let make_zip = |ct: &str| {
+            build_test_zip(&[
+                ("[Content_Types].xml", ct.as_bytes()),
+                ("_rels/.rels", root_rels.as_bytes()),
+                ("word/document.xml", doc_xml.as_bytes()),
+            ])
+        };
+
+        // Reviewer probe: malformed PartName="&#0;" with extra Extension and xml Default must
+        // keep ct.incomplete = true so neither of_value/of nor CT-MAIN-TYPE certifies the Default.
+        let malformed_key_ct = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="&#0;" Extension="/word/document.xml" ContentType="{main}"/>"#,
+                r#"</Types>"#,
+            ),
+            main = MAIN_CONTENT_TYPE,
+        );
+        // Same shape with an unquoted PartName attribute (iterator error).
+        let unquoted_key_ct = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName=/word/document.xml ContentType="{main}"/>"#,
+                r#"</Types>"#,
+            ),
+            main = MAIN_CONTENT_TYPE,
+        );
+        // Malformed ContentType="&#0;" on Override must also mark manifest incomplete.
+        let malformed_val_ct = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/word/document.xml" ContentType="&#0;"/>"#,
+            r#"</Types>"#,
+        )
+        .to_string();
+        // Surface-audit sixth escape: DTD NMTOKEN normalization on Override/@ContentType must
+        // never store an un-normalized Clean value or trigger CT-MAIN-TYPE.
+        let dtd_norm_val_ct = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<!DOCTYPE Types [<!ATTLIST Override ContentType NMTOKEN #IMPLIED>]>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType=" {main} "/>"#,
+                r#"</Types>"#,
+            ),
+            main = MAIN_CONTENT_TYPE,
+        );
+
+        for (label, ct_xml) in [
+            ("malformed_key", malformed_key_ct),
+            ("unquoted_key", unquoted_key_ct),
+            ("malformed_val", malformed_val_ct),
+            ("dtd_norm_val", dtd_norm_val_ct),
+        ] {
+            let zip_bytes = make_zip(&ct_xml);
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let pkg = load(&zip_bytes, &mut acc);
+            assert!(pkg.is_some(), "{label}: package should load");
+            let Some(pkg) = pkg else { continue };
+            assert!(pkg.content_types.incomplete, "{label}: manifest must be marked incomplete");
+            assert_eq!(pkg.content_types.of_value("word/document.xml"), None, "{label}: of_value must withhold");
+            assert_eq!(pkg.content_types.of("word/document.xml"), None, "{label}: of must withhold");
+
+            let report = crate::validate_bytes(&zip_bytes);
+            assert!(
+                !report.findings.iter().any(|f| f.rule == "CT-MAIN-TYPE"),
+                "{label}: CT-MAIN-TYPE must not fire from Default over an unestablished Override: {report:?}"
+            );
         }
     }
 }
