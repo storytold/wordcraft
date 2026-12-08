@@ -160,14 +160,25 @@ fn into_tag_group(doc: &Document, node: StructNode) -> TagGroup {
             let header_rows = doc_table.map(|dt| dt.rows.iter().take_while(|r| r.props.header).count()).unwrap_or(0);
             // A table continued on a later page is split (`insert_into_nodes`): a row span stays
             // within the rows this part holds.
-            let held: Vec<usize> = t.rows.iter().map(|r| r.index).collect();
+            // How many rows run on without a gap from each one, counted once from the last.
+            let mut room: Vec<u32> = Vec::with_capacity(t.rows.len());
+            let mut next: Option<(usize, u32)> = None;
+            for r in t.rows.iter().rev() {
+                let run = match next {
+                    Some((i, n)) if i == r.index.saturating_add(1) => n.saturating_add(1),
+                    _ => 1,
+                };
+                room.push(run);
+                next = Some((r.index, run));
+            }
+            room.reverse();
             let row_nodes = t
                 .rows
                 .into_iter()
-                .map(|r| {
+                .zip(room)
+                .map(|(r, room)| {
                     let doc_row = doc_table.and_then(|dt| dt.rows.get(r.index));
                     let is_header = r.index < header_rows;
-                    let room = (r.index..).take_while(|i| held.binary_search(i).is_ok()).count() as u32;
                     let cell_nodes = r
                         .cells
                         .into_iter()
