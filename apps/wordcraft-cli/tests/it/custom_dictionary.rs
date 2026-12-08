@@ -1,13 +1,31 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{Value, json};
 
+/// Removes the temporary test folder when the test finishes or panics.
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    /// Removes the folder now, reporting a failure; the guard's drop then has no folder left to remove.
+    fn remove(mut self) -> std::io::Result<()> {
+        std::fs::remove_dir_all(std::mem::take(&mut self.0))
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
 #[test]
 fn custom_dictionary_saves_home_relative_paths_and_can_clear_the_override() {
-    let root = std::env::temp_dir().join(format!("wc-custom-dictionary-{}", std::process::id()));
-    let home = root.join("home");
-    let profile = root.join("profile");
+    let root = TempRoot(std::env::temp_dir().join(format!("wc-custom-dictionary-{}", std::process::id())));
+    let home = root.0.join("home");
+    let profile = root.0.join("profile");
     for folder in [&home, &profile] {
         std::fs::create_dir_all(folder).unwrap();
         std::fs::write(folder.join("custom.dic"), "wordcraftdictionary\n").unwrap();
@@ -63,5 +81,5 @@ fn custom_dictionary_saves_home_relative_paths_and_can_clear_the_override() {
     } else {
         assert_refused(Some(&home), Some(&profile), r"~\custom.dic", "isn't a full path");
     }
-    std::fs::remove_dir_all(root).unwrap();
+    root.remove().unwrap();
 }

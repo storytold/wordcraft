@@ -62,6 +62,10 @@ impl WordApp {
             self.ui.backstage = true;
             self.ui.backstage_page = "recover".into();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "insert.object" && !has_value(&params, "path") && command_enabled(self, id) {
+            return self.pick_object();
+        }
         // A button whose command needs input the user hasn't given yet opens its dialog (#240).
         if let Some(name) = input_dialog(id, &params)
             && command_enabled(self, id)
@@ -157,6 +161,42 @@ impl WordApp {
         self.execute_command(id, params, false)
     }
 
+    /// Resolving a comment saves the text typed in an open edit of its thread first and flushes
+    /// the thread's reply draft, but only after checking that the resolve target is valid (#9389).
+    /// Drafts in other threads stay drafts (#9390). If saving the open edit is refused, the
+    /// comment stays unresolved and the draft is kept.
+    fn save_comment_drafts_before_resolve(&mut self, params: &Value) -> Result<(), String> {
+        if let Ok(target) = wordcraft_engine::cmd::review::resolve_comment_target(&self.session, params) {
+            panes::commit_open_comment_edit(self, target)?;
+            let _ = panes::flush_resolved_reply_draft(self, target);
+        }
+        Ok(())
+    }
+
+    /// The IME state after a command: a composition belongs to the content it began in.
+    fn interrupt_ime_after_replacement(&mut self, body_epoch: u64, math_session: Option<u64>, composing_before: bool) {
+        if self.session.ime_body_epoch() != body_epoch {
+            self.canvas.ime_interrupted_preedit |= composing_before;
+            // The body (or the whole document) was replaced under the same id — setText, a
+            // version restore, compare, Undo/Redo. A composition belongs to the old content:
+            // drop its pre-edit and ask the platform to interrupt it, even when the new bounded
+            // window happens to be identical.
+            self.canvas.ime_preedit.clear();
+            self.canvas.ime_preedit_range = None;
+            self.canvas.ime_window_cache = None;
+            self.canvas.ime_interrupt_now = true;
+        }
+        if self.session.math.as_ref().map(|m| m.session) != math_session {
+            self.canvas.ime_interrupted_preedit |= composing_before;
+            // Entering, leaving or replacing the edited equation changes the IME target's
+            // replacement epoch under the same document id. The old composition belongs to a
+            // tree this session no longer edits.
+            self.canvas.ime_preedit.clear();
+            self.canvas.ime_preedit_range = None;
+            self.canvas.ime_interrupt_now = true;
+        }
+    }
+
     fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
@@ -164,6 +204,9 @@ impl WordApp {
         }
         if let Some(r) = self.ui_command(id, &params) {
             return r;
+        }
+        if id == "review.resolveComment" {
+            self.save_comment_drafts_before_resolve(&params)?;
         }
         if id == "file.close" {
             return self.close_document(&params);
@@ -209,6 +252,14 @@ impl WordApp {
                     return Err("only Word documents (.docx, .docm, .dotx, .dotm) and OpenDocument text files (.odt, .ott) can be saved with a password, and it can't be empty".into());
                 }
                 self.session.run("file.encrypt", &json!({"password": pw})).map_err(|e| e.to_string())?;
+            }
+            // Said in the status bar too: this branch returns before the one below that does.
+            if matches!(id, "file.save" | "file.saveAs")
+                && !as_copy
+                && let Err(e) = wordcraft_engine::cmd::file::check_keeps_password(&self.session, &name)
+            {
+                self.status(e.clone());
+                return Err(e);
             }
             // Like a failed native save, a failed serialization or delivery keeps the save stamps.
             let dirty_before = self.session.dirty;
@@ -298,26 +349,7 @@ impl WordApp {
             return paste_picture::insert_bitmap(self, &png);
         }
         let r = r.map_err(|e| e.to_string());
-        if self.session.ime_body_epoch() != body_epoch {
-            self.canvas.ime_interrupted_preedit |= composing_before;
-            // The body (or the whole document) was replaced under the same id — setText, a
-            // version restore, compare, Undo/Redo. A composition belongs to the old content:
-            // drop its pre-edit and ask the platform to interrupt it, even when the new bounded
-            // window happens to be identical.
-            self.canvas.ime_preedit.clear();
-            self.canvas.ime_preedit_range = None;
-            self.canvas.ime_window_cache = None;
-            self.canvas.ime_interrupt_now = true;
-        }
-        if self.session.math.as_ref().map(|m| m.session) != math_session {
-            self.canvas.ime_interrupted_preedit |= composing_before;
-            // Entering, leaving or replacing the edited equation changes the IME target's
-            // replacement epoch under the same document id. The old composition belongs to a
-            // tree this session no longer edits.
-            self.canvas.ime_preedit.clear();
-            self.canvas.ime_preedit_range = None;
-            self.canvas.ime_interrupt_now = true;
-        }
+        self.interrupt_ime_after_replacement(body_epoch, math_session, composing_before);
         // Copy and Cut put what they took on the system clipboard, whichever control ran them
         // (the ribbon, a context menu, the native menu, or the Cmd+C/X event). Only the key event
         // used to write it, so a Cut button deleted the words without copying them.
@@ -364,6 +396,7 @@ impl WordApp {
             self.keep_web_font(id, &params, v);
         }
         self.after_command(id);
+        panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
             self.status(e.clone());
         }
@@ -896,8 +929,8 @@ impl WordApp {
                 json!({"dir": dir})
             }
             // The built-in file browser (#576), for when the system's file dialog doesn't show up
-            // (desktop only): `purpose` is document (default), picture, recipients, save or export. A system
-            // dialog still waiting for an answer is given up as cancelled.
+            // (desktop only). The default document request can recover a pending insertion.
+            // Use open to open a document explicitly, or object to continue that insertion.
             #[cfg(not(target_arch = "wasm32"))]
             "ui.fileBrowser" => {
                 return Some(self.ask_file_browser(s("purpose").unwrap_or("document"), s("folder")));
@@ -1084,11 +1117,19 @@ impl WordApp {
         let _ = self.ask_file(Self::recipients_request(), file_dialogs::AfterPick::Recipients);
     }
 
-    /// `ui.fileBrowser`: the in-app chooser for `purpose` (document, picture, recipients, save,
-    /// export), even when a system dialog was asked for and never showed up (it is given up as
-    /// cancelled). `folder` is where it starts, when it lies inside the automation folder.
+    /// `ui.fileBrowser`: document, open, object, picture, recipients, save or export.
+    /// An explicit open gives up a pending system dialog as cancelled. An object request
+    /// continues only a pending insertion. A starting folder must lie inside the automation root.
     #[cfg(not(target_arch = "wasm32"))]
     fn ask_file_browser(&mut self, purpose: &str, folder: Option<&str>) -> Result<Value, String> {
+        if matches!(purpose, "document" | "object")
+            && let Some(result) = self.recover_object_picker(folder)
+        {
+            return result;
+        }
+        if purpose == "object" {
+            return Ok(json!({"open": false}));
+        }
         // An export that was waiting on the system dialog keeps its format.
         let pending = self.give_up_file_dialog();
         let document = self.session.document_id();
@@ -1320,6 +1361,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "tools.customizeRibbon"
             | "view.darkMode"
             | "view.paperColor"
+            | "view.textSmoothing"
             | "view.marks"
             | "view.ruler"
             | "view.numeral"
