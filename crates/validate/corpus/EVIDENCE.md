@@ -611,9 +611,12 @@ and unit-qualified coordinate measures are preserved.
     85 REFUSE, zero flips): confirmed every generalized predicate (`G01–G11`, `G20–G36`,
     `G45–G46`, `G48–G79`), measured the under-refusal and fraction-cap cells (`G12–G18`,
     `G37–G44`, `G47`, `G81`, `G88`), bracketed created/time-only opens (`G80`, `G87`, `G89`),
-    and measured the `>256`-byte and nested-child structural shapes (`G82–G86`).
+    and measured the over-length (300 ASCII bytes `G82`, 280 ASCII bytes `G86`) and nested-child
+    (`G83–G85`) structural shapes.
   - `[H]` / `RESULTS3` round-3 boundary-settling campaign (2026-12-08, two independent fresh
-    Word sessions, 29 cells `H01–H29` + canonical control: 4 OPEN, 25 REFUSE, zero flips):
+    Word sessions — all 29 cells + controls in run 1, all 25 refusals + controls re-probed in
+    run 2 with zero flips; run-1 opens `H12` and `H27–H29` were omitted from run 2 — 4 OPEN,
+    25 REFUSE):
     measured persistence at sampled lengths through 16 digits with no falloff at sampled lengths
     through 16 for `Z` (`H01–H05`), `+02:00` (`H06–H08`), and `-05:00` (`H09–H11`); separated the
     no-timezone fraction cliff at 10 digits (`H12` 9-digit OPEN; `H13–H14` 10 and 16 REFUSE);
@@ -643,7 +646,10 @@ and unit-qualified coordinate measures are preserved.
   text is read verbatim without trimming or whitespace normalisation. Out-of-scope carriers
   (`cp:lastPrinted`, untyped `dcterms:modified`, non-`W3CDTF` `xsi:type`, `w:date`, `vt:filetime`,
   `dateUtc`) are skipped silently. On `dcterms:modified`, nested child elements (`[G83–85]`) and
-  values exceeding the 256-byte capture budget (`[G82, G86]`) are measured refusals. Unresolved
+  values truncated past the scanner's 256-byte capture budget (measured refusing in Word at 300
+  ASCII bytes `[G82]` and 280 ASCII bytes `[G86]`, with no 256-byte Open / 257-byte Refuse Word
+  bracket; the exact 256-byte capture cutoff is code-verified in Rust) emit `Observed`
+  `nested-child` / `overlong` Errors. Unresolved
   entity references on `dcterms:modified`, and over-length / nested-child / unresolved-entity
   values on `dcterms:created`, abstain and mark the report `Incomplete` without claiming completion.
 - **Family-Level Measured Predicate Contract — abstention by default:** Every `COREPROP-TIMESTAMP`
@@ -653,8 +659,11 @@ and unit-qualified coordinate measures are preserved.
   syntactic branch** — distinct grammatical branches (`Z`, bare no-timezone, `±HH:MM`, compact
   `±HHMM`, lowercase `z`; `created` vs `modified` carriers; datetime vs date-only vs time-only)
   never borrow cliffs or refusal shapes from one another without branch-specific probes; (2)
-  **bracketed cliff + persistence sample** — every scalar threshold in that branch is pinned on
-  both sides in two fresh sessions and checked for persistence past the cliff; (3) **mechanism
+  **bracketed cliff + persistence sample** — every lexical scalar threshold in that branch is
+  pinned on both sides and checked for persistence past the cliff, with every refusal-side cell
+  reproduced in two fresh sessions (in `RESULTS3`, run-1 opens were omitted from run 2: `H12`
+  9-digit bare fraction opened in run 1 only while refusals `H13`/`H14` were reproduced in both
+  fresh sessions, and `H27–H29` opened in run 1 only); (3) **mechanism
   separation** — any sub-slice where plausible constant-complexity parser laws consistent with
   all measurements disagree — specifically the 78 carry-over spellings `+12:61..=+12:99` and
   `-11:61..=-11:99` where lexicographic `(hh, mm)` comparison and signed total-minute arithmetic
@@ -666,9 +675,13 @@ and unit-qualified coordinate measures are preserved.
   orthogonal already-validated sub-slots vary without Cartesian cross-product fixtures and are
   explicitly enumerated below alongside length-persistence extrapolations. Structural checks run
   before lexical grading: on `dcterms:modified`, nested child elements (`[G83–85]`) and values
-  exceeding the 256-byte capture budget (`[G82, G86]`) emit `Observed` `nested-child` / `overlong`
-  Errors regardless of text content (including multi-byte non-ASCII UTF-8 strings longer than 256
-  bytes, such as 130 repetitions of `U+00E9` = 260 bytes). For complete (non-nested, `<=256`-byte)
+  truncated past the scanner's 256-byte capture budget emit `Observed` `nested-child` / `overlong`
+  Errors regardless of text content. For the `overlong` structural shape, Word refusal is measured
+  at 300 ASCII bytes (`[G82]`) and 280 ASCII bytes (`[G86]`) with no 256-byte Open / 257-byte
+  Refuse bracket in Word; the exact 256-byte capture boundary — going from no finding at 128 copies
+  of `U+00E9` (256 UTF-8 bytes) to an `Observed` `overlong` Error when one ASCII byte is appended
+  (257 bytes), or at 130 copies of `U+00E9` (260 bytes) — is verified in Rust against the scanner's
+  capture cap rather than bracketed in Word. For complete (non-nested, `<=256`-byte)
   values, lexical grading applies only to ASCII input within its carrier's measured predicates;
   any non-ASCII lexical input or value outside those predicates abstains and emits no finding.
   `COREPROP-TIMESTAMP` is recorded in `checks_run` only when the relationship-selected
@@ -701,7 +714,7 @@ and unit-qualified coordinate measures are preserved.
 | `fraction` | **Dot + `Z`:** `>=9` digits refuse — **measured at 9, 10, 11, 12, 13, 16 digits with no falloff at sampled lengths through 16** (`[T]`, `[B]`, `[G47]`, `[H01–05]`; 14–15 and `>16` up to the 256-byte cap are explicit length-persistence extrapolations). **Dot + no timezone:** `>=10` digits refuse (separate cliff, one digit later than `Z`) — **measured at 10 and 16 digits with no falloff at sampled lengths through 16** (`[H13–14]`; 11–15 and `>16` up to the 256-byte cap are explicit length-persistence extrapolations). **Dot + in-range colon offset (`-12:00..=+13:00`):** `>=4` digits refuse — **measured at 4–11 and 16 digits for both `+02:00` and `-05:00` with no falloff at sampled lengths through 16** (`[F: R4–R5]`, `[A]`, `[Top-up 2026-12-04]`, `[G37–40]`, `[H06–11]`), plus 6 digits at `+02:60`/`+02:99` and 4 digits at `+13:00`/`-12:00` (`[G48–49]`; 12–15, `>16` up to the 256-byte cap, and in-range colon offsets `-12:00..=+13:00` across `>=4` digits are explicitly disclosed below). **Comma + `Z`:** refuses at every measured digit count on both carriers — datetime **measured at 1, 2, 3, 4, 9 digits** (`[T]`, `[G26–29]`) and time-only **measured at 1, 2, 3, 9 digits** (`[G88]`, `[H19–21]`; intermediate counts and `>9` up to the 256-byte cap are explicit length-persistence extrapolations). **Trailing dot:** `.Z` (`[T]`). | `[T]`, `[A]`, `[B]`, `[F: R4–R5]`, `[Top-up 2026-12-04]`, `[G26–29]`, `[G37–40]`, `[G47–49]`, `[G88]`, `[H01–11]`, `[H13–14]`, `[H19–21]` |
 | `timezone` | Lowercase `z`, `UTC`, `GMT`, `ZZ`, `+02`, `+2:00`, `+2500`, `+02:100`, `+99:99`; separated out-of-range colon offsets (`+13:01..=+26:39` i.e. `(hh == 13 && mm >= 1) \|\| hh >= 14` with total `<= +1599` min, and `-25:00..=-12:01` i.e. `(hh == 12 && mm >= 1) \|\| hh >= 13` with total `>= -1500` min; probed at `+13:01`, `+13:30`, `+13:45`, `+13:59`, `+14:00`, `+14:59`, `+15:00`, `+24:00`, `+25:00`, `+25:99`, `+26:00`, `+26:30` `[G45]`, `+26:39` `[G46]`, `-12:01`, `-12:30`, `-12:59`, `-13:00`, `-13:59`, `-14:00`, `-20:00`, `-25:00`; unseparated carry-over spellings `+12:61..=+12:99` and `-11:61..=-11:99` abstain); **dot fraction + lowercase `z`:** refuses at every positive digit count — **measured at 1, 2, 3, 7, 8, 9, 16 digits with no falloff at sampled lengths through 16** (`[A/B]`, `[G41–42]`, `[H15–18]`; intermediate counts and `>16` up to the 256-byte cap are explicit length-persistence extrapolations); **dot fraction + separated out-of-range colon offset:** **measured at 1, 4, 7 digits at `+25:00`** (`[A/B]`, `[G43–44]`; other positive digit counts up to the 256-byte cap and other separated out-of-range colon offsets beyond `±14:00` in `+14:01..=+26:39` / `-25:00..=-14:01` — requiring `(hh == 14 && mm >= 1) \|\| hh >= 15` with `-1500 <= total <= +1599` — are explicitly disclosed below, while the unseparated disagreement band `+13:01..=+14:00` / `-14:00..=-12:01` and carry-over spellings `+12:61..=+12:99`, `-11:61..=-11:99`, `+13:61..=+13:99`, `-13:61..=-13:99` abstain); reduced precision with timezone (`2026Z`, `2026-12Z`, `2026-12+02:00`, `2026-12-05:00` `[B27]`, `2026-12-02Z`, `2026-12-02z`, `2026-12-02+02:00`, `2026-12-02+0200` `[B25]`); time-only lowercase `z` for any valid time (`[B29, G30–32]`) | `[T]`, `[A]`, `[B]`, `[B25]`, `[B27]`, `[B29]`, `[T+]`, `[N]`, `[F]`, `[M]`, `[G30–32]`, `[G41–46]`, `[H15–18]` |
 | `nested-child` | Nested child element inside `dcterms:modified` at any text length: 300 digits + `<probe:child/>` (`[G83]`), canonical text + `<probe:child/>` (`[G84]`), `<probe:child/>` only (`[G85]`) | `[G83–85]` |
-| `overlong` | Text value exceeding the 256-byte capture budget inside `dcterms:modified`: 300 digits (`[G82]`), canonical prefix + 260 trailing digits (`[G86]`); applies before lexical grading regardless of ASCII/non-ASCII content | `[G82]`, `[G86]` |
+| `overlong` | Text value truncated past the scanner's 256-byte capture budget inside `dcterms:modified`: measured refusing in Word at 300 ASCII bytes (`[G82]`) and 280 ASCII bytes (`[G86]`, canonical prefix + 260 trailing digits), with no 256-byte Open / 257-byte Refuse Word bracket; the exact `>256`-byte cutoff (running before lexical grading regardless of ASCII/non-ASCII content) is verified in Rust | `[G82]`, `[G86]` |
 
 ### `dcterms:created` — measured rows (35 campaign rows: 15 round-1 + 12 `[G]` + 8 `[H]`; 34 distinct strings; owed mutant-level measurement beyond these)
 
@@ -750,7 +763,9 @@ and unit-qualified coordinate measures are preserved.
   / unresolved-entity values on `dcterms:created`, abstain and mark the report `Incomplete`
   without claiming completion.
 - **Family-level predicate generalizations and length-persistence extrapolations (all bounded to
-  the 256-byte capture cap, above which `overlong` is separately measured on `dcterms:modified`):**
+  the scanner's 256-byte capture cap, above which `overlong` is emitted on `dcterms:modified` —
+  measured refusing in Word at 300 ASCII bytes `[G82]` and 280 ASCII bytes `[G86]`, with the exact
+  256-byte cutoff verified in Rust):**
   Under the Family-Level Measured Predicate Contract above, `crates/validate/src/coreprops_timestamp.rs`
   combines two explicitly disclosed forms of generalization beyond literal probe strings:
   - **Validated-slot invariance:**
