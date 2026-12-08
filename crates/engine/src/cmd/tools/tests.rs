@@ -4675,6 +4675,264 @@ fn compare_same_para_section_incompatible_preserves_existing_deletion_author() {
     assert_eq!(s.doc.revisions[keep_rev_id as usize].author, "Reviewer", "newly deleted run must be attributed to compare author");
 }
 
+/// #5861: Verifies that `tokens` borrows source slices and `&CharProps` references without
+/// cloning `CharProps` per token, and handles multi-run and expanded-object words properly.
+#[test]
+fn compare_tokens_borrow_source_text_and_char_props_without_cloning() {
+    let mut p = Paragraph::with_text("alpha beta gamma", CharProps::default());
+    // Split "beta" across two formatting runs so only "beta " needs TokRuns::Multi.
+    let _ = p.format(6, 8, &|c| c.bold = Some(true));
+    let (count, borrowed, single_run, tok_size) = token_borrowing_stats(&p, false);
+    assert_eq!(count, 3);
+    assert_eq!(borrowed, 3, "ordinary words must borrow slices directly from p.text");
+    assert_eq!(single_run, 2, "single-run words must avoid Vec/Box run allocations");
+    assert!(
+        tok_size < std::mem::size_of::<CharProps>(),
+        "Tok size ({tok_size}) must stay smaller than CharProps ({})",
+        std::mem::size_of::<CharProps>()
+    );
+
+    // Exercise mixed source text + expanded inline object text (owned fallback) in word_diff.
+    let mut orig = Document::from_text("prepost keep");
+    if let Block::Para(para) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = para.insert_object(
+            3,
+            InlineObject::Field { instr: "DATE".into(), result: "X".into(), locked: false, dirty: false, code: false, form: String::new() },
+            &CharProps { bold: Some(true), ..Default::default() },
+        );
+    }
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"text": "other keep"})).unwrap();
+    let compared = s.doc.body[0].as_para().unwrap();
+    assert!(compared.run_ranges().any(|(r, c)| c.del.is_some() && compared.text[r].contains('X')));
+    assert!(compared.run_ranges().any(|(r, c)| c.ins.is_some() && compared.text[r].contains("other")));
+}
+
+/// #5861: Verifies that `put_del` preserves another author's existing deletion revision on
+/// deleted words and inline objects inside a paired paragraph instead of overwriting it.
+#[test]
+fn compare_word_diff_put_del_preserves_existing_deletion_author() {
+    let mut orig = Document::from_text("keep gone changed");
+    let img_key = orig.add_media(vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4], "png");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(5, 10, &|c| c.del = Some(0)); // "gone " deleted by Alice
+        let at = p.len();
+        p.insert_object(
+            at,
+            InlineObject::Image {
+                media: img_key,
+                w: 24.0,
+                h: 24.0,
+                alt: "icon".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps { del: Some(0), ..Default::default() },
+        )
+        .unwrap();
+    }
+
+    let rev = Document::from_text("keep edited");
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-putdel-author-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "author": "Reviewer"})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let gone_rev = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("gone")).unwrap().1.del.expect("'gone' must be deleted");
+    assert_eq!(s.doc.revisions[gone_rev as usize].author, "Alice", "pre-existing word deletion author must be preserved");
+
+    let changed_rev = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("changed")).unwrap().1.del.expect("'changed' must be deleted");
+    assert_eq!(s.doc.revisions[changed_rev as usize].author, "Reviewer", "newly deleted word must use compare author");
+
+    let obj_off = p.object_offsets()[0];
+    let obj_rev = p.props_of_char(obj_off).del.expect("deleted object must remain deleted");
+    assert_eq!(s.doc.revisions[obj_rev as usize].author, "Alice", "pre-existing object deletion author must be preserved");
+}
+
+/// #5861: Verifies that `build_same_para` preserves an existing own-author `fmt_change` baseline
+/// across runs, mark, paragraph properties, and section properties so Reject restores the original
+/// pre-edit formatting rather than the in-between formatting (and clears reverted own changes).
+#[test]
+fn compare_same_para_preserves_own_author_fmt_change_baseline() {
+    use wordcraft_doc::props::{Align, PropChange};
+
+    let mut orig = Document::from_text("Hello world");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Reviewer".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Alice".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        // Reviewer previously bolded "Hello " (baseline: not bold), and underlined "world" (rev 0).
+        let _ = p.format(0, 6, &|c| {
+            c.bold = Some(true);
+            c.fmt_change = PropChange::boxed(0, CharProps::default());
+        });
+        // Alice previously italicized "world" (foreign fmt_change rev 1).
+        let _ = p.format(6, 11, &|c| {
+            c.italic = Some(true);
+            c.fmt_change = PropChange::boxed(1, CharProps::default());
+        });
+        p.mark.bold = Some(true);
+        p.mark.fmt_change = PropChange::boxed(0, CharProps::default());
+        p.props.align = Some(Align::Center);
+        p.props.fmt_change = PropChange::boxed(0, wordcraft_doc::ParaProps::default());
+        p.section = Some(Box::new(wordcraft_doc::SectionProps {
+            margin_left: 108.0,
+            fmt_change: PropChange::boxed(0, wordcraft_doc::SectionProps { margin_left: 72.0, ..Default::default() }),
+            ..Default::default()
+        }));
+    }
+
+    let mut rev = Document::from_text("Hello world");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        // Reviewer further adds italic to "Hello " (still bold+italic, original baseline was plain),
+        // and sets "world" to bold+italic (superseding Alice's fmt_change with in-between italic).
+        let _ = p.format(0, 6, &|c| {
+            c.bold = Some(true);
+            c.italic = Some(true);
+        });
+        let _ = p.format(6, 11, &|c| {
+            c.bold = Some(true);
+            c.italic = Some(true);
+        });
+        p.mark.bold = Some(true);
+        p.mark.italic = Some(true);
+        p.props.align = Some(Align::Right);
+        p.section = Some(Box::new(wordcraft_doc::SectionProps { margin_left: 144.0, ..Default::default() }));
+    }
+
+    let path = std::env::temp_dir().join(format!("wc-compare-own-fmt-base-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+
+    let mut s = Session::new(orig.clone());
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "formatting": true, "author": "Reviewer"})).unwrap();
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let hello_props = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "Hello ").unwrap().1;
+    let hello_fc = hello_props.fmt_change.as_ref().expect("Hello must keep fmt_change");
+    assert_eq!(hello_fc.rev, 0, "own-author fmt_change revision id must be preserved");
+    assert_eq!(hello_fc.old.bold, None, "own-author baseline must keep pre-edit bold=None, not in-between bold=Some(true)");
+    assert_eq!(p.mark.fmt_change.as_ref().unwrap().old.bold, None, "mark own-author baseline must be preserved");
+    assert_eq!(p.props.fmt_change.as_ref().unwrap().old.align, None, "para props own-author baseline must be preserved");
+    assert_eq!(p.section.as_deref().unwrap().fmt_change.as_ref().unwrap().old.margin_left, 72.0, "section own-author baseline must be preserved");
+
+    let world_fc = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "world").unwrap().1.fmt_change.as_ref().unwrap();
+    assert_ne!(world_fc.rev, 1, "foreign-author fmt_change must be superseded");
+    assert_eq!(world_fc.old.italic, Some(true), "superseded foreign-author change records prior state");
+
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let p_rej = s.doc.body[0].as_para().unwrap();
+    let hello_rej = p_rej.props_of_char(0);
+    assert_ne!(hello_rej.bold, Some(true), "Reject must restore pre-edit bold=None");
+    assert_ne!(hello_rej.italic, Some(true), "Reject must restore pre-edit italic=None");
+    assert_ne!(p_rej.mark.bold, Some(true), "Reject must restore mark pre-edit bold=None");
+    assert_eq!(p_rej.props.align, None, "Reject must restore para props align=None");
+    assert_eq!(p_rej.section.as_deref().unwrap().margin_left, 72.0, "Reject must restore pre-edit section margin");
+
+    // When revised reverts the formatting back to the own-author baseline, fmt_change clears.
+    let mut rev_reverted = Document::from_text("Hello world");
+    if let Block::Para(p) = Arc::make_mut(&mut rev_reverted.body[0]) {
+        let _ = p.format(6, 11, &|c| c.italic = Some(true));
+        p.section = Some(Box::new(wordcraft_doc::SectionProps { margin_left: 72.0, ..Default::default() }));
+    }
+    crate::io::save_path(&path, &rev_reverted).unwrap();
+    let mut s_rev = Session::new(orig);
+    s_rev.run("review.compare", &json!({"path": path.to_string_lossy(), "formatting": true, "author": "Reviewer"})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p_cleared = s_rev.doc.body[0].as_para().unwrap();
+    let hello_cleared = p_cleared.run_ranges().find(|(r, _)| &p_cleared.text[r.clone()] == "Hello ").unwrap().1;
+    assert!(hello_cleared.fmt_change.is_none(), "reverting own-author formatting to baseline must clear fmt_change");
+    assert!(p_cleared.mark.fmt_change.is_none());
+    assert!(p_cleared.props.fmt_change.is_none());
+    assert!(p_cleared.section.as_deref().unwrap().fmt_change.is_none());
+}
+
+/// #5861: Verifies that `word_diff` also preserves an existing own-author `fmt_change` baseline on
+/// matched tokens, mark, paragraph properties, and section properties when text changes too.
+#[test]
+fn compare_word_diff_preserves_own_author_fmt_change_baseline() {
+    use wordcraft_doc::props::{Align, PropChange};
+
+    let mut orig = Document::from_text("Hello old");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Reviewer".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 6, &|c| {
+            c.bold = Some(true);
+            c.fmt_change = PropChange::boxed(0, CharProps::default());
+        });
+        p.mark.bold = Some(true);
+        p.mark.fmt_change = PropChange::boxed(0, CharProps::default());
+        p.props.align = Some(Align::Center);
+        p.props.fmt_change = PropChange::boxed(0, wordcraft_doc::ParaProps::default());
+        p.section = Some(Box::new(wordcraft_doc::SectionProps {
+            margin_left: 108.0,
+            fmt_change: PropChange::boxed(0, wordcraft_doc::SectionProps { margin_left: 72.0, ..Default::default() }),
+            ..Default::default()
+        }));
+    }
+
+    let mut rev = Document::from_text("Hello new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 6, &|c| {
+            c.bold = Some(true);
+            c.italic = Some(true);
+        });
+        p.mark.bold = Some(true);
+        p.mark.italic = Some(true);
+        p.props.align = Some(Align::Right);
+        p.section = Some(Box::new(wordcraft_doc::SectionProps { margin_left: 144.0, ..Default::default() }));
+    }
+
+    let path = std::env::temp_dir().join(format!("wc-compare-wdiff-own-fmt-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "formatting": true, "author": "Reviewer"})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let hello_fc = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "Hello ").unwrap().1.fmt_change.as_ref().unwrap();
+    assert_eq!(hello_fc.rev, 0);
+    assert_eq!(hello_fc.old.bold, None);
+
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello old");
+    let p_rej = s.doc.body[0].as_para().unwrap();
+    let hello_rej = p_rej.props_of_char(0);
+    assert_ne!(hello_rej.bold, Some(true));
+    assert_ne!(hello_rej.italic, Some(true));
+    assert_ne!(p_rej.mark.bold, Some(true));
+    assert_eq!(p_rej.props.align, None);
+    assert_eq!(p_rej.section.as_deref().unwrap().margin_left, 72.0);
+}
+
 /// #3518: every run and paragraph mark of a story, as (story, path, lang, noProof) rows.
 fn proofing_rows(s: &Session) -> Vec<(StoryRef, Option<String>, Option<bool>)> {
     let stories = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k)));

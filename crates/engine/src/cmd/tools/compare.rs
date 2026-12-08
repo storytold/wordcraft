@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::{
@@ -27,6 +28,11 @@ impl CompareOptions {
     pub(super) fn key(&self, t: &str) -> String {
         let t = if self.white_space { t.to_string() } else { t.split_whitespace().collect::<Vec<_>>().join(" ") };
         if self.case { t } else { t.to_lowercase() }
+    }
+
+    /// Borrowed variant of [`Self::key`] that avoids allocating when both case and whitespace are preserved.
+    fn key_cow<'a>(&self, t: &'a str) -> Cow<'a, str> {
+        if self.white_space && self.case { Cow::Borrowed(t) } else { Cow::Owned(self.key(t)) }
     }
 }
 
@@ -241,10 +247,8 @@ fn build_same_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &Dif
                 pr.ins = props_a.ins;
                 pr.del = props_a.del;
                 if props_a.formatting() != props_b.formatting() {
-                    pr.fmt_change = fmt_prop_change(doc, ctx, props_a.formatting(), &props_b.formatting());
-                    if pr.fmt_change.is_some() {
-                        new_fmt = true;
-                    }
+                    pr.fmt_change = merge_fmt_change(doc, ctx, props_a.formatting(), &props_b.formatting(), props_a.fmt_change.as_deref());
+                    new_fmt = true;
                 } else {
                     pr.fmt_change = props_a.fmt_change.clone();
                 }
@@ -283,27 +287,24 @@ fn build_same_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &Dif
     p.mark.ins = pa.mark.ins;
     p.mark.del = pa.mark.del;
     if pa.mark.formatting() != pb.mark.formatting() {
-        p.mark.fmt_change = fmt_prop_change(doc, ctx, pa.mark.formatting(), &pb.mark.formatting());
-        if p.mark.fmt_change.is_some() {
-            new_fmt = true;
-        }
+        p.mark.fmt_change = merge_fmt_change(doc, ctx, pa.mark.formatting(), &pb.mark.formatting(), pa.mark.fmt_change.as_deref());
+        new_fmt = true;
     } else {
         p.mark.fmt_change = pa.mark.fmt_change.clone();
     }
 
     if pa.props.formatting() != pb.props.formatting() {
-        p.props.fmt_change = fmt_prop_change(doc, ctx, pa.props.formatting(), &pb.props.formatting());
-        if p.props.fmt_change.is_some() {
-            new_fmt = true;
-        }
+        p.props.fmt_change = merge_fmt_change(doc, ctx, pa.props.formatting(), &pb.props.formatting(), pa.props.fmt_change.as_deref());
+        new_fmt = true;
     } else {
         p.props.fmt_change = pa.props.fmt_change.clone();
     }
 
     if let (Some(sa), Some(sb)) = (&pa.section, &mut p.section) {
-        if strip_section(sa) != strip_section(sb) {
-            let rev = format_revision(doc, ctx.author, ctx.date);
-            sb.fmt_change = wordcraft_doc::props::PropChange::boxed(rev, strip_section(sa));
+        let old_sec = strip_section(sa);
+        let new_sec = strip_section(sb);
+        if old_sec != new_sec {
+            sb.fmt_change = merge_fmt_change(doc, ctx, old_sec, &new_sec, sa.fmt_change.as_deref());
             new_fmt = true;
         } else {
             sb.fmt_change = sa.fmt_change.clone();
@@ -1584,6 +1585,28 @@ fn fmt_prop_change<T: PartialEq>(doc: &mut Document, ctx: &DiffCtx<'_>, old: T, 
     wordcraft_doc::props::PropChange::boxed(fmt_rev, old)
 }
 
+/// Build a formatting [`wordcraft_doc::props::PropChange`] while preserving an existing own-author
+/// baseline so Reject restores the formatting from before the author's first edit, or clearing the
+/// change if formatting was reverted back to that baseline.
+fn merge_fmt_change<T: Clone + PartialEq>(
+    doc: &mut Document,
+    ctx: &DiffCtx<'_>,
+    old: T,
+    new: &T,
+    prior: Option<&wordcraft_doc::props::PropChange<T>>,
+) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
+    if !ctx.opts.formatting || ctx.plain_revised || old == *new {
+        return prior.cloned().map(Box::new);
+    }
+    let own = prior.filter(|c| doc.revisions.get(c.rev as usize).is_some_and(|r| r.author == ctx.author));
+    let baseline = own.map(|c| c.old.clone()).unwrap_or(old);
+    if baseline == *new {
+        return None;
+    }
+    let rev = own.map(|c| c.rev).unwrap_or_else(|| format_revision(doc, ctx.author, ctx.date));
+    wordcraft_doc::props::PropChange::boxed(rev, baseline)
+}
+
 /// Like [`fmt_prop_change`], also counting a container-level formatting change in `ctx.changes`.
 fn record_prop_change<T: PartialEq>(doc: &mut Document, ctx: &mut DiffCtx<'_>, old: T, new: &T) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
     let ch = fmt_prop_change(doc, ctx, old, new);
@@ -2676,46 +2699,114 @@ fn flatten_region(out: &mut Vec<Op>, region: &[(Op, usize, Kind)]) {
     out.extend(std::iter::repeat_n(Op::Ins, inss));
 }
 
+/// Run formatting spans covering a [`Tok::Text`] token, borrowing `&'a CharProps` from the
+/// source paragraph so tokens never clone full [`CharProps`] structs.
+enum TokRuns<'a> {
+    Single(&'a CharProps),
+    Multi(Box<[(usize, &'a CharProps)]>),
+}
+
+impl<'a> TokRuns<'a> {
+    fn first_props(&self) -> Option<&'a CharProps> {
+        match self {
+            Self::Single(p) => Some(p),
+            Self::Multi(v) => v.first().map(|&(_, p)| p),
+        }
+    }
+}
+
+/// Calls `f` for each formatted sub-slice of `text` covered by `runs`.
+fn emit_tok_runs(text: &str, runs: &TokRuns<'_>, mut f: impl FnMut(&str, &CharProps)) {
+    match runs {
+        TokRuns::Single(props) => f(text, props),
+        TokRuns::Multi(v) => {
+            let mut off = 0usize;
+            for &(len, props) in v {
+                let end = off.saturating_add(len).min(text.len());
+                if let Some(slice) = text.get(off..end)
+                    && !slice.is_empty()
+                {
+                    f(slice, props);
+                }
+                off = end;
+            }
+        }
+    }
+}
+
 /// A token of a changed paragraph: a word (or character), or an inline object without text
 /// of its own (a text box anchor, a picture, a bookmark…), which is compared and kept whole.
 enum Tok<'a> {
-    Text { text: String, runs: Vec<(String, CharProps)> },
-    Obj(&'a InlineObject, Box<CharProps>),
+    Text { text: Cow<'a, str>, runs: TokRuns<'a> },
+    Obj(&'a InlineObject, &'a CharProps),
 }
 
-/// Accumulates characters into words and runs without splitting words at formatting boundaries.
+/// Accumulates characters into words and runs without splitting words at formatting boundaries,
+/// borrowing slices and [`CharProps`] references directly from the source paragraph whenever possible.
 struct WordBuilder<'a> {
+    source: &'a str,
     tokens: Vec<Tok<'a>>,
-    word_text: String,
-    runs: Vec<(String, CharProps)>,
-    cur_run_text: String,
-    cur_run_props: CharProps,
+    span: Option<(usize, usize)>,
+    owned: String,
+    runs: Vec<(usize, &'a CharProps)>,
+    cur_run_len: usize,
+    cur_run_props: Option<&'a CharProps>,
     characters: bool,
 }
 
 impl<'a> WordBuilder<'a> {
     /// Creates a new builder for word or character tokenization.
-    fn new(characters: bool) -> Self {
-        Self {
-            tokens: Vec::new(),
-            word_text: String::new(),
-            runs: Vec::new(),
-            cur_run_text: String::new(),
-            cur_run_props: CharProps::default(),
-            characters,
+    fn new(source: &'a str, characters: bool) -> Self {
+        Self { source, tokens: Vec::new(), span: None, owned: String::new(), runs: Vec::new(), cur_run_len: 0, cur_run_props: None, characters }
+    }
+
+    fn record_run_char(&mut self, byte_len: usize, props: &'a CharProps) {
+        match self.cur_run_props {
+            None => self.cur_run_props = Some(props),
+            Some(prev) if std::ptr::eq(prev, props) || prev == props => {}
+            Some(prev) => {
+                self.runs.push((self.cur_run_len, prev));
+                self.cur_run_len = 0;
+                self.cur_run_props = Some(props);
+            }
+        }
+        self.cur_run_len += byte_len;
+    }
+
+    /// Appends a character directly from `self.source` at byte offset `off`.
+    fn push_source_char(&mut self, off: usize, c: char, props: &'a CharProps) {
+        self.record_run_char(c.len_utf8(), props);
+        let end = off + c.len_utf8();
+        if self.owned.is_empty() {
+            match &mut self.span {
+                None => self.span = Some((off, end)),
+                Some((_, span_end)) if *span_end == off => *span_end = end,
+                Some((span_start, span_end)) => {
+                    if let Some(s) = self.source.get(*span_start..*span_end) {
+                        self.owned.push_str(s);
+                    }
+                    self.span = None;
+                    self.owned.push(c);
+                }
+            }
+        } else {
+            self.owned.push(c);
+        }
+        if self.characters || c == ' ' {
+            self.finish_word();
         }
     }
 
-    /// Appends a character with its formatting properties, completing the word on space or char mode.
-    fn push_char(&mut self, c: char, props: &CharProps) {
-        if self.cur_run_text.is_empty() {
-            self.cur_run_props = props.clone();
-        } else if &self.cur_run_props != props {
-            self.runs.push((std::mem::take(&mut self.cur_run_text), self.cur_run_props.clone()));
-            self.cur_run_props = props.clone();
+    /// Appends a character not borrowed directly from `self.source` (e.g. expanded object text).
+    fn push_synthetic_char(&mut self, c: char, props: &'a CharProps) {
+        self.record_run_char(c.len_utf8(), props);
+        if self.owned.is_empty()
+            && let Some((span_start, span_end)) = self.span.take()
+            && let Some(s) = self.source.get(span_start..span_end)
+        {
+            self.owned.push_str(s);
         }
-        self.word_text.push(c);
-        self.cur_run_text.push(c);
+        self.owned.push(c);
         if self.characters || c == ' ' {
             self.finish_word();
         }
@@ -2723,38 +2814,55 @@ impl<'a> WordBuilder<'a> {
 
     /// Flushes the active character run and completed word token into the token list.
     fn finish_word(&mut self) {
-        if !self.cur_run_text.is_empty() {
-            self.runs.push((std::mem::take(&mut self.cur_run_text), self.cur_run_props.clone()));
-        }
-        if !self.word_text.is_empty() {
-            self.tokens.push(Tok::Text { text: std::mem::take(&mut self.word_text), runs: std::mem::take(&mut self.runs) });
-        }
-        self.cur_run_props = CharProps::default();
+        let text = if !self.owned.is_empty() {
+            self.span = None;
+            Cow::Owned(std::mem::take(&mut self.owned))
+        } else if let Some((start, end)) = self.span.take() {
+            Cow::Borrowed(self.source.get(start..end).unwrap_or_default())
+        } else {
+            self.cur_run_len = 0;
+            self.cur_run_props = None;
+            self.runs.clear();
+            return;
+        };
+        let runs = if let Some(props) = self.cur_run_props.take() {
+            if self.runs.is_empty() {
+                self.cur_run_len = 0;
+                TokRuns::Single(props)
+            } else {
+                self.runs.push((std::mem::take(&mut self.cur_run_len), props));
+                TokRuns::Multi(std::mem::take(&mut self.runs).into_boxed_slice())
+            }
+        } else {
+            self.cur_run_len = 0;
+            TokRuns::Multi(std::mem::take(&mut self.runs).into_boxed_slice())
+        };
+        self.tokens.push(Tok::Text { text, runs });
     }
 
     /// Flushes any pending word and appends an inline object token.
-    fn push_obj(&mut self, o: &'a InlineObject, props: &CharProps) {
+    fn push_obj(&mut self, o: &'a InlineObject, props: &'a CharProps) {
         self.finish_word();
-        self.tokens.push(Tok::Obj(o, Box::new(props.clone())));
+        self.tokens.push(Tok::Obj(o, props));
     }
 }
 
 /// What a comparison sees of a token: the text as the options say, an object with the text of
 /// the text boxes it shows instead of their story ids (each document numbers its own stories).
 #[derive(PartialEq)]
-enum Key {
-    Text(String),
-    Obj(Box<InlineObject>, Vec<String>),
+enum Key<'a> {
+    Text(Cow<'a, str>),
+    Obj(Box<(InlineObject, Vec<String>)>),
 }
 
 /// Computes a comparison key for an inline object, taking text box content from `parts` into account.
-fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
+fn obj_key<'a>(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key<'a> {
     let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
     let mut o = o.clone();
     for story in o.text_box_slots() {
         *story = None;
     }
-    Key::Obj(Box::new(o), texts)
+    Key::Obj(Box::new((o, texts)))
 }
 
 /// Normalized plain-text prefixes immediately preceding each `NoteRef` in `p`.
@@ -2792,8 +2900,8 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
 
 /// Words with the spaces after them ("The ", "cat "), or single characters, and the objects
 /// between them. Objects with text (fields, equations…) count as their text.
-fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
-    let mut builder = WordBuilder::new(characters);
+fn tokens<'a>(p: &'a Paragraph, characters: bool) -> Vec<Tok<'a>> {
+    let mut builder = WordBuilder::new(&p.text, characters);
     let mut objects = p.objects.iter();
     let mut runs = p.run_ranges();
     let mut run = runs.next();
@@ -2806,7 +2914,7 @@ fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
             _ => &p.mark,
         };
         if c != OBJ {
-            builder.push_char(c, props);
+            builder.push_source_char(off, c, props);
             continue;
         }
         match objects.next() {
@@ -2815,19 +2923,37 @@ fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
             }
             Some(o) => {
                 for c in o.plain_text().chars() {
-                    builder.push_char(c, props);
+                    builder.push_synthetic_char(c, props);
                 }
             }
             None => {
                 // A marker without its object (a broken paragraph): kept as a visible
                 // placeholder, so the loss shows in the result instead of vanishing.
                 log::warn!("compare: an object marker without its object");
-                builder.push_char(char::REPLACEMENT_CHARACTER, props);
+                builder.push_synthetic_char(char::REPLACEMENT_CHARACTER, props);
             }
         }
     }
     builder.finish_word();
     builder.tokens
+}
+
+#[cfg(test)]
+pub(super) fn token_borrowing_stats(p: &Paragraph, characters: bool) -> (usize, usize, usize, usize) {
+    let toks = tokens(p, characters);
+    let mut borrowed = 0usize;
+    let mut single_run = 0usize;
+    for tok in &toks {
+        if let Tok::Text { text, runs } = tok {
+            if matches!(text, Cow::Borrowed(_)) {
+                borrowed += 1;
+            }
+            if matches!(runs, TokRuns::Single(_)) {
+                single_run += 1;
+            }
+        }
+    }
+    (toks.len(), borrowed, single_run, std::mem::size_of::<Tok<'_>>())
 }
 
 /// Returns the normalized key string and a mapping from each character in the key
@@ -2927,16 +3053,16 @@ fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
 }
 
 /// Advances a forward cursor over `runs` to the run containing `byte_idx`, returning its `CharProps`.
-fn advance_run<'a>(runs: &'a [(String, CharProps)], idx: &mut usize, acc: &mut usize, byte_idx: usize, base: &'a CharProps) -> &'a CharProps {
-    while let Some((s, _)) = runs.get(*idx) {
-        let next = *acc + s.len();
+fn advance_run<'a>(runs: &[(usize, &'a CharProps)], idx: &mut usize, acc: &mut usize, byte_idx: usize, base: &'a CharProps) -> &'a CharProps {
+    while let Some(&(len, _)) = runs.get(*idx) {
+        let next = *acc + len;
         if byte_idx < next {
             break;
         }
         *acc = next;
         *idx += 1;
     }
-    runs.get(*idx).or_else(|| runs.last()).map(|(_, p)| p).unwrap_or(base)
+    runs.get(*idx).or_else(|| runs.last()).map(|&(_, p)| p).unwrap_or(base)
 }
 
 /// Resolves character properties for a matched token or sub-run, preserving original revision
@@ -2948,11 +3074,7 @@ fn same_token_props(doc: &mut Document, props_a: &CharProps, props_b: &CharProps
     let mut pr = props_b.clone();
     pr.ins = props_a.ins;
     pr.del = props_a.del;
-    if props_a.formatting() != props_b.formatting() {
-        pr.fmt_change = fmt_prop_change(doc, ctx, props_a.formatting(), &props_b.formatting());
-    } else {
-        pr.fmt_change = props_a.fmt_change.clone();
-    }
+    pr.fmt_change = merge_fmt_change(doc, ctx, props_a.formatting(), &props_b.formatting(), props_a.fmt_change.as_deref());
     pr
 }
 
@@ -2961,27 +3083,41 @@ fn same_token_props(doc: &mut Document, props_a: &CharProps, props_b: &CharProps
 fn put_same(doc: &mut Document, p: &mut Paragraph, ta: Option<&Tok<'_>>, tb: Option<&Tok<'_>>, ctx: &DiffCtx<'_>, base: &CharProps) {
     match (ta, tb) {
         (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) => {
-            if runs_a.len() <= 1 && runs_b.len() <= 1 {
-                let props_a = runs_a.first().map(|(_, p)| p).unwrap_or(base);
-                let props_b = runs_b.first().map(|(_, p)| p).unwrap_or(base);
+            if let (TokRuns::Single(props_a), TokRuns::Single(props_b)) = (runs_a, runs_b) {
                 let props = same_token_props(doc, props_a, props_b, ctx);
                 let _ = p.insert_text(p.len(), text_b, &props);
             } else {
+                let single_a;
+                let slice_a: &[(usize, &CharProps)] = match runs_a {
+                    TokRuns::Single(props) => {
+                        single_a = [(text_a.len(), *props)];
+                        &single_a
+                    }
+                    TokRuns::Multi(v) => v,
+                };
+                let single_b;
+                let slice_b: &[(usize, &CharProps)] = match runs_b {
+                    TokRuns::Single(props) => {
+                        single_b = [(text_b.len(), *props)];
+                        &single_b
+                    }
+                    TokRuns::Multi(v) => v,
+                };
                 let map_a_to_b = map_byte_offsets(text_a, text_b, ctx.opts);
                 let map_b_to_a = map_byte_offsets(text_b, text_a, ctx.opts);
-                let mut splits = Vec::with_capacity(runs_a.len() + runs_b.len() + 2);
+                let mut splits = Vec::with_capacity(slice_a.len() + slice_b.len() + 2);
                 splits.push(0);
                 splits.push(text_b.len());
                 let mut off_b = 0;
-                for (s, _) in runs_b {
-                    off_b += s.len();
+                for &(len, _) in slice_b {
+                    off_b += len;
                     if off_b < text_b.len() {
                         splits.push(off_b);
                     }
                 }
                 let mut off_a = 0;
-                for (s, _) in runs_a {
-                    off_a += s.len();
+                for &(len, _) in slice_a {
+                    off_a += len;
                     if off_a < text_a.len() {
                         let b_split = map_a_to_b.get(off_a).copied().unwrap_or(text_b.len());
                         if b_split < text_b.len() {
@@ -3004,8 +3140,8 @@ fn put_same(doc: &mut Document, p: &mut Paragraph, ta: Option<&Tok<'_>>, tb: Opt
                         continue;
                     }
                     let a0 = map_b_to_a.get(b0).copied().unwrap_or(0);
-                    let props_a = advance_run(runs_a, &mut idx_a, &mut acc_a, a0, base);
-                    let props_b = advance_run(runs_b, &mut idx_b, &mut acc_b, b0, base);
+                    let props_a = advance_run(slice_a, &mut idx_a, &mut acc_a, a0, base);
+                    let props_b = advance_run(slice_b, &mut idx_b, &mut acc_b, b0, base);
                     let props = same_token_props(doc, props_a, props_b, ctx);
                     let _ = p.insert_text(p.len(), slice, &props);
                 }
@@ -3016,7 +3152,7 @@ fn put_same(doc: &mut Document, p: &mut Paragraph, ta: Option<&Tok<'_>>, tb: Opt
             let _ = p.insert_object(p.len(), (*ob).clone(), &props);
         }
         (_, Some(Tok::Text { text, runs })) => {
-            let props_b = runs.first().map(|(_, p)| p).unwrap_or(base);
+            let props_b = runs.first_props().unwrap_or(base);
             let _ = p.insert_text(p.len(), text, props_b);
         }
         (_, Some(Tok::Obj(o, props_b))) => {
@@ -3026,19 +3162,20 @@ fn put_same(doc: &mut Document, p: &mut Paragraph, ta: Option<&Tok<'_>>, tb: Opt
     }
 }
 
-/// Emit a deleted token into `p`, marking all runs with delete revision `ctx.del`.
+/// Emit a deleted token into `p`, marking all runs with delete revision `ctx.del` unless already deleted.
 fn put_del(p: &mut Paragraph, t: Option<&Tok<'_>>, ctx: &DiffCtx<'_>) {
     match t {
-        Some(Tok::Text { runs, .. }) => {
-            for (text, props_a) in runs {
+        Some(Tok::Text { text, runs }) => {
+            emit_tok_runs(text, runs, |slice, props_a| {
                 let mut props = props_a.clone();
-                props.del = Some(ctx.del);
-                let _ = p.insert_text(p.len(), text, &props);
-            }
+                // An existing deletion is another author's: keep their revision stamp instead of overwriting it.
+                props.del.get_or_insert(ctx.del);
+                let _ = p.insert_text(p.len(), slice, &props);
+            });
         }
         Some(Tok::Obj(o, props_a)) => {
-            let mut props = (**props_a).clone();
-            props.del = Some(ctx.del);
+            let mut props = (*props_a).clone();
+            props.del.get_or_insert(ctx.del);
             let _ = p.insert_object(p.len(), (*o).clone(), &props);
         }
         None => {}
@@ -3048,14 +3185,14 @@ fn put_del(p: &mut Paragraph, t: Option<&Tok<'_>>, ctx: &DiffCtx<'_>) {
 /// Emit an inserted token into `p`, marking all runs with insert revision `ctx.ins`.
 fn put_ins(p: &mut Paragraph, t: Option<&Tok<'_>>, ctx: &DiffCtx<'_>) {
     match t {
-        Some(Tok::Text { runs, .. }) => {
-            for (text, props_b) in runs {
+        Some(Tok::Text { text, runs }) => {
+            emit_tok_runs(text, runs, |slice, props_b| {
                 let props = CharProps { ins: Some(ctx.ins), del: None, fmt_change: None, ..props_b.clone() };
-                let _ = p.insert_text(p.len(), text, &props);
-            }
+                let _ = p.insert_text(p.len(), slice, &props);
+            });
         }
         Some(Tok::Obj(o, props_b)) => {
-            let props = CharProps { ins: Some(ctx.ins), del: None, fmt_change: None, ..(**props_b).clone() };
+            let props = CharProps { ins: Some(ctx.ins), del: None, fmt_change: None, ..(*props_b).clone() };
             let _ = p.insert_object(p.len(), (*o).clone(), &props);
         }
         None => {}
@@ -3093,6 +3230,14 @@ fn para_has_cjk(p: &Paragraph) -> bool {
     if p.objects.is_empty() { p.text.chars().any(wordcraft_fonts::is_cjk) } else { p.plain_text().chars().any(wordcraft_fonts::is_cjk) }
 }
 
+/// Builds the comparison key for a single token, borrowing its text when normalization is a no-op.
+fn tok_key<'a>(t: &'a Tok<'_>, parts: &BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions) -> Key<'a> {
+    match t {
+        Tok::Text { text, .. } => Key::Text(opts.key_cow(text)),
+        Tok::Obj(o, _) => obj_key(parts, o),
+    }
+}
+
 /// Diffs two matched paragraphs either at word granularity or at character granularity according
 /// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
@@ -3113,13 +3258,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     };
     let track_fmt = ctx.opts.formatting && !ctx.plain_revised;
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
-    let (ka, kb): (Vec<_>, Vec<_>) = {
-        let key = |t: &Tok<'_>| match t {
-            Tok::Text { text, .. } => Key::Text(ctx.opts.key(text)),
-            Tok::Obj(o, _) => obj_key(&doc.parts, o),
-        };
-        (ta.iter().map(&key).collect(), tb.iter().map(&key).collect())
-    };
+    let ka: Vec<_> = ta.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect();
+    let kb: Vec<_> = tb.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect();
     let ops = lcs_ops(&ka, &kb, ctx.budget);
     // Only at character granularity: a matched whole word almost never happens by coincidence,
     // but a matched single character very often does (digits, punctuation), so only there does
@@ -3128,11 +3268,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let mut p = Paragraph::new();
     if track_fmt {
         p.props = b.props.formatting();
-        p.props.fmt_change = if a.props.formatting() != b.props.formatting() {
-            fmt_prop_change(doc, ctx, a.props.formatting(), &b.props.formatting())
-        } else {
-            a.props.fmt_change.clone()
-        };
+        p.props.fmt_change = merge_fmt_change(doc, ctx, a.props.formatting(), &b.props.formatting(), a.props.fmt_change.as_deref());
     } else {
         p.props = a.props.clone();
     }
@@ -3141,11 +3277,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         p.mark = CharProps {
             ins: a.mark.ins,
             del: a.mark.del,
-            fmt_change: if a.mark.formatting() != b.mark.formatting() {
-                fmt_prop_change(doc, ctx, a.mark.formatting(), &b.mark.formatting())
-            } else {
-                a.mark.fmt_change.clone()
-            },
+            fmt_change: merge_fmt_change(doc, ctx, a.mark.formatting(), &b.mark.formatting(), a.mark.fmt_change.as_deref()),
             ..b.mark.formatting()
         };
     } else {
@@ -3154,14 +3286,9 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
 
     match (&a.section, &b.section) {
         (Some(sa), Some(sb)) => {
-            if track_fmt && strip_section(sa) != strip_section(sb) {
+            if track_fmt {
                 let mut sec = (**sb).clone();
-                let rev = format_revision(doc, ctx.author, ctx.date);
-                sec.fmt_change = wordcraft_doc::props::PropChange::boxed(rev, strip_section(sa));
-                p.section = Some(Box::new(sec));
-            } else if track_fmt {
-                let mut sec = (**sb).clone();
-                sec.fmt_change = sa.fmt_change.clone();
+                sec.fmt_change = merge_fmt_change(doc, ctx, strip_section(sa), &strip_section(sb), sa.fmt_change.as_deref());
                 p.section = Some(Box::new(sec));
             } else {
                 p.section = a.section.clone();
