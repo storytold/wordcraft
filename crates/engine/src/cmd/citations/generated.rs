@@ -357,7 +357,7 @@ fn add_entry_style(s: &mut Session) {
 /// The page holding `pos`: its index in the layout (to order and deduplicate by) and its number
 /// in its section's format (`ii`), as the list writes it. Page "1" (index 0) when no page holds it.
 fn page_of(s: &mut Session, formats: &[NumFormat], pos: &Pos) -> (usize, String) {
-    let l = s.layout();
+    let l = s.page_layout();
     page_at(&l, formats, pos).map_or_else(|| (0, "1".into()), |(i, n, fmt)| (i, page_text(n, fmt)))
 }
 
