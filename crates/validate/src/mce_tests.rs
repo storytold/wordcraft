@@ -2,9 +2,18 @@
 
 use std::collections::HashSet;
 
-use crate::mce::{
-    IGNORABLE_KEPT, IGNORABLE_STRIP_MEASURED, IgnorableAction, REQUIRES_SUPPORTED, REQUIRES_UNSUPPORTED_MEASURED, RequiresSupport,
-    classify_ignorable, classify_requires,
+use quick_xml::{
+    events::Event,
+    name::{Namespace, ResolveResult},
+};
+
+use crate::{
+    NS_MC, NS_W,
+    mce::{
+        BudgetLimit, IGNORABLE_KEPT, IGNORABLE_STRIP_MEASURED, IgnorableAction, MceProjector, ProjectedEvent, REQUIRES_SUPPORTED,
+        REQUIRES_UNSUPPORTED_MEASURED, RequiresSupport, UnresolvedReason, classify_ignorable, classify_requires,
+    },
+    xml::resolve_element,
 };
 
 /// All 35 measured `mc:Choice/@Requires` census rows from 2026-12-04
@@ -49,6 +58,85 @@ const CENSUS_ROWS: &[(u8, &str, bool)] = &[
 ];
 
 const CHARTEX_2016_5_11: &str = "http://schemas.microsoft.com/office/drawing/2016/5/11/chartex";
+const NS_W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
+const NS_WPS: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+const NS_MAC11: &str = "http://schemas.microsoft.com/office/mac/word/2011/1";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Start(String, String),
+    Empty(String, String),
+    End(String, String),
+    Text(String),
+    Unresolved(&'static str),
+    Budget(&'static str),
+}
+
+fn ns_label(res: ResolveResult<'_>) -> String {
+    match res {
+        ResolveResult::Bound(Namespace(uri)) => String::from_utf8_lossy(uri).into_owned(),
+        ResolveResult::Unbound => String::new(),
+        ResolveResult::Unknown(_) => "<unknown>".to_string(),
+    }
+}
+
+fn reason_label(reason: UnresolvedReason) -> &'static str {
+    match reason {
+        UnresolvedReason::ChoiceRequires => "ChoiceRequires",
+        UnresolvedReason::UnresolvedAlternateContent => "UnresolvedAlternateContent",
+        UnresolvedReason::UnresolvedBranch => "UnresolvedBranch",
+        UnresolvedReason::IgnorableScope => "IgnorableScope",
+        UnresolvedReason::ProcessContentScope => "ProcessContentScope",
+    }
+}
+
+fn budget_label(limit: BudgetLimit) -> &'static str {
+    match limit {
+        BudgetLimit::Events => "Events",
+        BudgetLimit::Depth => "Depth",
+        BudgetLimit::Scope => "Scope",
+    }
+}
+
+fn project_with(mut projector: MceProjector<'_>) -> Result<Vec<Step>, String> {
+    let mut out = Vec::new();
+    loop {
+        match projector.next_event() {
+            Err(err) => return Err(err.to_string()),
+            Ok(ProjectedEvent::Event(Event::Eof)) => break,
+            Ok(ProjectedEvent::Event(Event::Start(e))) => {
+                let (ns, local) = resolve_element(projector.resolver(), e.name());
+                out.push(Step::Start(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+            }
+            Ok(ProjectedEvent::Event(Event::Empty(e))) => {
+                let (ns, local) = resolve_element(projector.resolver(), e.name());
+                out.push(Step::Empty(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+            }
+            Ok(ProjectedEvent::Event(Event::End(e))) => {
+                let (ns, local) = resolve_element(projector.resolver(), e.name());
+                out.push(Step::End(ns_label(ns), String::from_utf8_lossy(local.as_ref()).into_owned()));
+            }
+            Ok(ProjectedEvent::Event(Event::Text(e))) => {
+                let text = String::from_utf8_lossy(e.as_ref()).into_owned();
+                if !text.is_empty() {
+                    out.push(Step::Text(text));
+                }
+            }
+            Ok(ProjectedEvent::Unresolved(reason)) => out.push(Step::Unresolved(reason_label(reason))),
+            Ok(ProjectedEvent::BudgetExceeded(limit)) => {
+                out.push(Step::Budget(budget_label(limit)));
+                break;
+            }
+            Ok(ProjectedEvent::Event(_)) => {}
+        }
+    }
+    Ok(out)
+}
+
+fn project(xml: &str) -> Result<Vec<Step>, String> {
+    project_with(MceProjector::new(xml))
+}
 
 #[test]
 fn requires_census_all_35_rows_match_measured_verdicts() {
@@ -128,4 +216,493 @@ fn ignorable_table_splits_from_requires_on_chartex_2016_5_11_only() {
     partition.insert(CHARTEX_2016_5_11);
     let req_unsup: HashSet<&str> = REQUIRES_UNSUPPORTED_MEASURED.iter().copied().collect();
     assert_eq!(partition, req_unsup);
+}
+
+#[test]
+fn projector_selects_every_one_of_the_35_census_rows_accurately() {
+    for &(row, uri, expected_supported) in CENSUS_ROWS {
+        let xml = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:cand="{uri}" mc:Ignorable="cand"><w:body><mc:AlternateContent><mc:Choice Requires="cand"><w:fromChoice/></mc:Choice><mc:Fallback><w:fromFallback/></mc:Fallback></mc:AlternateContent></w:body></w:document>"#
+        );
+        let steps = project(&xml).expect("valid census fixture must project");
+        let expected_leaf = if expected_supported { "fromChoice" } else { "fromFallback" };
+        assert_eq!(
+            steps,
+            vec![
+                Step::Start(NS_W.to_string(), "document".to_string()),
+                Step::Start(NS_W.to_string(), "body".to_string()),
+                Step::Empty(NS_W.to_string(), expected_leaf.to_string()),
+                Step::End(NS_W.to_string(), "body".to_string()),
+                Step::End(NS_W.to_string(), "document".to_string()),
+            ],
+            "census row #{row} ({uri}) projected wrong branch"
+        );
+    }
+}
+
+#[test]
+fn projector_unlisted_requires_takes_fallback_without_unresolved() {
+    // Critic-probe U1: Choice Requires="urn:example:unknown", Fallback operative.
+    let xml = format!(
+        r#"<w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:u="urn:example:unknown"><w:body><mc:AlternateContent><mc:Choice Requires="u"><w:choice/></mc:Choice><mc:Fallback><w:fallback/></mc:Fallback></mc:AlternateContent></w:body></w:document>"#
+    );
+    let steps = project(&xml).expect("U1 must project");
+    assert_eq!(
+        steps,
+        vec![
+            Step::Start(NS_W.to_string(), "document".to_string()),
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Empty(NS_W.to_string(), "fallback".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+            Step::End(NS_W.to_string(), "document".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn projector_multi_prefix_requires_requires_all_supported() {
+    let doc = |req: &str| {
+        format!(
+            r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:w14="{NS_W14}" xmlns:w15="{NS_W15}" xmlns:mac="{NS_MAC11}" xmlns:bad="&ent;"><mc:AlternateContent><mc:Choice Requires="{req}"><w:choice/></mc:Choice><mc:Fallback><w:fallback/></mc:Fallback></mc:AlternateContent></w:p>"#
+        )
+    };
+
+    // All listed prefixes supported -> Choice selected.
+    assert_eq!(
+        project(&doc("w14 w15")).expect("all supported"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "choice".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+
+    // One supported + one unsupported -> Choice rejected, Fallback selected.
+    for req in ["w14 mac", "mac w14"] {
+        assert_eq!(
+            project(&doc(req)).expect("mixed supported/unsupported"),
+            vec![
+                Step::Start(NS_W.to_string(), "p".to_string()),
+                Step::Empty(NS_W.to_string(), "fallback".to_string()),
+                Step::End(NS_W.to_string(), "p".to_string()),
+            ],
+            "Requires={req:?} should select Fallback"
+        );
+    }
+
+    // Any tainted/entity-obscured prefix -> Unresolved, neither branch projected.
+    for req in ["w14 bad", "mac bad"] {
+        assert_eq!(
+            project(&doc(req)).expect("tainted prefix"),
+            vec![Step::Start(NS_W.to_string(), "p".to_string()), Step::Unresolved("ChoiceRequires"), Step::End(NS_W.to_string(), "p".to_string()),],
+            "Requires={req:?} must surface Unresolved"
+        );
+    }
+}
+
+#[test]
+fn projector_multiple_choices_fallback_and_self_declared_xmlns() {
+    // First supported Choice wins; later Choice (even if entity-obscured!) and Fallback are skipped.
+    let xml = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><w:c1/></mc:Choice><mc:Choice Requires="wps" xmlns:wps="{NS_WPS}"><w:c2/></mc:Choice><mc:Choice Requires="&ent;"><w:c3/></mc:Choice><mc:Fallback><w:fb/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&xml).expect("second choice wins"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "c2".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+
+    // All Choices unsupported with no Fallback -> nothing projected, no Unresolved.
+    let no_fb = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><w:c1/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&no_fb).expect("no fallback"),
+        vec![Step::Start(NS_W.to_string(), "p".to_string()), Step::End(NS_W.to_string(), "p".to_string())]
+    );
+
+    // Choice-less Fallback -> Fallback projected.
+    let fb_only =
+        format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><w:fb/></mc:Fallback></mc:AlternateContent></w:p>"#);
+    assert_eq!(
+        project(&fb_only).expect("fallback only"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "fb".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+
+    // Empty supported Choice still counts as selected, suppressing Fallback.
+    let empty_choice = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:wps="{NS_WPS}"><mc:AlternateContent><mc:Choice Requires="wps"/><mc:Fallback><w:fb/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&empty_choice).expect("empty supported choice"),
+        vec![Step::Start(NS_W.to_string(), "p".to_string()), Step::End(NS_W.to_string(), "p".to_string())]
+    );
+}
+
+#[test]
+fn projector_nested_alternate_content_evaluates_selected_and_skips_unselected() {
+    // Inner AC inside unselected outer Choice (even with entity-obscured Requires) must NOT emit Unresolved.
+    let xml = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:wps="{NS_WPS}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><mc:AlternateContent><mc:Choice Requires="&ent;"><w:never/></mc:Choice><mc:Fallback><w:never2/></mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="wps"><w:winner/></mc:Choice><mc:Fallback><w:loser/></mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&xml).expect("nested AC"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "winner".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+
+    // Inner unresolved AC inside a selected outer Choice DOES surface Unresolved while surrounding outer siblings survive.
+    let inner_unresolved = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:wps="{NS_WPS}"><mc:AlternateContent><mc:Choice Requires="wps"><w:before/><mc:AlternateContent><mc:Choice Requires="&ent;"><w:hidden/></mc:Choice><mc:Fallback><w:hiddenFb/></mc:Fallback></mc:AlternateContent><w:after/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&inner_unresolved).expect("inner unresolved AC"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Empty(NS_W.to_string(), "before".to_string()),
+            Step::Unresolved("ChoiceRequires"),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn projector_ignorable_keeps_chartex_2016_5_11_and_strips_n1_to_n6_and_unlisted() {
+    // Critic-probe P2/P2c: chartex 2016/5/11 under mc:Ignorable KEEPS wrapper and content.
+    let p2 = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:cx="{CHARTEX_2016_5_11}" mc:Ignorable="cx"><cx:wrap><w:sdt/></cx:wrap></w:body>"#
+    );
+    assert_eq!(
+        project(&p2).expect("P2 chartex 2016/5/11"),
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Start(CHARTEX_2016_5_11.to_string(), "wrap".to_string()),
+            Step::Empty(NS_W.to_string(), "sdt".to_string()),
+            Step::End(CHARTEX_2016_5_11.to_string(), "wrap".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // Critic-probes N1-N6 and U2: all 6 other unsupported census URIs + unlisted URI STRIP subtree.
+    for uri in IGNORABLE_STRIP_MEASURED.iter().copied().chain(std::iter::once("urn:example:invented")) {
+        let xml = format!(
+            r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="{uri}" mc:Ignorable="zz"><zz:wrap><w:sdt/></zz:wrap><w:kept/></w:body>"#
+        );
+        assert_eq!(
+            project(&xml).expect("strip ignorable"),
+            vec![
+                Step::Start(NS_W.to_string(), "body".to_string()),
+                Step::Empty(NS_W.to_string(), "kept".to_string()),
+                Step::End(NS_W.to_string(), "body".to_string()),
+            ],
+            "URI {uri} under mc:Ignorable must strip its subtree"
+        );
+    }
+
+    // Supported namespace (w14) in mc:Ignorable KEEPS wrapper and content.
+    let w14_xml =
+        format!(r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:w14="{NS_W14}" mc:Ignorable="w14"><w14:wrap><w:p/></w14:wrap></w:body>"#);
+    assert_eq!(
+        project(&w14_xml).expect("w14 ignorable kept"),
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Start(NS_W14.to_string(), "wrap".to_string()),
+            Step::Empty(NS_W.to_string(), "p".to_string()),
+            Step::End(NS_W14.to_string(), "wrap".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // Unsupported URI NOT listed in mc:Ignorable is NOT stripped.
+    let not_ignorable = format!(r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:invented"><zz:wrap><w:p/></zz:wrap></w:body>"#);
+    assert_eq!(
+        project(&not_ignorable).expect("not ignorable"),
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Start("urn:example:invented".to_string(), "wrap".to_string()),
+            Step::Empty(NS_W.to_string(), "p".to_string()),
+            Step::End("urn:example:invented".to_string(), "wrap".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn projector_ignorable_scoping_and_uri_matching_across_prefix_rebinding() {
+    // 1) Scope exit: zz is ignorable inside <w:r>, not after </w:r>.
+    // 2) Rebinding: inside <w:r>, prefix zz rebound to NS_W is kept, while alias yy bound to urn:example:zz is stripped.
+    let xml = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz"><w:r mc:Ignorable="zz"><zz:gone/><w:inner xmlns:zz="{NS_W}" xmlns:yy="urn:example:zz"><zz:keptW/><yy:goneAlias/></w:inner></w:r><zz:afterScope/></w:p>"#
+    );
+    assert_eq!(
+        project(&xml).expect("scoping and rebinding"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Start(NS_W.to_string(), "r".to_string()),
+            Step::Start(NS_W.to_string(), "inner".to_string()),
+            Step::Empty(NS_W.to_string(), "keptW".to_string()),
+            Step::End(NS_W.to_string(), "inner".to_string()),
+            Step::End(NS_W.to_string(), "r".to_string()),
+            Step::Empty("urn:example:zz".to_string(), "afterScope".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn projector_process_content_unwraps_exact_qname_and_wildcard() {
+    // Critic-probe P1z: exact QName mc:ProcessContent="zz:wrap" keeps children, drops wrapper;
+    // non-matching sibling <zz:other> is stripped.
+    let p1z = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz" mc:Ignorable="zz" mc:ProcessContent="zz:wrap"><zz:wrap><w:sdt/></zz:wrap><zz:other><w:stripped/></zz:other></w:body>"#
+    );
+    assert_eq!(
+        project(&p1z).expect("P1z exact ProcessContent"),
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Empty(NS_W.to_string(), "sdt".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // Critic-probe P3z: wildcard mc:ProcessContent="zz:*" unwraps any element in zz.
+    let p3z = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz" mc:Ignorable="zz" mc:ProcessContent="zz:*"><zz:a><zz:b><w:sdt/></zz:b></zz:a><zz:empty/></w:body>"#
+    );
+    assert_eq!(
+        project(&p3z).expect("P3z wildcard ProcessContent"),
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Empty(NS_W.to_string(), "sdt".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // Self-declared mc:Ignorable + mc:ProcessContent on the wrapper element itself, and scope exit.
+    let self_decl = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz"><zz:wrap mc:Ignorable="zz" mc:ProcessContent="zz:wrap"><w:kept/></zz:wrap><w:p mc:Ignorable="zz"><w:r mc:ProcessContent="zz:wrap"><zz:wrap><w:inner/></zz:wrap></w:r><zz:wrap><w:strippedAfterScope/></zz:wrap></w:p></w:body>"#
+    );
+    assert_eq!(
+        project(&self_decl).expect("self-declared and scoped ProcessContent"),
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Empty(NS_W.to_string(), "kept".to_string()),
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Start(NS_W.to_string(), "r".to_string()),
+            Step::Empty(NS_W.to_string(), "inner".to_string()),
+            Step::End(NS_W.to_string(), "r".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // ProcessContent does NOT unwrap a kept namespace (e.g. chartex 2016/5/11 or w14).
+    let kept_not_unwrapped = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:cx="{CHARTEX_2016_5_11}" mc:Ignorable="cx" mc:ProcessContent="cx:wrap"><cx:wrap><w:p/></cx:wrap></w:body>"#
+    );
+    assert_eq!(
+        project(&kept_not_unwrapped).expect("kept namespace not unwrapped"),
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Start(CHARTEX_2016_5_11.to_string(), "wrap".to_string()),
+            Step::Empty(NS_W.to_string(), "p".to_string()),
+            Step::End(CHARTEX_2016_5_11.to_string(), "wrap".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn projector_must_understand_is_not_enforced() {
+    // Critic-probe M1/M2: MustUnderstand naming an unsupported or unlisted namespace must NOT fail
+    // or emit Unresolved; the unsupported Choice is dropped and the surrounding part projects cleanly.
+    for uri in [CHARTEX_2016_5_11, NS_MAC11, "urn:example:unknown"] {
+        let xml = format!(
+            r#"<w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:cx="{uri}" mc:MustUnderstand="cx"><w:body><mc:AlternateContent><mc:Choice Requires="cx"><w:headerReference/></mc:Choice></mc:AlternateContent><w:p/></w:body></w:document>"#
+        );
+        assert_eq!(
+            project(&xml).expect("MustUnderstand negative"),
+            vec![
+                Step::Start(NS_W.to_string(), "document".to_string()),
+                Step::Start(NS_W.to_string(), "body".to_string()),
+                Step::Empty(NS_W.to_string(), "p".to_string()),
+                Step::End(NS_W.to_string(), "body".to_string()),
+                Step::End(NS_W.to_string(), "document".to_string()),
+            ],
+            "mc:MustUnderstand for {uri} must neither fail nor withhold"
+        );
+    }
+}
+
+#[test]
+fn projector_unresolved_choice_never_leaks_branch_content() {
+    // Regression owed from #8984: an unresolved mc:Choice must emit Unresolved and skip both the
+    // Choice and any following Choices/Fallback rather than silently passing content through.
+    let cases = [
+        // General entity in @Requires
+        format!(
+            r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="&req;"><w:leak1/></mc:Choice><mc:Fallback><w:leak2/></mc:Fallback></mc:AlternateContent><w:after/></w:p>"#
+        ),
+        // General entity in xmlns:p declaration referenced by @Requires
+        format!(
+            r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:p="&ns;"><mc:AlternateContent><mc:Choice Requires="p"><w:leak1/></mc:Choice><mc:Fallback><w:leak2/></mc:Fallback></mc:AlternateContent><w:after/></w:p>"#
+        ),
+        // Undeclared prefix in @Requires
+        format!(
+            r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="ghost"><w:leak1/></mc:Choice><mc:Fallback><w:leak2/></mc:Fallback></mc:AlternateContent><w:after/></w:p>"#
+        ),
+        // Empty @Requires
+        format!(
+            r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires=""><w:leak1/></mc:Choice><mc:Fallback><w:leak2/></mc:Fallback></mc:AlternateContent><w:after/></w:p>"#
+        ),
+        // Whitespace-only @Requires
+        format!(
+            r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="  &#9; "><w:leak1/></mc:Choice><mc:Fallback><w:leak2/></mc:Fallback></mc:AlternateContent><w:after/></w:p>"#
+        ),
+        // Missing @Requires
+        format!(
+            r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice><w:leak1/></mc:Choice><mc:Fallback><w:leak2/></mc:Fallback></mc:AlternateContent><w:after/></w:p>"#
+        ),
+        // Malformed prefix containing ':' and reserved 'xmlns'
+        format!(
+            r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="a:b"><w:leak1/></mc:Choice><mc:Fallback><w:leak2/></mc:Fallback></mc:AlternateContent><w:after/></w:p>"#
+        ),
+        format!(
+            r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="xmlns"><w:leak1/></mc:Choice><mc:Fallback><w:leak2/></mc:Fallback></mc:AlternateContent><w:after/></w:p>"#
+        ),
+        // Unsupported first Choice followed by unresolved second Choice: Fallback must also be withheld.
+        format!(
+            r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><w:leak0/></mc:Choice><mc:Choice Requires="&req;"><w:leak1/></mc:Choice><mc:Fallback><w:leak2/></mc:Fallback></mc:AlternateContent><w:after/></w:p>"#
+        ),
+    ];
+
+    for (idx, xml) in cases.iter().enumerate() {
+        assert_eq!(
+            project(xml).expect("unresolved case must return Ok with Unresolved event"),
+            vec![
+                Step::Start(NS_W.to_string(), "p".to_string()),
+                Step::Unresolved("ChoiceRequires"),
+                Step::Empty(NS_W.to_string(), "after".to_string()),
+                Step::End(NS_W.to_string(), "p".to_string()),
+            ],
+            "case #{idx} leaked branch content or failed to emit ChoiceRequires"
+        );
+    }
+}
+
+#[test]
+fn projector_unresolved_mc_element_and_scope_attributes_surface_explicitly() {
+    // Unresolved namespace on AlternateContent itself -> skip subtree and surface UnresolvedAlternateContent.
+    let ac_unknown = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:u="&mcns;"><u:AlternateContent><w:leak/></u:AlternateContent><w:after/></w:p>"#);
+    assert_eq!(
+        project(&ac_unknown).expect("unresolved AlternateContent"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Unresolved("UnresolvedAlternateContent"),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+
+    // Unresolved namespace on direct Choice/Fallback child of mc:AlternateContent -> UnresolvedBranch.
+    let branch_unknown = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:u="&mcns;"><mc:AlternateContent><u:Choice Requires="w"><w:leak1/></u:Choice><mc:Fallback><w:leak2/></mc:Fallback></mc:AlternateContent><w:after/></w:p>"#
+    );
+    assert_eq!(
+        project(&branch_unknown).expect("unresolved branch"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Unresolved("UnresolvedBranch"),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+
+    // Entity-obscured mc:Ignorable: kept NS_W elements still project; strip-eligible element surfaces IgnorableScope.
+    let ignorable_obscured = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz" mc:Ignorable="&ign;"><w:before/><zz:wrap><w:leak/></zz:wrap><w:after/></w:body>"#
+    );
+    assert_eq!(
+        project(&ignorable_obscured).expect("obscured mc:Ignorable"),
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Empty(NS_W.to_string(), "before".to_string()),
+            Step::Unresolved("IgnorableScope"),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // Entity-obscured mc:ProcessContent affecting an ignorable-strip element -> ProcessContentScope.
+    let pc_obscured = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz" mc:Ignorable="zz" mc:ProcessContent="&pc;"><zz:wrap><w:leak/></zz:wrap><w:after/></w:body>"#
+    );
+    assert_eq!(
+        project(&pc_obscured).expect("obscured mc:ProcessContent"),
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Unresolved("ProcessContentScope"),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn projector_text_empty_ignorable_query_malformed_and_budgets() {
+    // Text inside selected branch projects; text between AlternateContent branches and inside skipped subtrees drops.
+    let text_xml = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:wps="{NS_WPS}" xmlns:zz="urn:example:zz" mc:Ignorable="zz"><mc:AlternateContent>  <mc:Choice Requires="wps"><w:t>kept</w:t><zz:drop>dropped</zz:drop></mc:Choice>  <mc:Fallback><w:t>fallback</w:t></mc:Fallback>  </mc:AlternateContent></w:p>"#
+    );
+    assert_eq!(
+        project(&text_xml).expect("text projection"),
+        vec![
+            Step::Start(NS_W.to_string(), "p".to_string()),
+            Step::Start(NS_W.to_string(), "t".to_string()),
+            Step::Text("kept".to_string()),
+            Step::End(NS_W.to_string(), "t".to_string()),
+            Step::End(NS_W.to_string(), "p".to_string()),
+        ]
+    );
+
+    // Empty element's own mc:Ignorable stays active for is_ignorable_stripped() until the next call.
+    let empty_ign = format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz"><w:r mc:Ignorable="zz"/><w:after/></w:p>"#);
+    let mut proj = MceProjector::new(&empty_ign);
+    assert!(matches!(proj.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(!proj.is_ignorable_stripped(b"urn:example:zz"));
+    assert!(matches!(proj.next_event().expect("r"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(proj.is_ignorable_stripped(b"urn:example:zz"), "empty element's own mc:Ignorable must remain visible while inspecting it");
+    assert!(matches!(proj.next_event().expect("after"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(!proj.is_ignorable_stripped(b"urn:example:zz"), "empty element's mc:Ignorable must pop on the next event");
+
+    // Malformed XML inside a skipped branch still reports an XML error.
+    let malformed_skipped = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><w:a></w:b></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    assert!(project(&malformed_skipped).is_err(), "malformed XML inside skipped branch must return Err");
+
+    // Event budget stops even inside a skipped subtree.
+    let skipped_many = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><w:a/><w:b/><w:c/><w:d/><w:e/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    let steps = project_with(MceProjector::with_limits(&skipped_many, 4, 64)).expect("event budget");
+    assert_eq!(steps, vec![Step::Start(NS_W.to_string(), "p".to_string()), Step::Budget("Events")]);
+
+    // Depth budget stops even inside a skipped subtree.
+    let deep_skipped = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><w:a><w:b><w:c/></w:b></w:a></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    let steps = project_with(MceProjector::with_limits(&deep_skipped, 100, 4)).expect("depth budget");
+    assert_eq!(steps, vec![Step::Start(NS_W.to_string(), "p".to_string()), Step::Budget("Depth")]);
 }
