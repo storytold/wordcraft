@@ -45,6 +45,7 @@ pub struct DocState {
     pub(super) pending: Option<CharProps>,
     pub(super) pending_at: Option<Pos>,
     pub(super) path: Option<PathBuf>,
+    pub(super) disk_stamp: Option<crate::io::FileStamp>,
     pub(super) file_name: Option<String>,
     pub(super) dirty: bool,
     pub(super) pending_move: Option<crate::cmd::moves::PendingMove>,
@@ -53,6 +54,7 @@ pub struct DocState {
     pub(super) page_hint: usize,
     pub(super) new_header_parts: Vec<u32>,
     pub(super) hf_return: Option<Selection>,
+    pub(super) hf_section: Option<usize>,
     pub(super) history: Vec<Arc<Undo>>,
     pub(super) undo_evicted: u64,
     pub(super) redo: Vec<Arc<Undo>>,
@@ -102,6 +104,7 @@ impl DocState {
             pending: None,
             pending_at: None,
             path: None,
+            disk_stamp: None,
             file_name: None,
             dirty: false,
             pending_move: None,
@@ -110,6 +113,7 @@ impl DocState {
             page_hint: 0,
             new_header_parts: Vec::new(),
             hf_return: None,
+            hf_section: None,
             history: Vec::new(),
             undo_evicted: 0,
             redo: Vec::new(),
@@ -206,6 +210,7 @@ impl Session {
             pending: _,
             pending_at: _,
             path: _,
+            disk_stamp: _,
             file_name: _,
             dirty: _,
             pending_move: _,
@@ -214,6 +219,7 @@ impl Session {
             page_hint: _,
             new_header_parts: _,
             hf_return: _,
+            hf_section: _,
             history: _,
             undo_evicted: _,
             redo: _,
@@ -251,10 +257,14 @@ impl Session {
             go_back_step: _,
             // Shared by every open document.
             // Names the document it belongs to, so it never applies to another one.
-            review_style: _,
+            review_target: _,
             user_dict_path: _,
+            normal_store: _,
+            pending_template: _,
+            run_depth: _,
             default_user_dict_path: _,
             clipboard: _,
+            clipboard_styles: _,
             clipboard_text: _,
             clipboard_html: _,
             clipboard_rtf: _,
@@ -311,6 +321,7 @@ impl Session {
             pending,
             pending_at,
             path,
+            disk_stamp,
             file_name,
             dirty,
             pending_move,
@@ -319,6 +330,7 @@ impl Session {
             page_hint,
             new_header_parts,
             hf_return,
+            hf_section,
             history,
             undo_evicted,
             redo,
@@ -361,6 +373,7 @@ impl Session {
         swap(&mut self.pending, pending);
         swap(&mut self.pending_at, pending_at);
         swap(&mut self.path, path);
+        swap(&mut self.disk_stamp, disk_stamp);
         swap(&mut self.file_name, file_name);
         swap(&mut self.dirty, dirty);
         swap(&mut self.pending_move, pending_move);
@@ -369,6 +382,7 @@ impl Session {
         swap(&mut self.page_hint, page_hint);
         swap(&mut self.new_header_parts, new_header_parts);
         swap(&mut self.hf_return, hf_return);
+        swap(&mut self.hf_section, hf_section);
         swap(&mut self.history, history);
         swap(&mut self.undo_evicted, undo_evicted);
         swap(&mut self.redo, redo);
@@ -572,7 +586,7 @@ impl Session {
                 self.remove_parked(id);
             }
             None => {
-                let mut doc = crate::cmd::file::normal_document(self);
+                let mut doc = self.normal_document();
                 doc.ensure_nonempty();
                 self.untitled_count = self.untitled_count.saturating_add(1);
                 let mut view = self.view.clone();
