@@ -81,7 +81,6 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         s.note_body_replaced();
         s.math = None;
     }
-    s.doc.clear_compare_hf();
     let level = p::str(v, "level").unwrap_or("word");
     let opts = CompareOptions {
         case: p::bool(v, "caseChanges").unwrap_or(true),
@@ -494,7 +493,7 @@ fn diff_notes(
     }
     for &orig_id in &notes.deleted {
         if let Some(part) = doc.parts.get_mut(&orig_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del), &|_| {}))).collect();
+            part.blocks = mark_blocks_deleted(&part.blocks, ctx.del);
         }
     }
 }
@@ -525,6 +524,7 @@ fn strip_block_revisions(b: &mut Block) {
                 changed |= p.props.num_change.take().is_some();
                 if let Some(sect) = p.section.as_deref_mut() {
                     changed |= sect.fmt_change.take().is_some();
+                    sect.compare_title_page = Default::default();
                 }
                 if changed {
                     p.normalize();
@@ -729,10 +729,10 @@ fn compare_headers_and_footers(
             if let Some(end) = sec_key.and_then(|si| res_ends.get(si).copied()) {
                 let sec = s.doc.section_mut(end);
                 sec.title_page = rev_title_page;
-                sec.compare_title_page = wordcraft_doc::section::CompareTitlePage(Some(orig_title_page));
+                sec.compare_title_page.0.get_or_insert(orig_title_page);
             } else {
                 s.doc.last_section.title_page = rev_title_page;
-                s.doc.last_section.compare_title_page = wordcraft_doc::section::CompareTitlePage(Some(orig_title_page));
+                s.doc.last_section.compare_title_page.0.get_or_insert(orig_title_page);
             }
             let flags = s.doc.compare_hf.get_or_insert_with(Default::default);
             if !flags.title_page.iter().any(|(k, _)| *k == sec_key) {
@@ -826,7 +826,7 @@ fn compare_headers_and_footers(
                             } else {
                                 let (kind, blocks) =
                                     orig_parts_snapshot.get(&o).map(|(k, b)| (*k, b.as_slice())).unwrap_or((wordcraft_doc::PartKind::Header, &[]));
-                                let marked: Vec<_> = blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(run.del), &|_| {}))).collect();
+                                let marked = mark_blocks_deleted(blocks, run.del);
                                 let n = marked.len().max(1);
                                 let id = s.doc.add_part(kind, marked);
                                 changes += n;
@@ -837,7 +837,7 @@ fn compare_headers_and_footers(
                         } else {
                             seen_deleted.insert(o);
                             if let Some(part) = s.doc.parts.get_mut(&o) {
-                                part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(run.del), &|_| {}))).collect();
+                                part.blocks = mark_blocks_deleted(&part.blocks, run.del);
                             }
                             changes += s.doc.parts.get(&o).map(|p| p.blocks.len().max(1)).unwrap_or(1);
                             assign_section_slot(s, &sec_ctx, footer, slot, o);
@@ -878,12 +878,15 @@ fn mark_unmapped_orig_hf_deleted(
                     && seen_deleted.insert(o)
                 {
                     if let Some(part) = s.doc.parts.get_mut(&o) {
-                        part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(del_rev), &|_| {}))).collect();
+                        part.blocks = mark_blocks_deleted(&part.blocks, del_rev);
                     }
                     *changes += s.doc.parts.get(&o).map(|p| p.blocks.len().max(1)).unwrap_or(1);
                 }
             }
         }
+    }
+    if s.doc.has_live_compare_title_page() {
+        s.doc.sync_compare_hf_title_page();
     }
 }
 
@@ -2349,6 +2352,15 @@ fn strip_deleted_and_mark_inserted(blocks: &mut Vec<Arc<Block>>, ins: u32) {
 /// deletion by another author) must not survive next to the compare's `ins` — on accept the
 /// deletion branch would resolve the inserted paragraph away (#6899). Run-level revisions of the
 /// source block are left alone.
+/// Marks every block in `blocks` as deleted under `rev` without overwriting any existing
+/// deletion revision from an earlier author.
+fn mark_blocks_deleted(blocks: &[Arc<Block>], rev: u32) -> Vec<Arc<Block>> {
+    let stamp = |c: &mut CharProps| {
+        c.del.get_or_insert(rev);
+    };
+    blocks.iter().map(|b| Arc::new(mark_block(b, &stamp, &|_| {}))).collect()
+}
+
 fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps), mark: &dyn Fn(&mut CharProps)) -> Block {
     let mut out = b.clone();
     let mut todo = vec![&mut out];

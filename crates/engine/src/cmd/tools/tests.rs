@@ -5644,6 +5644,210 @@ fn compare_reject_by_selection_one_by_one_restores_flags() {
     assert!(s.doc.settings.even_odd_headers, "even_odd_headers restored after rejecting last change by selection");
 }
 
+/// #6122 review: when the revised document drops a header/footer that already holds another
+/// author's tracked deletion, Compare preserves the earlier deletion stamp instead of overwriting it.
+#[test]
+fn compare_dropped_header_keeps_another_authors_deletion_stamp() {
+    let make_orig = |use_first: bool, use_even: bool| {
+        let mut doc = Document::from_text("Body");
+        doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
+        let mut p = Paragraph::with_text("Old Header", CharProps { del: Some(0), ..Default::default() });
+        p.mark.del = Some(0);
+        let hid = doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(p)]);
+        if use_first {
+            doc.last_section.title_page = true;
+            doc.last_section.headers.first = Some(hid);
+        } else if use_even {
+            doc.settings.even_odd_headers = true;
+            doc.last_section.headers.even = Some(hid);
+        } else {
+            doc.last_section.headers.default = Some(hid);
+        }
+        (doc, hid)
+    };
+
+    for (use_first, use_even, label) in [(false, false, "default"), (true, false, "first"), (false, true, "even")] {
+        let (orig, hid) = make_orig(use_first, use_even);
+        let rev = Document::from_text("Body");
+        let rev_file = TempDocx::new(&format!("rev-drop-hf-stamp-{label}"));
+        rev_file.save(&rev);
+
+        let mut s = Session::new(orig);
+        s.run("review.compare", &json!({"path": rev_file.path_str(), "author": "Bob", "headersFooters": true})).unwrap();
+        let para = s.doc.parts.get(&hid).expect("dropped header stays until resolved").blocks[0].as_para().unwrap();
+        assert!(para.runs.iter().all(|r| r.props.del == Some(0)), "{label}: header run deletion stamp overwritten: {:?}", para.runs);
+        assert_eq!(para.mark.del, Some(0), "{label}: header mark deletion stamp overwritten");
+        assert_eq!(s.doc.revisions.first().map(|r| (r.kind, r.author.as_str())), Some((RevisionKind::Delete, "Alice")));
+    }
+}
+
+/// #6122 review: flag-only `compare_hf` changes have their own Next Change stop, so resolving
+/// unrelated body revisions in any order never keeps or reverts the layout flags implicitly.
+#[test]
+fn compare_flag_only_has_its_own_change_stop_independent_of_body_order() {
+    let make_compared = |tag: &str| {
+        // Add a section break so section 1 inherits First H1 while section 2 toggles title_page.
+        let mut orig = Session::new(Document::from_text("S1\nW1 middle W2"));
+        let h1_first = orig.doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("First H1", CharProps::default()))]);
+        let Block::Para(p0) = Arc::make_mut(&mut orig.doc.body[0]) else { panic!("expected paragraph") };
+        p0.section = Some(Box::new(wordcraft_doc::section::SectionProps {
+            title_page: true,
+            headers: wordcraft_doc::section::HeaderSet { first: Some(h1_first), ..Default::default() },
+            ..Default::default()
+        }));
+        orig.doc.settings.even_odd_headers = true;
+
+        let mut rev = Session::new(Document::from_text("S1\nX1 middle X2"));
+        let h1_rev = rev.doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("First H1", CharProps::default()))]);
+        let Block::Para(rp0) = Arc::make_mut(&mut rev.doc.body[0]) else { panic!("expected paragraph") };
+        rp0.section = Some(Box::new(wordcraft_doc::section::SectionProps {
+            title_page: true,
+            headers: wordcraft_doc::section::HeaderSet { first: Some(h1_rev), ..Default::default() },
+            ..Default::default()
+        }));
+        rev.doc.last_section.title_page = true;
+        rev.doc.settings.even_odd_headers = false;
+
+        let rev_file = TempDocx::new(tag);
+        rev_file.save(&rev.doc);
+        orig.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+        orig
+    };
+
+    // Order A: Reject W1 changes, Accept W2 changes -> flags stay pending until resolved explicitly.
+    let mut s_a = make_compared("rev-flag-order-a");
+    let count_a = s_a.run("review.changes", &json!({})).unwrap().as_array().unwrap().len();
+    assert!(count_a >= 3, "expected body stops plus compare_hf stop, got {count_a}");
+    for i in 0..count_a - 1 {
+        s_a.run("review.nextChange", &json!({})).unwrap();
+        if i < (count_a - 1) / 2 {
+            s_a.run("review.reject", &json!({})).unwrap();
+        } else {
+            s_a.run("review.accept", &json!({})).unwrap();
+        }
+    }
+    assert!(s_a.doc.last_section.title_page, "body resolution must not revert title_page");
+    assert!(!s_a.doc.settings.even_odd_headers, "body resolution must not revert even_odd_headers");
+    let left_a = s_a.run("review.changes", &json!({})).unwrap();
+    assert_eq!(left_a.as_array().unwrap().len(), 1, "only compare_hf stop must remain: {left_a}");
+    s_a.run("review.nextChange", &json!({})).unwrap();
+    s_a.run("review.reject", &json!({})).unwrap();
+    assert!(!s_a.doc.last_section.title_page, "rejecting compare_hf stop restores title_page");
+    assert!(s_a.doc.settings.even_odd_headers, "rejecting compare_hf stop restores even_odd_headers");
+    assert_eq!(s_a.run("review.changes", &json!({})).unwrap().as_array().unwrap().len(), 0);
+
+    // Order B: Accept W1 changes, Reject W2 changes -> flags STILL stay pending, then Accept keeps them.
+    let mut s_b = make_compared("rev-flag-order-b");
+    let count_b = s_b.run("review.changes", &json!({})).unwrap().as_array().unwrap().len();
+    for i in 0..count_b - 1 {
+        s_b.run("review.nextChange", &json!({})).unwrap();
+        if i < (count_b - 1) / 2 {
+            s_b.run("review.accept", &json!({})).unwrap();
+        } else {
+            s_b.run("review.reject", &json!({})).unwrap();
+        }
+    }
+    assert!(s_b.doc.last_section.title_page, "body resolution must not clear title_page before its stop");
+    assert!(!s_b.doc.settings.even_odd_headers, "body resolution must not revert even_odd_headers");
+    let left_b = s_b.run("review.changes", &json!({})).unwrap();
+    assert_eq!(left_b.as_array().unwrap().len(), 1, "only compare_hf stop must remain: {left_b}");
+    s_b.run("review.nextChange", &json!({})).unwrap();
+    s_b.run("review.accept", &json!({})).unwrap();
+    assert!(s_b.doc.last_section.title_page, "accepting compare_hf stop keeps title_page");
+    assert!(!s_b.doc.settings.even_odd_headers, "accepting compare_hf stop keeps even_odd_headers");
+    assert!(s_b.doc.compare_hf.is_none());
+    assert!(!s_b.doc.has_live_compare_title_page());
+    assert_eq!(s_b.run("review.changes", &json!({})).unwrap().as_array().unwrap().len(), 0);
+}
+
+/// #6122 review: a flag-only compare with zero body/part revisions still appears in `review.changes`
+/// and resolves cleanly through Next Change + Reject/Accept.
+#[test]
+fn compare_flag_only_without_body_revisions_navigates_and_resolves() {
+    let make_pure_flag_compare = |tag: &str| {
+        let mut orig = Session::new(Document::from_text("S1\nSame body"));
+        let h1 = orig.doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("First H1", CharProps::default()))]);
+        let Block::Para(p0) = Arc::make_mut(&mut orig.doc.body[0]) else { panic!("expected paragraph") };
+        p0.section = Some(Box::new(wordcraft_doc::section::SectionProps {
+            title_page: true,
+            headers: wordcraft_doc::section::HeaderSet { first: Some(h1), ..Default::default() },
+            ..Default::default()
+        }));
+        orig.doc.settings.even_odd_headers = true;
+
+        let mut rev = Session::new(Document::from_text("S1\nSame body"));
+        let h1_r = rev.doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("First H1", CharProps::default()))]);
+        let Block::Para(rp0) = Arc::make_mut(&mut rev.doc.body[0]) else { panic!("expected paragraph") };
+        rp0.section = Some(Box::new(wordcraft_doc::section::SectionProps {
+            title_page: true,
+            headers: wordcraft_doc::section::HeaderSet { first: Some(h1_r), ..Default::default() },
+            ..Default::default()
+        }));
+        rev.doc.last_section.title_page = true;
+        rev.doc.settings.even_odd_headers = false;
+
+        let rev_file = TempDocx::new(tag);
+        rev_file.save(&rev.doc);
+        orig.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+        orig
+    };
+
+    let mut s_rej = make_pure_flag_compare("rev-pure-flag-rej");
+    let listed = s_rej.run("review.changes", &json!({})).unwrap();
+    let arr = listed.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "expected 1 flag-only change stop: {listed}");
+    assert_eq!(arr[0]["kind"], "format");
+    s_rej.run("review.nextChange", &json!({})).unwrap();
+    s_rej.run("review.reject", &json!({})).unwrap();
+    assert!(!s_rej.doc.last_section.title_page);
+    assert!(s_rej.doc.settings.even_odd_headers);
+    assert!(s_rej.doc.compare_hf.is_none());
+    assert_eq!(s_rej.run("review.changes", &json!({})).unwrap().as_array().unwrap().len(), 0);
+
+    let mut s_acc = make_pure_flag_compare("rev-pure-flag-acc");
+    s_acc.run("review.nextChange", &json!({})).unwrap();
+    s_acc.run("review.accept", &json!({})).unwrap();
+    assert!(s_acc.doc.last_section.title_page);
+    assert!(!s_acc.doc.settings.even_odd_headers);
+    assert!(s_acc.doc.compare_hf.is_none());
+    assert!(!s_acc.doc.has_live_compare_title_page());
+    assert_eq!(s_acc.run("review.changes", &json!({})).unwrap().as_array().unwrap().len(), 0);
+}
+
+/// #6122 review: running a second `review.compare` on an already-compared document preserves
+/// the earlier compare's pending `compare_hf` flag record.
+#[test]
+fn compare_sequential_compare_preserves_earlier_compare_hf_flags() {
+    let mut orig = Session::new(Document::from_text("One"));
+    assert!(!orig.doc.last_section.title_page);
+    assert!(!orig.doc.settings.even_odd_headers);
+
+    let mut rev1 = Session::new(Document::from_text("Two"));
+    rev1.doc.last_section.title_page = true;
+    rev1.doc.settings.even_odd_headers = true;
+    let f1 = TempDocx::new("rev-seq-1");
+    f1.save(&rev1.doc);
+
+    let mut rev2 = Session::new(Document::from_text("Three"));
+    rev2.doc.last_section.title_page = true;
+    rev2.doc.settings.even_odd_headers = true;
+    let f2 = TempDocx::new("rev-seq-2");
+    f2.save(&rev2.doc);
+
+    orig.run("review.compare", &json!({"path": f1.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+    assert!(orig.doc.last_section.title_page);
+    assert!(orig.doc.settings.even_odd_headers);
+    assert!(orig.doc.compare_hf.is_some());
+
+    orig.run("review.compare", &json!({"path": f2.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+    assert!(orig.doc.compare_hf.is_some(), "second compare must keep earlier pending compare_hf");
+    assert!(orig.doc.has_live_compare_title_page(), "second compare must keep earlier compare_title_page");
+
+    orig.run("review.rejectAll", &json!({})).unwrap();
+    assert!(!orig.doc.last_section.title_page, "rejectAll must still restore original title_page");
+    assert!(!orig.doc.settings.even_odd_headers, "rejectAll must still restore original even_odd_headers");
+}
+
 /// #5837 / #8129: comparing against plain `"text"` has no revised headers/footers, so existing
 /// headers, footers, and layout flags are kept intact instead of being marked deleted.
 #[test]
