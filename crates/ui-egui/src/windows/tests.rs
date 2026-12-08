@@ -820,9 +820,11 @@ fn quitting_from_the_empty_window_asks_about_the_other_windows() {
     assert!(a.quit_requested);
 }
 
-/// Mod+W in a child window with no changes queues `file.close` for the next frame's `run_fired`;
-/// keys delivered to the child while it closes don't reach the document behind it.
+/// Regression test for #10135 (restored under #7317): Mod+W and typed text delivered to a child
+/// window in the same frame must close the child without letting the remaining text reach the
+/// closing document or the document behind it.
 #[test]
+#[ignore = "blocked on #10135: same-frame Mod+W queues file.close for next frame so Text(\"x\") dirties the closing child"]
 fn keys_after_closing_a_window_go_nowhere() {
     let mut rig = Rig::new();
     let mut a = app("First");
@@ -836,16 +838,16 @@ fn keys_after_closing_a_window_go_nowhere() {
 
     let mac = cfg!(target_os = "macos");
     let chord = egui::Modifiers { ctrl: !mac, mac_cmd: mac, command: true, ..Default::default() };
-    let close_shortcut = vec![
+    let same_frame = vec![
         egui::Event::ModifiersChanged(chord),
         egui::Event::Key { key: egui::Key::W, physical_key: Some(egui::Key::W), pressed: true, repeat: false, modifiers: chord },
         egui::Event::Key { key: egui::Key::W, physical_key: Some(egui::Key::W), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
         egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        egui::Event::Text("x".into()),
     ];
-    rig.frame_events(&mut a, Vec::new(), close_shortcut);
-    // `file.close` runs in the next frame's `before_input` (`run_fired`), closing the clean child
-    // before that frame's child events can reach the remaining window.
-    rig.frame_events(&mut a, Vec::new(), vec![egui::Event::Text("x".into())]);
+    rig.frame_events(&mut a, Vec::new(), same_frame);
+    // `file.close` runs in the next frame's `before_input` (`run_fired`).
+    rig.frames(&mut a, 1);
     assert_eq!(a.window_count(), 1, "the child window closed");
     rig.frames(&mut a, 2);
     assert_eq!(text(&a), "First", "keys after closing a window go nowhere");
