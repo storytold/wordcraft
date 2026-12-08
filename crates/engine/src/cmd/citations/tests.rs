@@ -1006,6 +1006,11 @@ fn update_fields_keeps_a_table_of_figures_pages_beside_a_table_of_contents() {
     s.run("references.tableOfFigures", &json!({"label": "Table"})).unwrap();
     let inserted = list_entries(&s);
     assert_eq!(inserted.len(), 4, "{inserted:?}");
+    // Each caption is on its own page, 2 to 5: a page number that fell back to 1 would also stay
+    // the same through the update.
+    for (entry, page) in inserted.iter().zip(2..=5) {
+        assert!(entry.0.ends_with(&format!("\t{page}")), "{inserted:?}");
+    }
     s.run("references.updateFields", &json!({"all": true})).unwrap();
     assert_eq!(list_entries(&s), inserted);
 }
