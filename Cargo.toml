@@ -86,6 +86,7 @@ brotli-decompressor = "5"
 vello_cpu = "0.2"
 image = { version = "0.25", default-features = false }
 craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2", version = "=0.1.0" }
+craft-jpeg = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2", version = "=0.1.0" }
 craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2", version = "=0.1.0" }
 craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "476e89cae7da3095924a405860d376087ea8b6b2", version = "=0.1.0", default-features = false, features = ["write"] }
 

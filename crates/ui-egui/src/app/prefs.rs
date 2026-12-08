@@ -71,6 +71,8 @@ impl WordApp {
         // Check spelling as you type follows the saved preference (#1792).
         self.session.view.proofing = self.session.prefs.check_spelling;
         self.session.view.read_page_color = self.session.prefs.read_page_color;
+        // The saved picture memory limit applies to every picture drawn from the start.
+        self.session.prefs.apply_picture_memory();
         // The saved dictionaries folder (#1063) is searched from the start.
         if let Some(f) = self.session.prefs.dictionaries_folder.as_deref() {
             wordcraft_engine::cmd::options::use_dictionaries_folder(Some(f));

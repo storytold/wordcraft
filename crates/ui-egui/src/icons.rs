@@ -232,6 +232,7 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("readMode", include_bytes!("../icons/readMode.svg")),
     ("recipients", include_bytes!("../icons/recipients.svg")),
     ("recover", include_bytes!("../icons/recover.svg")),
+    ("reducePicture", include_bytes!("../icons/reducePicture.svg")),
     ("wordcraft.redo", include_bytes!("../icons/redo.svg")),
     ("reject", include_bytes!("../icons/reject.svg")),
     ("repeatHeader", include_bytes!("../icons/repeatHeader.svg")),

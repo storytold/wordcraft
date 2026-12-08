@@ -7,6 +7,8 @@
 
 use std::borrow::Cow;
 
+pub mod reduce;
+
 use craft_image_codecs::{
     ChannelLayout, CodecError, DecodeOptions, EncodeOptions, Format as CodecFormat, Image as CodecImage, Limits as CodecLimits, RasterColorType,
     SampleType, bmp_probe, decode_as_with, detect, encode as codec_encode, inspect_raster, jpeg_worst_case_coefficients, png_probe, probe_size,
@@ -104,7 +106,8 @@ fn codec_to_dynamic(img: CodecImage) -> Result<DynamicImage, Refusal> {
     let layout = img.layout();
     let st = img.sample_type();
     if st == SampleType::U8 {
-        let raw = img.data().to_vec();
+        // Moved, not copied: the decoded picture is never held twice.
+        let raw = img.into_data();
         return match layout {
             ChannelLayout::Gray => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageLuma8),
             ChannelLayout::GrayA => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageLumaA8),
@@ -334,6 +337,72 @@ pub fn decode(bytes: &[u8], budget: u64) -> Result<DynamicImage, Refusal> {
     probe(bytes)?.decode(budget)
 }
 
+/// How [`decode_shrunk`] read a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShrunkRoute {
+    /// A band of rows at a time, averaged as they came ([`reduce::Route::Banded`]).
+    Banded,
+    /// A JPEG decoded smaller from its coefficients ([`reduce::Route::JpegReduced`]).
+    JpegReduced,
+    /// Decoded whole within the budget, then averaged.
+    Whole,
+}
+
+impl ShrunkRoute {
+    /// The name commands report.
+    pub fn name(self) -> &'static str {
+        match self {
+            ShrunkRoute::Banded => "banded",
+            ShrunkRoute::JpegReduced => "jpegReduced",
+            ShrunkRoute::Whole => "whole",
+        }
+    }
+}
+
+/// `bytes` decoded straight to `width` × `height` pixels (each side at most the picture's; the
+/// pixels as stored, like [`decode`]), within `budget` bytes at its peak. A picture too large to
+/// decode whole within `budget` is read a band at a time where its format allows (PNG, JPEG,
+/// TIFF; see [`reduce`]), so it can be brought down to a size that shows. Others are decoded whole
+/// when they fit `budget`, then averaged down.
+///
+/// # Errors
+///
+/// [`probe`]'s refusals, and `Refusal::TooLarge` when what decoding holds would pass `budget`:
+/// a picture with no banded route that doesn't fit `budget` whole, or a reduced size too large
+/// for it.
+pub fn decode_shrunk(bytes: &[u8], width: u32, height: u32, budget: u64) -> Result<(DynamicImage, ShrunkRoute), Refusal> {
+    let p = probe(bytes)?;
+    let (width, height) = (width.clamp(1, p.width), height.clamp(1, p.height));
+    let too_large = Refusal::TooLarge { width: p.width, height: p.height };
+    if (width, height) != (p.width, p.height) {
+        let opts = DecodeOptions { limits: codec_limits(Some(p.width), Some(p.height), budget), keep_orientation: true };
+        match reduce::decode_reduced(&p.bytes, width, height, &opts) {
+            Ok(Some(r)) => {
+                let route = match r.route {
+                    reduce::Route::Banded => ShrunkRoute::Banded,
+                    reduce::Route::JpegReduced { .. } => ShrunkRoute::JpegReduced,
+                };
+                return Ok((codec_to_dynamic(r.image)?, route));
+            }
+            Ok(None) => {}
+            Err(CodecError::LimitExceeded(_)) => return Err(too_large),
+            Err(e) => return Err(broken(e)),
+        }
+    }
+    if !p.fits(budget) {
+        return Err(too_large);
+    }
+    let whole = p.decode(budget)?;
+    let out = if (width, height) == (whole.width(), whole.height()) { whole } else { whole.thumbnail_exact(width, height) };
+    Ok((out, ShrunkRoute::Whole))
+}
+
+/// The quality a JPEG was most likely saved at (1–100), from its quantisation tables; None for
+/// anything else.
+pub fn jpeg_quality(bytes: &[u8]) -> Option<u8> {
+    craft_image_codecs::jpeg_quality(bytes)
+}
+
 /// Why a picture can't be drawn, as strict export reports it (#6005).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawFailure {
@@ -400,13 +469,13 @@ pub fn background_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Whether a raster picture decodes for drawing, by the rule the exporters use ([`probe`] within
-/// [`crate::MAX_DECODED_BYTES`], then [`decode_for_drawing`] with `max_side`).
+/// [`crate::decode_budget`], then [`decode_for_drawing`] with `max_side`).
 pub fn check_for_drawing(bytes: &[u8], max_side: u32) -> Result<(), DrawFailure> {
     let fail = |r: Refusal| DrawFailure::from(&r);
-    if !probe(bytes).map_err(fail)?.fits(crate::MAX_DECODED_BYTES) {
+    if !probe(bytes).map_err(fail)?.fits(crate::decode_budget()) {
         return Err(DrawFailure::Undecodable);
     }
-    decode_for_drawing(bytes, crate::MAX_DECODED_BYTES, max_side).map(|_| ()).map_err(fail)
+    decode_for_drawing(bytes, crate::decode_budget(), max_side).map(|_| ()).map_err(fail)
 }
 
 /// Bytes decoding a `width` × `height` picture holds at its peak: the decoder's output (`native`

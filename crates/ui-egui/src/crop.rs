@@ -177,13 +177,14 @@ fn from_doc_rect(page: &PlacedPage, view: &CanvasView, r: DocRect) -> Rect {
     Rect::from_min_max(pos2(a.x as f32, a.y as f32), pos2(b.x as f32, b.y as f32))
 }
 
-/// The source picture as a texture (downscaled), kept in the texture cache per media item; `None` when the
-/// media is missing. A source that cannot be decoded is a transparent texture, so the cropped-away area is
-/// just shielded.
+/// The source picture as a texture (downscaled), kept in the texture cache per media item and picture memory
+/// limit; `None` when the media is missing. A source that cannot be decoded is a transparent texture, so the
+/// cropped-away area is just shielded.
 fn source_texture(app: &WordApp, ctx: &egui::Context, media: &str) -> Option<TextureId> {
     let bytes = app.session.doc.media.get(media)?;
-    Some(TextureCache::texture(ctx, (media.to_owned(), bytes.len()), || {
-        let Ok(img) = wordcraft_geom::picture::decode(bytes, wordcraft_geom::MAX_DECODED_BYTES) else {
+    let budget = wordcraft_geom::decode_budget();
+    Some(TextureCache::texture(ctx, (media.to_owned(), bytes.len(), budget), || {
+        let Ok(img) = wordcraft_geom::picture::decode(bytes, budget) else {
             return egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT);
         };
         let img = if img.width().max(img.height()) > SOURCE_MAX_PX { img.thumbnail(SOURCE_MAX_PX, SOURCE_MAX_PX) } else { img };

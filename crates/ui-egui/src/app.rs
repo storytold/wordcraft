@@ -119,6 +119,7 @@ impl WordApp {
             font_notice_seen: Vec::new(),
             font_notices: false,
             packs_rt: Default::default(),
+            too_large_rt: Default::default(),
             control: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,

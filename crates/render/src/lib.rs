@@ -1079,7 +1079,16 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
             ctx.fill_rect(&r);
             // Say why when the picture is fine but too large to decode (#5637).
             if let wordcraft_geom::picture::Refusal::TooLarge { width, height } = refusal {
-                draw_box_label(ctx, fr, view, &r, &too_large_label(width, height));
+                // Whether the highest limit shows it, from its header: what it peaks at decoding
+                // depends on its bit depth and format, not only its size.
+                let raisable = width <= media::MAX_DECODE_SIDE
+                    && height <= media::MAX_DECODE_SIDE
+                    && doc
+                        .media
+                        .get(media)
+                        .and_then(|b| wordcraft_geom::picture::probe(b).ok())
+                        .is_some_and(|p| p.fits(wordcraft_geom::MAX_DECODE_BUDGET));
+                draw_box_label(ctx, fr, view, &r, &too_large_label(width, height, raisable));
             }
             return;
         }
@@ -1151,22 +1160,27 @@ fn shape_box_label(lines: &[&str]) -> BoxLabel {
     BoxLabel { lines, widest }
 }
 
-/// The message in the box of a picture too large to decode, shaped once per picture size (pages
-/// are redrawn often).
-fn too_large_label(width: u32, height: u32) -> Arc<BoxLabel> {
-    static C: std::sync::OnceLock<Mutex<HashMap<(u32, u32), Arc<BoxLabel>>>> = std::sync::OnceLock::new();
+/// The message in the box of a picture too large to decode, shaped once per picture size and
+/// `raisable` (pages are redrawn often).
+fn too_large_label(width: u32, height: u32, raisable: bool) -> Arc<BoxLabel> {
+    static C: std::sync::OnceLock<Mutex<HashMap<(u32, u32, bool), Arc<BoxLabel>>>> = std::sync::OnceLock::new();
     let cache = C.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(l) = lock(cache).get(&(width, height)) {
+    if let Some(l) = lock(cache).get(&(width, height, raisable)) {
         return l.clone();
     }
     let size = format!("{width} × {height} pixels");
-    let label = Arc::new(shape_box_label(&["Picture too large to display", &size, "Resize it to show it"]));
+    // Picture Format › Reduce Picture Size (also on the right-click menu) brings it down to a size
+    // that shows. Raising File › Options › Advanced › Picture memory limit shows it as it is when
+    // the most it can be set to holds the picture (`raisable`).
+    // Kept as short as the size line, so the box text stays large enough to read.
+    let hint = if raisable { "Reduce its size or raise the limit" } else { "Right-click › Reduce Picture Size" };
+    let label = Arc::new(shape_box_label(&["Picture too large to display", &size, hint]));
     let mut c = lock(cache);
     // A handful of refused pictures at most; start over rather than grow without bound.
     if c.len() >= 64 {
         c.clear();
     }
-    c.insert((width, height), label.clone());
+    c.insert((width, height, raisable), label.clone());
     label
 }
 

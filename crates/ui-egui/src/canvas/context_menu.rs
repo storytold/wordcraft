@@ -218,8 +218,16 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         rule(ui);
     }
     if picture {
+        // A picture too large to show leads with the way to show it.
+        let too_large = app.selected_picture_media().is_some_and(|media| crate::ribbon::too_large_to_show(ui, app, &media));
+        if too_large {
+            item(app, ui, "Reduce Picture Size to Show It…", "picture.reduce", json!({}));
+        }
         item(app, ui, "Change Picture…", "ui.changePicture", json!({}));
         item(app, ui, "Reset Picture", "picture.reset", json!({}));
+        if !too_large {
+            item(app, ui, "Reduce Picture Size…", "picture.reduce", json!({}));
+        }
         item(app, ui, "Size and Crop…", "ui.tab", json!({"tab": "Picture Format"}));
         item(app, ui, "Crop", "ui.crop", json!({}));
     }
