@@ -2226,7 +2226,14 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     if l != b"Override" && l != b"Default" {
         return;
     }
-    let key = attr_plain_legacy(e, b"PartName").or_else(|| attr_plain_legacy(e, b"Extension"));
+    // When `PartName` is present on the element (even if obscured by a general entity or
+    // malformed), never fall through to `Extension` — doing so would bind a different attribute's
+    // value to the manifest key. The absent-`PartName` branch preserves pre-PR-3 fallback to
+    // `Extension` on non-entity inputs.
+    let key = match attr_plain_presence(e, b"PartName") {
+        PlainAttrPresence::Found(val) => val.and_then(AttrValue::into_operative),
+        PlainAttrPresence::Missing => attr_plain_legacy(e, b"Extension"),
+    };
     let Some(key) = key else { return };
     let Some(value) = attr_plain_value(e, b"ContentType") else { return };
     let key = key.trim_start_matches('/').to_ascii_lowercase();
@@ -2342,6 +2349,24 @@ fn parse_rel(dir: &str, e: &BytesStart, prov: OpcElemProvenance) -> Option<(Rel,
         Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external, id_value, kind_value, target_value, target_mode },
         complete,
     ))
+}
+
+/// Presence of an unqualified OPC attribute, distinguishing a missing attribute from a found
+/// attribute whose value is obscured by a general entity or malformed.
+enum PlainAttrPresence {
+    Missing,
+    Found(Option<AttrValue>),
+}
+
+/// Look up an unqualified OPC attribute while distinguishing absence from an unreadable value.
+fn attr_plain_presence(e: &BytesStart, name: &[u8]) -> PlainAttrPresence {
+    for a in e.attributes() {
+        let Ok(a) = a else { return PlainAttrPresence::Found(None) };
+        if a.key.as_ref() == name {
+            return PlainAttrPresence::Found(crate::xml::attr_value(&a));
+        }
+    }
+    PlainAttrPresence::Missing
 }
 
 /// An unqualified OPC attribute with parse-level reference taint; foreign qualified lookalikes
