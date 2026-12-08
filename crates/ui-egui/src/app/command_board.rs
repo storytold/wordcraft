@@ -359,6 +359,12 @@ impl WordApp {
         input.states(&self.command_states)
     }
 
+    /// The ribbon's second release has already queued the bound command. Upgrade that activation
+    /// when it runs, in the same order as the first release.
+    pub(crate) fn note_format_painter_double_click(ctx: &egui::Context) {
+        ctx.data_mut(|data| data.insert_temp(format_painter_double_click(ctx), true));
+    }
+
     /// Run what the runtime fired this frame, in order, in the window that is active. Automation
     /// goes through [`WordApp::execute`] (never asks), every other source through
     /// [`WordApp::run`]. A command fired from anything but a key hands focus back to the page,
@@ -385,7 +391,20 @@ impl WordApp {
                 self.edits = host;
                 self.edits_gesture = None;
             }
-            let result = if fired.source == FireSource::Automation { self.execute(id, params) } else { self.run(id, params) };
+            let result = if id == "edit.formatPainter"
+                && fired.source == FireSource::Pointer
+                && ctx.data_mut(|data| data.remove_temp::<bool>(format_painter_double_click(ctx))) == Some(true)
+            {
+                // The first release can already have armed the ordinary toggle.
+                if self.session.painter.is_some() {
+                    let _ = self.run(id, json!({}));
+                }
+                self.run(id, json!({"sticky": true}))
+            } else if fired.source == FireSource::Automation {
+                self.execute(id, params)
+            } else {
+                self.run(id, params)
+            };
             if from_key && result.is_ok() {
                 crate::announce::after_shortcut(self, id, ctx);
             }
@@ -426,6 +445,10 @@ impl WordApp {
         }
         if !formatting && chord { ("edit.pasteText", json!({})) } else { ("edit.pasteFormat", params) }
     }
+}
+
+fn format_painter_double_click(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("format_painter_double_click", ctx.viewport_id()))
 }
 
 #[cfg(test)]

@@ -177,17 +177,8 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
         button = button.variant(Variant::look(Emphasis::Outline, Tone::Accent));
     }
     if button.show(ui).clicks == 2 {
-        painter_double_click(app);
+        WordApp::note_format_painter_double_click(ui.ctx());
     }
-}
-
-/// A double-click fires `clicked()` twice, so by now the painter has been armed and disarmed again.
-/// Arm it once more, this time sticky.
-pub(super) fn painter_double_click(app: &mut WordApp) {
-    if app.session.painter.is_some() {
-        let _ = app.run("edit.formatPainter", json!({}));
-    }
-    let _ = app.run("edit.formatPainter", json!({"sticky": true}));
 }
 
 /// The bullets of the Bullet Library, in tile order.
