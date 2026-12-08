@@ -60,8 +60,10 @@ const MAX_CHAR_DIFF: usize = 2000;
 /// When character-level comparison is requested (`"level": "character"`) but any paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, it falls back to word-level diff for that paragraph, surfaces the
 /// fallback count in `"characterFallback"`, and includes `"level"` in `"notHonoured"`. When a
-/// same-text table has media changes but an incompatible layout or exceeds [`wordcraft_doc::table::MAX_TABLE_DEPTH`],
-/// structural table replacement is deferred and `"tables"` is listed in `"notHonoured"`.
+/// table with media changes has an incompatible layout or depth exceeding
+/// [`wordcraft_doc::table::MAX_TABLE_DEPTH`], or any changed or unpaired table sits at or beyond
+/// [`PARA_WALK_DEPTH`], in-place or tracked table replacement is deferred and `"tables"` is
+/// listed in `"notHonoured"`.
 pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     // A revised side given as plain text carries no real runs or properties; one opened from a
     // path does. The diff takes the revised formatting only in the latter case.
@@ -178,7 +180,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     }
     if table_fallbacks > 0 {
         log::warn!(
-            "compare: {table_fallbacks} table(s) with media changes could not be compared cell by cell due to incompatible layout or nesting depth"
+            "compare: {table_fallbacks} table(s) could not be compared cell by cell or tracked due to incompatible media-diff layout or nesting depth"
         );
         if !not_honoured.contains(&"tables") {
             not_honoured.push("tables");
@@ -1967,7 +1969,15 @@ fn diff_tables(ctx: &mut CompareCtx<'_>, out: &mut Vec<Arc<Block>>, a: &Arc<Bloc
         out.push(clean_revised_block(b));
         return;
     }
-    out.push(Arc::new(mark_block(a, &|c| c.del = Some(ctx.del), &|_| {})));
+    out.push(Arc::new(mark_block(
+        a,
+        &|c| {
+            // Preserve an existing deletion from an earlier author instead of overwriting its
+            // revision stamp on whole-table fallback.
+            c.del.get_or_insert(ctx.del);
+        },
+        &|_| {},
+    )));
     out.push(Arc::new(mark_inserted_block(b, ctx.ins)));
     *ctx.changes += 1;
 }
@@ -2357,10 +2367,14 @@ fn table_diff(ctx: &mut CompareCtx<'_>, ta: &Table, tb: &Table, depth: usize, tr
 
     let before_changes = *ctx.changes;
     let before_fallbacks = *ctx.char_fallbacks;
+    let before_table_fallbacks = *ctx.table_fallbacks;
+    let before_revs = ctx.doc.revisions.len();
     let out_rows: Vec<Row> = pairs.into_iter().map(|(ra, rb)| diff_row(ctx, ra, rb, depth, track_container_fmt)).collect();
     if !track_container_fmt && !props_match && *ctx.changes > before_changes {
         *ctx.changes = before_changes;
         *ctx.char_fallbacks = before_fallbacks;
+        *ctx.table_fallbacks = before_table_fallbacks;
+        ctx.doc.revisions.truncate(before_revs);
         return None;
     }
     let mut props = strip_table_props(&tb.props);
@@ -3108,11 +3122,11 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
 }
 
 #[cfg(test)]
-pub(super) fn diff_tables_with_budget(ta: &Table, tb: &Table, mut budget: u64) -> (Vec<Arc<Block>>, usize) {
+pub(super) fn diff_tables_for_test(ta: &Table, tb: &Table, mut budget: u64, formatting: bool) -> (Vec<Arc<Block>>, usize, usize, Vec<RevisionKind>) {
     let mut doc = Document::new();
     doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Reviewer", "2026-11-24T00:00:00Z"));
     doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Reviewer", "2026-11-24T00:00:00Z"));
-    let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
+    let opts = CompareOptions { case: true, white_space: true, formatting, characters: false };
     let mut char_fallbacks = 0usize;
     let mut table_fallbacks = 0usize;
     let mut changes = 0usize;
@@ -3134,5 +3148,12 @@ pub(super) fn diff_tables_with_budget(ta: &Table, tb: &Table, mut budget: u64) -
         date: "2026-11-24T00:00:00Z",
     };
     diff_tables(&mut ctx, &mut out, &a, ta, &b, tb, 0);
+    let revs = doc.revisions.iter().map(|r| r.kind).collect();
+    (out, changes, table_fallbacks, revs)
+}
+
+#[cfg(test)]
+pub(super) fn diff_tables_with_budget(ta: &Table, tb: &Table, budget: u64) -> (Vec<Arc<Block>>, usize) {
+    let (out, changes, _, _) = diff_tables_for_test(ta, tb, budget, true);
     (out, changes)
 }

@@ -4423,3 +4423,68 @@ fn compare_ignored_long_whitespace_runs_preserves_pending_marks_linearly() {
     let p = s.doc.body[0].as_para().unwrap();
     assert!(p.runs.iter().all(|r| r.props.ins == Some(0)), "pending insertion must be preserved across whitespace run");
 }
+
+#[test]
+fn compare_table_keeps_another_authors_deletion_stamp() {
+    let mut orig_tbl = make_test_table(&[&["Keep", "Gone"]], 200.0);
+    let mut gone = Paragraph::with_text("Gone", CharProps::default());
+    let len = gone.len();
+    gone.format(0, len, &|c| c.del = Some(0)).unwrap();
+    gone.mark.del = Some(0);
+    orig_tbl.rows[0].cells[1].blocks = vec![para_block(gone)];
+    let mut orig_doc = Document::new();
+    orig_doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
+    orig_doc.body = vec![Arc::new(Block::Table(orig_tbl)), para_block(Paragraph::new())];
+
+    let rev_tbl = make_test_table(&[&["Keep", "Gone"], &["Added", "Row"]], 200.0);
+    let mut rev_doc = Document::new();
+    rev_doc.body = vec![Arc::new(Block::Table(rev_tbl)), para_block(Paragraph::new())];
+    let rev_file = TempDocx::new("tbl-keep-del-author-rev");
+    crate::io::save_path(&rev_file.0, &rev_doc).unwrap();
+
+    let mut s = Session::new(orig_doc);
+    let res = s.run("review.compare", &json!({"path": rev_file.0.to_string_lossy(), "author": "Bob"})).unwrap();
+    assert_eq!(res["changes"], 1);
+    assert_eq!(s.doc.revisions[0].kind, RevisionKind::Delete);
+    assert_eq!(s.doc.revisions[0].author, "Alice");
+    let del_tbl = s.doc.body[0].as_table().unwrap();
+    let keep_p = del_tbl.rows[0].cells[0].blocks[0].as_para().unwrap();
+    let gone_p = del_tbl.rows[0].cells[1].blocks[0].as_para().unwrap();
+    assert_eq!(keep_p.props_of_char(0).del, Some(2), "unmarked cell uses Bob's deletion revision");
+    assert!(gone_p.runs.iter().all(|r| r.props.del == Some(0)), "Alice's deletion revision must not be overwritten");
+    assert_eq!(gone_p.mark.del, Some(0), "Alice's paragraph mark deletion must remain intact");
+}
+
+#[test]
+fn compare_table_formatting_off_rollback_restores_revisions_and_table_fallbacks() {
+    use wordcraft_doc::props::{CellPicture, Rgb};
+
+    // Nested media tables inside a parent table with mismatched container props: cell (0,0)
+    // adds `"m"` (pushing a Format revision in nested `diff_row`) and cell (0,1) removes `"m"`
+    // across incompatible row counts (incrementing `table_fallbacks`). Outer `table_media_keys`
+    // still match `["m"] == ["m"]`, so outer `table_diff` runs with `track_container_fmt = false`
+    // and then rolls back when cell (0,2) edits `"Old"` -> `"New"`.
+    let orig_nested_fmt = make_test_table(&[&["same"]], 100.0);
+    let mut rev_nested_fmt = make_test_table(&[&["same"]], 100.0);
+    rev_nested_fmt.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media: "m".into(), ..Default::default() }));
+
+    let mut orig_nested_fb = make_test_table(&[&["keep"]], 100.0);
+    orig_nested_fb.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media: "m".into(), ..Default::default() }));
+    let rev_nested_fb = make_test_table(&[&["keep"], &["extra"]], 100.0);
+
+    let mut orig_tbl = make_test_table(&[&["", "", "Old"]], 100.0);
+    orig_tbl.props.shading = Some(Rgb(240, 240, 240));
+    orig_tbl.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(orig_nested_fmt))];
+    orig_tbl.rows[0].cells[1].blocks = vec![Arc::new(Block::Table(orig_nested_fb))];
+
+    let mut rev_tbl = make_test_table(&[&["", "", "New"]], 100.0);
+    rev_tbl.props.shading = Some(Rgb(210, 210, 210));
+    rev_tbl.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(rev_nested_fmt))];
+    rev_tbl.rows[0].cells[1].blocks = vec![Arc::new(Block::Table(rev_nested_fb))];
+
+    let (out, changes, table_fallbacks, revs) = compare::diff_tables_for_test(&orig_tbl, &rev_tbl, 50_000_000, false);
+    assert_eq!(out.len(), 2, "formatting-off abort must fall back to whole-table replacement");
+    assert_eq!(changes, 1);
+    assert_eq!(table_fallbacks, 0, "rolled-back nested table fallback must not persist");
+    assert_eq!(revs, vec![RevisionKind::Insert, RevisionKind::Delete], "rolled-back nested Format revision must be truncated");
+}
