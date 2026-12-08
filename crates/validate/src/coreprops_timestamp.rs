@@ -85,7 +85,7 @@ pub(crate) fn classify_timestamp(kind: CoreTimestampKind, raw: &str) -> Timestam
 
 /// Ordered disjoint matchers for the `dcterms:modified` measured table.
 const MODIFIED_MATCHERS: &[fn(&str) -> Option<TimestampOutcome>] = &[
-    match_modified_empty_or_whitespace,
+    match_empty_or_whitespace,
     match_modified_canonical_datetime,
     match_modified_invalid_calendar_or_clock,
     match_modified_reduced_precision,
@@ -145,7 +145,7 @@ const OFFSET_REFUSE_POS_MAX_MINUTES: i32 = 1599;
 // dcterms:modified matchers
 // ---------------------------------------------------------------------------
 
-fn match_modified_empty_or_whitespace(raw: &str) -> Option<TimestampOutcome> {
+fn match_empty_or_whitespace(raw: &str) -> Option<TimestampOutcome> {
     if raw.is_empty() {
         return Some(TimestampOutcome::Refuse(RefuseReason::Empty));
     }
@@ -203,13 +203,16 @@ fn match_modified_canonical_datetime(raw: &str) -> Option<TimestampOutcome> {
     None
 }
 
+fn is_measured_refuse_offset_minutes(total: i32) -> bool {
+    (OFFSET_OPEN_MAX_MINUTES + 1..=OFFSET_REFUSE_POS_MAX_MINUTES).contains(&total)
+        || (OFFSET_REFUSE_NEG_MIN_MINUTES..=OFFSET_OPEN_MIN_MINUTES - 1).contains(&total)
+}
+
 fn classify_colon_offset_tail(tail: &str) -> Option<TimestampOutcome> {
     let (_, total) = decode_colon_offset(tail.as_bytes())?;
     if (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total) {
         Some(TimestampOutcome::Open)
-    } else if (OFFSET_OPEN_MAX_MINUTES + 1..=OFFSET_REFUSE_POS_MAX_MINUTES).contains(&total)
-        || (OFFSET_REFUSE_NEG_MIN_MINUTES..=OFFSET_OPEN_MIN_MINUTES - 1).contains(&total)
-    {
+    } else if is_measured_refuse_offset_minutes(total) {
         Some(TimestampOutcome::Refuse(RefuseReason::Timezone))
     } else {
         None
@@ -229,30 +232,16 @@ fn classify_dot_fraction_tail(tail: &str) -> Option<TimestampOutcome> {
     }
     let tz = after_dot.get(digits..)?;
     if tz.is_empty() || tz == "Z" {
-        return match digits {
-            1..=8 => Some(TimestampOutcome::Open),
-            9..=10 => Some(TimestampOutcome::Refuse(RefuseReason::Fraction)),
-            _ => None,
-        };
+        return Some(if digits <= 8 { TimestampOutcome::Open } else { TimestampOutcome::Refuse(RefuseReason::Fraction) });
     }
-    if digits == 7 && (tz == "z" || tz == "+25:00") {
+    if tz == "z" {
         return Some(TimestampOutcome::Refuse(RefuseReason::Timezone));
     }
-    let (sign, total) = decode_colon_offset(tz.as_bytes())?;
-    if !(OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total) {
-        return None;
+    let (_, total) = decode_colon_offset(tz.as_bytes())?;
+    if (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total) {
+        return Some(if digits <= 3 { TimestampOutcome::Open } else { TimestampOutcome::Refuse(RefuseReason::Fraction) });
     }
-    classify_offset_fraction_digits(sign, digits)
-}
-
-fn classify_offset_fraction_digits(sign: i32, digits: usize) -> Option<TimestampOutcome> {
-    if (1..=3).contains(&digits) {
-        Some(TimestampOutcome::Open)
-    } else if (sign > 0 && (4..=8).contains(&digits)) || (sign < 0 && (4..=6).contains(&digits)) {
-        Some(TimestampOutcome::Refuse(RefuseReason::Fraction))
-    } else {
-        None
-    }
+    is_measured_refuse_offset_minutes(total).then_some(TimestampOutcome::Refuse(RefuseReason::Timezone))
 }
 
 fn match_modified_invalid_calendar_or_clock(raw: &str) -> Option<TimestampOutcome> {
@@ -273,7 +262,7 @@ fn match_modified_invalid_calendar_or_clock(raw: &str) -> Option<TimestampOutcom
     None
 }
 
-/// Enumerated invalid calendar dates on canonical `YYYY-MM-DDTHH:MM:SSZ` `[T, B]`.
+/// Enumerated invalid calendar dates on canonical `YYYY-MM-DDTHH:MM:SSZ` `[T, B, G01-14]`.
 fn is_measured_bad_calendar_ymd(y: u16, m: u8, d: u8) -> bool {
     if y == 0 && (1..=12).contains(&m) && (1..=days_in_month(2026, m)).contains(&d) {
         return true;
@@ -284,10 +273,12 @@ fn is_measured_bad_calendar_ymd(y: u16, m: u8, d: u8) -> bool {
     if (1..=9999).contains(&y) && (1..=12).contains(&m) && (d == 0 || d == 32) {
         return true;
     }
-    if (y == 1900 || y == 2025) && m == 2 && d == 29 {
-        return true;
-    }
-    (1..=9999).contains(&y) && ((m == 2 && d == 30) || (m == 4 && d == 31))
+    is_measured_bad_month_day(y, m, d)
+}
+
+/// Nonexistent month-day combinations measured on both datetime and date-only (`[T, B, B3, G01-03, G12-18]`).
+fn is_measured_bad_month_day(y: u16, m: u8, d: u8) -> bool {
+    (1..=9999).contains(&y) && ((m == 2 && d == 29 && !is_leap_year(y)) || (m == 2 && d == 30) || (m == 4 && d == 31))
 }
 
 /// Enumerated invalid clock triples on canonical `YYYY-MM-DDTHH:MM:SSZ` `[T, B]`.
@@ -343,11 +334,15 @@ fn match_year_month(raw: &str) -> Option<TimestampOutcome> {
 
 fn match_date_only(raw: &str) -> Option<TimestampOutcome> {
     let b = raw.as_bytes();
-    if raw == "2025-02-29" {
-        return Some(TimestampOutcome::Refuse(RefuseReason::Calendar));
-    }
-    if b.len() == 10 && is_valid_date(b) {
-        return Some(TimestampOutcome::Open);
+    if b.len() == 10 && b[4] == b'-' && b[7] == b'-' {
+        let (y, m, d) = (read_digits_u16(&b[0..4])?, read_two_digits(&b[5..7])?, read_two_digits(&b[8..10])?);
+        if is_valid_ymd(y, m, d) {
+            return Some(TimestampOutcome::Open);
+        }
+        if is_measured_bad_month_day(y, m, d) {
+            return Some(TimestampOutcome::Refuse(RefuseReason::Calendar));
+        }
+        return None;
     }
     if b.len() > 10 && is_valid_date(&b[..10]) && raw.get(10..).is_some_and(|tail| matches_literal_table(DATE_ONLY_REFUSE_TAILS, tail)) {
         return Some(TimestampOutcome::Refuse(RefuseReason::Timezone));
@@ -364,23 +359,33 @@ fn matches_literal_table(table: &[&str], value: &str) -> bool {
     false
 }
 
-/// Separate time-only carrier table (`15:04:05Z`, `15:04:05.123456789Z`, `25:04:05+02:00`, `15:04:05z`).
+/// Separate time-only carrier table (`[T]`, `[B28-30]`, `[G30-32]`, `[G87-89]`).
 fn match_modified_time_only(raw: &str) -> Option<TimestampOutcome> {
     let b = raw.as_bytes();
-    if b.len() == 9 && is_valid_time(&b[..8]) {
-        return match b[8] {
-            b'Z' => Some(TimestampOutcome::Open),
-            b'z' => Some(TimestampOutcome::Refuse(RefuseReason::Timezone)),
-            _ => None,
-        };
-    }
-    if b.len() == 19 && b[8] == b'.' && b[18] == b'Z' && is_valid_time(&b[..8]) && is_ascii_digits(&b[9..18]) {
-        return Some(TimestampOutcome::Open);
-    }
     if b.len() == 14 && b.starts_with(b"25:") && b[5] == b':' && &b[8..] == b"+02:00" && is_valid_mm_ss(&b[3..8]) {
         return Some(TimestampOutcome::Refuse(RefuseReason::TimeRange));
     }
+    if b.len() > 8 && is_valid_time(&b[..8]) {
+        return classify_time_only_tail(raw.get(8..)?);
+    }
     None
+}
+
+fn classify_time_only_tail(tail: &str) -> Option<TimestampOutcome> {
+    match tail {
+        "Z" => Some(TimestampOutcome::Open),
+        "z" => Some(TimestampOutcome::Refuse(RefuseReason::Timezone)),
+        _ if tail.starts_with(',') => classify_comma_fraction_tail(tail),
+        _ if tail.starts_with('.') => classify_time_only_dot_fraction(tail),
+        _ => decode_colon_offset(tail.as_bytes())
+            .filter(|&(_, total)| (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total))
+            .map(|_| TimestampOutcome::Open),
+    }
+}
+
+fn classify_time_only_dot_fraction(tail: &str) -> Option<TimestampOutcome> {
+    let digits = tail.strip_prefix('.')?.strip_suffix('Z')?;
+    (matches!(digits.len(), 3 | 9) && is_ascii_digits(digits.as_bytes())).then_some(TimestampOutcome::Open)
 }
 
 /// Enumerated lexical-format refusal matchers for `dcterms:modified` `[T, B]`.
@@ -530,8 +535,8 @@ const CREATED_TAIL_LITERALS: &[(&str, TimestampOutcome)] = &[
 ];
 
 fn classify_created(raw: &str) -> TimestampOutcome {
-    if raw.is_empty() {
-        return TimestampOutcome::Refuse(RefuseReason::Empty);
+    if let Some(outcome) = match_empty_or_whitespace(raw) {
+        return outcome;
     }
     if raw == "garbage" {
         return TimestampOutcome::Refuse(RefuseReason::Lexical);
@@ -570,7 +575,7 @@ fn match_created_canonical_datetime(raw: &str) -> Option<TimestampOutcome> {
         return None;
     }
     match frac.len() {
-        3 => Some(TimestampOutcome::Open),                           // [A §6] fractional seconds (.123Z)
+        3 | 5 => Some(TimestampOutcome::Open),                       // [A §6] 3-digit, [G80] 5-digit
         9 => Some(TimestampOutcome::Refuse(RefuseReason::Fraction)), // [B36] 9-digit fraction
         _ => None,
     }
@@ -652,13 +657,16 @@ fn is_valid_hms(hh: u8, mm: u8, ss: u8) -> bool {
     hh <= 23 && mm <= 59 && ss <= 59
 }
 
+fn is_leap_year(y: u16) -> bool {
+    (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
+}
+
 fn days_in_month(y: u16, m: u8) -> u8 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 => {
-            let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
-            if leap {
+            if is_leap_year(y) {
                 29
             } else {
                 28
@@ -754,11 +762,10 @@ mod tests {
             assert!(classify_timestamp(CoreTimestampKind::Modified, &z) == TimestampOutcome::Open, "{z}");
             assert!(classify_timestamp(CoreTimestampKind::Modified, &bare) == TimestampOutcome::Open, "{bare}");
         }
-        for n in 9..=10 {
+        for n in 9..=11 {
             let z = format!("2026-12-02T15:04:05.{}Z", "1".repeat(n));
             assert!(classify_timestamp(CoreTimestampKind::Modified, &z) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{z}");
         }
-        assert!(classify_timestamp(CoreTimestampKind::Modified, "2026-12-02T15:04:05.12345678901Z") == TimestampOutcome::Unprobed);
 
         for n in 1..=3 {
             let pos = format!("2026-12-02T15:04:05.{}+02:00", "1".repeat(n));
@@ -766,29 +773,31 @@ mod tests {
             assert!(classify_timestamp(CoreTimestampKind::Modified, &pos) == TimestampOutcome::Open, "{pos}");
             assert!(classify_timestamp(CoreTimestampKind::Modified, &neg) == TimestampOutcome::Open, "{neg}");
         }
-        for n in 4..=8 {
+        for n in 4..=9 {
             let pos = format!("2026-12-02T15:04:05.{}+02:00", "1".repeat(n));
-            assert!(classify_timestamp(CoreTimestampKind::Modified, &pos) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{pos}");
-        }
-        for n in 4..=6 {
             let neg = format!("2026-12-02T15:04:05.{}-05:00", "1".repeat(n));
+            assert!(classify_timestamp(CoreTimestampKind::Modified, &pos) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{pos}");
             assert!(classify_timestamp(CoreTimestampKind::Modified, &neg) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{neg}");
         }
-        for unprobed in [
-            "2026-12-02T15:04:05.1234567890+02:00",
-            "2026-12-02T15:04:05.1234567890-05:00",
+        for refuse_tz in [
             "2026-12-02T15:04:05.123z",
+            "2026-12-02T15:04:05.1234567z",
             "2026-12-02T15:04:05.12345678z",
-            "2026-12-02T15:04:05.",
-            "2026-12-02T15:04:05.abcZ",
+            "2026-12-02T15:04:05.1+25:00",
+            "2026-12-02T15:04:05.1234+25:00",
         ] {
+            assert!(classify_timestamp(CoreTimestampKind::Modified, refuse_tz) == TimestampOutcome::Refuse(RefuseReason::Timezone), "{refuse_tz}");
+        }
+        for unprobed in ["2026-12-02T15:04:05.", "2026-12-02T15:04:05.abcZ"] {
             assert!(classify_timestamp(CoreTimestampKind::Modified, unprobed) == TimestampOutcome::Unprobed, "{unprobed}");
         }
     }
 
     #[test]
     fn created_carrier_only_grades_its_own_measured_rows() {
+        assert!(classify_timestamp(CoreTimestampKind::Created, "2026-12-02T15:04:05.12345Z") == TimestampOutcome::Open);
         assert!(classify_timestamp(CoreTimestampKind::Created, "2026-12-02T15:04:05.123456789Z") == TimestampOutcome::Refuse(RefuseReason::Fraction));
+        assert!(classify_timestamp(CoreTimestampKind::Created, " 2026-12-02T15:04:05Z") == TimestampOutcome::Refuse(RefuseReason::Whitespace));
         for unprobed_on_created in [
             "2026-12-02T24:00:00Z",
             "2026-12-02T15:04:60Z",
@@ -796,9 +805,9 @@ mod tests {
             "2026-12-02T15:04:05+14:00",
             "2026-12-02T15:04:05GMT",
             "2026-12-02T15:04:05,123Z",
-            " 2026-12-02T15:04:05Z",
             "2026-12-02Z",
             "2025-02-29",
+            "2026-12-02T15:04:05.123456Z",
             "2026-12-02T15:04:05.1234567890Z",
             "2026-12-02T15:04:05.1234+02:00",
         ] {
@@ -807,6 +816,20 @@ mod tests {
                 "created must abstain on {unprobed_on_created:?}"
             );
         }
+    }
+
+    #[test]
+    fn leap_year_date_only_and_time_only_results2_cells_match() {
+        for cal_refuse in
+            ["2026-02-29T15:04:05Z", "2023-02-29T23:59:59Z", "2100-02-29T15:04:05Z", "1900-02-29", "2026-02-29", "2026-02-30", "2026-04-31"]
+        {
+            assert!(classify_timestamp(CoreTimestampKind::Modified, cal_refuse) == TimestampOutcome::Refuse(RefuseReason::Calendar), "{cal_refuse}");
+        }
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "2000-02-29") == TimestampOutcome::Open);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "2024-02-29") == TimestampOutcome::Open);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "15:04:05+02:00") == TimestampOutcome::Open);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "15:04:05.123Z") == TimestampOutcome::Open);
+        assert!(classify_timestamp(CoreTimestampKind::Modified, "15:04:05,123Z") == TimestampOutcome::Refuse(RefuseReason::Fraction));
     }
 
     #[test]
