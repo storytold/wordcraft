@@ -1332,3 +1332,158 @@ fn update_fields_updates_toc_and_tof_in_both_orders() {
     let toc_page: u32 = toc_entry.plain_text().split('\t').nth(1).unwrap().parse().unwrap();
     assert_eq!(toc_page, h_page, "F9 must refresh TOC when a growing TOF precedes it");
 }
+
+#[test]
+fn update_fields_refreshes_toc_after_citation_expansion_pushes_heading() {
+    use crate::cmd::references::{page_at, page_formats};
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("TOC\n"));
+    s.doc.sources.push(Source { tag: "Smi20".into(), author: "Smith".into(), year: "2020".into(), ..Default::default() });
+    let mut cite_p = Paragraph::with_text("See ", Default::default());
+    for idx in 0..3 {
+        if idx > 0 {
+            cite_p.insert_text(cite_p.len(), " and ", &CharProps::default()).unwrap();
+        }
+        cite_p
+            .insert_object(
+                cite_p.len(),
+                InlineObject::Field {
+                    instr: "CITATION Smi20".into(),
+                    result: "(Smith, 2020)".into(),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                },
+                &CharProps::default(),
+            )
+            .unwrap();
+    }
+    s.doc.body.push(wordcraft_doc::para_block(cite_p));
+    s.doc.body.push(wordcraft_doc::para_block(Paragraph::with_text("Target Heading", Default::default()).styled("Heading1")));
+
+    s.run("select.text", &json!({"text": "TOC"})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+
+    // Fill page 1 with spacers until adding one more line would push the heading to page 2.
+    let heading_page = |s: &mut Session| {
+        let formats = page_formats(s);
+        let l = s.layout();
+        let idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Heading1"))).unwrap();
+        page_at(&l, &formats, &Pos { story: StoryRef::Body, path: Path::top(idx), off: 0 }).unwrap().1
+    };
+    let cite_pos = |s: &Session| {
+        s.doc
+            .body
+            .iter()
+            .position(|b| {
+                b.as_para().is_some_and(|p| p.objects.iter().any(|o| matches!(o, InlineObject::Field { instr, .. } if instr.starts_with("CITATION"))))
+            })
+            .unwrap()
+    };
+    for _ in 0..60 {
+        let at = cite_pos(&s);
+        s.doc.insert_block(StoryRef::Body, &Path::top(at), wordcraft_doc::Block::Para(Paragraph::with_text("spacer", Default::default()))).unwrap();
+        s.touch();
+        if heading_page(&mut s) > 1 {
+            s.doc.remove_block(StoryRef::Body, &Path::top(at)).unwrap();
+            s.touch();
+            break;
+        }
+    }
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(heading_page(&mut s), 1);
+    let toc_page = |s: &Session| -> u32 {
+        let e = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some("TOC1")).unwrap();
+        e.plain_text().split('\t').nth(1).unwrap().parse().unwrap()
+    };
+    assert_eq!(toc_page(&s), 1);
+
+    // Grow the citation result on refresh so the citation paragraph wraps and pushes the heading to page 2.
+    s.doc.sources[0].corporate = "International Consortium for Thermal Kiln Research and Advanced Refractory Engineering Studies".into();
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(heading_page(&mut s), 2, "expanded citation must push heading onto page 2");
+    assert_eq!(toc_page(&s), 2, "F9 must refresh TOC after citation expansion pushes heading");
+}
+
+#[test]
+fn update_fields_refreshes_toc_when_growing_tof_below_pushes_heading() {
+    use crate::cmd::references::{page_at, page_formats};
+
+    let figs: String = (1..=4).map(|k| format!("Fig{k}")).collect::<Vec<_>>().join("\n");
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("TOC\nTOF\n{figs}\nHead\n")));
+    for k in 1..=4 {
+        s.run("select.text", &json!({"text": format!("Fig{k}")})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": format!("Item {k}")})).unwrap();
+    }
+    s.run("select.text", &json!({"text": "Head"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("select.text", &json!({"text": "TOF"})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    s.run("select.text", &json!({"text": "TOC"})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+
+    let head_page = |s: &mut Session| {
+        let formats = page_formats(s);
+        let l = s.layout();
+        let idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Heading1"))).unwrap();
+        page_at(&l, &formats, &Pos { story: StoryRef::Body, path: Path::top(idx), off: 0 }).unwrap().1
+    };
+    assert_eq!(head_page(&mut s), 1);
+
+    // Add captions below TOF so TOF grows on F9 and pushes Head onto page 2.
+    for extra in 1..=16 {
+        let head_idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.props.style.as_deref() == Some("Heading1"))).unwrap();
+        s.doc
+            .insert_block(
+                StoryRef::Body,
+                &Path::top(head_idx),
+                wordcraft_doc::Block::Para(Paragraph::with_text(&format!("NewFig{extra}"), Default::default())),
+            )
+            .unwrap();
+        s.run("select.text", &json!({"text": format!("NewFig{extra}")})).unwrap();
+        s.run("references.caption", &json!({"label": "Figure", "text": format!("Extra {extra}")})).unwrap();
+    }
+    s.run("references.updateFields", &json!({})).unwrap();
+    let expected = head_page(&mut s);
+    assert!(expected >= 2, "growing TOF must push heading onto page >= 2, got {expected}");
+    let toc_entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some("TOC1")).unwrap();
+    let toc_page: u32 = toc_entry.plain_text().split('\t').nth(1).unwrap().parse().unwrap();
+    assert_eq!(toc_page, expected, "F9 must refresh TOC when a growing TOF below it pushes a heading");
+}
+
+#[test]
+fn bookmark_heading_reuses_pre_break_toc_bookmark() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Top\nPic\n"));
+    s.run("select.text", &json!({"text": "Pic"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Kiln"})).unwrap();
+    let cap_idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().contains("Kiln"))).unwrap();
+    let props = wordcraft_doc::CharProps::default();
+    s.doc.para_mut(StoryRef::Body, &Path::top(cap_idx)).unwrap().insert_text(0, "\u{0C}", &props).unwrap();
+    let end = s.doc.para(StoryRef::Body, &Path::top(cap_idx)).unwrap().len();
+    s.doc
+        .insert_object(
+            &Pos { story: StoryRef::Body, path: Path::top(cap_idx), off: end },
+            InlineObject::BookmarkEnd { name: "_Toc000000007".into() },
+            &props,
+        )
+        .unwrap();
+    s.doc
+        .insert_object(
+            &Pos { story: StoryRef::Body, path: Path::top(cap_idx), off: 0 },
+            InlineObject::BookmarkStart { name: "_Toc000000007".into() },
+            &props,
+        )
+        .unwrap();
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    s.run("references.updateFigures", &json!({})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+
+    let tocs: Vec<String> = s.doc.bookmarks().into_iter().map(|b| b.0).filter(|n| n.starts_with("_Toc")).collect();
+    assert_eq!(tocs, ["_Toc000000007"], "pre-break _Toc bookmark must be reused without creating an orphan");
+    let entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    assert_eq!(entry.plain_text(), "Figure 1: Kiln\t2");
+}

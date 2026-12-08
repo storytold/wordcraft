@@ -3,7 +3,7 @@ use super::properties::{
     bookmark_ends_in_its_paragraph, bookmark_text, bookmark_text_at, count_text, date_picture, doc_property, doc_property_arg, new_property_value,
     set_summary_property, summary_property, text_result,
 };
-use super::toc::{heading_style_level, toc_range, update_toc};
+use super::toc::{heading_style_level, update_toc};
 use super::{
     Block, CharProps, CmdError, CmdResult, FieldCode, InlineObject, NumFormat, Paragraph, Path, Pos, Selection, Session, StoryRef, Value, p,
     sel_result,
@@ -376,11 +376,10 @@ pub(crate) fn page_label(s: &mut Session, pos: &Pos) -> String {
     page_at(&l, &formats, pos).map_or_else(|| "1".into(), |(_, n, fmt)| page_text(n, fmt))
 }
 
-/// Where `PAGEREF` reads bookmark `name` (starting at `pos`): a hidden `_Ref` bookmark from the
-/// start of a heading that starts with page breaks reads the page its text is on, as when its
-/// cross-reference was inserted.
+/// Where `PAGEREF` reads bookmark `name` (starting at `pos`): a hidden `_Ref` or `_Toc` bookmark
+/// from the start of a heading/caption that starts with page breaks reads the page its text is on.
 fn bookmark_page_pos(doc: &wordcraft_doc::Document, name: &str, pos: Pos) -> Pos {
-    if pos.off == 0 && name.starts_with("_Ref") {
+    if pos.off == 0 && (name.starts_with("_Ref") || name.starts_with("_Toc")) {
         let off = crate::cmd::citations::leading_breaks(doc, &pos);
         return Pos { off, ..pos };
     }
@@ -563,21 +562,13 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     update_lists_in_body(s)
 }
 
-/// Refreshes TOC and generated lists (figures, bibliography, index, authorities) in order so a
-/// growing TOC does not leave lists below it stale, and any list above the TOC refreshes the TOC.
+/// Refreshes TOC and generated lists (figures, bibliography, index, authorities) in order so
+/// lists below see the TOC's final length and the TOC reflects any pagination shift from
+/// refreshed citations or generated lists.
 fn update_lists_in_body(s: &mut Session) -> Result<(), CmdError> {
-    let has_list_before = |s: &Session, before: usize| {
-        (0..before).any(|i| {
-            s.doc.body.get(i).and_then(|b| b.as_para()).is_some_and(crate::cmd::citations::is_list_entry)
-                || crate::cmd::citations::wrapped_list(s, i).is_some()
-        })
-    };
-    let list_before_toc = toc_range(s).is_some_and(|(start, _)| has_list_before(s, start));
     update_toc(s)?;
     crate::cmd::citations::update_citations(s)?;
-    if list_before_toc || toc_range(s).is_some_and(|(start, _)| has_list_before(s, start)) {
-        update_toc(s)?;
-    }
+    update_toc(s)?;
     Ok(())
 }
 

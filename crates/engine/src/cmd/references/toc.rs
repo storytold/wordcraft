@@ -530,17 +530,19 @@ pub(crate) fn toc_bookmark(s: &mut Session, i: usize, lead: usize) -> Result<Str
 pub(crate) fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String, CmdError> {
     const MARK: usize = wordcraft_doc::para::OBJ.len_utf8();
     let para = s.doc.para(StoryRef::Body, path).ok_or_else(|| CmdError::Failed("heading is gone".into()))?;
-    let mut scan = lead;
-    while let Some(o) = para.object_at(scan) {
-        if let InlineObject::BookmarkStart { name } = o
-            && name.starts_with("_Toc")
-        {
-            return Ok(name.clone());
-        }
-        if o.is_marker() {
-            scan += MARK;
-        } else {
-            break;
+    for from in [lead].into_iter().chain((lead > 0).then_some(0)) {
+        let mut scan = from;
+        while let Some(o) = para.object_at(scan) {
+            if let InlineObject::BookmarkStart { name } = o
+                && name.starts_with("_Toc")
+            {
+                return Ok(name.clone());
+            }
+            if o.is_marker() {
+                scan += MARK;
+            } else {
+                break;
+            }
         }
     }
     let next =
