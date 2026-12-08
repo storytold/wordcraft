@@ -1,6 +1,7 @@
-//! Define New Multilevel List (Home › Paragraph › Multilevel List) and Track Changes Options
-//! (Review › Tracking). Each fills a form from the session and ends in one command
-//! (`list.define`, `review.trackingOptions`), so agents get the same result without the dialog.
+//! Define New Multilevel List (Home › Paragraph › Multilevel List), Define New Number Format
+//! (Home › Paragraph › Numbering) and Track Changes Options (Review › Tracking). Each fills a
+//! form from the session and ends in one command (`list.define`, `para.defineNumber`,
+//! `review.trackingOptions`), so agents get the same result without the dialog.
 
 use craft::behavior::{EditEvents, Mixed, Selection, SelectionChange, keyed};
 use craft::ui::buttons::Button;
@@ -575,6 +576,7 @@ fn number_format_box(ui: &mut Ui, field_id: egui::Id, f: &mut NumberForm) {
     let colors = tokens.color;
     let bg = rgba_c32(colors.surface.sunken);
     let border = rgba_c32(colors.line.control_edge);
+    let focus_border = rgba_c32(colors.line.focus);
     let text_color = rgba_c32(colors.text.normal);
     let chip_bg = rgba_c32(colors.state.selected);
     let chip_fg = rgba_c32(colors.text.on_selected);
@@ -583,7 +585,6 @@ fn number_format_box(ui: &mut Ui, field_id: egui::Id, f: &mut NumberForm) {
     let sel_bg = rgba_c32(colors.state.text_selection);
     let radius = tokens.shape.radius.control;
     ui.painter().rect_filled(outer, radius, bg);
-    ui.painter().rect_stroke(outer, radius, egui::Stroke::new(tokens.stroke.thin, border), egui::StrokeKind::Inside);
 
     let (mut before, mut after) = f.text.split_once("%1").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
     let font = egui::FontId::proportional(tokens.typography.body.size);
@@ -592,6 +593,7 @@ fn number_format_box(ui: &mut Ui, field_id: egui::Id, f: &mut NumberForm) {
     let cursor =
         |ui: &Ui, id: egui::Id| egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0);
     let mut remove = false;
+    let mut box_focused = false;
     let pad_x = tokens.space.pad.control;
     let inner = outer.shrink2(vec2(pad_x, 2.0));
     let click_pos = ui.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
@@ -700,10 +702,21 @@ fn number_format_box(ui: &mut Ui, field_id: egui::Id, f: &mut NumberForm) {
                 set_text_cursor(ui.ctx(), before_id, 0);
             }
         }
+        if let Some(pos) = click_pos
+            && outer.contains(pos)
+            && pos.x >= rect.right()
+            && !after_resp.clicked()
+        {
+            ui.memory_mut(|m| m.request_focus(after_id));
+            set_text_cursor(ui.ctx(), after_id, after.chars().count());
+        }
         if focus_num {
             num.request_focus();
         }
+        box_focused = before_resp.has_focus() || num.has_focus() || after_resp.has_focus() || focus_num;
     });
+    let frame_color = if box_focused { focus_border } else { border };
+    ui.painter().rect_stroke(outer, radius, egui::Stroke::new(tokens.stroke.thin, frame_color), egui::StrokeKind::Inside);
     f.text = format!("{before}%1{after}");
     if remove {
         f.remove_number();

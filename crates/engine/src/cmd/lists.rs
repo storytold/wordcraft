@@ -97,6 +97,9 @@ pub fn define_number(s: &mut Session, v: &Value) -> CmdResult {
             }
         }
     }
+    if v.get("start").is_some_and(|x| x.as_u64().is_none()) {
+        return bad("start must be a non-negative integer");
+    }
     if v.get("align").is_some() && !matches!(p::str(v, "align"), Some("left" | "center" | "right")) {
         return bad("align must be left, center or right");
     }
@@ -789,6 +792,8 @@ mod tests {
             json!({"format": "none", "text": "%1."}),
             json!({"format": "romanish"}),
             json!({"format": 3}),
+            json!({"start": -1}),
+            json!({"start": "one"}),
             json!({"align": "middle"}),
             json!({"align": null}),
             json!({"font": 3}),
