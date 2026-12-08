@@ -66,6 +66,11 @@ async fn forget_async(name: String) -> Result<(), String> {
 
 /// Keep `bytes` (a font file as the user gave it) under `name` (its stored file name).
 pub fn store(name: &str, bytes: &[u8]) {
+    // The font picker lists the framework's catalog, which knows no fonts of its own in the
+    // browser (#8836).
+    if let Err(e) = wordcraft_ui_egui::font_catalog::add_user_font(bytes) {
+        log::warn!("the font {name} isn't listed: {e}");
+    }
     let (name, bytes) = (name.to_string(), bytes.to_vec());
     wasm_bindgen_futures::spawn_local(async move {
         if let Err(e) = store_async(name.clone(), bytes).await {
@@ -103,6 +108,11 @@ pub fn load_all(ctx: egui::Context) {
                 }
                 if let Err(e) = wordcraft_fonts::FontDb::global().install_font(&name, &bytes.to_vec()) {
                     log::warn!("stored font {name} skipped: {e}");
+                }
+                // The font picker lists the framework's catalog, which knows no fonts of its own
+                // in the browser (#8836).
+                if let Err(e) = wordcraft_ui_egui::font_catalog::add_user_font(&bytes.to_vec()) {
+                    log::warn!("stored font {name} not listed: {e}");
                 }
             }
             Ok(())

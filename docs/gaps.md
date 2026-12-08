@@ -206,6 +206,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-04 | trivial | #8836: the web build's font box lists the app's fonts, and the browser's stored, system and added ones, instead of waiting for a font-catalog scan that has no thread to run on there; the desktop build is unchanged; readiness estimates unchanged |
+| 2026-12-03 | trivial | #8597: the Equation tab's rarer symbols (∮ ∯ ∰ ∬ ∭, the letter-like symbols, the mathematical alphanumerics) draw from a bundled math symbol face, so the web build shows them instead of missing-glyph boxes; the desktop build no longer needs a system font for them; readiness estimates unchanged |
 | 2026-11-18 | trivial | Pagination gap #4: the note on pictures lowered past their height says that with exact spacing, lowering beyond the picture's height doesn't move the baseline further (#5796 review). |
 | 2026-10-30 | trivial | #29: Left and Right step into an equation next to the caret and leave it on the far side (#4138); right-to-left paragraphs stay open in typing-parity's known gaps; readiness estimates unchanged |
 | 2026-11-21 | trivial | Pagination gap #4: strict column balancing measures kept paragraphs again after moving them to account for wrap areas in the new column (#6821). Readiness estimates unchanged |

@@ -570,6 +570,25 @@ mod tests {
         }
     }
 
+    /// Every symbol the Equation tab offers must have a glyph in the fonts the app bundles: the
+    /// web build has no system fonts to fall back on, so a character no bundled face covers draws
+    /// as a missing-glyph box (#8597).
+    #[test]
+    fn every_offered_math_symbol_has_a_glyph_in_the_bundled_faces() {
+        // Only the faces the app bundles: the web build has these and nothing else.
+        let db = wordcraft_fonts::FontDb::bundled_only();
+        let offered = SYMBOL_SETS
+            .iter()
+            .flat_map(|(_, chars)| chars.chars())
+            .chain(wordcraft_doc::math_symbols::SYMBOLS.iter().map(|(_, c)| *c))
+            // The function-application mark and the invisible bracket group are formatting
+            // characters the math engine consumes, not glyphs it draws.
+            .filter(|c| !matches!(*c, '\u{2061}' | '\u{3016}' | '\u{3017}'));
+        for c in offered {
+            assert!(db.fallback_for(c, u32::MAX).is_some(), "{c} (U+{:04X}) has no glyph in the bundled fonts", c as u32);
+        }
+    }
+
     #[test]
     fn every_template_builds() {
         let mut ids = std::collections::HashSet::new();
