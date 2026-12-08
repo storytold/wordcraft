@@ -13,7 +13,7 @@ use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::host::{Asks, WordForm, open_form};
+use super::host::{Asks, WordForm, captioned, open_form};
 use crate::WordApp;
 
 /// Set As Default's question from a dialog's button: this document only, or all documents based on the Normal
@@ -52,10 +52,12 @@ impl WordForm for SetDefaultForm {
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
         Stack::new().show(ui, |ui, _| {
-            Text::new(Label::from(tl!("Use this formatting as the default for:").to_string())).show(ui);
-            RadioGroup::new(Label::from(tl!("Use this formatting as the default for:").to_string()), Bind::bound(&mut self.all)).show(ui, |ui, _| {
-                Radio::new(false).label(Label::from(tl!("This document only?").to_string())).show(ui);
-                Radio::new(true).label(Label::from(tl!("All documents based on the Normal template?").to_string())).show(ui);
+            let all = &mut self.all;
+            captioned(ui, Label::from(tl!("Use this formatting as the default for:").to_string()), |name, ui| {
+                RadioGroup::new(name, Bind::bound(&mut *all)).show(ui, |ui, _| {
+                    Radio::new(false).label(Label::from(tl!("This document only?").to_string())).show(ui);
+                    Radio::new(true).label(Label::from(tl!("All documents based on the Normal template?").to_string())).show(ui);
+                });
             });
         });
         true
