@@ -23,17 +23,19 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// destination as it was. Returns the new file's metadata as it was put in place (a rename keeps
 /// its size and modified time).
 pub(super) fn write_checked(path: &Path, bytes: &[u8], mut check: impl FnMut() -> io::Result<()>) -> io::Result<fs::Metadata> {
-    let permissions = match fs::metadata(path) {
-        Ok(meta) if meta.is_file() => Some(meta.permissions()),
+    let existing = match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Some(meta),
         Ok(_) => None,
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    let permissions = existing.as_ref().map(fs::Metadata::permissions);
     check_writable_destination(cfg!(windows), permissions.as_ref(), &mut check)?;
     // A new document gets the usual mode (0666 less the umask); a replaced one keeps its own,
     // and its temporary file stays private until that mode is applied.
     let private = permissions.is_some();
-    let written = replace_with(path, private, check, |file| {
+    let windows_attrs = kept_windows_attributes(existing.as_ref());
+    let written = replace_with_attributes(path, private, windows_attrs, check, |file| {
         file.write_all(bytes)?;
         if let Some(permissions) = permissions {
             keep_permissions(file.set_permissions(permissions))?;
@@ -43,6 +45,27 @@ pub(super) fn write_checked(path: &Path, bytes: &[u8], mut check: impl FnMut() -
         sync_file(file)
     });
     written.map_err(explain)
+}
+
+/// Mask for Windows `FILE_ATTRIBUTE_HIDDEN` (`0x2`) and `FILE_ATTRIBUTE_SYSTEM` (`0x4`), which
+/// `std::fs::Permissions` does not track and must be passed at file creation (#10034).
+#[cfg(any(windows, test))]
+fn filter_kept_windows_attributes(raw_attributes: u32) -> u32 {
+    const KEPT_ATTRIBUTES: u32 = 0x2 | 0x4;
+    raw_attributes & KEPT_ATTRIBUTES
+}
+
+fn kept_windows_attributes(meta: Option<&fs::Metadata>) -> u32 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.map_or(0, |m| filter_kept_windows_attributes(m.file_attributes()))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        0
+    }
 }
 
 /// On Windows, `Permissions` only tracks `FILE_ATTRIBUTE_READONLY`. Stop before creating a
@@ -120,13 +143,24 @@ fn not_supported(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::Unsupported || e.raw_os_error().is_some_and(|code| CODES.contains(&code))
 }
 
+#[cfg(test)]
 fn replace_with(
     path: &Path,
     private: bool,
+    check: impl FnMut() -> io::Result<()>,
+    prepare: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<fs::Metadata> {
+    replace_with_attributes(path, private, 0, check, prepare)
+}
+
+fn replace_with_attributes(
+    path: &Path,
+    private: bool,
+    windows_attrs: u32,
     mut check: impl FnMut() -> io::Result<()>,
     prepare: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<fs::Metadata> {
-    let mut temp = match Temporary::create(path, private) {
+    let mut temp = match Temporary::create_with_attributes(path, private, windows_attrs) {
         Ok(temp) => temp,
         // macOS only lets an app write the file picked in the Save panel inside a protected
         // folder (Desktop, Documents, Downloads, iCloud Drive), not a sibling temporary file
@@ -273,7 +307,12 @@ struct Temporary {
 impl Temporary {
     /// `private`: create the file readable by its owner only (0600) rather than with the default
     /// mode (0666 less the umask).
+    #[cfg(test)]
     fn create(destination: &Path, private: bool) -> io::Result<Self> {
+        Self::create_with_attributes(destination, private, 0)
+    }
+
+    fn create_with_attributes(destination: &Path, private: bool, windows_attrs: u32) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         if destination.file_name().is_none() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "save destination needs a file name"));
@@ -289,8 +328,15 @@ impl Temporary {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
+            #[cfg(windows)]
+            if windows_attrs != 0 {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.attributes(windows_attrs);
+            }
             #[cfg(not(unix))]
             let _ = private;
+            #[cfg(not(windows))]
+            let _ = windows_attrs;
             match options.open(&path) {
                 Ok(file) => return Ok(Self { path, file: Some(file), committed: false }),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -752,6 +798,7 @@ mod tests {
         assert!(keep_permissions_on(true, Err(io::Error::from(io::ErrorKind::Unsupported))).is_ok());
         assert!(keep_permissions_on(true, Err(io::Error::other("io failure"))).is_err());
         assert!(keep_permissions_on(false, Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_err());
+        assert_eq!(filter_kept_windows_attributes(0x2 | 0x4 | 0x20 | 0x1), 0x2 | 0x4);
     }
 
     #[test]
