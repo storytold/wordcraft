@@ -462,6 +462,63 @@ mod tests {
         assert_eq!(a.session.doc.media.len(), 1);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn insert_existing_picture(app: &mut WordApp) -> String {
+        let png = paste_picture::png_from_rgba(4, 4, vec![96; 4 * 4 * 4]).unwrap();
+        app.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 120.0})).unwrap();
+        app.run("picture.altText", json!({"text": "Original description"})).unwrap();
+        app.selected_picture_media().unwrap()
+    }
+
+    /// The selected object survives with its properties, and a single Undo restores the image.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn change_picture_from_clipboard_keeps_the_existing_object() {
+        use wordcraft_doc::para::InlineObject;
+        use wordcraft_engine::cmd::objects::selected;
+        let mut a = app_holding(&[rgba8(4, 8, 200)]);
+        let first = insert_existing_picture(&mut a);
+        let (first_pos, first_picture) = selected(&a.session).unwrap();
+        a.run("select.collapse", json!({"end": true})).unwrap();
+        let original = insert_existing_picture(&mut a);
+        a.run("arrange.bounds", json!({"x": 180, "y": 120})).unwrap();
+        a.run("arrange.wrap", json!({"wrap": "square"})).unwrap();
+        a.run("picture.crop", json!({"left": 0.25})).unwrap();
+        let Some((pos, InlineObject::Image { w, alt, float, crop, .. })) = selected(&a.session) else { panic!("expected a selected picture") };
+        assert_ne!(pos, first_pos);
+        assert!(crop[0] > 0.0);
+        let undo_before = a.session.undo_depth();
+        a.run("ui.changePictureFromClipboard", json!({})).unwrap();
+        let Some((after_pos, InlineObject::Image { w: after_w, h: after_h, alt: after_alt, float: after_float, crop: after_crop, .. })) =
+            selected(&a.session)
+        else {
+            panic!("expected a selected picture after replacement")
+        };
+        assert_eq!((after_pos, after_w, after_alt, after_float), (pos, w, alt, float));
+        assert_eq!(after_h, 2.0 * w, "height follows the new bitmap's aspect ratio");
+        assert_eq!(after_crop, [0.0; 4]);
+        assert_ne!(a.selected_picture_media().as_deref(), Some(original.as_str()));
+        let first_after = a.session.doc.para_at(&first_pos).and_then(|p| p.object_at(first_pos.off));
+        assert_eq!(first_after, Some(&first_picture), "the other copy is untouched");
+        assert_eq!(a.session.undo_depth(), undo_before + 1);
+        a.run("edit.undo", json!({})).unwrap();
+        assert_eq!(a.selected_picture_media().as_deref(), Some(original.as_str()));
+        assert!(a.session.doc.media.contains_key(&first));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn change_picture_from_clipboard_refuses_text_without_changing_the_document() {
+        let mut a = app_holding(&[Flavor::new(TEXT, b"not an image".to_vec())]);
+        let original = insert_existing_picture(&mut a);
+        let media_count = a.session.doc.media.len();
+        let undo_before = a.session.undo_depth();
+        assert!(a.run("ui.changePictureFromClipboard", json!({})).is_err());
+        assert_eq!(a.selected_picture_media().as_deref(), Some(original.as_str()));
+        assert_eq!(a.session.doc.media.len(), media_count);
+        assert_eq!(a.session.undo_depth(), undo_before);
+    }
+
     /// A clipboard holding nothing pasteable says what it holds; an empty one says it is empty; a
     /// long list is capped; an unreadable picture says it couldn't be read.
     #[test]
