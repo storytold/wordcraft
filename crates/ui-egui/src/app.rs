@@ -63,6 +63,7 @@ impl WordApp {
             ribbon_dropped,
             nav_search_focus,
             nav_query,
+            nav_results_gen,
             escape_free,
             status_counts,
             missing_fonts,
@@ -141,6 +142,7 @@ impl WordApp {
             autosave_choice: None,
             read_from: None,
             saves_in_flight: Vec::new(),
+            file_panel_queue: None,
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
             #[cfg(test)]
@@ -162,6 +164,7 @@ impl WordApp {
             ribbon_dropped,
             nav_search_focus,
             nav_query,
+            nav_results_gen,
             escape_free,
             status_counts,
             missing_fonts,

@@ -80,7 +80,7 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     let store = thumbs::store(&ctx);
     let region = app.session.region();
     let (wide, high) = thumbs::page_aspect(&region);
-    let source = TemplateThumbs { region };
+    let source = TemplateThumbs::of(app, &ctx);
     let (mut view, mut sort) = (RecentView::List, RecentSort::Opened);
     let out = StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &recent)
         .layout(StartLayout::Greeting)
@@ -114,7 +114,11 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
             .tooltip(tl!("Open a file with WordCraft's own browser when the system file dialog doesn't appear.").to_owned())
             .show(ui),
     ) {
-        let _ = app.run("ui.fileBrowser", json!({}));
+        let _ = app.run("ui.fileBrowser", json!({"purpose": "open"}));
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+    if app.object_pick_pending() && clicked(&Button::new(label("Continue Insert Object…")).id_salt("open-recover-object").show(ui)) {
+        let _ = app.run("ui.fileBrowser", json!({"purpose": "object"}));
     }
     if let Some(error) = app.backstage_state.open_error.clone() {
         error_line(ui, &error);
