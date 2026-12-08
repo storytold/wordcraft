@@ -48,6 +48,8 @@ fn html_base_href(html: &str) -> Option<String> {
     let mut templates = 0;
     for token in Lexer::with(html.trim_start_matches('\u{feff}'), options) {
         match token {
+            // Plaintext consumes the rest of the document, even inside a template.
+            Token::Start(tag) if tag.name == "plaintext" => break,
             Token::Start(tag) if tag.name == "template" => templates += 1,
             Token::End(name) if templates > 0 && name == "template" => templates -= 1,
             _ if templates > 0 => (),
@@ -78,27 +80,31 @@ fn html_base_location(html: &str, mime_location: &str) -> Option<(String, Option
     if href.is_empty() {
         return None;
     }
-    let parsed = match url::Url::parse(&href) {
-        Ok(absolute) => absolute,
+    let (parsed, relative) = match url::Url::parse(&href) {
+        Ok(absolute) => (absolute, false),
         Err(url::ParseError::RelativeUrlWithoutBase) => {
             // Content-Location may itself be relative or absent. Use a placeholder only for validation.
             let base = url::Url::parse(mime_location).or_else(|_| url::Url::parse("https://mhtml.invalid/")).ok()?;
-            base.join(&href).ok()?
+            (base.join(&href).ok()?, true)
         }
         Err(_) => return None,
     };
     if matches!(parsed.scheme(), "javascript" | "data") {
         return None;
     }
-    // Keep the archive's original spelling first. Try slash separators only for special schemes
-    // supplied by the archive, without serializing a canonical URL or changing query bytes.
+    // Keep an absolute archive base's original spelling first. For a relative special URL,
+    // resolve its backslash path as separators before looking up any attachment.
     let location = craft_mime::resolve_location(mime_location, &href);
     let scheme = location.split_once(':').map_or("", |(scheme, _)| scheme);
     let alternate = if ["ftp", "file", "http", "https", "ws", "wss"].iter().any(|special| scheme.eq_ignore_ascii_case(special)) {
         let mime_slashes = slash_separated_location(mime_location);
         let href_slashes = slash_separated_location(&href);
-        (mime_slashes.is_some() || href_slashes.is_some())
-            .then(|| craft_mime::resolve_location(mime_slashes.as_deref().unwrap_or(mime_location), href_slashes.as_deref().unwrap_or(&href)))
+        let normalized = (mime_slashes.is_some() || href_slashes.is_some())
+            .then(|| craft_mime::resolve_location(mime_slashes.as_deref().unwrap_or(mime_location), href_slashes.as_deref().unwrap_or(&href)));
+        if relative && href_slashes.is_some() {
+            return normalized.map(|base| (base, None));
+        }
+        normalized
     } else {
         None
     };
@@ -130,4 +136,17 @@ pub fn import_on(bytes: &[u8], page: &SectionProps) -> Result<Document, String> 
         Some(Arc::new(data.to_vec()))
     };
     crate::html::import_on(&html, &loader, page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::html_base_href;
+
+    #[test]
+    fn plaintext_in_a_template_ends_html_base_scanning() {
+        let content = r#"<template><plaintext></template><base href="wrong/"></plaintext><base href="also-wrong/">"#;
+        assert_eq!(html_base_href(content), None);
+        assert_eq!(html_base_href(&format!(r#"<base href="real/">{content}"#)).as_deref(), Some("real/"));
+        assert_eq!(html_base_href(r#"<template><textarea></template></textarea></template><base href="real/">"#).as_deref(), Some("real/"));
+    }
 }

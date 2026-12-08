@@ -16510,20 +16510,23 @@ fn mhtml_uses_the_html_base_to_select_an_embedded_picture() {
         image::ImageFormat::Png,
     )
     .unwrap();
-    let part = |folder: &str, id: &str, bytes: &[u8]| {
+    let part = |location: &str, id: &str, bytes: &[u8]| {
         let encoded = wordcraft_formats::model::base64_encode(bytes);
         format!(
-            "--B\r\nContent-Location: https://example.invalid/{folder}/bands.png\r\nContent-ID: <{id}>\r\n\
+            "--B\r\nContent-Location: https://example.invalid/{location}\r\nContent-ID: <{id}>\r\n\
              Content-Transfer-Encoding: base64\r\nContent-Type: image/png\r\n\r\n{encoded}\r\n"
         )
     };
-    let attachments = part("reports", "decoy", &decoy) + &part("assets", "asset", &asset);
+    let attachments = part("reports/bands.png", "decoy", &decoy)
+        + &part("assets/bands.png", "asset", &asset)
+        + &part("reports/reports-only.png", "reports-only", &decoy);
     let cases = [
         ("absolute base", r#"<base href="https://example.invalid/assets/">"#, "bands.png", Some(&asset)),
         ("relative base", r#"<base href="../assets/">"#, "bands.png", Some(&asset)),
         ("HTTPS base with backslashes", r#"<base href="https://example.invalid\assets\">"#, "bands.png", Some(&asset)),
         ("HTTPS base with a backslash authority delimiter", r#"<base href="https:\\example.invalid\assets\">"#, "bands.png", Some(&asset)),
-        ("HTTPS relative base keeps an existing MIME match", r#"<base href="..\assets\">"#, "bands.png", Some(&decoy)),
+        ("HTTPS relative base uses backslashes as separators", r#"<base href="..\assets\">"#, "bands.png", Some(&asset)),
+        ("HTTPS relative base misses a report-only attachment", r#"<base href="..\assets\">"#, "reports-only.png", None),
         (
             "inert and later bases",
             r#"<!-- <base href="./"> --><script>"<base href='./'>"</script><template><base href="./"></template>
