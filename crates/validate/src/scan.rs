@@ -5205,18 +5205,12 @@ fn coreprops_tag_well_formed(e: &BytesStart<'_>, res: &NamespaceResolver, namesp
 }
 
 fn check_coreprops_text(e: &quick_xml::events::BytesText<'_>, depth: usize) -> Option<()> {
-    if depth == 0 {
-        is_whitespace(e).then_some(())
-    } else {
-        (!e.as_ref().windows(3).any(|w| w == b"]]>")).then_some(())
-    }
+    if depth == 0 { is_whitespace(e).then_some(()) } else { (!e.as_ref().windows(3).any(|w| w == b"]]>")).then_some(()) }
 }
 
 fn coreprops_pi_well_formed(e: &quick_xml::events::BytesPI<'_>) -> bool {
     let target = e.target();
-    !target.eq_ignore_ascii_case(b"xml")
-        && target.iter().all(|&b| b != b':')
-        && std::str::from_utf8(target).is_ok_and(craft_xml::is_name)
+    !target.eq_ignore_ascii_case(b"xml") && target.iter().all(|&b| b != b':') && std::str::from_utf8(target).is_ok_and(craft_xml::is_name)
 }
 
 /// Extract `dcterms:created` and `dcterms:modified` elements typed `dcterms:W3CDTF` under

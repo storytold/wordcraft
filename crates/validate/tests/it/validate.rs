@@ -8198,10 +8198,7 @@ fn assert_documented_campaign_tag(label: &str) {
         .unwrap_or_else(|| panic!("missing bracketed campaign/fixture ID on {label:?}"));
     let is_numbered_g = tag.strip_prefix('G').and_then(|n| n.parse::<u16>().ok()).is_some_and(|n| (1..=89).contains(&n) && n != 19);
     let is_numbered_h = tag.strip_prefix('H').and_then(|n| n.parse::<u16>().ok()).is_some_and(|n| (1..=29).contains(&n));
-    assert!(
-        is_numbered_g || is_numbered_h || DOCUMENTED_CAMPAIGN_TAGS.contains(&tag),
-        "undocumented campaign/fixture tag [{tag}] on {label:?}"
-    );
+    assert!(is_numbered_g || is_numbered_h || DOCUMENTED_CAMPAIGN_TAGS.contains(&tag), "undocumented campaign/fixture tag [{tag}] on {label:?}");
 }
 
 fn assert_coreprop_opens(rows: &[(&str, &str)], build_xml: impl Fn(&str) -> String) {
@@ -8228,8 +8225,7 @@ fn assert_coreprop_refuses(rows: &[(&str, &str, &str)], carrier_seg: &str, build
     }
 }
 
-#[test]
-fn coreprop_timestamp_exact_measured_table_end_to_end() {
+fn assert_coreprop_measured_row_counts() {
     // Exact auditable row counts matching RESULTS.md / BRIEF.md §3 (160) + RESULTS2.md (88 G-cells + CTRL) + RESULTS3.md (29 H-cells).
     assert_eq!(COREPROP_TRIAL_OPENS.len(), 16);
     assert_eq!(COREPROP_TRIAL_REFUSES.len(), 45);
@@ -8270,30 +8266,9 @@ fn coreprop_timestamp_exact_measured_table_end_to_end() {
         + COREPROP_RESULTS3_CREATED_REFUSES.len();
     assert_eq!(round3_cells, 29);
     assert_eq!(round1_total + round2_cells + round3_cells, 277);
+}
 
-    // §3.1 + §3.2 dcterms:modified trial [T] (61 rows) and post-trial campaigns (81 rows).
-    assert_coreprop_opens(COREPROP_TRIAL_OPENS, core_xml_with_modified);
-    assert_coreprop_refuses(COREPROP_TRIAL_REFUSES, "dcterms-modified", core_xml_with_modified);
-    assert_coreprop_opens(COREPROP_POST_TRIAL_MODIFIED_OPENS, core_xml_with_modified);
-    assert_coreprop_refuses(COREPROP_POST_TRIAL_MODIFIED_REFUSES, "dcterms-modified", core_xml_with_modified);
-
-    // §3.3 dcterms:created measured rows (15 distinct rows).
-    assert_coreprop_opens(COREPROP_CREATED_OPENS, core_xml_with_created);
-    assert_coreprop_refuses(COREPROP_CREATED_REFUSES, "dcterms-created", core_xml_with_created);
-
-    // RESULTS2 control [CTRL] + all 88 G01–G89 cells (no G19 in campaign).
-    assert_coreprop_opens(&[("[CTRL] control-canon", "2026-12-02T15:04:05Z")], core_xml_with_modified);
-    assert_coreprop_opens(COREPROP_RESULTS2_MODIFIED_OPENS, core_xml_with_modified);
-    assert_coreprop_opens(COREPROP_RESULTS2_CREATED_OPENS, core_xml_with_created);
-    assert_coreprop_refuses(COREPROP_RESULTS2_MODIFIED_REFUSES, "dcterms-modified", core_xml_with_modified);
-    assert_coreprop_refuses(COREPROP_RESULTS2_CREATED_REFUSES, "dcterms-created", core_xml_with_created);
-
-    // RESULTS3 all 29 H01–H29 cells.
-    assert_coreprop_opens(COREPROP_RESULTS3_MODIFIED_OPENS, core_xml_with_modified);
-    assert_coreprop_opens(COREPROP_RESULTS3_CREATED_OPENS, core_xml_with_created);
-    assert_coreprop_refuses(COREPROP_RESULTS3_MODIFIED_REFUSES, "dcterms-modified", core_xml_with_modified);
-    assert_coreprop_refuses(COREPROP_RESULTS3_CREATED_REFUSES, "dcterms-created", core_xml_with_created);
-
+fn assert_coreprop_prec_and_package_rows() {
     // RESULTS2 PREC structural shapes [G82]–[G86] on dcterms:modified.
     let digits_300 = "1".repeat(300);
     let prec_cases: &[(&str, String, &str)] = &[
@@ -8303,8 +8278,9 @@ fn coreprop_timestamp_exact_measured_table_end_to_end() {
         ("[G85] G85-prec-child-only", "<probe:child/>".to_string(), "nested-child"),
         ("[G86] G86-prec-longtail", format!("2026-12-02T15:04:05Z{}", "1".repeat(260)), "overlong"),
     ];
-    assert_eq!(prec_cases.len(), prec_rows);
+    assert_eq!(prec_cases.len(), 5);
     for (label, inner, reason_leaf) in prec_cases {
+        assert_documented_campaign_tag(label);
         let report = validate(&doc_with_core_xml(&core_xml_with_modified_probe(inner)));
         assert_eq!(report.verdict, Verdict::Fail, "PREC {label}: {report:?}");
         let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
@@ -8344,6 +8320,36 @@ fn coreprop_timestamp_exact_measured_table_end_to_end() {
     assert_eq!(b39.verdict, Verdict::Pass, "[B39]: {b39:?}");
     assert!(b39.findings.is_empty(), "[B39]: {:?}", b39.findings);
     assert!(!b39.checks_run.contains(&"COREPROP-TIMESTAMP"), "[B39] must not claim check ran");
+}
+
+#[test]
+fn coreprop_timestamp_exact_measured_table_end_to_end() {
+    assert_coreprop_measured_row_counts();
+
+    // §3.1 + §3.2 dcterms:modified trial [T] (61 rows) and post-trial campaigns (81 rows).
+    assert_coreprop_opens(COREPROP_TRIAL_OPENS, core_xml_with_modified);
+    assert_coreprop_refuses(COREPROP_TRIAL_REFUSES, "dcterms-modified", core_xml_with_modified);
+    assert_coreprop_opens(COREPROP_POST_TRIAL_MODIFIED_OPENS, core_xml_with_modified);
+    assert_coreprop_refuses(COREPROP_POST_TRIAL_MODIFIED_REFUSES, "dcterms-modified", core_xml_with_modified);
+
+    // §3.3 dcterms:created measured rows (15 distinct rows).
+    assert_coreprop_opens(COREPROP_CREATED_OPENS, core_xml_with_created);
+    assert_coreprop_refuses(COREPROP_CREATED_REFUSES, "dcterms-created", core_xml_with_created);
+
+    // RESULTS2 control [CTRL] + all 88 G01–G89 cells (no G19 in campaign).
+    assert_coreprop_opens(&[("[CTRL] control-canon", "2026-12-02T15:04:05Z")], core_xml_with_modified);
+    assert_coreprop_opens(COREPROP_RESULTS2_MODIFIED_OPENS, core_xml_with_modified);
+    assert_coreprop_opens(COREPROP_RESULTS2_CREATED_OPENS, core_xml_with_created);
+    assert_coreprop_refuses(COREPROP_RESULTS2_MODIFIED_REFUSES, "dcterms-modified", core_xml_with_modified);
+    assert_coreprop_refuses(COREPROP_RESULTS2_CREATED_REFUSES, "dcterms-created", core_xml_with_created);
+
+    // RESULTS3 all 29 H01–H29 cells.
+    assert_coreprop_opens(COREPROP_RESULTS3_MODIFIED_OPENS, core_xml_with_modified);
+    assert_coreprop_opens(COREPROP_RESULTS3_CREATED_OPENS, core_xml_with_created);
+    assert_coreprop_refuses(COREPROP_RESULTS3_MODIFIED_REFUSES, "dcterms-modified", core_xml_with_modified);
+    assert_coreprop_refuses(COREPROP_RESULTS3_CREATED_REFUSES, "dcterms-created", core_xml_with_created);
+
+    assert_coreprop_prec_and_package_rows();
 }
 
 #[test]

@@ -352,10 +352,7 @@ fn case_colliding_core_properties_or_package_rels_selection_is_zip_order_indepen
         assert!(r.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{r:?}");
         assert!(!r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{r:?}");
         assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
-        assert!(
-            r.coverage_notes.iter().any(|n| n.contains("mixed Transitional/Strict") && n.contains("entry points")),
-            "{r:?}"
-        );
+        assert!(r.coverage_notes.iter().any(|n| n.contains("mixed Transitional/Strict") && n.contains("entry points")), "{r:?}");
     });
 }
 

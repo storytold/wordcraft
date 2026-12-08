@@ -602,7 +602,7 @@ fn match_created_canonical_datetime(raw: &str) -> Option<TimestampOutcome> {
         return None;
     }
     match frac.len() {
-        3 | 5..=8 => Some(TimestampOutcome::Open),                   // [A §6] 3-digit, [G80] 5-digit, [H27-29] 6-8 digits
+        3 | 5..=8 => Some(TimestampOutcome::Open), // [A §6] 3-digit, [G80] 5-digit, [H27-29] 6-8 digits
         9 => Some(TimestampOutcome::Refuse(RefuseReason::Fraction)), // [B36] 9-digit fraction
         _ => None,
     }
@@ -826,7 +826,10 @@ mod tests {
             assert!(classify_timestamp(CoreTimestampKind::Modified, refuse_tz) == TimestampOutcome::Refuse(RefuseReason::Timezone), "{refuse_tz}");
         }
         for time_only_comma in ["15:04:05,1Z", "15:04:05,12Z", "15:04:05,123Z", "15:04:05,123456789Z"] {
-            assert!(classify_timestamp(CoreTimestampKind::Modified, time_only_comma) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{time_only_comma}");
+            assert!(
+                classify_timestamp(CoreTimestampKind::Modified, time_only_comma) == TimestampOutcome::Refuse(RefuseReason::Fraction),
+                "{time_only_comma}"
+            );
         }
         for unprobed in ["2026-12-02T15:04:05.", "2026-12-02T15:04:05.abcZ"] {
             assert!(classify_timestamp(CoreTimestampKind::Modified, unprobed) == TimestampOutcome::Unprobed, "{unprobed}");
@@ -845,13 +848,7 @@ mod tests {
             assert!(classify_timestamp(CoreTimestampKind::Created, open) == TimestampOutcome::Open, "{open:?}");
         }
         assert!(classify_timestamp(CoreTimestampKind::Created, "2026-12-02T15:04:05.123456789Z") == TimestampOutcome::Refuse(RefuseReason::Fraction));
-        for ws in [
-            " 2026-12-02T15:04:05Z",
-            "2026-12-02T15:04:05Z ",
-            "\t2026-12-02T15:04:05Z",
-            "\n2026-12-02T15:04:05Z",
-            "2026-12-02T15:04:05Z\n",
-        ] {
+        for ws in [" 2026-12-02T15:04:05Z", "2026-12-02T15:04:05Z ", "\t2026-12-02T15:04:05Z", "\n2026-12-02T15:04:05Z", "2026-12-02T15:04:05Z\n"] {
             assert!(classify_timestamp(CoreTimestampKind::Created, ws) == TimestampOutcome::Refuse(RefuseReason::Whitespace), "{ws:?}");
         }
         for unprobed_on_created in [
