@@ -2493,4 +2493,210 @@ mod tests {
         assert_eq!(ct.of_value("word/no-override.xml"), None);
         assert_eq!(ct.of("word/no-override.xml"), None);
     }
+
+    #[test]
+    fn parse_rels_withholds_tainted_target_and_tainted_target_mode() {
+        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+
+        // Directly obscured Target is withheld and drops completeness.
+        let obscured_target = format!(r#"<Relationships xmlns="{rels_ns}"><Relationship Id="r1" Type="{rel_type}" Target="&t;"/></Relationships>"#);
+        let mut guard = ParseGuard::new(1000, 64);
+        let (rels, capped, complete, inventory_complete) = parse_rels("word", &obscured_target, &[], 100, &mut guard);
+        assert!(!capped);
+        assert!(rels.is_empty(), "entity-obscured Target must be withheld");
+        assert!(!complete);
+        assert!(!inventory_complete);
+
+        // Directly obscured TargetMode is withheld (never treated as omitted Internal).
+        let obscured_mode = format!(
+            r#"<Relationships xmlns="{rels_ns}"><Relationship Id="r1" Type="{rel_type}" Target="media/a.png" TargetMode="&mode;"/></Relationships>"#
+        );
+        let mut guard = ParseGuard::new(1000, 64);
+        let (rels, capped, complete, inventory_complete) = parse_rels("word", &obscured_mode, &[], 100, &mut guard);
+        assert!(!capped);
+        assert!(rels.is_empty(), "entity-obscured TargetMode must be withheld");
+        assert!(!complete);
+        assert!(!inventory_complete);
+
+        // Character references in Id, Target, and TargetMode remain operative.
+        let charref_rels = format!(
+            concat!(
+                r#"<Relationships xmlns="{ns}">"#,
+                r#"<Relationship Id="r&#x31;" Type="{ty}" Target="media/&#x61;.png" TargetMode="Ext&#x65;rnal"/>"#,
+                r#"<Relationship Id="r2" Type="{ty}" Target="media/&#x62;.png" TargetMode="Int&#x65;rnal"/>"#,
+                r#"</Relationships>"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+        );
+        let mut guard = ParseGuard::new(1000, 64);
+        let (rels, capped, complete, inventory_complete) = parse_rels("word", &charref_rels, &[], 100, &mut guard);
+        assert!(!capped);
+        assert!(complete);
+        assert!(inventory_complete);
+        assert_eq!(rels.len(), 2);
+
+        assert_eq!(rels[0].id_value(), &AttrValue::Escaped("r1".to_string(), RefKindMask::CHAR_REF));
+        assert_eq!(rels[0].target_value(), &AttrValue::Escaped("media/a.png".to_string(), RefKindMask::CHAR_REF));
+        assert_eq!(rels[0].target_mode(), &RelTargetMode::Explicit(AttrValue::Escaped("External".to_string(), RefKindMask::CHAR_REF)));
+        assert_eq!(rels[0].external_operative(), Some(true));
+        assert_eq!(rels[0].target_abs_operative(), None);
+
+        assert_eq!(rels[1].target_mode(), &RelTargetMode::Explicit(AttrValue::Escaped("Internal".to_string(), RefKindMask::CHAR_REF)));
+        assert_eq!(rels[1].external_operative(), Some(false));
+        assert_eq!(rels[1].target_abs_operative(), Some("word/media/b.png"));
+    }
+
+    fn parse_rels_via_loader(xml: &str) -> (Vec<Rel>, bool, bool, bool) {
+        let expanded = crate::scan::expand_content_entities(xml);
+        let (text, substituted) = match &expanded {
+            Some(exp) => (exp.text.as_str(), exp.substituted_ranges.as_slice()),
+            None => (xml, &[][..]),
+        };
+        let mut guard = ParseGuard::new(1000, 64);
+        parse_rels("word", text, substituted, 100, &mut guard)
+    }
+
+    #[test]
+    fn load_rels_preserves_entity_expansion_taint_on_substituted_elements() {
+        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+
+        // Entity-supplied Relationship (both omitted and explicit TargetMode) plus a literal
+        // Relationship in the same part: only entity-supplied ones carry GENERAL_ENTITY taint.
+        let mixed = format!(
+            concat!(
+                r#"<!DOCTYPE Relationships ["#,
+                r#"<!ENTITY ent_int '<Relationship Id="rEntInt" Type="{ty}" Target="media/drawn.png"/>'>"#,
+                r#"<!ENTITY ent_ext '<Relationship Id="rEntExt" Type="{ty}" Target="https://example.com/" TargetMode="External"/>'>"#,
+                r#"]>"#,
+                r#"<Relationships xmlns="{ns}">"#,
+                r#"<Relationship Id="rLit" Type="{ty}" Target="media/lit.png"/>"#,
+                r#"&ent_int;&ent_ext;"#,
+                r#"</Relationships>"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+        );
+        let (rels, _, _, _) = parse_rels_via_loader(&mixed);
+        assert_eq!(rels.len(), 3);
+
+        // Literal relationship stays Clean and operative.
+        assert_eq!(rels[0].id_value(), &AttrValue::Clean("rLit".to_string()));
+        assert_eq!(rels[0].target_value(), &AttrValue::Clean("media/lit.png".to_string()));
+        assert_eq!(rels[0].target_mode(), &RelTargetMode::DefaultInternal);
+        assert_eq!(rels[0].external_operative(), Some(false));
+        assert_eq!(rels[0].target_abs_operative(), Some("word/media/lit.png"));
+
+        // Entity-supplied relationship with omitted TargetMode carries GENERAL_ENTITY and withholds.
+        assert_eq!(rels[1].id_value(), &AttrValue::Escaped("rEntInt".to_string(), RefKindMask::GENERAL_ENTITY));
+        assert_eq!(rels[1].kind_value(), &AttrValue::Escaped(rel_type.to_string(), RefKindMask::GENERAL_ENTITY));
+        assert_eq!(rels[1].target_value(), &AttrValue::Escaped("media/drawn.png".to_string(), RefKindMask::GENERAL_ENTITY));
+        assert_eq!(rels[1].target_mode(), &RelTargetMode::Unknown);
+        assert_eq!(rels[1].external_operative(), None);
+        assert_eq!(rels[1].target_abs_operative(), None);
+        assert_eq!(rels[1].target_abs_legacy(), Some("word/media/drawn.png"));
+
+        // Entity-supplied relationship with explicit TargetMode also carries GENERAL_ENTITY.
+        assert_eq!(rels[2].target_mode(), &RelTargetMode::Explicit(AttrValue::Escaped("External".to_string(), RefKindMask::GENERAL_ENTITY)));
+        assert_eq!(rels[2].external_operative(), None);
+        assert_eq!(rels[2].target_abs_operative(), None);
+    }
+
+    #[test]
+    fn load_rels_marks_omitted_target_mode_unknown_under_attlist() {
+        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+
+        // Unused DOCTYPE entity leaves literal relationships Clean and operative.
+        let unused = format!(
+            r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="{rels_ns}"><Relationship Id="r1" Type="{rel_type}" Target="media/note.png"/></Relationships>"#
+        );
+        let (rels, _, complete, inventory_complete) = parse_rels_via_loader(&unused);
+        assert!(complete);
+        assert!(inventory_complete);
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].id_value(), &AttrValue::Clean("r1".to_string()));
+        assert_eq!(rels[0].target_mode(), &RelTargetMode::DefaultInternal);
+        assert_eq!(rels[0].target_abs_operative(), Some("word/media/note.png"));
+
+        // Unmodelled ATTLIST default prevents silently defaulting omitted TargetMode to Internal,
+        // while an explicit TargetMode in source bytes remains operative.
+        let attlist = format!(
+            concat!(
+                r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]>"#,
+                r#"<Relationships xmlns="{ns}">"#,
+                r#"<Relationship Id="rOmitted" Type="{ty}" Target="https://example.com/"/>"#,
+                r#"<Relationship Id="rExplicit" Type="{ty}" Target="https://example.com/" TargetMode="External"/>"#,
+                r#"</Relationships>"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+        );
+        let (rels, _, complete, inventory_complete) = parse_rels_via_loader(&attlist);
+        assert!(!complete);
+        assert!(!inventory_complete);
+        assert_eq!(rels.len(), 2);
+
+        assert_eq!(rels[0].target_mode(), &RelTargetMode::Unknown);
+        assert_eq!(rels[0].external_operative(), None);
+        assert_eq!(rels[0].target_abs_operative(), None);
+
+        assert_eq!(rels[1].target_mode(), &RelTargetMode::Explicit(AttrValue::Clean("External".to_string())));
+        assert_eq!(rels[1].external_operative(), Some(true));
+        assert_eq!(rels[1].target_abs_operative(), None);
+    }
+
+    #[test]
+    fn opc_inventory_withholds_on_obscured_attribute_and_allows_char_ref() {
+        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+
+        // General entity in an ignored extra attribute drops OPC inventory certification.
+        let obscured = format!(
+            r#"<Relationships xmlns="{rels_ns}"><Relationship Id="r1" Type="{rel_type}" Target="media/a.png" extra="&ent;"/></Relationships>"#
+        );
+        let mut guard = ParseGuard::new(1000, 64);
+        let (_, _, complete, inventory_complete) = parse_rels("word", &obscured, &[], 100, &mut guard);
+        assert!(!complete);
+        assert!(!inventory_complete);
+
+        // Character reference in the same extra attribute preserves OPC inventory certification.
+        let charref = format!(
+            r#"<Relationships xmlns="{rels_ns}"><Relationship Id="r1" Type="{rel_type}" Target="media/a.png" extra="&#x61;"/></Relationships>"#
+        );
+        let mut guard = ParseGuard::new(1000, 64);
+        let (_, _, complete, inventory_complete) = parse_rels("word", &charref, &[], 100, &mut guard);
+        assert!(complete);
+        assert!(inventory_complete);
+    }
+
+    #[test]
+    fn content_types_obscured_partname_does_not_fall_through_to_extension_and_preserves_dups() {
+        let xml = concat!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Override PartName="&p;" Extension="/word/document.xml" ContentType="application/xml"/>"#,
+            r#"<Override Extension="/word/second.xml" PartName="&p;" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/word/mixed.xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/word/mixed.xml" ContentType="&ct;"/>"#,
+            r#"</Types>"#,
+        );
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1000, 64);
+        let capped = parse_content_types(xml, &mut ct, 100, &mut guard);
+        assert!(!capped);
+        assert!(ct.incomplete);
+
+        // Obscured PartName never binds the Extension attribute's value in either lookup.
+        assert_eq!(ct.of_value("word/document.xml"), None);
+        assert_eq!(ct.of("word/document.xml"), None);
+        assert_eq!(ct.of_value("word/second.xml"), None);
+        assert_eq!(ct.of("word/second.xml"), None);
+
+        // An obscured duplicate does not overwrite an operative Override or add a duplicate error.
+        assert_eq!(ct.of_value("word/mixed.xml"), Some(&AttrValue::Clean("application/xml".to_string())));
+        assert_eq!(ct.of("word/mixed.xml"), Some("application/xml"));
+        assert!(ct.dup_overrides.is_empty());
+    }
 }

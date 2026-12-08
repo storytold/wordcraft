@@ -518,4 +518,59 @@ mod tests {
             assert_eq!(attr_value_legacy(&attr), pre_change_normalized(&attr), "raw={raw:?}");
         }
     }
+
+    #[test]
+    fn xml_reader_tainted_namespace_uris_fail_closed_and_char_refs_bind() {
+        let resolve_inner = |xml: &str| -> Vec<(String, Option<String>, bool)> {
+            let mut reader = XmlReader::new(xml);
+            let mut buf = Vec::new();
+            let mut out = Vec::new();
+            loop {
+                match reader.read_resolved_event_into(&mut buf) {
+                    Ok((ns, Event::Start(e) | Event::Empty(e))) => {
+                        let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                        let (bound, unknown) = match ns {
+                            ResolveResult::Bound(uri) => (Some(String::from_utf8_lossy(uri.as_ref()).into_owned()), false),
+                            ResolveResult::Unknown(_) => (None, true),
+                            ResolveResult::Unbound => (None, false),
+                        };
+                        out.push((local, bound, unknown));
+                    }
+                    Ok((_, Event::Eof)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                buf.clear();
+            }
+            out
+        };
+
+        // General-entity default namespace becomes Unknown (never Unbound or outer URI);
+        // character-reference default namespace binds to the decoded URI.
+        let default_xml = concat!(r#"<root xmlns="urn:outer">"#, r#"<obscured xmlns="&ns;"/>"#, r#"<charref xmlns="urn:&#x6f;k"/>"#, r#"</root>"#,);
+        assert_eq!(
+            resolve_inner(default_xml),
+            vec![
+                ("root".to_string(), Some("urn:outer".to_string()), false),
+                ("obscured".to_string(), None, true),
+                ("charref".to_string(), Some("urn:ok".to_string()), false),
+            ]
+        );
+
+        // General-entity named namespace shadows an outer binding as Unknown;
+        // predefined + character-reference named namespace binds cleanly.
+        let named_xml = concat!(
+            r#"<p:root xmlns:p="urn:outer">"#,
+            r#"<p:obscured xmlns:p="&ns;"/>"#,
+            r#"<p:charref xmlns:p="urn:a&amp;&#x62;"/>"#,
+            r#"</p:root>"#,
+        );
+        assert_eq!(
+            resolve_inner(named_xml),
+            vec![
+                ("root".to_string(), Some("urn:outer".to_string()), false),
+                ("obscured".to_string(), None, true),
+                ("charref".to_string(), Some("urn:a&b".to_string()), false),
+            ]
+        );
+    }
 }
