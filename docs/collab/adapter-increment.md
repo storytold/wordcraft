@@ -228,11 +228,43 @@ cleared and re-set) and 15 conformance (three new: a comment crosses the relay, 
 by the other peer and it is removed leaving no marker; a footnote story is typed into from both
 sides; a tracked insertion and deletion converge with their revisions).
 
+## The sixth increment: accept/reject and comment threads (2026-12-08)
+
+**Resolving a revision is an operation.** `Edit::ResolveRevision { block, revision, accept }` reads
+the paragraph's run ranges where `ins` or `del` is `Some(revision)`: accept drops the text a
+deletion marked and clears an insertion's mark; reject drops the text an insertion marked and keeps
+a deletion. Before anything changes it captures the dropped spans as `TextFragment`s and the markers
+it clears, and returns `Edit::RestoreRevision`, whose own inverse resolves the same revision again —
+so undo and redo are exact and a replay mints no id. A formatting-only revision is refused
+`Unsupported` (tracked formatting is not carried yet), and a revision with no mark in the block is
+`Stale`. The edit is scoped to the paragraph, so the relay orders it against typing.
+`DocSession::resolve_revision` is the app-side call; the revision index is the position in
+`Document::revisions`, the append order every replica shares.
+
+**Replies and threads are operations.** `Edit::InsertReply` adds a comment entry with a `parent`
+and its own text story but no markers (a reply shares the root's anchor); its inverse is
+`Edit::RemoveComment` with empty anchors. `Edit::RemoveCommentThread` removes the root, every
+descendant and the root's markers; its inverse `Edit::InsertCommentThread` restores every entry and
+the markers. A single `RemoveComment` on a root with replies is still refused, so the wrong half of
+a thread cannot be left behind. `DocSession::add_reply`, `remove_comment` (now reply-aware) and
+`remove_comment_thread` are the session-level calls.
+
+Tests: **50 unit** (four new: accept and reject an insertion and a deletion with undo/redo, a stale
+revision, a reply and its thread removed and restored) and **17 conformance** (two new: accept/reject
+of a tracked insertion and deletion across the relay; a reply and a thread removal converging).
+
+### The shared contract is still absent (measured 2026-12-08)
+
+The §2 half is done; §1 is not, and the reason is measured rather than chosen. `storytold/craft-libs`
+`main` at `44c99a2f` has no live-session crate and no `trait Session`: `crates/collab` exists only in
+PR #3897, and that crate is the wire contract (base64, crypto, awareness), not the session trait. The
+tracking issue is #3235, still open. `seam::Session` therefore stays as it is; when the trait lands it
+supersedes the seam, a thin `impl` delegates to the backend, and the document half does not change.
+
 ## What the next increment owes
 
-1. The shared contract supersedes `seam::Session`; the adapter delegates instead of declaring.
-2. Accept and reject of a revision as an operation (the app's review commands today), and comment
-   replies/thread removal.
-3. The `crdt.*` passthrough for text once `Texts` exists.
-4. The cabinet commit surface (`commit` → `committed {version, etag}`, a stale etag refused, a
+1. The shared contract supersedes `seam::Session` once craft-libs #3235 lands (measured above); the
+   adapter delegates instead of declaring.
+2. The `crdt.*` passthrough for text once `Texts` exists.
+3. The cabinet commit surface (`commit` → `committed {version, etag}`, a stale etag refused, a
    `409` offering the room's bytes as a copy) and the lease, in the web/desktop wiring.

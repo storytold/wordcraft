@@ -290,18 +290,56 @@ impl DocSession {
         self.ids.id_for_story(StoryRef::Part(part), &[0])
     }
 
-    /// Remove comment `id`, with its anchors and its text story. A comment with replies is refused
-    /// until thread removal is modelled: deleting a parent would leave a reply whose parent id is
-    /// gone.
+    /// Reply to comment `root`: a comment entry under it with its own text story and no markers
+    /// (a reply shares the root's anchor). Returns the reply's id.
+    pub fn add_reply(&mut self, root: u32, text: &str, who: CommentDraft<'_>) -> Result<u32, Refusal> {
+        if !self.doc.comments.contains_key(&root) {
+            return Err(Refusal::new(RefusalCode::Gone, "the comment being replied to is gone"));
+        }
+        let part = free_id(self.doc.parts.keys().next_back().copied(), self.doc.parts.keys().copied(), 1)
+            .ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "no free part id"))?;
+        let id = free_id(self.doc.comments.keys().next_back().copied(), self.doc.comments.keys().copied(), 0)
+            .ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "no free comment id"))?;
+        let ids = self.ids.allocate_many(1)?;
+        let comment = Comment {
+            author: who.author.to_owned(),
+            initials: who.initials.to_owned(),
+            date: who.date.to_owned(),
+            date_utc: Some(who.date.to_owned()),
+            parent: Some(root),
+            resolved: false,
+            part,
+            ..Comment::default()
+        };
+        let blocks = vec![para_block(Paragraph::with_text(text, Default::default()))];
+        self.submit(Edit::InsertReply { id, comment: Box::new(comment), blocks: Box::new(blocks), ids })?;
+        Ok(id)
+    }
+
+    /// Remove comment `id`, with its anchors and its text story. A reply (a comment with a parent)
+    /// has no markers of its own and is removed by itself. A root with replies is removed with
+    /// [`DocSession::remove_comment_thread`].
     pub fn remove_comment(&mut self, id: u32) -> Result<u64, Refusal> {
-        if !self.doc.comments.contains_key(&id) {
-            return Err(Refusal::new(RefusalCode::Gone, "the comment is gone"));
+        let comment = self.doc.comments.get(&id).ok_or_else(|| Refusal::new(RefusalCode::Gone, "the comment is gone"))?;
+        if comment.parent.is_some() {
+            return self.submit(Edit::RemoveComment { id, anchors: Vec::new() });
         }
         if self.doc.comments.values().any(|comment| comment.parent == Some(id)) {
-            return Err(Refusal::new(RefusalCode::Unsupported, "the comment has replies; remove them first"));
+            return Err(Refusal::new(RefusalCode::Unsupported, "the comment has replies; use remove_comment_thread"));
         }
         let anchors = self.comment_anchors(id)?;
         self.submit(Edit::RemoveComment { id, anchors })
+    }
+
+    /// Remove comment `id` and every reply below it, with the root's markers and every text story.
+    /// The inverse restores the whole thread, markers included.
+    pub fn remove_comment_thread(&mut self, id: u32) -> Result<u64, Refusal> {
+        let comment = self.doc.comments.get(&id).ok_or_else(|| Refusal::new(RefusalCode::Gone, "the comment is gone"))?;
+        if comment.parent.is_some() {
+            return self.remove_comment(id);
+        }
+        let anchors = self.comment_anchors(id)?;
+        self.submit(Edit::RemoveCommentThread { id, anchors })
     }
 
     /// Mark comment `id` resolved or unresolved.
@@ -359,6 +397,17 @@ impl DocSession {
     pub fn track_delete(&mut self, block: BlockId, from: usize, to: usize, author: &str, date: &str) -> Result<u64, Refusal> {
         let revision = Revision::new(RevisionKind::Delete, author, date);
         self.submit(Edit::TrackDelete { block, from, to, revision: Box::new(revision) })
+    }
+
+    /// Accept or reject the tracked text of revision `revision` in `block`.
+    ///
+    /// `revision` is the entry's position in [`DocSession::doc`]'s `revisions` — the append order
+    /// every replica shares — which the author reads before it submits a [`Edit::TrackInsert`] or
+    /// [`Edit::TrackDelete`]. Accepting a deletion drops the marked text; rejecting an insertion
+    /// does too. The other half keeps the text and clears its mark. The inverse restores both the
+    /// text and the marks, so the caller's per-user undo can submit it back.
+    pub fn resolve_revision(&mut self, block: BlockId, revision: u32, accept: bool) -> Result<u64, Refusal> {
+        self.submit(Edit::ResolveRevision { block, revision, accept })
     }
 
     /// Apply every operation the relay sequenced after this replica's version.

@@ -11,7 +11,7 @@ use wordcraft_collab_adapter::edit::{Edit, EditError, FormatPatch};
 use wordcraft_collab_adapter::ids::{BlockId, IdMap, block_node_paths};
 use wordcraft_collab_adapter::relay::MockRelay;
 use wordcraft_collab_adapter::seam::{RefusalCode, Role, Session};
-use wordcraft_collab_adapter::session::DocSession;
+use wordcraft_collab_adapter::session::{CommentDraft, DocSession};
 use wordcraft_doc::props::CharProps;
 use wordcraft_doc::{Block, Cell, Document, ListKind, Paragraph, Path, Run, StoryRef, Table};
 
@@ -611,4 +611,57 @@ fn tracked_changes_cross_the_relay_with_their_revisions() {
     let para = bob.doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
     assert_eq!(para.deleted_ranges(), vec![2..5], "the deleted span is marked, not removed");
     assert_eq!(Paragraph::plain_text(para), "> hello", "the stored text keeps the deletion for review");
+}
+
+#[test]
+fn accept_and_reject_of_a_revision_cross_the_relay_with_their_inverse() {
+    let base = document(&["abcdef"]);
+    let ids = IdMap::bind(&base, 0);
+    let block = ids.id_at(0).expect("the paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    // Accepting a tracked insertion: the text stays, the mark goes, both replicas agree, and the
+    // inverse (submitted as a new operation) brings the mark back.
+    let revision = alice.doc.revisions.len() as u32;
+    alice.track_insert(block, 2, "XY", "alice", "2026-12-08T00:00:00Z").expect("alice types a tracked insertion");
+    alice.resolve_revision(block, revision, true).expect("alice accepts the insertion");
+    bob.sync().expect("bob syncs");
+    assert_eq!(bob.text(), "abXYcdef");
+    assert_eq!(bob.doc.revisions, alice.doc.revisions, "the revision entry converges");
+    assert!(!bob.doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph").run_ranges().any(|(_, p)| p.ins == Some(revision)));
+
+    let restart = alice.doc.revisions.len() as u32;
+    alice.track_delete(block, 0, 2, "alice", "2026-12-08T00:01:00Z").expect("alice marks a deletion");
+    alice.resolve_revision(block, restart, true).expect("alice accepts the deletion");
+    bob.sync().expect("bob syncs");
+    assert_eq!(bob.text(), "XYcdef", "the accepted deletion dropped the text on both");
+    assert_eq!(alice.text(), "XYcdef");
+}
+
+#[test]
+fn a_comment_reply_and_thread_removal_cross_the_relay() {
+    let base = document(&["hello world"]);
+    let ids = IdMap::bind(&base, 0);
+    let block = ids.id_at(0).expect("the paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+    let who = CommentDraft { author: "alice", initials: "A", date: "2026-12-08T00:00:00Z" };
+
+    let root = alice.add_comment(block, 0, 5, "why?", who).expect("alice comments");
+    bob.sync().expect("bob syncs");
+    let reply = alice.add_reply(root, "because", who).expect("alice replies");
+    bob.sync().expect("bob syncs");
+    assert_eq!(bob.doc.comments.len(), 2, "the reply converges");
+    assert_eq!(bob.doc.comments.get(&reply).and_then(|comment| comment.parent), Some(root));
+    assert_eq!(alice.doc.comments, bob.doc.comments);
+    assert_eq!(bob.doc.para(StoryRef::Body, &Path::top(0)).expect("the body").objects.len(), 2, "the reply adds no markers");
+
+    alice.remove_comment_thread(root).expect("alice removes the thread");
+    bob.sync().expect("bob syncs");
+    assert!(bob.doc.comments.is_empty(), "the root and the reply are gone");
+    assert!(alice.doc.comments.is_empty());
+    assert!(bob.doc.para(StoryRef::Body, &Path::top(0)).expect("the body").objects.is_empty(), "the root's markers are gone");
 }

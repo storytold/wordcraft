@@ -19,7 +19,10 @@
 //! properties; [`Edit::DeleteRange`] carries the removed span as a [`TextFragment`] (its text,
 //! runs and inline objects, so formatting and a picture, field or note reference come back with
 //! it); [`Edit::RemoveBlock`] hands the removed block back whole, with the ids its nodes already
-//! had; [`Edit::RemoveRow`] and the column pair do the same for table geometry. Nothing in an
+//! had; [`Edit::RemoveRow`] and the column pair do the same for table geometry. The tracked-change
+//! pair [`Edit::TrackInsert`]/[`Edit::TrackDelete`] records a revision, and [`Edit::ResolveRevision`]
+//! accepts or rejects it: the text it drops and the marks it clears are restored by
+//! [`Edit::RestoreRevision`], whose own inverse resolves the same revision again. Nothing in an
 //! inverse mints an id, so replaying one spends nothing from the replica's slice. Lists are
 //! document-level definitions, so [`Edit::ApplyList`] carries the id of the list it attaches to
 //! and creates that definition when it is absent; a peer that took the same id for another kind
@@ -79,6 +82,16 @@ pub struct CommentAnchor {
     pub at: usize,
     /// `true` for the end of the range, `false` for its start.
     pub end: bool,
+}
+
+/// One comment in a thread being restored by [`Edit::InsertCommentThread`]: its id, its entry,
+/// its text story and the ids its nodes had when the thread was removed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommentEntry {
+    pub id: u32,
+    pub comment: Comment,
+    pub blocks: Blocks,
+    pub ids: Vec<BlockId>,
 }
 
 /// A part of the document that two commands may not share: the edits that name the same scope do
@@ -156,8 +169,22 @@ pub enum Edit {
     /// Remove a comment: the `CommentStart`/`CommentEnd` markers at `anchors`, its entry and its
     /// text story. The anchors travel with the edit (the author read them from its document), so
     /// the relay orders the removal against text edits of the same paragraph and the inverse can
-    /// put every marker back exactly.
+    /// put every marker back exactly. A reply (a comment whose `parent` names another) carries no
+    /// markers: its removal is the same edit with `anchors` empty, and the inverse is
+    /// [`Edit::InsertReply`].
     RemoveComment { id: u32, anchors: Vec<CommentAnchor> },
+    /// Insert a reply: a comment entry whose `parent` names the root, with its text story and the
+    /// ids its nodes get, but no `CommentStart`/`CommentEnd` markers — a reply shares the root's
+    /// anchor. The inverse is [`Edit::RemoveComment`] with empty anchors.
+    InsertReply { id: u32, comment: Box<Comment>, blocks: Box<Blocks>, ids: Vec<BlockId> },
+    /// Remove a comment thread: the root `id`, every reply below it and the root's markers at
+    /// `anchors`. The inverse is [`Edit::InsertCommentThread`], which restores every entry and the
+    /// markers.
+    RemoveCommentThread { id: u32, anchors: Vec<CommentAnchor> },
+    /// Restore a removed thread: every comment entry with its text story and the ids its nodes had,
+    /// root first, and the root's markers at `anchors`. Its own inverse is
+    /// [`Edit::RemoveCommentThread`] for the same root.
+    InsertCommentThread { root: u32, entries: Vec<CommentEntry>, anchors: Vec<CommentAnchor> },
     /// Set a comment's resolved flag. The inverse is the same edit with the previous value.
     SetCommentResolved { id: u32, resolved: bool },
     /// Insert `text` at `at` as a tracked insertion: the new run carries the revision `revision`
@@ -172,6 +199,25 @@ pub enum Edit {
     /// This is the inverse mechanism of the tracked-change edits, the way [`Edit::InsertFragment`]
     /// is the inverse of a deletion. The edit's own inverse carries the previous markers.
     SetRevisionMarks { block: BlockId, marks: Vec<(usize, usize, Option<u32>, Option<u32>)> },
+    /// Accept or reject the tracked text of revision `revision` in one paragraph: accept drops the
+    /// text a deletion marked and keeps an insertion (clearing its mark), reject drops the text an
+    /// insertion marked and keeps a deletion (clearing its mark). [`Edit::TrackInsert`] and
+    /// [`Edit::TrackDelete`] are the operations that record a revision; the index is the entry's
+    /// position in `Document::revisions` on every replica. A formatting-only revision is refused
+    /// [`EditError::Unsupported`] (this increment resolves tracked text, not tracked formatting); a
+    /// revision with no mark here is refused [`EditError::Stale`]. The inverse is
+    /// [`Edit::RestoreRevision`], which puts the marks and the dropped text back exactly.
+    ResolveRevision { block: BlockId, revision: u32, accept: bool },
+    /// Undo or redo [`Edit::ResolveRevision`]: put back the text it dropped (`fragments`, at their
+    /// stored offsets, ascending) and the `ins`/`del` markers it cleared (`marks`). Its own inverse
+    /// is the [`Edit::ResolveRevision`] that produced it, so redo resolves the same revision again.
+    RestoreRevision {
+        block: BlockId,
+        revision: u32,
+        accept: bool,
+        marks: Vec<(usize, usize, Option<u32>, Option<u32>)>,
+        fragments: Vec<(usize, TextFragment)>,
+    },
 }
 
 impl Edit {
@@ -185,7 +231,10 @@ impl Edit {
             | Edit::TrackInsert { block, .. }
             | Edit::TrackDelete { block, .. }
             | Edit::SetRevisionMarks { block, .. } => Some(*block),
+            Edit::ResolveRevision { block, .. } | Edit::RestoreRevision { block, .. } => Some(*block),
             Edit::InsertComment { anchors, .. } | Edit::RemoveComment { anchors, .. } => anchors.first().map(|anchor| anchor.block),
+            Edit::RemoveCommentThread { anchors, .. } | Edit::InsertCommentThread { anchors, .. } => anchors.first().map(|anchor| anchor.block),
+            Edit::InsertReply { .. } => None,
             _ => None,
         }
     }
@@ -204,12 +253,20 @@ impl Edit {
             | Edit::TrackInsert { block, .. }
             | Edit::TrackDelete { block, .. }
             | Edit::SetRevisionMarks { block, .. } => vec![Scope::Paragraph(*block)],
+            Edit::ResolveRevision { block, .. } | Edit::RestoreRevision { block, .. } => vec![Scope::Paragraph(*block)],
             Edit::InsertComment { anchors, .. } | Edit::RemoveComment { anchors, .. } => {
                 let mut scopes: Vec<Scope> = anchors.iter().map(|anchor| Scope::Paragraph(anchor.block)).collect();
                 scopes.sort_unstable();
                 scopes.dedup();
                 scopes
             }
+            Edit::RemoveCommentThread { anchors, .. } | Edit::InsertCommentThread { anchors, .. } => {
+                let mut scopes: Vec<Scope> = anchors.iter().map(|anchor| Scope::Paragraph(anchor.block)).collect();
+                scopes.sort_unstable();
+                scopes.dedup();
+                scopes
+            }
+            Edit::InsertReply { .. } => Vec::new(),
             Edit::SetCommentResolved { .. } => Vec::new(),
             Edit::ApplyList { blocks, .. } => blocks.iter().map(|block| Scope::Paragraph(*block)).collect(),
             Edit::RestoreList { refs, .. } => refs.iter().map(|(block, _)| Scope::Paragraph(*block)).collect(),
@@ -240,6 +297,9 @@ impl Edit {
                 | Edit::ReplaceTable { .. }
                 | Edit::InsertComment { .. }
                 | Edit::RemoveComment { .. }
+                | Edit::InsertReply { .. }
+                | Edit::RemoveCommentThread { .. }
+                | Edit::InsertCommentThread { .. }
         )
     }
 
@@ -342,10 +402,17 @@ pub fn apply(doc: &mut Document, ids: &mut IdMap, edit: &Edit) -> Result<Effect,
         Edit::ReplaceTable { table, content, ids: minted } => replace_table(doc, ids, *table, content.as_ref(), minted),
         Edit::InsertComment { id, comment, blocks, ids: minted, anchors } => insert_comment(doc, ids, *id, comment, blocks, minted, anchors),
         Edit::RemoveComment { id, anchors } => remove_comment(doc, ids, *id, anchors),
+        Edit::InsertReply { id, comment, blocks, ids: minted } => insert_reply(doc, ids, *id, comment, blocks, minted),
+        Edit::RemoveCommentThread { id, anchors } => remove_comment_thread(doc, ids, *id, anchors),
+        Edit::InsertCommentThread { root, entries, anchors } => insert_comment_thread(doc, ids, *root, entries, anchors),
         Edit::SetCommentResolved { id, resolved } => set_comment_resolved(doc, *id, *resolved),
         Edit::TrackInsert { block, at, text, revision } => track_insert(doc, ids, *block, *at, text, revision),
         Edit::TrackDelete { block, from, to, revision } => track_delete(doc, ids, *block, *from, *to, revision),
         Edit::SetRevisionMarks { block, marks } => set_revision_marks(doc, ids, *block, marks),
+        Edit::ResolveRevision { block, revision, accept } => resolve_revision(doc, ids, *block, *revision, *accept),
+        Edit::RestoreRevision { block, revision, accept, marks, fragments } => {
+            restore_revision(doc, ids, *block, *revision, *accept, marks, fragments)
+        }
     }
 }
 
@@ -1265,18 +1332,112 @@ fn marks_in(para: &Paragraph, from: usize, to: usize) -> Vec<(usize, usize, Opti
     out
 }
 
-fn insert_comment(
+/// Accept or reject the tracked text of `revision` in one paragraph (see
+/// [`Edit::ResolveRevision`]).
+///
+/// A revision this adapter recorded marks either one insertion or one deletion, so the ranges it
+/// touches are read from the paragraph's runs. Accept removes the text a deletion marked and
+/// clears an insertion's mark; reject removes the text an insertion marked and clears a deletion's
+/// mark. The text is captured as fragments and the previous markers as `marks` before anything
+/// changes, so the inverse restores both exactly.
+fn resolve_revision(doc: &mut Document, ids: &mut IdMap, block: BlockId, revision: u32, accept: bool) -> Result<Effect, EditError> {
+    let (story, path) = resolve(ids, block)?;
+    let para = paragraph(doc, story, &path)?;
+    let mut affected = Vec::new();
+    for (range, props) in para.run_ranges() {
+        if props.fmt_change.as_ref().is_some_and(|change| change.rev == revision) {
+            // A tracked formatting change is not text; resolving it needs the properties it set,
+            // which this increment does not carry. Refuse rather than half-resolve it.
+            return Err(EditError::Unsupported);
+        }
+        if props.ins == Some(revision) || props.del == Some(revision) {
+            affected.push((range.start, range.end, props.ins, props.del));
+        }
+    }
+    if affected.is_empty() {
+        return Err(EditError::Stale);
+    }
+    // The text an accepted deletion or a rejected insertion drops, and the markers to put back.
+    let mut fragments = Vec::new();
+    let mut marks = Vec::new();
+    let mut removed = Vec::new();
+    for (from, to, ins, del) in &affected {
+        let removes_text = if accept { *del == Some(revision) } else { *ins == Some(revision) };
+        if removes_text {
+            fragments.push((*from, text_fragment(para, *from, *to)?));
+            removed.push((*from, *to));
+        }
+        marks.extend(marks_in(para, *from, *to));
+    }
+    marks.sort_by_key(|(from, _, _, _)| *from);
+    let para = doc.para_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
+    // Clear the marker on every span that stays, before deleting: formatting keeps the text's
+    // offsets, so the spans still name what they named when `affected` was read.
+    for (from, to, ins, del) in &affected {
+        let removes_text = if accept { *del == Some(revision) } else { *ins == Some(revision) };
+        if removes_text {
+            continue;
+        }
+        para.format(*from, *to, &|props| {
+            if accept {
+                props.ins = None;
+            } else {
+                props.del = None;
+            }
+        })
+        .map_err(|_| EditError::BadOffset)?;
+    }
+    // Delete from the highest offset down, so the lower spans keep their offsets.
+    for (from, to) in removed.iter().rev() {
+        para.delete(*from, *to).map_err(|_| EditError::BadOffset)?;
+    }
+    para.touch();
+    Ok(Effect { inverse: Edit::RestoreRevision { block, revision, accept, marks, fragments }, touched: vec![block] })
+}
+
+/// Undo or redo [`Edit::ResolveRevision`]: splice the dropped fragments back at their stored
+/// offsets and set the cleared markers again (see [`Edit::RestoreRevision`]).
+fn restore_revision(
     doc: &mut Document,
     ids: &mut IdMap,
-    id: u32,
-    comment: &Comment,
-    blocks: &Blocks,
-    minted: &[BlockId],
-    anchors: &[CommentAnchor],
+    block: BlockId,
+    revision: u32,
+    accept: bool,
+    marks: &[(usize, usize, Option<u32>, Option<u32>)],
+    fragments: &[(usize, TextFragment)],
 ) -> Result<Effect, EditError> {
-    if comment.part == 0 || doc.comments.contains_key(&id) || doc.parts.contains_key(&comment.part) || blocks.is_empty() {
-        return Err(EditError::Unsupported);
+    // Fragments are stored ascending by their original offset. Inserting them in that order is
+    // what makes the stored offsets valid: every fragment before one puts its own span back, so
+    // the prefix is already the original text when the next offset is used.
+    let mut end = 0usize;
+    for (at, fragment) in fragments {
+        if *at < end {
+            return Err(EditError::Mismatch);
+        }
+        check_fragment(fragment)?;
+        end = at.checked_add(fragment.text.len()).ok_or(EditError::Mismatch)?;
     }
+    for (at, fragment) in fragments {
+        insert_fragment(doc, ids, block, *at, fragment)?;
+    }
+    // The markers were captured in the paragraph's pre-resolution coordinates; the fragments just
+    // restored that text, so the same offsets are valid again.
+    set_revision_marks(doc, ids, block, marks)?;
+    Ok(Effect { inverse: Edit::ResolveRevision { block, revision, accept }, touched: vec![block] })
+}
+
+/// The paths of a comment story's blocks and the ids they must receive agree, and none of the ids
+/// is in use.
+fn validate_comment_story(ids: &IdMap, blocks: &Blocks, minted: &[BlockId]) -> Result<(), EditError> {
+    if story_node_paths(blocks).len() != minted.len() {
+        return Err(EditError::Mismatch);
+    }
+    check_minted(ids, minted)
+}
+
+/// The two markers of a comment: exactly one start and one end, each at a paragraph offset, the
+/// start not after the end.
+fn validate_markers(doc: &Document, ids: &IdMap, anchors: &[CommentAnchor]) -> Result<(), EditError> {
     let mut starts = 0usize;
     let mut ends = 0usize;
     for anchor in anchors {
@@ -1293,16 +1454,21 @@ fn insert_comment(
     if start.at > end.at {
         return Err(EditError::BadOffset);
     }
-    let paths = story_node_paths(blocks);
-    if paths.len() != minted.len() {
-        return Err(EditError::Mismatch);
-    }
-    check_minted(ids, minted)?;
+    Ok(())
+}
+
+/// Insert a comment's entry and text story with the ids its nodes were given. The entry and part
+/// are assumed free; the paths and ids were validated first.
+fn insert_comment_story(doc: &mut Document, ids: &mut IdMap, id: u32, comment: &Comment, blocks: &Blocks, minted: &[BlockId]) {
     doc.parts.insert(comment.part, Part { kind: PartKind::Comment, blocks: blocks.clone(), body: Default::default() });
     doc.comments.insert(id, comment.clone());
-    for (path, node) in paths.into_iter().zip(minted) {
+    for (path, node) in story_node_paths(blocks).into_iter().zip(minted) {
         ids.put_in(StoryRef::Part(comment.part), path, *node);
     }
+}
+
+/// Insert a comment's two markers. The anchors were validated first.
+fn insert_markers(doc: &mut Document, ids: &IdMap, id: u32, anchors: &[CommentAnchor]) -> Result<(), EditError> {
     // The end goes in first, then the start: inserting the start at or before it moves the end's
     // stored offset by one placeholder, which is exactly the frame the anchors are read in. Two
     // markers at one offset leave the start first in object order (the order a comment is read in).
@@ -1311,10 +1477,142 @@ fn insert_comment(
         let object = if anchor.end { InlineObject::CommentEnd { id } } else { InlineObject::CommentStart { id } };
         doc.insert_object(&Pos::new(story, Path(path), anchor.at), object, &CharProps::default()).map_err(|_| EditError::BadOffset)?;
     }
+    Ok(())
+}
+
+fn insert_comment(
+    doc: &mut Document,
+    ids: &mut IdMap,
+    id: u32,
+    comment: &Comment,
+    blocks: &Blocks,
+    minted: &[BlockId],
+    anchors: &[CommentAnchor],
+) -> Result<Effect, EditError> {
+    if comment.part == 0 || doc.comments.contains_key(&id) || doc.parts.contains_key(&comment.part) || blocks.is_empty() {
+        return Err(EditError::Unsupported);
+    }
+    validate_comment_story(ids, blocks, minted)?;
+    validate_markers(doc, ids, anchors)?;
+    insert_comment_story(doc, ids, id, comment, blocks, minted);
+    insert_markers(doc, ids, id, anchors)?;
     // The inverse reads the markers as they now sit and converts them back to the stable frame, so
     // a removal after other edits still names the right offsets.
     let inverse_anchors = text_anchors(doc, ids, id)?;
     Ok(Effect { inverse: Edit::RemoveComment { id, anchors: inverse_anchors }, touched: Vec::new() })
+}
+
+/// Insert a reply: a comment entry under `comment.parent` with its text story, but no markers (a
+/// reply shares the root's anchor). See [`Edit::InsertReply`].
+fn insert_reply(doc: &mut Document, ids: &mut IdMap, id: u32, comment: &Comment, blocks: &Blocks, minted: &[BlockId]) -> Result<Effect, EditError> {
+    let parent = comment.parent.ok_or(EditError::Unsupported)?;
+    if parent == id
+        || !doc.comments.contains_key(&parent)
+        || comment.part == 0
+        || doc.comments.contains_key(&id)
+        || doc.parts.contains_key(&comment.part)
+        || blocks.is_empty()
+    {
+        return Err(EditError::Unsupported);
+    }
+    validate_comment_story(ids, blocks, minted)?;
+    insert_comment_story(doc, ids, id, comment, blocks, minted);
+    Ok(Effect { inverse: Edit::RemoveComment { id, anchors: Vec::new() }, touched: Vec::new() })
+}
+
+/// Remove a comment thread: the root `id`, every reply below it, and the root's markers. See
+/// [`Edit::RemoveCommentThread`].
+fn remove_comment_thread(doc: &mut Document, ids: &mut IdMap, id: u32, anchors: &[CommentAnchor]) -> Result<Effect, EditError> {
+    if !doc.comments.contains_key(&id) {
+        return Err(EditError::Gone);
+    }
+    // The thread is the root and every comment whose parent chain reaches it, root first.
+    let mut order = vec![id];
+    let mut index = 0usize;
+    while index < order.len() {
+        let parent = order[index];
+        for (other, comment) in &doc.comments {
+            if comment.parent == Some(parent) && !order.contains(other) {
+                order.push(*other);
+            }
+        }
+        index += 1;
+    }
+    // The markers must still be where the anchors say; the root is the only thread member with
+    // them. Validate before anything changes.
+    validate_markers(doc, ids, anchors)?;
+    let mut entries = Vec::with_capacity(order.len());
+    for comment_id in order.iter().rev() {
+        // Replies go first, the root last, so removing a parent never leaves an orphan behind.
+        let comment = doc.comments.get(comment_id).cloned().ok_or(EditError::Gone)?;
+        let blocks = doc.parts.get(&comment.part).map(|part| part.blocks.clone()).ok_or(EditError::Unsupported)?;
+        let part_ids = story_ids(ids, StoryRef::Part(comment.part), &blocks)?;
+        doc.parts.remove(&comment.part);
+        doc.comments.remove(comment_id);
+        ids.forget_subtree_in(StoryRef::Part(comment.part), &[]);
+        entries.push(CommentEntry { id: *comment_id, comment, blocks, ids: part_ids });
+    }
+    // The root's markers come out the same way a single comment's do.
+    remove_markers(doc, ids, id, anchors)?;
+    entries.reverse();
+    Ok(Effect { inverse: Edit::InsertCommentThread { root: id, entries, anchors: anchors.to_vec() }, touched: Vec::new() })
+}
+
+/// Restore a comment thread removed by [`Edit::RemoveCommentThread`]: every entry with its text
+/// story, root first, then the root's markers.
+fn insert_comment_thread(
+    doc: &mut Document,
+    ids: &mut IdMap,
+    root: u32,
+    entries: &[CommentEntry],
+    anchors: &[CommentAnchor],
+) -> Result<Effect, EditError> {
+    if entries.is_empty() || entries[0].id != root || entries[0].comment.parent.is_some() {
+        return Err(EditError::Mismatch);
+    }
+    // Validate every entry before the first one lands, so a bad thread changes nothing.
+    for entry in entries {
+        if entry.comment.part == 0 || doc.comments.contains_key(&entry.id) || doc.parts.contains_key(&entry.comment.part) || entry.blocks.is_empty() {
+            return Err(EditError::Unsupported);
+        }
+        validate_comment_story(ids, &entry.blocks, &entry.ids)?;
+    }
+    validate_markers(doc, ids, anchors)?;
+    for entry in entries {
+        insert_comment_story(doc, ids, entry.id, &entry.comment, &entry.blocks, &entry.ids);
+    }
+    insert_markers(doc, ids, root, anchors)?;
+    Ok(Effect { inverse: Edit::RemoveCommentThread { id: root, anchors: anchors.to_vec() }, touched: Vec::new() })
+}
+
+/// Remove the two markers of comment `id` after checking they are at the anchors. The root of a
+/// thread uses this; a single comment uses it through [`remove_comment`].
+fn remove_markers(doc: &mut Document, ids: &IdMap, id: u32, anchors: &[CommentAnchor]) -> Result<(), EditError> {
+    let start = anchors.iter().find(|anchor| !anchor.end).ok_or(EditError::Mismatch)?;
+    let end = anchors.iter().find(|anchor| anchor.end).ok_or(EditError::Mismatch)?;
+    // The markers must still be where the anchors say: a marker another edit moved or a deletion
+    // took is stale, never removed at an offset that now holds a different object. The end's
+    // stored offset is one placeholder past its anchor when the start precedes it in that
+    // paragraph.
+    let mut resolved = Vec::with_capacity(2);
+    for (anchor, extra) in [(start, 0usize), (end, usize::from(start.block == end.block && start.at <= end.at) * OBJ.len_utf8())] {
+        let (story, path) = resolve(ids, anchor.block)?;
+        let para = paragraph(doc, story, &path)?;
+        let stored = anchor.at.checked_add(extra).ok_or(EditError::BadOffset)?;
+        check_offset(para, stored)?;
+        let want = if anchor.end { InlineObject::CommentEnd { id } } else { InlineObject::CommentStart { id } };
+        if para.object_at(stored) != Some(&want) {
+            return Err(EditError::Stale);
+        }
+        resolved.push((story, path, stored));
+    }
+    // Remove from the highest offset down, so an earlier offset in the same paragraph is valid.
+    resolved.sort_by_key(|(_, _, at)| std::cmp::Reverse(*at));
+    for (story, path, at) in resolved {
+        let para = doc.para_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
+        para.delete(at, at.saturating_add(OBJ.len_utf8())).map_err(|_| EditError::BadOffset)?;
+    }
+    Ok(())
 }
 
 /// The stored markers of comment `id`, converted to [`CommentAnchor`]'s frame (the paragraph text
@@ -1348,36 +1646,28 @@ fn text_anchors(doc: &Document, ids: &IdMap, id: u32) -> Result<Vec<CommentAncho
 
 fn remove_comment(doc: &mut Document, ids: &mut IdMap, id: u32, anchors: &[CommentAnchor]) -> Result<Effect, EditError> {
     let comment = doc.comments.get(&id).cloned().ok_or(EditError::Gone)?;
-    // A reply whose parent is gone would be unaddressable; a thread is removed bottom-up.
+    let blocks = doc.parts.get(&comment.part).map(|part| part.blocks.clone()).ok_or(EditError::Unsupported)?;
+    let part_ids = story_ids(ids, StoryRef::Part(comment.part), &blocks)?;
+    if anchors.is_empty() {
+        // A reply has no markers of its own; removing it is its entry and text story alone.
+        if comment.parent.is_none() {
+            return Err(EditError::Unsupported);
+        }
+        doc.parts.remove(&comment.part);
+        doc.comments.remove(&id);
+        ids.forget_subtree_in(StoryRef::Part(comment.part), &[]);
+        return Ok(Effect {
+            inverse: Edit::InsertReply { id, comment: Box::new(comment), blocks: Box::new(blocks), ids: part_ids },
+            touched: Vec::new(),
+        });
+    }
+    // A reply whose parent is gone would be unaddressable; a thread is removed with
+    // [`Edit::RemoveCommentThread`], never through this single-comment path.
     if doc.comments.values().any(|other| other.parent == Some(id)) {
         return Err(EditError::Unsupported);
     }
-    let blocks = doc.parts.get(&comment.part).map(|part| part.blocks.clone()).ok_or(EditError::Unsupported)?;
-    let part_ids = story_ids(ids, StoryRef::Part(comment.part), &blocks)?;
-    let start = anchors.iter().find(|anchor| !anchor.end).ok_or(EditError::Mismatch)?;
-    let end = anchors.iter().find(|anchor| anchor.end).ok_or(EditError::Mismatch)?;
-    // The markers must still be where the anchors say: a marker another edit moved or a deletion
-    // took is stale, never removed at an offset that now holds a different object. The end's
-    // stored offset is one placeholder past its anchor when the start precedes it in that
-    // paragraph.
-    let mut resolved = Vec::with_capacity(2);
-    for (anchor, extra) in [(start, 0usize), (end, usize::from(start.block == end.block && start.at <= end.at) * OBJ.len_utf8())] {
-        let (story, path) = resolve(ids, anchor.block)?;
-        let para = paragraph(doc, story, &path)?;
-        let stored = anchor.at.checked_add(extra).ok_or(EditError::BadOffset)?;
-        check_offset(para, stored)?;
-        let want = if anchor.end { InlineObject::CommentEnd { id } } else { InlineObject::CommentStart { id } };
-        if para.object_at(stored) != Some(&want) {
-            return Err(EditError::Stale);
-        }
-        resolved.push((story, path, stored));
-    }
-    // Remove from the highest offset down, so an earlier offset in the same paragraph is valid.
-    resolved.sort_by_key(|(_, _, at)| std::cmp::Reverse(*at));
-    for (story, path, at) in resolved {
-        let para = doc.para_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
-        para.delete(at, at.saturating_add(OBJ.len_utf8())).map_err(|_| EditError::BadOffset)?;
-    }
+    validate_markers(doc, ids, anchors)?;
+    remove_markers(doc, ids, id, anchors)?;
     doc.parts.remove(&comment.part);
     doc.comments.remove(&id);
     // The comment story's nodes are gone with it; a restoration registers the same ids again.
@@ -2019,6 +2309,51 @@ mod increment5_tests {
     }
 
     #[test]
+    fn a_comment_reply_and_its_thread_are_removed_and_restored_exactly() {
+        let mut doc = document(&["hello world"]);
+        let mut ids = IdMap::bind(&doc, 1);
+        let block = ids.id_at(0).expect("the paragraph");
+        let root_part = wordcraft_doc::free_id(doc.parts.keys().next_back().copied(), doc.parts.keys().copied(), 1).expect("a free root part id");
+        let root = Comment { author: "alice".into(), date: "2026-12-08T00:00:00Z".into(), part: root_part, ..Comment::default() };
+        let root_blocks = vec![Arc::new(Block::Para(Paragraph::with_text("why?", CharProps::default())))];
+        let root_ids = ids.allocate_many(1).expect("room for the root paragraph");
+        let anchors = vec![CommentAnchor { block, at: 0, end: false }, CommentAnchor { block, at: 5, end: true }];
+        apply(
+            &mut doc,
+            &mut ids,
+            &Edit::InsertComment { id: 9, comment: Box::new(root), blocks: Box::new(root_blocks), ids: root_ids, anchors: anchors.clone() },
+        )
+        .expect("the root lands");
+        let reply_part = wordcraft_doc::free_id(doc.parts.keys().next_back().copied(), doc.parts.keys().copied(), 1).expect("a free reply part id");
+        let reply = Comment { author: "bob".into(), date: "2026-12-08T00:01:00Z".into(), parent: Some(9), part: reply_part, ..Comment::default() };
+        let reply_blocks = vec![Arc::new(Block::Para(Paragraph::with_text("because", CharProps::default())))];
+        let reply_ids = ids.allocate_many(1).expect("room for the reply paragraph");
+        let added =
+            apply(&mut doc, &mut ids, &Edit::InsertReply { id: 10, comment: Box::new(reply), blocks: Box::new(reply_blocks), ids: reply_ids })
+                .expect("the reply lands");
+        assert_eq!(doc.comments.get(&10).and_then(|comment| comment.parent), Some(9));
+        assert_eq!(doc.para(StoryRef::Body, &Path::top(0)).expect("the body").objects.len(), 2, "a reply adds no markers");
+
+        // A reply is removed by itself, and its inverse puts it back.
+        let removed_reply = apply(&mut doc, &mut ids, &added.inverse).expect("the reply is removed");
+        assert!(!doc.comments.contains_key(&10));
+        apply(&mut doc, &mut ids, &removed_reply.inverse).expect("the reply comes back");
+        assert!(doc.comments.contains_key(&10));
+
+        // The thread takes the root and its reply, markers included, and the inverse restores both.
+        let removed_thread =
+            apply(&mut doc, &mut ids, &Edit::RemoveCommentThread { id: 9, anchors: anchors.clone() }).expect("the thread is removed");
+        assert!(!doc.comments.contains_key(&9) && !doc.comments.contains_key(&10));
+        assert!(doc.para(StoryRef::Body, &Path::top(0)).expect("the body").objects.is_empty(), "both markers are gone");
+        let restored = apply(&mut doc, &mut ids, &removed_thread.inverse).expect("the thread comes back");
+        assert!(doc.comments.contains_key(&9) && doc.comments.contains_key(&10));
+        let body = doc.para(StoryRef::Body, &Path::top(0)).expect("the body");
+        assert!(matches!(body.object_at(0), Some(InlineObject::CommentStart { id: 9 })), "the root's markers are back");
+        apply(&mut doc, &mut ids, &restored.inverse).expect("redo removes the thread");
+        assert!(!doc.comments.contains_key(&9) && !doc.comments.contains_key(&10));
+    }
+
+    #[test]
     fn tracked_changes_mark_and_clear_through_their_inverses() {
         let mut doc = document(&["abcdef"]);
         let mut ids = IdMap::bind(&doc, 1);
@@ -2045,5 +2380,78 @@ mod increment5_tests {
         apply(&mut doc, &mut ids, &undone.inverse).expect("the redo restores the tracked run");
         let para = doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
         assert!(para.run_ranges().any(|(range, props)| range.end == 9 && props.ins.is_some()));
+    }
+
+    #[test]
+    fn accept_and_reject_an_insertion_keep_or_drop_its_text_exactly() {
+        let insertion = Revision::new(RevisionKind::Insert, "alice", "2026-12-08T00:00:00Z");
+        for accept in [true, false] {
+            let mut doc = document(&["abcdef"]);
+            let mut ids = IdMap::bind(&doc, 1);
+            let block = ids.id_at(0).expect("the paragraph");
+            apply(&mut doc, &mut ids, &Edit::TrackInsert { block, at: 2, text: "XY".into(), revision: Box::new(insertion.clone()) })
+                .expect("the insertion is marked");
+            let revision = doc.revisions.len() as u32 - 1;
+
+            let resolved = apply(&mut doc, &mut ids, &Edit::ResolveRevision { block, revision, accept }).expect("the revision resolves");
+            let para = doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+            let text = Paragraph::plain_text(para);
+            if accept {
+                assert_eq!(text, "abXYcdef", "accepting an insertion keeps its text");
+            } else {
+                assert_eq!(text, "abcdef", "rejecting an insertion drops its text");
+            }
+            assert!(!para.run_ranges().any(|(_, props)| props.ins == Some(revision)), "the mark is gone");
+
+            let restored = apply(&mut doc, &mut ids, &resolved.inverse).expect("the inverse restores the tracked text");
+            let para = doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+            assert_eq!(Paragraph::plain_text(para), "abXYcdef", "the inserted text is back");
+            assert!(para.run_ranges().any(|(_, props)| props.ins == Some(revision)), "the insertion mark is back");
+
+            apply(&mut doc, &mut ids, &restored.inverse).expect("redo resolves the same revision");
+            let para = doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+            assert_eq!(Paragraph::plain_text(para), if accept { "abXYcdef" } else { "abcdef" }, "redo matches the first resolution");
+            assert!(!para.run_ranges().any(|(_, props)| props.ins == Some(revision)));
+        }
+    }
+
+    #[test]
+    fn accept_and_reject_a_deletion_keep_or_drop_its_text_exactly() {
+        let deletion = Revision::new(RevisionKind::Delete, "alice", "2026-12-08T00:00:00Z");
+        for accept in [true, false] {
+            let mut doc = document(&["abcdef"]);
+            let mut ids = IdMap::bind(&doc, 1);
+            let block = ids.id_at(0).expect("the paragraph");
+            apply(&mut doc, &mut ids, &Edit::TrackDelete { block, from: 1, to: 4, revision: Box::new(deletion.clone()) })
+                .expect("the deletion is marked");
+            let revision = doc.revisions.len() as u32 - 1;
+
+            let resolved = apply(&mut doc, &mut ids, &Edit::ResolveRevision { block, revision, accept }).expect("the revision resolves");
+            let para = doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+            if accept {
+                assert_eq!(Paragraph::plain_text(para), "aef", "accepting a deletion drops the deleted text");
+            } else {
+                assert_eq!(Paragraph::plain_text(para), "abcdef", "rejecting a deletion keeps the text");
+            }
+            assert!(para.deleted_ranges().is_empty(), "the mark is gone");
+
+            let restored = apply(&mut doc, &mut ids, &resolved.inverse).expect("the inverse restores the deleted text");
+            let para = doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+            assert_eq!(Paragraph::plain_text(para), "abcdef", "the deleted text is back");
+            assert_eq!(para.deleted_ranges(), vec![1..4], "the deletion mark is back");
+
+            apply(&mut doc, &mut ids, &restored.inverse).expect("redo resolves the same revision");
+            let para = doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+            assert_eq!(Paragraph::plain_text(para), if accept { "aef" } else { "abcdef" }, "redo matches the first resolution");
+            assert!(para.deleted_ranges().is_empty());
+        }
+    }
+
+    #[test]
+    fn resolving_a_revision_with_no_mark_here_is_stale() {
+        let mut doc = document(&["abcdef"]);
+        let mut ids = IdMap::bind(&doc, 1);
+        let block = ids.id_at(0).expect("the paragraph");
+        assert_eq!(apply(&mut doc, &mut ids, &Edit::ResolveRevision { block, revision: 0, accept: true }), Err(EditError::Stale));
     }
 }
