@@ -157,7 +157,7 @@ impl PartGraph {
                             break 'owners;
                         };
                         remaining = next;
-                        if let Some(target) = &rel.target_abs
+                        if let Some(target) = rel.target_abs_legacy()
                             && let Some(&name) = names.get(&PartId::new(target))
                         {
                             queue.push(name);

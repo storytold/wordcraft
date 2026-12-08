@@ -4200,15 +4200,23 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
     (declared, decl_texts)
 }
 
+/// Result of expanding plain internal general entities in element content, preserving the byte
+/// ranges in [`text`](Self::text) that were produced by entity substitution so downstream parsers
+/// can taint attributes on entity-supplied elements instead of treating them as literal source.
+pub(crate) struct ExpandedContent {
+    pub(crate) text: String,
+    pub(crate) substituted_ranges: Vec<(usize, usize)>,
+}
+
 /// Expand the internal general entities a part references in element CONTENT, so a part whose declarations are
 /// spelled through an entity (`<!ENTITY item '<Relationship .../>'>` ... `&item;`) is read as expat delivers it.
 /// `None` (the part is left as it is) when anything lies outside what this models: an external or parameter
 /// entity, a declaration other than `<!ENTITY>`, a reference inside a tag, an undeclared entity, a replacement
 /// text with a character reference, recursion, or an expansion past the bound.
-pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
+pub(crate) fn expand_content_entities(text: &str) -> Option<ExpandedContent> {
     observation_contract! {
         rules: "-";
-        collections: "access.is_complete*1,parser.parse_doctype_entities*1,type.Vec*1";
+        collections: "access.is_complete*1,parser.parse_doctype_entities*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -4233,17 +4241,19 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
         buf.clear();
     };
     let mut out = String::from(text.get(..start)?);
+    let mut substituted_ranges = Vec::new();
     // Work bound: total bytes walked including intermediates, not just output size.
     let work_limit = text.len().saturating_mul(2).saturating_add(8192);
     let mut work_done = out.len();
-    expand_into(text.get(end..)?, &entities, 0, work_limit, &mut work_done, &mut out)?;
-    Some(out)
+    expand_into(text.get(end..)?, &entities, 0, work_limit, &mut work_done, &mut out, &mut substituted_ranges)?;
+    Some(ExpandedContent { text: out, substituted_ranges })
 }
 
 /// Append `src` with its entity references in content replaced by their replacement text (see
 /// [`expand_content_entities`]); `None` when it cannot be done within the bounds.
 /// `work_done` is incremented by the total bytes walked (source + intermediate expansions),
-/// and must not exceed `work_limit`.
+/// and must not exceed `work_limit`. Top-level substituted output spans are recorded in
+/// `substituted_ranges`.
 fn expand_into(
     src: &str,
     entities: &BTreeMap<String, String>,
@@ -4251,10 +4261,11 @@ fn expand_into(
     work_limit: usize,
     work_done: &mut usize,
     out: &mut String,
+    substituted_ranges: &mut Vec<(usize, usize)>,
 ) -> Option<()> {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,type.BTreeMap*1";
+        collections: "field.bytes*1,type.BTreeMap*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -4309,7 +4320,11 @@ fn expand_into(
                 if *work_done > work_limit {
                     return None;
                 }
-                expand_into(value, entities, depth + 1, work_limit, work_done, out)?;
+                let range_start = out.len();
+                expand_into(value, entities, depth + 1, work_limit, work_done, out, substituted_ranges)?;
+                if depth == 0 {
+                    substituted_ranges.push((range_start, out.len()));
+                }
                 at += semi + 1;
                 continue;
             }

@@ -106,6 +106,19 @@ impl AttrValue {
         }
     }
 
+    /// Return this attribute value with `extra` reference kinds merged into its taint mask (for
+    /// example, [`RefKindMask::GENERAL_ENTITY`] when the enclosing markup came from content entity
+    /// substitution).
+    pub(crate) fn with_kind(self, extra: RefKindMask) -> Self {
+        if extra.is_empty() {
+            return self;
+        }
+        match self {
+            Self::Clean(s) => Self::Escaped(s, extra),
+            Self::Escaped(s, kinds) => Self::Escaped(s, kinds | extra),
+        }
+    }
+
     /// Whether the attribute value is obscured by at least one general entity reference (`&name;`).
     pub(crate) fn is_obscured(&self) -> bool {
         self.kinds().has_general_entity()
@@ -273,6 +286,11 @@ impl<'a> XmlReader<'a> {
 
     pub(crate) fn resolver(&self) -> &NamespaceResolver {
         &self.resolver
+    }
+
+    /// Current byte offset in the underlying XML input buffer.
+    pub(crate) fn buffer_position(&self) -> usize {
+        usize::try_from(self.reader.buffer_position()).unwrap_or(usize::MAX)
     }
 
     pub(crate) fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> quick_xml::Result<Event<'b>> {

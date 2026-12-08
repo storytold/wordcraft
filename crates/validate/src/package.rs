@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Cursor, Read};
 
-use crate::xml::{AttrValue, XmlReader};
+use crate::xml::{AttrValue, RefKindMask, XmlReader};
 use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, PrefixDeclaration, ResolveResult};
 
@@ -157,14 +157,103 @@ impl RelationKind {
     }
 }
 
+/// Mode of a `<Relationship>` declaration, preserving parse-level taint and DTD uncertainty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RelTargetMode {
+    /// No `TargetMode` attribute was present and no unmodelled DOCTYPE/ATTLIST could supply a
+    /// default; OPC Part 2 §9.3 defaults this to Internal.
+    DefaultInternal,
+    /// Explicit `TargetMode` attribute with parse-level reference taint.
+    Explicit(AttrValue),
+    /// No `TargetMode` attribute was present in literal source bytes, and either content entity
+    /// substitution or an unmodelled DOCTYPE (`ATTLIST`, external subset, etc.) prevented
+    /// certifying the literal Internal default.
+    Unknown,
+}
+
+impl RelTargetMode {
+    /// Whether this target mode is operatively `External` (`Some(true)`), operatively internal
+    /// (`Some(false)`), or unknown/obscured (`None`) because of a general entity reference,
+    /// entity-expanded element, or unmodelled DOCTYPE/ATTLIST default.
+    pub(crate) fn operative_is_external(&self) -> Option<bool> {
+        match self {
+            Self::DefaultInternal => Some(false),
+            Self::Explicit(val) => val.operative().map(|m| m.eq_ignore_ascii_case("External")),
+            Self::Unknown => None,
+        }
+    }
+}
+
 /// One relationship.
 pub(crate) struct Rel {
     pub id: crate::scan::RelId,
     pub kind: String,
     pub role: RelationKind,
-    /// Resolved package path for internal targets; `None` for external ones.
-    pub target_abs: Option<String>,
-    pub external: bool,
+    /// Resolved package path for internal targets (legacy view); `None` for external ones.
+    target_abs: Option<String>,
+    external: bool,
+    /// Parse-level taint-carrying attribute values (carrying `GENERAL_ENTITY` when the element
+    /// came from content entity substitution in `load_rels`).
+    id_value: AttrValue,
+    kind_value: AttrValue,
+    target_value: AttrValue,
+    target_mode: RelTargetMode,
+}
+
+impl Rel {
+    /// The `Id` attribute value with parse-level taint (including entity-expansion provenance).
+    pub(crate) fn id_value(&self) -> &AttrValue {
+        &self.id_value
+    }
+
+    /// The `Type` attribute value with parse-level taint (including entity-expansion provenance).
+    pub(crate) fn kind_value(&self) -> &AttrValue {
+        &self.kind_value
+    }
+
+    /// The `Target` attribute value with parse-level taint (including entity-expansion provenance).
+    pub(crate) fn target_value(&self) -> &AttrValue {
+        &self.target_value
+    }
+
+    /// The `TargetMode` state with parse-level taint and DTD/ATTLIST uncertainty.
+    pub(crate) fn target_mode(&self) -> &RelTargetMode {
+        &self.target_mode
+    }
+
+    /// Whether this relationship is operatively external (`Some(true)`), operatively internal
+    /// (`Some(false)`), or unknown/obscured (`None`) when any relationship attribute came from
+    /// entity substitution or `TargetMode` was omitted under an unmodelled DOCTYPE/ATTLIST.
+    pub(crate) fn external_operative(&self) -> Option<bool> {
+        if self.id_value().is_obscured() || self.kind_value().is_obscured() || self.target_value().is_obscured() {
+            return None;
+        }
+        self.target_mode().operative_is_external()
+    }
+
+    /// Legacy external flag for unmigrated consumers. Preserves pre-PR-3 behaviour on
+    /// entity-expanded relationships and omitted `TargetMode` under an unmodelled DOCTYPE
+    /// (follow-up measurement owed). New checks must use [`external_operative`](Self::external_operative).
+    pub(crate) fn external_legacy(&self) -> bool {
+        self.external_operative().unwrap_or(self.external)
+    }
+
+    /// Resolved internal target path when all relationship attributes and `TargetMode` are
+    /// operative (not entity-obscured, not from content entity substitution, and not omitted
+    /// under an unmodelled DOCTYPE/ATTLIST). New checks must use this accessor.
+    pub(crate) fn target_abs_operative(&self) -> Option<&str> {
+        match self.external_operative() {
+            Some(false) => self.target_abs.as_deref(),
+            Some(true) | None => None,
+        }
+    }
+
+    /// Legacy resolved internal target path for unmigrated consumers. Preserves pre-PR-3 behaviour
+    /// on entity-expanded relationships and omitted `TargetMode` under an unmodelled DOCTYPE
+    /// (follow-up measurement owed). New checks must use [`target_abs_operative`](Self::target_abs_operative).
+    pub(crate) fn target_abs_legacy(&self) -> Option<&str> {
+        self.target_abs_operative().or(self.target_abs.as_deref())
+    }
 }
 
 /// Bind lexical relationship IDs consistently: the first declaration in XML order wins.
@@ -456,8 +545,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let main = package_rels
-        .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
-        .and_then(|r| r.target_abs.as_deref())
+        .and_then(|rp| rp.rels.iter().find(|r| !r.external_legacy() && is_office_document_relationship(&r.kind)))
+        .and_then(Rel::target_abs_legacy)
         .and_then(|t| canonical(&entries, t));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
     let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
@@ -533,10 +622,10 @@ fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> b
     let Some(rp) = rp else { return false };
     let mut target: Option<&str> = None;
     for r in &rp.rels {
-        if r.external || !matches(&r.kind) {
+        if r.external_legacy() || !matches(&r.kind) {
             continue;
         }
-        if let Some(t) = r.target_abs.as_deref() {
+        if let Some(t) = r.target_abs_legacy() {
             if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
                 return true;
             }
@@ -568,8 +657,8 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
             return Resolution::Unknown("glossaryDocument relationships were not fully examined");
         }
         if let Some(rp) = rp
-            && let Some(r) = rp.rels.iter().find(|r| !r.external && r.role.kind() == Some("glossaryDocument"))
-            && let Some(t) = &r.target_abs
+            && let Some(r) = rp.rels.iter().find(|r| !r.external_legacy() && r.role.kind() == Some("glossaryDocument"))
+            && let Some(t) = r.target_abs_legacy()
             && let Some(name) = canonical(entries, t)
         {
             return Resolution::One(name);
@@ -700,7 +789,7 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
     for rp in rels {
         for r in &rp.rels {
             if is_xml_relationship_kind(&r.kind)
-                && let Some(t) = &r.target_abs
+                && let Some(t) = r.target_abs_legacy()
             {
                 role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
@@ -748,9 +837,9 @@ fn no_main_message(package_rels: Option<&RelsPart>) -> String {
     let Some(rp) = package_rels else {
         return "the package has no _rels/.rels part, so it has no main document part".to_string();
     };
-    match rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)) {
+    match rp.rels.iter().find(|r| !r.external_legacy() && is_office_document_relationship(&r.kind)) {
         None => "the package's _rels/.rels has no officeDocument relationship".to_string(),
-        Some(r) => format!("the officeDocument relationship targets {}, which is not in the package", r.target_abs.as_deref().unwrap_or("")),
+        Some(r) => format!("the officeDocument relationship targets {}, which is not in the package", r.target_abs_legacy().unwrap_or("")),
     }
 }
 
@@ -1466,7 +1555,7 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
 fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1,parser.parse_rels*1,type.Vec*3";
+        collections: "field.entries*1,field.substituted_ranges*1,parser.parse_rels*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1489,11 +1578,16 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
             continue;
         };
         let mut guard = ParseGuard::new(limits.events, limits.depth);
-        // A relationships part is read as expat delivers it: an internal entity whose replacement text is a
-        // declaration is that declaration. The expansion is a read-only view for this walk; the part's decoded
-        // source (what the XML diagnostics and the duplicate-DOCTYPE check read) stays the original.
+        // A relationships part is read as expat delivers it for legacy consumers, while retaining
+        // the byte ranges produced by entity substitution so `parse_rel` marks entity-supplied
+        // relationship facts as `GENERAL_ENTITY`-tainted rather than `Clean`. The part's decoded
+        // source (what XML diagnostics and the duplicate-DOCTYPE check read) stays the original.
         let expanded = crate::scan::expand_content_entities(text);
-        let (parsed, c, complete, inventory_complete) = parse_rels(&dir, expanded.as_deref().unwrap_or(text), cap, &mut guard);
+        let (parse_text, substituted) = match &expanded {
+            Some(exp) => (exp.text.as_str(), exp.substituted_ranges.as_slice()),
+            None => (text.as_str(), &[][..]),
+        };
+        let (parsed, c, complete, inventory_complete) = parse_rels(&dir, parse_text, substituted, cap, &mut guard);
         if c {
             acc.note(format!("{} declares more than {cap} relationships; later ones were not recorded", e.name));
             acc.set_incomplete();
@@ -1625,9 +1719,9 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
     let mut visited: HashSet<String> = HashSet::new();
     for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
         for r in &rp.rels {
-            if let Some(t) = &r.target_abs {
+            if let Some(t) = r.target_abs_legacy() {
                 seen.insert(t.to_ascii_lowercase());
-                queue.push(t.clone());
+                queue.push(t.to_string());
             }
         }
     }
@@ -1640,9 +1734,9 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
         }
         if let Some(i) = by_name.get(&rels_part_name(&part).to_ascii_lowercase()) {
             for r in &rels[*i].rels {
-                if let Some(t) = &r.target_abs {
+                if let Some(t) = r.target_abs_legacy() {
                     seen.insert(t.to_ascii_lowercase());
-                    queue.push(t.clone());
+                    queue.push(t.to_string());
                 }
             }
         }
@@ -1800,7 +1894,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
     };
     let mut transitional = false;
     let mut strict = false;
-    for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
+    for r in rp.rels.iter().filter(|r| !r.external_legacy() && is_office_document_relationship(&r.kind)) {
         if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
             strict = true;
         } else {
@@ -1828,7 +1922,7 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
 
     let mut count = 0usize;
     let mut capped = false;
-    let (complete, _) = parse_opc_children(text, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e| {
+    let (complete, _) = parse_opc_children(text, &[], b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e, _| {
         if !matches!(e.local_name().as_ref(), b"Default" | b"Override") {
             return true;
         }
@@ -1844,16 +1938,31 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
     capped
 }
 
+/// Provenance carried from the OPC container walk to each visited child declaration.
+#[derive(Clone, Copy)]
+struct OpcElemProvenance {
+    /// The element's start-tag bytes overlapped a span produced by content entity substitution.
+    from_entity_expansion: bool,
+    /// The part contained an unmodelled DOCTYPE (such as `ATTLIST`, parameter entity, or external
+    /// subset) that may supply attribute defaults absent from the source bytes.
+    doctype_unmodelled: bool,
+}
+
+fn overlaps_ranges(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    ranges.iter().any(|&(s, e)| start < e && s < end)
+}
+
 /// Visit only namespace-qualified direct children of the expected OPC root container.
 /// All XML events still consume the guard, including ignored foreign or nested elements.
 /// Returns traversal completeness and whether the traversal can certify an OPC inventory.
 /// Other checks can still diagnose the declarations obtained from a source with inventory loss.
 fn parse_opc_children(
     text: &str,
+    substituted_ranges: &[(usize, usize)],
     container: &[u8],
     namespace: &[u8],
     guard: &mut ParseGuard,
-    mut visit: impl FnMut(&BytesStart) -> bool,
+    mut visit: impl FnMut(&BytesStart, OpcElemProvenance) -> bool,
 ) -> (bool, bool) {
     observation_contract! {
         rules: "-";
@@ -1878,6 +1987,7 @@ fn parse_opc_children(
     // this walk does not expand, and an attribute value that uses one. Nothing absent from an unexamined part
     // is established.
     let mut unknown_namespace = false;
+    let mut doctype_unmodelled = false;
     // Hashing expanded attribute names can rescan an inherited URI. Bound that work
     // separately from reading namespace declarations, which are expanded once.
     let mut namespace_work = text.len().saturating_mul(16);
@@ -1885,7 +1995,9 @@ fn parse_opc_children(
         if !guard.tick() {
             return (false, false);
         }
+        let event_start = reader.buffer_position();
         let Ok(event) = reader.read_event_into(&mut buf) else { return (false, false) };
+        let event_end = reader.buffer_position();
         let opens = matches!(event, Event::Start(_));
         match event {
             Event::Start(e) | Event::Empty(e) => {
@@ -1911,7 +2023,11 @@ fn parse_opc_children(
                     valid_root = recognized && local.as_ref() == container;
                 } else if valid_root && recognized {
                     if depth == 1 {
-                        inventory_complete &= visit(&e);
+                        let prov = OpcElemProvenance {
+                            from_entity_expansion: overlaps_ranges(substituted_ranges, event_start, event_end),
+                            doctype_unmodelled,
+                        };
+                        inventory_complete &= visit(&e, prov);
                     } else if container == b"Relationships" && local.as_ref() == b"Relationship" {
                         // A known declaration in the wrong location was discarded.
                         inventory_complete = false;
@@ -1944,7 +2060,9 @@ fn parse_opc_children(
             // that this walk does not traverse.
             Event::DocType(e) => {
                 inventory_complete = false;
-                unknown_namespace |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
+                let unmodelled = !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
+                unknown_namespace |= unmodelled;
+                doctype_unmodelled |= unmodelled;
             }
             Event::Eof => return (depth == 0 && !unknown_namespace, depth == 0 && roots == 1 && valid_root && inventory_complete),
         }
@@ -2122,7 +2240,7 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
 /// stopped further relationships from being recorded. The depth bound is tracked like every other
 /// parser (J1), so a deeply nested relationships part stops before a later (possibly dangling)
 /// relationship is read.
-fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec<Rel>, bool, bool, bool) {
+fn parse_rels(dir: &str, text: &str, substituted_ranges: &[(usize, usize)], cap: usize, guard: &mut ParseGuard) -> (Vec<Rel>, bool, bool, bool) {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_opc_children*1,parser.parse_rels*1,type.Vec*2";
@@ -2134,15 +2252,19 @@ fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec
 
     let mut rels = Vec::new();
     let mut capped = false;
-    let (complete, inventory_complete) =
-        parse_opc_children(text, b"Relationships", b"http://schemas.openxmlformats.org/package/2006/relationships", guard, |e| {
-            push_rel(dir, e, &mut rels, cap, &mut capped)
-        });
+    let (complete, inventory_complete) = parse_opc_children(
+        text,
+        substituted_ranges,
+        b"Relationships",
+        b"http://schemas.openxmlformats.org/package/2006/relationships",
+        guard,
+        |e, prov| push_rel(dir, e, prov, &mut rels, cap, &mut capped),
+    );
     (rels, capped, complete && !capped, inventory_complete)
 }
 
 /// Record one `<Relationship>` element, returning false when a declaration is lost or partial.
-fn push_rel(dir: &str, e: &BytesStart, rels: &mut Vec<Rel>, cap: usize, capped: &mut bool) -> bool {
+fn push_rel(dir: &str, e: &BytesStart, prov: OpcElemProvenance, rels: &mut Vec<Rel>, cap: usize, capped: &mut bool) -> bool {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_rel*1,type.Vec*1";
@@ -2155,7 +2277,7 @@ fn push_rel(dir: &str, e: &BytesStart, rels: &mut Vec<Rel>, cap: usize, capped: 
     if e.local_name().as_ref() != b"Relationship" {
         return true;
     }
-    let Some((rel, complete)) = parse_rel(dir, e) else { return false };
+    let Some((rel, complete)) = parse_rel(dir, e, prov) else { return false };
     if rels.len() >= cap {
         *capped = true;
         return false;
@@ -2164,8 +2286,19 @@ fn push_rel(dir: &str, e: &BytesStart, rels: &mut Vec<Rel>, cap: usize, capped: 
     complete
 }
 
-/// Parse attributes of a `<Relationship>` element into a [`Rel`] struct, resolving internal targets.
-fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
+/// Classify a `<Relationship>` element's `TargetMode` with parse-level taint and DTD uncertainty.
+fn build_rel_target_mode(mode_raw: Option<AttrValue>, prov: OpcElemProvenance, extra: RefKindMask) -> RelTargetMode {
+    match mode_raw {
+        Some(v) => RelTargetMode::Explicit(v.with_kind(extra)),
+        None if prov.from_entity_expansion || prov.doctype_unmodelled => RelTargetMode::Unknown,
+        None => RelTargetMode::DefaultInternal,
+    }
+}
+
+/// Parse attributes of a `<Relationship>` element into a [`Rel`] struct, resolving internal targets
+/// while preserving parse-level taint (including entity-expansion provenance and unmodelled-DTD
+/// uncertainty on omitted `TargetMode`).
+fn parse_rel(dir: &str, e: &BytesStart, prov: OpcElemProvenance) -> Option<(Rel, bool)> {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_rel*1";
@@ -2175,19 +2308,32 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
         package_loss: "independent";
     }
 
-    let id = attr_plain_legacy(e, b"Id")?;
-    let kind = attr_plain_legacy(e, b"Type").unwrap_or_default();
-    let target = attr_plain_legacy(e, b"Target").unwrap_or_default();
+    let id_raw = attr_plain_value(e, b"Id")?;
+    let id = id_raw.operative()?.to_string();
+    let kind_raw = attr_plain_value(e, b"Type");
+    let kind = kind_raw.as_ref().and_then(AttrValue::operative).unwrap_or_default().to_string();
+    let target_raw = attr_plain_value(e, b"Target");
+    let target = target_raw.as_ref().and_then(AttrValue::operative).unwrap_or_default().to_string();
     // A value this walk could not read (an entity it does not expand) is unknown, not absent: neither the mode nor the
     // target of such a declaration is established, so the declaration is not recorded (the part is then incomplete).
     let unread = |name: &[u8]| e.attributes().any(|a| a.is_ok_and(|a| a.key.as_ref() == name && crate::xml::attr_value_legacy(&a).is_none()));
     if unread(b"TargetMode") || unread(b"Target") {
         return None;
     }
+    let mode_raw = attr_plain_value(e, b"TargetMode");
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let external = attr_plain_legacy(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let external = mode_raw.as_ref().and_then(AttrValue::operative).is_some_and(|m| m.eq_ignore_ascii_case("External"));
     let target_abs = (!external).then(|| resolve(dir, &target));
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external }, complete))
+
+    let extra = if prov.from_entity_expansion { RefKindMask::GENERAL_ENTITY } else { RefKindMask::EMPTY };
+    let id_value = id_raw.with_kind(extra);
+    let kind_value = kind_raw.unwrap_or_else(|| AttrValue::Clean(String::new())).with_kind(extra);
+    let target_value = target_raw.unwrap_or_else(|| AttrValue::Clean(String::new())).with_kind(extra);
+    let target_mode = build_rel_target_mode(mode_raw, prov, extra);
+    Some((
+        Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external, id_value, kind_value, target_value, target_mode },
+        complete,
+    ))
 }
 
 /// An unqualified OPC attribute with parse-level reference taint; foreign qualified lookalikes
