@@ -217,9 +217,10 @@ pub(crate) enum UnresolvedReason {
     /// `Choice`, a second `mc:Fallback`, an unresolved branch sibling, or an unclosed
     /// `mc:AlternateContent`).
     FallbackOrder,
-    /// An in-scope `mc:Ignorable` (or unknown-namespace `*:Ignorable`) attribute could
-    /// not be completely resolved, leaving a strip-eligible or unknown-namespace
-    /// element's inclusion undecided.
+    /// An element's `mc:Ignorable` inclusion could not be decided: either an in-scope
+    /// `mc:Ignorable` (or unknown-namespace `*:Ignorable`) attribute could not be
+    /// completely resolved, or the element's own namespace was unresolved
+    /// (`ResolveResult::Unknown`) while an active `mc:Ignorable` strip rule could match it.
     IgnorableScope,
     /// An in-scope `mc:ProcessContent` (or unknown-namespace `*:ProcessContent`)
     /// attribute could not be completely resolved, leaving an ignorable-strip element's
@@ -805,7 +806,7 @@ impl<'a> MceProjector<'a> {
     fn classify_regular_element(&self, ns_res: ResolveResult<'_>, local: &[u8]) -> ElementOutcome {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable_strip_uris*1,field.namespace_uri*1,field.process_content_rules*1";
+            collections: "field.ignorable_strip_uris*2,field.namespace_uri*1,field.process_content_rules*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -836,7 +837,7 @@ impl<'a> MceProjector<'a> {
                 }
             }
             ResolveResult::Unknown(_) => {
-                if self.unresolved_ignorable_depth > 0 {
+                if !self.ignorable_strip_uris.is_empty() || self.unresolved_ignorable_depth > 0 {
                     ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope)
                 } else {
                     ElementOutcome::Emit
