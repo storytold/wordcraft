@@ -41,6 +41,10 @@ pub(crate) enum RefuseReason {
     Fraction,
     /// Measured timezone or offset refusal.
     Timezone,
+    /// Measured nested child element inside `dcterms:modified` (`[G83-85]`).
+    NestedChild,
+    /// Measured over-length (`>256` bytes) text value inside `dcterms:modified` (`[G82, G86]`).
+    Overlong,
 }
 
 impl RefuseReason {
@@ -54,6 +58,8 @@ impl RefuseReason {
             Self::TimeRange => "time-range",
             Self::Fraction => "fraction",
             Self::Timezone => "timezone",
+            Self::NestedChild => "nested-child",
+            Self::Overlong => "overlong",
         }
     }
 
@@ -67,6 +73,8 @@ impl RefuseReason {
             Self::TimeRange => "measured clock-range refusal",
             Self::Fraction => "measured fractional-seconds refusal",
             Self::Timezone => "measured timezone or offset refusal",
+            Self::NestedChild => "measured nested-child refusal",
+            Self::Overlong => "measured over-length value refusal",
         }
     }
 }

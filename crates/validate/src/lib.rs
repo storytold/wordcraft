@@ -3807,29 +3807,75 @@ fn check_coreprops_timestamps(entry: &package::Entry, cap: usize, acc: &mut Acc)
     !budget_exhausted && !capped && !any_truncated
 }
 
+enum CoreTimestampStructural {
+    /// Structural shape is a measured refusal on `dcterms:modified` (`[G82-86]`).
+    Refuse(coreprops_timestamp::RefuseReason, &'static str),
+    /// Unmeasured structural/entity/capture shape: abstain and mark Incomplete.
+    Abstain(&'static str),
+}
+
+fn classify_coreprop_structure(ts: &scan::CoreTimestamp) -> Option<CoreTimestampStructural> {
+    match ts.kind {
+        scan::CoreTimestampKind::Modified => {
+            if ts.has_child {
+                Some(CoreTimestampStructural::Refuse(coreprops_timestamp::RefuseReason::NestedChild, "contains a nested child element"))
+            } else if ts.truncated {
+                Some(CoreTimestampStructural::Refuse(coreprops_timestamp::RefuseReason::Overlong, "exceeds the 256-byte capture budget"))
+            } else if ts.unresolved_entity {
+                Some(CoreTimestampStructural::Abstain("contains an unresolved entity reference"))
+            } else {
+                None
+            }
+        }
+        scan::CoreTimestampKind::Created => {
+            if ts.truncated {
+                Some(CoreTimestampStructural::Abstain("exceeds the capture budget"))
+            } else if ts.has_child {
+                Some(CoreTimestampStructural::Abstain("contains a nested child element"))
+            } else if ts.unresolved_entity {
+                Some(CoreTimestampStructural::Abstain("contains an unresolved entity reference"))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "COREPROP-TIMESTAMP";
         collections: "-";
         scope: "per-element grading against each carrier's literal measured table";
         loss: "per-value capture cap; unresolvable entity or nested child";
-        fallback: "skip unresolved values; abstain and mark Incomplete on truncated captures; emit Observed Error only for measured refusal cells";
+        fallback: "emit Observed Error for measured refusal cells including modified nested-child/overlong shapes; abstain and mark Incomplete on unmeasured truncated/nested-child/unresolved-entity shapes without claiming completion";
         package_loss: "independent";
     }
 
-    let mut any_truncated = false;
+    let mut any_incomplete = false;
     for ts in timestamps {
-        if ts.unresolved {
-            continue;
-        }
-        if ts.truncated {
-            if !any_truncated {
-                acc.note(format!(
-                    "{part} contains a {} value exceeding the capture budget; that value was not checked for COREPROP-TIMESTAMP",
-                    ts.kind.elem_name(),
-                ));
-                acc.set_incomplete();
-                any_truncated = true;
+        if let Some(structural) = classify_coreprop_structure(ts) {
+            match structural {
+                CoreTimestampStructural::Refuse(reason, detail) => {
+                    let message = format!(
+                        "coreprops/{}/{}: {} value in {} {detail} ({})",
+                        ts.kind.path_segment(),
+                        reason.as_path_segment(),
+                        ts.kind.elem_name(),
+                        part,
+                        reason.summary(),
+                    );
+                    acc.add("COREPROP-TIMESTAMP", Some(part.to_string()), message);
+                }
+                CoreTimestampStructural::Abstain(detail) => {
+                    if !any_incomplete {
+                        acc.note(format!(
+                            "{part} contains a {} value that {detail}; that value was not checked for COREPROP-TIMESTAMP",
+                            ts.kind.elem_name(),
+                        ));
+                        acc.set_incomplete();
+                        any_incomplete = true;
+                    }
+                }
             }
             continue;
         }
@@ -3846,7 +3892,7 @@ fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], ac
             acc.add("COREPROP-TIMESTAMP", Some(part.to_string()), message);
         }
     }
-    any_truncated
+    any_incomplete
 }
 
 /// Select the package's core-properties part strictly through the package-level

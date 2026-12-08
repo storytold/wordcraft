@@ -5035,9 +5035,10 @@ pub(crate) struct CoreTimestamp {
     pub value: String,
     /// True if the element's text content exceeded [`CORE_TIMESTAMP_VALUE_CAP`] bytes.
     pub truncated: bool,
-    /// True if the element contained an unresolvable entity reference or nested child element,
-    /// placing it outside the measured carrier surface.
-    pub unresolved: bool,
+    /// True if the element contained a nested child element (`Start` or `Empty`).
+    pub has_child: bool,
+    /// True if the element contained an unresolvable general entity reference.
+    pub unresolved_entity: bool,
 }
 
 /// Streaming state for [`parse_coreprops_timestamps`].
@@ -5055,7 +5056,7 @@ impl CorePropsWalk {
             if !guard.enter() {
                 return Some(false);
             }
-            ts.unresolved = true;
+            ts.has_child = true;
             self.active_child_depth += 1;
             return Some(true);
         }
@@ -5069,7 +5070,7 @@ impl CorePropsWalk {
                     && self.in_root
                     && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
                 {
-                    self.active = Some(CoreTimestamp { kind, value: String::new(), truncated: false, unresolved: false });
+                    self.active = Some(CoreTimestamp { kind, value: String::new(), truncated: false, has_child: false, unresolved_entity: false });
                 }
             }
         }
@@ -5084,7 +5085,7 @@ impl CorePropsWalk {
         alt: &mut AltSuppress,
     ) -> Option<(bool, Option<CoreTimestamp>)> {
         if let Some(ts) = self.active.as_mut() {
-            ts.unresolved = true;
+            ts.has_child = true;
             return Some((true, None));
         }
         match aux_open(guard, alt, res, e, true)? {
@@ -5095,7 +5096,10 @@ impl CorePropsWalk {
                     && self.in_root
                     && let Some(kind) = core_timestamp_kind(&id, &attrs, res)
                 {
-                    return Some((true, Some(CoreTimestamp { kind, value: String::new(), truncated: false, unresolved: false })));
+                    return Some((
+                        true,
+                        Some(CoreTimestamp { kind, value: String::new(), truncated: false, has_child: false, unresolved_entity: false }),
+                    ));
                 }
             }
         }
@@ -5103,9 +5107,11 @@ impl CorePropsWalk {
     }
 
     fn on_end(&mut self, local: &[u8], guard: &mut ParseGuard, alt: &mut AltSuppress) -> Option<CoreTimestamp> {
+        let mut inside_child = false;
         let finished = if self.active.is_some() {
             if self.active_child_depth > 0 {
                 self.active_child_depth -= 1;
+                inside_child = true;
                 None
             } else {
                 self.active.take()
@@ -5113,7 +5119,9 @@ impl CorePropsWalk {
         } else {
             None
         };
-        alt.close(local);
+        if !inside_child {
+            alt.close(local);
+        }
         guard.leave();
         self.depth = self.depth.saturating_sub(1);
         if self.depth == 0 {
@@ -5213,7 +5221,7 @@ fn append_core_timestamp_ref(active: &mut Option<CoreTimestamp>, child_depth: us
             b"amp" => append_bounded_str(&mut ts.value, &mut ts.truncated, "&", CORE_TIMESTAMP_VALUE_CAP),
             b"quot" => append_bounded_str(&mut ts.value, &mut ts.truncated, "\"", CORE_TIMESTAMP_VALUE_CAP),
             b"apos" => append_bounded_str(&mut ts.value, &mut ts.truncated, "'", CORE_TIMESTAMP_VALUE_CAP),
-            _ => ts.unresolved = true,
+            _ => ts.unresolved_entity = true,
         },
         Err(_) => return None,
     }
