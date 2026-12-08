@@ -65,9 +65,9 @@ pub(super) fn save_as(ui: &mut Ui, app: &mut WordApp) {
     if clicked(&Button::new(label("Browse…")).id_salt("save-as-browse").show(ui)) {
         app.save_as_dialog();
     }
-    // Linux and the BSDs (#3535): WordCraft's own browser when the system dialog doesn't appear.
+    // Linux and the BSDs (#3535): SigmaWriter's own browser when the system dialog doesn't appear.
     #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
-    if clicked(&Button::new(label("Browse in WordCraft…")).id_salt("save-as-browse-own").show(ui)) {
+    if clicked(&Button::new(label("Browse in SigmaWriter…")).id_salt("save-as-browse-own").show(ui)) {
         let _ = app.run("ui.fileBrowser", json!({"purpose": "save"}));
     }
     // A Word template in the user templates folder, which File › New lists under Personal (#2852).

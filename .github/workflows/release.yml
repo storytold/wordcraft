@@ -1,63 +1,121 @@
-name: Release
+name: SigmaWriter packaging acceptance
 
 on:
-  # A nightly dry run on main: every release build except macOS, nothing signed or released
-  # (craft-common-actions release.yml `dry-run`). Finds release-only breakage before release day.
-  schedule:
-    - cron: "0 3 * * *"
+  pull_request:
   push:
-    branches: [release]
+    branches: [main, release]
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version override for a test run, e.g. 0.2.0-rc.1 (empty: Cargo.toml)"
-        type: string
-        default: ""
 
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  # Regenerates contributors/contributors.json for the release commit; every build bundles it.
-  credits:
-    permissions:
-      contents: read
-      pull-requests: read
-    uses: storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@main
-  release:
-    needs: credits
-    # Only this job publishes the GitHub release, so only it gets write access.
-    permissions:
-      contents: write
-      packages: write
-    # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
-    uses: storytold/craft-common-actions/.github/workflows/release.yml@main
-    with:
-      dry-run: ${{ github.event_name == 'schedule' }}
-      app-name: wordcraft
-      app-title: WordCraft
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-      web-craft-fonts: true
-      version: ${{ inputs.version }}
-      contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
-    secrets:
-      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-      KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-      AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-      AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-      AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
-      LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
-      ARTCRAFT_SERVICES_DISPATCH_TOKEN: ${{ secrets.ARTCRAFT_SERVICES_DISPATCH_TOKEN }}
+  package:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            runner: windows-latest
+          - platform: linux
+            runner: ubuntu-22.04
+          - platform: macos
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    env:
+      DIST: ${{ github.workspace }}/dist/release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Select the Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.95 --profile minimal
+          rustup override set 1.95
+      - name: Verify profile path isolation
+        shell: bash
+        run: cargo test --locked -p wordcraft-control-key
+      - name: Install Windows packaging dependencies
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
+      - name: Build and verify MSI and portable ZIP
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          ./packaging/windows/package.ps1 -Arch x64
+          $msi = Get-ChildItem $env:DIST -Filter 'sigmawriter-*-windows-x64.msi' | Select-Object -First 1
+          $zip = Get-ChildItem $env:DIST -Filter 'sigmawriter-*-windows-x64-portable.zip' | Select-Object -First 1
+          if (!$msi -or !$zip) { throw 'MSI or portable ZIP missing' }
+          $portable = Join-Path $env:RUNNER_TEMP 'sigmawriter-portable'
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $portable
+          $exe = Get-ChildItem $portable -Recurse -Filter sigmawriter.exe | Select-Object -First 1
+          if (!$exe -or $exe.VersionInfo.ProductName -cne 'SigmaWriter') { throw 'Portable product identity is incorrect' }
+          & (Join-Path $exe.DirectoryName 'sigmawriter-cli.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Portable CLI did not start' }
+          $destination = Join-Path $env:RUNNER_TEMP 'sigmawriter-msi-install'
+          $quotedMsi = '"' + $msi.FullName + '"'
+          $quotedDestination = 'INSTALLFOLDER="' + $destination + '"'
+          $install = Start-Process msiexec.exe -ArgumentList @('/i', $quotedMsi, '/qn', '/norestart', 'ALLUSERS=2', 'MSIINSTALLPERUSER=1', $quotedDestination) -WindowStyle Hidden -Wait -PassThru
+          if ($install.ExitCode -notin @(0, 3010)) { throw "MSI installation failed ($($install.ExitCode))" }
+          try {
+            $installed = Get-Item (Join-Path $destination 'sigmawriter.exe')
+            if ($installed.VersionInfo.ProductName -cne 'SigmaWriter') { throw 'MSI installed an unexpected product' }
+            & (Join-Path $destination 'sigmawriter-cli.exe') --version
+            if ($LASTEXITCODE -ne 0) { throw 'Installed CLI did not start' }
+          } finally {
+            $uninstall = Start-Process msiexec.exe -ArgumentList @('/x', $quotedMsi, '/qn', '/norestart') -WindowStyle Hidden -Wait -PassThru
+            if ($uninstall.ExitCode -notin @(0, 3010)) { throw "MSI uninstall failed ($($uninstall.ExitCode))" }
+          }
+      - name: Install Linux packaging dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev desktop-file-utils appstream zsync
+      - name: Build and verify AppImage and tarball
+        if: matrix.platform == 'linux'
+        run: |
+          bash packaging/linux/package.sh --formats 'appimage tar'
+          shopt -s nullglob
+          images=("$DIST"/sigmawriter-*-linux-*.AppImage)
+          archives=("$DIST"/sigmawriter-*-linux-*.tar.gz)
+          [[ ${#images[@]} == 1 && ${#archives[@]} == 1 ]]
+          "${images[0]}" --appimage-updateinfo | grep -F 'gh-releases-zsync|OpenW4|SigmaWriter|latest|sigmawriter-'
+          unpacked="$(mktemp -d)"
+          tar -xzf "${archives[0]}" -C "$unpacked"
+          clis=("$unpacked"/*/bin/sigmawriter-cli)
+          [[ ${#clis[@]} == 1 ]]
+          "${clis[0]}" --version
+          cargo xtask assets
+      - name: Build and verify macOS DMG
+        if: matrix.platform == 'macos'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          bash packaging/macos/package.sh --arch universal
+          shopt -s nullglob
+          images=("$DIST"/sigmawriter-*-macos-universal.dmg)
+          [[ ${#images[@]} == 1 ]]
+          mount="$(mktemp -d)"
+          hdiutil attach "${images[0]}" -mountpoint "$mount" -nobrowse -readonly
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/SigmaWriter.app"
+          [[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" == org.openw4.sigmawriter ]]
+          [[ "$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")" == SigmaWriter ]]
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/sigmawriter-cli" --version
+          archives=("$DIST"/sigmawriter-*-macos-universal-portable.zip)
+          [[ ${#archives[@]} == 1 ]]
+          portable="$(mktemp -d)"
+          ditto -x -k "${archives[0]}" "$portable"
+          codesign --verify --deep --strict "$portable/SigmaWriter.app"
+      - name: Upload acceptance artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sigmawriter-${{ matrix.platform }}
+          path: dist/release/
+          if-no-files-found: error

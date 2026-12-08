@@ -245,7 +245,7 @@ impl Prefs {
 }
 
 impl Settings for Prefs {
-    const APP_ID: &'static str = "wordcraft";
+    const APP_ID: &'static str = "sigmawriter";
     const SCHEMA_VERSION: u32 = 1;
 
     /// Recent lists merge as most-recently-used lists, user entry lists entry by entry, the

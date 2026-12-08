@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build and package WordCraft for Linux (<arch> is x86_64 or aarch64, or riscv64 when cross-compiling):
+# Build and package SigmaWriter for Linux (<arch> is x86_64 or aarch64, or riscv64 when cross-compiling):
 #
-#   $DIST/wordcraft-<version>-linux-<arch>.AppImage  any distro with glibc >= the build host's
-#   $DIST/wordcraft-<version>-linux-<arch>.AppImage.zsync  delta updates (needs zsyncmake)
-#   $DIST/wordcraft-<version>-linux-<arch>.deb       Debian, Ubuntu, Mint, Pop!_OS, ...
-#   $DIST/wordcraft-<version>-linux-<arch>.rpm       Fedora, openSUSE, RHEL, ...
-#   $DIST/wordcraft-<version>-linux-<arch>.tar.gz    plain FHS-style tree (bin/, share/)
+#   $DIST/sigmawriter-<version>-linux-<arch>.AppImage  any distro with glibc >= the build host's
+#   $DIST/sigmawriter-<version>-linux-<arch>.AppImage.zsync  delta updates (needs zsyncmake)
+#   $DIST/sigmawriter-<version>-linux-<arch>.deb       Debian, Ubuntu, Mint, Pop!_OS, ...
+#   $DIST/sigmawriter-<version>-linux-<arch>.rpm       Fedora, openSUSE, RHEL, ...
+#   $DIST/sigmawriter-<version>-linux-<arch>.tar.gz    plain FHS-style tree (bin/, share/)
 #
 # Usage: packaging/linux/package.sh [--skip-build] [--formats "appimage deb rpm tar"] [--arch-tar-dir DIRECTORY]
 #
@@ -17,7 +17,8 @@ set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 HERE="$ROOT/packaging/linux"
-APP_ID=ai.storyteller.wordcraft
+APP_ID=org.openw4.sigmawriter
+PACKAGE_NAME=sigmawriter
 
 SKIP_BUILD=0
 FORMATS="appimage deb rpm tar"
@@ -43,24 +44,27 @@ case "$ARCH" in
   aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64 ;;
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;
 esac
-export WORDCRAFT_MAINTAINER="${WORDCRAFT_MAINTAINER:-WordCraft maintainers <wordcraft@storyteller.ai>}"
+export WORDCRAFT_MAINTAINER="${WORDCRAFT_MAINTAINER:-SigmaWriter maintainers <OpenW4@users.noreply.github.com>}"
 IS_NIGHTLY=0
 if [[ "${WORDCRAFT_BUILD_CHANNEL:-}" == nightly-v1 || "$VERSION" == *-nightly* ]]; then
   IS_NIGHTLY=1
+  # The legacy Nightly launcher and its handoff consumer use WordCraft paths.
+  APP_ID=ai.storyteller.wordcraft
+  PACKAGE_NAME=wordcraft
   export WORDCRAFT_BUILD_CHANNEL=nightly-v1
 fi
 BASENAME_VERSION="$VERSION"
 if [[ "$IS_NIGHTLY" = 1 && "$BASENAME_VERSION" != *-nightly* ]]; then
   BASENAME_VERSION="$BASENAME_VERSION-nightly"
 fi
-BASENAME="wordcraft-$BASENAME_VERSION-linux-$ARCH"
+BASENAME="$PACKAGE_NAME-$BASENAME_VERSION-linux-$ARCH"
 
 if [[ -n "$ARCH_TAR_DIR" && "$IS_NIGHTLY" != 1 ]]; then
   echo "error: --arch-tar-dir is only for Nightly builds" >&2
   exit 2
 fi
 
-echo "==> WordCraft $VERSION for Linux $ARCH ($FORMATS, channel=${WORDCRAFT_BUILD_CHANNEL:-stable})"
+echo "==> SigmaWriter $VERSION for Linux $ARCH ($FORMATS, channel=${WORDCRAFT_BUILD_CHANNEL:-stable})"
 
 if [[ "$SKIP_BUILD" = 0 ]]; then
   if [[ -n "${CROSS_TARGET:-}" ]]; then
@@ -75,9 +79,9 @@ STAGE="$WORK/root"
 rm -rf "$WORK"
 
 # ---- stage an FHS tree (shared by every format) -------------------------------------------------
-install -Dm755 "$BIN/wordcraft" "$STAGE/usr/bin/wordcraft"
-install -Dm755 "$BIN/wordcraft-cli" "$STAGE/usr/bin/wordcraft-cli"
-"${CROSS_COMPILE:-}strip" "$STAGE/usr/bin/wordcraft" "$STAGE/usr/bin/wordcraft-cli" 2>/dev/null || true
+install -Dm755 "$BIN/wordcraft" "$STAGE/usr/bin/$PACKAGE_NAME"
+install -Dm755 "$BIN/wordcraft-cli" "$STAGE/usr/bin/$PACKAGE_NAME-cli"
+"${CROSS_COMPILE:-}strip" "$STAGE/usr/bin/$PACKAGE_NAME" "$STAGE/usr/bin/$PACKAGE_NAME-cli" 2>/dev/null || true
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 if [[ "$IS_NIGHTLY" = 1 ]]; then
   sed -e 's|^StartupWMClass=.*|StartupWMClass=ai.storyteller.wordcraft.nightly-v1|' \
@@ -88,10 +92,11 @@ install -Dm644 "$HERE/$APP_ID.mime.xml" "$STAGE/usr/share/mime/packages/$APP_ID.
 mkdir -p "$STAGE/usr/share/metainfo"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$WORDCRAFT_BUILD_DATE/g" \
   "$HERE/$APP_ID.metainfo.xml.in" >"$STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
-mkdir -p "$STAGE/usr/share/icons"
-cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
-mkdir -p "$STAGE/usr/share/doc/wordcraft"
-copy_docs "$STAGE/usr/share/doc/wordcraft"
+for icon in "$ROOT"/assets/app-icon/hicolor/*/apps/"$APP_ID".*; do
+  install -Dm644 "$icon" "$STAGE/usr/share/icons/hicolor/${icon#*/hicolor/}"
+done
+mkdir -p "$STAGE/usr/share/doc/$PACKAGE_NAME"
+copy_docs "$STAGE/usr/share/doc/$PACKAGE_NAME"
 
 if command -v desktop-file-validate >/dev/null; then
   desktop-file-validate "$STAGE/usr/share/applications/$APP_ID.desktop"
@@ -122,8 +127,8 @@ if has tar; then
     # deb/rpm wrapper and the Flatpak bundle built from this tar use as well. The tar holds the
     # contents of usr/, so these paths have no usr/ component.
     install -d "$WORK/tar/$BASENAME/lib/wordcraft-nightly"
-    mv "$WORK/tar/$BASENAME/bin/wordcraft" "$WORK/tar/$BASENAME/lib/wordcraft-nightly/wordcraft"
-    nightly_launcher "$WORK/tar/$BASENAME/bin/wordcraft"
+    mv "$WORK/tar/$BASENAME/bin/$PACKAGE_NAME" "$WORK/tar/$BASENAME/lib/wordcraft-nightly/wordcraft"
+    nightly_launcher "$WORK/tar/$BASENAME/bin/$PACKAGE_NAME"
   fi
   tar -C "$WORK/tar" -czf "$DIST/$BASENAME.tar.gz" "$BASENAME"
   echo "wrote $DIST/$BASENAME.tar.gz"
@@ -146,9 +151,9 @@ if has deb || has rpm; then
   export VERSION
   export NFPM_ARCH="$DEB_ARCH"
   NFPM_STAGE="$STAGE"
-  export NFPM_NAME="wordcraft"
-  export NFPM_BIN="wordcraft"
-  export NFPM_CLI="wordcraft-cli"
+  export NFPM_NAME="$PACKAGE_NAME"
+  export NFPM_BIN="$PACKAGE_NAME"
+  export NFPM_CLI="$PACKAGE_NAME-cli"
   export NFPM_APP_ID="$APP_ID"
   if [[ "$IS_NIGHTLY" = 1 ]]; then
     NIGHTLY_DESK_ID="$APP_ID.nightly-v1"
@@ -159,11 +164,11 @@ if has deb || has rpm; then
     NFPM_STAGE="$WORK/nfpm-root"
     rm -rf "$NFPM_STAGE"
     cp -R "$STAGE" "$NFPM_STAGE"
-    install -Dm755 "$NFPM_STAGE/usr/bin/wordcraft" "$NFPM_STAGE/usr/lib/wordcraft-nightly/wordcraft"
+    install -Dm755 "$NFPM_STAGE/usr/bin/$PACKAGE_NAME" "$NFPM_STAGE/usr/lib/wordcraft-nightly/wordcraft"
     nightly_launcher "$NFPM_STAGE/usr/bin/$NFPM_BIN"
-    rm -f "$NFPM_STAGE/usr/bin/wordcraft"
-    mv "$NFPM_STAGE/usr/bin/wordcraft-cli" "$NFPM_STAGE/usr/bin/$NFPM_CLI"
-    mv "$NFPM_STAGE/usr/share/doc/wordcraft" "$NFPM_STAGE/usr/share/doc/$NFPM_NAME"
+    rm -f "$NFPM_STAGE/usr/bin/$PACKAGE_NAME"
+    mv "$NFPM_STAGE/usr/bin/$PACKAGE_NAME-cli" "$NFPM_STAGE/usr/bin/$NFPM_CLI"
+    mv "$NFPM_STAGE/usr/share/doc/$PACKAGE_NAME" "$NFPM_STAGE/usr/share/doc/$NFPM_NAME"
     sed -e "s#^Exec=wordcraft\([[:space:]]\|$\)#Exec=$NFPM_BIN\1#" \
         -e "s|^TryExec=wordcraft$|TryExec=$NFPM_BIN|" \
         -e "s|^Icon=$APP_ID$|Icon=$NIGHTLY_DESK_ID|" \
@@ -232,13 +237,13 @@ if has appimage; then
     printf '%s  %s\n' "$expected_sha" "$target" | sha256sum -c -
     return 0
   }
-  APPDIR="$WORK/WordCraft.AppDir"
+  APPDIR="$WORK/SigmaWriter.AppDir"
   cp -R "$STAGE" "$APPDIR"
   if [[ "$IS_NIGHTLY" = 1 ]]; then
     APPIMAGE_ID="$APP_ID.nightly-v1"
     # A real file, not a symlink to the binary: the Nightly build starts only through its own
     # launch profile, which holds every piece of user state. The launcher finds the GUI in
-    # usr/bin/wordcraft inside this AppDir.
+    # usr/bin/$PACKAGE_NAME inside this AppDir.
     nightly_launcher "$APPDIR/AppRun"
     sed -e "s|^Icon=$APP_ID$|Icon=$APPIMAGE_ID|" \
         -e "s|^Name=WordCraft$|Name=WordCraft Nightly|" \
@@ -254,7 +259,7 @@ if has appimage; then
     cp "$NIGHTLY_ICON" "$APPDIR/$APPIMAGE_ID.png"
     ln -s "$APPIMAGE_ID.png" "$APPDIR/.DirIcon"
   else
-    ln -s usr/bin/wordcraft "$APPDIR/AppRun"
+    ln -s usr/bin/$PACKAGE_NAME "$APPDIR/AppRun"
     cp "$HERE/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
     cp "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
     ln -s "$APP_ID.png" "$APPDIR/.DirIcon"
@@ -284,15 +289,16 @@ if has appimage; then
   # Update information: AppImageUpdate, AppImageLauncher and the like read it from the file and
   # fetch only the blocks that changed in a newer release, through the .zsync published next to
   # each AppImage on GitHub Releases. `latest` is the newest published release that is not a
-  # pre-release. A fork's builds point at its own releases through GITHUB_REPOSITORY.
-  REPO="${GITHUB_REPOSITORY:-storytold/wordcraft}"
+  # pre-release. Use the same dedicated repository as the in-app updater.
+  REPO="OpenW4/SigmaWriter"
   UPDATE_ARGS=()
   if [[ "$IS_NIGHTLY" = 0 ]]; then
-    UPDATE_INFO="gh-releases-zsync|${REPO%%/*}|${REPO#*/}|latest|wordcraft-*-linux-$ARCH.AppImage.zsync"
+    UPDATE_INFO="gh-releases-zsync|${REPO%%/*}|${REPO#*/}|latest|sigmawriter-*-linux-$ARCH.AppImage.zsync"
     UPDATE_ARGS=(-u "$UPDATE_INFO")
   else
     # Nightly releases are GitHub pre-releases (`latest` only selects stable releases), so point
     # zsync update metadata at pre-release tags matching `-nightly` rather than stable `latest`.
+    REPO="${GITHUB_REPOSITORY:-storytold/wordcraft}"
     UPDATE_INFO="gh-releases-zsync|${REPO%%/*}|${REPO#*/}|latest-pre|wordcraft-*-nightly*-linux-$ARCH.AppImage.zsync"
     UPDATE_ARGS=(-u "$UPDATE_INFO")
   fi
@@ -310,11 +316,11 @@ if has appimage; then
 fi
 
 if [[ -z "${CROSS_TARGET:-}" ]]; then
-  "$STAGE/usr/bin/wordcraft-cli" --version
+  "$STAGE/usr/bin/$PACKAGE_NAME-cli" --version
 elif [[ -n "${EMULATOR:-}" ]]; then
   # Set, so the CLI doesn't restart itself to apply it (malloc_tuning, #7914): under user-mode
   # QEMU without binfmt the kernel can't run the restarted foreign binary, and glibc hands it to /bin/sh.
-  MALLOC_TRIM_THRESHOLD_=131072 "$EMULATOR" "$STAGE/usr/bin/wordcraft-cli" --version
+  MALLOC_TRIM_THRESHOLD_=131072 "$EMULATOR" "$STAGE/usr/bin/$PACKAGE_NAME-cli" --version
 fi
 echo "==> done"
 ls -lh "$DIST"

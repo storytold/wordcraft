@@ -563,10 +563,8 @@ class NightlyInstalledPolicy(unittest.TestCase):
 
 SIGNER_BRANCH = "nightly-signer"
 SHARED = "storytold/craft-common-actions/.github/workflows/"
-# App workflows reviewed to call the shared stable release.yml. That callee must carry the
-# stable-only environment guard (dry runs and non-release refs bind no environment); the
-# nightly-signer settings scan checks the resolved callee before creating or advancing the branch.
-REVIEWED_STABLE_RELEASE_CALLERS = {"release.yml"}
+# SigmaWriter builds acceptance artifacts in its own workflow and has no caller of the shared stable release workflow.
+REVIEWED_STABLE_RELEASE_CALLERS = set()
 
 
 def app_workflows():
@@ -798,7 +796,7 @@ class NightlySignerBranchTrustClosure(unittest.TestCase):
             "another caller of the signer": {**tree, "extra.yml": "jobs:\n  x:\n    uses: " + SHARED + "nightly-release.yml@" + "a" * 40 + "\n"},
             "a signer caller on a non-main branch or tag ref": {**tree, "nightly-sign.yml": tree["nightly-sign.yml"].replace("nightly-release.yml@main", "nightly-release.yml@v1")},
             "a new stable release caller": {**tree, "extra.yml": "jobs:\n  x:\n    uses: " + SHARED + "release.yml@main\n"},
-            "a stable caller on a branch or tag ref": {**tree, "release.yml": tree["release.yml"].replace(SHARED + "release.yml@main", SHARED + "release.yml@v1")},
+            "a stable caller on a branch or tag ref": {**tree, "release.yml": "jobs:\n  x:\n    uses: " + SHARED + "release.yml@v1\n"},
         }
         for label, workflows in bad.items():
             with self.subTest(case=label):

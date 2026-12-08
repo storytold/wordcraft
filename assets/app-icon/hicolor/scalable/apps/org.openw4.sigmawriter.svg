@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>SigmaWriter</title>
+  <rect x="12" y="12" width="488" height="488" rx="112" fill="#14233d"/>
+  <path d="M342 148H166l97 108-97 108h176" fill="none" stroke="#f7fafc" stroke-width="38" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M356 223l24 24-58 58-33 9 9-33z" fill="#55e0c1"/>
+</svg>

@@ -584,26 +584,25 @@ fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'
     }
 }
 
-/// The texts the last frame painted on the row of `anchor` (its vertical middle inside theirs), each with the part of
-/// it its clip lets show.
+/// The visible text on the same row as `anchor`. A glyph can sit above or below the control midpoint
+/// at high display scaling, so use the control height to identify the row.
 fn painted_on_row_of(h: &egui_kittest::Harness<'static, WordApp>, anchor: egui::Rect) -> Vec<(String, egui::Rect)> {
-    fn walk(shape: &egui::Shape, clip: egui::Rect, y: f32, out: &mut Vec<(String, egui::Rect)>) {
+    fn walk(shape: &egui::Shape, clip: egui::Rect, row: egui::Rect, out: &mut Vec<(String, egui::Rect)>) {
         match shape {
-            egui::Shape::Vec(children) => children.iter().for_each(|c| walk(c, clip, y, out)),
-            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| walk(&c.shape, clip.intersect(c.clip_rect), y, out)),
+            egui::Shape::Vec(children) => children.iter().for_each(|c| walk(c, clip, row, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| walk(&c.shape, clip.intersect(c.clip_rect), row, out)),
             egui::Shape::Text(t) => {
                 let r = shape.visual_bounding_rect().intersect(clip);
-                if r.is_positive() && r.min.y <= y && y <= r.max.y {
+                if r.is_positive() && r.min.y < row.max.y && r.max.y > row.min.y {
                     out.push((t.galley.text().to_string(), r));
                 }
             }
             _ => {}
         }
     }
-    let y = anchor.center().y;
     let mut out = Vec::new();
     for c in &h.output().shapes {
-        walk(&c.shape, c.clip_rect, y, &mut out);
+        walk(&c.shape, c.clip_rect, anchor, &mut out);
     }
     out
 }
@@ -977,7 +976,7 @@ fn title_bar_discord_button_keeps_accent_fill_and_icon_contrast_in_wide_and_narr
             let mut h = crate::test_harness::builder().with_size(egui::vec2(width, 700.0)).build_ui_state(app_frame, a);
             crate::test_harness::frames(&mut h, 10);
 
-            let node = h.get_by_role_and_label(Role::Button, "Discord");
+            let node = h.get_by_role_and_label(Role::Button, "Support");
             let rect = node.rect();
             assert!(rect.is_positive(), "{theme} {width}: Discord button must be laid out");
             if expect_compact {
@@ -1030,14 +1029,14 @@ fn title_bar_discord_button_keeps_accent_fill_and_icon_contrast_in_wide_and_narr
 
             if !expect_compact {
                 let has_label = shapes.iter().any(|s| match s {
-                    egui::Shape::Text(t) => rect.expand(1.5).contains_rect(s.visual_bounding_rect()) && t.galley.text() == "Discord",
+                    egui::Shape::Text(t) => rect.expand(1.5).contains_rect(s.visual_bounding_rect()) && t.galley.text() == "Support",
                     _ => false,
                 });
                 assert!(has_label, "{theme} {width}: wide Discord pill must paint its \"Discord\" label");
             }
 
             // Clicking the button dispatches `ui.discord` and opens the community URL.
-            h.get_by_role_and_label(Role::Button, "Discord").click();
+            h.get_by_role_and_label(Role::Button, "Support").click();
             let mut opened = None;
             for _ in 0..4 {
                 crate::test_harness::step(&mut h);
@@ -1049,7 +1048,7 @@ fn title_bar_discord_button_keeps_accent_fill_and_icon_contrast_in_wide_and_narr
             }
             assert_eq!(
                 opened.as_deref(),
-                Some("https://discord.gg/artcraft"),
+                Some("https://github.com/OpenW4/SigmaWriter/issues"),
                 "{theme} {width}: clicking the Discord button should open the community URL"
             );
         }
@@ -1085,7 +1084,7 @@ fn discord_icons_distinguish_title_bar_pill_and_ribbon_accent() {
         collect_shapes(&h.output().shapes, &mut shapes);
 
         // 1. Title-bar button uses discordPill icon (single-ink text.on_strong).
-        let title_bar_node = h.get_by_role_and_label(Role::Button, "Discord");
+        let title_bar_node = h.get_by_role_and_label(Role::Button, "Support");
         let title_bar_rect = title_bar_node.rect();
         assert!(title_bar_rect.is_positive(), "{theme}: Title-bar Discord button must be laid out");
 
@@ -1101,7 +1100,7 @@ fn discord_icons_distinguish_title_bar_pill_and_ribbon_accent() {
         // 2. Ribbon Help › Community Discord button uses discord icon with class="accent".
         let ribbon_node = h
             .query_all_by_role(Role::Button)
-            .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Discord")) && n.rect() != title_bar_rect)
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Support")) && n.rect() != title_bar_rect)
             .expect("Ribbon Community Discord button");
         let ribbon_rect = ribbon_node.rect();
         assert!(ribbon_rect.is_positive(), "{theme}: Ribbon Community Discord button must be laid out");

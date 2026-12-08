@@ -1,6 +1,6 @@
 //! Preferences between visits (#2132): the same [`Prefs`] the desktop app keeps in its settings
 //! file (theme, interface size, recent symbols, editing options…), kept by the settings store in the
-//! browser's `localStorage`. A value stored by an earlier build under `wordcraft.ui` is imported once.
+//! browser's `localStorage`. A value stored by an earlier build under `sigmawriter.ui` is imported once.
 
 use craft::settings::SharedSettings;
 use wordcraft_ui_egui::prefs::Prefs;
@@ -17,10 +17,10 @@ pub fn open() -> (SharedSettings<Prefs>, craft::settings::LoadReport) {
 
     /// Largest stored value read back (`localStorage` holds about 5 MB per site).
     const MAX_STORED: usize = 4 << 20;
-    let options = OpenOptions::new(Location::Dir("wordcraft".into()))
+    let options = OpenOptions::new(Location::Dir("sigmawriter".into()))
         .files(Arc::new(LocalStorageFiles::new(MAX_STORED)))
         .debounce(Duration::ZERO)
-        .legacy(vec![LegacyFile { paths: vec!["wordcraft.ui".into()], parse: legacy_ui_json_slots }]);
+        .legacy(vec![LegacyFile { paths: vec!["sigmawriter.ui".into()], parse: legacy_ui_json_slots }]);
     let (store, report) = SettingsStore::open_with(options);
     (SharedSettings::new(store), report)
 }
@@ -69,7 +69,7 @@ mod tests {
 
     fn store() -> SharedSettings<Prefs> {
         let options: OpenOptions<Prefs> =
-            OpenOptions::new(Location::Dir("wordcraft".into())).files(Arc::new(MemoryFiles::new())).debounce(Duration::ZERO);
+            OpenOptions::new(Location::Dir("sigmawriter".into())).files(Arc::new(MemoryFiles::new())).debounce(Duration::ZERO);
         let (store, _report) = SettingsStore::<Prefs>::open_with(options);
         SharedSettings::new(store)
     }

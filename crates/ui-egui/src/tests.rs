@@ -2136,7 +2136,7 @@ fn title_and_account_buttons_work() {
         (Role::Button, "Undo History"),
         (Role::Button, "Customize Quick Access Toolbar"),
         (Role::Button, "Document1 \u{2014} Not saved"),
-        (Role::Button, "Discord"),
+        (Role::Button, "Support"),
         (Role::Button, "WordCraft User"),
     ] {
         assert!(h.query_by_role_and_label(role, label).is_some(), "title bar missing {role:?} {label:?}");
@@ -2258,7 +2258,7 @@ fn the_paste_button_is_named_without_a_mac_key() {
     assert!(h.query_by_role_and_label(Role::Button, "Paste (⌘V)").is_none(), "no Mac key in its name");
 }
 
-/// Make WordCraft the default… (#295) goes through the host's hook and reports the outcome in
+/// Make SigmaWriter the default… (#295) goes through the host's hook and reports the outcome in
 /// the status bar; without a hook (web, macOS) it's an error and nothing runs.
 #[test]
 fn make_default_app_needs_the_hosts_hook_and_reports_the_outcome() {
@@ -2302,12 +2302,12 @@ fn programmatic_calls_cannot_change_the_default_apps() {
     assert_eq!(calls.get(), 0, "the hook never ran");
 }
 
-/// File › Options shows Make WordCraft the default… only when the host can do it (#295), and
+/// File › Options shows Make SigmaWriter the default… only when the host can do it (#295), and
 /// the button runs the host's hook.
 #[test]
 fn the_default_app_button_shows_only_with_the_hosts_hook() {
     use egui_kittest::kittest::Queryable;
-    const LABEL: &str = "Make WordCraft the default for Word documents…";
+    const LABEL: &str = "Make SigmaWriter the default for Word documents…";
     for hook in [false, true] {
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let mut a = app();

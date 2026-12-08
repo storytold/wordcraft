@@ -141,7 +141,7 @@ fn with_the_flag_the_launcher_switch_lets_plain_mcp_start() {
     let env = [
         ("CRAFT_FLAGS", std::ffi::OsString::from("AI-MCP")),
         ("CRAFT_MCP_DIR", launcher.clone().into_os_string()),
-        ("WORDCRAFT_PROFILE_DIR", settings.into_os_string()),
+        ("SIGMAWRITER_PROFILE_DIR", settings.into_os_string()),
     ];
     let ping: Value = serde_json::from_str(PING).unwrap();
     let off = mcp_with(&[], std::slice::from_ref(&ping), &env);
@@ -150,7 +150,7 @@ fn with_the_flag_the_launcher_switch_lets_plain_mcp_start() {
     assert!(stderr.contains("ArtCraft Launcher") && stderr.contains("--automation-read-root"), "{stderr}");
 
     let cli = s(Path::new(env!("CARGO_BIN_EXE_wordcraft-cli")));
-    let list = json!({"version": 1, "apps": [{"id": "wordcraft", "name": "WordCraft", "command": cli, "args": ["mcp"]}]});
+    let list = json!({"version": 1, "apps": [{"id": "sigmawriter", "name": "SigmaWriter", "command": cli, "args": ["mcp"]}]});
     std::fs::write(launcher.join("apps.json"), list.to_string()).unwrap();
     let on = mcp_with(&[], &[ping, tool(2, "list_documents", json!({}))], &env);
     let stderr = String::from_utf8_lossy(&on.stderr);

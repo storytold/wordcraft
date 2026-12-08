@@ -261,10 +261,10 @@ pub(super) fn outlining(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     });
 }
 
-/// The other WordCraft windows by title; picking one runs `id` with it.
+/// The other SigmaWriter windows by title; picking one runs `id` with it.
 fn window_list(ui: &mut Ui, others: &[wordcraft_engine::cmd::view::OtherWindow], id: &str) {
     if others.is_empty() {
-        MenuItem::new(tl!("No other WordCraft windows are open.").to_string()).enabled(false).show(ui);
+        MenuItem::new(tl!("No other SigmaWriter windows are open.").to_string()).enabled(false).show(ui);
     }
     for o in others {
         MenuItem::command(CommandRef::with_params(id, json!({"window": o.id}))).label(o.title.clone()).show(ui);

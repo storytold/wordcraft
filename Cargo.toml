@@ -17,7 +17,7 @@ version = "0.20.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
-repository = "https://github.com/storytold/wordcraft"
+repository = "https://github.com/OpenW4/SigmaWriter"
 
 [workspace.dependencies]
 # internal

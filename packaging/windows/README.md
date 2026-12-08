@@ -15,7 +15,7 @@ checks its exact identity/inventory, then invokes the existing backend:
 
 ```powershell
 pwsh packaging/windows/sign.ps1 -Required -CheckOnly
-pwsh packaging/windows/sign.ps1 -Required -Files <stage>/wordcraft.exe
+pwsh packaging/windows/sign.ps1 -Required -Files <stage>/sigmawriter.exe
 ```
 
 Missing or partial configuration fails. `-Required` verifies Authenticode and

@@ -45,13 +45,13 @@
     <string>zh-Hant</string>
   </array>
   <key>CFBundleDisplayName</key>
-  <string>WordCraft</string>
+  <string>SigmaWriter</string>
   <key>CFBundleName</key>
-  <string>WordCraft</string>
+  <string>SigmaWriter</string>
   <key>CFBundleExecutable</key>
-  <string>WordCraft</string>
+  <string>SigmaWriter</string>
   <key>CFBundleIdentifier</key>
-  <string>ai.storyteller.wordcraft</string>
+  <string>org.openw4.sigmawriter</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundlePackageType</key>
@@ -62,12 +62,12 @@
   <string>@SHORT_VERSION@</string>
   <key>CFBundleVersion</key>
   <string>@SHORT_VERSION@</string>
-  <key>WordCraftVersion</key>
+  <key>SigmaWriterVersion</key>
   <string>@VERSION@</string>
-  <key>WordCraftBuildCommit</key>
+  <key>SigmaWriterBuildCommit</key>
   <string>@BUILD_SHA@</string>
   <key>CFBundleIconFile</key>
-  <string>WordCraft</string>
+  <string>SigmaWriter</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.productivity</string>
   <!-- Must match MACOSX_DEPLOYMENT_TARGET in package.sh. Big Sur is the first release on
@@ -81,9 +81,9 @@
   <key>NSRequiresAquaSystemAppearance</key>
   <false/>
   <key>NSHumanReadableCopyright</key>
-  <string>Copyright © the WordCraft authors. MIT OR Apache-2.0.</string>
+  <string>Copyright © the SigmaWriter authors. MIT OR Apache-2.0.</string>
 
-  <!-- Documents WordCraft opens (system type declarations). -->
+  <!-- Documents SigmaWriter opens (system type declarations). -->
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

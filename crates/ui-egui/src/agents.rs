@@ -27,9 +27,9 @@ use wordcraft_engine::file_access::AutomationRoots;
 use crate::{WordApp, i18n};
 
 /// The id the ArtCraft Launcher's app list names WordCraft by (its catalog id).
-pub const LAUNCHER_APP_ID: &str = "wordcraft";
+pub const LAUNCHER_APP_ID: &str = "sigmawriter";
 /// WordCraft's name in its default agent folder, `Documents/ArtCraft/Agents/WordCraft`.
-pub const AGENT_APP_NAME: &str = "WordCraft";
+pub const AGENT_APP_NAME: &str = "SigmaWriter";
 /// The settings section and Options page the agent settings live in.
 pub const PAGE: &str = "integrations";
 

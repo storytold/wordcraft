@@ -1,4 +1,4 @@
-//! `wordcraft-cli`: WordCraft from the command line.
+//! `wordcraft-cli`: SigmaWriter from the command line.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod automation_args;
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use wordcraft_engine::{CmdError, Session};
 
 const USAGE: &str = "\
-wordcraft-cli — WordCraft from the command line
+wordcraft-cli — SigmaWriter from the command line
 
 USAGE:
   wordcraft-cli convert <in> <out> [--markup] [--update-fields] [--strict] [--format wordml2003|flatopc]
@@ -58,9 +58,9 @@ USAGE:
                     [--when-closed launch|headless|error] [--author NAME]
                                               MCP server on stdio. While AI agents are on in
                                               ArtCraft Launcher › Settings › AI agents, each tool
-                                              call goes to the open WordCraft window, working in
+                                              call goes to the open SigmaWriter window, working in
                                               its agent folder (File › Options › Agents); while
-                                              WordCraft is closed, --when-closed or that page's
+                                              SigmaWriter is closed, --when-closed or that page's
                                               choice decides: open it, work without a window, or
                                               ask to open it. Otherwise, and with --headless, a
                                               headless session, which needs both roots: the
@@ -399,12 +399,12 @@ const MCP_NEEDS_ROOTS: &str = "mcp: give both --automation-read-root DIR and --a
 /// Why `mcp` won't start while the suite's AI-MCP flag is on but the launcher's switch keeps agents
 /// out of the window: without roots it would have no folders to work in.
 const MCP_NEEDS_ROOTS_OR_AGENTS: &str = "mcp: give both --automation-read-root DIR and --automation-write-root DIR, or \
-     turn on AI agents in ArtCraft Launcher › Settings › AI agents to work in WordCraft's open window and its agent folder";
+     turn on AI agents in ArtCraft Launcher › Settings › AI agents to work in SigmaWriter's open window and its agent folder";
 
 /// `--connect HOST:PORT`, from before plain `mcp` found the window by itself: kept for one release,
 /// ignored with this note on stderr, then removed.
 const MCP_CONNECT_DEPRECATED: &str = "wordcraft-cli: --connect is deprecated and will be removed in the next release: \
-     plain `wordcraft-cli mcp` finds the open WordCraft window by itself while AI agents are on in ArtCraft Launcher › \
+     plain `wordcraft-cli mcp` finds the open SigmaWriter window by itself while AI agents are on in ArtCraft Launcher › \
      Settings › AI agents. The address given is not used.";
 
 const MCP_OPTIONS: &[OptionSpec] = &[
@@ -433,7 +433,7 @@ fn take_connect(args: &mut Vec<String>) -> bool {
     found
 }
 
-/// The suite's AI-MCP flag and whether the ArtCraft Launcher's switch lets agents use WordCraft.
+/// The suite's AI-MCP flag and whether the ArtCraft Launcher's switch lets agents use SigmaWriter.
 #[cfg(not(test))]
 fn agents_state() -> (bool, bool) {
     let flag = wordcraft_mcp::live::mcp_flag();
@@ -945,7 +945,7 @@ fn run_mcp(rest: &[String]) -> Result<(), Failure> {
         }
         McpPlan::Live(roots) => {
             let mut config = wordcraft_mcp::LiveConfig::installed()
-                .ok_or("mcp: can't find WordCraft's settings folder (no home folder; set WORDCRAFT_PROFILE_DIR)")?;
+                .ok_or("mcp: can't find SigmaWriter's settings folder (no home folder; set SIGMAWRITER_PROFILE_DIR)")?;
             if let Some(roots) = &roots {
                 config.read_root = roots.read_root().map(std::path::Path::to_path_buf);
                 config.write_root = roots.write_root().map(std::path::Path::to_path_buf);
@@ -959,7 +959,7 @@ fn run_mcp(rest: &[String]) -> Result<(), Failure> {
             config.author = author;
             config.launch = std::env::current_exe().ok().and_then(|exe| wordcraft_mcp::live::launcher(&exe));
             eprintln!(
-                "wordcraft-cli: tool calls go to the open WordCraft window while AI agents are on in ArtCraft Launcher, otherwise to a headless session (read root {}, write root {}; none: WordCraft's agent folder)",
+                "wordcraft-cli: tool calls go to the open SigmaWriter window while AI agents are on in ArtCraft Launcher, otherwise to a headless session (read root {}, write root {}; none: SigmaWriter's agent folder)",
                 show(config.read_root.as_deref()),
                 show(config.write_root.as_deref())
             );
@@ -1043,7 +1043,7 @@ fn json_line_safe(json: &str) -> String {
 
 fn parity_markdown(p: &Value) -> String {
     let mut s = String::from(
-        "# WordCraft feature parity\n\nGenerated by `cargo xtask parity` (`wordcraft-cli parity --markdown`): the word-processor feature catalog (`crates/engine/src/catalog.rs`) compared with the live command registry.\n\n",
+        "# SigmaWriter feature parity\n\nGenerated by `cargo xtask parity` (`wordcraft-cli parity --markdown`): the word-processor feature catalog (`crates/engine/src/catalog.rs`) compared with the live command registry.\n\n",
     );
     s += &format!(
         "**{} of {} catalog features have commands ({}%).**\n\n| Tab | Live | Total |\n|---|---|---|\n",
@@ -1222,9 +1222,10 @@ fn main() -> ExitCode {
     if let Some(problem) = wordcraft_engine::cmd::source_date_epoch_problem() {
         eprintln!("wordcraft-cli: warning: {problem}");
     }
-    // Language packs installed in the suite's font store are used; `proof.installPack` installs
-    // only while the person has turned downloading on in the app.
-    wordcraft_engine::packs::use_font_store(false);
+    // Read the same language packs as the desktop app, without enabling downloads.
+    if let Some(root) = wordcraft_control_key::settings_dir() {
+        wordcraft_engine::packs::use_font_store_in(root.join("FontStore"), false);
+    }
     if let Some(source) = wordcraft_engine::packs::index_override() {
         eprintln!("wordcraft-cli: Language packs come from a test source: {source}");
     }

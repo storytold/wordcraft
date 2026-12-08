@@ -1,10 +1,10 @@
-//! The app id every WordCraft OS window carries and the channel its title shows: the root window
+//! The app id every SigmaWriter OS window carries and the channel its title shows: the root window
 //! (`main.rs`), the runtime's windows (`InstallSpec::app_id`) and the document windows
-//! (`craft::window`), so docks show the WordCraft icon on them and Wayland compositors' window
+//! (`craft::window`), so docks show the SigmaWriter icon on them and Wayland compositors' window
 //! rules can match them. Without one the app id is empty.
 
 /// Matches the `.desktop` file and hicolor icon name, so Wayland docks pick up the icon.
-pub const APP_ID: &str = "ai.storyteller.wordcraft";
+pub const APP_ID: &str = "org.openw4.sigmawriter";
 
 /// Immutable startup identity. The desktop selects it before any UI/runtime service is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,8 +43,8 @@ pub fn app_id() -> &'static str {
 
 pub const fn name_for(identity: LaunchIdentity) -> &'static str {
     match identity {
-        LaunchIdentity::Stable => "WordCraft",
-        LaunchIdentity::NightlyV1 => "WordCraft Nightly",
+        LaunchIdentity::Stable => "SigmaWriter",
+        LaunchIdentity::NightlyV1 => "SigmaWriter Nightly",
     }
 }
 
@@ -69,7 +69,7 @@ mod tests {
 
     #[test]
     fn the_channel_names_are_distinct_and_keep_the_stable_name() {
-        assert_eq!(name_for(LaunchIdentity::Stable), "WordCraft");
-        assert_eq!(name_for(LaunchIdentity::NightlyV1), "WordCraft Nightly");
+        assert_eq!(name_for(LaunchIdentity::Stable), "SigmaWriter");
+        assert_eq!(name_for(LaunchIdentity::NightlyV1), "SigmaWriter Nightly");
     }
 }
