@@ -280,9 +280,8 @@ pub(super) fn jpeg(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Re
     let (w, h) = bands.dimensions();
     let layout = bands.layout();
     let held = BoxAccumulator::bytes((w, h), target).unwrap_or(u64::MAX);
-    // `working_bytes` counts two groups; a group is converted while the next decodes.
-    let group = bands.working_bytes() / 2;
-    let group_pixels = group / layout.channels().max(1) as u64;
+    // A group is converted while the next decodes.
+    let group_pixels = largest_group_bytes(&bands) / layout.channels().max(1) as u64;
     let converted = conversion_bytes(group_pixels, layout, SampleType::U8);
     charge(held.saturating_add(bands.working_bytes()).saturating_add(converted), &opts.limits, "reducing the JPEG")?;
     let mut acc = BoxAccumulator::new((w, h), target, layout)?;
@@ -290,6 +289,15 @@ pub(super) fn jpeg(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Re
     let mut img = acc.finish()?.with_icc(profile(layout, bands.icc.take()));
     img.warnings = std::mem::take(&mut bands.warnings);
     Ok(Some(img))
+}
+
+/// Stand-in for craft-libs' `JpegBands::largest_group_bytes`, which this rev lacks: the most bytes
+/// of rows one group hands over. Here `working_bytes` counts two whole groups beside the readers,
+/// so half of it covers one; and no group is larger than the image.
+fn largest_group_bytes(bands: &JpegBands<'_>) -> u64 {
+    let (w, h) = bands.dimensions();
+    let image = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(bands.layout().channels() as u64);
+    (bands.working_bytes() / 2).min(image)
 }
 
 /// A TIFF page whose samples are all colour (or colour and one alpha the bands carry), a group of

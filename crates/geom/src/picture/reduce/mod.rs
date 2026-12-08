@@ -5,9 +5,9 @@
 //! **Bound for craft-libs `image-codecs`** (as its `reduce` module). This folder depends only on
 //! `craft-image-codecs`, `craft-jpeg` and `std`, takes and returns their types, and keeps its
 //! tests to them; WordCraft's policy (what size to ask for, what to do when there is no route)
-//! lives in [`super::decode_shrunk`]. It is kept the same as the craft-libs copy but for two
+//! lives in [`super::decode_shrunk`]. It is kept the same as the craft-libs copy but for
 //! stand-ins for what that rev of image-codecs lacks: [`jpeg`]'s scan check and sample fix-up, and
-//! the TIFF group's cap in [`bands`].
+//! the TIFF group's cap and the JPEG group's size in [`bands`].
 //!
 //! Routes, cheapest first:
 //! - PNG that isn't interlaced: [`craft_image_codecs::decode_png_rows`].
