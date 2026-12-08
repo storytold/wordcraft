@@ -832,3 +832,102 @@ fn in_place_discovery_accepts_up_to_300_mib_and_rejects_above() {
     assert!(store2.scan().is_err());
     assert_eq!(store2.inventory().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec![id_ok.as_str()]);
 }
+
+#[test]
+fn committing_snapshot_retires_in_place_backup_while_keeping_staged_separately_recoverable() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("contract.docx");
+    let orig_bytes = crate::io::save_bytes("contract.docx", &Document::from_text("Previous version from backup.")).unwrap();
+    let staged_bytes = crate::io::save_bytes("contract.docx", &Document::from_text("New version from staged.")).unwrap();
+
+    let id = new_id().unwrap();
+    let ip_dir = in_place_dir(&profile.0).join(&id);
+    private_dir(&ip_dir).unwrap();
+    fs::write(ip_dir.join("backup.bin"), &orig_bytes).unwrap();
+    fs::write(ip_dir.join("staged.bin"), &staged_bytes).unwrap();
+    let manifest = InPlaceBackupManifest {
+        version: 1,
+        id: id.clone(),
+        destination: dest.clone(),
+        name: "contract.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+    };
+    fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let mut store = Store::new(profile.0.clone()).unwrap();
+    store.scan().unwrap();
+    let loaded = load_retrying(&mut store, &id);
+    assert_eq!(loaded.document.plain_text(StoryRef::Body), "Previous version from backup.");
+
+    // Committing a recovery snapshot supersedes `backup.bin`, but must keep `staged.bin` separately recoverable.
+    store.save(snapshot(&id, "Edited recovered version")).unwrap();
+    assert!(!ip_dir.exists(), "superseded backup.bin dir should be retired");
+
+    let inv = store.inventory();
+    assert_eq!(inv.len(), 2, "both the committed snapshot and the promoted staged copy should be listed");
+    let staged_id = inv.iter().map(|info| info.id.clone()).find(|entry_id| entry_id != &id).expect("staged entry must exist");
+
+    // Re-scanning from disk sees both entries and loads the staged version under its own ID.
+    drop(store);
+    let mut store2 = Store::new(profile.0.clone()).unwrap();
+    store2.scan().unwrap();
+    let staged_loaded = load_retrying(&mut store2, &staged_id);
+    assert_eq!(staged_loaded.document.plain_text(StoryRef::Body), "New version from staged.");
+
+    // Discarding the snapshot record leaves the separately promoted staged entry intact until explicitly discarded.
+    store2.discard(&id).unwrap();
+    assert_eq!(store2.inventory().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec![staged_id.as_str()]);
+    store2.discard(&staged_id).unwrap();
+    assert!(store2.inventory().is_empty());
+    let _ = dest;
+}
+
+#[test]
+fn scan_in_place_ignores_would_block_and_reports_non_contention_lock_errors() {
+    let profile = Temp::new();
+    let id = new_id().unwrap();
+    let ip_base = in_place_dir(&profile.0);
+    let ip_dir = ip_base.join(&id);
+    private_dir(&ip_dir).unwrap();
+    let orig_bytes = crate::io::save_bytes("note.docx", &Document::from_text("Recovered note.")).unwrap();
+    fs::write(ip_dir.join("backup.bin"), &orig_bytes).unwrap();
+    let manifest = InPlaceBackupManifest {
+        version: 1,
+        id: id.clone(),
+        destination: profile.0.join("note.docx"),
+        name: "note.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+    };
+    fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    // Contention (`WouldBlock`) on owner.lock skips the live entry without failing the scan.
+    let owner_lock_path = ip_dir.join("owner.lock");
+    let owner_guard = private_file(&owner_lock_path, false).unwrap();
+    owner_guard.lock().unwrap();
+    let mut store_blocked = Store::new(profile.0.clone()).unwrap();
+    store_blocked.scan().unwrap();
+    assert!(store_blocked.inventory().is_empty());
+    drop(owner_guard);
+
+    // Non-WouldBlock error on owner.lock (e.g. a directory blocking the lock path) is reported.
+    fs::remove_file(&owner_lock_path).unwrap();
+    fs::create_dir(&owner_lock_path).unwrap();
+    let mut store_owner_err = Store::new(profile.0.clone()).unwrap();
+    assert!(store_owner_err.scan().is_err());
+    fs::remove_dir(&owner_lock_path).unwrap();
+
+    // Contention (`WouldBlock`) on in-place.lock skips without failing the scan.
+    let reg_lock = lock_in_place_registration(&ip_base).unwrap();
+    let mut store_reg_blocked = Store::new(profile.0.clone()).unwrap();
+    store_reg_blocked.scan().unwrap();
+    assert!(store_reg_blocked.inventory().is_empty());
+    drop(reg_lock);
+
+    // Non-WouldBlock error on in-place.lock (a directory at the lock path) is reported.
+    let reg_lock_path = ip_base.with_file_name("in-place.lock");
+    fs::remove_file(&reg_lock_path).unwrap();
+    fs::create_dir(&reg_lock_path).unwrap();
+    let mut store_reg_err = Store::new(profile.0.clone()).unwrap();
+    assert!(store_reg_err.scan().is_err());
+}

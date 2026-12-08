@@ -107,13 +107,13 @@ fn write_checked_with_ops(
     if save.fallback == FallbackPolicy::AllowInPlace
         && (!save.conditional || cfg!(windows))
         && ops.is_network_volume(path)
-        && should_reuse_undeletable_in_place(path, ops)
+        && let Some(record) = reusable_undeletable_in_place_record(path, ops)
     {
-        match overwrite_in_place_from_bytes(path, bytes, save, &mut check, ops) {
+        match overwrite_in_place_from_bytes(path, bytes, save, &record, &mut check, ops) {
             Ok(meta) => return Ok(meta),
             Err(InPlaceBytesError::OpenFailed) => {
-                // Destination may no longer accept a writable open; clear the stale record and
-                // fall back to normal replacement.
+                // Destination may no longer accept a writable open or no longer matches the
+                // validated file identity; clear the stale record and fall back to normal replacement.
                 clear_undeletable_in_place_dest(path);
             }
             Err(InPlaceBytesError::Other(e)) => return Err(explain(e)),
@@ -640,40 +640,42 @@ fn confirm_leftover_temp_identity(record: &UndeletableInPlaceRecord) -> bool {
     fingerprint_file(&record.leftover_temp).is_ok_and(|fp| fp == record.leftover_temp_fingerprint)
 }
 
+#[cfg(test)]
 fn should_reuse_undeletable_in_place(destination: &Path, ops: &impl SaveOps) -> bool {
+    reusable_undeletable_in_place_record(destination, ops).is_some()
+}
+
+fn reusable_undeletable_in_place_record(destination: &Path, ops: &impl SaveOps) -> Option<UndeletableInPlaceRecord> {
     let key = dest_key(destination);
-    let record = IN_PLACE_UNDELETABLE_DESTS.lock().ok().and_then(|paths| paths.iter().find(|r| r.path == key).cloned());
-    let Some(record) = record else {
-        return false;
-    };
+    let record = IN_PLACE_UNDELETABLE_DESTS.lock().ok().and_then(|paths| paths.iter().find(|r| r.path == key).cloned())?;
     let Ok(meta) = fs::symlink_metadata(destination) else {
         clear_undeletable_in_place_record(&record);
-        return false;
+        return None;
     };
     if !meta.is_file() || meta.file_type().is_symlink() || (cfg!(windows) && meta.permissions().readonly()) {
         clear_undeletable_in_place_record(&record);
-        return false;
+        return None;
     }
     #[cfg(unix)]
     if unix_dev_ino(&meta) != record.dev_ino {
         clear_undeletable_in_place_record(&record);
-        return false;
+        return None;
     }
     #[cfg(windows)]
     if windows_file_id(destination) != Some(record.file_id) {
         clear_undeletable_in_place_record(&record);
-        return false;
+        return None;
     }
     if matches!(fs::symlink_metadata(&record.leftover_temp), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         if let Some(dir) = &record.leftover_dir {
             cleanup_probe_dir(dir, ops);
         }
         clear_undeletable_in_place_record(&record);
-        return false;
+        return None;
     }
     if !confirm_leftover_temp_identity(&record) {
         clear_undeletable_in_place_record(&record);
-        return false;
+        return None;
     }
     match ops.remove_file(&record.leftover_temp) {
         Ok(()) => {
@@ -681,21 +683,52 @@ fn should_reuse_undeletable_in_place(destination: &Path, ops: &impl SaveOps) -> 
                 cleanup_probe_dir(dir, ops);
             }
             clear_undeletable_in_place_record(&record);
-            false
+            None
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(dir) = &record.leftover_dir {
                 cleanup_probe_dir(dir, ops);
             }
             clear_undeletable_in_place_record(&record);
-            false
+            None
         }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => true,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some(record),
         Err(_) => {
             clear_undeletable_in_place_record(&record);
-            false
+            None
         }
     }
+}
+
+fn opened_destination_matches_record(_dst: &File, destination: &Path, original_meta: &fs::Metadata, expected: &UndeletableInPlaceRecord) -> bool {
+    #[cfg(unix)]
+    if unix_dev_ino(original_meta) != expected.dev_ino {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let Ok(path_meta) = fs::symlink_metadata(destination) else {
+            return false;
+        };
+        // `dst` holds `FILE_SHARE_READ` (excluding delete/rename), so `destination` cannot be
+        // swapped away while `dst` is open; confirm handle metadata matches the path and verify
+        // the file ID against `expected.file_id` before backing up or writing.
+        if path_meta.file_type().is_symlink()
+            || original_meta.creation_time() != path_meta.creation_time()
+            || original_meta.file_size() != path_meta.file_size()
+        {
+            return false;
+        }
+        if windows_file_id(destination) != Some(expected.file_id) {
+            return false;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = destination;
+    #[cfg(not(any(unix, windows)))]
+    let _ = (original_meta, expected);
+    true
 }
 
 fn cleanup_probe_dir(dir: &Path, ops: &impl SaveOps) {
@@ -896,7 +929,6 @@ fn is_linux_network_fuse_mount(dev_major: u64, dev_minor: u64, mountinfo: &str) 
         "fuse.gvfsd-fuse",
         "fuse.kio-fuse",
         "fuse.sshfs",
-        "fuse.rclone",
         "fuse.davfs",
         "fuse.curlftpfs",
         "fuse.smbnetfs",
@@ -1309,12 +1341,12 @@ fn capture_protected_stamp(
     {
         let mut dst = dst;
         let meta = dst.metadata()?;
+        if verify_after_close {
+            verify_content(&mut dst)?;
+        }
         let path_meta = fs::symlink_metadata(destination)?;
         if !same_unix_file(&meta, &path_meta) {
             return Err(io::Error::other("destination was replaced during in-place save"));
-        }
-        if verify_after_close {
-            verify_content(&mut dst)?;
         }
         drop(dst);
         Ok(meta)
@@ -1346,6 +1378,7 @@ fn overwrite_in_place_from_bytes(
     destination: &Path,
     bytes: &[u8],
     save: SavePolicy<'_>,
+    expected: &UndeletableInPlaceRecord,
     check: &mut impl FnMut(Option<&fs::Metadata>) -> io::Result<()>,
     ops: &mut impl SaveOps,
 ) -> Result<fs::Metadata, InPlaceBytesError> {
@@ -1357,6 +1390,10 @@ fn overwrite_in_place_from_bytes(
         Err(e) if is_windows_sharing_violation(cfg!(windows), &e) => return Err(InPlaceBytesError::Other(e)),
         Err(_) => return Err(InPlaceBytesError::OpenFailed),
     };
+    if !opened_destination_matches_record(&dst, destination, &original_meta, expected) {
+        drop(dst);
+        return Err(InPlaceBytesError::OpenFailed);
+    }
     check(Some(&original_meta)).map_err(InPlaceBytesError::Other)?;
     let original_modified = original_meta.modified().ok();
     let backup = PrivateBackup::create_from(&mut dst, destination, save.recovery_root).map_err(InPlaceBytesError::Other)?;
@@ -1900,9 +1937,17 @@ impl Temporary {
                         drop(state);
                         match verified {
                             Ok(now_fp) if now_fp == fp => {
-                                if let Err(rm_err) = holder.cleanup(ops) {
+                                if cfg!(windows) {
+                                    if let Err(rm_err) = holder.cleanup(ops) {
+                                        log::warn!(
+                                            "saved to {}, but removing the backup at {} failed ({rm_err})",
+                                            destination.display(),
+                                            holder.path().display()
+                                        );
+                                    }
+                                } else {
                                     log::warn!(
-                                        "saved to {}, but removing the backup at {} failed ({rm_err})",
+                                        "saved to {}, and preserved the backup at {} because Unix locks cannot exclude writers that already opened the original",
                                         destination.display(),
                                         holder.path().display()
                                     );
@@ -2651,7 +2696,16 @@ mod tests {
         assert_eq!(meta.len(), b"Moved replacement.".len() as u64);
         assert_eq!(fs::read(&path).unwrap(), b"Moved replacement.");
         assert_eq!(fs::read(&alias).unwrap(), b"Original bytes.", "move-aside must preserve hard-link isolation");
-        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+        #[cfg(windows)]
+        let expected_entries = 2;
+        #[cfg(not(windows))]
+        let expected_entries = {
+            let backup_dir =
+                fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).expect("backup dir should be preserved on Unix");
+            assert_eq!(fs::read(backup_dir.join("backup.orig")).unwrap(), b"Original bytes.");
+            3
+        };
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), expected_entries);
 
         // AtomicOnly (encrypted saves) must not move the destination aside.
         let err = write_checked_with_ops(
@@ -2664,7 +2718,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&path).unwrap(), b"Moved replacement.");
-        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), expected_entries);
     }
 
     #[test]
@@ -2965,10 +3019,12 @@ mod tests {
         let mountinfo = "\
 22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
 88 22 0:45 / /mnt/local-ntfs rw,relatime - fuseblk /dev/sdb1 rw\n\
+89 22 0:46 / /mnt/rclone-local rw,relatime - fuse.rclone /mnt/local rw\n\
 91 22 0:52 / /run/user/1000/gvfs rw,nosuid,nodev - fuse.gvfsd-fuse gvfsd-fuse rw\n\
 95 22 0:58 / /mnt/nas rw,relatime - cifs //nas/share rw\n";
         assert!(!is_linux_network_fuse_mount(8, 1, mountinfo));
         assert!(!is_linux_network_fuse_mount(0, 45, mountinfo));
+        assert!(!is_linux_network_fuse_mount(0, 46, mountinfo));
         assert!(is_linux_network_fuse_mount(0, 52, mountinfo));
         assert!(is_linux_network_fuse_mount(0, 58, mountinfo));
     }
@@ -3218,6 +3274,55 @@ mod tests {
         let err = capture_protected_stamp(f2, &path, true, |guard| file_equals_bytes(guard, b"Different bytes.").map_err(WriteNewError::into_io))
             .unwrap_err();
         assert!(err.to_string().contains("modified concurrently"), "{err}");
+
+        let f3 = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let err_replaced = capture_protected_stamp(f3, &path, true, |guard| {
+            file_equals_bytes(guard, b"Expected bytes.").map_err(WriteNewError::into_io)?;
+            fs::remove_file(&path)?;
+            fs::write(&path, b"Replaced during verify.")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err_replaced.to_string().contains("replaced during in-place save"), "{err_replaced}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_in_place_save_refuses_when_opened_handle_identity_differs() {
+        let d = Scratch::new();
+        let rec = d.0.join("recovery");
+        let path = d.target();
+        fs::write(&path, b"Original.").unwrap();
+        let temp = d.0.join(".wordcraft-save-old.tmp");
+        fs::write(&temp, b"Leftover.").unwrap();
+
+        let original_meta = fs::symlink_metadata(&path).unwrap();
+        let temp_meta = fs::symlink_metadata(&temp).unwrap();
+        let mut stale_record = UndeletableInPlaceRecord {
+            path: dest_key(&path),
+            leftover_temp: temp.clone(),
+            leftover_dir: None,
+            dev_ino: unix_dev_ino(&original_meta),
+            leftover_temp_dev_ino: unix_dev_ino(&temp_meta),
+            leftover_temp_fingerprint: fingerprint_file(&temp).unwrap(),
+        };
+        // Swap the destination to a new inode so the opened handle no longer matches `stale_record`.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"Swapped file.").unwrap();
+        let swapped_meta = fs::symlink_metadata(&path).unwrap();
+        if unix_dev_ino(&swapped_meta) == stale_record.dev_ino {
+            stale_record.dev_ino.1 = stale_record.dev_ino.1.wrapping_add(1);
+        }
+
+        let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: Some(&rec) };
+        let mut ops = NetworkShareInPlaceOps { destination: path.clone(), fail_writes: false, verify_after_close: false };
+        let err = match overwrite_in_place_from_bytes(&path, b"Should not overwrite.", save, &stale_record, &mut |_| Ok(()), &mut ops) {
+            Ok(_) => panic!("expected mismatched handle identity to be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, InPlaceBytesError::OpenFailed));
+        assert_eq!(fs::read(&path).unwrap(), b"Swapped file.");
+        assert!(!in_place_dir(&rec).exists(), "no backup or write should occur on identity mismatch");
     }
 
     #[cfg(unix)]

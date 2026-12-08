@@ -232,20 +232,27 @@ impl Store {
         paths.sort_by_key(|p| std::cmp::Reverse(generation(p)));
         Ok(paths)
     }
-    /// Locks `lock_path`, retrying [`LOCK_RETRIES`] times 10 ms apart.
-    fn lock_at(&self, lock_path: &Path) -> Result<File, String> {
-        let file = private_file(lock_path, false).map_err(|e| e.to_string())?;
+    /// Locks `lock_path`, retrying [`LOCK_RETRIES`] times 10 ms apart, preserving `io::ErrorKind`.
+    fn lock_io_at(&self, lock_path: &Path) -> io::Result<File> {
+        let file = private_file(lock_path, false)?;
         // A process another part of the app (or a test) is starting holds the lock for a moment
         // (a forked child shares it until it execs): wait that out, but not a live owner.
         for _ in 0..LOCK_RETRIES {
             match file.try_lock() {
                 Ok(()) => return Ok(file),
                 Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
-                Err(e) => return Err(format!("recovery copy is in use or cannot be locked: {e}")),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }
         }
-        file.try_lock().map_err(|e| format!("recovery copy is in use or cannot be locked: {e}"))?;
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+            std::fs::TryLockError::Error(err) => err,
+        })?;
         Ok(file)
+    }
+    /// Locks `lock_path`, retrying [`LOCK_RETRIES`] times 10 ms apart.
+    fn lock_at(&self, lock_path: &Path) -> Result<File, String> {
+        self.lock_io_at(lock_path).map_err(|e| format!("recovery copy is in use or cannot be locked: {e}"))
     }
     /// Locks a record's `owner.lock`, retrying [`LOCK_RETRIES`] times 10 ms apart.
     fn lock(&self, id: &str) -> Result<File, String> {
@@ -366,18 +373,26 @@ impl Store {
         } else {
             let reg_lock = match lock_in_place_registration(&in_place_dir(&self.root)) {
                 Ok(f) => f,
-                Err(e) => {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     log::debug!("recovery in-place registration lock: {e}");
                     return Ok(None);
                 }
+                Err(e) => {
+                    log::warn!("recovery in-place registration lock: {e}");
+                    return Err(());
+                }
             };
-            let locked = self.lock_at(&dir.join("owner.lock"));
+            let locked = self.lock_io_at(&dir.join("owner.lock"));
             drop(reg_lock);
             match locked {
                 Ok(f) => Some(f),
-                Err(e) => {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     log::debug!("recovery in-place: {e}");
                     return Ok(None);
+                }
+                Err(e) => {
+                    log::warn!("recovery in-place: {e}");
+                    return Err(());
                 }
             }
         };
@@ -489,7 +504,7 @@ impl Store {
             }
             let ip_dir = in_place_dir(&self.root).join(&id);
             if ip_dir.exists()
-                && let Err(e) = self.discard_in_place_dir(&id, &ip_dir)
+                && let Err(e) = self.retire_in_place_backup_keeping_staged(&id, &ip_dir)
             {
                 log::warn!("recovery: cannot prune superseded in-place backup: {e}");
             }
@@ -520,6 +535,74 @@ impl Store {
             )),
             Err(e) => Err(e),
         }
+    }
+    fn retire_in_place_backup_keeping_staged(&mut self, id: &str, dir: &Path) -> Result<(), String> {
+        if !dir.exists() {
+            self.in_place_entries.remove(id);
+            self.locks.remove(&(LockKind::InPlace, id.to_string()));
+            return Ok(());
+        }
+        self.acquire_in_place(id, dir)?;
+        let staged_path = dir.join("staged.bin");
+        match fs::symlink_metadata(&staged_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return self.discard_in_place_dir(id, dir),
+            Err(e) => return Err(e.to_string()),
+            Ok(meta) => {
+                if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_IN_PLACE_BACKUP_BYTES {
+                    return Err("staged in-place copy is invalid".into());
+                }
+            }
+        }
+        let manifest = read_in_place_manifest(&dir.join("manifest.json"), id)?;
+        let base = in_place_dir(&self.root);
+        let entry = self.promote_staged_in_place_copy(&base, &staged_path, manifest)?;
+        self.in_place_entries.insert(entry.info.id.clone(), entry);
+        self.discard_in_place_dir(id, dir)
+    }
+    fn promote_staged_in_place_copy(&self, base: &Path, staged_path: &Path, manifest: InPlaceBackupManifest) -> Result<InPlaceEntry, String> {
+        let reg_lock = lock_in_place_registration(base).map_err(|e| e.to_string())?;
+        let (staged_id, staged_dir) = loop {
+            let candidate_id = new_id()?;
+            let candidate_dir = base.join(&candidate_id);
+            let mut b = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            match b.create(&candidate_dir) {
+                Ok(()) => break (candidate_id, candidate_dir),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        let promoted = (|| -> Result<InPlaceEntry, String> {
+            let _staged_lock = self.lock_io_at(&staged_dir.join("owner.lock")).map_err(|e| e.to_string())?;
+            drop(reg_lock);
+            let staged_manifest = InPlaceBackupManifest {
+                version: 1,
+                id: staged_id.clone(),
+                destination: manifest.destination,
+                name: manifest.name,
+                saved_at: manifest.saved_at,
+            };
+            let encoded = serde_json::to_vec(&staged_manifest).map_err(|e| e.to_string())?;
+            let mut manifest_file = private_file(&staged_dir.join("manifest.json"), true).map_err(|e| e.to_string())?;
+            manifest_file.write_all(&encoded).map_err(|e| e.to_string())?;
+            manifest_file.flush().map_err(|e| e.to_string())?;
+            manifest_file.sync_all().map_err(|e| e.to_string())?;
+            drop(manifest_file);
+            let staged_backup = staged_dir.join("backup.bin");
+            fs::rename(staged_path, &staged_backup).map_err(|e| e.to_string())?;
+            let _ = sync_dir(&staged_dir);
+            let _ = sync_dir(base);
+            let info = RecoveryInfo { id: staged_id.clone(), name: staged_manifest.name.clone(), saved_at: staged_manifest.saved_at.clone() };
+            Ok(InPlaceEntry { info, manifest: staged_manifest, dir: staged_dir.clone(), backup_path: staged_backup })
+        })();
+        if promoted.is_err() {
+            let _ = fs::remove_dir_all(&staged_dir);
+        }
+        promoted
     }
     fn discard_in_place_files(&self, dir: &Path) -> Result<(), String> {
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
