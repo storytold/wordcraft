@@ -359,6 +359,13 @@ impl WordApp {
         input.states(&self.command_states)
     }
 
+    /// The ribbon's second release has already queued the bound command. Upgrade that activation
+    /// when it runs, in the same order as the first release.
+    pub(crate) fn note_format_painter_double_click(ctx: &egui::Context) {
+        let key = format_painter_double_click_key(ctx);
+        ctx.data_mut(|data| data.insert_temp(key, true));
+    }
+
     /// Run what the runtime fired this frame, in order, in the window that is active. Automation
     /// goes through [`WordApp::execute`] (never asks), every other source through
     /// [`WordApp::run`]. A command fired from anything but a key hands focus back to the page,
@@ -385,7 +392,17 @@ impl WordApp {
                 self.edits = host;
                 self.edits_gesture = None;
             }
-            let result = if fired.source == FireSource::Automation { self.execute(id, params) } else { self.run(id, params) };
+            let result = if id == "edit.formatPainter" && fired.source == FireSource::Pointer && take_format_painter_double_click(ctx) {
+                // The first release can already have armed the ordinary toggle.
+                if self.session.painter.is_some() {
+                    let _ = self.run(id, json!({}));
+                }
+                self.run(id, json!({"sticky": true}))
+            } else if fired.source == FireSource::Automation {
+                self.execute(id, params)
+            } else {
+                self.run(id, params)
+            };
             if from_key && result.is_ok() {
                 crate::announce::after_shortcut(self, id, ctx);
             }
@@ -426,6 +443,17 @@ impl WordApp {
         }
         if !formatting && chord { ("edit.pasteText", json!({})) } else { ("edit.pasteFormat", params) }
     }
+}
+
+/// Not keyed by viewport: the ribbon sets the flag while drawing a window, but the command queue
+/// that drains it runs outside that window's pass, where the viewport id differs.
+fn format_painter_double_click_key(_ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique("wc_format_painter_double_click")
+}
+
+fn take_format_painter_double_click(ctx: &egui::Context) -> bool {
+    let key = format_painter_double_click_key(ctx);
+    ctx.data_mut(|data| data.remove_temp::<bool>(key)).unwrap_or(false)
 }
 
 #[cfg(test)]
