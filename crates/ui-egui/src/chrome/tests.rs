@@ -1242,7 +1242,6 @@ fn window_buttons(h: &egui_kittest::Harness<'static, WordApp>) -> usize {
 #[test]
 fn use_system_title_bar_swaps_the_window_buttons_for_the_desktop_frame() {
     use craft::ui::runtime::windows::WindowHost;
-    use craft::ui::shell::Frame;
     use egui::accesskit::Role;
     let decorations = |sent: &[egui::ViewportCommand]| {
         sent.iter().find_map(|c| match c {
@@ -1269,7 +1268,13 @@ fn use_system_title_bar_swaps_the_window_buttons_for_the_desktop_frame() {
     let read = h.state_mut().run("ui.systemTitleBar", json!({"value": false})).unwrap();
     assert_eq!(read, json!({"systemTitleBar": false, "appDrawsFrame": true}));
     crate::test_harness::frames(&mut h, 4);
-    assert_ne!(WindowHost::of(&h.ctx).frame(), Frame::Native, "the app frames the window again");
+    // Turning it off re-decides from the machine's own desktop, as at start-up (its button layout included), so
+    // the frame is the policy's for this OS: the app's on GNOME, the system's on macOS.
+    let host = WindowHost::of(&h.ctx);
+    let decided = craft::window::policy::decide_for(craft::window::Prefix::new("WORDCRAFT"), host.shell().backend, crate::app::title_bar_pref(false));
+    assert_eq!(host.frame(), decided.frame, "the window takes the frame the policy decides for the app's title bar");
+    #[cfg(target_os = "linux")]
+    assert!(matches!(host.frame(), craft::ui::shell::Frame::Integrated(_)), "the app frames the window again");
 }
 
 /// #78: where the desktop draws the frame there is nothing to choose, and the setting changes no window.
