@@ -516,16 +516,23 @@ pub(super) fn insert_with_contrast(s: &mut Session, frag: Fragment, normalize_co
     if super::paste_cells::paste_cells_with_contrast(s, &frag, normalize_contrast)? {
         return Ok(());
     }
-    insert_as_is(s, frag)
+    insert_as_is_with_contrast(s, frag, normalize_contrast)
 }
 
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
-pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
+pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    insert_as_is_with_contrast(s, frag, false)
+}
+
+pub(super) fn insert_as_is_with_contrast(s: &mut Session, mut frag: Fragment, normalize_contrast: bool) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
     let at = delete_selection(s)?;
+    if normalize_contrast {
+        super::paste_contrast::normalize_fragment(&s.doc, &at, &mut frag);
+    }
     let track = s.doc.settings.track_changes;
     let mut rid = None;
     if track {
@@ -627,6 +634,5 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
         }
     }
     unlink_sections(&mut frag.blocks);
-    super::paste_contrast::normalize_fragment(s, &mut frag);
     frag
 }

@@ -3000,7 +3000,8 @@ fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
     );
     assert_eq!(props_at(&s, 0).color, None);
 
-    // Dark document page keeps white text and clears black-on-black text to automatic.
+    // Dark document page keeps white text and replaces unreadable black-on-black text with an
+    // explicit contrasting colour (because Auto draws black without run shading).
     let mut s = self::s();
     s.doc.settings.page_color = Some(wordcraft_doc::Rgb::BLACK);
     run(
@@ -3012,7 +3013,36 @@ fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
         }),
     );
     assert_eq!(props_at(&s, 0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
-    assert_eq!(props_at(&s, 6).color, None, "black text on black page resolves to automatic");
+    assert_eq!(
+        props_at(&s, 6).color,
+        Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)),
+        "black text on black page gets explicit contrasting colour"
+    );
+    let layout = s.layout();
+    let draws = wordcraft_layout::display::page_display(&s.doc, &layout.pages[0], &Default::default());
+    let drawn_colors: Vec<(&str, wordcraft_doc::Rgb)> = draws
+        .iter()
+        .filter_map(|d| match d {
+            wordcraft_layout::display::Draw::Glyphs { text, color, .. } if !text.trim().is_empty() => Some((text.as_str(), *color)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drawn_colors, vec![("White", wordcraft_doc::Rgb::WHITE), ("Black", wordcraft_doc::Rgb::WHITE)]);
+
+    // Unshaded white page keeps automatic (`None`) drawing black for cleared white text.
+    let mut s = self::s();
+    run(&mut s, "edit.paste", json!({"text": "Auto", "html": r#"<span style="color:#ffffff">Auto</span>"#}));
+    assert_eq!(props_at(&s, 0).color, None);
+    let layout = s.layout();
+    let draws = wordcraft_layout::display::page_display(&s.doc, &layout.pages[0], &Default::default());
+    let white_page_colors: Vec<wordcraft_doc::Rgb> = draws
+        .iter()
+        .filter_map(|d| match d {
+            wordcraft_layout::display::Draw::Glyphs { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(white_page_colors, vec![wordcraft_doc::Rgb::BLACK]);
 
     // Dark-filled text box preserves white text.
     let mut s = self::s();
@@ -3062,6 +3092,132 @@ fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
     run(&mut s, "caret.docEnd", json!({}));
     run(&mut s, "edit.paste", json!({}));
     assert_eq!(props_at(&s, 4).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+}
+
+/// Edge cases for paste contrast normalisation (#8207 review):
+/// - inherited character shading from destination paragraph style keeps white text readable;
+/// - linked text boxes with disagreeing fills do not clear white text using only the first box;
+/// - non-collapsed selection resolves destination paragraph properties after deleting selection;
+/// - per-cell table-region style overrides direct white to `Auto` on an unshaded cell;
+/// - cell overwrite / row insertion defers normalisation until destination cells are kept;
+/// - table-wide `t.props.shading` (not drawn by layout) is ignored so dark text stays intact.
+#[test]
+fn paste_contrast_edge_cases_match_layout_and_selection_deletion() {
+    use wordcraft_doc::props::{CharProps, Rgb, TextColor};
+    use wordcraft_doc::styles::{PartFormat, Style, StyleKind, TablePart};
+
+    // 1. Inherited character shading on destination paragraph style keeps white text readable.
+    let mut s = self::s();
+    let mut dark_style = Style {
+        id: "DarkCharShade".into(),
+        name: "DarkCharShade".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        ..Default::default()
+    };
+    dark_style.chr.shading = Some(Rgb::BLACK);
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(dark_style);
+    s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("DarkCharShade".into());
+    run(&mut s, "edit.paste", json!({"text": "White", "html": r#"<span style="color:#ffffff">White</span>"#}));
+    assert_eq!(props_at(&s, 0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 2. Linked text boxes: white box linked to black box treats story fill as unknown and keeps white.
+    let mut s = self::s();
+    let tb1 = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": 0}}));
+    let tb2 = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    {
+        let p = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        for obj in &mut p.objects {
+            if let wordcraft_doc::para::InlineObject::Shape { story: Some(id), fill, .. } = obj {
+                if *id == tb1 {
+                    *fill = Some(wordcraft_doc::fill::Fill::solid(Rgb::WHITE));
+                } else if *id == tb2 {
+                    *fill = Some(wordcraft_doc::fill::Fill::solid(Rgb::BLACK));
+                }
+            }
+        }
+        s.doc.parts.get_mut(&tb1).unwrap().body.next = Some(tb2);
+    }
+    run(&mut s, "caret.set", json!({"pos": {"story": {"part": tb1}, "path": [0], "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "Linked", "html": r#"<span style="color:#ffffff">Linked</span>"#}));
+    let tb1_para = s.doc.para(wordcraft_doc::StoryRef::Part(tb1), &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(tb1_para.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 3. Selection from empty unshaded paragraph through end of black-shaded paragraph preserves white.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "\nDark"}));
+    s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.shading = Some(Rgb::BLACK);
+    run(
+        &mut s,
+        "select.range",
+        json!({
+            "anchor": {"block": 0, "off": 0},
+            "focus": {"block": 1, "off": 4},
+        }),
+    );
+    run(&mut s, "edit.paste", json!({"text": "White", "html": r#"<span style="color:#ffffff">White</span>"#}));
+    let p0 = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p0.props.shading, Some(Rgb::BLACK));
+    assert_eq!(p0.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 4. FirstRow table style with white text on unshaded cell forces `Some(TextColor::Auto)` instead of `None`.
+    let mut s = self::s();
+    let mut white_hdr = Style { id: "WhiteHeader".into(), name: "WhiteHeader".into(), kind: StyleKind::Table, ..Default::default() };
+    white_hdr.set_table_part(
+        TablePart::FirstRow,
+        PartFormat { chr: CharProps { color: Some(TextColor::Rgb(Rgb::WHITE)), ..Default::default() }, ..Default::default() },
+    );
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(white_hdr);
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 1}));
+    {
+        let t = s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        t.props.style = Some("WhiteHeader".into());
+        t.props.look.header_row = true;
+    }
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "Hdr", "html": r#"<span style="color:#ffffff">Hdr</span>"#}));
+    let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let hdr_p = t.rows[0].cells[0].blocks[0].as_para().unwrap();
+    assert_eq!(hdr_p.props_of_char(0).color, Some(TextColor::Auto), "must override FirstRow white style with Auto");
+
+    // 4b. Post-overwrite pass also uses FirstRow conditional style when overwriting a table cell.
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Over",
+            "html": r#"<table><tr><td style="color:#ffffff">Over</td></tr></table>"#,
+        }),
+    );
+    let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let hdr_p = t.rows[0].cells[0].blocks[0].as_para().unwrap();
+    assert_eq!(hdr_p.props_of_char(0).color, Some(TextColor::Auto), "post-overwrite must override FirstRow white style with Auto");
+
+    // 5. White text in a white HTML cell pasted into a black WordCraft cell keeps white text.
+    let mut s = self::s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().rows[0].cells[0].props.shading = Some(Rgb::BLACK);
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Cell",
+            "html": r#"<table><tr><td style="background-color:#ffffff;color:#ffffff">Cell</td></tr></table>"#,
+        }),
+    );
+    let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 6. Table-wide `t.props.shading` is not drawn by layout, so dark text in an unshaded cell stays intact.
+    let mut s = self::s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.shading = Some(Rgb::BLACK);
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "Dark", "html": r#"<span style="color:#1a1a2e">Dark</span>"#}));
+    let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, Some(TextColor::Rgb(Rgb(0x1a, 0x1a, 0x2e))));
 }
 
 /// A CF_HTML ("HTML Format") clipboard payload around `html`, with the byte offsets Windows writes.

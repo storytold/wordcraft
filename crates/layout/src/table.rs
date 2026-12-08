@@ -443,19 +443,54 @@ pub fn cell_borders(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usi
     CellBorders::new(doc, t).of(ri, ci)
 }
 
-/// The background fill colour of cell `ci` of row `ri`: the cell's own shading, the table's
-/// shading, or the table style's conditional part shading.
+/// The background fill colour of cell `ci` of row `ri`: the cell's own shading, else the table
+/// style's conditional part shading (matching what layout draws). For many cells of one table,
+/// [`CellLook`] resolves the table's style and grid width once.
 pub fn cell_fill(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usize) -> Option<Rgb> {
-    let row = t.rows.get(ri)?;
-    let cell = row.cells.get(ci)?;
-    if let Some(shading) = cell.props.shading.or(t.props.shading) {
-        return Some(shading);
+    CellLook::new(doc, t).fill(ri, ci)
+}
+
+/// Resolved table style and grid width for per-cell fill and character-style lookups on one table.
+pub struct CellLook<'a> {
+    t: &'a Table,
+    style: Option<TableStyleProps>,
+    ncols: usize,
+}
+
+impl<'a> CellLook<'a> {
+    pub fn new(doc: &wordcraft_doc::Document, t: &'a Table) -> Self {
+        let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
+        CellLook { t, style, ncols: grid_cols(t).max(1) }
     }
-    let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id))?;
-    let ncols = grid_cols(t).max(1);
-    let g = t.grid_col(ri, ci);
-    let region = region_of(t, Some(&style), ri, g, cell.span(), ncols);
-    region_look(&style, region).fill
+
+    fn region(&self, ri: usize, ci: usize) -> Option<Region> {
+        let cell = self.t.rows.get(ri)?.cells.get(ci)?;
+        let st = self.style.as_ref()?;
+        Some(region_of(self.t, Some(st), ri, self.t.grid_col(ri, ci), cell.span(), self.ncols))
+    }
+
+    /// Background fill colour of cell `ci` of row `ri`, matching the fill passed to `Placed::Fill`.
+    pub fn fill(&self, ri: usize, ci: usize) -> Option<Rgb> {
+        let cell = self.t.rows.get(ri)?.cells.get(ci)?;
+        if let Some(shading) = cell.props.shading {
+            return Some(shading);
+        }
+        let st = self.style.as_ref()?;
+        let region = self.region(ri, ci)?;
+        region_look(st, region).fill
+    }
+
+    /// The table style's base paragraph properties, if any.
+    pub fn para(&self) -> Option<&wordcraft_doc::ParaProps> {
+        self.style.as_ref().map(|s| &s.para)
+    }
+
+    /// The table style's conditional character formatting for cell `ci` of row `ri`, matching layout.
+    pub fn chr(&self, ri: usize, ci: usize) -> Option<wordcraft_doc::CharProps> {
+        let st = self.style.as_ref()?;
+        let region = self.region(ri, ci)?;
+        Some(region_text(st, region).chr)
+    }
 }
 
 /// [`cell_borders`] for the cells of one table: its style, borders and grid width resolved once.
