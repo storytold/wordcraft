@@ -751,6 +751,63 @@ fn projector_unresolved_mc_element_and_scope_attributes_surface_explicitly() {
 }
 
 #[test]
+fn projector_unknown_namespace_element_is_withheld_under_known_ignorable_strip_scope() {
+    // Review shape: known mc:Ignorable="z" strip rule in scope + entity-obscured prefix u whose
+    // URI could expand to urn:other -> must withhold <u:wrapper> and its <w:sdt/> child.
+    let known_strip_prefixed = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:other" xmlns:u="&uri;" mc:Ignorable="z"><u:wrapper><w:sdt/></u:wrapper><w:after/></w:body>"#
+    );
+    let mut p1 = MceProjector::new(&known_strip_prefixed);
+    let steps1 = project_with_ref(&mut p1).expect("unknown prefix under known Ignorable strip");
+    assert!(p1.saw_unresolved());
+    assert_eq!(
+        steps1,
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Unresolved("IgnorableScope"),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // Same under an entity-obscured default namespace declaration (xmlns="&uri;").
+    let known_strip_default = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:z="urn:other" mc:Ignorable="z"><wrapper xmlns="&uri;"><w:sdt/></wrapper><w:after/></w:body>"#
+    );
+    let mut p2 = MceProjector::new(&known_strip_default);
+    let steps2 = project_with_ref(&mut p2).expect("unknown default ns under known Ignorable strip");
+    assert!(p2.saw_unresolved());
+    assert_eq!(
+        steps2,
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Unresolved("IgnorableScope"),
+            Step::Empty(NS_W.to_string(), "after".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+
+    // When only a KEPT namespace (w14) is in mc:Ignorable, no strip rule is active, so an
+    // unknown-namespace element is not withheld for IgnorableScope.
+    let kept_only_ignorable = format!(
+        r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:w14="{NS_W14}" xmlns:u="&uri;" mc:Ignorable="w14"><u:wrapper><w:sdt/></u:wrapper></w:body>"#
+    );
+    let mut p3 = MceProjector::new(&kept_only_ignorable);
+    let steps3 = project_with_ref(&mut p3).expect("unknown prefix under kept-only Ignorable");
+    assert!(!p3.saw_unresolved());
+    assert_eq!(
+        steps3,
+        vec![
+            Step::Start(NS_W.to_string(), "body".to_string()),
+            Step::Start("<unknown>".to_string(), "wrapper".to_string()),
+            Step::Empty(NS_W.to_string(), "sdt".to_string()),
+            Step::End("<unknown>".to_string(), "wrapper".to_string()),
+            Step::End(NS_W.to_string(), "body".to_string()),
+        ]
+    );
+}
+
+#[test]
 fn projector_text_empty_ignorable_query_malformed_and_budgets() {
     // Text inside selected branch projects; text between AlternateContent branches and inside skipped subtrees drops.
     let text_xml = format!(
