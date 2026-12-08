@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::recovery::{InPlaceBackupManifest, in_place_dir, new_record_id};
+use crate::recovery::{InPlaceBackupManifest, MAX_IN_PLACE_BACKUP_BYTES, in_place_dir, lock_in_place_registration, new_record_id};
 
 /// Specific destination files on confirmed network volumes where replacement already failed and
 /// deleting the sibling staged temporary file after an in-place commit was denied
@@ -39,6 +39,10 @@ struct UndeletableInPlaceRecord {
     dev_ino: (u64, u64),
     #[cfg(unix)]
     leftover_temp_dev_ino: (u64, u64),
+    #[cfg(windows)]
+    file_id: (u32, u64),
+    #[cfg(windows)]
+    leftover_temp_file_id: (u32, u64),
     leftover_temp_fingerprint: FileFingerprint,
 }
 
@@ -427,13 +431,17 @@ fn pick_temp_path<T>(destination: &Path, kind: &str, exhausted: &str, mut try_pa
 }
 
 fn create_private_dir_mode(path: &Path) -> io::Result<()> {
-    let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        let mut b = fs::DirBuilder::new();
         b.mode(0o700);
+        b.create(path)
     }
-    b.create(path)
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new().create(path)
+    }
 }
 
 fn open_private_file_rw(path: &Path, exclusive: bool) -> io::Result<File> {
@@ -499,18 +507,6 @@ fn fingerprint_open_file(file: &mut File) -> io::Result<FileFingerprint> {
 fn fingerprint_file(path: &Path) -> io::Result<FileFingerprint> {
     let mut file = File::open(path)?;
     fingerprint_open_file(&mut file)
-}
-
-fn verify_backup_unchanged(path: &Path, expected: FileFingerprint) -> io::Result<bool> {
-    let mut file = File::open(path)?;
-    #[cfg(unix)]
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(false),
-        Err(fs::TryLockError::Error(e)) if not_supported(&e) => {}
-        Err(fs::TryLockError::Error(e)) => return Err(e),
-    }
-    Ok(fingerprint_open_file(&mut file)? == expected)
 }
 
 trait SaveOps {
@@ -602,6 +598,30 @@ fn same_unix_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     unix_dev_ino(a) == unix_dev_ino(b)
 }
 
+#[cfg(windows)]
+fn windows_file_id(path: &Path) -> Option<(u32, u64)> {
+    use winsafe::co;
+    let path_str = path.to_str()?;
+    let (hfile, _) = winsafe::HFILE::CreateFile(
+        path_str,
+        co::GENERIC::default(),
+        Some(co::FILE_SHARE::READ | co::FILE_SHARE::WRITE | co::FILE_SHARE::DELETE),
+        None,
+        co::DISPOSITION::OPEN_EXISTING,
+        co::FILE_ATTRIBUTE::NORMAL,
+        Some(co::FILE_FLAG::OPEN_REPARSE_POINT),
+        None,
+        None,
+    )
+    .ok()?;
+    let info = hfile.GetFileInformationByHandle().ok()?;
+    if info.dwFileAttributes.has(co::FILE_ATTRIBUTE::REPARSE_POINT) || info.dwFileAttributes.has(co::FILE_ATTRIBUTE::DIRECTORY) {
+        return None;
+    }
+    let file_index = info.nFileIndex();
+    (file_index != 0).then_some((info.dwVolumeSerialNumber, file_index))
+}
+
 fn confirm_leftover_temp_identity(record: &UndeletableInPlaceRecord) -> bool {
     let Ok(temp_meta) = fs::symlink_metadata(&record.leftover_temp) else {
         return false;
@@ -611,6 +631,10 @@ fn confirm_leftover_temp_identity(record: &UndeletableInPlaceRecord) -> bool {
     }
     #[cfg(unix)]
     if unix_dev_ino(&temp_meta) != record.leftover_temp_dev_ino {
+        return false;
+    }
+    #[cfg(windows)]
+    if windows_file_id(&record.leftover_temp) != Some(record.leftover_temp_file_id) {
         return false;
     }
     fingerprint_file(&record.leftover_temp).is_ok_and(|fp| fp == record.leftover_temp_fingerprint)
@@ -632,6 +656,11 @@ fn should_reuse_undeletable_in_place(destination: &Path, ops: &impl SaveOps) -> 
     }
     #[cfg(unix)]
     if unix_dev_ino(&meta) != record.dev_ino {
+        clear_undeletable_in_place_record(&record);
+        return false;
+    }
+    #[cfg(windows)]
+    if windows_file_id(destination) != Some(record.file_id) {
         clear_undeletable_in_place_record(&record);
         return false;
     }
@@ -697,6 +726,14 @@ fn record_undeletable_in_place_dest_with_dir(destination: &Path, leftover_temp: 
     let Ok(leftover_temp_fingerprint) = fingerprint_file(leftover_temp) else {
         return;
     };
+    #[cfg(windows)]
+    let Some(file_id) = windows_file_id(destination) else {
+        return;
+    };
+    #[cfg(windows)]
+    let Some(leftover_temp_file_id) = windows_file_id(leftover_temp) else {
+        return;
+    };
     let key = dest_key(destination);
     let record = UndeletableInPlaceRecord {
         path: key.clone(),
@@ -706,6 +743,10 @@ fn record_undeletable_in_place_dest_with_dir(destination: &Path, leftover_temp: 
         dev_ino: unix_dev_ino(&meta),
         #[cfg(unix)]
         leftover_temp_dev_ino: unix_dev_ino(&temp_meta),
+        #[cfg(windows)]
+        file_id,
+        #[cfg(windows)]
+        leftover_temp_file_id,
         leftover_temp_fingerprint,
     };
     if let Ok(mut paths) = IN_PLACE_UNDELETABLE_DESTS.lock() {
@@ -759,11 +800,10 @@ fn is_windows_network_path_str(p: &str) -> bool {
             (c, Some(b'?' | b'.')) => sep(c),
             _ => false,
         };
-    let drive = b.get(4).is_some_and(u8::is_ascii_alphabetic) && b.get(5) == Some(&b':') && (b.len() == 6 || sep(b.get(6)));
     if prefix {
-        return !drive;
+        return p.get(4..7).is_some_and(|s| s.eq_ignore_ascii_case("UNC")) && sep(b.get(7)) && b.get(8).is_some_and(|c| !sep(Some(c)));
     }
-    sep(b.first()) && sep(b.get(1))
+    sep(b.first()) && sep(b.get(1)) && b.get(2).is_some_and(|c| !matches!(c, b'?' | b'.' | b'\\' | b'/'))
 }
 
 #[cfg(windows)]
@@ -772,6 +812,10 @@ fn windows_drive_root(path: &Path) -> Option<String> {
     match path.components().next()? {
         Component::Prefix(prefix) => match prefix.kind() {
             Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(format!("{}:\\", drive as char)),
+            Prefix::Verbatim(name) => {
+                let name = name.to_str()?;
+                name.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{")).then(|| format!(r"\\?\{name}\"))
+            }
             _ => None,
         },
         _ => None,
@@ -1001,6 +1045,14 @@ struct PrivateBackup {
 impl PrivateBackup {
     fn create_from(dst: &mut File, destination: &Path, recovery_root: Option<&Path>) -> io::Result<Self> {
         let base = resolve_private_backup_base(recovery_root)?;
+        let dst_len = dst.metadata()?.len();
+        if dst_len > MAX_IN_PLACE_BACKUP_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("existing file exceeds {} MiB in-place recovery limit", MAX_IN_PLACE_BACKUP_BYTES >> 20),
+            ));
+        }
+        let mut reg_lock = Some(lock_in_place_registration(&base)?);
         let (id, record_dir) = create_exclusive_backup_dir(&base)?;
         let result = (|| -> io::Result<Self> {
             #[cfg(unix)]
@@ -1008,11 +1060,18 @@ impl PrivateBackup {
             let lock_path = record_dir.join("owner.lock");
             let owner_lock = open_private_file_rw(&lock_path, true)?;
             owner_lock.try_lock().map_err(|e| io::Error::other(format!("cannot lock in-place backup: {e}")))?;
+            drop(reg_lock.take());
 
             let backup_path = record_dir.join("backup.bin");
             let mut backup_file = open_private_file_rw(&backup_path, true)?;
             dst.seek(io::SeekFrom::Start(0))?;
-            io::copy(dst, &mut backup_file)?;
+            let copied = io::copy(&mut io::Read::take(&mut *dst, MAX_IN_PLACE_BACKUP_BYTES + 1), &mut backup_file)?;
+            if copied > MAX_IN_PLACE_BACKUP_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("existing file exceeds {} MiB in-place recovery limit", MAX_IN_PLACE_BACKUP_BYTES >> 20),
+                ));
+            }
             backup_file.flush()?;
             sync_file(&backup_file)?;
             drop(backup_file);
@@ -1155,7 +1214,6 @@ fn try_lock_bounded(file: &File, delays_ms: &[u64]) -> io::Result<()> {
                 }
                 None => return Err(io::Error::from(io::ErrorKind::WouldBlock)),
             },
-            Err(fs::TryLockError::Error(e)) if not_supported(&e) => return Ok(()),
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
     }
@@ -1245,15 +1303,18 @@ fn capture_protected_stamp(
     dst: File,
     destination: &Path,
     verify_after_close: bool,
-    verify_windows: impl FnOnce(&mut File) -> io::Result<()>,
+    verify_content: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<fs::Metadata> {
     #[cfg(not(windows))]
     {
-        let _ = (verify_after_close, verify_windows);
+        let mut dst = dst;
         let meta = dst.metadata()?;
         let path_meta = fs::symlink_metadata(destination)?;
         if !same_unix_file(&meta, &path_meta) {
             return Err(io::Error::other("destination was replaced during in-place save"));
+        }
+        if verify_after_close {
+            verify_content(&mut dst)?;
         }
         drop(dst);
         Ok(meta)
@@ -1270,7 +1331,7 @@ fn capture_protected_stamp(
         // Re-exclude external writers while verifying content and reading the settled metadata.
         let _write_lock = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(destination)?;
         if verify_after_close {
-            verify_windows(&mut guard)?;
+            verify_content(&mut guard)?;
         }
         guard.metadata()
     }
@@ -1487,6 +1548,66 @@ impl BackupHolder {
 
     fn cleanup_empty_dir(&self, ops: &impl SaveOps) -> io::Result<()> {
         ops.remove_dir(&self.dir)
+    }
+}
+
+enum MovedBackupState {
+    Protected { file: File, meta: fs::Metadata },
+    Unprotected { meta: fs::Metadata },
+}
+
+impl MovedBackupState {
+    fn meta(&self) -> &fs::Metadata {
+        match self {
+            Self::Protected { meta, .. } | Self::Unprotected { meta } => meta,
+        }
+    }
+}
+
+fn open_moved_backup_for_check(path: &Path) -> io::Result<MovedBackupState> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        match file.try_lock() {
+            Ok(()) => {
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "moved backup is not a regular file"));
+                }
+                Ok(MovedBackupState::Protected { file, meta })
+            }
+            Err(_) => {
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "moved backup is not a regular file"));
+                }
+                drop(file);
+                Ok(MovedBackupState::Unprotected { meta })
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let sym_meta = fs::symlink_metadata(path)?;
+        if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "moved backup is not a regular file"));
+        }
+        match OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path) {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                Ok(MovedBackupState::Protected { file, meta })
+            }
+            Err(e) if is_windows_sharing_violation(true, &e) => Ok(MovedBackupState::Unprotected { meta: sym_meta }),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(MovedBackupState::Unprotected { meta })
     }
 }
 
@@ -1740,56 +1861,88 @@ impl Temporary {
             Err(MoveAside::Untouched(leftover_dir)) => return BackupRename::DestinationUntouched { leftover_dir },
             Err(MoveAside::Failed(e)) => return BackupRename::Failed(e),
         };
-        let bak_meta = match fs::symlink_metadata(holder.path()) {
-            Ok(meta) => meta,
-            Err(meta_err) => return BackupRename::Failed(self.rollback_backup_rename(holder, destination, meta_err, ops)),
+        let mut state = match open_moved_backup_for_check(holder.path()) {
+            Ok(state) => state,
+            Err(open_err) => return BackupRename::Failed(self.rollback_backup_rename(holder, destination, open_err, ops)),
         };
-        if let Err(check_err) = check(Some(&bak_meta)) {
+        if let Err(check_err) = check(Some(state.meta())) {
+            drop(state);
             return BackupRename::Failed(self.rollback_backup_rename(holder, destination, check_err, ops));
         }
-        let bak_fingerprint = match fingerprint_file(holder.path()) {
-            Ok(fp) => Some(fp),
-            Err(fp_err) => {
-                log::warn!("could not read backup {} for verification ({fp_err}); it will be kept after replacement", holder.path().display());
-                None
-            }
+        let bak_fingerprint = match &mut state {
+            MovedBackupState::Protected { file, .. } => match fingerprint_open_file(file) {
+                Ok(fp) => match file.metadata() {
+                    Ok(meta_after) => {
+                        if let Err(check_err) = check(Some(&meta_after)) {
+                            drop(state);
+                            return BackupRename::Failed(self.rollback_backup_rename(holder, destination, check_err, ops));
+                        }
+                        Some(fp)
+                    }
+                    Err(meta_err) => {
+                        drop(state);
+                        return BackupRename::Failed(self.rollback_backup_rename(holder, destination, meta_err, ops));
+                    }
+                },
+                Err(fp_err) => {
+                    log::warn!("could not read backup {} for verification ({fp_err}); it will be kept after replacement", holder.path().display());
+                    None
+                }
+            },
+            MovedBackupState::Unprotected { .. } => None,
         };
         match retry_no_replace_move(&self.path, destination, ops) {
             Ok(()) => {
                 self.committed = true;
-                match bak_fingerprint {
-                    Some(fp) => match verify_backup_unchanged(holder.path(), fp) {
-                        Ok(true) => {
-                            if let Err(rm_err) = holder.cleanup(ops) {
+                match (&mut state, bak_fingerprint) {
+                    (MovedBackupState::Protected { file, .. }, Some(fp)) => {
+                        let verified = fingerprint_open_file(file);
+                        drop(state);
+                        match verified {
+                            Ok(now_fp) if now_fp == fp => {
+                                if let Err(rm_err) = holder.cleanup(ops) {
+                                    log::warn!(
+                                        "saved to {}, but removing the backup at {} failed ({rm_err})",
+                                        destination.display(),
+                                        holder.path().display()
+                                    );
+                                }
+                            }
+                            Ok(_) => {
                                 log::warn!(
-                                    "saved to {}, but removing the backup at {} failed ({rm_err})",
+                                    "saved to {}, but the previous file at {} changed concurrently, so it was kept",
+                                    destination.display(),
+                                    holder.path().display()
+                                );
+                            }
+                            Err(verify_err) => {
+                                log::warn!(
+                                    "saved to {}, but verifying the backup at {} failed ({verify_err}), so it was kept",
                                     destination.display(),
                                     holder.path().display()
                                 );
                             }
                         }
-                        Ok(false) => {
-                            log::warn!(
-                                "saved to {}, but the previous file at {} changed concurrently, so it was kept",
-                                destination.display(),
-                                holder.path().display()
-                            );
-                        }
-                        Err(verify_err) => {
-                            log::warn!(
-                                "saved to {}, but verifying the backup at {} failed ({verify_err}), so it was kept",
-                                destination.display(),
-                                holder.path().display()
-                            );
-                        }
-                    },
-                    None => {
+                    }
+                    (MovedBackupState::Unprotected { .. }, _) => {
+                        drop(state);
+                        log::warn!(
+                            "saved to {}, and preserved the backup at {} because exclusive backup protection is unavailable",
+                            destination.display(),
+                            holder.path().display()
+                        );
+                    }
+                    (_, None) => {
+                        drop(state);
                         log::warn!("saved to {}, and preserved the unverified backup at {}", destination.display(), holder.path().display());
                     }
                 }
                 BackupRename::Committed
             }
-            Err(install_err) => BackupRename::Failed(self.rollback_backup_rename(holder, destination, install_err, ops)),
+            Err(install_err) => {
+                drop(state);
+                BackupRename::Failed(self.rollback_backup_rename(holder, destination, install_err, ops))
+            }
         }
     }
 
@@ -2799,7 +2952,15 @@ mod tests {
         assert!(is_windows_network_path_str(r"\\nas\share\doc.docx"));
         assert!(is_windows_network_path_str(r"//nas/share/doc.docx"));
         assert!(is_windows_network_path_str(r"\\?\UNC\nas\share\doc.docx"));
+        assert!(is_windows_network_path_str(r"\\?\unc\nas\share\doc.docx"));
+        assert!(is_windows_network_path_str(r"\??\UNC\nas\share\doc.docx"));
+        assert!(is_windows_network_path_str(r"\\.\UNC\nas\share\doc.docx"));
         assert!(!is_windows_network_path_str(r"\\?\C:\Users\doc.docx"));
+        assert!(!is_windows_network_path_str(r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\doc.docx"));
+        assert!(!is_windows_network_path_str(r"\\?\GLOBALROOT\Device\HarddiskVolume1\doc.docx"));
+        assert!(!is_windows_network_path_str(r"\\.\PhysicalDrive0"));
+        assert!(!is_windows_network_path_str(r"\??\C:\Users\doc.docx"));
+        assert!(!is_windows_network_path_str(r"\\?"));
 
         let mountinfo = "\
 22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
@@ -2815,8 +2976,9 @@ mod tests {
     #[test]
     fn persistent_recovery_root_never_uses_temp_dir() {
         let tmp = std::env::temp_dir();
-        let profile = persistent_recovery_root_with(|k| (k == "WORDCRAFT_PROFILE_DIR").then(|| "/var/tmp/wc-profile".into())).unwrap();
-        assert_eq!(profile, PathBuf::from("/var/tmp/wc-profile/recovery"));
+        let profile_dir = if cfg!(windows) { r"C:\var\tmp\wc-profile" } else { "/var/tmp/wc-profile" };
+        let profile = persistent_recovery_root_with(|k| (k == "WORDCRAFT_PROFILE_DIR").then(|| profile_dir.into())).unwrap();
+        assert_eq!(profile, PathBuf::from(profile_dir).join("recovery"));
 
         let none = persistent_recovery_root_with(|_| None);
         assert!(none.is_none(), "missing env must fail closed instead of falling back to temp_dir");
@@ -3018,5 +3180,88 @@ mod tests {
         assert!(!should_reuse_undeletable_in_place(&path, &RealOps));
         assert!(!probe_dir.exists(), "probe dir must be cleaned up even when leftover_temp is already gone");
         clear_undeletable_in_place_dest(&path);
+    }
+
+    #[test]
+    fn private_backup_refuses_file_exceeding_300_mib_limit() {
+        let d = Scratch::new();
+        let rec = d.0.join("recovery");
+        let path = d.target();
+        let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        f.set_len(MAX_IN_PLACE_BACKUP_BYTES + 1).unwrap();
+        let err = match PrivateBackup::create_from(&mut f, &path, Some(&rec)) {
+            Ok(_) => panic!("expected oversized file to be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("300 MiB"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_capture_protected_stamp_verifies_after_capturing_stamp() {
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Expected bytes.").unwrap();
+        let f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut saw_same_stamp = false;
+        let meta = capture_protected_stamp(f, &path, true, |guard| {
+            let expected = fs::metadata(&path)?;
+            saw_same_stamp = same_unix_file(&guard.metadata()?, &expected);
+            file_equals_bytes(guard, b"Expected bytes.").map_err(WriteNewError::into_io)
+        })
+        .unwrap();
+        assert!(saw_same_stamp);
+        assert_eq!(meta.len(), b"Expected bytes.".len() as u64);
+
+        let f2 = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let err = capture_protected_stamp(f2, &path, true, |guard| file_equals_bytes(guard, b"Different bytes.").map_err(WriteNewError::into_io))
+            .unwrap_err();
+        assert!(err.to_string().contains("modified concurrently"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_aside_retains_backup_when_lock_protection_is_unavailable() {
+        struct MoveAsideOnlyOps {
+            destination: PathBuf,
+        }
+        impl SaveOps for MoveAsideOnlyOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && to.exists() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+        }
+
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original locked.").unwrap();
+        let lock_holder = OpenOptions::new().read(true).open(&path).unwrap();
+        lock_holder.lock().unwrap();
+
+        let mut ops = MoveAsideOnlyOps { destination: path.clone() };
+        let save = SavePolicy { fallback: FallbackPolicy::ReplaceOnly, conditional: true, recovery_root: None };
+        let meta = prepared(&path, b"Replacement.").commit_with_ops(&path, save, &mut |_| Ok(()), &mut ops).unwrap();
+        assert_eq!(meta.len(), b"Replacement.".len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), b"Replacement.");
+        let backup_dir = fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).expect("backup dir should be kept");
+        assert_eq!(fs::read(backup_dir.join("backup.orig")).unwrap(), b"Original locked.");
     }
 }

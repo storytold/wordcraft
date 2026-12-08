@@ -744,3 +744,91 @@ fn interrupted_in_place_save_backup_is_discovered_restored_and_discarded() {
     assert!(!ip_dir2.exists());
     let _ = dest;
 }
+
+#[test]
+fn in_place_backup_survives_failed_snapshot_save_and_prunes_on_commit() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dest = files.0.join("report.docx");
+    let orig_bytes = crate::io::save_bytes("report.docx", &Document::from_text("Original before failure.")).unwrap();
+
+    let id = new_id().unwrap();
+    let ip_dir = in_place_dir(&profile.0).join(&id);
+    private_dir(&ip_dir).unwrap();
+    fs::write(ip_dir.join("backup.bin"), &orig_bytes).unwrap();
+    let manifest =
+        InPlaceBackupManifest { version: 1, id: id.clone(), destination: dest.clone(), name: "report.docx".into(), saved_at: crate::cmd::now_iso() };
+    fs::write(ip_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    // Exhaust disk budget via another record so Store::save fails before committing.
+    let blocker_id = new_id().unwrap();
+    let blocker_dir = profile.0.join(&blocker_id);
+    private_dir(&blocker_dir).unwrap();
+    let blocker_file = blocker_dir.join("snapshot-00000000000000000001.json");
+    let f = File::create(&blocker_file).unwrap();
+    f.set_len(DISK_BUDGET).unwrap();
+    drop(f);
+
+    let mut store = Store::new(profile.0.clone()).unwrap();
+    let _ = store.scan();
+    let loaded = load_retrying(&mut store, &id);
+    assert_eq!(loaded.document.plain_text(StoryRef::Body), "Original before failure.");
+    assert!(store.locks.contains_key(&(LockKind::InPlace, id.clone())));
+    assert!(!store.locks.contains_key(&(LockKind::Snapshot, id.clone())));
+
+    // Failed snapshot save must clean only the empty snapshot dir and preserve backup.bin + in-place lock.
+    let err = store.save(snapshot(&id, "Edited after restore")).unwrap_err();
+    assert!(!err.message.is_empty());
+    assert!(ip_dir.join("backup.bin").exists());
+    assert!(ip_dir.join("manifest.json").exists());
+    assert!(store.locks.contains_key(&(LockKind::InPlace, id.clone())));
+
+    // Once disk budget is available, committing the replacement snapshot prunes the in-place backup and retires its lock.
+    fs::remove_dir_all(&blocker_dir).unwrap();
+    store.save(snapshot(&id, "Edited after restore")).unwrap();
+    assert!(!ip_dir.exists());
+    assert!(!store.locks.contains_key(&(LockKind::InPlace, id.clone())));
+    assert!(store.locks.contains_key(&(LockKind::Snapshot, id)));
+}
+
+#[test]
+fn in_place_discovery_accepts_up_to_300_mib_and_rejects_above() {
+    let profile = Temp::new();
+    let id_ok = new_id().unwrap();
+    let dir_ok = in_place_dir(&profile.0).join(&id_ok);
+    private_dir(&dir_ok).unwrap();
+    let f_ok = File::create(dir_ok.join("backup.bin")).unwrap();
+    f_ok.set_len(260 << 20).unwrap();
+    drop(f_ok);
+    let m_ok = InPlaceBackupManifest {
+        version: 1,
+        id: id_ok.clone(),
+        destination: profile.0.join("big.docx"),
+        name: "big.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+    };
+    fs::write(dir_ok.join("manifest.json"), serde_json::to_vec(&m_ok).unwrap()).unwrap();
+
+    let mut store = Store::new(profile.0.clone()).unwrap();
+    store.scan().unwrap();
+    assert_eq!(store.inventory().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec![id_ok.as_str()]);
+
+    let id_over = new_id().unwrap();
+    let dir_over = in_place_dir(&profile.0).join(&id_over);
+    private_dir(&dir_over).unwrap();
+    let f_over = File::create(dir_over.join("backup.bin")).unwrap();
+    f_over.set_len(MAX_IN_PLACE_BACKUP_BYTES + 1).unwrap();
+    drop(f_over);
+    let m_over = InPlaceBackupManifest {
+        version: 1,
+        id: id_over,
+        destination: profile.0.join("too-big.docx"),
+        name: "too-big.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+    };
+    fs::write(dir_over.join("manifest.json"), serde_json::to_vec(&m_over).unwrap()).unwrap();
+
+    let mut store2 = Store::new(profile.0.clone()).unwrap();
+    assert!(store2.scan().is_err());
+    assert_eq!(store2.inventory().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec![id_ok.as_str()]);
+}

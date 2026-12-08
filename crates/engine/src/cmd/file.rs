@@ -477,9 +477,12 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
     let saves_document =
         own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str());
-    let allow_in_place = !as_copy && !encrypted && saves_document && ext != "pdf";
     #[cfg(not(target_arch = "wasm32"))]
     let recovery_root = s.recovery_root().map(std::path::Path::to_path_buf);
+    #[cfg(not(target_arch = "wasm32"))]
+    let allow_in_place = allow_in_place_save(as_copy, encrypted, saves_document, &ext, recovery_root.is_some());
+    #[cfg(target_arch = "wasm32")]
+    let allow_in_place = false;
     #[cfg(not(target_arch = "wasm32"))]
     let target = crate::io::DocumentSaveTarget { allow_in_place, recovery_root: recovery_root.as_deref() };
     #[cfg(not(target_arch = "wasm32"))]
@@ -544,6 +547,13 @@ fn is_word_2003_file(path: &std::path::Path) -> bool {
 #[cfg(target_arch = "wasm32")]
 fn is_word_2003_file(_path: &std::path::Path) -> bool {
     false
+}
+
+/// Backed-up in-place fallback is only enabled for ordinary unencrypted document saves when a
+/// recovery store is active so headless CLI/MCP runs never write profile backups implicitly.
+#[cfg(not(target_arch = "wasm32"))]
+fn allow_in_place_save(as_copy: bool, encrypted: bool, saves_document: bool, ext: &str, has_recovery: bool) -> bool {
+    !as_copy && !encrypted && saves_document && ext != "pdf" && has_recovery
 }
 
 fn save_as(s: &mut Session, v: &Value) -> CmdResult {
@@ -957,4 +967,21 @@ fn layout_summary(s: &mut Session, _: &Value) -> CmdResult {
         .collect();
     let caret = l.caret_on(&s.sel.focus, s.page_hint).map(|c| json!({"page": c.page, "x": c.x, "y": c.top, "h": c.height}));
     Ok(json!({"pages": pages, "caret": caret, "ms": l.ms}))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_saves_without_recovery_never_enable_in_place_profile_backups() {
+        let s = Session::new(Document::from_text("CLI doc"));
+        assert!(s.recovery_root().is_none());
+        assert!(!allow_in_place_save(false, false, true, "docx", s.recovery_root().is_some()));
+        assert!(allow_in_place_save(false, false, true, "docx", true));
+        assert!(!allow_in_place_save(true, false, true, "docx", true));
+        assert!(!allow_in_place_save(false, true, true, "docx", true));
+        assert!(!allow_in_place_save(false, false, true, "pdf", true));
+        assert!(!allow_in_place_save(false, false, false, "png", true));
+    }
 }

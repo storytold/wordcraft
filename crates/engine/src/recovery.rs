@@ -16,7 +16,9 @@ mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
 use desktop::{Applied, Request};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use desktop::{DocRecovery, InPlaceBackupManifest, Recovery, Slot, in_place_dir, new_record_id};
+pub(crate) use desktop::{
+    DocRecovery, InPlaceBackupManifest, MAX_IN_PLACE_BACKUP_BYTES, Recovery, Slot, in_place_dir, lock_in_place_registration, new_record_id,
+};
 
 impl Session {
     /// The recovery store folder when desktop recovery is enabled.

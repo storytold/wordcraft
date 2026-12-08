@@ -39,5 +39,10 @@ four rules:
   save existing documents on Create+Write-no-Delete SMB/NAS shares.
 - **Allow in-place fallback on any filesystem**: fixes no-delete shares, but exposes local NTFS/ext4
   documents to tearing whenever a local viewer or scanner temporarily blocks `rename`.
-- **Network-only backed-up in-place fallback registered with recovery**: keeps local disks strictly
-  atomic while supporting no-delete network shares with persistent crash recovery.
+- **Network-only backed-up in-place fallback registered with recovery**: local disks never
+  overwrite in place—they replace atomically via `rename`, or if overwrite-in-rename is refused,
+  move the original aside into an exclusive sibling backup folder (`.wordcraft-save-backup-dir-*.tmp/backup.orig`)
+  before installing the staged file (if interrupted in that window, the original remains intact in
+  that sibling folder and the staged copy remains in its sibling `.wordcraft-save-*.tmp` file).
+  Only confirmed no-delete network shares fall back to backed-up in-place writes with persistent
+  crash recovery.

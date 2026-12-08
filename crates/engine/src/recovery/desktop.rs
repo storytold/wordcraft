@@ -10,6 +10,7 @@ use wordcraft_doc::Document;
 
 const INTERVAL: Duration = Duration::from_secs(10);
 const MAX_BYTES: u64 = 256 << 20;
+pub(crate) const MAX_IN_PLACE_BACKUP_BYTES: u64 = 300 << 20;
 const MAX_RECORDS: usize = 128;
 const MAX_FILES: usize = 16;
 const MAX_MANIFEST_BYTES: u64 = 64 << 10;
@@ -71,15 +72,36 @@ struct InPlaceEntry {
     dir: PathBuf,
     backup_path: PathBuf,
 }
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LockKind {
+    Snapshot,
+    InPlace,
+}
 struct Store {
     root: PathBuf,
     entries: BTreeMap<String, Entry>,
     in_place_entries: BTreeMap<String, InPlaceEntry>,
     // Advisory locks prevent another running instance from restoring/discarding a live copy.
-    locks: BTreeMap<String, File>,
+    locks: BTreeMap<(LockKind, String), File>,
 }
 pub(crate) fn in_place_dir(root: &Path) -> PathBuf {
     root.join("in-place")
+}
+pub(crate) fn lock_in_place_registration(base: &Path) -> io::Result<File> {
+    let lock_path = base.with_file_name("in-place.lock");
+    let file = private_file(&lock_path, false)?;
+    for _ in 0..50 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    file.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+        fs::TryLockError::Error(err) => err,
+    })?;
+    Ok(file)
 }
 pub(crate) fn new_record_id() -> Result<String, String> {
     new_id()
@@ -161,19 +183,20 @@ fn read_in_place_manifest(path: &Path, expected_id: &str) -> Result<InPlaceBacku
     }
     Ok(m)
 }
-fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let limit_mib = max_bytes >> 20;
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_BYTES {
-        return Err("not a regular recovery file, or it exceeds 256 MiB".into());
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > max_bytes {
+        return Err(format!("not a regular recovery file, or it exceeds {limit_mib} MiB"));
     }
     let file = File::open(path).map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("not a regular recovery file".into());
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("recovery file exceeds 256 MiB".into());
+    file.take(max_bytes + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("recovery file exceeds {limit_mib} MiB"));
     }
     Ok(bytes)
 }
@@ -232,9 +255,10 @@ impl Store {
         self.lock_at(&self.root.join(id).join("owner.lock"))
     }
     fn acquire(&mut self, id: &str) -> Result<(), String> {
-        if !self.locks.contains_key(id) {
+        let key = (LockKind::Snapshot, id.to_string());
+        if !self.locks.contains_key(&key) {
             let lock = self.lock(id)?;
-            self.locks.insert(id.to_string(), lock);
+            self.locks.insert(key, lock);
         }
         Ok(())
     }
@@ -242,9 +266,10 @@ impl Store {
         if !id_ok(id) {
             return Err("invalid recovery id".into());
         }
-        if !self.locks.contains_key(id) {
+        let key = (LockKind::InPlace, id.to_string());
+        if !self.locks.contains_key(&key) {
             let lock = self.lock_at(&dir.join("owner.lock"))?;
-            self.locks.insert(id.to_string(), lock);
+            self.locks.insert(key, lock);
         }
         Ok(())
     }
@@ -253,7 +278,7 @@ impl Store {
         let mut unreadable = false;
         for dir in self.directories()? {
             let Some(id) = dir.file_name().and_then(std::ffi::OsStr::to_str) else { continue };
-            let guard = if self.locks.contains_key(id) {
+            let guard = if self.locks.contains_key(&(LockKind::Snapshot, id.to_string())) {
                 None
             } else {
                 match self.lock(id) {
@@ -294,7 +319,7 @@ impl Store {
             // A crash before the first commit leaves no document to recover. Reclaim
             // that slot only under a fresh lock and the discard path's entry checks.
             if Self::files(&dir)?.is_empty()
-                && let Err(e) = self.discard(id)
+                && let Err(e) = self.discard_snapshot_dir(id, &dir)
             {
                 log::warn!("recovery: cannot remove empty record: {e}");
             }
@@ -336,10 +361,19 @@ impl Store {
         Ok(unreadable)
     }
     fn scan_in_place_entry(&mut self, id: &str, dir: &Path) -> Result<Option<InPlaceEntry>, ()> {
-        let guard = if self.locks.contains_key(id) {
+        let guard = if self.locks.contains_key(&(LockKind::InPlace, id.to_string())) {
             None
         } else {
-            match self.lock_at(&dir.join("owner.lock")) {
+            let reg_lock = match lock_in_place_registration(&in_place_dir(&self.root)) {
+                Ok(f) => f,
+                Err(e) => {
+                    log::debug!("recovery in-place registration lock: {e}");
+                    return Ok(None);
+                }
+            };
+            let locked = self.lock_at(&dir.join("owner.lock"));
+            drop(reg_lock);
+            match locked {
                 Ok(f) => Some(f),
                 Err(e) => {
                     log::debug!("recovery in-place: {e}");
@@ -359,7 +393,8 @@ impl Store {
         let manifest = read_in_place_manifest(&manifest_path, id).map_err(|err| {
             log::warn!("recovery: unreadable {}: {err}", manifest_path.display());
         })?;
-        let valid_backup = fs::symlink_metadata(&backup_path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= MAX_BYTES);
+        let valid_backup =
+            fs::symlink_metadata(&backup_path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= MAX_IN_PLACE_BACKUP_BYTES);
         drop(guard);
         if !valid_backup {
             log::warn!("recovery: missing or invalid backup {}", backup_path.display());
@@ -399,9 +434,11 @@ impl Store {
         let result = self.write_snapshot(s);
         // Include failures before temp-file creation (quota checks, locking, etc.).
         // A record containing any committed generation is never removed here.
+        let dir = self.root.join(&id);
         if result.is_err()
-            && Self::files(&self.root.join(&id)).is_ok_and(|files| files.is_empty())
-            && let Err(e) = self.discard(&id)
+            && dir.exists()
+            && Self::files(&dir).is_ok_and(|files| files.is_empty())
+            && let Err(e) = self.discard_snapshot_dir(&id, &dir)
         {
             log::warn!("recovery: cannot remove failed empty record: {e}");
         }
@@ -451,11 +488,10 @@ impl Store {
                 }
             }
             let ip_dir = in_place_dir(&self.root).join(&id);
-            if ip_dir.exists() {
-                if let Err(e) = self.discard_in_place_files(&ip_dir) {
-                    log::warn!("recovery: cannot prune superseded in-place backup: {e}");
-                }
-                self.in_place_entries.remove(&id);
+            if ip_dir.exists()
+                && let Err(e) = self.discard_in_place_dir(&id, &ip_dir)
+            {
+                log::warn!("recovery: cannot prune superseded in-place backup: {e}");
             }
             Ok(())
         })();
@@ -474,7 +510,7 @@ impl Store {
             return Err("no such recovery copy".into());
         };
         self.acquire_in_place(id, &entry.dir)?;
-        let bytes = read_bounded_bytes(&entry.backup_path)?;
+        let bytes = read_bounded_bytes(&entry.backup_path, MAX_IN_PLACE_BACKUP_BYTES)?;
         match crate::io::open_bytes_with(&entry.manifest.name, &bytes, None) {
             Ok((document, _)) => Ok(Snapshot { version: 1, info: entry.info, generation: 0, document }),
             Err(e) if crate::io::needs_password(&e) => Err(format!(
@@ -506,12 +542,13 @@ impl Store {
     fn discard_in_place_dir(&mut self, id: &str, dir: &Path) -> Result<(), String> {
         if !dir.exists() {
             self.in_place_entries.remove(id);
+            self.locks.remove(&(LockKind::InPlace, id.to_string()));
             return Ok(());
         }
         self.acquire_in_place(id, dir)?;
         self.discard_in_place_files(dir)?;
         self.in_place_entries.remove(id);
-        self.locks.remove(id);
+        self.locks.remove(&(LockKind::InPlace, id.to_string()));
         let lock_path = dir.join("owner.lock");
         if lock_path.exists() {
             fs::remove_file(lock_path).map_err(|e| e.to_string())?;
@@ -558,7 +595,7 @@ impl Store {
         }
         sync_dir(dir).map_err(|e| e.to_string())?;
         self.entries.remove(id);
-        self.locks.remove(id);
+        self.locks.remove(&(LockKind::Snapshot, id.to_string()));
         fs::remove_file(dir.join("owner.lock")).map_err(|e| e.to_string())?;
         remove_record_dir(dir, |d| fs::remove_dir(d)).map_err(|e| e.to_string())?;
         sync_dir(&self.root).map_err(|e| e.to_string())?;
