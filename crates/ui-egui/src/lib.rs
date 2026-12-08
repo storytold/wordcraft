@@ -548,6 +548,8 @@ pub struct WordApp {
     /// Files picked for an add-in while it was out (a host that answers at once): (add-in, tag,
     /// path), handed to it once it is back.
     addin_picks: Vec<(&'static str, String, Option<String>)>,
+    /// Desktop hosts that parent native panels by window submit one pick at a time.
+    file_panel_queue: Option<file_dialogs::FilePanelQueue>,
     /// Whether the in-app file chooser is forced in place of the system one.
     pub(crate) fallback_chooser: bool,
     /// File › Info: the property field being typed in and the document revision after its last
