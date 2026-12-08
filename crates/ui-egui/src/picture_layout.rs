@@ -1,11 +1,14 @@
 //! Layout commands beside the selected picture, using the shared task bar and menu.
 
 use crate::WordApp;
-use craft::behavior::{IconId, overlay::Side};
+use craft::behavior::{
+    IconId,
+    overlay::{Align, Side},
+};
 use craft::pages::ui::PageBody;
 use craft::ui::buttons::IconButton;
 use craft::ui::canvas_controls::{TaskBar, TaskBarDismiss};
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::menu::Menu;
 use egui::{Rect, Ui};
 use wordcraft_doc::{Pos, para::InlineObject};
@@ -58,27 +61,33 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
     state.frame = frame;
     // Hang from the picture's top edge: the middle of its right edge belongs to the resize and rotation handles.
     let corners: Vec<_> = [picture.left_top(), picture.right_top()].into_iter().map(|p| body.view.to_doc(p)).collect();
-    TaskBar::selection(tl!("Picture").to_string(), &corners).side(Side::End).dismiss(TaskBarDismiss::Keep).show(ui, body.view.rect, |ui, _| {
-        let enabled = crate::app::command_board::command_enabled(app, "arrange.wrap");
-        let opener = IconButton::new(IconId::new("wrapText"))
-            .label(tl!("Layout Options").to_string())
-            .id_salt((app.session.document_id(), &pos))
-            .enabled(enabled)
-            .show(ui);
-        if opener.clicked() {
-            state.open = !state.open;
-        }
-        Menu::new(tl!("Layout Options").to_string())
-            .open(Bind::bound(&mut state.open))
-            .opened_by(&opener.response, Trigger::Click)
-            .show(ui, |ui, _| crate::ribbon::wrap_text_items(ui, app));
-    });
+    TaskBar::selection(tl!("Picture").to_string(), &corners).side(Side::End, Align::Center).dismiss(TaskBarDismiss::Keep).show(
+        ui,
+        body.view.rect,
+        |ui, _| {
+            let enabled = crate::app::command_board::command_enabled(app, "arrange.wrap");
+            let opener = IconButton::new(IconId::new("wrapText"))
+                .label(tl!("Layout Options").to_string())
+                .popup(PopupKind::Menu)
+                .expanded(state.open)
+                .id_salt((app.session.document_id(), &pos))
+                .enabled(enabled)
+                .show(ui);
+            if opener.clicked() {
+                state.open = !state.open;
+            }
+            Menu::new(tl!("Layout Options").to_string())
+                .open(Bind::bound(&mut state.open))
+                .opened_by(&opener.response, Trigger::Click)
+                .show(ui, |ui, _| crate::ribbon::wrap_text_items(ui, app));
+        },
+    );
     ui.data_mut(|d| d.insert_temp(key, state));
 }
 
 #[cfg(test)]
 mod tests {
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT as _, Queryable};
     use serde_json::json;
     use wordcraft_doc::para::Wrap;
 
@@ -95,14 +104,7 @@ mod tests {
         let data = wordcraft_engine::cmd::insert::base64_encode(png.get_ref());
         app.run("insert.picture", json!({"data": data})).unwrap();
         app.run("picture.size", json!({"width": 180, "height": 120})).unwrap();
-        let mut h = crate::test_harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_ui_state(
-            |ui, app: &mut WordApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_eframe(|_| app);
         steps(&mut h, 6);
         h
     }
@@ -153,6 +155,8 @@ mod tests {
     #[test]
     fn clicking_a_picture_shows_layout_options_and_escape_dismisses_the_popup() {
         let mut h = window();
+        assert!(h.get_by_label("Layout Options").accesskit_node().has_popup().is_some(), "the opener exposes its menu to screen readers");
+        assert_eq!(h.get_by_label("Layout Options").accesskit_node().data().is_expanded(), Some(false));
         let selection = h.state().session.sel.clone();
         let (pos, _) = crate::objects::selected(h.state()).unwrap();
         h.state_mut().run("caret.docEnd", json!({})).unwrap();
@@ -173,6 +177,7 @@ mod tests {
         h.get_by_label("Layout Options").click();
         steps(&mut h, 3);
         assert!(h.query_all_by_label("Square").next().is_some());
+        assert!(h.query_all_by_label("Layout Options").any(|n| n.accesskit_node().data().is_expanded() == Some(true)));
         h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
         steps(&mut h, 3);
         assert!(h.query_all_by_label("Square").next().is_none());
@@ -283,6 +288,11 @@ mod tests {
     #[test]
     fn layout_options_follows_zoom_rotation_and_scrolling() {
         let mut h = window();
+        // Leave room above the picture for scrolling: a button already clamped against the
+        // viewport's top correctly stays there while a partially visible picture moves.
+        h.state_mut().run("arrange.wrap", json!({"wrap": "inFrontOfText"})).unwrap();
+        h.state_mut().run("arrange.bounds", json!({"x": 120, "y": 200})).unwrap();
+        steps(&mut h, 6);
         assert_next_to_picture(&mut h);
         h.state_mut().run("view.zoom", json!({"value": 150})).unwrap();
         steps(&mut h, 6);
@@ -291,6 +301,7 @@ mod tests {
         steps(&mut h, 6);
         assert_next_to_picture(&mut h);
         let old = h.get_by_label("Layout Options").rect().min;
+        let old_offset = h.state().canvas.view.offset;
         let viewport = h.state().canvas.view_rect().unwrap();
         h.event(egui::Event::PointerMoved(viewport.center()));
         h.event(egui::Event::MouseWheel {
@@ -302,7 +313,12 @@ mod tests {
         });
         steps(&mut h, 12);
         assert_next_to_picture(&mut h);
-        assert!(h.get_by_label("Layout Options").rect().min.y < old.y - 10.0, "the button scrolls with the picture");
+        assert!(
+            h.get_by_label("Layout Options").rect().min.y < old.y - 10.0,
+            "the button scrolls with the picture: {old:?} -> {:?}, view {old_offset:?} -> {:?}",
+            h.get_by_label("Layout Options").rect().min,
+            h.state().canvas.view.offset
+        );
         h.event(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -1600.0),
