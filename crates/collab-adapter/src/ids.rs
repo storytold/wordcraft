@@ -324,16 +324,26 @@ impl IdMap {
         if removals.is_empty() {
             return;
         }
-        let mut prefixes = Vec::with_capacity(removals.len());
+        // The removed subtrees are looked up by prefix length: a path is inside one when its first
+        // `len` entries are a removed prefix. A set probe per distinct length is O(1) each, so a
+        // batch of two thousand cell removals does not compare every map key against every prefix.
+        let mut prefix_set: std::collections::HashSet<Vec<u32>> = std::collections::HashSet::with_capacity(removals.len());
+        let mut prefix_lens: Vec<usize> = Vec::with_capacity(removals.len());
         for (container, index) in removals {
             let mut prefix = container.clone();
             prefix.push(*index);
-            prefixes.push(prefix);
+            if !prefix_lens.contains(&prefix.len()) {
+                prefix_lens.push(prefix.len());
+            }
+            prefix_set.insert(prefix);
         }
         let gone: Vec<BlockId> = self
             .by_path
             .iter()
-            .filter(|((node_story, path), _)| *node_story == story && prefixes.iter().any(|prefix| path.starts_with(prefix)))
+            .filter(|((node_story, path), _)| {
+                *node_story == story
+                    && prefix_lens.iter().any(|len| path.len() >= *len && path.get(..*len).is_some_and(|head| prefix_set.contains(head)))
+            })
             .map(|(_, id)| *id)
             .collect();
         for id in gone {

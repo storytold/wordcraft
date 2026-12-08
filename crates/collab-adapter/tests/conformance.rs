@@ -839,3 +839,20 @@ fn crdt_updates_pass_through_lock_free_and_merge_in_any_order_or_twice() {
     assert_eq!(refused.code, RefusalCode::ReadOnly);
     assert_eq!(relay.crdt_head(), 3, "the refused submission journalled nothing");
 }
+
+#[test]
+fn a_removed_comments_id_is_not_given_to_a_new_comment() {
+    let base = document(&["hello world"]);
+    let seed = IdMap::bind(&base, 0);
+    let block = seed.id_at(0).expect("the paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Owner, &base);
+    let draft = || wordcraft_collab_adapter::session::CommentDraft { author: "alice", initials: "A", date: "2026-12-08T00:00:00Z" };
+
+    let first = alice.add_comment(block, 0, 5, "why?", draft()).expect("the comment is added");
+    alice.remove_comment(first).expect("the comment is removed");
+    // A peer that still shows the old comment must not be able to resolve the new one by its id.
+    let second = alice.add_comment(block, 0, 5, "again?", draft()).expect("the next comment is added");
+    assert!(second > first, "the removed comment's id was not handed out again: {first} then {second}");
+    assert_eq!(alice.doc.comments.len(), 1);
+}

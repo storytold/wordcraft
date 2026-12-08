@@ -327,6 +327,36 @@ is contract-shaped, and only the merge stays the shared layer's.
 Deliberately not here: applying updates to the document. That is `Texts` (craft-libs #345/#3235),
 and the adapter must not grow a second CRDT to fill the wait.
 
+## The review round: what the first fresh review found (2026-12-08)
+
+The first CodeRabbit round on the head that carries all eleven increments returned eighteen
+findings; each was checked against the code, fixed where it held, and covered by a test. The
+shapes worth remembering:
+
+- **A whole-table replacement is not one scope.** It carried only `Scope::Shape(table)`, so a
+  merge built before a peer's acknowledged typing in one of its cells overwrote that text, and a
+  nested table kept its id while its rows changed under an older positional edit. The relay now
+  widens the replacement's scopes to every paragraph and every nested table it overwrites and
+  records, so the later submission is `Stale` and is rebuilt instead (`replacement_scopes`).
+- **The grid walk counted from zero.** A row with `w:gridBefore`, or one that ended before the
+  inserted column, put the new cell somewhere other than the column, and the removal could not
+  reach it. Column insert and removal now refuse such a table before it changes; a column removal
+  also batches its cell and row removals into one `remove_many_in` pass instead of two scans per
+  cell under the room lock.
+- **Half-restored things.** A revision restore applied its fragments one by one and could fail
+  after the first; it now builds the paragraph on a copy and publishes it whole. A thread whose
+  start marker was gone removed the stories before discovering it; markers are resolved first.
+  A range that would keep one half of a content control is refused rather than duplicated.
+- **Identities.** Thread restore validates comment, part and node ids across the whole batch; a
+  new comment no longer takes a removed comment's id; `TrackInsert` refused `Gone` hands its text
+  back like `InsertText`; a refused CRDT tail keeps the join replay for the next call; the first
+  cabinet commit is checked against the etag the room opened at.
+- **Depth.** List references, comment anchors and the replacement scopes use the adapter's own
+  paragraph walk to `MAX_TABLE_DEPTH`, not `Document::para_paths` (which stops at 16).
+
+Tests: 67 unit and 23 conformance pass; clippy `-D warnings`, `fmt --check` and `xtask layers`
+(19 crates) are green on the local fallback.
+
 ## What the next increment owes
 
 1. The shared contract supersedes `seam::Session` once craft-libs #3235 lands (measured above); the

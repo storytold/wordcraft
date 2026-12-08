@@ -59,6 +59,11 @@ pub struct DocSession {
     /// join carried that have not been taken yet. The adapter never applies them: `Texts` does.
     crdt_version: u64,
     crdt_pending: Vec<CrdtDelivery>,
+    /// The next comment and part ids this replica will hand out. They only move up: a removed
+    /// comment's id is never given to a new one, so a peer that still shows the old comment cannot
+    /// address the new one.
+    comment_seq: u32,
+    part_seq: u32,
     transport: Box<dyn Session>,
 }
 
@@ -82,6 +87,8 @@ impl DocSession {
             cabinet_etag: None,
             crdt_version: join.crdt_version,
             crdt_pending: join.crdt_replay,
+            comment_seq: 0,
+            part_seq: 0,
             transport,
         };
         session.apply(&join.replay)?;
@@ -166,8 +173,10 @@ impl DocSession {
     /// layer's merge is idempotent and commutative — so a reconnect replays rather than asks for a
     /// point it does not track.
     pub fn sync_crdt(&mut self) -> Result<Vec<CrdtDelivery>, Refusal> {
-        let mut entries = std::mem::take(&mut self.crdt_pending);
+        // The tail is fetched first: a refused fetch leaves the join replay in place, so the next
+        // call still hands over the entries this one did not return.
         let tail = self.transport.crdt_updates(self.crdt_version)?;
+        let mut entries = std::mem::take(&mut self.crdt_pending);
         if let Some(last) = tail.last() {
             self.crdt_version = last.version;
         }
@@ -309,6 +318,25 @@ impl DocSession {
         self.submit(Edit::ApplyList { blocks: blocks.to_vec(), level, kind, num, abstract_id })
     }
 
+    /// A comment or part id that has never been used in this session.
+    ///
+    /// Above every id the document holds and above every id this replica has already handed out:
+    /// a removed comment keeps its id out of circulation, so a delayed command that still names it
+    /// cannot land on a new comment.
+    fn next_comment_id(&mut self) -> Result<u32, Refusal> {
+        let highest = self.doc.comments.keys().next_back().copied().map_or(0, |id| id.saturating_add(1));
+        let id = highest.max(self.comment_seq);
+        self.comment_seq = id.checked_add(1).ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "the document has no free comment id"))?;
+        Ok(id)
+    }
+
+    fn next_part_id(&mut self) -> Result<u32, Refusal> {
+        let highest = self.doc.parts.keys().next_back().copied().map_or(1, |id| id.saturating_add(1));
+        let id = highest.max(self.part_seq);
+        self.part_seq = id.checked_add(1).ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "no free part id"))?;
+        Ok(id)
+    }
+
     /// Add a comment on `from..to` of a paragraph, with `text` as its story.
     ///
     /// The part id, the comment id and the ids of the comment paragraph are this replica's
@@ -321,10 +349,8 @@ impl DocSession {
         if from > to || to > para.text.len() || !para.text.is_char_boundary(from) || !para.text.is_char_boundary(to) {
             return Err(Refusal::new(RefusalCode::BadRequest, "the comment range is past the paragraph or inside a character"));
         }
-        let part = free_id(self.doc.parts.keys().next_back().copied(), self.doc.parts.keys().copied(), 1)
-            .ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "no free part id"))?;
-        let id = free_id(self.doc.comments.keys().next_back().copied(), self.doc.comments.keys().copied(), 0)
-            .ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "no free comment id"))?;
+        let part = self.next_part_id()?;
+        let id = self.next_comment_id()?;
         let ids = self.ids.allocate_many(1)?;
         let comment = Comment {
             author: who.author.to_owned(),
@@ -354,10 +380,8 @@ impl DocSession {
         if !self.doc.comments.contains_key(&root) {
             return Err(Refusal::new(RefusalCode::Gone, "the comment being replied to is gone"));
         }
-        let part = free_id(self.doc.parts.keys().next_back().copied(), self.doc.parts.keys().copied(), 1)
-            .ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "no free part id"))?;
-        let id = free_id(self.doc.comments.keys().next_back().copied(), self.doc.comments.keys().copied(), 0)
-            .ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "no free comment id"))?;
+        let part = self.next_part_id()?;
+        let id = self.next_comment_id()?;
         let ids = self.ids.allocate_many(1)?;
         let comment = Comment {
             author: who.author.to_owned(),
@@ -410,7 +434,9 @@ impl DocSession {
         let stories = std::iter::once(StoryRef::Body).chain(self.doc.parts.keys().map(|part| StoryRef::Part(*part)));
         let mut anchors = Vec::new();
         for story in stories {
-            for path in self.doc.para_paths(story) {
+            let Some(blocks) = self.doc.story(story) else { continue };
+            for path in crate::edit::paragraph_paths(blocks) {
+                let path = Path(path);
                 let Some(para) = self.doc.para(story, &path) else { continue };
                 let block =
                     self.ids.id_for_story(story, &path.0).ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "a comment anchor has no id"))?;
@@ -582,5 +608,87 @@ impl std::fmt::Debug for DocSession {
             .field("version", &self.version)
             .field("blocks", &self.doc.body.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod review_round_tests {
+    use super::*;
+    use crate::seam::{Accepted, Committed, CrdtDelivery, Join, Peer, Recovered};
+
+    fn delivery(version: u64) -> CrdtDelivery {
+        CrdtDelivery { version, author: "relay".to_owned(), update: vec![u8::try_from(version).unwrap_or(0)] }
+    }
+
+    /// A transport whose CRDT tail fetch fails once, the way a relay refuses a point it cannot
+    /// serve; everything else is answered as an empty session.
+    struct Flaky {
+        fail_next: bool,
+        replay: Vec<CrdtDelivery>,
+        tail: Vec<CrdtDelivery>,
+    }
+
+    impl Session for Flaky {
+        fn join(&mut self, _role: Role, _since: Option<u64>) -> Result<Join, Refusal> {
+            Ok(Join {
+                version: 0,
+                replica: 1,
+                replay: Vec::new(),
+                crdt_version: self.replay.last().map_or(0, |entry| entry.version),
+                crdt_replay: self.replay.clone(),
+                peers: Vec::new(),
+            })
+        }
+
+        fn submit(&mut self, _edit: Edit, base: u64) -> Result<Accepted, Refusal> {
+            Ok(Accepted { version: base.saturating_add(1) })
+        }
+
+        fn receive(&mut self, _since: u64) -> Result<Vec<Delivery>, Refusal> {
+            Ok(Vec::new())
+        }
+
+        fn submit_crdt(&mut self, _update: Vec<u8>) -> Result<Accepted, Refusal> {
+            Ok(Accepted { version: 1 })
+        }
+
+        fn crdt_updates(&mut self, _since: u64) -> Result<Vec<CrdtDelivery>, Refusal> {
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(Refusal::new(RefusalCode::Resync, "the tail is not served right now"));
+            }
+            Ok(self.tail.clone())
+        }
+
+        fn publish_presence(&mut self, _at: Option<String>) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        fn peers(&self) -> Vec<Peer> {
+            Vec::new()
+        }
+
+        fn recovered(&mut self) -> Vec<Recovered> {
+            Vec::new()
+        }
+
+        fn commit(&mut self, _expected: Option<&str>) -> Result<Committed, CommitRefusal> {
+            Err(CommitRefusal::new(CommitRefusalCode::Unavailable, "no cabinet here"))
+        }
+
+        fn lease(&self) -> Option<Lease> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_refused_crdt_tail_keeps_the_join_replay_for_the_next_call() {
+        let transport = Flaky { fail_next: true, replay: vec![delivery(1), delivery(2)], tail: vec![delivery(3)] };
+        let mut session = DocSession::attach("peer", Role::Editor, Document::new(), Box::new(transport)).expect("the join");
+        assert!(session.sync_crdt().is_err(), "the tail fetch is refused");
+        let entries = session.sync_crdt().expect("the retry");
+        let versions: Vec<u64> = entries.iter().map(|entry| entry.version).collect();
+        assert_eq!(versions, vec![1, 2, 3], "the join replay is still handed over, then the tail");
+        assert_eq!(session.crdt_version(), 3);
     }
 }
