@@ -314,7 +314,7 @@ const MAX_SYSTEM_FONT_BYTES: usize = 256 << 20;
 /// Most local fonts looked at, installed or not (already available, unreadable, too big).
 const MAX_SYSTEM_FONTS_TRIED: u32 = 4000;
 
-/// Most failed local fonts named (index and error) in the one summary warning.
+/// Most failed local fonts named (index and reason) in the one summary warning.
 const MAX_SKIPPED_FONT_EXAMPLES: usize = 3;
 
 /// Local fonts skipped because reading them failed: a count and a few examples, logged once.
@@ -325,10 +325,10 @@ struct SkippedFonts {
 }
 
 impl SkippedFonts {
-    fn record(&mut self, index: u32, error: String) {
+    fn record(&mut self, index: u32, reason: &str) {
         self.count += 1;
         if self.examples.len() < MAX_SKIPPED_FONT_EXAMPLES {
-            self.examples.push(format!("local font {index}: {error}"));
+            self.examples.push(format!("local font {index}: {reason}"));
         }
     }
 
@@ -356,8 +356,8 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
         };
         let fonts_promise = match query_fn.call0(&window) {
             Ok(p) => js_sys::Promise::from(p),
-            Err(e) => {
-                log::warn!("queryLocalFonts call failed: {e:?}");
+            Err(_) => {
+                log::warn!("queryLocalFonts call failed");
                 messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("Local font access was denied.").to_string());
                 ctx.request_repaint();
                 return;
@@ -365,8 +365,8 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
         };
         let fonts_val = match wasm_bindgen_futures::JsFuture::from(fonts_promise).await {
             Ok(val) => val,
-            Err(e) => {
-                log::warn!("queryLocalFonts promise rejected: {e:?}");
+            Err(_) => {
+                log::warn!("queryLocalFonts promise rejected");
                 messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("Local font access was denied.").to_string());
                 ctx.request_repaint();
                 return;
@@ -385,33 +385,33 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
             let font_data = font_list.get(i);
             let blob_fn = match js_sys::Reflect::get(&font_data, &wasm_bindgen::JsValue::from_str("blob")) {
                 Ok(f) => f,
-                Err(e) => {
-                    skipped.record(i, format!("no blob accessor: {e:?}"));
+                Err(_) => {
+                    skipped.record(i, "blob accessor failed");
                     continue;
                 }
             };
             if !blob_fn.is_function() {
-                skipped.record(i, "blob is not a function".to_string());
+                skipped.record(i, "blob is not a function");
                 continue;
             }
             let blob_val = match js_sys::Function::from(blob_fn).call0(&font_data) {
                 Ok(v) => v,
-                Err(e) => {
-                    skipped.record(i, format!("blob() failed: {e:?}"));
+                Err(_) => {
+                    skipped.record(i, "blob call failed");
                     continue;
                 }
             };
             let blob_js = match wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(blob_val)).await {
                 Ok(v) => v,
-                Err(e) => {
-                    skipped.record(i, format!("blob promise rejected: {e:?}"));
+                Err(_) => {
+                    skipped.record(i, "promise rejected");
                     continue;
                 }
             };
             let blob = match blob_js.dyn_into::<web_sys::Blob>() {
                 Ok(b) => b,
-                Err(e) => {
-                    skipped.record(i, format!("blob() did not return a Blob: {e:?}"));
+                Err(_) => {
+                    skipped.record(i, "cast failed");
                     continue;
                 }
             };
@@ -422,8 +422,8 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
             }
             let array_buffer = match wasm_bindgen_futures::JsFuture::from(blob.array_buffer()).await {
                 Ok(b) => b,
-                Err(e) => {
-                    skipped.record(i, format!("reading the font failed: {e:?}"));
+                Err(_) => {
+                    skipped.record(i, "read failed");
                     continue;
                 }
             };

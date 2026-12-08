@@ -98,8 +98,8 @@ pub fn load_all(ctx: egui::Context) {
                 let Some(name) = keys.get(i).as_string() else { continue };
                 let bytes = match values.get(i).dyn_into::<js_sys::Uint8Array>() {
                     Ok(b) => b,
-                    Err(e) => {
-                        log::warn!("stored font {name} is not a byte array: {e:?}");
+                    Err(_) => {
+                        log::warn!("stored font entry {i} is not a byte array");
                         continue;
                     }
                 };
