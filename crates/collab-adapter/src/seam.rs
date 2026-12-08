@@ -100,7 +100,7 @@ pub struct Accepted {
 }
 
 /// An operation the relay sequenced, in the order every replica applies it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Delivery {
     pub version: u64,
     /// The peer whose submission it was. The relay supplies it; a submission never names its
@@ -110,7 +110,7 @@ pub struct Delivery {
 }
 
 /// The state a joining peer receives.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Join {
     /// The relay's sequence state. A joiner reconciles with the persistent counter, never with a
     /// fresh zero (RFC-0020, constraint 2).

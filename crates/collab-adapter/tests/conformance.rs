@@ -7,13 +7,13 @@
 
 use std::sync::Arc;
 
-use wordcraft_collab_adapter::edit::{Edit, EditError};
+use wordcraft_collab_adapter::edit::{Edit, EditError, FormatPatch};
 use wordcraft_collab_adapter::ids::BlockId;
 use wordcraft_collab_adapter::relay::MockRelay;
 use wordcraft_collab_adapter::seam::{RefusalCode, Role, Session};
 use wordcraft_collab_adapter::session::DocSession;
 use wordcraft_doc::props::CharProps;
-use wordcraft_doc::{Block, Document, Paragraph, StoryRef};
+use wordcraft_doc::{Block, Cell, Document, Paragraph, Path, Run, StoryRef, Table};
 
 fn document(texts: &[&str]) -> Document {
     let mut doc = Document::new();
@@ -35,6 +35,33 @@ fn attach(relay: &MockRelay, peer: &str, role: Role, base: &Document) -> DocSess
 
 fn pages(doc: &Document) -> usize {
     wordcraft_engine::Session::new(doc.clone()).layout().pages.len()
+}
+
+/// A body with one paragraph above a 2×2 table whose cells read A, B, C, D.
+fn table_document() -> Document {
+    let mut doc = Document::new();
+    doc.body.clear();
+    doc.body.push(Arc::new(Block::Para(Paragraph::with_text("table below", CharProps::default()))));
+    let mut table = Table::new(2, 2, 200.0);
+    table.rows[0].cells[0] = Cell::with_text("A");
+    table.rows[0].cells[1] = Cell::with_text("B");
+    table.rows[1].cells[0] = Cell::with_text("C");
+    table.rows[1].cells[1] = Cell::with_text("D");
+    doc.body.push(Arc::new(Block::Table(table)));
+    doc
+}
+
+fn table_of(doc: &Document) -> &Table {
+    doc.table(StoryRef::Body, &Path(vec![1])).expect("the table")
+}
+
+fn cell_text(doc: &Document, row: usize, col: usize) -> String {
+    table_of(doc)
+        .rows
+        .get(row)
+        .and_then(|row| row.cells.get(col))
+        .map(|cell| cell.blocks.iter().filter_map(|block| block.as_para()).map(Paragraph::plain_text).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default()
 }
 
 /// One line of the long document: long enough that two of them fill a line of body text, which is
@@ -271,4 +298,105 @@ fn docx_with_part(paragraphs: usize, part: &str, probe: &[u8]) -> Vec<u8> {
         zw.add(name, bytes, craft_zip::Compression::Deflated).expect("the fixture packs");
     }
     zw.finish().expect("the fixture closes")
+}
+
+#[test]
+fn formatting_crosses_the_relay_and_a_stale_run_list_is_refused() {
+    let base = document(&["Hello world"]);
+    let ids = wordcraft_collab_adapter::ids::IdMap::bind(&base, 0);
+    let block = ids.id_at(0).expect("an id");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    let bold = Run { len: 5, props: CharProps { bold: Some(true), ..CharProps::default() } };
+    let rest = Run { len: 6, props: CharProps::default() };
+    let patch = FormatPatch { runs: Some(vec![bold, rest]), ..FormatPatch::default() };
+    alice.submit(Edit::SetFormat { block, patch: Box::new(patch) }).expect("alice bolds the first word");
+    bob.sync().expect("bob syncs");
+    let seen = bob.doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+    assert_eq!(seen.runs.first().and_then(|run| run.props.bold), Some(true), "the formatting reached bob");
+    assert_eq!(alice.text(), bob.text(), "formatting changes no text");
+
+    // A run list that does not cover the text is refused before anything is sequenced, so a
+    // formatting edit built on a text that has since changed cannot land on the new text.
+    let before = relay.head();
+    let short = vec![Run { len: 5, props: CharProps::default() }];
+    let stale_patch = FormatPatch { runs: Some(short), ..FormatPatch::default() };
+    let refused = bob.submit(Edit::SetFormat { block, patch: Box::new(stale_patch) }).expect_err("the runs cover half the text");
+    assert_eq!(refused.code, RefusalCode::BadRequest);
+    assert_eq!(relay.head(), before, "nothing was sequenced for the refused formatting");
+
+    // Paragraph properties travel the same way.
+    let mut props = wordcraft_doc::props::ParaProps::default();
+    props.align = Some(wordcraft_doc::props::Align::Center);
+    bob.submit(Edit::SetFormat { block, patch: Box::new(FormatPatch { props: Some(props.clone()), ..FormatPatch::default() }) })
+        .expect("bob centres the paragraph");
+    alice.sync().expect("alice syncs");
+    let seen = alice.doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+    assert_eq!(seen.props.align, Some(wordcraft_doc::props::Align::Center), "the paragraph properties reached alice");
+}
+
+#[test]
+fn two_clients_type_in_different_cells_and_a_row_insert_lands_on_both() {
+    let base = table_document();
+    let ids = wordcraft_collab_adapter::ids::IdMap::bind(&base, 0);
+    let table = ids.id_for(&[1]).expect("the table");
+    let cell_a = ids.id_for(&[1, 0, 0, 0]).expect("cell A");
+    let cell_d = ids.id_for(&[1, 1, 1, 0]).expect("cell D");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    // Different paragraphs, same table: neither submission is stale.
+    alice.submit(Edit::InsertText { block: cell_a, at: 1, text: "!".into() }).expect("alice types in cell A");
+    bob.submit(Edit::InsertText { block: cell_d, at: 1, text: "?".into() }).expect("bob types in cell D");
+    alice.sync().expect("alice syncs");
+    bob.sync().expect("bob syncs");
+    assert_eq!(cell_text(&alice.doc, 0, 0), "A!");
+    assert_eq!(cell_text(&alice.doc, 1, 1), "D?");
+    assert_eq!(alice.text(), bob.text());
+
+    // A row lands between the two, and bob's cell keeps its id across the shift.
+    alice.insert_row(table, 1, 0).expect("the row lands");
+    bob.sync().expect("bob syncs");
+    assert_eq!(table_of(&bob.doc).rows.len(), 3);
+    bob.submit(Edit::InsertText { block: cell_d, at: 2, text: "more".into() }).expect("bob still types in cell D");
+    alice.sync().expect("alice syncs");
+    assert_eq!(cell_text(&alice.doc, 2, 1), "D?more", "the cell kept its id and its text");
+    assert_eq!(cell_text(&alice.doc, 1, 0), "", "the inserted row was copied empty");
+    assert_eq!(alice.text(), bob.text());
+    assert_eq!(body_text(&relay.document().expect("the relay document")), body_text(&alice.doc));
+}
+
+#[test]
+fn a_removed_row_returns_with_its_content_through_its_inverse() {
+    let base = table_document();
+    let ids = wordcraft_collab_adapter::ids::IdMap::bind(&base, 0);
+    let table = ids.id_for(&[1]).expect("the table");
+    let row = table_of(&base).rows[1].clone();
+    let carried: Vec<BlockId> = wordcraft_collab_adapter::ids::row_paths(&row)
+        .into_iter()
+        .map(|relative| {
+            let mut node = vec![1u32, 1];
+            node.extend(relative);
+            ids.id_for(&node).expect("every node of the row has an id")
+        })
+        .collect();
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    alice.submit(Edit::RemoveRow { table, index: 1 }).expect("alice removes the row");
+    bob.sync().expect("bob applies the removal");
+    assert_eq!(table_of(&bob.doc).rows.len(), 1, "the row is gone on both replicas");
+
+    // The inverse the undo stack stores puts the row back with its cells and their text.
+    alice.submit(Edit::InsertRow { table, index: 1, row, ids: carried }).expect("the inverse lands");
+    bob.sync().expect("bob applies the restore");
+    assert_eq!(table_of(&alice.doc).rows.len(), 2);
+    assert_eq!(cell_text(&alice.doc, 1, 0), "C");
+    assert_eq!(cell_text(&alice.doc, 1, 1), "D");
+    assert_eq!(alice.text(), bob.text());
+    assert_eq!(body_text(&relay.document().expect("the relay document")), body_text(&alice.doc));
 }

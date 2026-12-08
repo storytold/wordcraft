@@ -189,7 +189,7 @@ impl Room {
 
     fn submit(&mut self, peer: &str, edit: Edit, base: u64) -> Result<Accepted, Refusal> {
         if let Some(block) = edit.text_block()
-            && self.ids.index(block).is_some()
+            && self.ids.path(block).is_some()
             && self.touched.get(&block).is_some_and(|version| *version > base)
         {
             return Err(Refusal::new(RefusalCode::Stale, format!("the paragraph {} changed after version {base}", block)));
@@ -215,7 +215,9 @@ impl Room {
                 Err(Refusal::new(RefusalCode::Gone, "the block was removed by an acknowledged edit"))
             }
             Err(EditError::Unsupported) => Err(Refusal::new(RefusalCode::Unsupported, "the adapter does not model this block or edit")),
-            Err(error @ (EditError::BadOffset | EditError::LastParagraph)) => Err(Refusal::new(RefusalCode::BadRequest, error.to_string())),
+            Err(error @ (EditError::BadOffset | EditError::LastParagraph | EditError::Mismatch | EditError::Exhausted)) => {
+                Err(Refusal::new(RefusalCode::BadRequest, error.to_string()))
+            }
         }
     }
 }
@@ -229,7 +231,7 @@ fn recoverable(edit: &Edit) -> Option<(BlockId, &str)> {
     match edit {
         Edit::InsertText { block, text, .. } => Some((*block, text.as_str())),
         Edit::InsertParagraph { id, text, after: Some(_) } => Some((*id, text.as_str())),
-        Edit::InsertParagraph { .. } | Edit::DeleteRange { .. } | Edit::RemoveParagraph { .. } => None,
+        _ => None,
     }
 }
 

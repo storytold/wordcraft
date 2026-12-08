@@ -20,10 +20,10 @@
 //! caller rebuilds the edit against the paragraph's text after syncing — resubmitting the same
 //! bytes can address characters somebody else inserted.
 
-use wordcraft_doc::Document;
+use wordcraft_doc::{Document, Path, StoryRef};
 
-use crate::edit::{Edit, apply};
-use crate::ids::{BlockId, IdMap};
+use crate::edit::{Edit, apply, column_cells_created};
+use crate::ids::{BlockId, IdMap, row_paths};
 use crate::seam::{Delivery, Peer, Recovered, Refusal, RefusalCode, Role, Session};
 
 /// A joined replica of the document.
@@ -117,6 +117,29 @@ impl DocSession {
         let id = self.next_block_id()?;
         self.submit(Edit::InsertParagraph { after, id, text: text.to_owned() })?;
         Ok(id)
+    }
+
+    /// Insert a row into `table` at row `index`, copied the way the document copies a row
+    /// (formatting and cell widths from row `like`, empty text), and mint the ids of everything
+    /// the row holds.
+    pub fn insert_row(&mut self, table: BlockId, index: usize, like: usize) -> Result<usize, Refusal> {
+        let path = self.ids.path(table).ok_or_else(|| Refusal::new(RefusalCode::Gone, "the table is gone"))?.to_vec();
+        let current = self.doc.table(StoryRef::Body, &Path(path)).ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the node is not a table"))?;
+        let mut copy = current.clone();
+        copy.insert_row(index, like);
+        let row = copy.rows.get(index).cloned().ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "the row index is past the table"))?;
+        let ids = self.ids.allocate_many(row_paths(&row).len())?;
+        self.submit(Edit::InsertRow { table, index, row, ids })?;
+        Ok(index)
+    }
+
+    /// Insert a grid column at `index`, minting the ids of every cell it creates.
+    pub fn insert_column(&mut self, table: BlockId, index: usize) -> Result<usize, Refusal> {
+        let path = self.ids.path(table).ok_or_else(|| Refusal::new(RefusalCode::Gone, "the table is gone"))?.to_vec();
+        let current = self.doc.table(StoryRef::Body, &Path(path)).ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the node is not a table"))?;
+        let ids = self.ids.allocate_many(column_cells_created(current, index).saturating_mul(2))?;
+        self.submit(Edit::InsertColumn { table, index, ids })?;
+        Ok(index)
     }
 
     /// Apply every operation the relay sequenced after this replica's version.

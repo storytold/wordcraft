@@ -22,19 +22,24 @@
 //! on the collaboration branch stays the source of the backend, and it implements the same trait
 //! without the app knowing which one is in use.
 //!
-//! What the adapter edits, in this increment, is the body's top-level blocks: text inside a
-//! paragraph, the removal of a paragraph and the insertion of one. Everything the branch's
-//! `collab-doc` does beyond that (tables, parts, lists, formatting and their inverses) stays
-//! app-side and moves behind the same seam in the next increment, not here.
+//! The adapter addresses every node of the body, not only the top-level blocks: a table, its rows,
+//! its cells and the paragraphs inside a cell each carry an id ([`ids`]), so typing in a cell is an
+//! ordinary text edit and a table edit names the table by id. This increment edits text, character
+//! and paragraph formatting, and the table structure it can reverse exactly — row insert and
+//! remove, column insert, and the removal of a plain empty column. Parts, lists, merged cells,
+//! content-carrying column removal and the fragment-carrying text inverse stay app-side and move
+//! behind the same seam next.
 //!
-//! ## The five conformance cases
+//! ## The conformance cases
 //!
-//! `tests/conformance.rs` runs the cases `docs/collab/adapters.md` names for the first increment:
-//! two clients converge and a late joiner catches up; a client reconnects and replays the journal
-//! it missed; a structural removal and a text edit on the same scope have one outcome on every
-//! replica and the typed text comes back to its author; a viewer is refused at the seam and at the
-//! backend; a 100-page document keeps its pagination across the session and round-trips through
-//! `.docx` together with a part the model does not read.
+//! `tests/conformance.rs` runs the cases `docs/collab/adapters.md` names: two clients converge and
+//! a late joiner catches up; a client reconnects and replays the journal it missed; a structural
+//! removal and a text edit on the same scope have one outcome on every replica and the typed text
+//! comes back to its author; a viewer is refused at the seam and at the backend; a 100-page
+//! document keeps its pagination across the session and round-trips through `.docx` together with
+//! a part the model does not read; two clients format one paragraph and a stale run list is
+//! refused; two clients type in different table cells, a row insert lands on both, and a removed
+//! row comes back with its content through its inverse.
 
 pub mod edit;
 pub mod ids;
@@ -42,7 +47,7 @@ pub mod relay;
 pub mod seam;
 pub mod session;
 
-pub use edit::{Edit, EditError, Effect, apply};
+pub use edit::{Edit, EditError, Effect, FormatPatch, apply};
 pub use ids::{BlockId, IdMap};
 pub use relay::{MockClient, MockRelay};
 pub use seam::{Accepted, Delivery, Join, Peer, Recovered, Refusal, RefusalCode, Role, Session};
