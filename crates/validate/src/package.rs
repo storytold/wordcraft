@@ -1948,7 +1948,8 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
 /// Provenance carried from the OPC container walk to each visited child declaration.
 #[derive(Clone, Copy)]
 struct OpcElemProvenance {
-    /// The element's start-tag bytes overlapped a span produced by content entity substitution.
+    /// The element's start-tag bytes or its enclosing root container overlapped a span produced by
+    /// content entity substitution.
     from_entity_expansion: bool,
     /// The part contained an unmodelled DOCTYPE (such as `ATTLIST`, parameter entity, or external
     /// subset) that may supply attribute defaults absent from the source bytes.
@@ -2013,6 +2014,7 @@ fn parse_opc_children(
     let mut buf = Vec::new();
     let mut depth = 0usize;
     let mut valid_root = false;
+    let mut root_from_entity = false;
     let mut roots = 0usize;
     let mut inventory_complete = text.chars().all(craft_xml::is_xml_char);
     let mut at_start = true;
@@ -2056,14 +2058,18 @@ fn parse_opc_children(
                         && opc_attributes_valid(res, &e, &mut namespace_work);
                 }
                 if depth == 0 {
+                    let Some(elem_from_entity) = range_cursor.overlaps(event_start, event_end, guard) else {
+                        return (false, false);
+                    };
                     roots += 1;
                     valid_root = recognized && local.as_ref() == container;
+                    root_from_entity = elem_from_entity;
                 } else if valid_root && recognized {
                     if depth == 1 {
-                        let Some(from_entity_expansion) = range_cursor.overlaps(event_start, event_end, guard) else {
+                        let Some(elem_from_entity) = range_cursor.overlaps(event_start, event_end, guard) else {
                             return (false, false);
                         };
-                        let prov = OpcElemProvenance { from_entity_expansion, doctype_unmodelled };
+                        let prov = OpcElemProvenance { from_entity_expansion: elem_from_entity || root_from_entity, doctype_unmodelled };
                         inventory_complete &= visit(&e, prov);
                     } else if container == b"Relationships" && local.as_ref() == b"Relationship" {
                         // A known declaration in the wrong location was discarded.
@@ -2915,5 +2921,81 @@ mod tests {
         assert_eq!(rp.rels[1].target_value(), Some(&AttrValue::Clean(String::new())));
         assert_eq!(rp.rels[2].kind_value(), None);
         assert_eq!(rp.rels[2].target_abs_operative(), None);
+    }
+
+    #[test]
+    fn load_rels_rejects_and_taints_substituted_container_markup() {
+        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+
+        // Separate entity references supplying opening and closing Relationships tags around a
+        // literal Relationship: unbalanced entity replacement markup must not certify the child.
+        let split_container = format!(
+            concat!(
+                r#"<!DOCTYPE Relationships ["#,
+                r#"<!ENTITY open '<Relationships xmlns="{ns}">'>"#,
+                r#"<!ENTITY close '</Relationships>'>"#,
+                r#"]>"#,
+                r#"&open;<Relationship Id="rLit" Type="{ty}" Target="media/a.png"/>&close;"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+        );
+        let (pkg, _) = load_package_with_doc_rels(&split_container, crate::Limits::default());
+        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        assert!(rp.is_some());
+        let Some(rp) = rp else { return };
+        assert!(rp.rels.is_empty(), "split substituted container must not certify a literal child");
+        assert!(rp.incomplete);
+        assert!(!rp.inventory_complete);
+
+        // Unbalanced closing tag inside an entity closing a literal wrapper before a literal child
+        // must also be rejected rather than elevating the child to depth 1.
+        let unbalanced_wrapper = format!(
+            concat!(
+                r#"<!DOCTYPE Relationships [<!ENTITY close '</Wrapper>'>]>"#,
+                r#"<Relationships xmlns="{ns}"><Wrapper>&close;"#,
+                r#"<Relationship Id="rLit" Type="{ty}" Target="media/a.png"/>"#,
+                r#"</Relationships>"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+        );
+        let (pkg, _) = load_package_with_doc_rels(&unbalanced_wrapper, crate::Limits::default());
+        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        assert!(rp.is_some());
+        let Some(rp) = rp else { return };
+        assert!(rp.rels.is_empty(), "unbalanced wrapper-closing entity must not certify a child");
+        assert!(rp.incomplete);
+
+        // A balanced entity supplying the entire <Relationships> container still taints its child.
+        let whole_container = format!(
+            concat!(
+                r#"<!DOCTYPE Relationships ["#,
+                r#"<!ENTITY all '<Relationships xmlns="{ns}"><Relationship Id="rIn" Type="{ty}" Target="media/a.png"/></Relationships>'>"#,
+                r#"]>&all;"#,
+            ),
+            ns = rels_ns,
+            ty = rel_type,
+        );
+        let (pkg, _) = load_package_with_doc_rels(&whole_container, crate::Limits::default());
+        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        assert!(rp.is_some());
+        let Some(rp) = rp else { return };
+        assert_eq!(rp.rels.len(), 1);
+        assert!(rp.rels[0].target_value().is_some_and(AttrValue::is_obscured));
+        assert_eq!(rp.rels[0].target_mode(), &RelTargetMode::Unknown);
+        assert_eq!(rp.rels[0].target_abs_operative(), None);
+
+        // Defense-in-depth at `parse_rels`: even if a substituted span covers only the root start
+        // tag while the child bytes are outside the span, `root_from_entity` taints the child.
+        let open_tag = format!(r#"<Relationships xmlns="{rels_ns}">"#);
+        let xml = format!(r#"{open_tag}<Relationship Id="rLit" Type="{rel_type}" Target="media/a.png"/></Relationships>"#);
+        let mut guard = ParseGuard::new(1000, 64);
+        let (rels, _, _, _) = parse_rels("word", &xml, &[(0, open_tag.len())], 100, &mut guard);
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].id_value(), Some(&AttrValue::Escaped("rLit".to_string(), RefKindMask::GENERAL_ENTITY)));
+        assert_eq!(rels[0].target_mode(), &RelTargetMode::Unknown);
+        assert_eq!(rels[0].target_abs_operative(), None);
     }
 }

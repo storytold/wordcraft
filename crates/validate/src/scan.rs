@@ -4309,8 +4309,33 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<ExpandedContent> {
     Some(ExpandedContent { text: out, substituted_ranges })
 }
 
+enum EntityTag<'a> {
+    Open(&'a str),
+    Close(&'a str),
+    Empty,
+}
+
+/// Classify a tag inside an internal general entity's replacement text (`depth > 0`) for
+/// XML 1.0 §4.3.2 balanced-element enforcement, rejecting markup declarations (`<!...`).
+fn classify_entity_tag(tag: &str) -> Option<EntityTag<'_>> {
+    if tag.starts_with("<!") {
+        return None;
+    }
+    if let Some(close_rest) = tag.strip_prefix("</") {
+        let close_name = close_rest.strip_suffix('>')?.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        return Some(EntityTag::Close(close_name));
+    }
+    if tag.ends_with("/>") {
+        return Some(EntityTag::Empty);
+    }
+    let inner = tag.get(1..tag.len().saturating_sub(1))?;
+    let name = inner.split(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '/')).next()?;
+    (!name.is_empty()).then_some(EntityTag::Open(name))
+}
+
 /// Append `src` with its entity references in content replaced by their replacement text (see
-/// [`expand_content_entities`]); `None` when it cannot be done within the bounds.
+/// [`expand_content_entities`]); `None` when it cannot be done within the bounds or when an
+/// entity replacement text contains unbalanced element markup.
 /// `work_done` is incremented by the total bytes walked (source + intermediate expansions),
 /// and must not exceed `work_limit`. Top-level substituted output spans are recorded in
 /// `substituted_ranges`.
@@ -4325,7 +4350,7 @@ fn expand_into(
 ) -> Option<()> {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,type.BTreeMap*1,type.Vec*1";
+        collections: "field.bytes*1,type.BTreeMap*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -4336,6 +4361,7 @@ fn expand_into(
     if depth > 4 {
         return None;
     }
+    let mut open_tags = Vec::new();
     let mut at = 0;
     while at < src.len() {
         let rest = src.get(at..)?;
@@ -4366,7 +4392,15 @@ fn expand_into(
                     _ => {}
                 }
             }
-            length?
+            let tag_len = length?;
+            if depth > 0 {
+                match classify_entity_tag(rest.get(..tag_len)?)? {
+                    EntityTag::Open(name) => open_tags.push(name),
+                    EntityTag::Close(name) if open_tags.pop() != Some(name) => return None,
+                    EntityTag::Close(_) | EntityTag::Empty => {}
+                }
+            }
+            tag_len
         } else if rest.starts_with('&') {
             let semi = rest.find(';')?;
             let name = rest.get(1..semi)?;
@@ -4399,6 +4433,9 @@ fn expand_into(
             return None;
         }
         at += span;
+    }
+    if depth > 0 && !open_tags.is_empty() {
+        return None;
     }
     Some(())
 }
