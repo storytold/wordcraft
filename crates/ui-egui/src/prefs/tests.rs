@@ -201,9 +201,12 @@ fn the_old_theme_keys_leave_the_file_after_the_copy() {
         crate::test_harness::pass(&ctx, &mut a, egui::RawInput::default());
     }
     assert!(matches!(a.flush_prefs(), Some(Ok(()))), "the preferences save");
-    let file =
-        std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| std::fs::read_to_string(e.path()).unwrap_or_default()).collect::<String>();
-    assert!(!file.lines().any(|l| l.starts_with("theme") || l.starts_with("animations")), "both keys left the file:\n{file}");
+    let reread = open(&dir);
+    let (theme, animations) = {
+        let store = reread.lock();
+        (store.get().legacy_theme, store.get().legacy_animations)
+    };
+    assert_eq!((theme, animations), (None, None), "both keys left the file");
     let b = app().with_settings(open(&dir));
     assert!(b.legacy_appearance.is_none(), "a second start copies nothing");
     let _ = std::fs::remove_dir_all(&dir);

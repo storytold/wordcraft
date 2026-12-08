@@ -2,6 +2,7 @@
 //! and Dark Theme submenus, Next Mode, Import, Appearance Settings) drawn as menu items that run `app.theme`.
 
 use craft::menu::{ItemKind, Node, ThemeLabels, ThemeMenu};
+use craft::ui::contract::{Props as _, Show as _};
 use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::env::Env;
