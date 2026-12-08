@@ -1270,7 +1270,7 @@ fn complete_internal_targets(pkg: &Package) -> Option<CompleteSet<String>> {
     if !ownership_discovery_complete(pkg) || !pkg.collapsed_names.is_empty() || pkg.rels.iter().any(|rp| !rp.inventory_complete) {
         return None;
     }
-    let targets = pkg.rels.iter().flat_map(|rp| &rp.rels).filter_map(|rel| rel.target_abs_legacy().map(str::to_ascii_lowercase));
+    let targets = pkg.rels.iter().flat_map(|rp| &rp.rels).filter_map(|rel| rel.target_abs.as_deref().map(str::to_ascii_lowercase));
     Observed::complete(targets.collect()).into_complete_set()
 }
 
@@ -1972,7 +1972,7 @@ fn retain_skipped_text_xml_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>
     let by_id = package::relationship_bindings(rp);
     ids.retain(|id| match by_id.resolve(id.as_str()) {
         Resolution::One(rel) => {
-            rel.target_abs_legacy().and_then(|target| pkg.content_types.of(target)).is_some_and(|ct| ct.eq_ignore_ascii_case("text/xml"))
+            rel.target_abs.as_deref().and_then(|target| pkg.content_types.of(target)).is_some_and(|ct| ct.eq_ignore_ascii_case("text/xml"))
         }
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => false,
     });
@@ -2000,7 +2000,7 @@ fn retain_native_ink_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capp
     };
     let by_id = package::relationship_bindings(rp);
     let is_ink = |rel: &package::Rel| {
-        rel.target_abs_legacy().and_then(|target| pkg.content_types.of(target)).is_some_and(|ct| ct.eq_ignore_ascii_case("application/inkml+xml"))
+        rel.target_abs.as_deref().and_then(|target| pkg.content_types.of(target)).is_some_and(|ct| ct.eq_ignore_ascii_case("application/inkml+xml"))
     };
     let ink_targets = by_id.values().any(&is_ink);
     ids.retain(|id| matches!(by_id.resolve(id.as_str()), Resolution::One(rel) if is_ink(rel)));
@@ -2240,7 +2240,7 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
                 continue;
             }
             let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
-            let Some(target) = rel.target_abs_legacy() else { continue };
+            let Some(target) = &rel.target_abs else { continue };
             let Some(ct) = pkg.content_types.of(target) else { continue };
             if !ct.eq_ignore_ascii_case("text/xml") {
                 acc.add(
@@ -2313,7 +2313,7 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
         }
         for r in &rp.rels {
             let Some(role) = relationship_role(r.role.kind()) else { continue };
-            let Some(target) = r.target_abs_legacy() else { continue };
+            let Some(target) = &r.target_abs else { continue };
             if let Resolution::One(name) = package::canonical_entry(pkg, target) {
                 roles.entry(name.to_ascii_lowercase()).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
             }
@@ -2390,7 +2390,7 @@ fn check_rels(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("REL-DANGLING");
     for rp in &pkg.rels {
         for r in &rp.rels {
-            let Some(target) = r.target_abs_legacy() else { continue };
+            let Some(target) = &r.target_abs else { continue };
             // An unexamined archive suffix may still contain this target.
             if match package::canonical_entry(pkg, target) {
                 Resolution::One(_) => false,
@@ -2520,7 +2520,7 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                         r.value, rel.kind
                     ),
                 );
-            } else if let Some(target) = rel.target_abs_legacy() {
+            } else if let Some(target) = &rel.target_abs {
                 // The relationship resolves and targets an internal part. Only the next conclusion
                 // depends on the manifest: when its content could not be read the target's declared
                 // type is unknown, not absent, so it is skipped. (The non-image-relationship and
@@ -2609,7 +2609,7 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
         return;
     };
     for r in &rp.rels {
-        let Some(target) = r.target_abs_legacy() else { continue };
+        let Some(target) = &r.target_abs else { continue };
         let ct = pkg.content_types.of(target);
         if ct.is_none() && pkg.content_types.incomplete {
             continue;
@@ -2774,7 +2774,7 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         let bindings = package::relationship_bindings(rp);
         for r in &rp.rels {
             let first_with_id = bindings.is_first(r);
-            let Some(target) = r.target_abs_legacy() else { continue };
+            let Some(target) = &r.target_abs else { continue };
             let Some(kind) = r.role.kind() else { continue };
             let Some(want) = fixed_rel_content_type(kind) else { continue };
             if matches!(kind, "header" | "footer") && !is_non_main_owner {
@@ -2810,9 +2810,9 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             };
             let part = match canonical_entry(pkg, target) {
                 Resolution::One(name) => name,
-                Resolution::Absent => target.to_string(),
-                Resolution::Unknown(_) => target.to_string(),
-                Resolution::Ambiguous(_) => target.to_string(),
+                Resolution::Absent => target.clone(),
+                Resolution::Unknown(_) => target.clone(),
+                Resolution::Ambiguous(_) => target.clone(),
             };
             acc.add_graded(
                 "CT-MISMATCH",
@@ -3234,13 +3234,13 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
                         rel.role.kind().unwrap_or(&rel.kind)
                     ),
                 ),
-                Resolution::One(rel) if rel.external_legacy() || rel.target_abs_legacy().is_none() => acc.add(
+                Resolution::One(rel) if rel.external || rel.target_abs.is_none() => acc.add(
                     "REF-HEADER",
                     Some(part.clone()),
                     format!("w:{element} r:id {id} in {part} resolves to an external relationship with no internal target"),
                 ),
                 Resolution::One(rel) => {
-                    if let Some(target) = rel.target_abs_legacy() {
+                    if let Some(target) = &rel.target_abs {
                         let ct = pkg.content_types.of(target);
                         if (!pkg.content_types.incomplete || ct.is_some()) && ct != Some(want_ct) {
                             acc.add(
@@ -3274,10 +3274,10 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
     };
     let mut target: Option<&str> = None;
     for r in &rp.rels {
-        if r.external_legacy() || r.role.kind() != Some(kind) {
+        if r.external || r.role.kind() != Some(kind) {
             continue;
         }
-        if let Some(t) = r.target_abs_legacy() {
+        if let Some(t) = r.target_abs.as_deref() {
             if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
                 return Resolution::Ambiguous("distinct official targets compete");
             }
@@ -4663,7 +4663,7 @@ fn possible_drawing_targets(pkg: &Package, xml: &XmlScan) -> Option<CompleteSet<
             .flatten()
             .and_then(|facts| Observed::complete(facts.references.prefix().iter().map(|r| &r.value).collect()).into_complete_set());
         for rel in &rp.rels {
-            if let Some(target) = rel.target_abs_legacy()
+            if let Some(target) = &rel.target_abs
                 && !ids.as_ref().is_some_and(|ids| ids.missing(&&rel.id))
             {
                 targets.insert(target.to_ascii_lowercase());
@@ -4910,7 +4910,7 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
     for rp in &pkg.rels {
         for r in &rp.rels {
             if r.role.kind() == Some(kind)
-                && let Some(t) = r.target_abs_legacy()
+                && let Some(t) = &r.target_abs
             {
                 set.insert(t.to_ascii_lowercase());
             }

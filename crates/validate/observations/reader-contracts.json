@@ -813,33 +813,6 @@
         ]
       },
       "type": "xml.rs::AttrValue"
-    },
-    {
-      "derive": "Debug",
-      "generics": "",
-      "shape": {
-        "enum": [
-          {
-            "fields": [],
-            "variant": "DefaultInternal"
-          },
-          {
-            "fields": [
-              {
-                "attributes": [],
-                "name": null,
-                "type": "crate::xml::AttrValue"
-              }
-            ],
-            "variant": "Explicit"
-          },
-          {
-            "fields": [],
-            "variant": "Unknown"
-          }
-        ]
-      },
-      "type": "package.rs::RelTargetMode"
     }
   ]
 }

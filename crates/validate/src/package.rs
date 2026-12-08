@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Cursor, Read};
 
-use crate::xml::{AttrValue, XmlReader};
+use crate::xml::XmlReader;
 use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, PrefixDeclaration, ResolveResult};
 
@@ -88,134 +88,40 @@ pub(crate) struct Entry {
 
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
 /// Duplicate declarations are recorded too, for `CT-DUP-DEFAULT`/`CT-DUP-OVERRIDE`.
-///
-/// Explicitly separates two views:
-/// - **Operative view** ([`operative_complete`](Self::operative_complete), [`of_value`](Self::of_value),
-///   [`of_operative`](Self::of_operative)): populated **if and only if** `[Content_Types].xml`
-///   satisfied the closed part-level `opc_part_operative_clean` predicate on its original,
-///   unexpanded XML bytes (no DOCTYPE, no general entities, full XML 1.0 + Namespaces 1.0
-///   well-formedness, zero truncation, and only `<Override>`/`<Default>` children with their
-///   required attributes present). When unclean, both operative maps are cleared and all operative
-///   lookups withhold (`None`).
-/// - **Legacy view** ([`of`](Self::of), [`incomplete`](Self::incomplete),
-///   [`dup_defaults`](Self::dup_defaults), [`dup_overrides`](Self::dup_overrides)): prefix-survival
-///   manifest view preserved for unmigrated callers (`CT-*`, reachability, XML classification).
-///   Skips insertions under unmodelled DOCTYPEs (`ATTLIST`, `%pe;`, external DTD) and marks
-///   `incomplete = true` on unreadable keys/values.
 #[derive(Default)]
 pub(crate) struct ContentTypes {
-    legacy_overrides: HashMap<String, String>,
-    /// Later declarations were not examined; absence and Default fallbacks are unestablished
-    /// in the legacy manifest view.
+    overrides: HashMap<String, String>,
+    /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
-    legacy_defaults: HashMap<String, String>,
+    defaults: HashMap<String, String>,
     /// Extensions with more than one Default entry (lowercased).
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
     pub dup_overrides: BTreeSet<String>,
-    operative_overrides: HashMap<String, AttrValue>,
-    operative_defaults: HashMap<String, AttrValue>,
-    operative_complete: bool,
 }
 
 impl ContentTypes {
-    /// Whether `[Content_Types].xml` satisfied the closed `opc_part_operative_clean` predicate in
-    /// full. When `false`, the entire operative manifest view is withheld.
-    pub(crate) fn operative_complete(&self) -> bool {
-        self.operative_complete
-    }
-
-    /// Clear the legacy manifest maps (used when an unmodelled DOCTYPE makes all manifest entries
-    /// unestablished for legacy consumers as well).
-    fn clear_legacy(&mut self) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.legacy_defaults*1,field.legacy_overrides*1";
-            scope: "legacy manifest tables under an unmodelled DOCTYPE";
-            loss: "unmodelled DOCTYPE (ATTLIST, parameter entity, external subset)";
-            fallback: "clear legacy tables so legacy ContentTypes::of withholds";
-            package_loss: "independent";
-        }
-
-        self.legacy_overrides.clear();
-        self.legacy_defaults.clear();
-    }
-
-    /// Clear the entire operative manifest view so all operative lookups withhold (`None`).
-    fn clear_operative(&mut self) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.operative_defaults*1,field.operative_overrides*1";
-            scope: "operative manifest tables gated by opc_part_operative_clean";
-            loss: "any opc_part_operative_clean clause failure";
-            fallback: "clear operative tables so all operative lookups withhold";
-            package_loss: "independent";
-        }
-
-        self.operative_complete = false;
-        self.operative_overrides.clear();
-        self.operative_defaults.clear();
-    }
-
-    /// The operative content type of `part` (a package path, leading `/` ignored), preserving
-    /// parse-level reference taint (`Clean` vs `Escaped(_, PREDEFINED_XML | CHAR_REF)`).
-    /// Returns `None` whenever [`operative_complete`](Self::operative_complete) is `false`.
-    pub(crate) fn of_value(&self, part: &str) -> Option<&AttrValue> {
-        observation_contract! {
-            rules: "-";
-            collections: "field.operative_defaults*1,field.operative_overrides*1";
-            scope: "source-local bounded extraction; no implicit document owner";
-            loss: "source unavailable or malformed; DOCTYPE/entity/WFC/schema violation; XML event/depth/entry budget";
-            fallback: "withhold the entire operative manifest view when opc_part_operative_clean fails";
-            package_loss: "independent";
-        }
-
-        if !self.operative_complete {
-            return None;
-        }
-        let part = part.trim_start_matches('/').to_ascii_lowercase();
-        if let Some(t) = self.operative_overrides.get(&part) {
-            return Some(t);
-        }
-        let ext = part.rsplit_once('.').map(|(_, e)| e)?;
-        self.operative_defaults.get(ext)
-    }
-
-    /// The operative content type string of `part` when `[Content_Types].xml` satisfied
-    /// `opc_part_operative_clean`, or `None` when withheld or undeclared.
-    pub(crate) fn of_operative(&self, part: &str) -> Option<&str> {
-        self.of_value(part).and_then(AttrValue::operative)
-    }
-
-    /// **Legacy manifest view** for unmigrated callers: the effective content type of `part`
-    /// (a package path, leading `/` ignored). Delegates to [`of_operative`](Self::of_operative)
-    /// when `[Content_Types].xml` is clean, and otherwise falls back to the legacy prefix-survival
-    /// tables (`legacy_overrides` / `legacy_defaults` gated by `incomplete`). New checks must use
-    /// [`operative_complete`](Self::operative_complete), [`of_value`](Self::of_value), or
-    /// [`of_operative`](Self::of_operative).
+    /// The effective content type of `part` (a package path, leading `/` ignored).
     pub fn of(&self, part: &str) -> Option<&str> {
         observation_contract! {
             rules: "-";
-            collections: "field.incomplete*1,field.legacy_defaults*1,field.legacy_overrides*1";
+            collections: "field.defaults*1,field.incomplete*1,field.overrides*1";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
             package_loss: "independent";
         }
 
-        if self.operative_complete() {
-            return self.of_operative(part);
-        }
         let part = part.trim_start_matches('/').to_ascii_lowercase();
-        if let Some(t) = self.legacy_overrides.get(&part) {
-            return Some(t.as_str());
+        if let Some(t) = self.overrides.get(&part) {
+            return Some(t);
         }
         // An unexamined Override can supersede any recorded Default.
         if self.incomplete {
             return None;
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
-        self.legacy_defaults.get(ext).map(String::as_str)
+        self.defaults.get(ext).map(String::as_str)
     }
 }
 
@@ -245,142 +151,19 @@ impl RelationKind {
     }
 }
 
-/// Mode of a `<Relationship>` declaration in the operative view.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RelTargetMode {
-    /// No `TargetMode` attribute was present in a clean DOCTYPE-free `.rels` part satisfying
-    /// `opc_part_operative_clean`; OPC Part 2 §9.3 defaults this to Internal.
-    DefaultInternal,
-    /// Explicit `TargetMode` attribute in a clean `.rels` part, carrying parse-level reference
-    /// taint (`Clean` vs `Escaped(_, PREDEFINED_XML | CHAR_REF)`).
-    Explicit(AttrValue),
-    /// The enclosing `.rels` part failed `opc_part_operative_clean` (any DOCTYPE, general entity,
-    /// XML/namespace well-formedness error, budget cap, or structural schema violation), so the
-    /// entire part's operative view is withheld.
-    Unknown,
-}
-
-impl RelTargetMode {
-    /// Whether this target mode is operatively `External` (`Some(true)`), operatively internal
-    /// (`Some(false)`), or unknown/withheld (`None`).
-    pub(crate) fn operative_is_external(&self) -> Option<bool> {
-        match self {
-            Self::DefaultInternal => Some(false),
-            Self::Explicit(val) => val.operative().map(|m| m.eq_ignore_ascii_case("External")),
-            Self::Unknown => None,
-        }
-    }
-}
-
 /// One relationship.
-///
-/// Explicitly separates two views:
-/// - **Operative view** (`id_value`, `kind_value`, `target_value`, `target_mode`,
-///   `external_operative`, `target_abs_operative`): populated **if and only if** the enclosing
-///   [`RelsPart`] satisfied `opc_part_operative_clean` in full (`RelsPart::operative_complete()`).
-///   When the enclosing part is unclean, every `Rel` in it has `id_value == None`,
-///   `kind_value == None`, `target_value == None`, and `target_mode == RelTargetMode::Unknown`.
-/// - **Legacy view** (`id`, `kind`, `role`, `external_legacy`, `target_abs_legacy`): prefix-survival
-///   view populated from entity-expanded relationships and empty-string placeholders for omitted
-///   attributes, preserved for unmigrated consumers pending Word measurement.
 pub(crate) struct Rel {
-    /// Legacy lexical `Id` string (includes entity-expanded declarations).
     pub id: crate::scan::RelId,
-    /// Legacy `Type` string (includes entity-expanded declarations and `""` when omitted).
     pub kind: String,
-    /// Legacy derived role parsed from `kind` (inherits entity-expanded and placeholder `kind`).
     pub role: RelationKind,
-    /// Resolved package path for internal targets (legacy view); `None` for external ones.
-    target_abs: Option<String>,
-    external: bool,
-    /// Parse-level taint-carrying attribute values populated iff the enclosing `.rels` part
-    /// satisfied `opc_part_operative_clean`; otherwise cleared to `None` / `RelTargetMode::Unknown`.
-    id_value: Option<AttrValue>,
-    kind_value: Option<AttrValue>,
-    target_value: Option<AttrValue>,
-    target_mode: RelTargetMode,
-}
-
-impl Rel {
-    /// Withhold all operative fields on this relationship (used when the enclosing `.rels` part
-    /// fails `opc_part_operative_clean`).
-    fn clear_operative(&mut self) {
-        self.id_value = None;
-        self.kind_value = None;
-        self.target_value = None;
-        self.target_mode = RelTargetMode::Unknown;
-    }
-
-    /// The operative `Id` attribute value with parse-level taint (`None` when the enclosing
-    /// `.rels` part failed `opc_part_operative_clean`).
-    pub(crate) fn id_value(&self) -> Option<&AttrValue> {
-        self.id_value.as_ref()
-    }
-
-    /// The operative `Type` attribute value with parse-level taint (`None` when the enclosing
-    /// `.rels` part failed `opc_part_operative_clean`).
-    pub(crate) fn kind_value(&self) -> Option<&AttrValue> {
-        self.kind_value.as_ref()
-    }
-
-    /// The operative `Target` attribute value with parse-level taint (`None` when the enclosing
-    /// `.rels` part failed `opc_part_operative_clean`).
-    pub(crate) fn target_value(&self) -> Option<&AttrValue> {
-        self.target_value.as_ref()
-    }
-
-    /// The operative `TargetMode` state (`RelTargetMode::Unknown` when the enclosing `.rels` part
-    /// failed `opc_part_operative_clean`).
-    pub(crate) fn target_mode(&self) -> &RelTargetMode {
-        &self.target_mode
-    }
-
-    /// Whether this relationship is operatively external (`Some(true)`), operatively internal
-    /// (`Some(false)`), or withheld (`None`) when the enclosing `.rels` part failed
-    /// `opc_part_operative_clean`.
-    pub(crate) fn external_operative(&self) -> Option<bool> {
-        let id_ok = self.id_value().is_some_and(AttrValue::is_operative);
-        let kind_ok = self.kind_value().is_some_and(AttrValue::is_operative);
-        let target_ok = self.target_value().is_some_and(AttrValue::is_operative);
-        if !id_ok || !kind_ok || !target_ok {
-            return None;
-        }
-        self.target_mode().operative_is_external()
-    }
-
-    /// Legacy external flag for unmigrated consumers. Preserves pre-PR-3 behaviour on
-    /// entity-expanded relationships and omitted `TargetMode` under an unmodelled DOCTYPE
-    /// (follow-up measurement owed). New checks must use [`external_operative`](Self::external_operative).
-    pub(crate) fn external_legacy(&self) -> bool {
-        self.external_operative().unwrap_or(self.external)
-    }
-
-    /// Resolved internal target path when the enclosing `.rels` part satisfied
-    /// `opc_part_operative_clean` and the relationship is internal; `None` when external or when
-    /// the part's operative view is withheld. New checks must use this accessor.
-    pub(crate) fn target_abs_operative(&self) -> Option<&str> {
-        match self.external_operative() {
-            Some(false) => self.target_abs.as_deref(),
-            Some(true) | None => None,
-        }
-    }
-
-    /// Legacy resolved internal target path for unmigrated consumers. Preserves pre-PR-3 behaviour
-    /// on entity-expanded relationships and omitted `TargetMode` under an unmodelled DOCTYPE
-    /// (follow-up measurement owed). New checks must use [`target_abs_operative`](Self::target_abs_operative).
-    pub(crate) fn target_abs_legacy(&self) -> Option<&str> {
-        self.target_abs_operative().or(self.target_abs.as_deref())
-    }
+    /// Resolved package path for internal targets; `None` for external ones.
+    pub target_abs: Option<String>,
+    pub external: bool,
 }
 
 /// Bind lexical relationship IDs consistently: the first declaration in XML order wins.
 /// Duplicate declarations still produce REL-DUP-ID, and every declaration retains its
 /// independent target/type checks. Reordering duplicate declarations changes binding evidence.
-///
-/// Note: this index is a **legacy view** over `Rel::id` (including entity-expanded declarations)
-/// and `RelsPart::incomplete`. Callers requiring operative-only provenance must check each
-/// resolved [`Rel`]'s operative accessors and must not infer target absence from an
-/// operative-filtered subset.
 pub(crate) fn relationship_bindings(rp: &RelsPart) -> RelationshipBindings<'_> {
     observation_contract! {
         rules: "-";
@@ -392,8 +175,7 @@ pub(crate) fn relationship_bindings(rp: &RelsPart) -> RelationshipBindings<'_> {
     }
 
     let mut bindings = HashMap::new();
-    let rels = rp.operative_rels().unwrap_or(rp.rels.as_slice());
-    for rel in rels {
+    for rel in &rp.rels {
         bindings.entry(rel.id.as_str()).or_insert(rel);
     }
     RelationshipBindings { first: bindings, complete: !rp.incomplete }
@@ -438,47 +220,13 @@ impl<'a> RelationshipBindings<'a> {
 }
 
 /// One `.rels` part.
-///
-/// Explicitly separates the clean-part **operative view** ([`operative_complete`](Self::operative_complete),
-/// [`operative_rels`](Self::operative_rels)) from the **legacy view** (`rels`, `incomplete`,
-/// `inventory_complete`) preserved for unmigrated consumers.
 pub(crate) struct RelsPart {
     pub name: String,
-    /// Legacy relationship list (may contain entity-expanded declarations and placeholder fields).
     pub rels: Vec<Rel>,
-    /// Later relationships were not examined, so missing IDs/kinds are unknown (legacy traversal bit).
+    /// Later relationships were not examined, so missing IDs/kinds are unknown.
     pub incomplete: bool,
-    /// Legacy inventory-completeness bit for negative package-wide target lookups over the legacy
-    /// relationship view. Can be `true` on a part whose internal entities were expanded by
-    /// `scan::expand_content_entities`; callers must NOT combine `inventory_complete` with an
-    /// operative-filtered subset (such as `Rel::target_abs_operative()`) to infer target absence.
+    /// A negative package-wide target lookup requires a well-formed OPC container with no lost declarations.
     pub inventory_complete: bool,
-    /// Whether this `.rels` part's original, unexpanded XML bytes satisfied the closed
-    /// `opc_part_operative_clean` predicate in full. When `false`, [`operative_rels`](Self::operative_rels)
-    /// returns `None` and every [`Rel`] in `rels` has all operative fields withheld.
-    operative_complete: bool,
-}
-
-impl RelsPart {
-    /// Whether this `.rels` part satisfied `opc_part_operative_clean` in full.
-    pub(crate) fn operative_complete(&self) -> bool {
-        self.operative_complete
-    }
-
-    /// Operative relationship declarations when [`operative_complete`](Self::operative_complete)
-    /// is `true`, or `None` when the entire part's operative view was withheld.
-    pub(crate) fn operative_rels(&self) -> Option<&[Rel]> {
-        observation_contract! {
-            rules: "-";
-            collections: "field.rels*1";
-            scope: "one relationships part gated by opc_part_operative_clean";
-            loss: "source unavailable or malformed; DOCTYPE/entity/WFC/schema violation; XML event/depth/entry budget";
-            fallback: "return None so operative consumers withhold the entire part";
-            package_loss: "independent";
-        }
-
-        self.operative_complete().then_some(self.rels.as_slice())
-    }
 }
 
 /// Everything loaded from a package once.
@@ -515,7 +263,7 @@ pub(crate) struct Package {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*4,field.incomplete*2,field.rels*1,type.Vec*2";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -648,9 +396,22 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.add("PKG-NO-CONTENT-TYPES", None, "the package has no [Content_Types].xml part, so part content types cannot be resolved".to_string());
     }
     let mut content_types = ContentTypes { incomplete: !content_types_present && entries_truncated, ..ContentTypes::default() };
-    if let Some(e) = ct_at.and_then(|i| entries.get(i)) {
-        load_content_types_entry(e, &mut content_types, acc);
+    let mut ct_guard = ParseGuard::new(limits.events, limits.depth);
+    if let Some(e) = ct_at.and_then(|i| entries.get(i))
+        && let Some(text) = &e.decoded
+        && parse_content_types(text, &mut content_types, limits.entries, &mut ct_guard)
+    {
+        content_types.incomplete = true;
+        acc.note(format!("[Content_Types].xml declares more than {} entries; later ones were not recorded", limits.entries));
+        acc.set_incomplete();
     }
+    if ct_guard.exhausted() {
+        content_types.incomplete = true;
+        acc.note(format!("[Content_Types].xml exceeded the XML {} budget; later declarations were not recorded", ct_guard.budget()));
+        acc.set_incomplete();
+    }
+
+    content_types.incomplete |= ct_at.and_then(|i| entries.get(i)).is_some_and(|e| e.content_unavailable);
     if content_types.incomplete {
         // Parser errors suppress manifest-dependent checks just as budget stops do.
         acc.note("[Content_Types].xml declarations were not fully examined; dependent absence checks were skipped".to_string());
@@ -689,8 +450,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let main = package_rels
-        .and_then(|rp| rp.rels.iter().find(|r| !r.external_legacy() && is_office_document_relationship(&r.kind)))
-        .and_then(Rel::target_abs_legacy)
+        .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
+        .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
     let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
@@ -766,10 +527,10 @@ fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> b
     let Some(rp) = rp else { return false };
     let mut target: Option<&str> = None;
     for r in &rp.rels {
-        if r.external_legacy() || !matches(&r.kind) {
+        if r.external || !matches(&r.kind) {
             continue;
         }
-        if let Some(t) = r.target_abs_legacy() {
+        if let Some(t) = r.target_abs.as_deref() {
             if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
                 return true;
             }
@@ -801,8 +562,8 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
             return Resolution::Unknown("glossaryDocument relationships were not fully examined");
         }
         if let Some(rp) = rp
-            && let Some(r) = rp.rels.iter().find(|r| !r.external_legacy() && r.role.kind() == Some("glossaryDocument"))
-            && let Some(t) = r.target_abs_legacy()
+            && let Some(r) = rp.rels.iter().find(|r| !r.external && r.role.kind() == Some("glossaryDocument"))
+            && let Some(t) = &r.target_abs
             && let Some(name) = canonical(entries, t)
         {
             return Resolution::One(name);
@@ -933,7 +694,7 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
     for rp in rels {
         for r in &rp.rels {
             if is_xml_relationship_kind(&r.kind)
-                && let Some(t) = r.target_abs_legacy()
+                && let Some(t) = &r.target_abs
             {
                 role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
@@ -981,9 +742,9 @@ fn no_main_message(package_rels: Option<&RelsPart>) -> String {
     let Some(rp) = package_rels else {
         return "the package has no _rels/.rels part, so it has no main document part".to_string();
     };
-    match rp.rels.iter().find(|r| !r.external_legacy() && is_office_document_relationship(&r.kind)) {
+    match rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)) {
         None => "the package's _rels/.rels has no officeDocument relationship".to_string(),
-        Some(r) => format!("the officeDocument relationship targets {}, which is not in the package", r.target_abs_legacy().unwrap_or("")),
+        Some(r) => format!("the officeDocument relationship targets {}, which is not in the package", r.target_abs.as_deref().unwrap_or("")),
     }
 }
 
@@ -1695,42 +1456,11 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
     }
 }
 
-/// Parse the located `[Content_Types].xml` entry up to configured resource limits.
-fn load_content_types_entry(e: &Entry, content_types: &mut ContentTypes, acc: &mut Acc) {
-    observation_contract! {
-        rules: "-";
-        collections: "field.entries*2,field.incomplete*3,parser.parse_content_types*1";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
-        package_loss: "independent";
-    }
-
-    let limits = acc.limits;
-    let mut ct_guard = ParseGuard::new(limits.events, limits.depth);
-    if let Some(text) = &e.decoded
-        && parse_content_types(text, content_types, limits.entries, &mut ct_guard)
-    {
-        content_types.incomplete = true;
-        acc.note(format!("[Content_Types].xml declares more than {} entries; later ones were not recorded", limits.entries));
-        acc.set_incomplete();
-    }
-    if ct_guard.exhausted() {
-        content_types.incomplete = true;
-        acc.note(format!("[Content_Types].xml exceeded the XML {} budget; later declarations were not recorded", ct_guard.budget()));
-        acc.set_incomplete();
-    }
-    content_types.incomplete |= e.content_unavailable;
-    if e.content_unavailable || ct_guard.exhausted() {
-        content_types.clear_operative();
-    }
-}
-
 /// Parse all `.rels` relationship parts within the package entries up to configured resource limits.
 fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1,field.rels*2,parser.parse_rels*1,type.Vec*3";
+        collections: "field.entries*1,parser.parse_rels*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1749,24 +1479,16 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
             // An unreadable declaration source disables relationship-dependent joins too.
             acc.note(format!("{} declarations could not be read; dependent absence checks were skipped", e.name));
             acc.set_incomplete();
-            rels.push(RelsPart { name: e.name.clone(), rels: Vec::new(), incomplete: true, inventory_complete: false, operative_complete: false });
+            rels.push(RelsPart { name: e.name.clone(), rels: Vec::new(), incomplete: true, inventory_complete: false });
             continue;
         };
         let mut guard = ParseGuard::new(limits.events, limits.depth);
-        // For legacy consumers, a DOCTYPE relationships part with plain internal entities is read
-        // after `expand_content_entities`. Because any DOCTYPE fails `opc_part_operative_clean`,
-        // an expanded part always withholds its entire operative view.
+        // A relationships part is read as expat delivers it: an internal entity whose replacement text is a
+        // declaration is that declaration. The expansion is a read-only view for this walk; the part's decoded
+        // source (what the XML diagnostics and the duplicate-DOCTYPE check read) stays the original.
         let expanded = crate::scan::expand_content_entities(text);
-        let had_expanded_doctype = expanded.is_some();
-        let parse_text = expanded.as_deref().unwrap_or(text.as_str());
-        let mut parsed = parse_rels(&dir, parse_text, cap, &mut guard);
-        if had_expanded_doctype || e.content_unavailable {
-            parsed.operative_clean = false;
-            for rel in &mut parsed.rels {
-                rel.clear_operative();
-            }
-        }
-        if parsed.capped {
+        let (parsed, c, complete, inventory_complete) = parse_rels(&dir, expanded.as_deref().unwrap_or(text), cap, &mut guard);
+        if c {
             acc.note(format!("{} declares more than {cap} relationships; later ones were not recorded", e.name));
             acc.set_incomplete();
         }
@@ -1774,18 +1496,12 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
             acc.note(format!("{} exceeded the XML {} budget; later relationships were not recorded", e.name, guard.budget()));
             acc.set_incomplete();
         }
-        if !parsed.complete {
+        if !complete {
             // Suppression without report-level incompleteness would manufacture PASS.
             acc.note(format!("{} declarations were not fully examined; dependent absence checks were skipped", e.name));
             acc.set_incomplete();
         }
-        rels.push(RelsPart {
-            name: e.name.clone(),
-            rels: parsed.rels,
-            incomplete: !parsed.complete,
-            inventory_complete: parsed.inventory_complete,
-            operative_complete: parsed.operative_clean,
-        });
+        rels.push(RelsPart { name: e.name.clone(), rels: parsed, incomplete: !complete, inventory_complete });
     }
     rels
 }
@@ -1903,9 +1619,9 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
     let mut visited: HashSet<String> = HashSet::new();
     for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
         for r in &rp.rels {
-            if let Some(t) = r.target_abs_legacy() {
+            if let Some(t) = &r.target_abs {
                 seen.insert(t.to_ascii_lowercase());
-                queue.push(t.to_string());
+                queue.push(t.clone());
             }
         }
     }
@@ -1918,9 +1634,9 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
         }
         if let Some(i) = by_name.get(&rels_part_name(&part).to_ascii_lowercase()) {
             for r in &rels[*i].rels {
-                if let Some(t) = r.target_abs_legacy() {
+                if let Some(t) = &r.target_abs {
                     seen.insert(t.to_ascii_lowercase());
-                    queue.push(t.to_string());
+                    queue.push(t.clone());
                 }
             }
         }
@@ -2078,7 +1794,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
     };
     let mut transitional = false;
     let mut strict = false;
-    for r in rp.rels.iter().filter(|r| !r.external_legacy() && is_office_document_relationship(&r.kind)) {
+    for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
         if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
             strict = true;
         } else {
@@ -2091,79 +1807,6 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
         (false, true) => Resolution::One(EntryPointProfile::Strict),
         (false, false) => Resolution::discovered(None, complete),
     }
-}
-
-/// Summary returned by [`parse_opc_children`].
-struct OpcWalkOutcome {
-    /// Legacy traversal completeness (`depth == 0 && !unknown_namespace`).
-    complete: bool,
-    /// Legacy inventory completeness (for negative lookups over legacy views).
-    inventory_complete: bool,
-    /// Whether the walked XML stream satisfied every XML/Namespaces/structural clause of
-    /// `opc_part_operative_clean`.
-    operative_clean: bool,
-    /// Whether any `Event::DocType` in the part was unmodelled (`ATTLIST`, `%pe;`, external DTD).
-    doctype_unmodelled: bool,
-}
-
-impl OpcWalkOutcome {
-    const fn aborted() -> Self {
-        Self { complete: false, inventory_complete: false, operative_clean: false, doctype_unmodelled: false }
-    }
-}
-
-/// Per-child outcome returned by the visitor callback passed to [`parse_opc_children`].
-struct OpcVisit {
-    /// Whether this child kept legacy `inventory_complete` intact.
-    legacy_ok: bool,
-    /// Whether this child satisfied the strict OPC schema completeness clause of
-    /// `opc_part_operative_clean`.
-    operative_ok: bool,
-}
-
-/// Final part-level clean-context gate (`opc_part_operative_clean`) combining the XML/schema walk
-/// with declaration-cap and event/depth-budget completeness.
-fn opc_part_operative_clean(walk: &OpcWalkOutcome, capped: bool, guard: &ParseGuard) -> bool {
-    walk.operative_clean && !capped && !guard.exhausted()
-}
-
-/// Clause helper for `Event::Text`: returns `(inventory_ok, operative_ok)`.
-fn opc_text_clean(e: &quick_xml::events::BytesText<'_>, depth: usize) -> (bool, bool) {
-    let inventory_ok = if depth == 0 { crate::scan::is_whitespace(e) } else { !e.windows(3).any(|bytes| bytes == b"]]>") };
-    let operative_ok = inventory_ok && !e.iter().any(|&byte| matches!(byte, b'&' | b'<')) && (depth < 2 || crate::scan::is_whitespace(e));
-    (inventory_ok, operative_ok)
-}
-
-/// Clause helper for `Event::GeneralRef`: returns `(unknown_entity, inventory_ok, operative_ok)`.
-fn opc_general_ref_clean(e: &quick_xml::events::BytesRef<'_>, depth: usize) -> (bool, bool, bool) {
-    let defined = matches!(e.as_ref(), b"lt" | b"gt" | b"amp" | b"apos" | b"quot");
-    let char_ref = e.resolve_char_ref().ok().flatten().filter(|&c| craft_xml::is_xml_char(c));
-    let unknown_entity = !defined && !e.as_ref().starts_with(b"#");
-    let inventory_ok = depth > 0 && (defined || char_ref.is_some());
-    let operative_ok = match depth {
-        0 => false,
-        1 => defined || char_ref.is_some(),
-        _ => char_ref.is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n')),
-    };
-    (unknown_entity, inventory_ok, operative_ok)
-}
-
-/// Clause helper for `Event::CData`: returns `(inventory_ok, operative_ok)`.
-fn opc_cdata_clean(e: &quick_xml::events::BytesCData<'_>, depth: usize) -> (bool, bool) {
-    let inventory_ok = depth > 0;
-    let operative_ok = depth == 1 || (depth >= 2 && e.as_ref().iter().all(xml_space));
-    (inventory_ok, operative_ok)
-}
-
-/// Clause helper for `Event::Comment`.
-fn opc_comment_valid(e: &quick_xml::events::BytesText<'_>) -> bool {
-    !e.ends_with(b"-") && !e.windows(2).any(|bytes| bytes == b"--")
-}
-
-/// Clause helper for `Event::PI`.
-fn opc_pi_valid(e: &quick_xml::events::BytesPI<'_>) -> bool {
-    let target = e.target();
-    !target.eq_ignore_ascii_case(b"xml") && target.iter().all(|&b| b != b':') && std::str::from_utf8(target).is_ok_and(craft_xml::is_name)
 }
 
 /// Parse `[Content_Types].xml`. Returns `true` when the declaration budget stopped it early.
@@ -2179,45 +1822,33 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
 
     let mut count = 0usize;
     let mut capped = false;
-    let mut lost = false;
-    let walk = parse_opc_children(text, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e, doctype_unmodelled| {
+    let (complete, _) = parse_opc_children(text, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e| {
         if !matches!(e.local_name().as_ref(), b"Default" | b"Override") {
-            return OpcVisit { legacy_ok: true, operative_ok: false };
+            return true;
         }
         if count >= cap {
             capped = true;
-            return OpcVisit { legacy_ok: false, operative_ok: false };
+        } else {
+            record_content_type(e, ct);
+            count += 1;
         }
-        let legacy_ok = record_legacy_content_type(e, doctype_unmodelled, ct);
-        let operative_ok = record_operative_content_type(e, ct);
-        lost |= !legacy_ok;
-        count += 1;
-        OpcVisit { legacy_ok: true, operative_ok }
+        !capped
     });
-    if walk.doctype_unmodelled {
-        ct.clear_legacy();
-        lost = true;
-    }
-    ct.incomplete |= capped || !walk.complete || lost;
-    if opc_part_operative_clean(&walk, capped, guard) {
-        ct.operative_complete = true;
-    } else {
-        ct.clear_operative();
-    }
+    ct.incomplete |= capped || !complete;
     capped
 }
 
 /// Visit only namespace-qualified direct children of the expected OPC root container.
 /// All XML events still consume the guard, including ignored foreign or nested elements.
-/// Returns legacy traversal/inventory completeness alongside the closed `opc_part_operative_clean`
-/// walk outcome.
+/// Returns traversal completeness and whether the traversal can certify an OPC inventory.
+/// Other checks can still diagnose the declarations obtained from a source with inventory loss.
 fn parse_opc_children(
     text: &str,
     container: &[u8],
     namespace: &[u8],
     guard: &mut ParseGuard,
-    mut visit: impl FnMut(&BytesStart, bool) -> OpcVisit,
-) -> OpcWalkOutcome {
+    mut visit: impl FnMut(&BytesStart) -> bool,
+) -> (bool, bool) {
     observation_contract! {
         rules: "-";
         collections: "access.is_complete*1,parser.parse_doctype_entities*1,parser.parse_opc_children*1,type.Vec*1";
@@ -2232,9 +1863,7 @@ fn parse_opc_children(
     let mut depth = 0usize;
     let mut valid_root = false;
     let mut roots = 0usize;
-    let all_xml_chars = text.chars().all(craft_xml::is_xml_char);
-    let mut inventory_complete = all_xml_chars;
-    let mut operative_clean = all_xml_chars;
+    let mut inventory_complete = text.chars().all(craft_xml::is_xml_char);
     let mut at_start = true;
     // An element whose namespace is unknown may be a declaration the walk did not visit, so a traversal
     // that met one (by a declaration's local name) is not complete.
@@ -2243,20 +1872,19 @@ fn parse_opc_children(
     // this walk does not expand, and an attribute value that uses one. Nothing absent from an unexamined part
     // is established.
     let mut unknown_namespace = false;
-    let mut doctype_unmodelled = false;
     // Hashing expanded attribute names can rescan an inherited URI. Bound that work
     // separately from reading namespace declarations, which are expanded once.
     let mut namespace_work = text.len().saturating_mul(16);
     loop {
         if !guard.tick() {
-            return OpcWalkOutcome::aborted();
+            return (false, false);
         }
-        let Ok(event) = reader.read_event_into(&mut buf) else { return OpcWalkOutcome::aborted() };
+        let Ok(event) = reader.read_event_into(&mut buf) else { return (false, false) };
         let opens = matches!(event, Event::Start(_));
         match event {
             Event::Start(e) | Event::Empty(e) => {
                 if opens && !guard.enter() {
-                    return OpcWalkOutcome::aborted();
+                    return (false, false);
                 }
                 let res = reader.resolver();
                 let ns = crate::xml::resolve_element(res, e.name()).0;
@@ -2267,31 +1895,20 @@ fn parse_opc_children(
                 // not visit; an unresolved element of any other name is not a missing declaration.
                 unknown_namespace |= matches!(&ns, ResolveResult::Unknown(_))
                     && (depth == 0 || (depth == 1 && matches!(local.as_ref(), b"Relationship" | b"Override" | b"Default")));
-                if inventory_complete || operative_clean {
-                    let elem_valid = !matches!(&ns, ResolveResult::Unknown(_))
+                if inventory_complete {
+                    inventory_complete = !matches!(&ns, ResolveResult::Unknown(_))
                         && valid_element_name(e.name().as_ref())
                         && opc_attributes_valid(res, &e, &mut namespace_work);
-                    inventory_complete &= elem_valid;
-                    operative_clean &= elem_valid;
                 }
-                match depth {
-                    0 => {
-                        roots += 1;
-                        valid_root = recognized && local.as_ref() == container;
-                        operative_clean &= roots == 1 && valid_root;
-                    }
-                    1 if valid_root && recognized => {
-                        let v = visit(&e, doctype_unmodelled);
-                        inventory_complete &= v.legacy_ok;
-                        operative_clean &= v.operative_ok;
-                    }
-                    1 => operative_clean = false,
-                    _ => {
-                        operative_clean = false;
-                        if valid_root && recognized && container == b"Relationships" && local.as_ref() == b"Relationship" {
-                            // A known declaration in the wrong location was discarded.
-                            inventory_complete = false;
-                        }
+                if depth == 0 {
+                    roots += 1;
+                    valid_root = recognized && local.as_ref() == container;
+                } else if valid_root && recognized {
+                    if depth == 1 {
+                        inventory_complete &= visit(&e);
+                    } else if container == b"Relationships" && local.as_ref() == b"Relationship" {
+                        // A known declaration in the wrong location was discarded.
+                        inventory_complete = false;
                     }
                 }
                 depth += usize::from(opens);
@@ -2301,53 +1918,29 @@ fn parse_opc_children(
                 depth = depth.saturating_sub(1);
             }
             Event::Text(e) => {
-                let (inv_ok, op_ok) = opc_text_clean(&e, depth);
-                inventory_complete &= inv_ok;
-                operative_clean &= op_ok;
+                inventory_complete &= if depth == 0 { crate::scan::is_whitespace(&e) } else { !e.windows(3).any(|bytes| bytes == b"]]>") };
             }
             Event::GeneralRef(e) => {
-                let (unk, inv_ok, op_ok) = opc_general_ref_clean(&e, depth);
-                unknown_namespace |= unk;
-                inventory_complete &= inv_ok;
-                operative_clean &= op_ok;
+                let defined = matches!(e.as_ref(), b"lt" | b"gt" | b"amp" | b"apos" | b"quot");
+                unknown_namespace |= !defined && !e.as_ref().starts_with(b"#");
+                inventory_complete &= depth > 0 && (defined || e.resolve_char_ref().is_ok_and(|c| c.is_some_and(craft_xml::is_xml_char)));
             }
-            Event::CData(e) => {
-                let (inv_ok, op_ok) = opc_cdata_clean(&e, depth);
-                inventory_complete &= inv_ok;
-                operative_clean &= op_ok;
-            }
-            Event::Comment(e) => {
-                let ok = opc_comment_valid(&e);
-                inventory_complete &= ok;
-                operative_clean &= ok;
-            }
+            Event::CData(_) => inventory_complete &= depth > 0,
+            Event::Comment(e) => inventory_complete &= !e.ends_with(b"-") && !e.windows(2).any(|bytes| bytes == b"--"),
             Event::PI(e) => {
-                let ok = opc_pi_valid(&e);
-                inventory_complete &= ok;
-                operative_clean &= ok;
+                let target = e.target();
+                inventory_complete &= !target.eq_ignore_ascii_case(b"xml")
+                    && target.iter().all(|&b| b != b':')
+                    && std::str::from_utf8(target).is_ok_and(craft_xml::is_name);
             }
-            Event::Decl(e) => {
-                let ok = at_start && opc_xml_decl_valid(&e);
-                inventory_complete &= ok;
-                operative_clean &= ok;
-            }
-            // Any DOCTYPE fails `opc_part_operative_clean` and disables legacy inventory certification.
+            Event::Decl(e) => inventory_complete &= at_start && opc_xml_decl_valid(&e),
+            // An unevaluated DTD can change declarations or present replacement markup
+            // that this walk does not traverse.
             Event::DocType(e) => {
                 inventory_complete = false;
-                operative_clean = false;
-                let unmodelled = !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
-                unknown_namespace |= unmodelled;
-                doctype_unmodelled |= unmodelled;
+                unknown_namespace |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
             }
-            Event::Eof => {
-                let root_ok = depth == 0 && roots == 1 && valid_root;
-                return OpcWalkOutcome {
-                    complete: depth == 0 && !unknown_namespace,
-                    inventory_complete: root_ok && inventory_complete,
-                    operative_clean: root_ok && operative_clean,
-                    doctype_unmodelled,
-                };
-            }
+            Event::Eof => return (depth == 0 && !unknown_namespace, depth == 0 && roots == 1 && valid_root && inventory_complete),
         }
         at_start = false;
         buf.clear();
@@ -2430,12 +2023,12 @@ fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mu
         if !valid_qname(key) || attr.value.split(|&byte| byte == b'<').nth(1).is_some() {
             return false;
         }
-        let Some(value) = crate::xml::attr_value_legacy(&attr) else { return false };
+        let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { return false };
         if !value.chars().all(craft_xml::is_xml_char) {
             return false;
         }
         if let Some(prefix) = attr.key.as_namespace_binding() {
-            if illegal_binding(&prefix, value.as_str()) || !names.insert((None, key)) {
+            if illegal_binding(&prefix, value.as_ref()) || !names.insert((None, key)) {
                 return false;
             }
             continue;
@@ -2493,108 +2086,40 @@ fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
     next.is_none()
 }
 
-/// Record an `Override` or `Default` entry into the legacy manifest tables (`legacy_overrides` /
-/// `legacy_defaults` + duplicate tracking). Returns `false` when an unreadable/entity-obscured key
-/// or value, attribute iterator error, or unmodelled DOCTYPE leaves the entry unestablished
-/// (marking `ct.incomplete = true`).
-fn record_legacy_content_type(e: &BytesStart, doctype_unmodelled: bool, ct: &mut ContentTypes) -> bool {
+/// Extract and record an `Override` or `Default` content type declaration from an XML element.
+fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     observation_contract! {
         rules: "-";
-        collections: "field.dup_defaults*1,field.dup_overrides*1,field.legacy_defaults*1,field.legacy_overrides*1";
+        collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.overrides*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    if doctype_unmodelled || e.attributes().any(|a| a.is_err()) {
-        return false;
+    let local = e.local_name();
+    let l = local.as_ref();
+    if l != b"Override" && l != b"Default" {
+        return;
     }
-    // When `PartName` is present on the element (even if obscured by a general entity or
-    // malformed), never fall through to `Extension`. The absent-`PartName` branch preserves
-    // pre-PR-3 legacy fallback on non-entity inputs.
-    let key = match attr_plain_presence(e, b"PartName") {
-        PlainAttrPresence::Found(Some(val)) => match val.into_operative() {
-            Some(k) => k,
-            None => return false,
-        },
-        PlainAttrPresence::Found(None) => return false,
-        PlainAttrPresence::Missing => match attr_plain_presence(e, b"Extension") {
-            PlainAttrPresence::Found(Some(val)) => match val.into_operative() {
-                Some(k) => k,
-                None => return false,
-            },
-            PlainAttrPresence::Found(None) => return false,
-            PlainAttrPresence::Missing => return true,
-        },
-    };
-    let value = match attr_plain_presence(e, b"ContentType") {
-        PlainAttrPresence::Found(Some(val)) => match val.into_operative() {
-            Some(v) => v,
-            None => return false,
-        },
-        PlainAttrPresence::Found(None) => return false,
-        PlainAttrPresence::Missing => return true,
-    };
+    let key = attr_plain(e, b"PartName").or_else(|| attr_plain(e, b"Extension"));
+    let Some(key) = key else { return };
+    let Some(value) = attr_plain(e, b"ContentType") else { return };
     let key = key.trim_start_matches('/').to_ascii_lowercase();
-    let (map, dups) = if e.local_name().as_ref() == b"Override" {
-        (&mut ct.legacy_overrides, &mut ct.dup_overrides)
-    } else {
-        (&mut ct.legacy_defaults, &mut ct.dup_defaults)
-    };
+    let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
     if map.insert(key.clone(), value).is_some() {
         dups.insert(key);
     }
-    true
 }
 
-/// Record an `Override` or `Default` entry into the operative manifest tables.
-/// Enforces strict OPC schema completeness: `<Override>` requires both `PartName` and
-/// `ContentType` (never falling back to `Extension`), and `<Default>` requires both `Extension`
-/// and `ContentType` (never reading `PartName`).
-fn record_operative_content_type(e: &BytesStart, ct: &mut ContentTypes) -> bool {
+/// Parse a `.rels` part. Returns `(relationships, capped, complete, inventory_complete)` where `capped` is set when the budget
+/// stopped further relationships from being recorded. The depth bound is tracked like every other
+/// parser (J1), so a deeply nested relationships part stops before a later (possibly dangling)
+/// relationship is read.
+fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec<Rel>, bool, bool, bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.operative_defaults*1,field.operative_overrides*1";
-        scope: "operative manifest declarations inside a clean OPC part";
-        loss: "missing or non-operative required attribute";
-        fallback: "return false so the caller clears the entire operative manifest view";
-        package_loss: "independent";
-    }
-
-    let is_override = e.local_name().as_ref() == b"Override";
-    let key_attr = if is_override { b"PartName".as_slice() } else { b"Extension".as_slice() };
-    let Some(key) = attr_plain_value(e, key_attr).and_then(AttrValue::into_operative) else {
-        return false;
-    };
-    let Some(value) = attr_plain_value(e, b"ContentType") else {
-        return false;
-    };
-    if !value.is_operative() {
-        return false;
-    }
-    let key = key.trim_start_matches('/').to_ascii_lowercase();
-    let map = if is_override { &mut ct.operative_overrides } else { &mut ct.operative_defaults };
-    map.insert(key, value);
-    true
-}
-
-/// Result of parsing a `.rels` part.
-struct ParsedRels {
-    rels: Vec<Rel>,
-    capped: bool,
-    complete: bool,
-    inventory_complete: bool,
-    operative_clean: bool,
-}
-
-/// Parse a `.rels` part. `capped` is set when the declaration budget stopped further relationships
-/// from being recorded. When `opc_part_operative_clean` fails, every [`Rel`] in `rels` has all
-/// operative fields cleared and `operative_clean` is `false`.
-fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> ParsedRels {
-    observation_contract! {
-        rules: "-";
-        collections: "parser.parse_opc_children*1,parser.parse_rels*1,type.Vec*1";
+        collections: "parser.parse_opc_children*1,parser.parse_rels*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2603,20 +2128,15 @@ fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> Pars
 
     let mut rels = Vec::new();
     let mut capped = false;
-    let walk = parse_opc_children(text, b"Relationships", b"http://schemas.openxmlformats.org/package/2006/relationships", guard, |e, _| {
-        push_rel(dir, e, &mut rels, cap, &mut capped)
-    });
-    let operative_clean = opc_part_operative_clean(&walk, capped, guard);
-    if !operative_clean {
-        for rel in &mut rels {
-            rel.clear_operative();
-        }
-    }
-    ParsedRels { rels, capped, complete: walk.complete && !capped, inventory_complete: walk.inventory_complete, operative_clean }
+    let (complete, inventory_complete) =
+        parse_opc_children(text, b"Relationships", b"http://schemas.openxmlformats.org/package/2006/relationships", guard, |e| {
+            push_rel(dir, e, &mut rels, cap, &mut capped)
+        });
+    (rels, capped, complete && !capped, inventory_complete)
 }
 
-/// Record one `<Relationship>` element, returning legacy and operative completeness flags.
-fn push_rel(dir: &str, e: &BytesStart, rels: &mut Vec<Rel>, cap: usize, capped: &mut bool) -> OpcVisit {
+/// Record one `<Relationship>` element, returning false when a declaration is lost or partial.
+fn push_rel(dir: &str, e: &BytesStart, rels: &mut Vec<Rel>, cap: usize, capped: &mut bool) -> bool {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_rel*1,type.Vec*1";
@@ -2627,23 +2147,19 @@ fn push_rel(dir: &str, e: &BytesStart, rels: &mut Vec<Rel>, cap: usize, capped: 
     }
 
     if e.local_name().as_ref() != b"Relationship" {
-        return OpcVisit { legacy_ok: true, operative_ok: false };
+        return true;
     }
-    let Some((rel, legacy_complete, operative_ok)) = parse_rel(dir, e) else {
-        return OpcVisit { legacy_ok: false, operative_ok: false };
-    };
+    let Some((rel, complete)) = parse_rel(dir, e) else { return false };
     if rels.len() >= cap {
         *capped = true;
-        return OpcVisit { legacy_ok: false, operative_ok: false };
+        return false;
     }
     rels.push(rel);
-    OpcVisit { legacy_ok: legacy_complete, operative_ok }
+    complete
 }
 
-/// Parse attributes of a `<Relationship>` element into a [`Rel`] struct plus legacy and operative
-/// completeness flags. Tentative operative fields are cleared by [`parse_rels`] / [`load_rels`]
-/// whenever the enclosing `.rels` part fails `opc_part_operative_clean`.
-fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool, bool)> {
+/// Parse attributes of a `<Relationship>` element into a [`Rel`] struct, resolving internal targets.
+fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_rel*1";
@@ -2653,75 +2169,29 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool, bool)> {
         package_loss: "independent";
     }
 
-    let id_raw = attr_plain_value(e, b"Id")?;
-    let id = id_raw.operative()?.to_string();
-    let kind_raw = attr_plain_value(e, b"Type");
-    let kind = kind_raw.as_ref().and_then(AttrValue::operative).unwrap_or_default().to_string();
-    let target_raw = attr_plain_value(e, b"Target");
-    let target = target_raw.as_ref().and_then(AttrValue::operative).unwrap_or_default().to_string();
+    let id = attr_plain(e, b"Id")?;
+    let kind = attr_plain(e, b"Type").unwrap_or_default();
+    let target = attr_plain(e, b"Target").unwrap_or_default();
     // A value this walk could not read (an entity it does not expand) is unknown, not absent: neither the mode nor the
     // target of such a declaration is established, so the declaration is not recorded (the part is then incomplete).
-    let unread = |name: &[u8]| e.attributes().any(|a| a.is_ok_and(|a| a.key.as_ref() == name && crate::xml::attr_value_legacy(&a).is_none()));
+    let unread = |name: &[u8]| {
+        e.attributes().any(|a| a.is_ok_and(|a| a.key.as_ref() == name && a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err()))
+    };
     if unread(b"TargetMode") || unread(b"Target") {
         return None;
     }
-    let mode_presence = attr_plain_presence(e, b"TargetMode");
-    let mode_raw = match &mode_presence {
-        PlainAttrPresence::Found(Some(v)) => Some(v),
-        PlainAttrPresence::Found(None) | PlainAttrPresence::Missing => None,
-    };
-    let legacy_complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let external = mode_raw.and_then(AttrValue::operative).is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
+    let external = attr_plain(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
     let target_abs = (!external).then(|| resolve(dir, &target));
-
-    let (target_mode, mode_ok) = match mode_presence {
-        PlainAttrPresence::Missing => (RelTargetMode::DefaultInternal, true),
-        PlainAttrPresence::Found(Some(v)) if v.is_operative() => (RelTargetMode::Explicit(v), true),
-        PlainAttrPresence::Found(_) => (RelTargetMode::Unknown, false),
-    };
-    let operative_ok = mode_ok
-        && !e.attributes().any(|a| a.is_err())
-        && kind_raw.as_ref().is_some_and(AttrValue::is_operative)
-        && target_raw.as_ref().is_some_and(AttrValue::is_operative);
-    let rel = Rel {
-        id: id.into(),
-        role: RelationKind::parse(&kind),
-        kind,
-        target_abs,
-        external,
-        id_value: Some(id_raw),
-        kind_value: kind_raw,
-        target_value: target_raw,
-        target_mode,
-    };
-    Some((rel, legacy_complete, operative_ok))
+    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external }, complete))
 }
 
-/// Presence of an unqualified OPC attribute, distinguishing a missing attribute from a found
-/// attribute whose value is obscured by a general entity or malformed.
-enum PlainAttrPresence {
-    Missing,
-    Found(Option<AttrValue>),
-}
-
-/// Look up an unqualified OPC attribute while distinguishing absence from an unreadable value.
-fn attr_plain_presence(e: &BytesStart, name: &[u8]) -> PlainAttrPresence {
-    for a in e.attributes() {
-        let Ok(a) = a else { return PlainAttrPresence::Found(None) };
-        if a.key.as_ref() == name {
-            return PlainAttrPresence::Found(crate::xml::attr_value(&a));
-        }
-    }
-    PlainAttrPresence::Missing
-}
-
-/// An unqualified OPC attribute with parse-level reference taint; foreign qualified lookalikes
-/// never declare OPC metadata.
-pub(crate) fn attr_plain_value(e: &BytesStart, name: &[u8]) -> Option<AttrValue> {
+/// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.
+fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
     for a in e.attributes() {
         let a = a.ok()?;
         if a.key.as_ref() == name {
-            return crate::xml::attr_value(&a);
+            return a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|c| c.into_owned());
         }
     }
     None
@@ -2730,691 +2200,4 @@ pub(crate) fn attr_plain_value(e: &BytesStart, name: &[u8]) -> Option<AttrValue>
 #[cfg(test)]
 mod tests {
     include!("zip_name_tests.rs");
-
-    use crate::xml::{AttrValue, RefKindMask};
-    use quick_xml::XmlVersion;
-    use std::borrow::Cow;
-
-    fn first_start_event(xml: &str) -> Option<BytesStart<'static>> {
-        let mut reader = XmlReader::new(xml);
-        let mut buf = Vec::new();
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e) | Event::Empty(e)) => return Some(e.into_owned()),
-                Ok(Event::Eof) | Err(_) => return None,
-                Ok(_) => buf.clear(),
-            }
-        }
-    }
-
-    fn pre_change_attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
-        for a in e.attributes() {
-            let a = a.ok()?;
-            if a.key.as_ref() == name {
-                return a.normalized_value(XmlVersion::Implicit1_0).ok().map(Cow::into_owned);
-            }
-        }
-        None
-    }
-
-    #[test]
-    fn opc_attr_plain_value_and_legacy_preserve_taint_and_match_pre_change() {
-        let pre = RefKindMask::PREDEFINED_XML;
-        let chr = RefKindMask::CHAR_REF;
-        let ent = RefKindMask::GENERAL_ENTITY;
-
-        let xml = concat!(
-            r#"<Relationship"#,
-            r#" Clean="rId1""#,
-            r#" Pre="a&amp;b""#,
-            r#" Chr="r&#x49;d1""#,
-            r#" Ent="&hid;""#,
-            r#" PreChr="&lt;&#x49;""#,
-            r#" PreEnt="&amp;&hid;""#,
-            r#" ChrEnt="&#x49;&hid;""#,
-            r#" All="&gt;&#x49;&hid;""#,
-            r#" Bad="&#0;""#,
-            r#"/>"#,
-        );
-        let start = first_start_event(xml);
-        assert!(start.is_some(), "expected empty Relationship element");
-        let Some(e) = start else { return };
-
-        assert_eq!(attr_plain_value(&e, b"Clean"), Some(AttrValue::Clean("rId1".to_string())));
-        assert_eq!(attr_plain_value(&e, b"Pre"), Some(AttrValue::Escaped("a&b".to_string(), pre)));
-        assert_eq!(attr_plain_value(&e, b"Chr"), Some(AttrValue::Escaped("rId1".to_string(), chr)));
-        assert_eq!(attr_plain_value(&e, b"Ent"), Some(AttrValue::Escaped("&hid;".to_string(), ent)));
-        assert_eq!(attr_plain_value(&e, b"PreChr"), Some(AttrValue::Escaped("<I".to_string(), pre | chr)));
-        assert_eq!(attr_plain_value(&e, b"PreEnt"), Some(AttrValue::Escaped("&&hid;".to_string(), pre | ent)));
-        assert_eq!(attr_plain_value(&e, b"ChrEnt"), Some(AttrValue::Escaped("I&hid;".to_string(), chr | ent)));
-        assert_eq!(attr_plain_value(&e, b"All"), Some(AttrValue::Escaped(">I&hid;".to_string(), pre | chr | ent)));
-        assert_eq!(attr_plain_value(&e, b"Bad"), None);
-        assert_eq!(attr_plain_value(&e, b"Missing"), None);
-
-        for name in [b"Clean" as &[u8], b"Pre", b"Chr", b"Ent", b"PreChr", b"PreEnt", b"ChrEnt", b"All", b"Bad", b"Missing"] {
-            assert_eq!(
-                attr_plain_value(&e, name).and_then(AttrValue::into_operative),
-                pre_change_attr_plain(&e, name),
-                "operative mismatch on {:?}",
-                std::str::from_utf8(name),
-            );
-        }
-    }
-
-    fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        use std::io::Write;
-        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        for (name, data) in entries {
-            assert!(writer.start_file(*name, opts).is_ok());
-            assert!(writer.write_all(data).is_ok());
-        }
-        writer.finish().map(Cursor::into_inner).unwrap_or_default()
-    }
-
-    fn make_ct_zip(ct_xml: &str) -> Vec<u8> {
-        let root_rels = concat!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
-            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
-            r#"</Relationships>"#,
-        );
-        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
-        build_test_zip(&[
-            ("[Content_Types].xml", ct_xml.as_bytes()),
-            ("_rels/.rels", root_rels.as_bytes()),
-            ("word/document.xml", doc_xml.as_bytes()),
-        ])
-    }
-
-    fn load_doc_rels(doc_rels: &str, limits: crate::Limits) -> Option<RelsPart> {
-        let ct = format!(
-            concat!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
-                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
-                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
-                r#"<Override PartName="/word/document.xml" ContentType="{main}"/>"#,
-                r#"</Types>"#,
-            ),
-            main = MAIN_CONTENT_TYPE,
-        );
-        let root_rels = concat!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
-            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
-            r#"</Relationships>"#,
-        );
-        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
-        let zip_bytes = build_test_zip(&[
-            ("[Content_Types].xml", ct.as_bytes()),
-            ("_rels/.rels", root_rels.as_bytes()),
-            ("word/document.xml", doc_xml.as_bytes()),
-            ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
-        ]);
-        let mut acc = Acc::with_limits(limits);
-        let pkg = load(&zip_bytes, &mut acc)?;
-        pkg.rels.into_iter().find(|r| r.name == "word/_rels/document.xml.rels")
-    }
-
-    #[test]
-    fn opc_clean_content_types_positive_controls() {
-        let pre = RefKindMask::PREDEFINED_XML;
-        let chr = RefKindMask::CHAR_REF;
-        let ct_xml = format!(
-            concat!(
-                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<!-- prolog comment --><?app ok?>"#,
-                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
-                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
-                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
-                r#"<Override PartName="/word/document.xml" ContentType="{main}"/>"#,
-                r#"<Override PartName="/word/amp.xml" ContentType="application/xml+a&amp;b"/>"#,
-                r#"<Override PartName="/word/charref.xml" ContentType="application/&#x49;&#48;ml"/>"#,
-                r#"<Override PartName="/word/combo.xml" ContentType="application/&#x78;ml+a&amp;b"/>"#,
-                r#"<Override PartName="/word/empty.xml" ContentType=""/>"#,
-                r#"<Override PartName="/word/dup.xml" ContentType="application/xml"/>"#,
-                r#"<Override PartName="/word/dup.xml" ContentType="{styles}"/>"#,
-                r#"<Override PartName="/word/ws.xml" ContentType="application/xml">   </Override>"#,
-                r#"</Types>"#,
-            ),
-            main = MAIN_CONTENT_TYPE,
-            styles = STYLES_CONTENT_TYPE,
-        );
-        let zip_bytes = make_ct_zip(&ct_xml);
-        let mut acc = Acc::with_limits(crate::Limits::default());
-        let pkg = load(&zip_bytes, &mut acc);
-        assert!(pkg.is_some());
-        let Some(pkg) = pkg else { return };
-        let ct = &pkg.content_types;
-
-        assert!(ct.operative_complete());
-        assert!(!ct.incomplete);
-
-        assert_eq!(ct.of_value("word/document.xml"), Some(&AttrValue::Clean(MAIN_CONTENT_TYPE.to_string())));
-        assert_eq!(ct.of_operative("word/document.xml"), Some(MAIN_CONTENT_TYPE));
-        assert_eq!(ct.of("word/document.xml"), Some(MAIN_CONTENT_TYPE));
-
-        assert_eq!(ct.of_value("word/amp.xml"), Some(&AttrValue::Escaped("application/xml+a&b".to_string(), pre)));
-        assert_eq!(ct.of_operative("word/amp.xml"), Some("application/xml+a&b"));
-
-        assert_eq!(ct.of_value("word/charref.xml"), Some(&AttrValue::Escaped("application/I0ml".to_string(), chr)));
-        assert_eq!(ct.of_operative("word/charref.xml"), Some("application/I0ml"));
-
-        assert_eq!(ct.of_value("word/combo.xml"), Some(&AttrValue::Escaped("application/xml+a&b".to_string(), pre | chr)));
-        assert_eq!(ct.of_operative("word/combo.xml"), Some("application/xml+a&b"));
-
-        assert_eq!(ct.of_value("word/empty.xml"), Some(&AttrValue::Clean(String::new())));
-        assert_eq!(ct.of_operative("word/empty.xml"), Some(""));
-
-        // Duplicate Override in a clean part follows last-wins priority and records dup_overrides.
-        assert_eq!(ct.of_value("word/dup.xml"), Some(&AttrValue::Clean(STYLES_CONTENT_TYPE.to_string())));
-        assert_eq!(ct.of_operative("word/dup.xml"), Some(STYLES_CONTENT_TYPE));
-        assert!(ct.dup_overrides.contains("word/dup.xml"));
-
-        // Whitespace-only content inside an explicit start/end declaration element is allowed.
-        assert_eq!(ct.of_value("word/ws.xml"), Some(&AttrValue::Clean("application/xml".to_string())));
-
-        // Default fallback and undeclared extension.
-        assert_eq!(ct.of_value("word/other.xml"), Some(&AttrValue::Clean("application/xml".to_string())));
-        assert_eq!(ct.of_value("word/unknown.bin"), None);
-        assert_eq!(ct.of_operative("word/unknown.bin"), None);
-    }
-
-    #[test]
-    fn opc_clean_rels_positive_controls() {
-        let pre = RefKindMask::PREDEFINED_XML;
-        let chr = RefKindMask::CHAR_REF;
-        let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-        let rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
-
-        let doc_rels = format!(
-            concat!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-                r#"<Relationships xmlns="{ns}">"#,
-                r#"<Relationship Id="rLit" Type="{ty}" Target="media/lit.png"/>"#,
-                r#"<Relationship Id="rAmp" Type="{ty}" Target="media/a&amp;b.png"/>"#,
-                r#"<Relationship Id="r&#x49;&#48;" Type="{ty}" Target="media/&#x49;&#48;.png" TargetMode="Ext&#x65;rnal"/>"#,
-                r#"<Relationship Id="rInt" Type="{ty}" Target="media/b.png" TargetMode="Int&#x65;rnal"/>"#,
-                r#"<Relationship Id="rEmpty" Type="{ty}" Target=""/>"#,
-                r#"</Relationships>"#,
-            ),
-            ns = rels_ns,
-            ty = rel_type,
-        );
-        let rp = load_doc_rels(&doc_rels, crate::Limits::default());
-        assert!(rp.is_some());
-        let Some(rp) = rp else { return };
-
-        assert!(rp.operative_complete());
-        let op = rp.operative_rels();
-        assert_eq!(op.map(<[Rel]>::len), Some(5));
-        let Some(rels) = op else { return };
-
-        assert_eq!(rels[0].id_value(), Some(&AttrValue::Clean("rLit".to_string())));
-        assert_eq!(rels[0].target_value(), Some(&AttrValue::Clean("media/lit.png".to_string())));
-        assert_eq!(rels[0].target_mode(), &RelTargetMode::DefaultInternal);
-        assert_eq!(rels[0].external_operative(), Some(false));
-        assert_eq!(rels[0].target_abs_operative(), Some("word/media/lit.png"));
-
-        assert_eq!(rels[1].target_value(), Some(&AttrValue::Escaped("media/a&b.png".to_string(), pre)));
-        assert_eq!(rels[1].target_abs_operative(), Some("word/media/a&b.png"));
-
-        assert_eq!(rels[2].id_value(), Some(&AttrValue::Escaped("rI0".to_string(), chr)));
-        assert_eq!(rels[2].target_value(), Some(&AttrValue::Escaped("media/I0.png".to_string(), chr)));
-        assert_eq!(rels[2].target_mode(), &RelTargetMode::Explicit(AttrValue::Escaped("External".to_string(), chr)));
-        assert_eq!(rels[2].external_operative(), Some(true));
-        assert_eq!(rels[2].target_abs_operative(), None);
-
-        assert_eq!(rels[3].target_mode(), &RelTargetMode::Explicit(AttrValue::Escaped("Internal".to_string(), chr)));
-        assert_eq!(rels[3].external_operative(), Some(false));
-        assert_eq!(rels[3].target_abs_operative(), Some("word/media/b.png"));
-
-        // Explicit empty Target="" is allowed in a clean part and yields Clean("").
-        assert_eq!(rels[4].target_value(), Some(&AttrValue::Clean(String::new())));
-        assert_eq!(rels[4].target_mode(), &RelTargetMode::DefaultInternal);
-        assert_eq!(rels[4].external_operative(), Some(false));
-        assert_eq!(rels[4].target_abs_operative(), Some("word"));
-    }
-
-    fn assert_ct_withheld(label: &str, ct_xml: &str, limits: crate::Limits) {
-        let zip_bytes = make_ct_zip(ct_xml);
-        let mut acc = Acc::with_limits(limits);
-        let pkg = load(&zip_bytes, &mut acc);
-        assert!(pkg.is_some(), "{label}: package should load");
-        let Some(pkg) = pkg else { return };
-
-        assert!(!pkg.content_types.operative_complete(), "{label}: operative_complete must be false");
-        for part in ["word/document.xml", "word/target.xml", "word/other.xml"] {
-            assert_eq!(pkg.content_types.of_value(part), None, "{label}: of_value({part}) must withhold");
-            assert_eq!(pkg.content_types.of_operative(part), None, "{label}: of_operative({part}) must withhold");
-        }
-
-        let report = crate::validate_bytes_limited(&zip_bytes, limits);
-        assert!(!report.findings.iter().any(|f| f.rule == "CT-MAIN-TYPE"), "{label}: CT-MAIN-TYPE must not fire on unclean manifest: {report:?}");
-    }
-
-    #[test]
-    fn opc_content_types_operative_withholding_table() {
-        let ct_ns = "http://schemas.openxmlformats.org/package/2006/content-types";
-        let main = MAIN_CONTENT_TYPE;
-        let defs = concat!(
-            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
-            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
-        );
-        let ok_main = format!(r#"<Override PartName="/word/document.xml" ContentType="{main}"/>"#);
-
-        let cases: Vec<(&str, String, crate::Limits)> = vec![
-            // DOCTYPE variants (bare, unused ENTITY, unused ATTLIST, Fix-2 Mediums, external, %pe;).
-            ("bare_doctype", format!(r#"<!DOCTYPE Types><Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#), crate::Limits::default()),
-            (
-                "unused_entity_doctype",
-                format!(r#"<!DOCTYPE Types [<!ENTITY greeting "hello">]><Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "unused_attlist_doctype",
-                format!(
-                    r#"<!DOCTYPE Types [<!ATTLIST Override extra CDATA "x">]><Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/></Types>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "fix2_attlist_nmtoken",
-                format!(
-                    r#"<!DOCTYPE Types [<!ATTLIST Override ContentType NMTOKEN #IMPLIED>]><Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType=" {main} "/></Types>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "fix2_attlist_default_xmlns",
-                format!(
-                    r#"<!DOCTYPE Types [<!ATTLIST Types xmlns CDATA "{ct_ns}">]><Types>{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/></Types>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "fix2_param_entity_doctype",
-                format!(
-                    r#"<!DOCTYPE Types [<!ENTITY % pe "x">]><Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/></Types>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "external_doctype",
-                format!(
-                    r#"<!DOCTYPE Types SYSTEM "t.dtd"><Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/></Types>"#
-                ),
-                crate::Limits::default(),
-            ),
-            // Escape 2 (non-DOCTYPE duplicate xmlns on root and child).
-            (
-                "escape2_dup_xmlns_root",
-                format!(
-                    r#"<Types xmlns="urn:wrong" xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/></Types>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "escape2_dup_xmlns_child",
-                format!(
-                    r#"<Types xmlns="{ct_ns}">{defs}<Override xmlns="urn:wrong" xmlns="{ct_ns}" PartName="/word/document.xml" ContentType="{main}"/></Types>"#
-                ),
-                crate::Limits::default(),
-            ),
-            // Escape 4 (XML 1.0 forbidden chars: &#1;, &#0;, &#xFFFE;, literal <, raw \x01).
-            (
-                "escape4_charref_0x01_key",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="&#1;" Extension="/word/document.xml" ContentType="{main}"/></Types>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "escape4_charref_0x01_val",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="&#1;"/></Types>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "escape4_charref_0x00_key",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="&#0;" Extension="/word/document.xml" ContentType="{main}"/></Types>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "escape4_charref_0xfffe_extra",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="{main}" extra="&#xFFFE;"/></Types>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "escape4_literal_lt_in_attr",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="{main}" extra="a<b"/></Types>"#),
-                crate::Limits::default(),
-            ),
-            ("escape4_literal_ctrl_char", format!("<Types xmlns=\"{ct_ns}\">{defs}{ok_main}\x01</Types>"), crate::Limits::default()),
-            // Escape 5 (sibling overwriting in [Content_Types].xml).
-            (
-                "escape5_entity_overwrite",
-                format!(
-                    r#"<!DOCTYPE Types [<!ENTITY ov '<Override PartName="/word/target.xml" ContentType="{main}"/>'>]><Types xmlns="{ct_ns}">{defs}{ok_main}<Override PartName="/word/target.xml" ContentType="application/xml"/>&ov;</Types>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "escape5_entity_partname",
-                format!(
-                    r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Override PartName="/word/target.xml" ContentType="application/xml"/><Override PartName="&doc;" ContentType="{main}"/></Types>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "escape5_attlist_omitted_ct",
-                format!(
-                    r#"<!DOCTYPE Types [<!ATTLIST Override ContentType CDATA "{main}">]><Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="application/xml"/><Override PartName="/word/document.xml"/></Types>"#
-                ),
-                crate::Limits::default(),
-            ),
-            // Escape 7 (malformed non-xmlns attributes on OPC root).
-            ("escape7_unquoted_root_attr", format!(r#"<Types xmlns="{ct_ns}" bad=unquoted>{defs}{ok_main}</Types>"#), crate::Limits::default()),
-            ("escape7_lt_root_attr", format!(r#"<Types xmlns="{ct_ns}" bad="a<b">{defs}{ok_main}</Types>"#), crate::Limits::default()),
-            // XML 1.0 / Namespaces 1.0 WFC and OPC structural schema clauses.
-            (
-                "unquoted_child_attr",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName=/word/document.xml ContentType="{main}"/></Types>"#),
-                crate::Limits::default(),
-            ),
-            ("general_entity_in_content", format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}&ov;</Types>"#), crate::Limits::default()),
-            (
-                "general_entity_in_attr",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="&ct;"/></Types>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "override_missing_partname_with_extension",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Override Extension="png" ContentType="image/png"/></Types>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "override_missing_content_type",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Override PartName="/word/target.xml"/></Types>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "default_missing_extension_with_partname",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Default PartName="/word/target.xml" ContentType="application/xml"/></Types>"#),
-                crate::Limits::default(),
-            ),
-            ("unrecognized_depth1_element", format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Extra/></Types>"#), crate::Limits::default()),
-            (
-                "foreign_depth1_element",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<f:Extra xmlns:f="urn:other"/></Types>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "nested_depth2_element",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="{main}"><Child/></Override></Types>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "non_ws_text_in_decl",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="{main}">junk</Override></Types>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "cdata_in_decl",
-                format!(
-                    r#"<Types xmlns="{ct_ns}">{defs}<Override PartName="/word/document.xml" ContentType="{main}"><![CDATA[x]]></Override></Types>"#
-                ),
-                crate::Limits::default(),
-            ),
-            ("bad_comment", format!(r#"<!-- bad -- comment --><Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#), crate::Limits::default()),
-            ("bad_pi_xml", format!(r#"<?XML foo?><Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#), crate::Limits::default()),
-            ("late_xml_decl", format!(r#" <?xml version="1.0"?><Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#), crate::Limits::default()),
-            ("second_root", format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}</Types><Types xmlns="{ct_ns}"/>"#), crate::Limits::default()),
-            // Budget / truncation clauses.
-            (
-                "capped_entries",
-                format!(
-                    r#"<Types xmlns="{ct_ns}">{defs}{ok_main}<Override PartName="/word/a.xml" ContentType="application/xml"/><Override PartName="/word/b.xml" ContentType="application/xml"/></Types>"#
-                ),
-                crate::Limits { entries: 4, ..crate::Limits::default() },
-            ),
-            (
-                "exhausted_events",
-                format!(r#"<Types xmlns="{ct_ns}">{defs}{ok_main}</Types>"#),
-                crate::Limits { events: 2, ..crate::Limits::default() },
-            ),
-        ];
-
-        for (label, ct_xml, limits) in cases {
-            assert_ct_withheld(label, &ct_xml, limits);
-        }
-    }
-
-    fn assert_rels_withheld(label: &str, doc_rels: &str, limits: crate::Limits) -> Option<RelsPart> {
-        let rp = load_doc_rels(doc_rels, limits);
-        assert!(rp.is_some(), "{label}: expected word/_rels/document.xml.rels");
-        let rp = rp?;
-        assert!(!rp.operative_complete(), "{label}: operative_complete must be false");
-        assert!(rp.operative_rels().is_none(), "{label}: operative_rels must return None");
-        for (idx, rel) in rp.rels.iter().enumerate() {
-            assert_eq!(rel.id_value(), None, "{label}: rels[{idx}].id_value must be None");
-            assert_eq!(rel.kind_value(), None, "{label}: rels[{idx}].kind_value must be None");
-            assert_eq!(rel.target_value(), None, "{label}: rels[{idx}].target_value must be None");
-            assert_eq!(rel.target_mode(), &RelTargetMode::Unknown, "{label}: rels[{idx}].target_mode must be Unknown");
-            assert_eq!(rel.external_operative(), None, "{label}: rels[{idx}].external_operative must be None");
-            assert_eq!(rel.target_abs_operative(), None, "{label}: rels[{idx}].target_abs_operative must be None");
-        }
-        Some(rp)
-    }
-
-    #[test]
-    fn opc_rels_operative_withholding_table() {
-        let ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-        let ty = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
-        let ok_rel = format!(r#"<Relationship Id="r1" Type="{ty}" Target="media/a.png"/>"#);
-
-        let cases: Vec<(&str, String, crate::Limits)> = vec![
-            // DOCTYPE variants (bare, unused ENTITY/ATTLIST, entity-supplied, ATTLIST, container).
-            ("bare_doctype", format!(r#"<!DOCTYPE Relationships><Relationships xmlns="{ns}">{ok_rel}</Relationships>"#), crate::Limits::default()),
-            (
-                "unused_entity_doctype",
-                format!(r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="{ns}">{ok_rel}</Relationships>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "unused_attlist_doctype",
-                format!(r#"<!DOCTYPE Relationships [<!ATTLIST Relationship extra CDATA "x">]><Relationships xmlns="{ns}">{ok_rel}</Relationships>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "entity_supplied_rel_mixed",
-                format!(
-                    r#"<!DOCTYPE Relationships [<!ENTITY e '<Relationship Id="rE" Type="{ty}" Target="media/e.png"/>'>]><Relationships xmlns="{ns}">{ok_rel}&e;</Relationships>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "attlist_default_target_mode",
-                format!(
-                    r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="{ns}">{ok_rel}<Relationship Id="r2" Type="{ty}" Target="https://example.com/" TargetMode="External"/></Relationships>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "attlist_nmtoken_target_mode",
-                format!(
-                    r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode NMTOKEN #IMPLIED>]><Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="https://example.com/" TargetMode=" External "/></Relationships>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "attlist_omitted_target",
-                format!(
-                    r#"<!DOCTYPE Relationships [<!ATTLIST Relationship Target CDATA "media/real.png">]><Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" TargetMode="Internal"/></Relationships>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "whole_container_entity",
-                format!(r#"<!DOCTYPE Relationships [<!ENTITY all '<Relationships xmlns="{ns}">{ok_rel}</Relationships>'>]>&all;"#),
-                crate::Limits::default(),
-            ),
-            // Escape 2 (non-DOCTYPE duplicate xmlns on root and child).
-            (
-                "escape2_dup_xmlns_root",
-                format!(r#"<Relationships xmlns="urn:wrong" xmlns="{ns}">{ok_rel}</Relationships>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "escape2_dup_xmlns_child",
-                format!(
-                    r#"<Relationships xmlns="{ns}"><Relationship xmlns="urn:wrong" xmlns="{ns}" Id="r1" Type="{ty}" Target="media/a.png"/></Relationships>"#
-                ),
-                crate::Limits::default(),
-            ),
-            // Escape 4 (&#1; and literal <).
-            (
-                "escape4_charref_0x01_target",
-                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/&#1;.png"/></Relationships>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "escape4_charref_0x01_extra",
-                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" extra="&#1;"/></Relationships>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "escape4_literal_lt_in_attr",
-                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" extra="a<b"/></Relationships>"#),
-                crate::Limits::default(),
-            ),
-            // Escape 6 (first-declaration ID shadowing in .rels).
-            (
-                "escape6_entity_id_before_literal",
-                format!(
-                    r#"<Relationships xmlns="{ns}"><Relationship Id="&alias;" Type="{ty}" Target="media/real.png"/><Relationship Id="rId1" Type="{ty}" Target="media/decoy.png"/></Relationships>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "escape6_pe_before_literal",
-                format!(
-                    r#"<!DOCTYPE Relationships [<!ENTITY % pe "x"><!ENTITY first '<Relationship Id="rId1" Type="{ty}" Target="media/real.png"/>'>]><Relationships xmlns="{ns}">&first;<Relationship Id="rId1" Type="{ty}" Target="media/decoy.png"/></Relationships>"#
-                ),
-                crate::Limits::default(),
-            ),
-            // Escape 7 (malformed non-xmlns attributes on <Relationships> root).
-            ("escape7_unquoted_root_attr", format!(r#"<Relationships xmlns="{ns}" bad=unquoted>{ok_rel}</Relationships>"#), crate::Limits::default()),
-            ("escape7_lt_root_attr", format!(r#"<Relationships xmlns="{ns}" bad="a<b">{ok_rel}</Relationships>"#), crate::Limits::default()),
-            // XML 1.0 / Namespaces 1.0 WFC and OPC structural schema clauses.
-            (
-                "unquoted_target_mode",
-                format!(
-                    r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" TargetMode=External/></Relationships>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "dup_target_mode",
-                format!(
-                    r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" TargetMode="Internal" TargetMode="External"/></Relationships>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "entity_obscured_target",
-                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="&t;"/></Relationships>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "entity_obscured_mode",
-                format!(
-                    r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" TargetMode="&mode;"/></Relationships>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "entity_obscured_extra",
-                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png" extra="&ent;"/></Relationships>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "omitted_target",
-                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" TargetMode="Internal"/></Relationships>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "omitted_type",
-                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Target="media/a.png" TargetMode="Internal"/></Relationships>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "malformed_type_nul",
-                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="&#0;" Target="media/a.png"/></Relationships>"#),
-                crate::Limits::default(),
-            ),
-            ("unrecognized_depth1_element", format!(r#"<Relationships xmlns="{ns}">{ok_rel}<Extra/></Relationships>"#), crate::Limits::default()),
-            (
-                "foreign_depth1_element",
-                format!(r#"<Relationships xmlns="{ns}">{ok_rel}<f:Extra xmlns:f="urn:other"/></Relationships>"#),
-                crate::Limits::default(),
-            ),
-            (
-                "nested_depth2_element",
-                format!(
-                    r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png"><Child/></Relationship></Relationships>"#
-                ),
-                crate::Limits::default(),
-            ),
-            (
-                "non_ws_text_in_rel",
-                format!(r#"<Relationships xmlns="{ns}"><Relationship Id="r1" Type="{ty}" Target="media/a.png">junk</Relationship></Relationships>"#),
-                crate::Limits::default(),
-            ),
-            // Budget / truncation clauses.
-            (
-                "capped_rels",
-                format!(
-                    concat!(
-                        r#"<Relationships xmlns="{ns}">"#,
-                        r#"<Relationship Id="r1" Type="{ty}" Target="media/1.png"/>"#,
-                        r#"<Relationship Id="r2" Type="{ty}" Target="media/2.png"/>"#,
-                        r#"<Relationship Id="r3" Type="{ty}" Target="media/3.png"/>"#,
-                        r#"<Relationship Id="r4" Type="{ty}" Target="media/4.png"/>"#,
-                        r#"<Relationship Id="r5" Type="{ty}" Target="media/5.png"/>"#,
-                        r#"</Relationships>"#,
-                    ),
-                    ns = ns,
-                    ty = ty,
-                ),
-                crate::Limits { entries: 4, ..crate::Limits::default() },
-            ),
-            (
-                "exhausted_events",
-                format!(r#"<Relationships xmlns="{ns}">{ok_rel}</Relationships>"#),
-                crate::Limits { events: 2, ..crate::Limits::default() },
-            ),
-        ];
-
-        for (label, doc_rels, limits) in cases {
-            assert_rels_withheld(label, &doc_rels, limits);
-        }
-
-        // Unbalanced container entities remain rejected by `expand_into` (legacy rels empty too).
-        let split_container = format!(
-            r#"<!DOCTYPE Relationships [<!ENTITY open '<Relationships xmlns="{ns}">'><!ENTITY close '</Relationships>'>]>&open;{ok_rel}&close;"#
-        );
-        let rp = assert_rels_withheld("split_unbalanced_container", &split_container, crate::Limits::default());
-        assert!(rp.is_some_and(|r| r.rels.is_empty() && r.incomplete && !r.inventory_complete));
-
-        let unbalanced_wrapper =
-            format!(r#"<!DOCTYPE Relationships [<!ENTITY close '</Wrapper>'>]><Relationships xmlns="{ns}"><Wrapper>&close;{ok_rel}</Relationships>"#);
-        let rp = assert_rels_withheld("unbalanced_wrapper_close", &unbalanced_wrapper, crate::Limits::default());
-        assert!(rp.is_some_and(|r| r.rels.is_empty() && r.incomplete));
-
-        // Legacy view still preserves expanded entity relationships while operative view withholds.
-        let expanded_legacy = format!(
-            r#"<!DOCTYPE Relationships [<!ENTITY e '<Relationship Id="rE" Type="{ty}" Target="media/e.png"/>'>]><Relationships xmlns="{ns}">{ok_rel}&e;</Relationships>"#
-        );
-        let rp = assert_rels_withheld("expanded_legacy_parity", &expanded_legacy, crate::Limits::default());
-        assert!(rp.is_some_and(|r| r.rels.len() == 2 && r.rels[1].target_abs_legacy() == Some("word/media/e.png")));
-    }
 }
