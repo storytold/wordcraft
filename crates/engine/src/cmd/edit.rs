@@ -250,6 +250,7 @@ pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResu
     // all at once.
     s.clipboard_text = text;
     s.clipboard = Some(f);
+    s.clipboard_styles = Some(d.styles);
     s.clipboard_html = html;
     s.clipboard_rtf = rtf;
     Ok(r)
@@ -342,8 +343,7 @@ fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Merge Formatting: the pasted text takes the destination's formatting, keeping its emphasis.
 fn paste_merge(s: &mut Session, v: &Value) -> CmdResult {
-    let mut frag = super::paste::paste_fragment(s, v)?;
-    super::paste::merge_formatting(s, &mut frag);
+    let frag = super::paste::merge_fragment(s, v)?;
     super::paste::insert(s, frag)?;
     sel_result(s)
 }

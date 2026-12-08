@@ -23,9 +23,16 @@ pub struct Fragment {
     /// Media items referenced by objects in this fragment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::byte_store")]
     pub media: BTreeMap<String, Arc<Vec<u8>>>,
+    #[serde(skip)]
+    box_alloc: DeferredBoxAlloc,
 }
 
 impl Fragment {
+    /// A fragment from its blocks and the stories and media they reference.
+    pub fn new(blocks: Vec<Block>, parts: BTreeMap<u32, Part>, media: BTreeMap<String, Arc<Vec<u8>>>) -> Self {
+        Self { blocks, parts, media, box_alloc: DeferredBoxAlloc::default() }
+    }
+
     /// Text box story IDs referenced by the fragment's objects in document order, falling
     /// back to the parts map's keys if no inline objects reference them.
     fn text_box_ids(&self) -> Vec<u32> {
@@ -242,6 +249,64 @@ const MAX_PASTED_BOXES: usize = 4096;
 /// are shared between those stories, not copied, so they are not charged per box.
 const MAX_PASTED_BOX_BYTES: usize = 32 << 20;
 
+/// The allocation failures to report for one paste. Copy limits are tracked separately.
+#[derive(Debug, Default)]
+struct BoxAllocFailures {
+    failed: usize,
+    error: Option<String>,
+}
+
+impl BoxAllocFailures {
+    fn merge(&mut self, other: Self) {
+        self.failed = self.failed.saturating_add(other.failed);
+        if self.error.is_none() {
+            self.error = other.error;
+        }
+    }
+
+    fn warn(&self) {
+        if self.failed > 0 {
+            let reason = self.error.as_deref().unwrap_or("no free part id");
+            let noun = if self.failed == 1 { "text box is" } else { "text boxes are" };
+            log::warn!("adopt_text_box: {} {noun} left empty; cannot add a part: {reason}", self.failed);
+        }
+    }
+}
+
+/// An adoption may be inserted, bypass the normal insert path, or be abandoned. Its report is
+/// shared by clones of the adopted fragment and belongs to this adoption until consumed.
+#[derive(Clone, Debug, Default)]
+struct DeferredBoxAlloc(Option<Arc<DeferredBoxAllocWarning>>);
+
+#[derive(Debug)]
+struct DeferredBoxAllocWarning(std::sync::Mutex<BoxAllocFailures>);
+
+impl Drop for DeferredBoxAllocWarning {
+    fn drop(&mut self) {
+        self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).warn();
+    }
+}
+
+impl DeferredBoxAlloc {
+    fn new(failures: BoxAllocFailures) -> Self {
+        Self((failures.failed > 0).then(|| Arc::new(DeferredBoxAllocWarning(std::sync::Mutex::new(failures)))))
+    }
+
+    fn take(&self) -> BoxAllocFailures {
+        match &self.0 {
+            Some(warning) => std::mem::take(&mut *warning.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)),
+            None => BoxAllocFailures::default(),
+        }
+    }
+}
+
+// A diagnostic does not change fragment contents.
+impl PartialEq for DeferredBoxAlloc {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// What a paste may still spend on text box stories.
 struct BoxBudget {
     stories: usize,
@@ -254,10 +319,7 @@ struct BoxBudget {
     costs: BTreeMap<u32, usize>,
     /// Boxes left without a story because the paste's budget couldn't hold theirs.
     skipped: usize,
-    /// Boxes left without a story because allocating a new part id failed.
-    alloc_failed: usize,
-    /// First part-allocation error seen while adopting text boxes, logged once at the end.
-    alloc_error: Option<String>,
+    alloc: BoxAllocFailures,
     /// A box the fragment has no story for may show this document's story of that id (a
     /// fragment copied from this document without its parts). Off for another document's
     /// fragment, whose ids mean nothing here.
@@ -272,29 +334,8 @@ impl BoxBudget {
             active: Vec::new(),
             costs: BTreeMap::new(),
             skipped: 0,
-            alloc_failed: 0,
-            alloc_error: None,
+            alloc: BoxAllocFailures::default(),
             local: true,
-        }
-    }
-
-    fn merge_pending(&mut self, pending: crate::document::PendingBoxAlloc) {
-        self.alloc_failed = self.alloc_failed.saturating_add(pending.failed);
-        if self.alloc_error.is_none() {
-            self.alloc_error = pending.error;
-        }
-    }
-
-    fn into_pending(self) -> crate::document::PendingBoxAlloc {
-        crate::document::PendingBoxAlloc { failed: self.alloc_failed, error: self.alloc_error }
-    }
-
-    fn warn_alloc_failed(&self) {
-        if self.alloc_failed > 0 {
-            let reason = self.alloc_error.as_deref().unwrap_or("no free part id");
-            let noun = if self.alloc_failed == 1 { "text box is" } else { "text boxes are" };
-            // Once per paste, not once per box (follow-up to #9854).
-            log::warn!("adopt_text_box: {} {noun} left empty; cannot add a part: {reason}", self.alloc_failed);
         }
     }
 }
@@ -1159,7 +1200,7 @@ impl Document {
         crate::control::balance_blocks(&mut blocks);
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        Fragment::new(blocks, parts, media)
     }
 
     /// A copy of the block at `path` (a whole table, say) as a fragment, with its text boxes.
@@ -1182,7 +1223,7 @@ impl Document {
         crate::control::balance_blocks(&mut blocks);
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        Fragment::new(blocks, parts, media)
     }
 
     /// The table whose whole text `a..b` covers when the range runs across its cells: from the
@@ -1225,7 +1266,7 @@ impl Document {
         let blocks: Vec<Block> = self.body.iter().map(|b| (**b).clone()).collect();
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        Fragment::new(blocks, parts, media)
     }
 
     /// Another document's body as a fragment of this one, to insert: the media, lists, styles,
@@ -1248,10 +1289,9 @@ impl Document {
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
         let mut budget = BoxBudget::new();
-        let frag = self.adopt_in_with(src, keep_styles, &mut 0, &mut budget, add_part);
-        // Carry note/comment allocation failures into the matching insert_fragment / adopt_fragment
-        // so one cross-document paste emits a single summary warning (#9918).
-        self.pending_box_alloc.merge(budget.into_pending());
+        let mut frag = self.adopt_in_with(src, keep_styles, &mut 0, &mut budget, add_part);
+        // Only the report goes with the fragment. Its body still gets its own copy budget.
+        frag.box_alloc = DeferredBoxAlloc::new(budget.alloc);
         frag
     }
 
@@ -1408,7 +1448,7 @@ impl Document {
         }
         let mut blocks: Vec<Block> = src.body.iter().map(|b| (**b).clone()).collect();
         blocks.iter_mut().for_each(|b| link.block(b));
-        Fragment { blocks, parts, media: self.media.clone() }
+        Fragment::new(blocks, parts, self.media.clone())
     }
 
     /// [`Self::adopt_with`] as blocks to place in a story directly (a reader building one): its
@@ -1424,10 +1464,9 @@ impl Document {
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
         let mut budget = BoxBudget::new();
-        budget.merge_pending(std::mem::take(&mut self.pending_box_alloc));
         let Fragment { mut blocks, parts, .. } = self.adopt_in_with(src, keep_styles, perms, &mut budget, add_part);
         self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
-        budget.warn_alloc_failed();
+        budget.alloc.warn();
         blocks
     }
 
@@ -1721,9 +1760,9 @@ impl Document {
         let id = match add_part(self, blocks) {
             Ok(id) => id,
             Err(e) => {
-                budget.alloc_failed = budget.alloc_failed.saturating_add(1);
-                if budget.alloc_error.is_none() {
-                    budget.alloc_error = Some(e.to_string());
+                budget.alloc.failed = budget.alloc.failed.saturating_add(1);
+                if budget.alloc.error.is_none() {
+                    budget.alloc.error = Some(e.to_string());
                 }
                 return None;
             }
@@ -1775,7 +1814,7 @@ impl Document {
             &remapped_parts
         };
         let mut budget = BoxBudget { local: false, ..BoxBudget::new() };
-        budget.merge_pending(std::mem::take(&mut self.pending_box_alloc));
+        budget.alloc.merge(frag.box_alloc.take());
         self.adopt_text_boxes_with(&mut blocks, parts, 0, &mut budget, add_part);
         if budget.skipped > 0 {
             log::warn!(
@@ -1783,7 +1822,7 @@ impl Document {
                 budget.skipped
             );
         }
-        budget.warn_alloc_failed();
+        budget.alloc.warn();
         blocks
     }
 
@@ -1804,9 +1843,7 @@ impl Document {
             fit_tables(b, room, &mut blocks);
         }
         if blocks.is_empty() {
-            let mut budget = BoxBudget::new();
-            budget.merge_pending(std::mem::take(&mut self.pending_box_alloc));
-            budget.warn_alloc_failed();
+            frag.box_alloc.take().warn();
             return Ok(pos.clone());
         }
         let Some(dest_para) = self.para_at(pos) else {
@@ -1819,7 +1856,7 @@ impl Document {
         remap_media_in(&mut blocks, &mut parts, &media_remap);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
         let mut budget = BoxBudget::new();
-        budget.merge_pending(std::mem::take(&mut self.pending_box_alloc));
+        budget.alloc.merge(frag.box_alloc.take());
         self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
@@ -1828,7 +1865,7 @@ impl Document {
                 budget.skipped
             );
         }
-        budget.warn_alloc_failed();
+        budget.alloc.warn();
         // Single paragraph: inline insert keeping runs.
         if blocks.len() == 1
             && let Some(Block::Para(src)) = blocks.first()

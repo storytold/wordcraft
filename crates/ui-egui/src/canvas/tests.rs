@@ -2878,6 +2878,238 @@ fn a_linked_text_box_shows_and_follows_its_link_from_inside() {
     assert!(s.sel.is_collapsed() && s.sel.focus == start, "the caret went to the bookmark: {:?}", s.sel);
 }
 
+/// Entering an existing text box offers Shape Format without taking the caret from its text.
+#[test]
+fn clicking_inside_a_text_box_opens_shape_format_and_keeps_typing_in_the_box() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Ordinary body text")), Default::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    let result = app.run("insert.textBox", json!({"text": "Inside the box", "width": 170, "height": 75})).unwrap();
+    let story = StoryRef::Part(result["story"].as_u64().unwrap().try_into().unwrap());
+    app.session.set_selection(wordcraft_engine::Selection::caret(Pos::body(0, 2)));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    steps(&mut h, 6);
+
+    let layout = h.state_mut().session.layout();
+    let caret = layout.caret(&Pos::new(story, wordcraft_doc::Path::top(0), 3)).expect("caret in text box");
+    let body = layout.caret(&Pos::body(0, 3)).expect("body caret");
+    let rect = layout.find_object(caret.page, |o| o.text_box.is_some()).expect("laid-out text box").rect;
+    let inside = page_to_screen(h.state_mut(), caret.page, caret.x, caret.top + caret.height / 2.0).unwrap();
+    let border = page_to_screen(h.state_mut(), caret.page, rect.x + rect.w / 2.0, rect.y).unwrap();
+    let body = page_to_screen(h.state_mut(), body.page, body.x, body.top + body.height / 2.0).unwrap();
+    let click = |h: &mut H, at| {
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.app_frame();
+        }
+        steps(h, 3);
+    };
+    let can_open = |h: &H| h.query_by_role_and_label(Role::Tab, "Shape Format").is_some();
+    let story_text = |h: &H| h.state().session.doc.para(story, &wordcraft_doc::Path::top(0)).unwrap().text.clone();
+    let initial_body = h.state().session.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().text.clone();
+    assert!(!can_open(&h), "ordinary body text has no Shape Format tab");
+
+    click(&mut h, border);
+    assert!(can_open(&h), "the border selects the box and exposes Shape Format");
+    assert_eq!(h.state().ui.tab, "Home", "selecting the border keeps the current tab");
+    assert_eq!(h.state().session.sel.focus.story, StoryRef::Body);
+    click(&mut h, inside);
+    assert!(can_open(&h), "Shape Format is also available from inside the box");
+    assert_eq!(h.state().ui.tab, "Shape Format");
+    assert_eq!(h.state().session.sel.focus.story, story);
+    assert!(h.state().session.sel.is_collapsed());
+    assert!(h.state().canvas.focused(&h.ctx), "activating Shape Format keeps keyboard focus in the editor");
+    let pane = crate::format_shape::current_layout(h.state()).expect("the pane still targets the box");
+    assert!(pane.is_text_box);
+    assert_eq!((pane.width, pane.height), (170.0, 75.0));
+
+    h.event(egui::Event::Text("Z".into()));
+    h.app_frame();
+    assert!(story_text(&h).contains('Z'), "the next key edits the box");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(story_text(&h), "Inside the box");
+    assert_eq!(h.state().session.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().text, initial_body);
+
+    h.get_by_role_and_label(Role::Tab, "Review").click();
+    steps(&mut h, 3);
+    click(&mut h, inside);
+    assert_eq!(h.state().ui.tab, "Review", "clicking again in the box preserves a manually picked tab");
+    assert!(can_open(&h), "Shape Format is still available");
+    click(&mut h, body);
+    assert_eq!(h.state().session.sel.focus.story, StoryRef::Body);
+    assert_eq!(h.state().ui.tab, "Review");
+    assert!(!can_open(&h), "Shape Format leaves when the caret returns to body text");
+}
+
+#[test]
+fn shape_wrap_menu_marks_the_floating_text_box_at_the_caret() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use wordcraft_doc::para::{Wrap, WrapText};
+
+    let mut source = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Ordinary body text"));
+    source.run("caret.docEnd", &json!({})).unwrap();
+    source.run("insert.textBox", &json!({"text": "Inside the box", "width": 170, "height": 75})).unwrap();
+    source.run("arrange.position", &json!({"x": 185.0, "y": 45.0})).unwrap();
+    source.run("arrange.wrapText", &json!({"side": "left"})).unwrap();
+    let bytes = wordcraft_engine::io::save_bytes("floating.docx", &source.doc).unwrap();
+    let doc = wordcraft_engine::io::open_bytes("floating.docx", &bytes).unwrap();
+    let body = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let (offset, story) = body
+        .objects_with_offsets()
+        .find_map(|(offset, object)| match object {
+            wordcraft_doc::InlineObject::Shape { story: Some(story), .. } => Some((offset, StoryRef::Part(*story))),
+            _ => None,
+        })
+        .expect("the imported floating text box");
+    let body_text = body.text.clone();
+    let anchor = Pos::body(0, offset);
+    let box_wrap = |h: &H| {
+        let object = h.state().session.doc.para_at(&anchor).unwrap().object_at(anchor.off).unwrap();
+        let (_, _, float) = object.frame().unwrap();
+        (float.wrap, float.wrap_text)
+    };
+
+    let app = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    steps(&mut h, 6);
+    assert_eq!(box_wrap(&h), (Wrap::Square, WrapText::Left));
+    let layout = h.state_mut().session.layout();
+    let caret = layout.caret(&Pos::new(story, wordcraft_doc::Path::top(0), 3)).expect("caret in the imported text box");
+    let rect = layout.find_object(caret.page, |o| o.text_box.is_some()).expect("laid-out text box").rect;
+    let inside = page_to_screen(h.state_mut(), caret.page, caret.x, caret.top + caret.height / 2.0).unwrap();
+    let border = page_to_screen(h.state_mut(), caret.page, rect.x + rect.w / 2.0, rect.y).unwrap();
+
+    let click = |h: &mut H, at| {
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.app_frame();
+        }
+        steps(h, 3);
+    };
+    let open_wrap = |h: &mut H| {
+        h.query_by_role_and_label(Role::Button, "Wrap\nText").unwrap_or_else(|| h.get_by_role_and_label(Role::Button, "Wrap Text")).click();
+        steps(h, 3);
+    };
+    let marked = |h: &H, name: &str| h.get_by_role_and_label(Role::MenuItemRadio, name).accesskit_node().toggled() == Some(Toggled::True);
+
+    click(&mut h, border);
+    assert_eq!(wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap().0, anchor);
+    h.get_by_role_and_label(Role::Tab, "Shape Format").click();
+    steps(&mut h, 3);
+    open_wrap(&mut h);
+    assert!(marked(&h, "Square"), "the ordinary object selection reports its wrap");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+
+    click(&mut h, inside);
+    assert_eq!(h.state().session.sel.focus.story, story);
+    assert!(h.state().session.sel.is_collapsed());
+    assert!(wordcraft_engine::cmd::objects::selected(&h.state().session).is_none());
+    open_wrap(&mut h);
+    assert!(marked(&h, "Square"), "the caret inside the box reports the box's wrap");
+    assert!(!marked(&h, "In Line with Text"));
+    h.get_by_role_and_label(Role::MenuItem, "Wrap Text Sides").hover();
+    steps(&mut h, 3);
+    assert!(marked(&h, "Left Only"));
+    assert!(!marked(&h, "Both Sides"));
+
+    h.get_by_role_and_label(Role::MenuItemRadio, "In Line with Text").click();
+    steps(&mut h, 3);
+    assert_eq!(box_wrap(&h).0, Wrap::Inline, "the ribbon command changes the same text box");
+    open_wrap(&mut h);
+    assert!(marked(&h, "In Line with Text"));
+    assert!(!marked(&h, "Square"));
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(box_wrap(&h), (Wrap::Square, WrapText::Left));
+    assert_eq!(h.state().session.doc.plain_text(story), "Inside the box");
+    assert_eq!(h.state().session.doc.para_at(&anchor).unwrap().text, body_text);
+}
+
+#[test]
+fn entering_a_text_box_beside_an_inline_picture_keeps_review_open() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Ordinary body text")), Default::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    let result = app.run("insert.textBox", json!({"text": "Wide text", "width": 170, "height": 75})).unwrap();
+    let story = StoryRef::Part(result["story"].as_u64().unwrap().try_into().unwrap());
+    let box_start = Pos::new(story, wordcraft_doc::Path::top(0), 0);
+    // The leading half of a large W has room outside the picture's pointer hit area.
+    let letter_end = Pos { off: 1, ..box_start.clone() };
+    app.run("select.range", json!({"anchor": box_start, "focus": letter_end})).unwrap();
+    app.run("format.size", json!({"size": 36})).unwrap();
+    app.session.set_selection(wordcraft_engine::Selection::caret(box_start.clone()));
+    let image = image::RgbaImage::from_pixel(16, 12, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(image), image::ImageFormat::Png).unwrap();
+    app.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 24})).unwrap();
+    app.session.set_selection(wordcraft_engine::Selection::caret(Pos::body(0, 2)));
+    // Start in Review so the click in the box is the harness's first pointer gesture.
+    app.ui.tab = "Review".into();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    steps(&mut h, 6);
+    h.get_by_role_and_label(Role::Tab, "Review");
+    assert_eq!(h.state().ui.tab, "Review");
+    assert_eq!(h.state().session.sel.focus.story, StoryRef::Body);
+
+    let first_letter = Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..box_start };
+    let after_first_letter = Pos { off: first_letter.off + 1, ..first_letter.clone() };
+    let layout = h.state_mut().session.layout();
+    let lead = layout.caret(&first_letter).expect("start of the first letter after the picture");
+    let end = layout.caret(&after_first_letter).expect("end of the first letter after the picture");
+    assert_eq!(lead.page, end.page);
+    assert!(end.x > lead.x);
+    let x = lead.x + (end.x - lead.x) * 0.4;
+    let y = lead.top + lead.height / 2.0;
+    assert_eq!(layout.story_at(lead.page, x, y), Some(story));
+    assert_eq!(layout.hit(lead.page, x, y, story), Some(first_letter.clone()));
+    let scale = h.state().canvas.shown.pages.iter().find(|page| page.page == lead.page).unwrap().scale as f32;
+    assert!(layout.object_at(lead.page, x, y, 5.0 / scale.max(0.01)).is_none(), "the press must hit text outside the object picker");
+    let inside = page_to_screen(h.state_mut(), lead.page, x, y).unwrap();
+    h.event(egui::Event::PointerMoved(inside));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: inside, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+        let selection = &h.state().session.sel;
+        assert_eq!(selection.anchor, first_letter, "selection anchor with pressed={pressed}");
+        assert_eq!(selection.focus, first_letter, "selection focus with pressed={pressed}");
+    }
+    steps(&mut h, 3);
+
+    let s = &h.state().session;
+    assert_eq!(s.sel.focus, first_letter);
+    assert!(s.sel.is_collapsed(), "the completed gesture leaves a caret after the picture");
+    assert!(crate::ribbon::has_picture_selected(s), "the neighboring inline picture has contextual precedence");
+    assert!(h.query_by_role_and_label(Role::Tab, "Shape Format").is_none());
+    assert_eq!(h.state().ui.tab, "Review", "an unavailable contextual tab must not replace Review");
+}
+
 /// #9146: Ctrl/⌘+Shift inside a linked text box does not follow the box's link on click, so it
 /// shows the text cursor over plain text inside the box while still showing the hand over inner
 /// text links (which Ctrl/⌘+Shift+click follows) and on plain Ctrl/⌘.
@@ -3673,4 +3905,95 @@ fn context_menu_spelling_suggestion_returns_focus_when_opened_unfocused() {
         "a character typed in the frame after the click lands in the document"
     );
     assert!(h.state().canvas.focused(&h.ctx), "canvas takes focus after applying a spelling suggestion even when opened unfocused");
+}
+
+/// Deliberately renamed and updated from pre-#7101
+/// `ibeam::tests::the_drawn_i_beam_takes_the_canvas_colour_off_the_page` (#7317, #7751): post-#7101,
+/// `PageTextTool::cursor` delegates painted I-beam colour and rasterisation to `craft`, and
+/// `craft::ui::runtime::cursor::current` exposes only `Option<Cursor>` (not the drawn colour).
+/// Deliberately expects `Cursor::System(CursorIcon::Default)` (arrow) off the page: on native
+/// Windows, hovering text on a dark page selects `PaintedCursor::IBeam`, while hovering off the
+/// page (in the gap between pages or outside the page edge, with Hide White Space off or on)
+/// falls back to the default arrow.
+#[test]
+fn i_beam_over_page_and_arrow_off_page() {
+    use craft::behavior::cursor::{Cursor, CursorIcon as BehaviorCursorIcon, PaintedCursor};
+    use craft::host::target::{Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use std::sync::Arc;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.run("text.insert", json!({"text": "Page one"})).unwrap();
+    app.run("layout.break", json!({"kind": "page"})).unwrap();
+    app.run("text.insert", json!({"text": "Page two"})).unwrap();
+    app.session.view.zoom = 0.4;
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+
+    let mut h = crate::test_harness::builder_with(move || {
+        InstallSpec::new(ShellInfo::default().os(Os::Windows).runtime(Runtime::Native), Arc::new(craft::ui::testing::windows::NoWindows))
+    })
+    .with_size(egui::vec2(500.0, 1000.0))
+    .with_step_dt(1.0 / 60.0)
+    .build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.app_frame();
+
+    let cursor_at = |h: &mut H, at: Pos2| -> Option<Cursor> {
+        h.event(egui::Event::PointerMoved(at));
+        h.app_frame();
+        craft::ui::runtime::cursor::current(&h.ctx)
+    };
+
+    // Native Windows selects the painted I-beam over the page and the default arrow off the page.
+    let shown = h.state().canvas.shown.pages.clone();
+    assert!(shown.len() > 1, "two pages shown");
+    let (p0, p1) = (&shown[0], &shown[1]);
+    assert!(p1.rect.min.y > p0.rect.max.y, "pages are stacked vertically with a gap between them");
+    assert_eq!(cursor_at(&mut h, p0.rect.center()), Some(Cursor::Painted(PaintedCursor::IBeam)), "on the dark page");
+
+    let gap = egui::pos2(p0.rect.center().x, (p0.rect.max.y + p1.rect.min.y) / 2.0);
+    assert!(!shown.iter().any(|p| p.rect.contains(gap)), "gap point lies outside every page rect");
+    assert_eq!(cursor_at(&mut h, gap), Some(Cursor::System(BehaviorCursorIcon::Default)), "between the pages");
+
+    let off_left = egui::pos2(p0.rect.min.x - 20.0, p0.rect.center().y);
+    assert_eq!(cursor_at(&mut h, off_left), Some(Cursor::System(BehaviorCursorIcon::Default)), "off the page edge");
+
+    // With Hide White Space on, page rects overlap across the cut margins (eliminating the
+    // inter-page rect gap, leaving only a thin seam between visible bands). Hovering page 1's
+    // text band or the hairline seam keeps the painted I-beam, while hovering off the page edge
+    // falls back to the default arrow.
+    assert!(h.state_mut().run("view.hideWhiteSpace", json!({"value": true})).is_ok());
+    h.app_frame();
+    let layout = h.state_mut().session.layout();
+    let shown = h.state().canvas.shown.pages.clone();
+    assert!(shown.len() > 1, "two pages shown with Hide White Space");
+    let (p0, p1) = (&shown[0], &shown[1]);
+    assert!(p1.rect.min.y < p0.rect.max.y, "Hide White Space collapses the inter-page rect gap");
+    let band0_bottom = p0.rect.min.y + p0.band.1;
+    let band1_top = p1.rect.min.y + p1.band.0;
+    assert!(band1_top > band0_bottom, "visible page bands meet across a hairline seam");
+    let seam = egui::pos2(p0.rect.center().x, (band0_bottom + band1_top) / 2.0);
+    assert!(p0.rect.contains(seam) && p1.rect.contains(seam), "seam lies inside overlapping page rects");
+    let body0 = layout.pages[0].body;
+    let on_body = p0.to_screen(craft::behavior::kurbo::Point::new(f64::from(body0.x + body0.w / 2.0), f64::from(body0.bottom() - 20.0)));
+    assert_eq!(cursor_at(&mut h, on_body), Some(Cursor::Painted(PaintedCursor::IBeam)), "on page 1's text area");
+    assert_eq!(cursor_at(&mut h, seam), Some(Cursor::Painted(PaintedCursor::IBeam)), "on the hairline seam between cut margins");
+    let off_page = egui::pos2(p0.rect.min.x - 20.0, p0.rect.center().y);
+    assert_eq!(cursor_at(&mut h, off_page), Some(Cursor::System(BehaviorCursorIcon::Default)), "off the page edge with Hide White Space");
+}
+
+#[test]
+fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
+    use craft::behavior::cursor::{Cursor, CursorIcon as BehaviorCursorIcon, PaintedCursor};
+    use craft::host::target::{Os, Runtime, ShellInfo};
+
+    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Native)), Cursor::Painted(PaintedCursor::IBeam));
+    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
+    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
 }
