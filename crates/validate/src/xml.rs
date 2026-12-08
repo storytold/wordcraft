@@ -44,6 +44,20 @@ impl<'a> XmlReader<'a> {
         &self.resolver
     }
 
+    /// Read the next XML event directly borrowing from the input slice (zero-copy),
+    /// maintaining in-scope namespace declarations in [`Self::resolver`].
+    pub(crate) fn read_event(&mut self) -> quick_xml::Result<Event<'a>> {
+        if self.pending_pop {
+            self.resolver.pop();
+        }
+        let event = self.reader.read_event()?;
+        if let Event::Start(e) | Event::Empty(e) = &event {
+            self.push(e)?;
+        }
+        self.pending_pop = matches!(event, Event::Empty(_) | Event::End(_));
+        Ok(event)
+    }
+
     pub(crate) fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> quick_xml::Result<Event<'b>> {
         observation_contract! {
             rules: "-";
