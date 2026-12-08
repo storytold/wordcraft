@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{ArtifactType, DocPath, Document, Draw, GraphicKind, Node, NonZeroU32, StoryRef, TableHeaderScope, Tag, TagGroup, TagKind, TagTree};
 
@@ -93,31 +93,45 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
     }
     // Where each later part of a table split across pages starts, in reading order: a part's row
     // spans stop where the next part starts.
-    let mut starts = Starts::new();
-    part_starts(doc, &roots, &mut starts);
-    for later in starts.values_mut() {
+    let mut parts = Parts::default();
+    part_starts(doc, &roots, false, &mut parts);
+    for later in parts.starts.values_mut() {
         later.pop_front();
     }
+    parts.seen.clear();
     let mut tree = TagTree::new().with_lang(doc.styles.default_chr.lang.clone());
     for node in roots {
-        tree.push(into_tag_group(doc, node, &mut starts));
+        tree.push(into_tag_group(doc, node, false, &mut parts));
     }
     tree
 }
 
-/// The first and last rows of each part of each table, by table, in reading order.
-type Starts = HashMap<(StoryRef, DocPath), VecDeque<(usize, usize)>>;
+/// The parts of tables split across pages, met in reading order.
+#[derive(Default)]
+struct Parts {
+    /// The first body row of each part of each table.
+    starts: HashMap<(StoryRef, DocPath), VecDeque<usize>>,
+    /// Tables met so far: one met again is a later part, whose header rows are repeated.
+    seen: HashSet<(StoryRef, DocPath)>,
+}
 
-fn part_starts(doc: &Document, nodes: &[StructNode], starts: &mut Starts) {
+/// `copy`: inside a repeated header row, drawn whole again on a later page, so not a part.
+fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Parts) {
     for node in nodes {
         let StructNode::Table(t) = node else { continue };
+        let key = (t.story, t.path.clone());
+        let later = !parts.seen.insert(key.clone());
         // A part starts at its first body row: header rows repeat at the top of each page.
         let header_rows = doc.table(t.story, &t.path).map_or(0, |dt| dt.rows.iter().take_while(|r| r.props.header).count());
-        let first = t.rows.iter().map(|r| r.index).find(|&i| i >= header_rows).or_else(|| t.rows.first().map(|r| r.index)).unwrap_or(0);
-        let last = t.rows.last().map_or(0, |r| r.index);
-        starts.entry((t.story, t.path.clone())).or_default().push_back((first, last));
-        for c in t.rows.iter().flat_map(|r| &r.cells) {
-            part_starts(doc, &c.children, starts);
+        if !copy {
+            let first = t.rows.iter().map(|r| r.index).find(|&i| i >= header_rows).or_else(|| t.rows.first().map(|r| r.index)).unwrap_or(0);
+            parts.starts.entry(key).or_default().push_back(first);
+        }
+        for r in &t.rows {
+            let copy = copy || (later && r.index < header_rows);
+            for c in &r.cells {
+                part_starts(doc, &c.children, copy, parts);
+            }
         }
     }
 }
@@ -175,7 +189,8 @@ fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &Do
     }
 }
 
-fn into_tag_group(doc: &Document, node: StructNode, starts: &mut Starts) -> TagGroup {
+/// `copy` as for [`part_starts`], which met the tables in this same order.
+fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Parts) -> TagGroup {
     match node {
         StructNode::Leaf(g) => g,
         StructNode::Table(t) => {
@@ -185,11 +200,10 @@ fn into_tag_group(doc: &Document, node: StructNode, starts: &mut Starts) -> TagG
             // is a body row, so its cells get TD and not TH.
             let header_rows = doc_table.map(|dt| dt.rows.iter().take_while(|r| r.props.header).count()).unwrap_or(0);
             // A table continued on a later page is split (`insert_into_nodes`): a row span stops
-            // where the table's next part starts. A next part that goes no further down is a copy
-            // (a table in a repeated header row), not a continuation.
-            let last = t.rows.last().map_or(0, |r| r.index);
-            let until =
-                starts.get_mut(&(t.story, t.path.clone())).and_then(VecDeque::pop_front).filter(|&(_, end)| end > last).map(|(start, _)| start);
+            // where the table's next part starts.
+            let key = (t.story, t.path.clone());
+            let later = !parts.seen.insert(key.clone());
+            let until = if copy { None } else { parts.starts.get_mut(&key).and_then(VecDeque::pop_front) };
             let row_nodes = t
                 .rows
                 .into_iter()
@@ -197,6 +211,7 @@ fn into_tag_group(doc: &Document, node: StructNode, starts: &mut Starts) -> TagG
                     let doc_row = doc_table.and_then(|dt| dt.rows.get(r.index));
                     let is_header = r.index < header_rows;
                     let room = until.map_or(u32::MAX, |u| u32::try_from(u.saturating_sub(r.index).max(1)).unwrap_or(u32::MAX));
+                    let copy = copy || (later && is_header);
                     let cell_nodes = r
                         .cells
                         .into_iter()
@@ -213,7 +228,7 @@ fn into_tag_group(doc: &Document, node: StructNode, starts: &mut Starts) -> TagG
                             } else {
                                 Tag::TD.with_col_span(col_span).with_row_span(row_span).into()
                             };
-                            let children = c.children.into_iter().map(|ch| Node::Group(into_tag_group(doc, ch, starts))).collect();
+                            let children = c.children.into_iter().map(|ch| Node::Group(into_tag_group(doc, ch, copy, parts))).collect();
                             Node::Group(TagGroup::with_children(tag, children))
                         })
                         .collect();
