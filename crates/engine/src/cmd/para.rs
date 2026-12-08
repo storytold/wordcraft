@@ -25,7 +25,7 @@ pub use lists::{ListButtons, list_buttons, manage_list, touch_all};
 use lists::{list, restart_numbering};
 pub(crate) use outline::{ensure_heading_style, set_heading};
 use outline::{move_paras, outline_step, sort};
-use styles::{apply_style, apply_styles, create_style, delete_style, modify_style, set_visibility, style_id, update_to_match};
+use styles::{apply_style, apply_styles, create_style, delete_style, modify_style, set_priority, set_visibility, style_id, update_to_match};
 pub use tabs_borders::border_sides;
 use tabs_borders::{borders, tabs};
 use tools::{
@@ -255,6 +255,9 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("styles.setVisibility", "Show or Hide Style", "Home › Styles", set_visibility)
             .params(r#"{"style": string, "gallery"?: bool (Styles gallery, w:qFormat), "hidden"?: bool (hidden from style lists, w:semiHidden)}"#),
+        CommandSpec::new("styles.setPriority", "Set Style Priority", "Home › Styles", set_priority).params(
+            r#"{"style": string, "priority"?: 0–99 (w:uiPriority: lower comes first in the Styles gallery and Manage Styles), "move"?: "up|down|first|last" (one place in the recommended order, or to its start or end)} → {style, priority, changed: [style ids given a new value]}"#,
+        ),
         CommandSpec::new("styles.list", "Styles", "Home › Styles", |s, _| {
             Ok(Value::Array(
                 s.doc.styles.styles.iter().map(|st| json!({"id": st.id, "name": st.name, "kind": st.kind, "quick": st.quick, "basedOn": st.based_on})).collect(),

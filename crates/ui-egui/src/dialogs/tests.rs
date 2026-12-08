@@ -3046,6 +3046,35 @@ fn the_ribbon_customizer_lists_are_framed() {
 
 // ---------------------------------------------------------------- Manage Styles
 
+/// #9454: Move Up and Move Down take the selected style one place in the recommended order, and are
+/// off while the list is sorted by name.
+#[test]
+fn manage_styles_moves_a_style_in_the_recommended_order() {
+    let names = |a: &WordApp| -> Vec<String> {
+        let list = wordcraft_engine::cmd::para::manage_list(&a.session, false);
+        list.as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap().to_string()).collect()
+    };
+    let mut h = app_harness(app_with("Body line"));
+    h.run_steps(2);
+    open_named(&mut h, "manageStyles", json!({"style": "Heading2"}));
+    let before = names(h.state());
+    let at = before.iter().position(|n| n == "Heading 2").unwrap();
+    h.get_by_label("Move Up").click();
+    h.run_steps(3);
+    let mut want = before.clone();
+    want.swap(at, at - 1);
+    assert_eq!(names(h.state()), want, "one place up");
+    assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading2", "the style stays selected");
+    h.get_by_label("Move Down").click();
+    h.run_steps(3);
+    assert_eq!(names(h.state()), before, "and back down");
+
+    let id = id_of(h.state(), "manageStyles");
+    h.state_mut().dialog_host.get_mut_by_id::<super::styles::ManageStylesDialog>(id).unwrap().alphabetical = true;
+    h.run_steps(3);
+    assert!(h.get_by_label("Move Up").accesskit_node().is_disabled(), "no moving in a list sorted by name");
+}
+
 /// Manage Styles opens on the paragraph style at the caret when no explicit `style` parameter is given,
 /// and honors an explicit `params["style"]` when provided.
 #[test]

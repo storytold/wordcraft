@@ -600,9 +600,147 @@ pub(super) fn set_visibility(s: &mut Session, v: &Value) -> CmdResult {
     Ok(out)
 }
 
+/// `styles.setPriority`: where a style comes in the recommended order, which the Styles gallery
+/// and Manage Styles follow (`w:uiPriority`). Either `priority` gives the value, or `move` takes
+/// the style one place up or down that order, or to its start or end.
+///
+/// A move changes as few styles as it can: the moved style takes the lowest value that puts it
+/// in its new place, and a style after it is given a higher value only where it would otherwise
+/// come before the one ahead of it (styles of one value are in name order).
+pub(super) fn set_priority(s: &mut Session, v: &Value) -> CmdResult {
+    let id = style_id(s, p::req_str(v, "style")?)?;
+    let (value, mv) = (v.get("priority").filter(|x| !x.is_null()), p::str(v, "move"));
+    let mut changed: Vec<(String, u32)> = Vec::new();
+    match (value, mv) {
+        (Some(x), None) => {
+            let n = x.as_u64().filter(|n| *n <= 99).ok_or_else(|| CmdError::Params("`priority` is a whole number from 0 to 99".into()))?;
+            if s.doc.styles.get(&id).and_then(|st| st.priority) != Some(n as u32) {
+                changed.push((id.clone(), n as u32));
+            }
+        }
+        (None, Some(dir)) => {
+            let sheet = &s.doc.styles;
+            let mut order = super::lists::managed_styles(sheet);
+            order.sort_by_cached_key(|st| super::lists::recommended_key(st));
+            let Some(at) = order.iter().position(|st| st.id == id) else {
+                return Err(CmdError::Params(format!("`{id}` is not in the list of styles: move the style it is linked to")));
+            };
+            let to = match dir {
+                "up" => at.saturating_sub(1),
+                "down" => (at + 1).min(order.len() - 1),
+                "first" => 0,
+                "last" => order.len() - 1,
+                _ => return Err(CmdError::Params(format!("unknown move `{dir}` (up|down|first|last)"))),
+            };
+            if to != at {
+                let moved = order.remove(at);
+                order.insert(to, moved);
+                // Walk the new order, keeping each style's value while it still comes after the one before it.
+                let mut prev: Option<(u32, String)> = None;
+                for (k, st) in order.iter().enumerate() {
+                    let (mut pri, name) = super::lists::recommended_key(st);
+                    if k == to {
+                        // The moved style starts from the lowest value its place allows.
+                        pri = prev.as_ref().map_or(0, |(pp, _)| *pp);
+                    }
+                    if let Some((pp, pn)) = &prev
+                        && (pri, &name) <= (*pp, pn)
+                    {
+                        pri = if name > *pn { *pp } else { pp + 1 };
+                    }
+                    if st.priority != Some(pri) && (k == to || pri != st.priority.unwrap_or(99)) {
+                        changed.push((st.id.clone(), pri));
+                    }
+                    prev = Some((pri, name));
+                }
+            }
+        }
+        _ => return Err(CmdError::Params("give `priority` or `move`".into())),
+    }
+    let sheet = Arc::make_mut(&mut s.doc.styles);
+    for (sid, pri) in &changed {
+        // A linked pair is one entry in the list: its other half keeps the same value.
+        let linked = sheet.get(sid).and_then(|st| st.linked.clone());
+        for x in std::iter::once(sid.clone()).chain(linked) {
+            if let Some(st) = sheet.get_mut(&x) {
+                st.priority = Some(*pri);
+            }
+        }
+    }
+    let out = json!({"style": id, "priority": sheet.get(&id).and_then(|st| st.priority), "changed": changed.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>()});
+    if !changed.is_empty() {
+        touch_all(s);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recommended(s: &Session) -> Vec<String> {
+        super::super::lists::manage_list(s, false).as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// #9454: a style can be moved in the recommended order, which the Styles gallery follows.
+    /// Each move takes it exactly one place, the rest keep their order, and undo puts it back.
+    #[test]
+    fn set_priority_moves_a_style_one_place_and_keeps_the_rest_in_order() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let before = recommended(&s);
+        let at = before.iter().position(|n| n == "Heading 2").unwrap();
+        assert!(at >= 3, "{before:?}");
+        // Up, three times, then back down: also through styles that share a value.
+        let mut want = before.clone();
+        let mut k = at;
+        for dir in ["up", "up", "up", "down", "down", "down", "down"] {
+            let to = if dir == "up" { k - 1 } else { k + 1 };
+            want.swap(k, to);
+            k = to;
+            s.run("styles.setPriority", &json!({"style": "Heading 2", "move": dir})).unwrap();
+            assert_eq!(recommended(&s), want, "after {dir}");
+        }
+        assert!(s.undo());
+        want.swap(k, k - 1);
+        assert_eq!(recommended(&s), want, "one undo step per move");
+
+        // To the start and the end; the gallery follows.
+        s.run("styles.setPriority", &json!({"style": "Heading 2", "move": "first"})).unwrap();
+        assert_eq!(recommended(&s).first().map(String::as_str), Some("Heading 2"));
+        assert_eq!(s.doc.styles.gallery().first().map(|st| st.name.as_str()), Some("Heading 2"));
+        let rest: Vec<String> = recommended(&s).into_iter().filter(|n| n != "Heading 2").collect();
+        assert_eq!(rest, before.iter().filter(|n| *n != "Heading 2").cloned().collect::<Vec<_>>(), "the others keep their order");
+        s.run("styles.setPriority", &json!({"style": "Heading 2", "move": "last"})).unwrap();
+        assert_eq!(recommended(&s).last().map(String::as_str), Some("Heading 2"));
+        // At an end, a further move changes nothing.
+        let r = s.run("styles.setPriority", &json!({"style": "Heading 2", "move": "down"})).unwrap();
+        assert_eq!(r["changed"], json!([]));
+    }
+
+    /// A value can be given outright; a linked style's character half takes it too.
+    #[test]
+    fn set_priority_assigns_a_value() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let r = s.run("styles.setPriority", &json!({"style": "Heading 1", "priority": 0})).unwrap();
+        assert_eq!(r["priority"], 0);
+        let h1 = s.doc.styles.find("Heading 1").unwrap().clone();
+        assert_eq!(h1.priority, Some(0));
+        if let Some(l) = h1.linked.as_deref().and_then(|l| s.doc.styles.get(l)) {
+            assert_eq!(l.priority, Some(0));
+        }
+        // Heading 1 and Normal now share 0: name order.
+        let order = recommended(&s);
+        assert!(order.iter().position(|n| n == "Heading 1") < order.iter().position(|n| n == "Normal"));
+        for bad in [
+            json!({"style": "Heading 1"}),
+            json!({"style": "Heading 1", "priority": 100}),
+            json!({"style": "Heading 1", "priority": 1, "move": "up"}),
+            json!({"style": "Heading 1", "move": "sideways"}),
+            json!({"style": "Nope", "priority": 1}),
+        ] {
+            assert!(s.run("styles.setPriority", &bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn nested_type_and_enum_errors_include_full_path() {
