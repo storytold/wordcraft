@@ -19,6 +19,7 @@ mod font_sizes;
 mod fonts;
 mod home_borders_cells;
 mod ime_noop;
+mod normal_template;
 mod page_number_formats_in_lists;
 mod para_tools;
 mod paste_table_in_cell;

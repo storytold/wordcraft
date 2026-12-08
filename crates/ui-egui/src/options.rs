@@ -618,6 +618,12 @@ impl PreferencesModel for OptionsModel<'_> {
             ));
         }
 
+        // The Normal template (#4237): Set As Default for all new documents saves into it.
+        groups.push(GroupSpec::new(
+            Some(tl!("Default formatting")),
+            vec![custom("advanced.resetDefaults", tl!("Formatting saved for new documents:"))],
+        ));
+
         let mut scrolling = vec![RowSpec::new(
             "advanced.scrollSpeed",
             tl!("Mouse wheel scroll speed:"),
@@ -764,6 +770,13 @@ impl PreferencesModel for OptionsModel<'_> {
                 false
             }
             "accessibility.readAloudSpeed" => self.read_aloud_speed(ui),
+            "advanced.resetDefaults" => {
+                let clicked = Button::new(tl!("Reset…")).enabled(self.app.session.normal_store.is_some()).show(ui).clicked();
+                if clicked {
+                    crate::dialogs::open(self.app, "resetDefaults", &json!({}));
+                }
+                clicked
+            }
             "advanced.customizeKeyboard" => self.command_button(ui, tl!("Customize…"), "tools.customizeKeyboard"),
             "advanced.customizeRibbon" => self.command_button(ui, tl!("Customize…"), "tools.customizeRibbon"),
             _ => false,

@@ -858,9 +858,11 @@ fn main() -> eframe::Result {
         // The system region picks the new document's paper, the units and the decimal
         // separator (#838).
         let region = region::system();
-        let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::blank_document(&region) };
+        // A blank document is made below, once the preferences and the Normal template are in.
+        let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::doc::Document::new() };
         let mut session = Session::new(doc);
         session.system_region = region;
+        session.normal_store = prefs::normal_store();
         // The custom dictionary's words (#40) count as loaded settings.
         if prefs::enabled()
             && let Some(path) = prefs::user_dict_path()
@@ -902,10 +904,11 @@ fn main() -> eframe::Result {
                 wordcraft_engine::packs::use_font_store(true);
             }
         }
-        // A region chosen in File › Options replaces the system's for the first blank
-        // document too (#838).
-        if !sample && app.session.prefs.region.is_some() {
-            let doc = app.session.blank_document();
+        // The first blank document, like every other: the Normal template's formatting
+        // (#4237), on the paper of the region chosen in File › Options, else the system's
+        // (#838), in the saved proofing language.
+        if !sample {
+            let doc = app.session.normal_document();
             app.replace_startup_document(doc);
         }
         app.tell_about_font_downloads();
