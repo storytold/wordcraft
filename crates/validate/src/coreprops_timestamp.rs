@@ -239,8 +239,11 @@ fn classify_dot_fraction_tail(tail: &str) -> Option<TimestampOutcome> {
         return None;
     }
     let tz = after_dot.get(digits..)?;
-    if tz.is_empty() || tz == "Z" {
+    if tz == "Z" {
         return Some(if digits <= 8 { TimestampOutcome::Open } else { TimestampOutcome::Refuse(RefuseReason::Fraction) });
+    }
+    if tz.is_empty() {
+        return Some(if digits <= 9 { TimestampOutcome::Open } else { TimestampOutcome::Refuse(RefuseReason::Fraction) });
     }
     if tz == "z" {
         return Some(TimestampOutcome::Refuse(RefuseReason::Timezone));
@@ -766,13 +769,19 @@ mod tests {
     fn fraction_cliffs_split_by_suffix_and_abstain_outside_measured_cells() {
         for n in 1..=8 {
             let z = format!("2026-12-02T15:04:05.{}Z", "1".repeat(n));
-            let bare = format!("2026-12-02T15:04:05.{}", "1".repeat(n));
             assert!(classify_timestamp(CoreTimestampKind::Modified, &z) == TimestampOutcome::Open, "{z}");
-            assert!(classify_timestamp(CoreTimestampKind::Modified, &bare) == TimestampOutcome::Open, "{bare}");
         }
-        for n in 9..=11 {
+        for n in [9, 10, 11, 12, 13, 16] {
             let z = format!("2026-12-02T15:04:05.{}Z", "1".repeat(n));
             assert!(classify_timestamp(CoreTimestampKind::Modified, &z) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{z}");
+        }
+        for n in 1..=9 {
+            let bare = format!("2026-12-02T15:04:05.{}", "1".repeat(n));
+            assert!(classify_timestamp(CoreTimestampKind::Modified, &bare) == TimestampOutcome::Open, "{bare}");
+        }
+        for n in [10, 16] {
+            let bare = format!("2026-12-02T15:04:05.{}", "1".repeat(n));
+            assert!(classify_timestamp(CoreTimestampKind::Modified, &bare) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{bare}");
         }
 
         for n in 1..=3 {
@@ -781,20 +790,27 @@ mod tests {
             assert!(classify_timestamp(CoreTimestampKind::Modified, &pos) == TimestampOutcome::Open, "{pos}");
             assert!(classify_timestamp(CoreTimestampKind::Modified, &neg) == TimestampOutcome::Open, "{neg}");
         }
-        for n in 4..=9 {
+        for n in [4, 5, 6, 7, 8, 9, 10, 11, 16] {
             let pos = format!("2026-12-02T15:04:05.{}+02:00", "1".repeat(n));
             let neg = format!("2026-12-02T15:04:05.{}-05:00", "1".repeat(n));
             assert!(classify_timestamp(CoreTimestampKind::Modified, &pos) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{pos}");
             assert!(classify_timestamp(CoreTimestampKind::Modified, &neg) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{neg}");
         }
         for refuse_tz in [
+            "2026-12-02T15:04:05.1z",
+            "2026-12-02T15:04:05.12z",
             "2026-12-02T15:04:05.123z",
             "2026-12-02T15:04:05.1234567z",
             "2026-12-02T15:04:05.12345678z",
+            "2026-12-02T15:04:05.123456789z",
+            "2026-12-02T15:04:05.1234567890123456z",
             "2026-12-02T15:04:05.1+25:00",
             "2026-12-02T15:04:05.1234+25:00",
         ] {
             assert!(classify_timestamp(CoreTimestampKind::Modified, refuse_tz) == TimestampOutcome::Refuse(RefuseReason::Timezone), "{refuse_tz}");
+        }
+        for time_only_comma in ["15:04:05,1Z", "15:04:05,12Z", "15:04:05,123Z", "15:04:05,123456789Z"] {
+            assert!(classify_timestamp(CoreTimestampKind::Modified, time_only_comma) == TimestampOutcome::Refuse(RefuseReason::Fraction), "{time_only_comma}");
         }
         for unprobed in ["2026-12-02T15:04:05.", "2026-12-02T15:04:05.abcZ"] {
             assert!(classify_timestamp(CoreTimestampKind::Modified, unprobed) == TimestampOutcome::Unprobed, "{unprobed}");

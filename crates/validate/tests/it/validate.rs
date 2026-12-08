@@ -8379,6 +8379,25 @@ fn coreprop_timestamp_carriers_xml_features_and_self_closing_empty() {
 }
 
 #[test]
+fn coreprop_timestamp_no_timezone_fraction_cliff_is_ten_digits() {
+    // RESULTS3 [H12]: 9-digit fraction with no timezone OPENS (separate cliff from Z >= 9).
+    let open_notz_9 = validate(&doc_with_core_xml(&core_xml_with_modified("2026-12-02T15:04:05.123456789")));
+    assert_eq!(open_notz_9.verdict, Verdict::Pass, "[H12]: {open_notz_9:?}");
+    assert!(open_notz_9.findings.is_empty(), "[H12]: {:?}", open_notz_9.findings);
+    assert!(open_notz_9.checks_run.contains(&"COREPROP-TIMESTAMP"), "[H12]");
+
+    // RESULTS3 [H13], [H14]: 10-digit and 16-digit fractions with no timezone REFUSE.
+    for (id, val) in [("[H13]", "2026-12-02T15:04:05.1234567890"), ("[H14]", "2026-12-02T15:04:05.1234567890123456")] {
+        let report = validate(&doc_with_core_xml(&core_xml_with_modified(val)));
+        assert_eq!(report.verdict, Verdict::Fail, "{id}: {report:?}");
+        let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{id}");
+        assert!(f.message.starts_with("coreprops/dcterms-modified/fraction:"), "{id}: {:?}", f.message);
+        assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{id}");
+    }
+}
+
+#[test]
 fn coreprop_timestamp_non_ascii_abstains_without_panicking() {
     let inputs = [
         "2026-12-0\u{00E9}Z",
