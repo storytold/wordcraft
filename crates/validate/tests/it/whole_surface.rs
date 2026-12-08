@@ -197,18 +197,34 @@ fn competing_core_properties_relationships_are_ambiguous_and_unclaimed() {
 
 #[test]
 fn malformed_core_properties_or_package_rels_do_not_claim_timestamp_check_ran() {
-    both_orders(core_properties_doc("<cp:coreProperties", false, false), |r| {
-        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
-        assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("does not parse")), "{r:?}");
-    });
+    let valid_core = concat!(
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T15:04:05Z</dcterms:modified>"#,
+        r#"</cp:coreProperties>"#,
+    );
+    for malformed_core in
+        ["<cp:coreProperties", &format!("{valid_core}<extra/>"), &valid_core.replace("</cp:coreProperties>", "<!-- -- --></cp:coreProperties>")]
+    {
+        both_orders(core_properties_doc(malformed_core, false, false), |r| {
+            assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+            assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("does not parse")), "{r:?}");
+        });
+    }
 
-    let mut bad_rels = Doc::minimal();
-    let rels = String::from_utf8(bad_rels.get("_rels/.rels").to_vec()).unwrap();
-    bad_rels.set("_rels/.rels", rels.replace("</Relationships>", "<"));
-    both_orders(bad_rels, |r| {
-        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
-        assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("unknown")), "{r:?}");
-    });
+    for mutate_rels in [
+        |rels: String| rels.replace("</Relationships>", "<"),
+        |rels: String| format!("{rels}<extra/>"),
+        |rels: String| rels.replace("</Relationships>", "<!-- -- --></Relationships>"),
+    ] {
+        let mut bad_rels = core_properties_doc(valid_core, false, false);
+        let rels = String::from_utf8(bad_rels.get("_rels/.rels").to_vec()).unwrap();
+        bad_rels.set("_rels/.rels", mutate_rels(rels));
+        both_orders(bad_rels, |r| {
+            assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+            assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("unknown")), "{r:?}");
+        });
+    }
 }
 
 #[test]

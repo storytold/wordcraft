@@ -1376,6 +1376,7 @@ struct XmlScan {
 struct PartFacts {
     name: String,
     syntax: Completeness,
+    malformed: bool,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
@@ -1390,6 +1391,7 @@ impl PartFacts {
         name: &str,
         facts: scan::StoryFacts,
         syntax_complete: bool,
+        malformed: bool,
         note_role_known: bool,
         references_complete: bool,
         drawing_refs_complete: bool,
@@ -1408,6 +1410,7 @@ impl PartFacts {
         Self {
             name: name.to_string(),
             syntax,
+            malformed,
             facts,
             references: Observed::with_status(
                 Vec::new(),
@@ -1495,6 +1498,32 @@ impl XmlScan {
         }
 
         self.parts.values().flat_map(|p| p.special_notes.prefix().iter().cloned()).collect()
+    }
+    /// Whether the main XML pass recorded a well-formedness error for `part`.
+    fn part_malformed(&self, part: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.parts*1";
+            scope: "per-part XML well-formedness status recorded by check_xml";
+            loss: "unscanned parts return false; callers check part_syntax_complete separately";
+            fallback: "true prevents dependent checks from claiming completion on malformed XML";
+            package_loss: "independent";
+        }
+
+        self.parts.get(&PartId::new(part)).is_some_and(|p| p.malformed)
+    }
+    /// Whether the main XML pass scanned `part` to completion without malformation, budget loss, or unexpanded entities.
+    fn part_syntax_complete(&self, part: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.is_complete*1,field.parts*1";
+            scope: "per-part XML scan completeness recorded by check_xml";
+            loss: "source unavailable or malformed; XML event/depth budget; unexpanded entities";
+            fallback: "false prevents dependent checks from claiming a completed scan";
+            package_loss: "independent";
+        }
+
+        self.parts.get(&PartId::new(part)).is_some_and(|p| p.syntax.is_complete())
     }
     /// Completeness of the selected settings/listing category, independent of unrelated collections.
     fn notes_complete(&self, part: &str) -> bool {
@@ -1669,7 +1698,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
         parts.insert(
             PartId::new(&e.name),
-            PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
+            PartFacts::new(
+                &e.name,
+                scanned.facts,
+                scanned.syntax_complete,
+                scanned.malformed.is_some(),
+                !role.conflicting(),
+                references_complete,
+                drawing_refs_complete,
+            ),
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
@@ -2928,7 +2965,7 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     check_header_footer_refs(pkg, facts, acc);
     acc.ran("REF-STYLE");
     check_style_refs(pkg, xml, acc);
-    check_vocabulary(pkg, acc);
+    check_vocabulary(pkg, xml, acc);
     check_numbering(pkg, xml, acc);
     check_commentex(pkg, xml, acc);
     acc.ran("FLD-UNBALANCED");
@@ -3538,7 +3575,7 @@ fn check_style_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 /// own scope; a part that is present but cannot be read or parsed
 /// makes the run INCOMPLETE for these rules rather than passing them
 /// silently (absence of the part itself is legitimate and silent).
-fn check_vocabulary(pkg: &Package, acc: &mut Acc) {
+fn check_vocabulary(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "COREPROP-TIMESTAMP,FONT-DUP-NAME,PROP-DUP-NAME,STYLE-COUNT,STYLE-DUP-ID,STYLE-DUP-NAME,STYLE-ID-LENGTH,STYLE-RESERVED-ID,STYLE-RESERVED-NAME";
         collections: "-";
@@ -3575,8 +3612,8 @@ fn check_vocabulary(pkg: &Package, acc: &mut Acc) {
             false
         }
     };
-    let core_properties_checked = match find_core_properties(pkg) {
-        Resolution::One(entry) => check_coreprops_timestamps(entry, cap, acc),
+    let core_properties_checked = match find_core_properties(pkg, xml) {
+        Resolution::One(entry) => check_coreprops_timestamps(entry, xml, cap, acc),
         Resolution::Absent => false,
         Resolution::Ambiguous(reason) => {
             acc.note(format!("core-properties selection is ambiguous ({reason}); COREPROP-TIMESTAMP was not checked"));
@@ -3767,13 +3804,13 @@ fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: boo
 /// `COREPROP-TIMESTAMP`: grade `dcterms:created` and `dcterms:modified` values typed
 /// `dcterms:W3CDTF` in the package-relationship-selected core-properties part against the literal
 /// measured table (#8425). Returns `true` only when the part was completely scanned.
-fn check_coreprops_timestamps(entry: &package::Entry, cap: usize, acc: &mut Acc) -> bool {
+fn check_coreprops_timestamps(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "COREPROP-TIMESTAMP";
         collections: "parser.parse_coreprops_timestamps*1";
         scope: "source-local bounded extraction from the relationship-selected core-properties part; raw text without trimming";
         loss: "source unavailable or malformed; XML event/depth budget; element count cap; per-value capture cap";
-        fallback: "retain findings produced from complete prefix values; abstain on truncated captures and unmeasured values; return false so checks_run never claims an incomplete or skipped scan";
+        fallback: "retain findings produced from complete prefix values; abstain on unmeasured shapes; return false so checks_run never claims an incomplete, malformed, or skipped scan";
         package_loss: "independent";
     }
 
@@ -3783,6 +3820,11 @@ fn check_coreprops_timestamps(entry: &package::Entry, cap: usize, acc: &mut Acc)
         acc.set_incomplete();
         return false;
     };
+    if xml.part_malformed(&part) {
+        acc.note(format!("{part} is present but does not parse; COREPROP-TIMESTAMP was not checked"));
+        acc.set_incomplete();
+        return false;
+    }
     let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
     let Some((timestamps, capped)) = scan::parse_coreprops_timestamps(text, cap, &mut guard) else {
         acc.note(format!("{part} is present but does not parse; COREPROP-TIMESTAMP was not checked"));
@@ -3795,7 +3837,7 @@ fn check_coreprops_timestamps(entry: &package::Entry, cap: usize, acc: &mut Acc)
         acc.set_incomplete();
         return false;
     }
-    let any_truncated = grade_coreprops_timestamps(&part, &timestamps, acc);
+    let any_incomplete = grade_coreprops_timestamps(&part, &timestamps, acc);
     if budget_exhausted {
         acc.note(format!("{part} exceeded the XML {} budget; later core-property timestamps were not checked", guard.budget()));
         acc.set_incomplete();
@@ -3804,7 +3846,7 @@ fn check_coreprops_timestamps(entry: &package::Entry, cap: usize, acc: &mut Acc)
         acc.note(format!("{part} exceeded the {cap}-entry budget; later core-property timestamps were not recorded"));
         acc.set_incomplete();
     }
-    !budget_exhausted && !capped && !any_truncated
+    xml.part_syntax_complete(&part) && !budget_exhausted && !capped && !any_incomplete
 }
 
 enum CoreTimestampStructural {
@@ -3899,13 +3941,13 @@ fn grade_coreprops_timestamps(part: &str, timestamps: &[scan::CoreTimestamp], ac
 /// `core-properties` relationship in `_rels/.rels` (never by content type).
 /// Case-colliding `_rels/.rels` or target entries resolve to [`Resolution::Ambiguous`]
 /// rather than picking a winner by ZIP order.
-fn find_core_properties(pkg: &Package) -> Resolution<&package::Entry> {
+fn find_core_properties<'a>(pkg: &'a Package, xml: &XmlScan) -> Resolution<&'a package::Entry> {
     observation_contract! {
         rules: "-";
         collections: "field.collapsed_names*2,field.entries*1,field.rels*2";
         scope: "package-level core-properties relationship selection from _rels/.rels only";
-        loss: "duplicate, case-colliding, or unreadable _rels/.rels; incomplete package relationships; competing or case-colliding targets; duplicated or unexamined archive entries";
-        fallback: "Ambiguous on competing targets or case-colliding _rels/.rels or target entries; Unknown on duplicate, unavailable, or incomplete _rels/.rels or target entry; Absent when no internal core-properties relationship or target is absent after complete discovery";
+        loss: "duplicate, case-colliding, malformed, or unreadable _rels/.rels; incomplete package relationships; competing or case-colliding targets; duplicated or unexamined archive entries";
+        fallback: "Ambiguous on competing targets or case-colliding _rels/.rels or target entries; Unknown on duplicate, malformed, unavailable, or incomplete _rels/.rels or target entry; Absent when no internal core-properties relationship or target is absent after complete discovery";
         package_loss: "independent";
     }
 
@@ -3931,8 +3973,12 @@ fn find_core_properties(pkg: &Package) -> Resolution<&package::Entry> {
             target = Some(t);
         }
     }
-    if discovery_unavailable(pkg, Some("")) {
-        return Resolution::Unknown("package relationships were not fully examined");
+    if discovery_unavailable(pkg, Some(""))
+        || xml.part_malformed(&rp.name)
+        || !xml.part_syntax_complete(&rp.name)
+        || (target.is_some() && !rp.inventory_complete)
+    {
+        return Resolution::Unknown("package relationships were malformed or not fully examined");
     }
     let Some(name) = target else {
         return Resolution::discovered(None, !discovery_unavailable(pkg, Some("")));

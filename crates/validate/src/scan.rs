@@ -5044,6 +5044,7 @@ pub(crate) struct CoreTimestamp {
 /// Streaming state for [`parse_coreprops_timestamps`].
 struct CorePropsWalk {
     depth: usize,
+    roots: usize,
     in_root: bool,
     active: Option<CoreTimestamp>,
     active_child_depth: usize,
@@ -5051,6 +5052,12 @@ struct CorePropsWalk {
 
 impl CorePropsWalk {
     fn on_start(&mut self, e: &BytesStart<'_>, res: &NamespaceResolver, guard: &mut ParseGuard, alt: &mut AltSuppress) -> Option<bool> {
+        if self.depth == 0 {
+            if self.roots >= 1 {
+                return None;
+            }
+            self.roots += 1;
+        }
         self.depth += 1;
         if let Some(ts) = self.active.as_mut() {
             if !guard.enter() {
@@ -5084,6 +5091,12 @@ impl CorePropsWalk {
         guard: &mut ParseGuard,
         alt: &mut AltSuppress,
     ) -> Option<(bool, Option<CoreTimestamp>)> {
+        if self.depth == 0 {
+            if self.roots >= 1 {
+                return None;
+            }
+            self.roots += 1;
+        }
         if let Some(ts) = self.active.as_mut() {
             ts.has_child = true;
             return Some((true, None));
@@ -5149,7 +5162,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
     let mut out: Vec<CoreTimestamp> = Vec::new();
     let mut capped = false;
     let mut alt = AltSuppress::new();
-    let mut walk = CorePropsWalk { depth: 0, in_root: false, active: None, active_child_depth: 0 };
+    let mut walk = CorePropsWalk { depth: 0, roots: 0, in_root: false, active: None, active_child_depth: 0 };
     let push_capped = |out: &mut Vec<CoreTimestamp>, capped: &mut bool, item: CoreTimestamp| {
         if out.len() >= cap {
             *capped = true;
@@ -5164,7 +5177,7 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
         }
         match reader.read_event_into(&mut buf) {
             Err(_) => return None,
-            Ok(Event::Eof) => return (walk.depth == 0).then_some((out, capped)),
+            Ok(Event::Eof) => return (walk.depth == 0 && walk.roots == 1).then_some((out, capped)),
             Ok(Event::Start(e)) => {
                 if !walk.on_start(&e, reader.resolver(), guard, &mut alt)? {
                     break;
@@ -5179,9 +5192,29 @@ pub(crate) fn parse_coreprops_timestamps(text: &str, cap: usize, guard: &mut Par
                     break;
                 }
             }
-            Ok(Event::Text(e)) => append_core_timestamp_bytes(&mut walk.active, walk.active_child_depth, e.as_ref())?,
-            Ok(Event::CData(e)) => append_core_timestamp_bytes(&mut walk.active, walk.active_child_depth, e.as_ref())?,
-            Ok(Event::GeneralRef(e)) => append_core_timestamp_ref(&mut walk.active, walk.active_child_depth, &e)?,
+            Ok(Event::Text(e)) => {
+                if walk.depth == 0 && !is_whitespace(&e) {
+                    return None;
+                }
+                append_core_timestamp_bytes(&mut walk.active, walk.active_child_depth, e.as_ref())?;
+            }
+            Ok(Event::CData(e)) => {
+                if walk.depth == 0 {
+                    return None;
+                }
+                append_core_timestamp_bytes(&mut walk.active, walk.active_child_depth, e.as_ref())?;
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if walk.depth == 0 {
+                    return None;
+                }
+                append_core_timestamp_ref(&mut walk.active, walk.active_child_depth, &e)?;
+            }
+            Ok(Event::Comment(e)) => {
+                if e.ends_with(b"-") || e.windows(2).any(|w| w == b"--") {
+                    return None;
+                }
+            }
             Ok(Event::End(e)) => {
                 if let Some(ts) = walk.on_end(e.name().local_name().as_ref(), guard, &mut alt) {
                     push_capped(&mut out, &mut capped, ts);
