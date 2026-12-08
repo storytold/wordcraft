@@ -2419,6 +2419,17 @@ fn dtd_whitespace_sensitive(value: &str) -> bool {
     value.starts_with(' ') || value.ends_with(' ') || value.as_bytes().windows(2).any(|pair| pair == b"  ")
 }
 
+/// Temporary local helper bridging `package.rs` until Step 4 removes per-element entity tainting.
+fn merge_attr_taint(val: AttrValue, extra: RefKindMask) -> AttrValue {
+    if extra.is_empty() {
+        return val;
+    }
+    match val {
+        AttrValue::Clean(s) => AttrValue::Escaped(s, extra),
+        AttrValue::Escaped(s, kinds) => AttrValue::Escaped(s, kinds | extra),
+    }
+}
+
 /// Apply provenance taint, attribute-iterator error withholding, and DTD-normalization withholding
 /// to one required relationship attribute for the operative view.
 fn finalize_rel_attr(raw: Option<AttrValue>, attr_iter_err: bool, prov: OpcElemProvenance, extra: RefKindMask) -> Option<AttrValue> {
@@ -2429,7 +2440,7 @@ fn finalize_rel_attr(raw: Option<AttrValue>, attr_iter_err: bool, prov: OpcElemP
     if prov.doctype_unmodelled && val.operative().is_some_and(dtd_whitespace_sensitive) {
         return None;
     }
-    Some(val.with_kind(extra))
+    Some(merge_attr_taint(val, extra))
 }
 
 /// Classify a `<Relationship>` element's `TargetMode` with parse-level taint, attribute-iterator
@@ -2443,7 +2454,7 @@ fn build_rel_target_mode(mode_presence: PlainAttrPresence, attr_iter_err: bool, 
             if prov.doctype_unmodelled && v.operative().is_some_and(dtd_whitespace_sensitive) {
                 RelTargetMode::Unknown
             } else {
-                RelTargetMode::Explicit(v.with_kind(extra))
+                RelTargetMode::Explicit(merge_attr_taint(v, extra))
             }
         }
         PlainAttrPresence::Found(None) => RelTargetMode::Unknown,

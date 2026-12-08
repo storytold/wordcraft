@@ -106,19 +106,6 @@ impl AttrValue {
         }
     }
 
-    /// Return this attribute value with `extra` reference kinds merged into its taint mask (for
-    /// example, [`RefKindMask::GENERAL_ENTITY`] when the enclosing markup came from content entity
-    /// substitution).
-    pub(crate) fn with_kind(self, extra: RefKindMask) -> Self {
-        if extra.is_empty() {
-            return self;
-        }
-        match self {
-            Self::Clean(s) => Self::Escaped(s, extra),
-            Self::Escaped(s, kinds) => Self::Escaped(s, kinds | extra),
-        }
-    }
-
     /// Whether the attribute value is obscured by at least one general entity reference (`&name;`).
     pub(crate) fn is_obscured(&self) -> bool {
         self.kinds().has_general_entity()
@@ -166,7 +153,8 @@ pub(crate) fn attr_value_legacy(attr: &Attribute<'_>) -> Option<String> {
 }
 
 /// Decode the body of an XML 1.0 numeric character reference (`&#...;` with `&#` stripped),
-/// matching XML 1.0 §4.1 and `quick-xml`'s `XmlVersion::Implicit1_0` normalization rules.
+/// enforcing XML 1.0 §2.2 `Char` and §4.1 rules (rejecting `U+0000`, `U+0001..=U+0008`, `U+000B`,
+/// `U+000C`, `U+000E..=U+001F`, surrogates, `U+FFFE`, and `U+FFFF`).
 fn decode_char_ref(num: &str) -> Option<char> {
     let (digits, radix) = match num.strip_prefix('x') {
         Some(hex) => (hex, 16),
@@ -176,10 +164,7 @@ fn decode_char_ref(num: &str) -> Option<char> {
         return None;
     }
     let code = u32::from_str_radix(digits, radix).ok()?;
-    if code == 0 {
-        return None;
-    }
-    char::from_u32(code)
+    char::from_u32(code).filter(|&ch| craft_xml::is_xml_char(ch))
 }
 
 /// Decode one `&pat;` reference into `out` and record its kind in `kinds`.
@@ -215,7 +200,12 @@ fn decode_reference(pat: &str, out: &mut String, kinds: &mut RefKindMask) -> Opt
 }
 
 /// Normalize a raw XML 1.0 attribute value in a single pass while collecting [`RefKindMask`].
+/// Rejects literal `'<'` (XML 1.0 §3.1 WFC: No `<` in Attribute Values) and any literal scalar
+/// failing XML 1.0 §2.2 `Char` (`craft_xml::is_xml_char`).
 fn normalize_xml10_raw(raw: &str) -> Option<(String, RefKindMask)> {
+    if raw.chars().any(|ch| ch == '<' || !craft_xml::is_xml_char(ch)) {
+        return None;
+    }
     let bytes = raw.as_bytes();
     let mut normalized = String::with_capacity(raw.len());
     let mut kinds = RefKindMask::EMPTY;
@@ -488,10 +478,21 @@ mod tests {
             assert_eq!(attr_value_legacy(&attr), None, "raw={raw:?}");
             assert_eq!(pre_change_normalized(&attr), None, "raw={raw:?}");
         }
+
+        // XML 1.0 §2.2 forbidden scalars (via character reference or literal) and XML 1.0 §3.1
+        // literal `<` in attribute values are rejected by `AttrValue` (tighter than quick-xml's
+        // permissive `Implicit1_0` helper).
+        for raw in [b"&#1;" as &[u8], b"&#xB;", b"&#x1F;", b"&#xFFFE;", b"&#xFFFF;", b"a<b", b"\x01"] {
+            let attr = make_attr(raw);
+            assert_eq!(attr_value(&attr), None, "raw={raw:?}");
+            assert_eq!(attr_value_legacy(&attr), None, "raw={raw:?}");
+        }
     }
 
     #[test]
     fn legacy_accessor_matches_quick_xml_byte_for_byte() {
+        // `attr_value_legacy` matches quick-xml on all legal XML 1.0 inputs while tightening
+        // XML-1.0-illegal `Char`s and literal `<` (covered in the test above).
         let samples: &[&[u8]] = &[
             b"",
             b"rId1",
