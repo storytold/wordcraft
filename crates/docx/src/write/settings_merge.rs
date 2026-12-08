@@ -160,7 +160,10 @@ struct Child {
 fn children(xml: &str, root: &str) -> Option<(usize, usize, Vec<Child>)> {
     use quick_xml::events::Event;
 
-    let mut reader = quick_xml::NsReader::from_str(xml);
+    // The reader skips a leading byte-order mark without counting it in its positions: scan
+    // without it and add its length back, so the spans index `xml` itself.
+    let bom = if xml.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+    let mut reader = quick_xml::NsReader::from_str(xml.get(bom..)?);
     let mut open_end = None;
     let mut close = None;
     let mut out = Vec::new();
@@ -172,9 +175,9 @@ fn children(xml: &str, root: &str) -> Option<(usize, usize, Vec<Child>)> {
     let mut changes: Vec<(Vec<u8>, Option<bool>)> = Vec::new();
     let mut scopes = Vec::new();
     loop {
-        let start = usize::try_from(reader.buffer_position()).ok()?;
+        let start = usize::try_from(reader.buffer_position()).ok()?.checked_add(bom)?;
         let event = reader.read_event().ok()?;
-        let end = usize::try_from(reader.buffer_position()).ok()?;
+        let end = usize::try_from(reader.buffer_position()).ok()?.checked_add(bom)?;
         let mut restore_to = None;
         match event {
             Event::Start(ref e) | Event::Empty(ref e) => {
@@ -413,5 +416,14 @@ mod tests {
         let out = String::from_utf8(merge(orig.as_bytes(), GEN.as_bytes()).unwrap()).unwrap();
         assert!(out.contains("<w:compat><w:compatSetting") && out.contains("</w:compat>"), "{out}");
         assert!(out.contains("<w:rsidRoot w:val=\"00112233\"/>"), "{out}");
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_keeps_the_spans_in_place() {
+        let orig = "\u{FEFF}<?xml version=\"1.0\"?><w:settings xmlns:w=\"w\" xmlns:m=\"m\" xmlns:r=\"r\"><w:rsids><w:rsidRoot w:val=\"00112233\"/></w:rsids></w:settings>";
+        assert!(has_unowned(orig.as_bytes()));
+        let out = String::from_utf8(merge(orig.as_bytes(), GEN.as_bytes()).unwrap()).unwrap();
+        let expected = "\u{FEFF}<?xml version=\"1.0\"?><w:settings xmlns:w=\"w\" xmlns:m=\"m\" xmlns:r=\"r\"><w:defaultTabStop w:val=\"720\"/><w:compat><w:compatSetting w:name=\"compatibilityMode\" w:uri=\"u\" w:val=\"15\"/></w:compat><w:rsids><w:rsidRoot w:val=\"00112233\"/></w:rsids></w:settings>";
+        assert_eq!(out, expected);
     }
 }
