@@ -2,9 +2,9 @@
 //! is one opaque widget to assistive technology. This module describes the document under it as
 //! an AccessKit tree, the way a browser describes a page:
 //!
-//! - the canvas widget is the **text area** node (named after the document), editable text with
-//!   the caret and selection as an AccessKit text selection, so magnifiers that follow the caret
-//!   in editable text follow it here too;
+//! - the canvas widget is the **document** node (named after the document; on macOS an editable
+//!   **text area**, so magnifiers that follow the caret in editable text follow it here too), with
+//!   the caret and selection as an AccessKit text selection;
 //! - each body paragraph is a **paragraph**, a **heading** (with its outline level) or a **list
 //!   item** (with its list level, grouped into lists), holding one **text run** per laid-out line
 //!   with its characters' screen positions, so a reader can follow the caret by character, word
@@ -34,6 +34,11 @@ pub const MAX_NODES: usize = 6000;
 const MAX_RUN: usize = 255;
 /// Deepest table nesting described (paths come from files).
 const MAX_DEPTH: usize = 16;
+/// The canvas node's role. On macOS an editable text area (AXTextArea), not a document group:
+/// magnifiers such as macOS Zoom follow only editable text, so they ignored the caret (#2970).
+/// Don't set it read-only: that would undo this. Elsewhere it stays a document: on Windows an
+/// edit field loses screen readers' browse mode and its single-key navigation.
+const CANVAS_ROLE: Role = if cfg!(target_os = "macos") { Role::MultilineTextInput } else { Role::Document };
 
 /// What was described last frame, and for what.
 #[derive(Default)]
@@ -75,10 +80,7 @@ pub fn page_window(rects: &[Rect], view: Rect) -> Option<(usize, usize)> {
 /// Describe the document under the canvas widget `doc_id` to AccessKit for this frame.
 /// `rects` are the pages' screen rectangles, `view` the visible part of the canvas.
 pub fn expose(app: &mut crate::WordApp, ctx: &egui::Context, doc_id: Id, layout: &Arc<DocLayout>, rects: &[Rect], view: Rect) {
-    // An editable text area (AXTextArea on macOS), not a document group: screen readers treat a
-    // document as read-only, and magnifiers such as macOS Zoom follow only editable text, so they
-    // ignored the caret (#2970). Don't set it read-only: that would undo this.
-    if ctx.accesskit_node_builder(doc_id, |n| n.set_role(Role::MultilineTextInput)).is_none() {
+    if ctx.accesskit_node_builder(doc_id, |n| n.set_role(CANVAS_ROLE)).is_none() {
         // No screen reader: describe nothing, keep nothing.
         app.canvas.a11y = A11yCache::default();
         return;
@@ -601,7 +603,7 @@ mod tests {
 
         let doc_id = Id::new("wordcraft_canvas").accesskit_id();
         let doc = nodes.get(&doc_id).expect("the canvas node");
-        assert_eq!(doc.role(), Role::MultilineTextInput);
+        assert_eq!(doc.role(), CANVAS_ROLE);
         assert!(!doc.is_read_only());
         // Text of a node's runs, depth first.
         fn text(nodes: &HashMap<NodeId, &Node>, id: NodeId, out: &mut String) {
@@ -711,7 +713,7 @@ mod tests {
         let nodes: HashMap<NodeId, &Node> = update.nodes.iter().map(|(id, n)| (*id, n)).collect();
         let doc_id = Id::new("wordcraft_canvas").accesskit_id();
         let doc = nodes.get(&doc_id).expect("the canvas node");
-        assert_eq!(doc.role(), Role::MultilineTextInput);
+        assert_eq!(doc.role(), CANVAS_ROLE);
         assert!(!doc.is_read_only());
         let at = doc.text_selection().expect("the caret").focus;
         let run = nodes[&at.node];
