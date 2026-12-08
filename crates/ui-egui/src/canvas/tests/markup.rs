@@ -542,7 +542,7 @@ fn new_comment_posts_a_pending_reply_in_the_selected_balloon() {
 }
 
 /// #10027: creating a comment from Insert > Comment, Review > New Comment, right-click > New Comment,
-/// or Ctrl+Alt+M keeps the full Comments pane closed, selects the new balloon as a top-level comment,
+/// or Mod+Alt+M keeps the full Comments pane closed, selects the new balloon as a top-level comment,
 /// and focuses its box so immediate typing never overwrites the selected text.
 #[test]
 fn inserting_a_comment_shows_and_focuses_the_new_balloon_across_entry_points() {
@@ -608,7 +608,11 @@ fn inserting_a_comment_shows_and_focuses_the_new_balloon_across_entry_points() {
                 steps(&mut h, 3);
             }
             Entry::Shortcut => {
-                let mods = egui::Modifiers { ctrl: true, alt: true, ..Default::default() };
+                let mods = if cfg!(target_os = "macos") {
+                    egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND | egui::Modifiers::ALT
+                } else {
+                    egui::Modifiers::CTRL | egui::Modifiers::COMMAND | egui::Modifiers::ALT
+                };
                 h.event(egui::Event::Key { key: egui::Key::M, physical_key: None, pressed: true, repeat: false, modifiers: mods });
                 h.app_frame();
                 h.event(egui::Event::Key { key: egui::Key::M, physical_key: None, pressed: false, repeat: false, modifiers: mods });
