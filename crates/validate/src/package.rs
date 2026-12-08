@@ -186,9 +186,19 @@ impl RelTargetMode {
 }
 
 /// One relationship.
+///
+/// The plain fields `id`, `kind`, and `role` (along with [`external_legacy`](Self::external_legacy)
+/// and [`target_abs_legacy`](Self::target_abs_legacy)) are **legacy views** populated from
+/// entity-expanded relationships and empty-string placeholders for omitted attributes, preserved
+/// for unmigrated consumers pending Word measurement. New checks must consult the taint-aware
+/// operative accessors (`id_value`, `kind_value`, `target_value`, `target_mode`,
+/// `external_operative`, `target_abs_operative`).
 pub(crate) struct Rel {
+    /// Legacy lexical `Id` string (includes entity-expanded declarations).
     pub id: crate::scan::RelId,
+    /// Legacy `Type` string (includes entity-expanded declarations and `""` when omitted).
     pub kind: String,
+    /// Legacy derived role parsed from `kind` (inherits entity-expanded and placeholder `kind`).
     pub role: RelationKind,
     /// Resolved package path for internal targets (legacy view); `None` for external ones.
     target_abs: Option<String>,
@@ -267,6 +277,11 @@ impl Rel {
 /// Bind lexical relationship IDs consistently: the first declaration in XML order wins.
 /// Duplicate declarations still produce REL-DUP-ID, and every declaration retains its
 /// independent target/type checks. Reordering duplicate declarations changes binding evidence.
+///
+/// Note: this index is a **legacy view** over `Rel::id` (including entity-expanded declarations)
+/// and `RelsPart::incomplete`. Callers requiring operative-only provenance must check each
+/// resolved [`Rel`]'s operative accessors and must not infer target absence from an
+/// operative-filtered subset.
 pub(crate) fn relationship_bindings(rp: &RelsPart) -> RelationshipBindings<'_> {
     observation_contract! {
         rules: "-";
@@ -326,9 +341,12 @@ impl<'a> RelationshipBindings<'a> {
 pub(crate) struct RelsPart {
     pub name: String,
     pub rels: Vec<Rel>,
-    /// Later relationships were not examined, so missing IDs/kinds are unknown.
+    /// Later relationships were not examined, so missing IDs/kinds are unknown (legacy traversal bit).
     pub incomplete: bool,
-    /// A negative package-wide target lookup requires a well-formed OPC container with no lost declarations.
+    /// Legacy inventory-completeness bit for negative package-wide target lookups over the legacy
+    /// relationship view. Can be `true` on a part whose internal entities were expanded by
+    /// `scan::expand_content_entities`; callers must NOT combine `inventory_complete` with an
+    /// operative-filtered subset (such as `Rel::target_abs_operative()`) to infer target absence.
     pub inventory_complete: bool,
 }
 
