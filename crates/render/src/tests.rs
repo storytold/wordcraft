@@ -1263,6 +1263,27 @@ fn a_metafile_drawn_again_in_the_same_frame_reuses_its_placement() {
 }
 
 #[test]
+fn retaining_a_metafile_placement_does_not_evict_another_parsed_drawing() {
+    let mut doc = Document::new();
+    let first_key = doc.add_media(emf_with_shapes(20), "emf");
+    let second_key = doc.add_media(emf_with_shapes(21), "emf");
+    let cache = media::VectorCache::default();
+    let first = vector_for(&cache, &doc, &first_key).expect("first drawing");
+    let second = vector_for(&cache, &doc, &second_key).expect("second drawing");
+    // Simulate a full cache without allocating a large metafile.
+    lock(&cache).insert(&second_key, &doc.media[&second_key], Some(Arc::clone(&second)), CACHE_BYTES - first.bytes());
+
+    let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let placed = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    assert_eq!(placed_paths(&placed).len(), 20);
+    let drawn_again = placed_for(&cache, &doc, &first_key, &first, &frame, &[0.0; 4]);
+    assert!(!Arc::ptr_eq(&placed, &drawn_again), "the placement is used for one draw when the cache is full");
+    assert!(Arc::ptr_eq(&first, &vector_for(&cache, &doc, &first_key).expect("first drawing is still cached")));
+    assert!(Arc::ptr_eq(&second, &vector_for(&cache, &doc, &second_key).expect("second drawing is still cached")));
+    assert_eq!(lock(&cache).bytes, CACHE_BYTES);
+}
+
+#[test]
 fn a_detailed_metafile_is_charged_for_the_paths_that_are_placed() {
     let mut emf = red_right_half_emf()[..88].to_vec();
     let mut polyline = le32(&[0, 0, 100, 100, 500]);

@@ -337,7 +337,7 @@ pub(crate) fn vector_for(cache: &VectorCache, doc: &Document, key: &str) -> Opti
 }
 
 /// Place a cached vector and charge the retained placement to the same entry. If the combined
-/// result does not fit, the parsed vector stays reusable and the items live only for this draw.
+/// result does not fit alongside the other parsed vectors, the items live only for this draw.
 pub(crate) fn placed_for(
     cache: &VectorCache,
     doc: &Document,
@@ -348,13 +348,17 @@ pub(crate) fn placed_for(
 ) -> Arc<Vec<PlacedItem>> {
     vector.placed(r, crop, |bytes| {
         let Some(src) = doc.media.get(key) else { return false };
-        let mut cache = lock(cache);
+        let cache = &mut *lock(cache);
         if !cache.get(key, src).flatten().is_some_and(|cached| Arc::ptr_eq(&cached, vector)) {
             return false;
         }
-        let total = vector.bytes().saturating_add(bytes);
-        let fits = total <= CACHE_BYTES;
-        cache.insert(key, src, Some(Arc::clone(vector)), if fits { total } else { vector.bytes() });
+        let parsed = vector.bytes();
+        let total = parsed.saturating_add(bytes);
+        let Some(entry) = cache.map.get_mut(key) else { return false };
+        let other_bytes = cache.bytes - entry.size;
+        let fits = other_bytes.saturating_add(total) <= CACHE_BYTES;
+        entry.size = if fits { total } else { parsed };
+        cache.bytes = other_bytes + entry.size;
         fits
     })
 }
