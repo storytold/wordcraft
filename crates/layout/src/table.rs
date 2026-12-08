@@ -156,7 +156,8 @@ struct Turned {
     /// Line length it was laid out with, and how far its lines reach across the cell.
     len: f32,
     across: f32,
-    /// List counters and equation count before the cell, to lay it out again the same way.
+    /// List counters (for the lists used in the cell) and equation count before the cell, to lay
+    /// it out again the same way.
     snap: (Counters, u32),
     /// Its table style parts and cell index in the row.
     region: Region,
@@ -1032,8 +1033,19 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                         natural_length(&probe).clamp(4.0, TURNED_MAX)
                     }
                 };
+                let prev_nums = ctx.num_log.replace(Vec::new());
                 let BoxLayout { items, height, floats_bottom, .. } = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
+                let nums = ctx.num_log.take().unwrap_or_default();
+                ctx.num_log = prev_nums.map(|mut prev| {
+                    for &num in &nums {
+                        if !prev.contains(&num) {
+                            prev.push(num);
+                        }
+                    }
+                    prev
+                });
                 let across = height.max(floats_bottom);
+                let snap = (snap.0.subset(&ctx.numbering, &nums), snap.1);
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
                 (items, len)
             } else {
