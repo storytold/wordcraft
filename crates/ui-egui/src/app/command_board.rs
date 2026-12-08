@@ -362,7 +362,8 @@ impl WordApp {
     /// The ribbon's second release has already queued the bound command. Upgrade that activation
     /// when it runs, in the same order as the first release.
     pub(crate) fn note_format_painter_double_click(ctx: &egui::Context) {
-        ctx.data_mut(|data| data.insert_temp(format_painter_double_click(ctx), true));
+        let key = format_painter_double_click_key(ctx);
+        ctx.data_mut(|data| data.insert_temp(key, true));
     }
 
     /// Run what the runtime fired this frame, in order, in the window that is active. Automation
@@ -391,10 +392,7 @@ impl WordApp {
                 self.edits = host;
                 self.edits_gesture = None;
             }
-            let result = if id == "edit.formatPainter"
-                && fired.source == FireSource::Pointer
-                && ctx.data_mut(|data| data.remove_temp::<bool>(format_painter_double_click(ctx))) == Some(true)
-            {
+            let result = if id == "edit.formatPainter" && fired.source == FireSource::Pointer && take_format_painter_double_click(ctx) {
                 // The first release can already have armed the ordinary toggle.
                 if self.session.painter.is_some() {
                     let _ = self.run(id, json!({}));
@@ -447,8 +445,13 @@ impl WordApp {
     }
 }
 
-fn format_painter_double_click(ctx: &egui::Context) -> egui::Id {
-    egui::Id::new(("format_painter_double_click", ctx.viewport_id()))
+fn format_painter_double_click_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("wc_format_painter_double_click", ctx.viewport_id()))
+}
+
+fn take_format_painter_double_click(ctx: &egui::Context) -> bool {
+    let key = format_painter_double_click_key(ctx);
+    ctx.data_mut(|data| data.remove_temp::<bool>(key)).unwrap_or(false)
 }
 
 #[cfg(test)]
