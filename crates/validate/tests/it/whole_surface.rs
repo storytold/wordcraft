@@ -312,6 +312,26 @@ fn case_colliding_core_properties_or_package_rels_selection_is_zip_order_indepen
         assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
         assert!(r.coverage_notes.iter().any(|n| n.contains("COREPROP-TIMESTAMP") && n.contains("ambiguous")), "{r:?}");
     }
+
+    // Case-colliding package rels with mixed profiles: Transitional + core-properties in `_rels/.rels`,
+    // Strict to the same document target in `_RELS/.RELS`. Coverage explanation must be ZIP-order-independent.
+    let mut mixed_profile_collision = core_properties_doc(&bad, false, false);
+    mixed_profile_collision.set(
+        "_RELS/.RELS",
+        rels_xml(
+            r#"<Relationship Id="rStrictMain" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#,
+        ),
+    );
+    both_orders(mixed_profile_collision, |r| {
+        assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{r:?}");
+        assert!(!r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(
+            r.coverage_notes.iter().any(|n| n.contains("mixed Transitional/Strict") && n.contains("entry points")),
+            "{r:?}"
+        );
+    });
 }
 
 #[test]

@@ -1798,16 +1798,19 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
             Resolution::Ambiguous(_) => false,
         })
         && !pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.incomplete);
-    let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels")) else {
+    let mut package_rels = pkg.rels.iter().filter(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels"));
+    let Some(first) = package_rels.next() else {
         return Resolution::discovered(None, complete);
     };
     let mut transitional = false;
     let mut strict = false;
-    for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
-        if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
-            strict = true;
-        } else {
-            transitional = true;
+    for rp in std::iter::once(first).chain(package_rels) {
+        for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
+            if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
+                strict = true;
+            } else {
+                transitional = true;
+            }
         }
     }
     match (transitional, strict) {
