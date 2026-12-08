@@ -1,7 +1,24 @@
+use wordcraft_doc::numbering::NumberingIndex;
+use wordcraft_doc::section::NumFormat;
+
 use super::{
-    Annotation, ClKind, DocPath, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, Outline, OutlineNode, Placed, Point, StoryRef, Target,
-    XyzDestination, krilla, write,
+    Annotation, ClKind, DocPath, Draw, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkRect, LinkTag, Outline, OutlineNode, Placed, Point,
+    StoryRef, Target, XyzDestination, krilla, write,
 };
+
+/// A leading page or column break can be placed separately from the heading.
+pub(super) fn first_heading_line(para: &wordcraft_layout::para::ParaLayout) -> usize {
+    para.lines
+        .iter()
+        .take_while(|line| {
+            matches!(line.end, LineEnd::PageBreak | LineEnd::ColumnBreak)
+                && para
+                    .clusters
+                    .get(line.c0..line.c1)
+                    .is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::ColumnBreak | ClKind::Marker)))
+        })
+        .count()
+}
 
 impl Exporter<'_> {
     /// Where a bookmark is: (output page, x, y) — the page and line its start lands on, which
@@ -62,13 +79,59 @@ impl Exporter<'_> {
         }
     }
 
-    pub(crate) fn annotations(&self, fit: Fit) -> Vec<(Annotation, Option<(usize, usize)>)> {
+    /// Collect picture links from the same drawing and clips the PDF surface uses.
+    pub(super) fn picture_links(&mut self, draws: &[Draw], page_bounds: kurbo::Rect) {
+        if self.opts.links {
+            self.picture_links_in(draws, kurbo::Affine::IDENTITY, page_bounds);
+        }
+    }
+
+    fn picture_links_in(&mut self, draws: &[Draw], transform: kurbo::Affine, clip: kurbo::Rect) {
+        let affine = |row: [f32; 6]| kurbo::Affine::new(row.map(f64::from));
+        let bounds = |r: &wordcraft_geom::Rect| {
+            let [x0, y0, x1, y1] = [r.x, r.y, r.right(), r.bottom()].map(f64::from);
+            transform.transform_rect_bbox(kurbo::Rect::new(x0, y0, x1, y1))
+        };
+        for draw in draws {
+            match draw {
+                Draw::Image { rect, link: Some(target), .. } => {
+                    let r = bounds(rect).intersect(clip);
+                    let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32);
+                    if self.links.len() < 10_000
+                        && [x0, y0, x1, y1].into_iter().all(super::ok)
+                        && x0 < x1
+                        && y0 < y1
+                        && self.link_target(target).is_some()
+                    {
+                        self.links.push(LinkRect { x0, y0, x1, y1, target: target.clone(), picture: true, tag: None, at: self.at });
+                    }
+                }
+                Draw::Clip { rect, items } => {
+                    let clipped = clip.intersect(bounds(rect));
+                    self.picture_links_in(items, transform, clipped);
+                }
+                Draw::Rotated { cx, cy, spin, items } => {
+                    self.picture_links_in(items, transform * affine(spin.matrix(*cx, *cy)), clip);
+                }
+                Draw::Turned { x, y, turn, items } => {
+                    self.picture_links_in(items, transform * affine(Draw::turn_matrix(*turn, *x, *y)), clip);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn annotations(&self, fit: Fit) -> Vec<(Annotation, LinkTag)> {
         let mut v = Vec::new();
         for link in &self.links {
             let ((x0, y0), (x1, y1)) = (fit.point(link.x0, link.y0), fit.point(link.x1, link.y1));
             let Some(rect) = krilla::geom::Rect::from_ltrb(x0, y0, x1, y1) else { continue };
             let Some(t) = self.link_target(&link.target) else { continue };
-            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), link.tag));
+            let tag = match link.tag {
+                Some((para, child)) => LinkTag::Group { para, child, at: link.at },
+                None => LinkTag::Standalone(link.at),
+            };
+            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), tag));
         }
         v
     }
@@ -76,6 +139,7 @@ impl Exporter<'_> {
     /// The outline from body headings (outline levels 1–9) on the exported pages.
     pub(crate) fn outline(&self, pages: &[usize]) -> Option<Outline> {
         let mut flat: Vec<(u8, String, usize, f32, f32)> = Vec::new();
+        let numbering = NumberingIndex::new(&self.doc.numbering);
         for pi in pages {
             let Some((out, fit)) = self.out_index.get(pi) else { continue };
             let Some(page) = self.lay.pages.get(*pi) else { continue };
@@ -83,27 +147,33 @@ impl Exporter<'_> {
                 let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, y, .. } = it else { continue };
                 let Some(p) = self.doc.para(StoryRef::Body, path) else { continue };
                 let Some(level) = self.doc.styles.resolve_para(&p.props).outline_level else { continue };
-                // A leading page break can be placed on the previous page without the heading.
-                let first = para
-                    .lines
-                    .iter()
-                    .take_while(|line| {
-                        line.end == LineEnd::PageBreak
-                            && para
-                                .clusters
-                                .get(line.c0..line.c1)
-                                .is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::Marker)))
-                    })
-                    .count();
+                let first = first_heading_line(para);
                 if !(*l0..*l1).contains(&first) {
                     continue;
                 }
                 let Some(line) = para.lines.get(first) else { continue };
                 let Some(piece) = para.lines.get(*l0) else { continue };
-                let title: String = self.title_text(p, para).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
-                if title.is_empty() {
+                let text = self.title_text(p, para);
+                if text.trim().is_empty() {
                     continue;
                 }
+                // Layout already counted the label in document order, including headings on omitted pages.
+                let number = para.label.as_ref().filter(|_| {
+                    p.props
+                        .numbering
+                        .or(para.rp.numbering)
+                        .and_then(|n| numbering.level(n.num, n.level.min(8)))
+                        .is_some_and(|level| !matches!(level.format, NumFormat::Bullet | NumFormat::None))
+                });
+                let title: String = number
+                    .map_or("", |label| label.text.as_str())
+                    .split_whitespace()
+                    .chain(text.split_whitespace())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(200)
+                    .collect();
                 let (x, y) = fit.point(*x, *y + line.top - piece.top);
                 flat.push((level.min(8), title, *out, x, y));
             }

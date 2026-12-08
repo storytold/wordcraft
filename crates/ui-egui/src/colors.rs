@@ -181,7 +181,7 @@ pub enum Target {
         /// What the pick is remembered as.
         remember: Remember,
     },
-    /// Run nothing: the pick is only reported in [`ColorPick::picked`] (a gradient stop's colour).
+    /// Run nothing: the pick is only reported in [`ColorPick::picked`].
     Pick,
 }
 
@@ -252,13 +252,21 @@ fn cell_shading(table: &wordcraft_doc::Table, cells: impl IntoIterator<Item = (u
     agree(cells.into_iter().filter_map(|(r, c)| table.rows.get(r)?.cells.get(c).map(|cell| cell.props.shading)))
 }
 
-/// The colour a target has now (the dialog's Current swatch), read from what its command changes:
-/// `para.shading` reads the selected text's shading when the selection is text within one paragraph,
-/// else the paragraphs'; `shape.effects` reads shapes only. `None` when it has none, is Automatic,
-/// differs across the selection, or cannot be read (a picture's icon colour is not stored).
+/// The colour a target has now (the dialog's Current swatch).
+///
+/// Returns the colour already stored in `params` at the JSON pointer `at` first (used for targets
+/// such as gradient stops, so a non-null colour at `at` overrides reading the document). Otherwise
+/// reads from what its command changes: `para.shading` reads the selected text's shading when the
+/// selection is text within one paragraph, else in a table the selected cells', else the paragraphs';
+/// `shape.effects` reads shapes only.
+/// `None` when it has none, is Automatic, differs across the selection, or cannot be read (a
+/// picture's icon colour is not stored).
 fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
     use wordcraft_doc::InlineObject;
-    let Target::Run { cmd, .. } = target else { return None };
+    let Target::Run { cmd, params, at, .. } = target else { return None };
+    if let Some(c) = params.pointer(at).and_then(Value::as_str).and_then(parse) {
+        return Some(c);
+    }
     let s = &app.session;
     let shapes = |o: &InlineObject| matches!(o, InlineObject::Shape { .. }) || o.is_canvas();
     let objects = || wordcraft_engine::cmd::objects::target_objects(s, shapes).into_iter().map(|(_, o)| o);
@@ -271,6 +279,12 @@ fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
         // The command shades the selected text, not its paragraph, when the selection is text within one.
         "para.shading" if wordcraft_engine::cmd::para::shades_text(s) => {
             wordcraft_engine::cmd::format::cached_state(s).get("shading").and_then(Value::as_str).and_then(parse)
+        }
+        // In a table the command shades the selected cells (#7873), unless told to shade the paragraphs.
+        "para.shading" if params.get("paragraph").and_then(Value::as_bool) != Some(true) && wordcraft_engine::cmd::para::shades_cells(s) => {
+            let (tp, _, _) = s.sel.focus.path.cell()?;
+            let table = s.doc.table(s.sel.focus.story, &tp)?;
+            cell_shading(table, wordcraft_engine::cmd::table::selected_cells(s))
         }
         "para.shading" => agree(
             wordcraft_engine::cmd::selected_paths(s)
@@ -915,6 +929,18 @@ mod tests {
         assert_eq!(current_of(&mut app, &shading), None, "the text has no shading, whatever its paragraph has");
         let _ = app.session.run("format.shading", &json!({"color": "112233"}));
         assert_eq!(current_of(&mut app, &shading), Some(Rgb(0x11, 0x22, 0x33)), "the selected run's shading");
+    }
+
+    /// In a table cell Shading shades the cell, so Current reads the cell and not its paragraph (#7873).
+    #[test]
+    fn shading_in_a_table_cell_reads_the_cells_shading() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.session.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+        let shading = Target::cmd("para.shading");
+        assert_eq!(current_of(&mut app, &shading), None, "no shading yet");
+        app.session.run("para.shading", &json!({"color": "112233"})).unwrap();
+        assert_eq!(current_of(&mut app, &shading), Some(Rgb(0x11, 0x22, 0x33)), "the caret's cell");
+        assert_eq!(current_of(&mut app, &shading), current_of(&mut app, &Target::cmd("table.shading")), "as Table Design's Shading reads it");
     }
 
     /// A ragged table's missing cells do not blank Current when the real cells agree (#7984).

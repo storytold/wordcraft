@@ -1,12 +1,13 @@
 //! Character formatting (Home › Font).
 
+use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
 
 use serde_json::{Value, json};
 use wordcraft_doc::eq::{EncloseShape, EncloseStyle, Enclosure};
 use wordcraft_doc::props::{Border, CharProps, Highlight, Rgb, TextColor, Underline, VertAlign};
 use wordcraft_doc::resolve::ResolvedChar;
-use wordcraft_doc::{InlineObject, PartKind, Pos, RevisionKind, StoryRef};
+use wordcraft_doc::{Document, InlineObject, PartKind, Pos, RevisionKind, StoryRef};
 
 use super::sel_result;
 use super::tools::{is_turkic, lower_char, upper_char};
@@ -352,11 +353,14 @@ fn resolved(s: &Session) -> Vec<ResolvedChar> {
     out
 }
 
-/// Whether a toggle without a `value` turns its format on. A selection follows its first character
-/// in document order, as Word does: one that starts formatted loses the format, all of it (#6516).
+/// Whether a toggle without a `value` turns its format on. A selection (including a selected
+/// text box or a non-empty column block, whose `sel` is non-collapsed) follows its first
+/// character in document order, as Word does: one that starts formatted loses the format, all of
+/// it (#6516). A collapsed caret (including an empty column block) requires the whole word to
+/// carry the format before toggling it off.
 fn turns_on(s: &Session, has: impl Fn(&ResolvedChar) -> bool) -> bool {
     let chars = resolved(s);
-    if !s.sel.is_collapsed() || selected_text_box(s).is_some() || column_rows(s).is_some() {
+    if !s.sel.is_collapsed() {
         return !chars.first().is_some_and(has);
     }
     !chars.iter().all(has)
@@ -424,6 +428,7 @@ fn font(s: &mut Session, v: &Value) -> CmdResult {
         }
         if let Some(n) = &ea {
             c.font_ea = Some(n.clone());
+            c.font_ea_theme = None;
         }
     })
 }
@@ -951,6 +956,30 @@ pub fn state(s: &Session) -> Value {
     (*cached_state(s)).clone()
 }
 
+/// The common East Asian family shown by the font controls. A theme slot without a face uses
+/// the run's ordinary font, as layout does. Resolve each theme slot once per selection.
+fn selection_east_asian_font<'a>(doc: &'a Document, runs: &'a [ResolvedChar]) -> (Option<&'a str>, bool) {
+    let mut themes = HashMap::new();
+    let mut fonts = runs.iter().map(|run| match run.font_ea_theme {
+        Some(slot) => {
+            let face = *themes.entry(slot).or_insert_with(|| wordcraft_layout::para::east_asian_font(doc, run));
+            (Some(face.unwrap_or(&run.font)), face.is_some())
+        }
+        None => {
+            let face = run.font_ea.as_deref();
+            (face, face.is_some_and(|name| !name.trim().is_empty()))
+        }
+    });
+    let Some((Some(first), mut named)) = fonts.next() else { return (None, false) };
+    for (font, from_named_face) in fonts {
+        if font != Some(first) {
+            return (None, false);
+        }
+        named |= from_named_face;
+    }
+    (Some(first), named)
+}
+
 fn compute_state(s: &Session) -> Value {
     let all = resolved(s);
     let first = all.first().cloned();
@@ -968,10 +997,12 @@ fn compute_state(s: &Session) -> Value {
     // characters the substitute lacks. `font.missing` lists every face the shown text is drawn
     // in, fallback faces too, and which fonts change the layout.
     let shown_as = font.as_str().and_then(|f| crate::cmd::font::shown_as(&s.doc, f));
+    let (font_ea, named_east_asian) = selection_east_asian_font(&s.doc, &all);
     json!({
         "font": font,
         "fontShownAs": shown_as,
-        "fontEastAsia": same(&|r| json!(r.font_ea)),
+        "fontEastAsia": font_ea,
+        "namedEastAsianFont": named_east_asian,
         "size": same(&|r| json!(r.size)),
         "bold": all.iter().all(shown_bold),
         "italic": all.iter().all(shown_italic),

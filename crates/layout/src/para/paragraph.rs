@@ -63,6 +63,8 @@ impl Slot {
             obj_d,
             dot: false,
             kern: 0.0,
+            metric_notice: 0,
+            substituted_mask: 0,
         }
     }
 }
@@ -115,6 +117,13 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
         rp.set_char_unit(doc.styles.resolve_char_in(p.props.style.as_deref(), env.table.map(|t| &t.chr), &p.mark).size);
     }
     list_indents(&mut rp, p, env);
+    // An empty paragraph that ends a section shows no shading and no borders, whether the next
+    // section is continuous or starts a new page; one with text shows both, as does any other
+    // empty paragraph (measured in Word for Windows, #3975).
+    if p.section.is_some() && p.text.is_empty() {
+        rp.shading = None;
+        rp.borders = None;
+    }
     // ODF (XSL's box model): padding takes room whether or not a side has a border.
     if doc.settings.odf.is_some() {
         odf_padding(&mut rp);
@@ -306,6 +315,7 @@ impl<'a> Shaped<'a> {
             big.font = f.clone();
             big.font_cs = f.clone();
             big.font_ea = Some(f.clone());
+            big.font_ea_theme = None;
         }
         let before = self.b.clusters.len();
         self.b.shape(first, 0, &Arc::new(big), None);
@@ -593,7 +603,9 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
         }
         x += c.adv;
     }
-    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x })
+    let metric_notice = b.merge_metric_notices(cl.clusters.iter().map(|cluster| cluster.metric_notice));
+    let substituted_mask = cl.clusters.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
+    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, metric_notice, substituted_mask })
 }
 
 /// A label's clusters (in visual order) and the glyphs they index, shaped and taken back out of
@@ -663,9 +675,9 @@ fn shown_text(cx: &Cx) -> Option<String> {
     Some(shown)
 }
 
-/// Each run's end byte and the installed East Asian font (`w:eastAsia`) it names, `None` when it
-/// names none or one that isn't installed. Empty when `wanted` is false or the text is ASCII, which
-/// has no East Asian characters to look the fonts up for.
+/// Each run's end byte and the installed East Asian font (`w:eastAsiaTheme` over `w:eastAsia`)
+/// it resolves to, `None` when none is resolved or it isn't installed. Empty when `wanted` is
+/// false or the text is ASCII, which has no East Asian characters to look the fonts up for.
 fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordcraft_fonts::FaceRef>)> {
     if !wanted || cx.p.text.is_ascii() {
         return Vec::new();
@@ -673,7 +685,7 @@ fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordc
     cx.p.run_ranges()
         .map(|(range, props)| {
             let rc = cx.res.char(props);
-            let face = rc.font_ea.as_deref().filter(|f| !f.trim().is_empty()).map(|f| wordcraft_fonts::word::resolve(f, rc.bold, rc.italic));
+            let face = super::chars::east_asian_font(cx.env.doc, &rc).map(|f| wordcraft_fonts::word::resolve(f, rc.bold, rc.italic));
             (range.end, face.filter(|r| !r.substituted).map(|r| r.face))
         })
         .collect()
@@ -696,6 +708,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         levels,
         shown: Vec::new(),
         substituted: Vec::new(),
+        metric_notices: Default::default(),
     };
     let mut cx =
         Cx { p, env, rp: &rp, res, math_props: doc.settings.math.clone().unwrap_or_default(), drop_first: drop_cap_char(p, &rp), shown: None };
@@ -731,6 +744,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let mut pl = ParaLayout {
         rp,
         substituted: b.substituted,
+        metric_notices: b.metric_notices.sets,
         styles: b.styles,
         glyphs: b.glyphs,
         clusters: b.clusters,
@@ -834,6 +848,7 @@ fn collapse(pl: &mut ParaLayout) {
     pl.label = None;
     // It draws nothing, so no font it asks for is shown in another (its label was shaped).
     pl.substituted.clear();
+    pl.metric_notices.clear();
     // Its shading and borders would be drawn across the page at no height.
     pl.rp.shading = None;
     pl.rp.borders = None;

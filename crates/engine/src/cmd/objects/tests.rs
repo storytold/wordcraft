@@ -432,6 +432,127 @@ fn two_inserted_pictures_in_a_row_are_both_kept() {
     assert_eq!(s.run("arrange.selectionPane", &json!({})).unwrap().as_array().map(Vec::len), Some(2));
 }
 
+#[test]
+fn picture_border_uses_picked_pictures_even_when_a_shape_is_primary() {
+    for (picked, expected) in
+        [(&[2, 0][..], [true, false]), (&[2, 0, 1][..], [true, true]), (&[0, 2, 1][..], [true, true]), (&[2][..], [false, false])]
+    {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        for w in [20, 24] {
+            let data = super::super::insert::base64_encode(&png(w, 10));
+            s.run("insert.picture", &json!({"data": data})).unwrap();
+        }
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("insert.shape", &json!({"kind": "rectangle"})).unwrap();
+        s.run("caret.docStart", &json!({})).unwrap();
+        for index in picked {
+            s.run("select.addObject", &json!({"index": index})).unwrap();
+        }
+        let selection = s.sel.clone();
+        let extras = s.also_selected.clone();
+        let undo = s.undo_depth();
+        let shape = |s: &Session| {
+            let (_, object) = all_objects(s).into_iter().find(|(_, o)| matches!(o, InlineObject::Shape { .. })).unwrap();
+            serde_json::to_value(object).unwrap()
+        };
+        let shape_before = shape(&s);
+        let borders = |s: &Session| {
+            all_objects(s)
+                .into_iter()
+                .filter_map(|(_, o)| match o {
+                    InlineObject::Image { media, .. } => Some(s.picture_looks.get(&media).is_some_and(|l| l.border.is_some())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let result = s.run("picture.border", &json!({"width": 3}));
+        if expected == [false, false] {
+            assert!(result.is_err(), "a shape alone cannot take a picture border");
+            assert_eq!(s.undo_depth(), undo);
+        } else {
+            result.unwrap();
+            assert_eq!(s.undo_depth(), undo + 1);
+        }
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.also_selected, extras);
+        assert_eq!(shape(&s), shape_before);
+        assert_eq!(borders(&s), expected);
+        if expected != [false, false] {
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(borders(&s), [false, false]);
+            assert_eq!(shape(&s), shape_before);
+        }
+    }
+}
+
+#[test]
+fn picture_border_uses_pictures_in_a_text_range_in_either_order() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    for (order, picture_first) in
+        [(&["insert.shape", "insert.picture"][..], false), (&["insert.picture", "insert.shape"][..], true), (&["insert.shape"][..], false)]
+    {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Lead "));
+        for command in order {
+            s.run("caret.docEnd", &json!({})).unwrap();
+            let params = if *command == "insert.shape" { json!({"kind": "rectangle"}) } else { json!({"data": data}) };
+            s.run(command, &params).unwrap();
+        }
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": " tail"})).unwrap();
+        let focus = s.doc.end_of(StoryRef::Body);
+        s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": focus})).unwrap();
+        let selection = s.sel.clone();
+        assert!(s.also_selected.is_empty());
+        assert!(object_selection(&s).is_none(), "this selects ordinary text as well as the object anchors");
+        let shape = |s: &Session| all_objects(s).into_iter().find(|(_, o)| matches!(o, InlineObject::Shape { .. })).map(|(_, o)| o).unwrap();
+        let media =
+            |s: &Session| all_objects(s).into_iter().find_map(|(_, o)| if let InlineObject::Image { media, .. } = o { Some(media) } else { None });
+        let before = (shape(&s), media(&s), s.undo_depth());
+        if !picture_first {
+            assert!(matches!(s.run("picture.crop", &json!({"left": 0.1})), Err(CmdError::Disabled(_))));
+        }
+        let result = s.run("picture.border", &json!({"width": 3}));
+        assert_eq!(s.sel, selection);
+        assert!(s.also_selected.is_empty());
+        assert_eq!(shape(&s), before.0);
+        if let Some(original) = &before.1 {
+            result.unwrap();
+            let image = media(&s).unwrap();
+            assert!(s.picture_looks.get(&image).is_some_and(|l| l.border.is_some()));
+            assert_eq!(s.undo_depth(), before.2 + 1);
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(media(&s).as_ref(), Some(original));
+            assert_eq!(shape(&s), before.0);
+            assert_eq!(s.sel, selection);
+        } else {
+            assert!(matches!(result, Err(CmdError::Disabled(_))));
+            assert_eq!(s.undo_depth(), before.2);
+        }
+    }
+}
+
+/// #8832: a picture command on several selected pictures changes each, in one undo step.
+#[test]
+fn picture_border_applies_to_every_selected_picture() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    let media = |s: &Session| {
+        all_objects(s)
+            .into_iter()
+            .map(|(_, o)| matches!(o, InlineObject::Image { media, .. } if s.picture_looks.get(&media).is_some_and(|l| l.border.is_some())))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(media(&s), [false, false]);
+    s.run("picture.border", &json!({"width": 3})).unwrap();
+    assert_eq!(media(&s), [true, true]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(media(&s), [false, false]);
+}
+
 /// #2019: Insert › Shapes adds each new shape beside the selected one, as Word draws it, so
 /// shapes inserted in a row are all kept (the second used to replace the first, which stays
 /// selected after its insert). Selected text stays too, and the new shape is selected.
@@ -2244,4 +2365,429 @@ fn shape_size_and_rotation_only_affect_shapes_in_mixed_selection() {
     assert_eq!(objs2[0].1.frame().unwrap().0, 180.0);
     assert_eq!(objs2[1].1.frame().unwrap().0, 180.0);
     assert_eq!(objs2[2].1.frame().unwrap().0, 180.0);
+}
+
+#[test]
+fn picture_format_commands_stay_enabled_when_shape_is_selected_first() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 60.0})).unwrap();
+    let data = super::super::insert::base64_encode(&png(12, 12));
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+
+    // Shape clicked first, then one picture added.
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    s.run("picture.border", &json!({"color": "FF0000", "width": 3})).unwrap();
+    assert!(matches!(
+        &all_objects(&s)[1].1,
+        InlineObject::Image { media, .. } if s.picture_looks.get(media).is_some_and(|l| l.border.is_some())
+    ));
+
+    // Shape clicked first, then two pictures added.
+    s.run("select.addObject", &json!({"index": 2})).unwrap();
+    s.run("picture.style", &json!({"style": "rounded"})).unwrap();
+    let objs = all_objects(&s);
+    for idx in [1, 2] {
+        assert!(
+            matches!(&objs[idx].1, InlineObject::Image { media, .. } if s.picture_looks.get(media).is_some_and(|l| l.style.as_deref() == Some("rounded"))),
+            "picture {idx} should get rounded style"
+        );
+    }
+}
+
+#[test]
+fn single_object_picture_commands_need_the_picture_selected_first() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 60.0})).unwrap();
+    let data = super::super::insert::base64_encode(&png(12, 12));
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+
+    // Shape clicked first, then the picture added: Crop, Change Picture and Alt Text would act on the shape.
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    for (cmd, args) in [("picture.crop", json!({"left": 0.1})), ("picture.altText", json!({"text": "x"})), ("picture.change", json!({"data": data}))]
+    {
+        assert!(matches!(s.run(cmd, &args), Err(CmdError::Disabled(_))), "{cmd}");
+    }
+
+    // Picture first: enabled.
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("picture.crop", &json!({"left": 0.1})).unwrap();
+}
+
+/// #6770: an object's size as a share of the page or a margin stays its own: a size set by
+/// dragging replaces it (even the object's own size, which the share hid), a group made with it
+/// first doesn't take it, and ungrouping a group sized so leaves each member the size it showed.
+#[test]
+fn a_share_of_the_page_stays_with_its_object() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let quarter = Some(RelSize { from: SizeFrom::Page, pct: 25_000 });
+    let share_of = |s: &Session| selected(s).and_then(|(_, o)| o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h)));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    let page_w = s.doc.last_section.page_w;
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = quarter;
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (pos, _) = selected(&s).unwrap();
+    assert!((rect_of(&mut s, &pos)[2] - page_w / 4.0).abs() < 0.5);
+    // Dragged to 100 pt wide, its own width: that is the width it shows now.
+    s.run("arrange.bounds", &json!({"width": 100, "height": 50})).unwrap();
+    assert_eq!(share_of(&s), Some((None, None)));
+    let (pos, _) = selected(&s).unwrap();
+    assert!((rect_of(&mut s, &pos)[2] - 100.0).abs() < 0.5);
+    // Grouped first with another: the group's box is the one around them, not a share.
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = quarter;
+        }
+    })
+    .unwrap();
+    s.touch();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    let g = s.run("arrange.group", &json!({})).unwrap();
+    let gpos: Pos = serde_json::from_value(g["pos"].clone()).unwrap();
+    assert_eq!(share_of(&s), Some((None, None)));
+    assert!(near(rect_of(&mut s, &gpos), [100.0, 150.0, 260.0, 90.0]), "{:?}", rect_of(&mut s, &gpos));
+    // A group sized as half the page: ungrouped, its members keep the places and sizes it showed
+    // them at, none of them half the page.
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    let shown = rect_of(&mut s, &gpos);
+    assert!((shown[2] - page_w / 2.0).abs() < 0.5, "{shown:?}");
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let list = all_objects(&s);
+    assert_eq!(list.len(), 2);
+    for (_, o) in &list {
+        assert_eq!(o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h)), Some((None, None)));
+    }
+    let rects: Vec<[f32; 4]> = list.iter().map(|(p, _)| rect_of(&mut s, p)).collect();
+    let (x0, x1) = rects.iter().fold((f32::MAX, f32::MIN), |(a, b), r| (a.min(r[0]), b.max(r[0] + r[2])));
+    assert!((x0 - shown[0]).abs() < 0.5 && (x1 - (shown[0] + shown[2])).abs() < 0.5, "{rects:?} in {shown:?}");
+}
+
+/// #6770 review: a group in line with text is drawn at its own size whatever share it holds, so
+/// ungrouping it leaves its members the sizes it showed them at, not the share's.
+#[test]
+fn an_inline_group_with_a_share_ungroups_at_its_own_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom, Wrap};
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.wrap = Wrap::Inline;
+            f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let sizes: Vec<(f32, f32)> = all_objects(&s).iter().filter_map(|(_, o)| o.frame().map(|(w, h, _)| (w, h))).collect();
+    let has = |w: f32, h: f32| sizes.iter().any(|&(x, y)| (x - w).abs() < 0.5 && (y - h).abs() < 0.5);
+    assert!(sizes.len() == 2 && has(100.0, 50.0) && has(60.0, 40.0), "{sizes:?}");
+}
+
+/// #9830 review: ungrouping a group its share of the page draws past 4000 pt leaves a member that
+/// tall its size, as its share of what the group's share is of; the 4000 pt an object's own size
+/// stops at would shrink it. A share past the longest a share draws (4000 % here, as JSON import
+/// accepts) leaves the group drawn at that longest, and its members at their part of it.
+#[test]
+fn an_ungrouped_member_past_4000_pt_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    for pct in [1_000_000, 4_000_000] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+        let page_h = s.doc.last_section.page_h;
+        s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+        s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+        s.run("select.collapse", &json!({"end": true})).unwrap();
+        s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+        s.run("select.addObject", &json!({"index": 0})).unwrap();
+        s.run("arrange.group", &json!({})).unwrap();
+        super::select::with_obj(&mut s, |o| {
+            if let Some(f) = o.float_mut() {
+                f.rel_h = Some(RelSize { from: SizeFrom::Page, pct });
+            }
+        })
+        .unwrap();
+        s.touch();
+        let (gpos, _) = selected(&s).unwrap();
+        let group_h = rect_of(&mut s, &gpos)[3];
+        let drawn = (page_h * pct as f32 / 100_000.0).min(wordcraft_doc::para::MAX_SHARE_LEN);
+        assert!((group_h - drawn).abs() < 0.5, "{pct}: {group_h}");
+        s.run("arrange.ungroup", &json!({})).unwrap();
+        let mut heights: Vec<f32> = all_objects(&s).iter().map(|(p, _)| rect_of(&mut s, p)[3]).collect();
+        heights.sort_by(f32::total_cmp);
+        // The group was 90 pt tall: the rectangle 50 of them, the ellipse 40.
+        let want = [group_h * 40.0 / 90.0, group_h * 50.0 / 90.0];
+        assert!(heights.len() == 2 && heights.iter().zip(want).all(|(h, w)| (h - w).abs() < 1.0), "{pct}: {heights:?}, not {want:?}");
+    }
+}
+/// #9802: `picture.size` / `shape.size` work from the drawn size when a share applies, and clear
+/// the share of any side they set even when the new value equals the object's hidden own size.
+#[test]
+fn size_command_uses_drawn_size_and_clears_share_even_at_own_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let half_page = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+    let share_of = |s: &Session| selected(s).and_then(|(_, o)| o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h)));
+
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one"})).unwrap();
+    let (page_w, page_h) = (s.doc.last_section.page_w, s.doc.last_section.page_h);
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = half_page;
+            f.rel_h = half_page;
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (pos, _) = selected(&s).unwrap();
+    assert!((rect_of(&mut s, &pos)[2] - page_w / 2.0).abs() < 0.5);
+    assert!((rect_of(&mut s, &pos)[3] - page_h / 2.0).abs() < 0.5);
+
+    // Scaling by 50% scales from the drawn half-page size, not the hidden 100x50 own size.
+    s.run("shape.size", &json!({"scale": 50})).unwrap();
+    assert_eq!(share_of(&s), Some((None, None)));
+    let (pos, _) = selected(&s).unwrap();
+    let scaled = rect_of(&mut s, &pos);
+    assert!((scaled[2] - page_w / 4.0).abs() < 0.5, "{scaled:?}");
+    assert!((scaled[3] - page_h / 4.0).abs() < 0.5, "{scaled:?}");
+
+    // Setting width to the hidden own width (100) with lockAspect=false clears rel_w while keeping rel_h.
+    s.run("shape.size", &json!({"width": 100, "height": 50, "lockAspect": false})).unwrap();
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = half_page;
+            f.rel_h = half_page;
+        }
+    })
+    .unwrap();
+    s.touch();
+    s.run("shape.size", &json!({"width": 100, "lockAspect": false})).unwrap();
+    assert_eq!(share_of(&s), Some((None, half_page)));
+    let (pos, _) = selected(&s).unwrap();
+    let resized = rect_of(&mut s, &pos);
+    assert!((resized[2] - 100.0).abs() < 0.5, "{resized:?}");
+    assert!((resized[3] - page_h / 2.0).abs() < 0.5, "{resized:?}");
+}
+
+/// #9932: a side a size call leaves keeps its share and its own length, not the length the share
+/// draws it at, so removing the share later gives back the size it had.
+#[test]
+fn size_command_keeps_the_own_length_of_a_side_that_keeps_its_share() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let half_page = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+    for (params, kept) in [
+        (json!({"width": 200, "lockAspect": false}), (false, true)),
+        (json!({"height": 80, "lockAspect": false}), (true, false)),
+        (json!({"lockAspect": false}), (true, true)),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "one"})).unwrap();
+        s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+        s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+        super::select::with_obj(&mut s, |o| {
+            if let Some(f) = o.float_mut() {
+                f.rel_w = half_page;
+                f.rel_h = half_page;
+            }
+        })
+        .unwrap();
+        s.touch();
+        s.run("shape.size", &params).unwrap();
+        let (_, o) = selected(&s).unwrap();
+        let (w, h, f) = o.frame().unwrap();
+        assert_eq!((f.rel_w.is_some(), f.rel_h.is_some()), kept, "{params}");
+        if kept.0 {
+            assert_eq!(w, 100.0, "{params}: the width keeps its own length");
+        }
+        if kept.1 {
+            assert_eq!(h, 50.0, "{params}: the height keeps its own length");
+        }
+    }
+}
+
+/// One header drawing can have two sizes. Resize must start from the copy on the selected page.
+#[test]
+fn size_command_uses_the_hinted_pages_header_frame() {
+    use wordcraft_doc::para::{RelSize, SizeFrom, Wrap};
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First section\nSecond section"));
+    s.doc.last_section.page_w = 500.0;
+    s.doc.last_section.page_h = 650.0;
+    s.run("insert.editHeader", &json!({})).unwrap();
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 50.0})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 72.0, "y": 25.0})).unwrap();
+    with_obj(&mut s, |o| {
+        let f = o.float_mut().unwrap();
+        f.wrap = Wrap::InFrontOfText;
+        f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 25_000 });
+        f.rel_h = Some(RelSize { from: SizeFrom::Margin, pct: 12_500 });
+    })
+    .unwrap();
+    let (pos, shape) = selected(&s).unwrap();
+    let first = s.doc.last_section.clone();
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(first));
+    s.doc.last_section.headers = Default::default();
+    s.doc.last_section.page_w = 600.0;
+    s.doc.last_section.page_h = 800.0;
+    s.touch();
+
+    let layout = s.layout();
+    let first = layout.object(&pos, 0).unwrap();
+    let second = layout.object(&pos, 1).unwrap();
+    assert_eq!((first.page, second.page), (0, 1));
+    assert!(second.rect.w > first.rect.w && second.rect.h > first.rect.h);
+    s.set_page_hint(second.page);
+    let frame = shape.frame().unwrap();
+    assert_eq!(drawn_frame_size(&mut s, &pos, frame), (second.rect.w, second.rect.h));
+    let unplaced = Pos::body(0, 0);
+    assert!(layout.object(&unplaced, 1).is_none());
+    assert_eq!(drawn_frame_size(&mut s, &unplaced, frame), (frame.0, frame.1));
+
+    s.run("shape.size", &json!({"scale": 50})).unwrap();
+    let size = obj_size(&selected(&s).unwrap().1);
+    assert!((size.0 - second.rect.w * 0.5).abs() < 0.01, "{size:?}");
+    assert!((size.1 - second.rect.h * 0.5).abs() < 0.01, "{size:?}");
+}
+
+/// #9830 review: in Web view a share is of the page as wide as the window, so ungrouping a
+/// share-sized group there works its members' shares out from that page: they keep their sizes.
+#[test]
+fn an_ungrouped_member_in_web_view_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("document.setText", &json!({"text": "one\ntwo"})).unwrap();
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 300, "y": 200})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    s.view.mode = wordcraft_layout::ViewMode::Web;
+    s.view.web_width = 1000.0;
+    super::select::with_obj(&mut s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 2_000_000 });
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (gpos, _) = selected(&s).unwrap();
+    let group_w = rect_of(&mut s, &gpos)[2];
+    assert!((group_w - wordcraft_doc::para::MAX_SHARE_LEN).abs() < 0.5, "{group_w}");
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let mut widths: Vec<f32> = all_objects(&s).iter().map(|(p, _)| rect_of(&mut s, p)[2]).collect();
+    widths.sort_by(f32::total_cmp);
+    // The group was 260 pt wide: the rectangle 100 of them, the ellipse 60.
+    let want = [group_w * 60.0 / 260.0, group_w * 100.0 / 260.0];
+    assert!(widths.len() == 2 && widths.iter().zip(want).all(|(w, x)| (w - x).abs() < 1.0), "{widths:?}, not {want:?}");
+}
+
+/// A session whose body is "one" then "two", the second paragraph in its own section (a
+/// continuous one with a wider left margin when `continuous`), with a rectangle and an ellipse
+/// in it grouped and selected on the page that section starts on: 260 pt wide, 90 pt tall.
+fn grouped_in_second_section(continuous: bool) -> Session {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut d = wordcraft_doc::Document::from_text("one\ntwo");
+    let first = SectionProps { margin_left: 72.0, margin_right: 72.0, ..d.last_section.clone() };
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(first));
+    if continuous {
+        d.last_section.start = SectionStart::Continuous;
+        (d.last_section.margin_left, d.last_section.margin_right) = (172.0, 72.0);
+    }
+    let mut s = Session::new(d);
+    s.sel = Selection::caret(Pos::body(1, 0));
+    // On the page the section starts on: its own when it starts a new one.
+    let page = if continuous { 0 } else { 1 };
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+    s.run("arrange.bounds", &json!({"page": page, "x": 100, "y": 300})).unwrap();
+    s.run("select.collapse", &json!({"end": true})).unwrap();
+    s.run("insert.shape", &json!({"kind": "ellipse", "width": 60, "height": 40})).unwrap();
+    s.run("arrange.bounds", &json!({"page": page, "x": 300, "y": 350})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("arrange.group", &json!({})).unwrap();
+    s
+}
+
+/// Ungroups the selected group after giving it a width share `share`, and checks that it was
+/// drawn `group_w` wide and that its members keep the widths they were drawn at.
+fn ungroups_keeping_widths(s: &mut Session, share: wordcraft_doc::para::RelSize, group_w: f32) {
+    super::select::with_obj(s, |o| {
+        if let Some(f) = o.float_mut() {
+            f.rel_w = Some(share);
+        }
+    })
+    .unwrap();
+    s.touch();
+    let (gpos, _) = selected(s).unwrap();
+    assert_eq!(gpos.path.0.first(), Some(&1), "the group is anchored in the second section");
+    let drawn = rect_of(s, &gpos)[2];
+    assert!((drawn - group_w).abs() < 0.5, "{drawn}, not {group_w}");
+    s.run("arrange.ungroup", &json!({})).unwrap();
+    let mut widths: Vec<f32> = all_objects(s).iter().map(|(p, _)| rect_of(s, p)[2]).collect();
+    widths.sort_by(f32::total_cmp);
+    // The group was 260 pt wide: the rectangle 100 of them, the ellipse 60.
+    let want = [drawn * 60.0 / 260.0, drawn * 100.0 / 260.0];
+    assert!(widths.len() == 2 && widths.iter().zip(want).all(|(w, x)| (w - x).abs() < 1.0), "{widths:?}, not {want:?}");
+}
+
+/// #9830 review: a group in a continuous section that starts partway down a page is sized from
+/// that section's margins, not the page's first section's, and so are its members' shares.
+#[test]
+fn an_ungrouped_member_in_a_continuous_section_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = grouped_in_second_section(true);
+    let text_w = s.doc.last_section.text_width();
+    ungroups_keeping_widths(&mut s, RelSize { from: SizeFrom::Margin, pct: 3_000_000 }, (text_w * 30.0).min(wordcraft_doc::para::MAX_SHARE_LEN));
+}
+
+/// #9830 review: in Read Mode a section whose text runs down is laid out on its page turned on
+/// its side, not on the reflowed page, and its members' shares are worked out from that page.
+#[test]
+fn an_ungrouped_member_in_a_turned_section_in_read_mode_keeps_its_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = grouped_in_second_section(false);
+    s.doc.last_section.text_direction = wordcraft_doc::props::TextDirection::Down;
+    s.touch();
+    s.view.read_mode = true;
+    s.view.read_width = 500.0;
+    let page_h = s.doc.last_section.page_h;
+    ungroups_keeping_widths(&mut s, RelSize { from: SizeFrom::Page, pct: 2_000_000 }, (page_h * 20.0).min(wordcraft_doc::para::MAX_SHARE_LEN));
 }
