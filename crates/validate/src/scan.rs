@@ -3775,22 +3775,29 @@ fn unresolved_roles(id: &ElemId) -> u8 {
 enum IgnorableAttr {
     /// Operative attribute value (clean, predefined XML escapes, or character references only).
     Operative(String),
-    /// Deliberate general-entity expansion from a resolved DOCTYPE internal subset.
+    /// Deliberate general-entity expansion from a resolved DOCTYPE internal subset when
+    /// `xml::attr_value` reported `GENERAL_ENTITY` taint.
     ///
     /// Recorded decision (PR 3 / #10093): existing grading behaviour pinned by
     /// `lib.rs::diagnostics_are_never_made_from_unknowns` grades this expanded value as
     /// `XML-UNDECLARED-PREFIX` rather than withholding. Whether Word expands general entities in
     /// `mc:Ignorable` inside a tolerated DOCTYPE part is unmeasured; follow-up measurement owed.
     DeliberatelyExpandedEntity(String),
-    /// Unreadable value (obscured without a resolvable plain-text subset, or malformed reference).
+    /// Inherited fallback expansion when `xml::attr_value` returned `None` (e.g. a malformed
+    /// XML 1.0 character reference such as `&#0;` or `&#X...;`) while a resolved DOCTYPE internal
+    /// subset is present. Preserves pre-PR-3 `delivered_attribute_value` behaviour.
+    DeliberatelyExpandedMalformedRef(String),
+    /// Unreadable value (obscured without a resolvable plain-text subset, or unexpandable reference).
     Unreadable,
 }
 
-/// Deliberate plain-text general-entity expansion fallback for `mc:Ignorable` (bounded, non-recursive).
+/// Inherited expansion fallback for `mc:Ignorable` (bounded, non-recursive).
 ///
-/// This is a taint-producing expansion retained by recorded decision (PR 3 / #10093) solely for the
-/// `mc:Ignorable` `XML-UNDECLARED-PREFIX` path pinned by `diagnostics_are_never_made_from_unknowns`,
-/// pending a Word measurement of entity-obscured `mc:Ignorable` prefixes in a tolerated part.
+/// Reached whenever `xml::attr_value` withholds or rejects an `mc:Ignorable` value while a
+/// resolved DOCTYPE internal subset is present — both for declared plain-text general entities
+/// (recorded decision, PR 3 / #10093, pinned by `diagnostics_are_never_made_from_unknowns` pending
+/// a Word measurement) and for malformed XML 1.0 character references (such as `&#0;` or `&#X...;`)
+/// that `char::from_u32` still decodes (inherited pre-PR-3 behaviour).
 /// Returns `None` on references outside predefined entities, character references, and plain-text
 /// internal entities of a resolved DOCTYPE subset, or past the output bound.
 fn deliberately_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, String>) -> Option<String> {
@@ -3839,8 +3846,9 @@ fn deliberately_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, S
     Some(out)
 }
 
-/// Read `mc:Ignorable` through the parse-level [`AttrValue`] taint boundary, making the deliberate
-/// general-entity expansion fallback explicit at the `XML-UNDECLARED-PREFIX` grading boundary.
+/// Read `mc:Ignorable` through the parse-level [`AttrValue`] taint boundary, distinguishing
+/// operative values, deliberate general-entity expansion from a resolved DOCTYPE subset, and the
+/// inherited malformed-character-reference fallback when a resolved subset is present.
 fn read_mc_ignorable(attr: &Attribute, entities: Option<&BTreeMap<String, String>>) -> IgnorableAttr {
     observation_contract! {
         rules: "-";
@@ -3851,11 +3859,20 @@ fn read_mc_ignorable(attr: &Attribute, entities: Option<&BTreeMap<String, String
         package_loss: "independent";
     }
 
-    if let Some(value) = crate::xml::attr_value(attr).and_then(AttrValue::into_operative) {
-        return IgnorableAttr::Operative(value);
-    }
+    let parsed = crate::xml::attr_value(attr);
+    let has_general_entity = match parsed {
+        Some(value) if value.is_operative() => {
+            if let Some(operative) = value.into_operative() {
+                return IgnorableAttr::Operative(operative);
+            }
+            false
+        }
+        Some(_) => true,
+        None => false,
+    };
     match entities.and_then(|decls| deliberately_expand_ignorable_entities(&attr.value, decls)) {
-        Some(expanded) => IgnorableAttr::DeliberatelyExpandedEntity(expanded),
+        Some(expanded) if has_general_entity => IgnorableAttr::DeliberatelyExpandedEntity(expanded),
+        Some(expanded) => IgnorableAttr::DeliberatelyExpandedMalformedRef(expanded),
         None => IgnorableAttr::Unreadable,
     }
 }
@@ -3882,10 +3899,13 @@ fn check_prefixes(
             ResolveResult::Unknown(p) => push_unknown_prefix(out, declared, extra, Some(&lossy(&p))),
             ResolveResult::Bound(Namespace(ns)) if ns == NS_MC.as_bytes() && a.key.local_name().as_ref() == b"Ignorable" => {
                 match read_mc_ignorable(a, entities) {
-                    // Recorded decision (PR 3 / #10093): grade both operative values and the
-                    // deliberate plain-text entity expansion (pinned by
-                    // `diagnostics_are_never_made_from_unknowns`; Word measurement owed).
-                    IgnorableAttr::Operative(v) | IgnorableAttr::DeliberatelyExpandedEntity(v) => {
+                    // Recorded decision (PR 3 / #10093): grade operative values, deliberate
+                    // plain-text entity expansion (pinned by
+                    // `diagnostics_are_never_made_from_unknowns`; Word measurement owed), and the
+                    // inherited malformed-char-ref fallback when a resolved subset is present.
+                    IgnorableAttr::Operative(v)
+                    | IgnorableAttr::DeliberatelyExpandedEntity(v)
+                    | IgnorableAttr::DeliberatelyExpandedMalformedRef(v) => {
                         for pfx in v.split_whitespace() {
                             if pfx != "xml" && nearest_binding(declared, extra, pfx) == Binding::Undeclared {
                                 out.unknown_prefixes.push(pfx.to_string());
@@ -5839,5 +5859,19 @@ mod tests {
         assert!(matches!(eval(r#" Requires="&cap;""#), Some(ChoiceState::Unresolved)));
         assert!(matches!(eval(r#" Requires="w&#x70;s &cap;""#), Some(ChoiceState::Unresolved)));
         assert!(matches!(eval(r#" Requires="&#0;""#), Some(ChoiceState::Unresolved)));
+    }
+
+    #[test]
+    fn read_mc_ignorable_distinguishes_general_entity_and_malformed_char_ref_fallbacks() {
+        use quick_xml::name::QName;
+        let attr = |raw: &'static [u8]| Attribute { key: QName(b"mc:Ignorable"), value: Cow::Borrowed(raw) };
+        let mut decls = BTreeMap::new();
+        decls.insert("u".to_string(), "zz".to_string());
+
+        assert!(matches!(read_mc_ignorable(&attr(b"w14"), Some(&decls)), IgnorableAttr::Operative(ref v) if v == "w14"));
+        assert!(matches!(read_mc_ignorable(&attr(b"&u;"), Some(&decls)), IgnorableAttr::DeliberatelyExpandedEntity(ref v) if v == "zz"));
+        assert!(matches!(read_mc_ignorable(&attr(b"&#0;"), Some(&decls)), IgnorableAttr::DeliberatelyExpandedMalformedRef(ref v) if v == "\0"));
+        assert!(matches!(read_mc_ignorable(&attr(b"&u;"), None), IgnorableAttr::Unreadable));
+        assert!(matches!(read_mc_ignorable(&attr(b"&#0;"), None), IgnorableAttr::Unreadable));
     }
 }
