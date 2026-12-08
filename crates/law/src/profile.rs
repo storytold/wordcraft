@@ -386,7 +386,8 @@ pub fn problems(p: &Profile) -> Vec<String> {
         return out;
     }
     check_id(&mut out, "`id`", &p.id);
-    if let Some((_, what)) = RESERVED_IDS.iter().find(|(id, _)| *id == p.id) {
+    // Case-insensitive: on macOS and Windows `Firm.json` is the same file as `firm.json`.
+    if let Some((_, what)) = RESERVED_IDS.iter().find(|(id, _)| id.eq_ignore_ascii_case(&p.id)) {
         out.push(format!("`id` `{}` is taken: `{}.json` in the profiles folder holds {what}", p.id, p.id));
     }
     check_text(&mut out, "`name`", &p.name);

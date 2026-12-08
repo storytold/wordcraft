@@ -914,7 +914,7 @@ fn turning_lawcraft_off_takes_back_its_export_failures() {
 #[test]
 fn a_profile_cannot_take_the_firm_or_courts_file_name() {
     let mut s = law();
-    for id in ["firm", "courts"] {
+    for id in ["firm", "courts", "Firm", "COURTS"] {
         let e = err(&mut s, "law.profiles.create", profile_json(id));
         assert!(e.to_string().contains(&format!("{id}.json")), "{id}: {e}");
         assert!(crate::cmd::store().get(id).is_none(), "{id} was not saved");
