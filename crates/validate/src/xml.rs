@@ -264,6 +264,50 @@ pub(crate) fn resolve_element<'r, 'n>(res: &'r NamespaceResolver, name: QName<'n
     }
 }
 
+/// Expand and bind `element`'s XML namespace declarations into `resolver` at a new nesting level.
+pub(crate) fn push_namespace_bindings(resolver: &mut NamespaceResolver, element: &BytesStart<'_>) -> quick_xml::Result<()> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "namespace declarations on one element, capped by max_declarations_per_element";
+        loss: "declaration cap exceeded, malformed or duplicate namespace binding, or nesting overflow";
+        fallback: "poison duplicate or unreadable bindings as unknown/unresolved and return cap or nesting errors";
+        package_loss: "independent";
+    }
+
+    let level = resolver.level().checked_add(1).ok_or_else(|| std::io::Error::other("XML namespace nesting overflow"))?;
+    resolver.set_level(level);
+    let cap = resolver.max_declarations_per_element();
+    let mut count = 0;
+    let mut seen = HashSet::new();
+    // Match quick-xml's resolver traversal. The callers check the original attributes
+    // for syntax separately, which preserves the diagnostics on a malformed event.
+    for attr in element.attributes().with_checks(false) {
+        let Ok(attr) = attr else { break };
+        let Some(prefix) = attr.key.as_namespace_binding() else { continue };
+        if count >= cap {
+            return Err(NamespaceError::TooManyDeclarations(cap).into());
+        }
+        count += 1;
+        // Expand each declaration once. Resolving inherited names then borrows the URI
+        // regardless of the size of the original spelling or the number of descendants.
+        // A duplicate namespace binding on the same start tag is poisoned (unresolved)
+        // rather than letting the later duplicate win. A value that cannot be fully resolved
+        // (an entity or character reference that does not expand, bad encoding) is not a
+        // namespace: its spelling is never bound, so consumers can neither match nor refute
+        // a URI with it.
+        let duplicate = !seen.insert(attr.key.into_inner());
+        let attr_val = (!duplicate).then(|| attr_value(&attr)).flatten();
+        let value: &[u8] = match (attr_val.as_ref().and_then(AttrValue::operative), &prefix) {
+            (Some(uri), _) => uri.as_bytes(),
+            (None, PrefixDeclaration::Default) => UNRESOLVED_DEFAULT,
+            (None, PrefixDeclaration::Named(_)) => b"",
+        };
+        resolver.add(prefix, Namespace(value))?;
+    }
+    Ok(())
+}
+
 /// Keep the original events for diagnostics, but bind XML-normalized namespace values.
 #[derive(Clone)]
 pub(crate) struct XmlReader<'a> {
@@ -281,6 +325,25 @@ impl<'a> XmlReader<'a> {
         &self.resolver
     }
 
+    /// Read the next zero-copy XML event from the underlying reader without updating
+    /// [`Self::resolver`]. Call [`Self::apply_event`] when advancing the active namespace
+    /// scope to this event.
+    pub(crate) fn read_raw_event(&mut self) -> quick_xml::Result<Event<'a>> {
+        self.reader.read_event()
+    }
+
+    /// Apply namespace scope transitions for a previously read event.
+    pub(crate) fn apply_event(&mut self, event: &Event<'_>) -> quick_xml::Result<()> {
+        if self.pending_pop {
+            self.resolver.pop();
+        }
+        if let Event::Start(e) | Event::Empty(e) = event {
+            push_namespace_bindings(&mut self.resolver, e)?;
+        }
+        self.pending_pop = matches!(event, Event::Empty(_) | Event::End(_));
+        Ok(())
+    }
+
     /// Read the next XML event directly borrowing from the input slice (zero-copy),
     /// maintaining in-scope namespace declarations in [`Self::resolver`].
     pub(crate) fn read_event(&mut self) -> quick_xml::Result<Event<'a>> {
@@ -289,7 +352,7 @@ impl<'a> XmlReader<'a> {
         }
         let event = self.reader.read_event()?;
         if let Event::Start(e) | Event::Empty(e) = &event {
-            self.push(e)?;
+            push_namespace_bindings(&mut self.resolver, e)?;
         }
         self.pending_pop = matches!(event, Event::Empty(_) | Event::End(_));
         Ok(event)
@@ -310,7 +373,7 @@ impl<'a> XmlReader<'a> {
         }
         let event = self.reader.read_event_into(buf)?;
         if let Event::Start(e) | Event::Empty(e) = &event {
-            self.push(e)?;
+            push_namespace_bindings(&mut self.resolver, e)?;
         }
         self.pending_pop = matches!(event, Event::Empty(_) | Event::End(_));
         Ok(event)
@@ -333,49 +396,6 @@ impl<'a> XmlReader<'a> {
             _ => ResolveResult::Unbound,
         };
         Ok((namespace, event))
-    }
-
-    fn push(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<()> {
-        observation_contract! {
-            rules: "-";
-            collections: "type.HashSet*1";
-            scope: "namespace declarations on one element, capped by max_declarations_per_element";
-            loss: "declaration cap exceeded, malformed or duplicate namespace binding, or nesting overflow";
-            fallback: "poison duplicate or unreadable bindings as unknown/unresolved and return cap or nesting errors";
-            package_loss: "independent";
-        }
-
-        let level = self.resolver.level().checked_add(1).ok_or_else(|| std::io::Error::other("XML namespace nesting overflow"))?;
-        self.resolver.set_level(level);
-        let cap = self.resolver.max_declarations_per_element();
-        let mut count = 0;
-        let mut seen = HashSet::new();
-        // Match quick-xml's resolver traversal. The callers check the original attributes
-        // for syntax separately, which preserves the diagnostics on a malformed event.
-        for attr in element.attributes().with_checks(false) {
-            let Ok(attr) = attr else { break };
-            let Some(prefix) = attr.key.as_namespace_binding() else { continue };
-            if count >= cap {
-                return Err(NamespaceError::TooManyDeclarations(cap).into());
-            }
-            count += 1;
-            // Expand each declaration once. Resolving inherited names then borrows the URI
-            // regardless of the size of the original spelling or the number of descendants.
-            // A duplicate namespace binding on the same start tag is poisoned (unresolved)
-            // rather than letting the later duplicate win. A value that cannot be fully resolved
-            // (an entity or character reference that does not expand, bad encoding) is not a
-            // namespace: its spelling is never bound, so consumers can neither match nor refute
-            // a URI with it.
-            let duplicate = !seen.insert(attr.key.into_inner());
-            let attr_val = (!duplicate).then(|| attr_value(&attr)).flatten();
-            let value: &[u8] = match (attr_val.as_ref().and_then(AttrValue::operative), &prefix) {
-                (Some(uri), _) => uri.as_bytes(),
-                (None, PrefixDeclaration::Default) => UNRESOLVED_DEFAULT,
-                (None, PrefixDeclaration::Named(_)) => b"",
-            };
-            self.resolver.add(prefix, Namespace(value))?;
-        }
-        Ok(())
     }
 }
 
