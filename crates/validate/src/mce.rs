@@ -27,7 +27,10 @@
 //! forward scan through an outer `mc:Fallback` to `</mc:AlternateContent>` tracks nested
 //! `mc:AlternateContent` frames and precomputes the finality verdict for every inner
 //! `mc:Fallback` in the same pass, so replaying buffered events decides nested Fallbacks
-//! in O(1) with strictly linear total event work.
+//! in O(1) with strictly linear total event work. Lookahead reuses the reader's
+//! `NamespaceResolver` stack in place (unwinding back to the `mc:Fallback` level and
+//! re-pushing only that element's own bindings on exit), so sibling Fallbacks under large
+//! inherited namespace declarations never clone ancestor namespace buffers.
 
 use std::collections::VecDeque;
 
@@ -39,7 +42,7 @@ use quick_xml::{
 
 use crate::{
     Limits, NS_MC,
-    xml::{XmlReader, push_namespace_bindings, resolve_element},
+    xml::{XmlReader, resolve_element},
 };
 
 /// Maximum active `mc:Ignorable` strip URIs or `mc:ProcessContent` rules tracked at once.
@@ -847,7 +850,7 @@ impl<'a> MceProjector<'a> {
         if is_mc && local == b"Fallback" {
             let check = match fallback_check {
                 Some(precomputed) => precomputed,
-                None => self.scan_fallback_is_final(is_empty)?,
+                None => self.scan_fallback_is_final(element, is_empty)?,
             };
             return Ok(match check {
                 FallbackCheck::Final => {
@@ -883,7 +886,23 @@ impl<'a> MceProjector<'a> {
     /// Raw XML events are buffered once into `self.buffered` and counted once against
     /// `self.max_events`; nested `mc:Fallback` elements inside the scanned subtree have
     /// their finality precomputed during the same pass so replay never rescans descendants.
-    fn scan_fallback_is_final(&mut self, is_empty: bool) -> quick_xml::Result<FallbackCheck> {
+    /// The reader's `NamespaceResolver` is reused in place and restored on every exit path
+    /// without cloning ancestor namespace bindings.
+    fn scan_fallback_is_final(&mut self, element: &BytesStart<'_>, is_empty: bool) -> quick_xml::Result<FallbackCheck> {
+        let fallback_level = self.reader.resolver_level();
+        let mut popped_fallback_level = false;
+        let result = self.scan_fallback_loop(is_empty, fallback_level, &mut popped_fallback_level);
+        let restore = self.restore_resolver_after_scan(element, is_empty, fallback_level, popped_fallback_level);
+        match result {
+            Ok(verdict) => {
+                restore?;
+                Ok(verdict)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn scan_fallback_loop(&mut self, is_empty: bool, fallback_level: u16, popped_fallback_level: &mut bool) -> quick_xml::Result<FallbackCheck> {
         observation_contract! {
             rules: "-";
             collections: "field.buffered*7,field.frames*1,type.Vec*1";
@@ -893,7 +912,6 @@ impl<'a> MceProjector<'a> {
             package_loss: "independent";
         }
 
-        let mut scan_resolver = self.reader.resolver().clone();
         let mut scan_pending_pop = is_empty;
         let mut scan_stack = Vec::with_capacity(2);
         scan_stack.push(ScanFrame::Alt(Some(PendingFallback::Root)));
@@ -908,7 +926,10 @@ impl<'a> MceProjector<'a> {
             self.raw_events += 1;
             let event = self.reader.read_raw_event()?;
             if scan_pending_pop {
-                scan_resolver.pop();
+                if self.reader.resolver_level() == fallback_level {
+                    *popped_fallback_level = true;
+                }
+                self.reader.pop_resolver_scope();
                 scan_pending_pop = false;
             }
             match event {
@@ -920,19 +941,19 @@ impl<'a> MceProjector<'a> {
                     if self.frames.len().saturating_add(scan_stack.len().saturating_sub(1)) >= self.max_depth {
                         return Ok(FallbackCheck::Budget(BudgetLimit::Depth));
                     }
-                    push_namespace_bindings(&mut scan_resolver, &e)?;
+                    self.reader.push_resolver_scope(&e)?;
                     let buf_idx = self.buffered.len();
-                    let early = self.scan_step_open(&mut scan_stack, &scan_resolver, &e, false, buf_idx);
+                    let early = self.scan_step_open(&mut scan_stack, &e, false, buf_idx);
                     self.buffered.push_back(BufferedEvent { event: Event::Start(e), fallback_check: None });
                     if let Some(verdict) = early {
                         return Ok(verdict);
                     }
                 }
                 Event::Empty(e) => {
-                    push_namespace_bindings(&mut scan_resolver, &e)?;
+                    self.reader.push_resolver_scope(&e)?;
                     scan_pending_pop = true;
                     let buf_idx = self.buffered.len();
-                    let early = self.scan_step_open(&mut scan_stack, &scan_resolver, &e, true, buf_idx);
+                    let early = self.scan_step_open(&mut scan_stack, &e, true, buf_idx);
                     self.buffered.push_back(BufferedEvent { event: Event::Empty(e), fallback_check: None });
                     if let Some(verdict) = early {
                         return Ok(verdict);
@@ -952,14 +973,25 @@ impl<'a> MceProjector<'a> {
         }
     }
 
-    fn scan_step_open(
+    fn restore_resolver_after_scan(
         &mut self,
-        scan_stack: &mut Vec<ScanFrame>,
-        resolver: &NamespaceResolver,
         element: &BytesStart<'_>,
         is_empty: bool,
-        buf_idx: usize,
-    ) -> Option<FallbackCheck> {
+        fallback_level: u16,
+        popped_fallback_level: bool,
+    ) -> quick_xml::Result<()> {
+        if popped_fallback_level {
+            let alt_level = fallback_level.saturating_sub(1);
+            self.reader.pop_resolver_to(alt_level);
+            self.reader.push_resolver_scope(element)?;
+        } else {
+            self.reader.pop_resolver_to(fallback_level);
+        }
+        self.reader.set_pending_pop(is_empty);
+        Ok(())
+    }
+
+    fn scan_step_open(&mut self, scan_stack: &mut Vec<ScanFrame>, element: &BytesStart<'_>, is_empty: bool, buf_idx: usize) -> Option<FallbackCheck> {
         observation_contract! {
             rules: "-";
             collections: "type.Vec*1";
@@ -969,7 +1001,7 @@ impl<'a> MceProjector<'a> {
             package_loss: "independent";
         }
 
-        let (ns_res, local_name) = resolve_element(resolver, element.name());
+        let (ns_res, local_name) = resolve_element(self.reader.resolver(), element.name());
         let local = local_name.as_ref();
         let is_mc = matches!(&ns_res, ResolveResult::Bound(Namespace(uri)) if *uri == NS_MC.as_bytes());
         let is_unknown = matches!(&ns_res, ResolveResult::Unknown(_));
