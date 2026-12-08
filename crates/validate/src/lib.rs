@@ -1517,14 +1517,14 @@ impl XmlScan {
     fn part_syntax_complete(&self, part: &str) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "access.is_complete*1,field.parts*1";
+            collections: "field.parts*1";
             scope: "per-part XML scan completeness recorded by check_xml";
             loss: "source unavailable or malformed; XML event/depth budget; unexpanded entities";
             fallback: "false prevents dependent checks from claiming a completed scan";
             package_loss: "independent";
         }
 
-        self.parts.get(&PartId::new(part)).is_some_and(|p| p.syntax.is_complete())
+        self.parts.get(&PartId::new(part)).is_some_and(|p| matches!(p.syntax, Completeness::Complete))
     }
     /// Completeness of the selected settings/listing category, independent of unrelated collections.
     fn notes_complete(&self, part: &str) -> bool {
