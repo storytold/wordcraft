@@ -211,16 +211,19 @@ fn match_modified_canonical_datetime(raw: &str) -> Option<TimestampOutcome> {
     None
 }
 
-fn is_measured_refuse_offset_minutes(total: i32) -> bool {
-    (OFFSET_OPEN_MAX_MINUTES + 1..=OFFSET_REFUSE_POS_MAX_MINUTES).contains(&total)
-        || (OFFSET_REFUSE_NEG_MIN_MINUTES..=OFFSET_OPEN_MIN_MINUTES - 1).contains(&total)
+fn is_measured_refuse_colon_offset(sign: i32, hh: u8, mm: u8, total: i32) -> bool {
+    match sign {
+        1 => ((hh == 13 && mm >= 1) || hh >= 14) && total <= OFFSET_REFUSE_POS_MAX_MINUTES,
+        -1 => ((hh == 12 && mm >= 1) || hh >= 13) && total >= OFFSET_REFUSE_NEG_MIN_MINUTES,
+        _ => false,
+    }
 }
 
 fn classify_colon_offset_tail(tail: &str) -> Option<TimestampOutcome> {
-    let (_, total) = decode_colon_offset(tail.as_bytes())?;
+    let (sign, hh, mm, total) = decode_colon_offset(tail.as_bytes())?;
     if (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total) {
         Some(TimestampOutcome::Open)
-    } else if is_measured_refuse_offset_minutes(total) {
+    } else if is_measured_refuse_colon_offset(sign, hh, mm, total) {
         Some(TimestampOutcome::Refuse(RefuseReason::Timezone))
     } else {
         None
@@ -248,11 +251,11 @@ fn classify_dot_fraction_tail(tail: &str) -> Option<TimestampOutcome> {
     if tz == "z" {
         return Some(TimestampOutcome::Refuse(RefuseReason::Timezone));
     }
-    let (_, total) = decode_colon_offset(tz.as_bytes())?;
+    let (sign, hh, mm, total) = decode_colon_offset(tz.as_bytes())?;
     if (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total) {
         return Some(if digits <= 3 { TimestampOutcome::Open } else { TimestampOutcome::Refuse(RefuseReason::Fraction) });
     }
-    is_measured_refuse_offset_minutes(total).then_some(TimestampOutcome::Refuse(RefuseReason::Timezone))
+    is_measured_refuse_colon_offset(sign, hh, mm, total).then_some(TimestampOutcome::Refuse(RefuseReason::Timezone))
 }
 
 fn match_modified_invalid_calendar_or_clock(raw: &str) -> Option<TimestampOutcome> {
@@ -389,7 +392,7 @@ fn classify_time_only_tail(tail: &str) -> Option<TimestampOutcome> {
         _ if tail.starts_with(',') => classify_comma_fraction_tail(tail),
         _ if tail.starts_with('.') => classify_time_only_dot_fraction(tail),
         _ => decode_colon_offset(tail.as_bytes())
-            .filter(|&(_, total)| (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total))
+            .filter(|&(_, _, _, total)| (OFFSET_OPEN_MIN_MINUTES..=OFFSET_OPEN_MAX_MINUTES).contains(&total))
             .map(|_| TimestampOutcome::Open),
     }
 }
@@ -703,8 +706,8 @@ fn days_in_month(y: u16, m: u8) -> u8 {
     }
 }
 
-/// Decode an exact 6-byte colon offset `±HH:MM` (2 ASCII digits each) into `(sign, total_minutes)`.
-fn decode_colon_offset(b: &[u8]) -> Option<(i32, i32)> {
+/// Decode an exact 6-byte colon offset `±HH:MM` (2 ASCII digits each) into `(sign, hh, mm, total_minutes)`.
+fn decode_colon_offset(b: &[u8]) -> Option<(i32, u8, u8, i32)> {
     if b.len() != 6 || b[3] != b':' {
         return None;
     }
@@ -713,9 +716,9 @@ fn decode_colon_offset(b: &[u8]) -> Option<(i32, i32)> {
         b'-' => -1,
         _ => return None,
     };
-    let hh = i32::from(read_two_digits(&b[1..3])?);
-    let mm = i32::from(read_two_digits(&b[4..6])?);
-    Some((sign, sign * (hh * 60 + mm)))
+    let hh = read_two_digits(&b[1..3])?;
+    let mm = read_two_digits(&b[4..6])?;
+    Some((sign, hh, mm, sign * (i32::from(hh) * 60 + i32::from(mm))))
 }
 
 fn is_ascii_digits(b: &[u8]) -> bool {
@@ -767,6 +770,9 @@ mod tests {
             assert!(classify_timestamp(CoreTimestampKind::Modified, refuse) == TimestampOutcome::Refuse(RefuseReason::Timezone), "{refuse}");
         }
         for unprobed in [
+            "2026-12-02T15:04:05+12:61",
+            "2026-12-02T15:04:05.12+12:61",
+            "2026-12-02T15:04:05-11:61",
             "2026-12-02T15:04:05+27:00",
             "2026-12-02T15:04:05-26:00",
             "2026-12-02T15:04:05+0500",
