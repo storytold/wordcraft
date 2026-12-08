@@ -299,6 +299,50 @@ fn case_colliding_core_properties_or_package_rels_selection_is_zip_order_indepen
     }
 }
 
+#[test]
+fn core_properties_check_is_not_silently_suppressed_by_document_owner_gates() {
+    let bad = concat!(
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+        r#"xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T25:04:05Z</dcterms:modified>"#,
+        r#"</cp:coreProperties>"#,
+    );
+
+    // 1. Competing glossaryDocument roots (roots_ambiguous) must NOT suppress package-level COREPROP-TIMESTAMP.
+    let mut amb_glossary = core_properties_doc(bad, false, false);
+    amb_glossary.add_with_override("word/g1.xml", CT_GLOSSARY, glossary("<w:p/>"));
+    amb_glossary.add_with_override("word/g2.xml", CT_GLOSSARY, glossary("<w:p/>"));
+    amb_glossary.set_doc_rels(&(rel("glossaryDocument", "g1.xml") + &rel("glossaryDocument", "g2.xml")));
+    both_orders(amb_glossary, |r| {
+        assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+    });
+
+    // 2. Competing officeDocument roots (roots_ambiguous) must NOT suppress package-level COREPROP-TIMESTAMP.
+    let mut amb_main = core_properties_doc(bad, false, false);
+    amb_main.set("word/other.xml", document_xml("<w:p/>"));
+    let root_rels = String::from_utf8(amb_main.get("_rels/.rels").to_vec()).unwrap().replace(
+        "</Relationships>",
+        r#"<Relationship Id="rMain2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/other.xml"/></Relationships>"#,
+    );
+    amb_main.set("_rels/.rels", root_rels);
+    both_orders(amb_main, |r| {
+        assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+    });
+
+    // 3. Unsupported document root gate (owner_roots_supported): if suppressed, must report Incomplete with note, never silent Pass.
+    let mut strict_root = core_properties_doc(bad, false, false);
+    strict_root.set_document_raw(r#"<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"><w:body><w:p/></w:body></w:document>"#);
+    both_orders(strict_root, |r| {
+        assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+        assert!(!r.checks_run.contains(&"COREPROP-TIMESTAMP"), "{r:?}");
+        assert!(r.coverage_notes.iter().any(|n| n.contains("document checks require")), "{r:?}");
+    });
+}
+
 /// Main establishes membership of comments before fanout exhausts the shared graph budget.
 fn graph_fanout(fanout: usize, genuine: bool) -> Doc {
     let mut d = Doc::minimal();

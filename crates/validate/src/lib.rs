@@ -916,6 +916,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
+    check_core_properties(pkg, &xml, acc);
     if !pkg.roots_ambiguous {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
@@ -2965,7 +2966,7 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     check_header_footer_refs(pkg, facts, acc);
     acc.ran("REF-STYLE");
     check_style_refs(pkg, xml, acc);
-    check_vocabulary(pkg, xml, acc);
+    check_vocabulary(pkg, acc);
     check_numbering(pkg, xml, acc);
     check_commentex(pkg, xml, acc);
     acc.ran("FLD-UNBALANCED");
@@ -3575,9 +3576,9 @@ fn check_style_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 /// own scope; a part that is present but cannot be read or parsed
 /// makes the run INCOMPLETE for these rules rather than passing them
 /// silently (absence of the part itself is legitimate and silent).
-fn check_vocabulary(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
+fn check_vocabulary(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
-        rules: "COREPROP-TIMESTAMP,FONT-DUP-NAME,PROP-DUP-NAME,STYLE-COUNT,STYLE-DUP-ID,STYLE-DUP-NAME,STYLE-ID-LENGTH,STYLE-RESERVED-ID,STYLE-RESERVED-NAME";
+        rules: "FONT-DUP-NAME,PROP-DUP-NAME,STYLE-COUNT,STYLE-DUP-ID,STYLE-DUP-NAME,STYLE-ID-LENGTH,STYLE-RESERVED-ID,STYLE-RESERVED-NAME";
         collections: "-";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -3612,7 +3613,32 @@ fn check_vocabulary(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             false
         }
     };
-    let core_properties_checked = match find_core_properties(pkg, xml) {
+    acc.ran("STYLE-DUP-ID");
+    acc.ran("STYLE-DUP-NAME");
+    acc.ran("STYLE-RESERVED-NAME");
+    acc.ran("STYLE-RESERVED-ID");
+    acc.ran("STYLE-COUNT");
+    acc.ran("STYLE-ID-LENGTH");
+    acc.ran("FONT-DUP-NAME");
+    if custom_properties_checked {
+        acc.ran("PROP-DUP-NAME");
+    }
+}
+
+/// Package-level core-properties timestamp check (`COREPROP-TIMESTAMP`), independent of document
+/// owner ambiguity so competing `officeDocument` or `glossaryDocument` roots never suppress it silently.
+fn check_core_properties(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
+    observation_contract! {
+        rules: "COREPROP-TIMESTAMP";
+        collections: "-";
+        scope: "package-level core-properties part selected from _rels/.rels; independent of document owner ambiguity";
+        loss: "source unavailable, malformed, or case-colliding; XML event/depth budget; element/value capture caps";
+        fallback: "retain prefix findings; abstain and mark Incomplete on selection or scan loss; record COREPROP-TIMESTAMP in checks_run only after a complete scan";
+        package_loss: "independent";
+    }
+
+    let cap = acc.limits.facts;
+    let checked = match find_core_properties(pkg, xml) {
         Resolution::One(entry) => check_coreprops_timestamps(entry, xml, cap, acc),
         Resolution::Absent => false,
         Resolution::Ambiguous(reason) => {
@@ -3626,17 +3652,7 @@ fn check_vocabulary(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             false
         }
     };
-    acc.ran("STYLE-DUP-ID");
-    acc.ran("STYLE-DUP-NAME");
-    acc.ran("STYLE-RESERVED-NAME");
-    acc.ran("STYLE-RESERVED-ID");
-    acc.ran("STYLE-COUNT");
-    acc.ran("STYLE-ID-LENGTH");
-    acc.ran("FONT-DUP-NAME");
-    if custom_properties_checked {
-        acc.ran("PROP-DUP-NAME");
-    }
-    if core_properties_checked {
+    if checked {
         acc.ran("COREPROP-TIMESTAMP");
     }
 }
