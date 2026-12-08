@@ -299,7 +299,9 @@ impl BudgetLimit {
 
 /// One step yielded by [`MceProjector::next_event`].
 pub(crate) enum ProjectedEvent<'a> {
-    /// A projected XML event from the effective content Word would process.
+    /// A projected XML event from the effective content stream (following measured Windows
+    /// Word behaviour and the `#8231` Fallback-only deferral policy documented on
+    /// [`MceProjector`]).
     ///
     /// `mc:AlternateContent`, `mc:Choice`, and `mc:Fallback` wrapper tags, unselected
     /// branches, stripped `mc:Ignorable` subtrees, and `mc:ProcessContent` wrapper tags
@@ -409,8 +411,19 @@ enum ElementOutcome {
 
 /// Streaming MCE projector over [`XmlReader`].
 ///
-/// Yields the effective XML event stream Windows Word would process:
-/// - Evaluates `mc:AlternateContent` / `mc:Choice` / `mc:Fallback` using [`classify_requires`].
+/// Yields the effective XML event stream for measured Windows Word MCE behaviour and the
+/// validator's `#8231` Fallback-only deferral policy:
+/// - Evaluates `mc:AlternateContent` / `mc:Choice` / `mc:Fallback` using [`classify_requires`]:
+///   - `Choice(Unsupported)+` followed by a final `Fallback` selects the `Fallback` (measured
+///     on Windows Word in the 2026-12-04 census and 2026-12-05 critic-probe U1).
+///   - A closed Fallback-only `mc:AlternateContent` (a single resolved `mc:Fallback` with no
+///     `Choice`, no second `Fallback`, and no unresolved branch sibling) is projected as
+///     selected under the `#8231` validator deferral rule.
+///   - Word's branch activation for Fallback-first orders is unmeasured (Mac Word `s2` /
+///     `s2-int` refused in `crates/validate/corpus/EVIDENCE.md`; the Windows Word census
+///     and U1 record cover `Choice`-then-`Fallback` only). Accordingly, ambiguous orders
+///     (leading or non-final `Fallback` followed by a `Choice`, second `Fallback`, unresolved
+///     branch sibling, or premature EOF) withhold as [`UnresolvedReason::FallbackOrder`].
 /// - Strips `mc:Ignorable` subtrees using [`classify_ignorable`] (preserving the
 ///   `chartex 2016/5/11` keep exception and all supported namespaces).
 /// - Unwraps `mc:ProcessContent` QName and `prefix:*` wildcard matches (drops only the
@@ -483,7 +496,8 @@ impl<'a> MceProjector<'a> {
         self.reader.resolver()
     }
 
-    /// Total raw XML events read so far, including skipped MCE wrappers and unselected subtrees.
+    /// Total raw XML events read so far, including skipped MCE wrappers, unselected subtrees,
+    /// and buffered lookahead reads (counted once per raw XML event).
     pub(crate) fn raw_events(&self) -> usize {
         self.raw_events
     }
@@ -847,6 +861,10 @@ impl<'a> MceProjector<'a> {
             });
         }
 
+        // Select mc:Fallback only once established as the final branch before
+        // </mc:AlternateContent>: measured Choice(Unsupported)+ -> Fallback and the closed
+        // Fallback-only case (#8231 deferral rule) select cleanly; Fallback-first /
+        // non-final / unclosed orders are unmeasured on Word and withhold as FallbackOrder.
         if is_mc && local == b"Fallback" {
             let check = match fallback_check {
                 Some(precomputed) => precomputed,
@@ -882,6 +900,12 @@ impl<'a> MceProjector<'a> {
     /// Scan ahead from an `mc:Fallback` open tag to verify that no `Choice`, second
     /// `Fallback`, or unresolved `Choice`/`Fallback` sibling follows before the enclosing
     /// `mc:AlternateContent` closes.
+    ///
+    /// Implements the `#8231` deferral policy alongside measured `Choice`-then-`Fallback`
+    /// selection: a closed Fallback-only `mc:AlternateContent` projects as selected, while
+    /// Fallback-first and other ambiguous orders (unmeasured on Word; Mac `s2`/`s2-int`
+    /// refused and Windows census/U1 cover `Choice`-then-`Fallback` only) withhold as
+    /// [`UnresolvedReason::FallbackOrder`].
     ///
     /// Raw XML events are buffered once into `self.buffered` and counted once against
     /// `self.max_events`; nested `mc:Fallback` elements inside the scanned subtree have
