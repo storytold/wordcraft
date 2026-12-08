@@ -2212,4 +2212,103 @@ pub(crate) fn attr_plain_legacy(e: &BytesStart, name: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     include!("zip_name_tests.rs");
+
+    use crate::xml::{AttrValue, RefKindMask};
+    use quick_xml::XmlVersion;
+    use std::borrow::Cow;
+
+    fn first_start_event(xml: &str) -> Option<BytesStart<'static>> {
+        let mut reader = XmlReader::new(xml);
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e) | Event::Empty(e)) => return Some(e.into_owned()),
+                Ok(Event::Eof) | Err(_) => return None,
+                Ok(_) => buf.clear(),
+            }
+        }
+    }
+
+    fn pre_change_attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
+        for a in e.attributes() {
+            let a = a.ok()?;
+            if a.key.as_ref() == name {
+                return a.normalized_value(XmlVersion::Implicit1_0).ok().map(Cow::into_owned);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn opc_attr_plain_value_and_legacy_preserve_taint_and_match_pre_change() {
+        let pre = RefKindMask::PREDEFINED_XML;
+        let chr = RefKindMask::CHAR_REF;
+        let ent = RefKindMask::GENERAL_ENTITY;
+
+        let xml = concat!(
+            r#"<Relationship"#,
+            r#" Clean="rId1""#,
+            r#" Pre="a&amp;b""#,
+            r#" Chr="r&#x49;d1""#,
+            r#" Ent="&hid;""#,
+            r#" PreChr="&lt;&#x49;""#,
+            r#" PreEnt="&amp;&hid;""#,
+            r#" ChrEnt="&#x49;&hid;""#,
+            r#" All="&gt;&#x49;&hid;""#,
+            r#" Bad="&#0;""#,
+            r#"/>"#,
+        );
+        let start = first_start_event(xml);
+        assert!(start.is_some(), "expected empty Relationship element");
+        let Some(e) = start else { return };
+
+        assert_eq!(attr_plain_value(&e, b"Clean"), Some(AttrValue::Clean("rId1".to_string())));
+        assert_eq!(attr_plain_value(&e, b"Pre"), Some(AttrValue::Escaped("a&b".to_string(), pre)));
+        assert_eq!(attr_plain_value(&e, b"Chr"), Some(AttrValue::Escaped("rId1".to_string(), chr)));
+        assert_eq!(attr_plain_value(&e, b"Ent"), Some(AttrValue::Escaped("&hid;".to_string(), ent)));
+        assert_eq!(attr_plain_value(&e, b"PreChr"), Some(AttrValue::Escaped("<I".to_string(), pre | chr)));
+        assert_eq!(attr_plain_value(&e, b"PreEnt"), Some(AttrValue::Escaped("&&hid;".to_string(), pre | ent)));
+        assert_eq!(attr_plain_value(&e, b"ChrEnt"), Some(AttrValue::Escaped("I&hid;".to_string(), chr | ent)));
+        assert_eq!(attr_plain_value(&e, b"All"), Some(AttrValue::Escaped(">I&hid;".to_string(), pre | chr | ent)));
+        assert_eq!(attr_plain_value(&e, b"Bad"), None);
+        assert_eq!(attr_plain_value(&e, b"Missing"), None);
+
+        for name in [b"Clean" as &[u8], b"Pre", b"Chr", b"Ent", b"PreChr", b"PreEnt", b"ChrEnt", b"All", b"Bad", b"Missing"] {
+            assert_eq!(attr_plain_legacy(&e, name), pre_change_attr_plain(&e, name), "legacy mismatch on {:?}", std::str::from_utf8(name));
+        }
+    }
+
+    #[test]
+    fn content_types_of_value_preserves_taint_while_of_matches_legacy() {
+        let xml = concat!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/word/clean.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            r#"<Override PartName="/word/charref.xml" ContentType="application/&#x78;ml"/>"#,
+            r#"<Override PartName="/word/combo.xml" ContentType="application/&#x78;ml+a&amp;b"/>"#,
+            r#"<Override PartName="/word/entity.xml" ContentType="&ct;"/>"#,
+            r#"</Types>"#,
+        );
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1000, 64);
+        let capped = parse_content_types(xml, &mut ct, 100, &mut guard);
+        assert!(!capped);
+        assert!(ct.incomplete, "general entity in Override marks ContentTypes incomplete");
+
+        assert_eq!(ct.of_value("word/clean.xml"), Some(&AttrValue::Clean(MAIN_CONTENT_TYPE.to_string())));
+        assert_eq!(ct.of("word/clean.xml"), Some(MAIN_CONTENT_TYPE));
+
+        assert_eq!(ct.of_value("word/charref.xml"), Some(&AttrValue::Escaped("application/xml".to_string(), RefKindMask::CHAR_REF)));
+        assert_eq!(ct.of("word/charref.xml"), Some("application/xml"));
+
+        assert_eq!(
+            ct.of_value("word/combo.xml"),
+            Some(&AttrValue::Escaped("application/xml+a&b".to_string(), RefKindMask::CHAR_REF | RefKindMask::PREDEFINED_XML))
+        );
+        assert_eq!(ct.of("word/combo.xml"), Some("application/xml+a&b"));
+
+        // Entity-obscured ContentType is withheld (neither recorded nor treated as operative).
+        assert_eq!(ct.of_value("word/entity.xml"), None);
+        assert_eq!(ct.of("word/entity.xml"), None);
+    }
 }

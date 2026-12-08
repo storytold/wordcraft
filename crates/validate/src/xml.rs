@@ -345,3 +345,159 @@ impl<'a> XmlReader<'a> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quick_xml::XmlVersion;
+    use std::borrow::Cow;
+
+    fn make_attr(raw: &'static [u8]) -> Attribute<'static> {
+        Attribute { key: QName(b"v"), value: Cow::Borrowed(raw) }
+    }
+
+    fn pre_change_normalized(attr: &Attribute<'_>) -> Option<String> {
+        attr.normalized_value(XmlVersion::Implicit1_0).ok().map(Cow::into_owned)
+    }
+
+    #[test]
+    fn ref_kind_mask_bitops() {
+        assert!(RefKindMask::EMPTY.is_empty());
+        assert!(!RefKindMask::EMPTY.has_general_entity());
+
+        let pre = RefKindMask::PREDEFINED_XML;
+        let chr = RefKindMask::CHAR_REF;
+        let ent = RefKindMask::GENERAL_ENTITY;
+
+        assert!(!pre.is_empty());
+        assert!(!chr.is_empty());
+        assert!(!ent.is_empty());
+        assert!(!pre.has_general_entity());
+        assert!(!chr.has_general_entity());
+        assert!(ent.has_general_entity());
+
+        let mut all = pre | chr;
+        assert!(all.has(pre));
+        assert!(all.has(chr));
+        assert!(!all.has(ent));
+        assert_eq!(all & pre, pre);
+        all |= ent;
+        assert!(all.has(pre | chr | ent));
+        assert!(all.has_general_entity());
+    }
+
+    #[test]
+    fn attr_value_covers_clean_and_every_ref_kind_combination() {
+        let pre = RefKindMask::PREDEFINED_XML;
+        let chr = RefKindMask::CHAR_REF;
+        let ent = RefKindMask::GENERAL_ENTITY;
+
+        // Clean values (including XML 1.0 whitespace normalization, no references).
+        for (raw, expected) in [("", ""), ("rId1", "rId1"), ("a\tb\r\nc\rd\ne", "a b c d e"), ("café", "café")] {
+            let val = AttrValue::from_raw(raw);
+            assert_eq!(val, Some(AttrValue::Clean(expected.to_string())), "raw={raw:?}");
+            if let Some(v) = val {
+                assert_eq!(v.kinds(), RefKindMask::EMPTY);
+                assert!(v.is_operative());
+                assert!(!v.is_obscured());
+                assert_eq!(v.operative(), Some(expected));
+                assert_eq!(v.into_operative(), Some(expected.to_string()));
+            }
+        }
+
+        // Operative escaped kinds: PREDEFINED_XML, CHAR_REF, and PREDEFINED_XML | CHAR_REF.
+        let operative_cases: &[(&str, &str, RefKindMask)] = &[
+            ("&lt;&gt;&amp;&apos;&quot;", "<>&'\"", pre),
+            ("&amp;lt;", "&lt;", pre),
+            ("r&#x49;d&#49;", "rId1", chr),
+            ("&#9;&#10;&#13;", "\t\n\r", chr),
+            ("a&amp;&#x49;b", "a&Ib", pre | chr),
+        ];
+        for &(raw, expected, mask) in operative_cases {
+            let val = AttrValue::from_raw(raw);
+            assert_eq!(val, Some(AttrValue::Escaped(expected.to_string(), mask)), "raw={raw:?}");
+            if let Some(v) = val {
+                assert_eq!(v.kinds(), mask);
+                assert!(v.is_operative());
+                assert!(!v.is_obscured());
+                assert_eq!(v.operative(), Some(expected));
+                assert_eq!(v.into_operative(), Some(expected.to_string()));
+            }
+        }
+
+        // Obscured escaped kinds: GENERAL_ENTITY alone and every combination with it.
+        let obscured_cases: &[(&str, &str, RefKindMask)] = &[
+            ("&hid;", "&hid;", ent),
+            ("r&hid;1", "r&hid;1", ent),
+            ("&amp;&hid;", "&&hid;", pre | ent),
+            ("&#x49;&hid;", "I&hid;", chr | ent),
+            ("&lt;&#x49;&hid;", "<I&hid;", pre | chr | ent),
+            ("a\t&amp;&#x49;\r\n&hid;", "a &I &hid;", pre | chr | ent),
+        ];
+        for &(raw, expected_norm, mask) in obscured_cases {
+            let val = AttrValue::from_raw(raw);
+            assert_eq!(val, Some(AttrValue::Escaped(expected_norm.to_string(), mask)), "raw={raw:?}");
+            if let Some(v) = val {
+                assert_eq!(v.kinds(), mask);
+                assert!(v.is_obscured());
+                assert!(!v.is_operative());
+                assert_eq!(v.operative(), None);
+                assert_eq!(v.into_operative(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn attr_value_rejects_malformed_references_and_invalid_utf8() {
+        for raw in [
+            b"&" as &[u8],
+            b"&unterminated",
+            b"&;",
+            b"&a b;",
+            b"&a&b;",
+            b"&#;",
+            b"&#0;",
+            b"&#x0;",
+            b"&#xD800;",
+            b"&#x110000;",
+            b"&#X49;",
+            b"&#+65;",
+            b"&#-1;",
+            b"\xff",
+        ] {
+            let attr = make_attr(raw);
+            assert_eq!(attr_value(&attr), None, "raw={raw:?}");
+            assert_eq!(attr_value_legacy(&attr), None, "raw={raw:?}");
+            assert_eq!(pre_change_normalized(&attr), None, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_accessor_matches_quick_xml_byte_for_byte() {
+        let samples: &[&[u8]] = &[
+            b"",
+            b"rId1",
+            b"a\tb\r\nc\rd\ne",
+            b"&lt;&gt;&amp;&apos;&quot;",
+            b"&amp;lt;",
+            b"r&#x49;d1",
+            b"&#65;&#x42;&#9;&#10;&#13;&#x00E9;",
+            b"a&amp;&#x49;\tb",
+            b"&hid;",
+            b"r&hid;1",
+            b"&amp;&hid;",
+            b"&#x49;&hid;",
+            b"&lt;&#x49;&hid;",
+            b"&unterminated",
+            b"&;",
+            b"&#0;",
+            b"&#xD800;",
+            b"&#X49;",
+            b"\xff",
+        ];
+        for &raw in samples {
+            let attr = make_attr(raw);
+            assert_eq!(attr_value_legacy(&attr), pre_change_normalized(&attr), "raw={raw:?}");
+        }
+    }
+}

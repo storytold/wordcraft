@@ -5618,4 +5618,114 @@ mod tests {
             "note must not claim a range was open across skipped mc:AlternateContent: {pairing_note}"
         );
     }
+
+    #[test]
+    fn scanner_attr_accessors_preserve_taint_and_match_pre_change() {
+        use crate::xml::RefKindMask;
+        use quick_xml::XmlVersion;
+
+        let pre = RefKindMask::PREDEFINED_XML;
+        let chr = RefKindMask::CHAR_REF;
+        let ent = RefKindMask::GENERAL_ENTITY;
+
+        let xml = concat!(
+            r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#,
+            r#" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#,
+            r#" r:clean="rId1""#,
+            r#" r:pre="a&amp;b""#,
+            r#" r:chr="r&#x49;d1""#,
+            r#" r:ent="&hid;""#,
+            r#" r:prechr="&lt;&#x49;""#,
+            r#" r:preent="&amp;&hid;""#,
+            r#" r:chrent="&#x49;&hid;""#,
+            r#" r:all="&gt;&#x49;&hid;""#,
+            r#" r:bad="&#0;""#,
+            r#" plainClean="42""#,
+            r#" plainChr="&#52;2""#,
+            r#" plainEnt="&num;""#,
+            r#" plainCombo="&amp;&#52;&num;""#,
+            r#"/>"#,
+        );
+        let mut reader = XmlReader::new(xml);
+        let mut buf = Vec::new();
+        let event = reader.read_event_into(&mut buf);
+        assert!(matches!(event, Ok(Event::Empty(_))), "expected empty w:p element");
+        let Ok(Event::Empty(e)) = event else { return };
+        let attrs = attrs_of(&e);
+        assert!(attrs.is_some(), "expected valid attributes");
+        let Some(attrs) = attrs else { return };
+        let res = reader.resolver();
+
+        // Namespaced accessor checks.
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"clean"), Some(AttrValue::Clean("rId1".to_string())));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"pre"), Some(AttrValue::Escaped("a&b".to_string(), pre)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"chr"), Some(AttrValue::Escaped("rId1".to_string(), chr)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"ent"), Some(AttrValue::Escaped("&hid;".to_string(), ent)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"prechr"), Some(AttrValue::Escaped("<I".to_string(), pre | chr)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"preent"), Some(AttrValue::Escaped("&&hid;".to_string(), pre | ent)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"chrent"), Some(AttrValue::Escaped("I&hid;".to_string(), chr | ent)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"all"), Some(AttrValue::Escaped(">I&hid;".to_string(), pre | chr | ent)));
+        assert_eq!(attr_ns_value(&attrs, res, NS_R, b"bad"), None);
+
+        // Plain and DML accessor checks.
+        assert_eq!(attr_plain_value(&attrs, b"plainClean"), Some(AttrValue::Clean("42".to_string())));
+        assert_eq!(attr_plain_value(&attrs, b"plainChr"), Some(AttrValue::Escaped("42".to_string(), chr)));
+        assert_eq!(attr_plain_value(&attrs, b"plainEnt"), Some(AttrValue::Escaped("&num;".to_string(), ent)));
+        assert_eq!(attr_plain_value(&attrs, b"plainCombo"), Some(AttrValue::Escaped("&4&num;".to_string(), pre | chr | ent)));
+
+        assert_eq!(dml_attr_value(&attrs, b"plainChr"), Some(("&#52;2", Some(AttrValue::Escaped("42".to_string(), chr)))));
+        assert_eq!(dml_attr_value(&attrs, b"plainEnt"), Some(("&num;", Some(AttrValue::Escaped("&num;".to_string(), ent)))));
+
+        // Byte-identical comparison against pre-change quick-xml normalization on every attribute.
+        let pre_change_ns = |name: &[u8]| {
+            attrs
+                .iter()
+                .find(|a| ns_matches(res.resolve_attribute(a.key).0, NS_R) && a.key.local_name().as_ref() == name)
+                .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok().map(Cow::into_owned))
+        };
+        for name in [b"clean" as &[u8], b"pre", b"chr", b"ent", b"prechr", b"preent", b"chrent", b"all", b"bad", b"missing"] {
+            assert_eq!(attr_ns_legacy(&attrs, res, NS_R, name), pre_change_ns(name));
+        }
+
+        let pre_change_plain = |name: &[u8]| {
+            attrs
+                .iter()
+                .find(|a| {
+                    let k = a.key.as_ref();
+                    !k.contains(&b':') && k == name
+                })
+                .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok().map(Cow::into_owned))
+        };
+        for name in [b"plainClean" as &[u8], b"plainChr", b"plainEnt", b"plainCombo", b"missing"] {
+            assert_eq!(attr_plain_legacy(&attrs, name), pre_change_plain(name));
+            assert_eq!(
+                dml_attr_values_legacy(&attrs, name).map(|(_, norm)| norm),
+                attrs.iter().find(|a| a.key.as_ref() == name).map(|a| a.normalized_value(XmlVersion::Implicit1_0).ok().map(Cow::into_owned))
+            );
+        }
+    }
+
+    #[test]
+    fn mc_choice_requires_reads_through_attr_value() {
+        let eval = |requires_attr: &str| {
+            let xml = format!(
+                r#"<mc:Choice xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"{requires_attr}/>"#
+            );
+            let mut reader = XmlReader::new(&xml);
+            let mut buf = Vec::new();
+            let Ok(Event::Empty(e)) = reader.read_event_into(&mut buf) else {
+                return None;
+            };
+            let attrs = attrs_of(&e)?;
+            let decls = declarations(&attrs);
+            Some(choice_requires_state(&attrs, reader.resolver(), &[], &decls))
+        };
+
+        assert!(matches!(eval(""), Some(ChoiceState::Supported)));
+        assert!(matches!(eval(r#" Requires="wps""#), Some(ChoiceState::Supported)));
+        assert!(matches!(eval(r#" Requires="w&#x70;s""#), Some(ChoiceState::Supported)));
+        assert!(matches!(eval(r#" Requires="&cap;""#), Some(ChoiceState::Unresolved)));
+        assert!(matches!(eval(r#" Requires="w&#x70;s &cap;""#), Some(ChoiceState::Unresolved)));
+        assert!(matches!(eval(r#" Requires="&#0;""#), Some(ChoiceState::Unresolved)));
+    }
 }
