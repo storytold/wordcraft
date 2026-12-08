@@ -748,19 +748,19 @@ fn overshoot(target: (f32, f32), view: (f32, f32)) -> f64 {
     }
 }
 
+/// Whether page input switched away from `doc` or left the page view (Read Mode, Markdown source, or Backstage).
+fn left_page(app: &WordApp, doc: u64) -> bool {
+    app.session.document_id() != doc || !app.has_document() || app.session.view.read_mode || app.session.md_source.is_some() || app.ui.backstage
+}
+
 /// Runs the one page tool of this pass: the ink or table pen while one is on, else the text tool.
-/// Returns `None` when page input closed or switched the window or document.
+/// Returns `None` when page input closed or switched the window or document, or left the page view.
 fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass) -> Option<ToolHostResponse> {
     let window = app.windows.shown();
     let doc = app.session.document_id();
     // Page keys reach the page in every tool mode, once per pass, before the host runs.
     crate::keys::page_input(app, pass, ui.ctx());
-    if app.windows.shown() != window
-        || app.session.document_id() != doc
-        || !app.has_document()
-        || app.session.view.read_mode
-        || app.session.md_source.is_some()
-    {
+    if app.windows.shown() != window || left_page(app, doc) {
         return None;
     }
     let host = ToolHost::new().enabled(!app.modal_open());
@@ -983,8 +983,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         ui.ctx().request_repaint();
         return;
     }
-    if app.session.document_id() != doc || !app.has_document() || app.session.view.read_mode || app.session.md_source.is_some() {
+    if left_page(app, doc) {
         if app.session.document_id() == doc {
+            app.canvas.cancel_text_drag();
             app.canvas.view = state;
         }
         ui.ctx().request_discard("active document or view changed during page input");
