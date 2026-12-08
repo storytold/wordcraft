@@ -28,7 +28,7 @@ mod proof;
 mod tabs;
 
 pub use bidi::{bidi_levels, visual_order};
-pub(crate) use builder::left_out;
+pub(crate) use builder::{cluster_face, draws_all, left_out};
 #[cfg(test)]
 use chars::{MISSING_ROMAN_FONT, lookup_family};
 #[cfg(test)]
@@ -60,6 +60,7 @@ pub struct ParaLayout {
     /// Fonts the shown text (and list label) asks for that aren't installed, each with a face
     /// it was drawn in instead: a substitute or a fallback face covering its characters.
     pub substituted: Vec<(String, FaceRef)>,
+    pub(crate) metric_notices: Vec<crate::substituted::MetricNotices>,
     pub styles: Vec<StyleRun>,
     pub glyphs: Vec<Glyph>,
     pub clusters: Vec<Cluster>,
