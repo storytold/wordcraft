@@ -4342,14 +4342,14 @@ fn classify_entity_tag(tag: &str) -> Option<EntityTag<'_>> {
         return None;
     }
     if let Some(close_rest) = tag.strip_prefix("</") {
-        let close_name = close_rest.strip_suffix('>')?.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        let close_name = close_rest.strip_suffix('>')?.trim_end_matches([' ', '\t', '\r', '\n']);
         return Some(EntityTag::Close(close_name));
     }
     if tag.ends_with("/>") {
         return Some(EntityTag::Empty);
     }
     let inner = tag.get(1..tag.len().saturating_sub(1))?;
-    let name = inner.split(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '/')).next()?;
+    let name = inner.split([' ', '\t', '\r', '\n', '/']).next()?;
     (!name.is_empty()).then_some(EntityTag::Open(name))
 }
 

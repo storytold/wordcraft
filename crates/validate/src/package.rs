@@ -240,9 +240,9 @@ impl Rel {
     /// (`Some(false)`), or unknown/obscured (`None`) when any required relationship attribute is
     /// missing, unreadable, or entity-tainted, or `TargetMode` is unknown/obscured.
     pub(crate) fn external_operative(&self) -> Option<bool> {
-        let id_ok = self.id_value.as_ref().is_some_and(AttrValue::is_operative);
-        let kind_ok = self.kind_value.as_ref().is_some_and(AttrValue::is_operative);
-        let target_ok = self.target_value.as_ref().is_some_and(AttrValue::is_operative);
+        let id_ok = self.id_value().is_some_and(AttrValue::is_operative);
+        let kind_ok = self.kind_value().is_some_and(AttrValue::is_operative);
+        let target_ok = self.target_value().is_some_and(AttrValue::is_operative);
         if !id_ok || !kind_ok || !target_ok {
             return None;
         }
@@ -2528,13 +2528,6 @@ pub(crate) fn attr_plain_value(e: &BytesStart, name: &[u8]) -> Option<AttrValue>
     None
 }
 
-/// Legacy unqualified OPC attribute accessor returning the normalized string for operative values
-/// and `None` for general entities or malformed escapes. New checks must use [`attr_plain_value`]
-/// instead.
-pub(crate) fn attr_plain_legacy(e: &BytesStart, name: &[u8]) -> Option<String> {
-    attr_plain_value(e, name).and_then(AttrValue::into_operative)
-}
-
 #[cfg(test)]
 mod tests {
     include!("zip_name_tests.rs");
@@ -2600,7 +2593,12 @@ mod tests {
         assert_eq!(attr_plain_value(&e, b"Missing"), None);
 
         for name in [b"Clean" as &[u8], b"Pre", b"Chr", b"Ent", b"PreChr", b"PreEnt", b"ChrEnt", b"All", b"Bad", b"Missing"] {
-            assert_eq!(attr_plain_legacy(&e, name), pre_change_attr_plain(&e, name), "legacy mismatch on {:?}", std::str::from_utf8(name));
+            assert_eq!(
+                attr_plain_value(&e, name).and_then(AttrValue::into_operative),
+                pre_change_attr_plain(&e, name),
+                "operative mismatch on {:?}",
+                std::str::from_utf8(name),
+            );
         }
     }
 
@@ -2858,7 +2856,7 @@ mod tests {
         writer.finish().map(Cursor::into_inner).unwrap_or_default()
     }
 
-    fn load_package_with_doc_rels(doc_rels: &str, limits: crate::Limits) -> (Package, Acc) {
+    fn load_doc_rels(doc_rels: &str, limits: crate::Limits) -> Option<RelsPart> {
         let ct = format!(
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#,
@@ -2884,12 +2882,8 @@ mod tests {
             ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
         ]);
         let mut acc = Acc::with_limits(limits);
-        let pkg = load(&zip_bytes, &mut acc);
-        assert!(pkg.is_some(), "expected test package to load");
-        let Some(pkg) = pkg else {
-            unreachable!("asserted pkg.is_some()");
-        };
-        (pkg, acc)
+        let pkg = load(&zip_bytes, &mut acc)?;
+        pkg.rels.into_iter().find(|r| r.name == "word/_rels/document.xml.rels")
     }
 
     #[test]
@@ -2921,8 +2915,7 @@ mod tests {
             body = body,
         );
 
-        let (pkg, _) = load_package_with_doc_rels(&doc_rels, crate::Limits { events: 1500, ..crate::Limits::default() });
-        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        let rp = load_doc_rels(&doc_rels, crate::Limits { events: 1500, ..crate::Limits::default() });
         assert!(rp.is_some(), "expected word/_rels/document.xml.rels");
         let Some(rp) = rp else { return };
         assert!(!rp.incomplete, "O(spans + events) walk must complete within 1500 event budget");
@@ -2947,8 +2940,7 @@ mod tests {
         few_events_body.push_str(&format!(r#"<Relationship Id="rOnly" Type="{rel_type}" Target="media/only.png"/>"#));
         let few_events_rels =
             format!(r#"<!DOCTYPE Relationships [<!ENTITY sp " ">]><Relationships xmlns="{rels_ns}">{few_events_body}</Relationships>"#);
-        let (tight_pkg, _) = load_package_with_doc_rels(&few_events_rels, crate::Limits { events: 200, ..crate::Limits::default() });
-        let tight_rp = tight_pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        let tight_rp = load_doc_rels(&few_events_rels, crate::Limits { events: 200, ..crate::Limits::default() });
         assert!(tight_rp.is_some_and(|r| r.incomplete && r.rels.is_empty()), "event budget must charge provenance span cursor work");
     }
 
@@ -2969,8 +2961,7 @@ mod tests {
             ns = rels_ns,
             ty = rel_type,
         );
-        let (pkg, _) = load_package_with_doc_rels(&omitted_target_attlist, crate::Limits::default());
-        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        let rp = load_doc_rels(&omitted_target_attlist, crate::Limits::default());
         assert!(rp.is_some());
         let Some(rp) = rp else { return };
         assert!(rp.incomplete);
@@ -2993,8 +2984,7 @@ mod tests {
             ns = rels_ns,
             ty = rel_type,
         );
-        let (pkg, _) = load_package_with_doc_rels(&omitted_type_attlist, crate::Limits::default());
-        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        let rp = load_doc_rels(&omitted_type_attlist, crate::Limits::default());
         assert!(rp.is_some());
         let Some(rp) = rp else { return };
         assert_eq!(rp.rels.len(), 1);
@@ -3015,8 +3005,7 @@ mod tests {
             ns = rels_ns,
             ty = rel_type,
         );
-        let (pkg, _) = load_package_with_doc_rels(&plain, crate::Limits::default());
-        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        let rp = load_doc_rels(&plain, crate::Limits::default());
         assert!(rp.is_some());
         let Some(rp) = rp else { return };
         assert_eq!(rp.rels.len(), 3);
@@ -3045,8 +3034,7 @@ mod tests {
             ns = rels_ns,
             ty = rel_type,
         );
-        let (pkg, _) = load_package_with_doc_rels(&split_container, crate::Limits::default());
-        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        let rp = load_doc_rels(&split_container, crate::Limits::default());
         assert!(rp.is_some());
         let Some(rp) = rp else { return };
         assert!(rp.rels.is_empty(), "split substituted container must not certify a literal child");
@@ -3065,8 +3053,7 @@ mod tests {
             ns = rels_ns,
             ty = rel_type,
         );
-        let (pkg, _) = load_package_with_doc_rels(&unbalanced_wrapper, crate::Limits::default());
-        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        let rp = load_doc_rels(&unbalanced_wrapper, crate::Limits::default());
         assert!(rp.is_some());
         let Some(rp) = rp else { return };
         assert!(rp.rels.is_empty(), "unbalanced wrapper-closing entity must not certify a child");
@@ -3082,8 +3069,7 @@ mod tests {
             ns = rels_ns,
             ty = rel_type,
         );
-        let (pkg, _) = load_package_with_doc_rels(&whole_container, crate::Limits::default());
-        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        let rp = load_doc_rels(&whole_container, crate::Limits::default());
         assert!(rp.is_some());
         let Some(rp) = rp else { return };
         assert_eq!(rp.rels.len(), 1);
@@ -3124,8 +3110,7 @@ mod tests {
             ns = rels_ns,
             ty = rel_type,
         );
-        let (pkg, _) = load_package_with_doc_rels(&nmtoken_rels, crate::Limits::default());
-        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        let rp = load_doc_rels(&nmtoken_rels, crate::Limits::default());
         assert!(rp.is_some());
         let Some(rp) = rp else { return };
         assert_eq!(rp.rels.len(), 5);
@@ -3157,8 +3142,7 @@ mod tests {
             ns = rels_ns,
             ty = rel_type,
         );
-        let (pkg, _) = load_package_with_doc_rels(&unquoted, crate::Limits::default());
-        let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels");
+        let rp = load_doc_rels(&unquoted, crate::Limits::default());
         assert!(rp.is_some());
         let Some(rp) = rp else { return };
         assert_eq!(rp.rels.len(), 2);
