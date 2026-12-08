@@ -15567,6 +15567,154 @@ fn toc_collects_cell_headings() {
 }
 
 #[test]
+fn toc_number_tabs_fit_long_labels_after_docx_update() {
+    use wordcraft_doc::props::{NumRef, TabAlign, TabLeader, TabStop};
+    let mut d = wordcraft_doc::Document::from_text("\nShort\nLong\nThird");
+    let left = TabStop { pos: 24.0, align: TabAlign::Left, leader: TabLeader::None };
+    for (i, label) in [(1, "%1."), (2, "10.12.3.15"), (3, "%1.")] {
+        let numbering = Arc::make_mut(&mut d.numbering);
+        let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let aid = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|n| n.id == aid).unwrap().levels[0].text = label.into();
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
+        p.props.style = Some(format!("Heading{i}"));
+        p.props.numbering = Some(NumRef { num, level: 0 });
+        let style = Arc::make_mut(&mut d.styles).get_mut(&format!("TOC{i}")).unwrap();
+        style.para.indent_left = Some(0.0);
+        style.para.indent_first = Some(0.0);
+        style.para.tabs = Some(vec![left]);
+    }
+    let mut s = Session::new(d);
+    run(&mut s, "references.toc", json!({"levels": 3, "hyperlinks": false}));
+    // Simulate an existing DOCX entry with a formerly suitable, now too-short stored tab.
+    let right = TabStop { pos: s.doc.last_section.text_width() - 0.5, align: TabAlign::Right, leader: TabLeader::Dot };
+    for b in &mut s.doc.body {
+        if let wordcraft_doc::Block::Para(p) = Arc::make_mut(b)
+            && p.props.style.as_deref() == Some("TOC2")
+        {
+            assert!(p.props.tabs.as_ref().unwrap().iter().any(|t| t.align == TabAlign::Left && t.pos > left.pos));
+            p.props.tabs = Some(vec![left, right]);
+        }
+    }
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+    for _ in 0..2 {
+        run(&mut s, "references.updateToc", json!({}));
+        let layout = s.layout();
+        let mut count = 0;
+        for (i, b) in s.doc.body.iter().enumerate() {
+            let Some(p) = b.as_para().filter(|p| matches!(p.props.style.as_deref(), Some("TOC1" | "TOC2" | "TOC3"))) else { continue };
+            let tab = p.text.find('\t').unwrap();
+            let number = layout.caret(&Pos::body(i, tab)).unwrap();
+            let title = layout.caret(&Pos::body(i, tab + 1)).unwrap();
+            let end = layout.caret(&Pos::body(i, p.len())).unwrap();
+            assert_eq!((title.page, title.top), (end.page, end.top), "{:?} wraps", p.text);
+            assert!(title.x > number.x && title.x < end.x - 50.0, "{:?}: title at {}", p.text, title.x);
+            let margin = s.doc.last_section.margin_left;
+            if p.text.starts_with("10.12.3.15") {
+                assert!(title.x > margin + left.pos, "long label needs a wider stop");
+            } else {
+                assert!((title.x - margin - left.pos).abs() < 1.0, "short label keeps its stop");
+            }
+            assert!((end.x - margin - s.doc.last_section.text_width()).abs() < 2.0);
+            count += 1;
+        }
+        assert_eq!(count, 3);
+    }
+}
+
+#[test]
+fn toc_number_tabs_do_not_bleed_between_entries_of_the_same_level() {
+    use wordcraft_doc::props::{NumRef, TabAlign, TabLeader, TabStop};
+    let mut d = wordcraft_doc::Document::from_text("\nLong\nShort");
+    let left = TabStop { pos: 24.0, align: TabAlign::Left, leader: TabLeader::None };
+    let style = Arc::make_mut(&mut d.styles).get_mut("TOC1").unwrap();
+    style.para.indent_left = Some(0.0);
+    style.para.indent_first = Some(0.0);
+    style.para.tabs = Some(vec![left]);
+    for (i, label) in [(1, "10.12.3.15"), (2, "%1.")] {
+        let numbering = Arc::make_mut(&mut d.numbering);
+        let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let aid = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|n| n.id == aid).unwrap().levels[0].text = label.into();
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
+        p.props.style = Some("Heading1".into());
+        p.props.numbering = Some(NumRef { num, level: 0 });
+    }
+    let mut s = Session::new(d);
+    run(&mut s, "references.toc", json!({"levels": 1, "hyperlinks": false}));
+    let mut long_x = None;
+    for pass in 0..5 {
+        let layout = s.layout();
+        let mut count = 0;
+        for (i, b) in s.doc.body.iter().enumerate() {
+            let Some(p) = b.as_para().filter(|p| p.props.style.as_deref() == Some("TOC1")) else { continue };
+            let title = layout.caret(&Pos::body(i, p.text.find('\t').unwrap() + 1)).unwrap();
+            let expected = s.doc.last_section.margin_left + left.pos;
+            if p.text.contains("Short") {
+                assert!((title.x - expected).abs() < 1.0, "short entry moved to {}", title.x);
+            } else {
+                assert!(title.x > expected, "long entry needs more room");
+                if let Some(previous) = long_x {
+                    assert!((title.x - previous as f32).abs() < 0.5, "long entry moved on pass {pass}: {previous} -> {}", title.x);
+                }
+                long_x = Some(title.x);
+            }
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        if pass == 2 {
+            run(&mut s, "references.toc", json!({"levels": 1, "hyperlinks": false, "pageNumbers": false}));
+        }
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        run(&mut s, "references.updateToc", json!({}));
+    }
+}
+
+#[test]
+fn toc_custom_separator_in_page_number_preserves_direct_tabs() {
+    use wordcraft_doc::props::{CharProps, NumRef, TabAlign, TabLeader, TabStop};
+    let mut d = wordcraft_doc::Document::from_text("Contents\n1.\tFirst11\n2.\tSecond11\nFirst\nSecond");
+    let right = TabStop { pos: d.last_section.text_width() - 0.5, align: TabAlign::Right, leader: TabLeader::Dot };
+    let left = |pos| TabStop { pos, align: TabAlign::Left, leader: TabLeader::None };
+    let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    p.props.style = Some("TOCHeading".into());
+    p.insert_object(
+        p.len(),
+        wordcraft_doc::InlineObject::Field {
+            instr: r#"TOC \o "1-1" \p "1""#.into(),
+            result: String::new(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        },
+        &CharProps::default(),
+    )
+    .unwrap();
+    for (i, pos) in [(1, 36.0), (2, 72.0)] {
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
+        p.props.style = Some("TOC1".into());
+        p.props.tabs = Some(vec![left(pos), right]);
+    }
+    let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    for i in [3, 4] {
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
+        p.props.style = Some("Heading1".into());
+        p.props.numbering = Some(NumRef { num, level: 0 });
+    }
+    let mut s = Session::new(d);
+    for _ in 0..2 {
+        run(&mut s, "references.updateToc", json!({}));
+        for (i, pos) in [(1, 36.0), (2, 72.0)] {
+            let p = s.doc.para_at(&Pos::body(i, 0)).unwrap();
+            assert!(p.props.tabs.as_ref().is_some_and(|tabs| tabs.contains(&left(pos))), "{} lost its own tab stop", p.text);
+        }
+    }
+}
+
+#[test]
 fn toc_keeps_direct_number_tabs() {
     use wordcraft_doc::props::{CharProps, NumRef, TabAlign, TabLeader, TabStop};
     let left = TabStop { pos: 24.0, align: TabAlign::Left, leader: TabLeader::None };

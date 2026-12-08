@@ -594,7 +594,7 @@ fn toc_tabs_ignore_nonentries() {
             &CharProps::default(),
         )
         .unwrap();
-    assert_eq!(cached_toc_tabs(&s), vec![("TOC2".into(), vec![stop(24.0)])]);
+    assert_eq!(cached_toc_tabs(&s).levels, vec![("TOC2".into(), vec![stop(24.0)])]);
 }
 
 /// #1230: a selected picture or shape in a table cell gets its caption in the cell, under
