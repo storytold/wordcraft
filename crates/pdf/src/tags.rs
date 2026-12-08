@@ -62,6 +62,8 @@ enum StructNode {
 struct TableNode {
     story: StoryRef,
     path: DocPath,
+    /// The page (`TagEntry::at`) of the last entry put in it.
+    page: usize,
     rows: Vec<RowNode>,
 }
 
@@ -82,7 +84,7 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
         let group = (!e.children.is_empty()).then(|| TagGroup::with_children(e.kind, e.children));
         match (e.source, group) {
             // A blank cell still gets its TD/TH, so the row keeps every column's position.
-            (Some((story, path)), group) if path.0.len() >= 4 => insert_into_nodes(&mut roots, story, &path, group),
+            (Some((story, path)), group) if path.0.len() >= 4 => insert_into_nodes(&mut roots, story, &path, e.at.0, group),
             (_, Some(group)) => roots.push(StructNode::Leaf(group)),
             _ => {}
         }
@@ -94,7 +96,7 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
     tree
 }
 
-fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &DocPath, group: Option<TagGroup>) {
+fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &DocPath, page: usize, group: Option<TagGroup>) {
     let mut k = 0usize;
     while k.saturating_add(3) < path.0.len() {
         let Some(prefix) = path.0.get(..=k) else { break };
@@ -104,15 +106,22 @@ fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &Do
         let row_idx = row_raw as usize;
         let cell_idx = cell_raw as usize;
 
-        let table_pos = nodes.iter().rposition(|n| matches!(n, StructNode::Table(t) if t.story == story && t.path == table_path));
+        // Rows continued on a later page go in a table of their own when something was read
+        // after the table's earlier rows (a footer or header link), so they are read after it,
+        // as a continued paragraph is (#8928).
+        let table_pos = nodes
+            .iter()
+            .rposition(|n| matches!(n, StructNode::Table(t) if t.story == story && t.path == table_path))
+            .filter(|&pos| pos + 1 == nodes.len() || matches!(nodes.get(pos), Some(StructNode::Table(t)) if t.page == page));
         let table_pos = match table_pos {
             Some(pos) => pos,
             None => {
-                nodes.push(StructNode::Table(TableNode { story, path: table_path, rows: Vec::new() }));
+                nodes.push(StructNode::Table(TableNode { story, path: table_path, page, rows: Vec::new() }));
                 nodes.len() - 1
             }
         };
         let Some(StructNode::Table(table)) = nodes.get_mut(table_pos) else { return };
+        table.page = page;
 
         let row_pos = match table.rows.binary_search_by_key(&row_idx, |r| r.index) {
             Ok(pos) => pos,
@@ -149,10 +158,25 @@ fn into_tag_group(doc: &Document, node: StructNode) -> TagGroup {
             // counts them (`take_while(|r| r.props.header)`); a row marked as a header further down
             // is a body row, so its cells get TD and not TH.
             let header_rows = doc_table.map(|dt| dt.rows.iter().take_while(|r| r.props.header).count()).unwrap_or(0);
+            // A table continued on a later page is split (`insert_into_nodes`): a row span stays
+            // within the rows this part holds.
+            // How many rows run on without a gap from each one, counted once from the last.
+            let mut room: Vec<u32> = Vec::with_capacity(t.rows.len());
+            let mut next: Option<(usize, u32)> = None;
+            for r in t.rows.iter().rev() {
+                let run = match next {
+                    Some((i, n)) if i == r.index.saturating_add(1) => n.saturating_add(1),
+                    _ => 1,
+                };
+                room.push(run);
+                next = Some((r.index, run));
+            }
+            room.reverse();
             let row_nodes = t
                 .rows
                 .into_iter()
-                .map(|r| {
+                .zip(room)
+                .map(|(r, room)| {
                     let doc_row = doc_table.and_then(|dt| dt.rows.get(r.index));
                     let is_header = r.index < header_rows;
                     let cell_nodes = r
@@ -161,8 +185,11 @@ fn into_tag_group(doc: &Document, node: StructNode) -> TagGroup {
                         .map(|c| {
                             let doc_cell = doc_row.and_then(|dr| dr.cells.get(c.index));
                             let col_span = doc_cell.and_then(|dc| NonZeroU32::new(dc.span() as u32)).filter(|n| n.get() > 1);
-                            let row_span =
-                                doc_table.and_then(|dt| cell_row_span(dt, r.index, c.index)).and_then(NonZeroU32::new).filter(|n| n.get() > 1);
+                            let row_span = doc_table
+                                .and_then(|dt| cell_row_span(dt, r.index, c.index))
+                                .map(|n| n.min(room))
+                                .and_then(NonZeroU32::new)
+                                .filter(|n| n.get() > 1);
                             let tag: TagKind = if is_header {
                                 Tag::TH(TableHeaderScope::Column).with_col_span(col_span).with_row_span(row_span).into()
                             } else {
