@@ -53,6 +53,21 @@ pub(crate) enum IgnorableAction {
     Strip,
 }
 
+/// Active `mc:Ignorable` strip status for a namespace URI or resolved attribute namespace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IgnorableScopeStatus {
+    /// Definitely not stripped by any active `mc:Ignorable` declaration (either the
+    /// namespace is kept under `mc:Ignorable` / is the MC namespace, or every in-scope
+    /// `mc:Ignorable` declaration was read cleanly and none strips it).
+    Kept,
+    /// Definitely stripped by an active, resolved `mc:Ignorable` declaration.
+    Stripped,
+    /// Cannot be decided because an in-scope `mc:Ignorable` declaration could not be
+    /// fully read, or because the queried namespace is itself unresolved while an active
+    /// `mc:Ignorable` strip rule (known or unresolved) could match it.
+    Unresolved,
+}
+
 /// The 28 namespace URIs measured as SUPPORTED in `mc:Choice/@Requires` on Windows Word.
 ///
 /// Provenance: MCE census 2026-12-04 (`verdicts2-run-20261204-133051.jsonl`, re-probed in
@@ -458,9 +473,10 @@ impl<'a> MceProjector<'a> {
         self.budget_limit
     }
 
-    /// Whether `ns` is currently in an active `mc:Ignorable` strip scope (useful for callers
-    /// that also filter ignorable-stripped attributes on projected elements).
-    pub(crate) fn is_ignorable_stripped(&self, ns: &[u8]) -> bool {
+    /// Query the active `mc:Ignorable` strip status of a resolved namespace URI `ns`
+    /// (useful for callers filtering attributes on a projected element without discarding
+    /// the element itself).
+    pub(crate) fn ignorable_scope_status(&self, ns: &[u8]) -> IgnorableScopeStatus {
         observation_contract! {
             rules: "-";
             collections: "field.ignorable_strip_uris*1";
@@ -470,7 +486,40 @@ impl<'a> MceProjector<'a> {
             package_loss: "independent";
         }
 
-        self.ignorable_strip_uris.iter().any(|uri| uri.as_slice() == ns)
+        if self.ignorable_strip_uris.iter().any(|uri| uri.as_slice() == ns) {
+            IgnorableScopeStatus::Stripped
+        } else if ns == NS_MC.as_bytes() || classify_ignorable(ns) == IgnorableAction::Keep {
+            IgnorableScopeStatus::Kept
+        } else if self.unresolved_ignorable_depth > 0 {
+            IgnorableScopeStatus::Unresolved
+        } else {
+            IgnorableScopeStatus::Kept
+        }
+    }
+
+    /// Query the active `mc:Ignorable` strip status for an attribute namespace returned by
+    /// `self.resolver().resolve_attribute(...)`, handling `Unbound` and `Unknown` directly.
+    pub(crate) fn ignorable_attr_status(&self, ns: &ResolveResult<'_>) -> IgnorableScopeStatus {
+        observation_contract! {
+            rules: "-";
+            collections: "field.ignorable_strip_uris*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        match ns {
+            ResolveResult::Bound(Namespace(uri)) => self.ignorable_scope_status(uri),
+            ResolveResult::Unbound => IgnorableScopeStatus::Kept,
+            ResolveResult::Unknown(_) => {
+                if !self.ignorable_strip_uris.is_empty() || self.unresolved_ignorable_depth > 0 {
+                    IgnorableScopeStatus::Unresolved
+                } else {
+                    IgnorableScopeStatus::Kept
+                }
+            }
+        }
     }
 
     /// Pull the next projected event, unresolved MCE notice, or budget stop.
@@ -806,7 +855,7 @@ impl<'a> MceProjector<'a> {
     fn classify_regular_element(&self, ns_res: ResolveResult<'_>, local: &[u8]) -> ElementOutcome {
         observation_contract! {
             rules: "-";
-            collections: "field.ignorable_strip_uris*2,field.namespace_uri*1,field.process_content_rules*1";
+            collections: "field.namespace_uri*1,field.process_content_rules*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
             fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
@@ -814,8 +863,8 @@ impl<'a> MceProjector<'a> {
         }
 
         match ns_res {
-            ResolveResult::Bound(Namespace(uri)) => {
-                if self.ignorable_strip_uris.iter().any(|entry| entry.as_slice() == uri) {
+            ResolveResult::Bound(Namespace(uri)) => match self.ignorable_scope_status(uri) {
+                IgnorableScopeStatus::Stripped => {
                     let matched_pc = self.process_content_rules.iter().any(|rule| {
                         rule.namespace_uri.as_slice() == uri
                             && match &rule.target {
@@ -830,14 +879,12 @@ impl<'a> MceProjector<'a> {
                     } else {
                         ElementOutcome::Skip
                     }
-                } else if classify_ignorable(uri) == IgnorableAction::Strip && self.unresolved_ignorable_depth > 0 {
-                    ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope)
-                } else {
-                    ElementOutcome::Emit
                 }
-            }
+                IgnorableScopeStatus::Unresolved => ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope),
+                IgnorableScopeStatus::Kept => ElementOutcome::Emit,
+            },
             ResolveResult::Unknown(_) => {
-                if !self.ignorable_strip_uris.is_empty() || self.unresolved_ignorable_depth > 0 {
+                if self.ignorable_attr_status(&ns_res) == IgnorableScopeStatus::Unresolved {
                     ElementOutcome::Unresolved(UnresolvedReason::IgnorableScope)
                 } else {
                     ElementOutcome::Emit
