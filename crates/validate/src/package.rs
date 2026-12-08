@@ -253,6 +253,9 @@ pub(crate) struct Package {
     pub entries_truncated: bool,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
+    /// The raw central directory held more records than the entry budget (or was unavailable),
+    /// so duplicate entry checking stopped early and later archive records were not checked.
+    pub directory_truncated: bool,
 }
 
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
@@ -377,6 +380,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
         return None;
     }
+    let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
     let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
@@ -489,6 +493,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         xml_parts,
         entries_truncated,
         identity_incomplete: unknown_unreadable,
+        directory_truncated,
     })
 }
 
