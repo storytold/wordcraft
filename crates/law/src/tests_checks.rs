@@ -816,3 +816,55 @@ fn turning_lawcraft_off_leaves_nothing_behind() {
     assert!(s.registry.get("law.checks.run").is_some());
     assert!(!s.run_export_checks(&wordcraft_engine::io::ExportOptions::default(), "docx").is_empty());
 }
+
+/// Export checks follow the active document. A pleading's court checks don't run for a blank
+/// document made or opened beside it, and switching back to the pleading exports it with its
+/// checks again (they used to be lost after the switch, so the pleading exported unchecked).
+#[test]
+fn export_checks_follow_the_active_document() {
+    let profile = profile_missouri();
+    let mut s = apply_session(MISSOURI, "brief");
+    write_skeleton(&mut s, &profile, "brief");
+    run(&mut s, "insert.link", json!({"url": "https://example.com", "text": "x"}));
+    let pleading = s.document_id();
+    let dir = super::tests::temp_dir("switch-export");
+    let export = |s: &mut Session, name: &str| -> Vec<Value> {
+        let path = dir.join(name);
+        let r = run(s, "file.exportPdf", json!({"path": path.to_string_lossy()}));
+        r["findings"].as_array().cloned().unwrap_or_default()
+    };
+    assert!(has_check(&export(&mut s, "first.pdf"), "noHyperlinks"), "the pleading exports with its checks");
+
+    // A blank document beside it, then a file without a profile opened into that blank one (it
+    // replaces it in place): no court checks on its export.
+    s.add_document(Document::new());
+    let plain = dir.join("plain.docx");
+    std::fs::write(&plain, wordcraft_engine::io::save_bytes("plain.docx", &Document::from_text("Plain")).expect("save")).expect("write");
+    run(&mut s, "file.open", json!({"path": plain.to_string_lossy()}));
+    assert_eq!(s.documents().len(), 2, "opened in place of the blank document");
+    let blank = s.document_id();
+    let f = export(&mut s, "blank.pdf");
+    assert!(f.is_empty(), "a document without a profile exports without court checks: {f:?}");
+
+    // Back to the pleading, by every way a host switches: its checks run again.
+    s.activate(pleading).expect("activate the pleading");
+    assert!(has_check(&export(&mut s, "activate.pdf"), "noHyperlinks"), "activate restores the pleading's checks");
+    s.switch_document(blank).expect("switch to the blank document");
+    assert!(export(&mut s, "blank-again.pdf").is_empty());
+    s.switch_document(pleading).expect("switch back");
+    assert!(has_check(&export(&mut s, "switch.pdf"), "noHyperlinks"), "switch_document restores the pleading's checks");
+    s.activate(blank).expect("activate the blank document");
+    s.close_document(blank).expect("close the blank document");
+    assert_eq!(s.document_id(), pleading);
+    assert!(has_check(&export(&mut s, "close.pdf"), "noHyperlinks"), "closing the other document leaves the pleading's checks");
+
+    // A pleading opened from a file beside a document in use gets its checks too.
+    let saved = dir.join("brief.docx");
+    run(&mut s, "file.save", json!({"path": saved.to_string_lossy()}));
+    let mut other = super::tests::law();
+    run(&mut other, "text.insert", json!({"text": "In use"}));
+    run(&mut other, "file.open", json!({"path": saved.to_string_lossy()}));
+    assert_eq!(other.documents().len(), 2, "opened beside the document in use");
+    assert!(has_check(&export(&mut other, "opened.pdf"), "noHyperlinks"), "a pleading opened beside another exports with its checks");
+    let _ = std::fs::remove_dir_all(&dir);
+}

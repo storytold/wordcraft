@@ -46,9 +46,10 @@ impl Session {
     /// module brings the behaviour.
     pub fn install_commands(&mut self, specs: Vec<CommandSpec>) -> usize {
         let mut all = self.registry.all().to_vec();
+        let mut ids: std::collections::HashSet<&'static str> = all.iter().map(|c| c.id).collect();
         let mut added = 0;
         for spec in specs {
-            if self.registry.get(spec.id).is_some() {
+            if !ids.insert(spec.id) {
                 log::warn!("command `{}` is already registered; the module's is ignored", spec.id);
                 continue;
             }
@@ -270,6 +271,17 @@ impl Session {
             self.registry = Arc::new(crate::Registry::new(all));
         }
         removed
+    }
+
+    /// Export checks belong to the active document (a court profile's checks for a pleading):
+    /// forget the ones registered for the document that was active and let the document-loaded
+    /// hooks register what this one asks for. Run when a document is loaded in place
+    /// ([`Session::set_document`]) and whenever another open document becomes the active one, so
+    /// switching back to a pleading exports it with its checks again and a blank document opened
+    /// beside it exports without them.
+    pub(super) fn reload_export_checks(&mut self) {
+        self.export_check_commands.clear();
+        crate::hooks::run_on_document_loaded(self);
     }
 
     /// Commands run before a save or export; each command's result may include a `findings` array.

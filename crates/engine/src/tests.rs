@@ -149,6 +149,13 @@ fn a_module_installs_its_commands_and_never_shadows_core() {
     assert_eq!(s.install_commands(vec![again]), 0);
     let core = crate::CommandSpec::new("format.bold", "Not Bold", "Test", |_, _| Ok(json!({})));
     assert_eq!(s.install_commands(vec![core]), 0);
+    // An id listed twice in one batch is installed once, the first copy.
+    let first = crate::CommandSpec::new("mod.twice", "First", "Test", |_, _| Ok(json!({})));
+    let second = crate::CommandSpec::new("mod.twice", "Second", "Test", |_, _| Ok(json!({})));
+    let before = s.registry.all().len();
+    assert_eq!(s.install_commands(vec![first, second]), 1);
+    assert_eq!(s.registry.all().len(), before + 1);
+    assert_eq!(s.registry.get("mod.twice").map(|c| c.label), Some("First"));
     assert_eq!(s.registry.get("format.bold").map(|c| c.label), Some("Bold"));
     // A second session starts from the core registry again.
     let mut fresh = Session::new(wordcraft_doc::Document::new());

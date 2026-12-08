@@ -91,3 +91,74 @@ fn text_autoformat_hook_runs_from_text_insert() {
     s.run("text.insert", &json!({"text": "z"})).unwrap();
     assert_eq!(HIT.load(Ordering::SeqCst), before + 1);
 }
+
+/// Export checks are registered for the active document, so the document-loaded hooks run again
+/// whenever another open document becomes active, not only when one is loaded in place.
+#[test]
+fn document_loaded_hooks_run_when_another_document_becomes_active() {
+    let _hooks = Hooks::new();
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    register_on_document_loaded(|s| {
+        if s.author == MARK {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let mut s = Session::new(Document::new());
+    s.author = MARK.into();
+    let first = s.document_id();
+    let mut seen = CALLS.load(Ordering::SeqCst);
+    let mut ran = |what: &str| {
+        let now = CALLS.load(Ordering::SeqCst);
+        assert!(now > seen, "document-loaded hooks run after {what}");
+        seen = now;
+    };
+    let second = s.add_document(Document::new());
+    ran("a document made beside the active one");
+    s.activate(first).expect("activate");
+    ran("activate");
+    s.switch_document(second).expect("switch");
+    ran("switch_document");
+    s.close_document(second).expect("close");
+    ran("closing the active document");
+    s.close_document(first).expect("close the last");
+    ran("closing the last document");
+}
+
+/// A hook may register another hook or run its own kind again from inside its callback: the
+/// registry is not locked while hooks run. Run on its own thread so a regression fails the test
+/// instead of hanging the test process.
+#[test]
+fn a_hook_may_register_and_rerun_hooks_from_its_callback() {
+    let _hooks = Hooks::new();
+    static DEPTH: AtomicUsize = AtomicUsize::new(0);
+    hooks::register_on_update_fields(|s| {
+        if s.author == MARK && DEPTH.fetch_add(1, Ordering::SeqCst) == 0 {
+            hooks::register_on_update_fields(|_| Ok(()));
+            hooks::run_on_update_fields(s)?;
+        }
+        Ok(())
+    });
+    register_on_document_loaded(|s| {
+        if s.author == MARK {
+            register_on_document_loaded(|_| {});
+        }
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = Session::new(Document::new());
+        s.author = MARK.into();
+        let fields = hooks::run_on_update_fields(&mut s);
+        s.set_document(Document::new());
+        let _ = tx.send(fields.is_ok());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(ok) => assert!(ok, "the nested field update failed"),
+        // The stuck thread holds a registry lock that every other hook test (and this guard's
+        // drop) needs, so the process can only stop here.
+        Err(_) => {
+            eprintln!("a_hook_may_register_and_rerun_hooks_from_its_callback: hooks deadlocked on their registry");
+            std::process::exit(1);
+        }
+    }
+    assert!(DEPTH.load(Ordering::SeqCst) >= 2, "the nested run reached the hook again");
+}

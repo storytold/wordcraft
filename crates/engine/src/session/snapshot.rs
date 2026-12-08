@@ -47,8 +47,7 @@ impl Session {
         self.reset_history();
         self.clear_versions();
         self.lint_findings.clear();
-        self.export_check_commands.clear();
-        crate::hooks::run_on_document_loaded(self);
+        self.reload_export_checks();
         self.touch();
         self.dirty = false;
         self.made_rev = self.rev;
