@@ -70,8 +70,11 @@ pub(crate) enum AfterPick {
     /// Insert the picked document at the selection captured when the picker was asked
     /// for (`sel`): the picker is asynchronous, so the caret may have moved meanwhile.
     /// `document` is the document that asked (#4769): the pick is dropped if another
-    /// document replaced it while the picker was open.
-    TextFromFile { document: u64, sel: wordcraft_engine::Selection },
+    /// document replaced it while the picker was open. `column` is the column (block)
+    /// selection the picker opened with, if there was one: a caret move while it is
+    /// open drops the block, so the corners alone would read as a stream selection
+    /// and the insert would delete text outside the rectangle (#8843 review).
+    TextFromFile { document: u64, sel: wordcraft_engine::Selection, column: Option<wordcraft_engine::ColumnBlock> },
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
@@ -405,16 +408,19 @@ impl WordApp {
                 }
                 self.run("insert.object", json!({"path": path}))
             }
-            AfterPick::TextFromFile { document, sel } => {
+            AfterPick::TextFromFile { document, sel, column } => {
                 // The picker was asynchronous: only insert if the document that asked
                 // for it is still the one open (#4769), and put the caret back where it
                 // was when the user asked for a file, clamped to the document as it is
                 // now, before running the command — and on cancel too, so a cancelled
-                // pick leaves the selection exactly as it was.
+                // pick leaves the selection exactly as it was. Focus returns to the
+                // page first, as the Object pick does, so typing after the picker
+                // closes reaches the document instead of the Object menu button.
+                self.canvas.focus_page_after_pass();
                 if !self.has_document() || self.session.document_id() != document {
                     return Ok(json!({"cancelled": true}));
                 }
-                self.restore_captured_selection(&sel);
+                self.restore_captured_selection(&sel, &column);
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.run("insert.textFromFile", json!({"path": path}))
             }
@@ -674,9 +680,15 @@ impl WordApp {
 
     /// Put the selection back where it was when a file picker was asked for, clamped
     /// to the document as it is now (the document may have changed while the picker
-    /// was open, so a stored path is never trusted blindly).
-    pub(crate) fn restore_captured_selection(&mut self, sel: &wordcraft_engine::Selection) {
+    /// was open, so a stored path is never trusted blindly). A column (block)
+    /// selection comes back with it, but only when its corners are still the
+    /// restored selection: `column_segments` only trusts a block whose corners are
+    /// the selection, so a block from another selection stays inert.
+    pub(crate) fn restore_captured_selection(&mut self, sel: &wordcraft_engine::Selection, column: &Option<wordcraft_engine::ColumnBlock>) {
         self.session.sel = wordcraft_engine::Selection { anchor: self.session.doc.clamp(&sel.anchor), focus: self.session.doc.clamp(&sel.focus) };
+        if column.as_ref().is_some_and(|c| c.sel == self.session.sel) {
+            self.session.column = column.clone();
+        }
     }
 
     /// Insert › Text › Object › Text from File: ask for a document and insert it at
@@ -686,8 +698,9 @@ impl WordApp {
     pub(crate) fn pick_text_from_file(&mut self) -> Asked {
         let document = self.session.document_id();
         let sel = self.session.sel.clone();
+        let column = self.session.column.clone();
         let req = with_open_filters(PickRequest::open("textFromFile"), "textFromFile");
-        self.ask_file(req, AfterPick::TextFromFile { document, sel })
+        self.ask_file(req, AfterPick::TextFromFile { document, sel, column })
     }
 
     /// Pick one or more font files to add (Add Font…; web: it arrives through the inbox).
