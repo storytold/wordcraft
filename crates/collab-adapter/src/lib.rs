@@ -26,12 +26,12 @@
 //! its cells and the paragraphs inside a cell each carry an id ([`ids`]), so typing in a cell is an
 //! ordinary text edit and a table edit names the table by id. This increment edits text, character
 //! and paragraph formatting, the table structure it can reverse exactly — row insert and remove,
-//! column insert, and the removal of a plain empty column — built-in lists, and the fragments a
-//! deletion and a block removal put back: the removed runs and inline objects, and the removed
-//! block with the ids its nodes had. [`edit::Scope`] names the parts two commands may not share,
-//! and the relay refuses an edit built before the last writer as `Stale`. Part stories are carried
-//! through fragments but not edited directly; merged cells and content-carrying column removal
-//! stay app-side and move behind the same seam next.
+//! column insert, the removal of a column with the content it dropped, merge and split through a
+//! whole-table replacement, and a paragraph inserted or removed inside a cell — built-in lists, and
+//! the fragments a deletion and a block removal put back: the removed runs and inline objects, and
+//! the removed block with the ids its nodes had. [`edit::Scope`] names the parts two commands may
+//! not share, and the relay refuses an edit built before the last writer as `Stale`. Part stories
+//! are carried through fragments but not edited directly.
 //!
 //! ## The conformance cases
 //!

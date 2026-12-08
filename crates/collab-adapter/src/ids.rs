@@ -233,6 +233,25 @@ impl IdMap {
         self.remove_many(&[(container.to_vec(), index)]);
     }
 
+    /// Forget everything inside `container` without shifting or replacing the container itself.
+    ///
+    /// A table replaced whole ([`crate::edit::Edit::ReplaceTable`]) keeps its own id and gets a
+    /// fresh mapping for the nodes inside it; the old mapping is dropped first, so a carried id
+    /// that is not part of the new content leaves no stale path behind. The container's own entry
+    /// is kept; the caller puts the replaced root back (usually the same id at the same path).
+    pub fn forget_subtree(&mut self, container: &[u32]) {
+        let gone: Vec<(Vec<u32>, BlockId)> = self
+            .by_path
+            .iter()
+            .filter(|(path, _)| path.len() > container.len() && path.starts_with(container))
+            .map(|(path, id)| (path.clone(), *id))
+            .collect();
+        for (path, id) in gone {
+            self.by_path.remove(&path);
+            self.by_id.remove(&id);
+        }
+    }
+
     /// Remove a child of each container, with its subtree, and shift the children after it up one:
     /// two map passes for the whole set instead of two per removal.
     pub fn remove_many(&mut self, removals: &[(Vec<u32>, u32)]) {

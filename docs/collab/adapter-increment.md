@@ -147,12 +147,49 @@ and its inverse dropping it, a taken list id of another kind being `Stale`, and 
 the definition) and 9 conformance (the new one: two clients apply different list kinds and both
 numbering tables converge, the relay's copy included).
 
+## The fourth increment: merged cells, merge/split and paragraphs in a cell (2026-12-08)
+
+The table shape that increment 2 refused is now modelled, and the column and paragraph edits reach
+into it. Four changes, all through the document's own primitives:
+
+- **A column removal carries its content.** `Edit::RemoveColumn` no longer asks for a plain grid of
+  empty cells: a spanning cell shrinks instead of disappearing, a cell taken away loses its text,
+  runs, inline objects and any nested table, and a row the removal empties is dropped. The inverse
+  is the new `Edit::ReplaceTable`, carrying the table exactly as it was and the ids its nodes had,
+  so merged cells, uneven widths and full cells restore without a half-state.
+- **Merge and split are whole-table replacements.** `DocSession::merge_cells` and
+  `DocSession::split_cell` compute the result with `Table::merge` / `Table::split_cell_grid` and
+  submit it as `Edit::ReplaceTable`: the table keeps its own id, the author mints an id for every
+  node inside the new content, and the inverse is the exact previous table with the previous ids.
+  A merge or split therefore re-numbers the nodes inside the changed table (not the table), and a
+  concurrent edit addressed to one of the old ids is refused `Gone` and its text handed back; the
+  inverse puts every old id back. This is the cheap, exact end of the trade-off: no half-applied
+  merge, no guessing which moved block kept which identity.
+- **A column insert works on a merged grid.** `InsertColumn` dropped its plain-rectangle check: a
+  cell spanning the insertion point widens (no id minted), a row that really gains a cell carries
+  the two ids the edit names, and the same batch shift moves the cells after it.
+- **A paragraph can live, be inserted and be removed inside a cell.** `InsertParagraph` and
+  `RemoveParagraph` take any block path, not only a top-level one: the anchor's container is the
+  innermost block list, the ids of the blocks after the insertion shift, and an inverse that has to
+  insert at the start of a cell names the cell id as its anchor (a cell path reads as "index 0 of
+  this cell"). A cell keeps at least one block and the body keeps its last paragraph, so removing
+  the last one is refused `LastParagraph` rather than leaving an unaddressable blank behind.
+
+`Edit::ReplaceTable` is the shared structural inverse: applying it forgets the table's old subtree
+and records the table it replaced, so undo and redo are symmetric. A carried id that is still live
+outside the table is a collision and the edit is refused before the document changes.
+
+Tests: 42 unit (four new: a paragraph inserted and removed inside a cell keeping its id, a
+content-carrying column removal restoring what it dropped, a merged cell unchanged by a column
+removal and restored by the inverse, and a whole-table replacement restoring the old ids) and 12
+conformance (three new: a merge crossing the relay and its inverse restoring the cells; a
+content-carrying column removal crossing the relay and restoring; a paragraph inserted in a cell,
+typed into by the other peer by its id and converging).
+
 ## What the next increment owes
 
 1. The shared contract supersedes `seam::Session`; the adapter delegates instead of declaring.
-2. Merged cells, merge/split and content-carrying column removal, with the exact restore data the
-   collaboration branch's `collab-doc` carries; paragraph insertion and removal inside a cell.
-3. Part stories (footnotes, text boxes) addressed like the body, comments and tracked changes.
-4. The `crdt.*` passthrough for text once `Texts` exists.
-5. The cabinet commit surface (`commit` → `committed {version, etag}`, a stale etag refused, a
+2. Part stories (footnotes, text boxes) addressed like the body, comments and tracked changes.
+3. The `crdt.*` passthrough for text once `Texts` exists.
+4. The cabinet commit surface (`commit` → `committed {version, etag}`, a stale etag refused, a
    `409` offering the room's bytes as a copy) and the lease, in the web/desktop wiring.

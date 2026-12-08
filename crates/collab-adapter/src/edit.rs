@@ -32,9 +32,9 @@ use std::sync::Arc;
 
 use wordcraft_doc::numbering::{AbstractNum, ListKind, Num, levels_for};
 use wordcraft_doc::para::OBJ;
-use wordcraft_doc::props::{CellProps, CharProps, NumRef, ParaProps, VMerge};
+use wordcraft_doc::props::{CharProps, NumRef, ParaProps};
 use wordcraft_doc::table::{MAX_COLS, MAX_ROWS, MAX_TABLE_DEPTH};
-use wordcraft_doc::{Block, Cell, Document, InlineObject, Paragraph, Path, Pos, Row, Run, StoryRef, Table};
+use wordcraft_doc::{Block, Document, InlineObject, Paragraph, Path, Pos, Row, Run, StoryRef, Table};
 
 use crate::ids::{BlockId, IdMap, block_node_paths, cell_paths, row_paths};
 
@@ -106,11 +106,10 @@ pub enum Edit {
     /// Insert a grid column at grid index `index`; `ids` names the cell and the paragraph each row
     /// that gains a cell receives (two ids per row, in row order).
     InsertColumn { table: BlockId, index: usize, ids: Vec<BlockId> },
-    /// Remove grid column `index`. Exact while the grid is plain and rectangular and the cells it
-    /// takes away are empty (`Cell::empty()` with the column's width), which is exactly what an
-    /// undo of [`Edit::InsertColumn`] removes; the inverse carries the removed cells' ids.
-    /// Content-carrying, merged or unevenly wide columns are refused and arrive with the
-    /// fragment-carrying inverse.
+    /// Remove grid column `index`, with the content of every cell it takes away. A spanning cell
+    /// shrinks instead of disappearing; a row that the removal empties is dropped. The inverse is
+    /// [`Edit::ReplaceTable`] carrying the table as it was, so merged cells, content-carrying and
+    /// unevenly wide columns all restore exactly.
     RemoveColumn { table: BlockId, index: usize },
     /// Make each block an item at `level` of the list `num`, whose abstract definition is
     /// `abstract_id`. [`crate::session::DocSession::list_target`] picks an existing list of `kind`
@@ -121,6 +120,13 @@ pub enum Edit {
     /// created by the edit (`created`), drop its definition if nothing else references it. The
     /// inverse is the same [`Edit::ApplyList`], so redo restores the same list id.
     RestoreList { refs: Vec<(BlockId, Option<NumRef>)>, level: u8, kind: ListKind, num: u32, abstract_id: u32, created: bool },
+    /// Replace a table's content whole, keeping the table's own id. `ids` follows
+    /// [`crate::ids::block_node_paths`] of the carried table: the table itself first, then every
+    /// row, cell and block inside it. The author of a merge or a split computes the new content
+    /// and mints the ids of the nodes it creates (or reuses the ids of the nodes it keeps); every
+    /// replica replaces the table and records the inverse, which is the exact previous table and
+    /// the ids its nodes had. This is the inverse of [`Edit::RemoveColumn`] too.
+    ReplaceTable { table: BlockId, content: Box<Table>, ids: Vec<BlockId> },
 }
 
 impl Edit {
@@ -146,7 +152,11 @@ impl Edit {
             }
             Edit::ApplyList { blocks, .. } => blocks.iter().map(|block| Scope::Paragraph(*block)).collect(),
             Edit::RestoreList { refs, .. } => refs.iter().map(|(block, _)| Scope::Paragraph(*block)).collect(),
-            Edit::InsertRow { table, .. } | Edit::RemoveRow { table, .. } | Edit::InsertColumn { table, .. } | Edit::RemoveColumn { table, .. } => {
+            Edit::InsertRow { table, .. }
+            | Edit::RemoveRow { table, .. }
+            | Edit::InsertColumn { table, .. }
+            | Edit::RemoveColumn { table, .. }
+            | Edit::ReplaceTable { table, .. } => {
                 vec![Scope::Shape(*table)]
             }
             Edit::RemoveParagraph { .. } | Edit::InsertParagraph { .. } | Edit::RemoveBlock { .. } | Edit::InsertBlock { .. } => Vec::new(),
@@ -166,6 +176,7 @@ impl Edit {
                 | Edit::RemoveRow { .. }
                 | Edit::InsertColumn { .. }
                 | Edit::RemoveColumn { .. }
+                | Edit::ReplaceTable { .. }
         )
     }
 
@@ -197,8 +208,8 @@ impl Edit {
 pub enum EditError {
     /// The node is gone: a structural edit that was sequenced first removed it.
     Gone,
-    /// The edit addresses something this increment does not model (a part, a merged cell, a
-    /// nested paragraph insertion, a foreign node kind).
+    /// The edit addresses something this increment does not model (a part, a foreign node kind),
+    /// or it is a no-op a caller should not have built.
     Unsupported,
     /// An offset past the paragraph or inside a character.
     BadOffset,
@@ -265,6 +276,7 @@ pub fn apply(doc: &mut Document, ids: &mut IdMap, edit: &Edit) -> Result<Effect,
         Edit::RestoreList { refs, level, kind, num, abstract_id, created } => {
             restore_list(doc, ids, refs, ListState { level: *level, kind: *kind, num: *num, abstract_id: *abstract_id, created: *created })
         }
+        Edit::ReplaceTable { table, content, ids: minted } => replace_table(doc, ids, *table, content.as_ref(), minted),
     }
 }
 
@@ -370,10 +382,53 @@ fn check_fragment(fragment: &TextFragment) -> Result<(), EditError> {
 
 fn remove_paragraph(doc: &mut Document, ids: &mut IdMap, block: BlockId) -> Result<Effect, EditError> {
     let path = resolve(ids, block)?;
-    if paragraph(doc, &path).is_err() {
+    if path.is_empty() || paragraph(doc, &path).is_err() {
         return Err(EditError::Unsupported);
     }
-    remove_block(doc, ids, block)
+    let container = path.split_last().map(|(_, prefix)| prefix.to_vec()).ok_or(EditError::Unsupported)?;
+    let index = last_index(&path)?;
+    // A container keeps at least one block: the body keeps its last paragraph, a cell keeps a
+    // paragraph to write in. `Document::remove_block` would append a blank paragraph that no
+    // session id names, so the edit is refused before anything moves.
+    let len = doc.container(StoryRef::Body, &Path(path.clone())).map(|blocks| blocks.len()).ok_or(EditError::Unsupported)?;
+    if len <= 1 {
+        return Err(EditError::LastParagraph);
+    }
+    // At the top level `remove_block` also appends a blank paragraph when the block it leaves
+    // last is a table; that replacement has no id either.
+    if path.len() == 1
+        && index + 1 == doc.body.len()
+        && index > 0
+        && doc.body.get(index - 1).is_some_and(|block| matches!(block.as_ref(), Block::Table(_)))
+    {
+        return Err(EditError::Unsupported);
+    }
+    let removed = doc.block(StoryRef::Body, &Path(path.clone())).ok_or(EditError::Unsupported)?.clone();
+    // The anchor is the previous sibling, or the cell itself when the removed block was first in
+    // it: [`insertion_point`] reads a cell id as "the start of this cell".
+    let after = if index == 0 {
+        if container.is_empty() { None } else { Some(ids.id_for(&container).ok_or(EditError::Unsupported)?) }
+    } else {
+        let mut previous = container.clone();
+        previous.push(u32::try_from(index - 1).map_err(|_| EditError::BadOffset)?);
+        Some(ids.id_for(&previous).ok_or(EditError::Unsupported)?)
+    };
+    let restored = node_ids(ids, &path, &removed)?;
+    doc.remove_block(StoryRef::Body, &Path(path)).map_err(|_| EditError::Unsupported)?;
+    let at = u32::try_from(index).map_err(|_| EditError::BadOffset)?;
+    ids.remove(&container, at);
+    Ok(Effect { inverse: Edit::InsertBlock { after, block: Box::new(removed), ids: restored.clone() }, touched: restored })
+}
+
+/// The ids the block at `path` already has, in the order [`block_node_paths`] walks it.
+fn node_ids(ids: &IdMap, path: &[u32], block: &Block) -> Result<Vec<BlockId>, EditError> {
+    let mut out = Vec::new();
+    for relative in block_node_paths(block) {
+        let mut node = path.to_vec();
+        node.extend(relative);
+        out.push(ids.id_for(&node).ok_or(EditError::Unsupported)?);
+    }
+    Ok(out)
 }
 
 fn remove_block(doc: &mut Document, ids: &mut IdMap, block: BlockId) -> Result<Effect, EditError> {
@@ -403,31 +458,60 @@ fn remove_block(doc: &mut Document, ids: &mut IdMap, block: BlockId) -> Result<E
 }
 
 fn insert_block(doc: &mut Document, ids: &mut IdMap, after: Option<BlockId>, block: &Block, minted: &[BlockId]) -> Result<Effect, EditError> {
-    let index = match after {
-        Some(anchor) => {
-            let path = resolve(ids, anchor)?;
-            if path.len() != 1 {
-                return Err(EditError::Unsupported);
-            }
-            index_of(&path)?.saturating_add(1)
-        }
-        None => 0,
-    };
+    let (container, index) = insertion_point(ids, after)?;
     let paths = block_node_paths(block);
     if paths.len() != minted.len() {
         return Err(EditError::Mismatch);
     }
     check_minted(ids, minted)?;
-    doc.insert_block(StoryRef::Body, &Path::top(index), block.clone()).map_err(|_| EditError::Unsupported)?;
-    ids.shifted(index);
     let at = u32::try_from(index).map_err(|_| EditError::BadOffset)?;
+    let mut target = container.clone();
+    target.push(at);
+    doc.insert_block(StoryRef::Body, &Path(target.clone()), block.clone()).map_err(|_| EditError::Unsupported)?;
+    ids.shift(&container, at, 1);
     for (relative, id) in paths.into_iter().zip(minted) {
-        let mut node = vec![at];
+        let mut node = target.clone();
         node.extend(relative);
         ids.put(node, *id);
     }
     let id = *minted.first().ok_or(EditError::Mismatch)?;
     Ok(Effect { inverse: Edit::RemoveBlock { block: id }, touched: minted.to_vec() })
+}
+
+/// Where an insertion anchored at `after` goes: the container's path and the index in it.
+///
+/// `after` names the block to insert after, in the block list that holds it, or a cell to insert
+/// at the cell's first block. `None` is the start of the body. The cell case is how an undo of the
+/// removal of a cell's first paragraph describes a position that has no block before it.
+fn insertion_point(ids: &IdMap, after: Option<BlockId>) -> Result<(Vec<u32>, usize), EditError> {
+    let Some(anchor) = after else { return Ok((Vec::new(), 0)) };
+    let path = resolve(ids, anchor)?;
+    if path.is_empty() {
+        return Err(EditError::Unsupported);
+    }
+    // A cell path is a multiple of three long: `[table, row, cell]`, or the same tail on a nested
+    // table. A block path is one longer, a row two.
+    if path.len().is_multiple_of(3) {
+        return Ok((path, 0));
+    }
+    let container = path.split_last().map(|(_, prefix)| prefix.to_vec()).ok_or(EditError::Unsupported)?;
+    let index = last_index(&path)?.saturating_add(1);
+    Ok((container, index))
+}
+
+fn insert_paragraph(doc: &mut Document, ids: &mut IdMap, after: Option<BlockId>, id: BlockId, text: &str) -> Result<Effect, EditError> {
+    let (container, index) = insertion_point(ids, after)?;
+    if ids.path(id).is_some() {
+        return Err(EditError::Unsupported);
+    }
+    let at = u32::try_from(index).map_err(|_| EditError::BadOffset)?;
+    let mut target = container.clone();
+    target.push(at);
+    let block = Block::Para(Paragraph::with_text(text, CharProps::default()));
+    doc.insert_block(StoryRef::Body, &Path(target.clone()), block).map_err(|_| EditError::BadOffset)?;
+    ids.shift(&container, at, 1);
+    ids.put(target, id);
+    Ok(Effect { inverse: Edit::RemoveParagraph { block: id }, touched: vec![id] })
 }
 
 /// The ids the block at top-level `index` already has, in the order [`block_node_paths`] walks it.
@@ -440,27 +524,6 @@ fn block_ids(ids: &IdMap, index: usize, block: &Block) -> Result<Vec<BlockId>, E
         out.push(ids.id_for(&node).ok_or(EditError::Unsupported)?);
     }
     Ok(out)
-}
-
-fn insert_paragraph(doc: &mut Document, ids: &mut IdMap, after: Option<BlockId>, id: BlockId, text: &str) -> Result<Effect, EditError> {
-    let index = match after {
-        Some(block) => {
-            let path = resolve(ids, block)?;
-            if path.len() != 1 {
-                return Err(EditError::Unsupported);
-            }
-            index_of(&path)?.saturating_add(1)
-        }
-        None => 0,
-    };
-    if ids.path(id).is_some() {
-        return Err(EditError::Unsupported);
-    }
-    let block = Block::Para(Paragraph::with_text(text, CharProps::default()));
-    doc.insert_block(StoryRef::Body, &Path::top(index), block).map_err(|_| EditError::BadOffset)?;
-    ids.shifted(index);
-    ids.put_index(index, id);
-    Ok(Effect { inverse: Edit::RemoveParagraph { block: id }, touched: vec![id] })
 }
 
 fn set_format(doc: &mut Document, ids: &mut IdMap, block: BlockId, patch: &FormatPatch) -> Result<Effect, EditError> {
@@ -554,7 +617,8 @@ fn insert_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usi
         if index > table.grid.len() {
             return Err(EditError::BadOffset);
         }
-        plain_grid(table)?;
+        // A spanning cell widens instead of gaining a cell (`column_insert_plan` says which), so a
+        // merged grid is handled: only the rows that really gain a cell carry new ids.
         column_insert_plan(table, index)
     };
     if minted.len() != column_cells_created_from(&plan).saturating_mul(2) {
@@ -584,36 +648,112 @@ fn insert_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usi
 
 fn remove_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize) -> Result<Effect, EditError> {
     let path = resolve(ids, table)?;
-    let (removals, restored) = {
-        let table = table_at(doc, &path)?;
-        if table.grid.len() <= 1 {
-            return Err(EditError::Unsupported);
+    let before = table_at(doc, &path)?.clone();
+    if before.grid.len() <= 1 {
+        return Err(EditError::Unsupported);
+    }
+    if index >= before.grid.len() {
+        return Err(EditError::BadOffset);
+    }
+    // The inverse is the table whole, so every removed cell (with its text, runs, inline objects
+    // and a nested table) comes back exactly, and a vertically merged cell that the removal cut
+    // is restored as it was. The author's ids are the ones already on those nodes.
+    let before_ids = table_ids(ids, &path, &before)?;
+    let mut after = before.clone();
+    after.delete_col(index);
+    if after == before {
+        // A column that no row reaches is a no-op: replacing the table would only re-mint ids.
+        return Err(EditError::Unsupported);
+    }
+    // Which cells the removal drops and which rows it empties, decided against the shape before
+    // the change — the same walk `Table::delete_col` makes.
+    let mut cell_removals = Vec::new();
+    let mut dropped_rows = Vec::new();
+    for (r, row) in before.rows.iter().enumerate() {
+        if row.cells.is_empty() {
+            dropped_rows.push(r);
+            continue;
         }
-        if index >= table.grid.len() {
-            return Err(EditError::BadOffset);
+        let mut x = 0usize;
+        for (i, cell) in row.cells.iter().enumerate() {
+            let span = cell.span();
+            if index < x.saturating_add(span) {
+                if span > 1 {
+                    break;
+                }
+                if row.cells.len() == 1 {
+                    dropped_rows.push(r);
+                } else {
+                    cell_removals.push((r, i));
+                }
+                break;
+            }
+            x = x.saturating_add(span);
         }
-        let cells = column_removal_cells(table, index)?;
-        let mut removals = Vec::with_capacity(cells.len());
-        let mut restored = Vec::with_capacity(cells.len().saturating_mul(2));
-        for (r, cell) in cells.into_iter().enumerate() {
-            let row = u32::try_from(r).map_err(|_| EditError::BadOffset)?;
-            let cell = u32::try_from(cell).map_err(|_| EditError::BadOffset)?;
-            let mut cell_path = with_tail(&path, row);
-            cell_path.push(cell);
-            // The cells are plain and empty, so the inverse's two ids per row are the cell and its
-            // one paragraph; they are already numbered, and the inverse hands them back rather
-            // than minting new ones.
-            restored.push(ids.id_for(&cell_path).ok_or(EditError::Unsupported)?);
-            let mut block_path = cell_path;
-            block_path.push(0);
-            restored.push(ids.id_for(&block_path).ok_or(EditError::Unsupported)?);
-            removals.push((with_tail(&path, row), cell));
+    }
+    *doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)? = after;
+    // A cell removal shifts only cells after it in the same row; rows are independent. Rows the
+    // removal empties are then dropped from the end, so an earlier row's index is still its own.
+    for (r, i) in cell_removals {
+        let row = u32::try_from(r).map_err(|_| EditError::BadOffset)?;
+        let cell = u32::try_from(i).map_err(|_| EditError::BadOffset)?;
+        ids.remove(&with_tail(&path, row), cell);
+    }
+    for r in dropped_rows.into_iter().rev() {
+        ids.remove(&path, u32::try_from(r).map_err(|_| EditError::BadOffset)?);
+    }
+    Ok(Effect { inverse: Edit::ReplaceTable { table, content: Box::new(before), ids: before_ids }, touched: Vec::new() })
+}
+
+/// Replace the table's content whole, keeping its own id. Every node inside gets the id the edit
+/// carried; a carried id that already belongs to a node of this table is reused (a restoration),
+/// one that is still live outside it is a collision and the edit is refused before any change.
+fn replace_table(doc: &mut Document, ids: &mut IdMap, table: BlockId, content: &Table, minted: &[BlockId]) -> Result<Effect, EditError> {
+    let path = resolve(ids, table)?;
+    let before = table_at(doc, &path)?.clone();
+    let before_ids = table_ids(ids, &path, &before)?;
+    let paths = block_node_paths(&Block::Table(content.clone()));
+    if paths.len() != minted.len() || minted.first() != Some(&table) {
+        return Err(EditError::Mismatch);
+    }
+    check_replaceable(ids, &path, minted)?;
+    *doc.table_mut(StoryRef::Body, &Path(path.clone())).map_err(|_| EditError::Unsupported)? = content.clone();
+    ids.forget_subtree(&path);
+    for (relative, id) in paths.into_iter().zip(minted) {
+        let mut node = path.clone();
+        node.extend(relative);
+        ids.put(node, *id);
+    }
+    Ok(Effect { inverse: Edit::ReplaceTable { table, content: Box::new(before), ids: before_ids }, touched: vec![table] })
+}
+
+/// The ids the nodes of `table` already have, in the order [`block_node_paths`] walks them.
+fn table_ids(ids: &IdMap, table_path: &[u32], table: &Table) -> Result<Vec<BlockId>, EditError> {
+    let block = Block::Table(table.clone());
+    let mut out = Vec::new();
+    for relative in block_node_paths(&block) {
+        let mut node = table_path.to_vec();
+        node.extend(relative);
+        out.push(ids.id_for(&node).ok_or(EditError::Unsupported)?);
+    }
+    Ok(out)
+}
+
+/// A replacement may reuse the ids of the table it replaces (surviving or moved nodes) and mint
+/// new ones, but an id another live node holds would be taken from it: refuse the whole edit.
+fn check_replaceable(ids: &IdMap, table_path: &[u32], minted: &[BlockId]) -> Result<(), EditError> {
+    let mut seen = HashSet::with_capacity(minted.len());
+    for id in minted {
+        if !seen.insert(*id) {
+            return Err(EditError::Mismatch);
         }
-        (removals, restored)
-    };
-    doc.table_mut(StoryRef::Body, &Path(path)).map_err(|_| EditError::Unsupported)?.delete_col(index);
-    ids.remove_many(&removals);
-    Ok(Effect { inverse: Edit::InsertColumn { table, index, ids: restored }, touched: Vec::new() })
+        if let Some(current) = ids.path(*id)
+            && !(current.len() >= table_path.len() && current.starts_with(table_path))
+        {
+            return Err(EditError::Mismatch);
+        }
+    }
+    Ok(())
 }
 
 fn apply_list(
@@ -762,63 +902,6 @@ fn kind_matches(kind: ListKind, level: &wordcraft_doc::numbering::Level) -> bool
     levels_for(kind).first().is_some_and(|want| want.format == level.format && want.text == level.text)
 }
 
-/// The cell each row loses when grid column `g` is removed.
-///
-/// Only a plain rectangular grid of empty cells is accepted — the shape whose removal
-/// [`Table::insert_col`] reverses exactly, which is what keeps [`Edit::RemoveColumn`]'s inverse
-/// honest. A merged cell, a row that does not reach the column, a cell that holds content and a
-/// grid whose widths the inverse would restore differently are refused rather than half-restored.
-fn column_removal_cells(table: &Table, g: usize) -> Result<Vec<usize>, EditError> {
-    plain_grid(table)?;
-    let removed = table.grid.get(g).copied().ok_or(EditError::BadOffset)?;
-    // `insert_col` copies the width of the column now at `g`; a uniform grid therefore brings the
-    // removed width back, and any other grid is refused instead of restored with new geometry.
-    let mut rest = table.grid.clone();
-    rest.remove(g);
-    let width = rest.get(g.min(rest.len().saturating_sub(1))).copied().unwrap_or(72.0);
-    if width != removed {
-        return Err(EditError::Unsupported);
-    }
-    for row in &table.rows {
-        let cell = row.cells.get(g).ok_or(EditError::Unsupported)?;
-        if !is_plain_empty_cell(cell, removed) {
-            return Err(EditError::Unsupported);
-        }
-    }
-    Ok(vec![g; table.rows.len()])
-}
-
-/// The grid must be a plain rectangle for a column edit and its inverse to be the same change
-/// backwards: every row covers the grid with single-span cells, no vertical merge, no `gridBefore`
-/// or `gridAfter` offset. `insert_col` widens a spanning cell instead of adding one, and the
-/// removal of a widened cell has no single-cell inverse, so merged and ragged grids are refused
-/// before either edit.
-fn plain_grid(table: &Table) -> Result<(), EditError> {
-    if table.grid.len() > MAX_COLS {
-        return Err(EditError::Unsupported);
-    }
-    for row in &table.rows {
-        if row.first_grid() != 0 || row.grid_after() != 0 || row.cells.len() != table.grid.len() {
-            return Err(EditError::Unsupported);
-        }
-        for cell in &row.cells {
-            if cell.span() != 1 || cell.props.vmerge != VMerge::None {
-                return Err(EditError::Unsupported);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The cell `insert_col` creates for a grid column of width `w`: one empty paragraph, default cell
-/// properties but the width, and no content controls.
-fn is_plain_empty_cell(cell: &Cell, width: f32) -> bool {
-    cell.controls.is_empty()
-        && cell.props == CellProps { width: Some(width), span: 1, ..CellProps::default() }
-        && cell.blocks.len() == 1
-        && cell.blocks.first().is_some_and(|block| block.as_para() == Some(&Paragraph::new()))
-}
-
 /// Where every row that gains a cell has to move its cells, in one batch.
 fn column_shifts(table_path: &[u32], plan: &[Option<usize>]) -> Result<Vec<(Vec<u32>, u32, i64)>, EditError> {
     let mut shifts = Vec::with_capacity(plan.len());
@@ -877,6 +960,11 @@ fn index_of(path: &[u32]) -> Result<usize, EditError> {
         [index] => usize::try_from(*index).map_err(|_| EditError::Unsupported),
         _ => Err(EditError::Unsupported),
     }
+}
+
+/// The last index of a path of any length: the index of the node in its container.
+fn last_index(path: &[u32]) -> Result<usize, EditError> {
+    path.last().copied().and_then(|index| usize::try_from(index).ok()).ok_or(EditError::Unsupported)
 }
 
 fn paragraph<'a>(doc: &'a Document, path: &[u32]) -> Result<&'a Paragraph, EditError> {
@@ -1289,32 +1377,27 @@ mod tests {
     }
 
     #[test]
-    fn a_column_edit_on_a_merged_grid_is_refused() {
-        let mut doc = table_only(1, 2);
-        let mut ids = IdMap::bind(&doc, 1);
-        let table = ids.id_at(0).expect("the table id");
+    fn a_column_insert_widens_a_merged_cell_and_its_removal_restores_the_merge() {
+        let mut doc = table_with_text(1, 2, &["merged", ""]);
         {
             let table_mut = doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
-            table_mut.rows[0].cells[1].props.span = 2;
+            table_mut.merge(0, 0, 0, 1);
         }
-        let minted = ids.allocate_many(2).expect("room");
-        assert_eq!(apply(&mut doc, &mut ids, &Edit::InsertColumn { table, index: 0, ids: minted }), Err(EditError::Unsupported));
-        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid.len(), 2);
-        assert_eq!(apply(&mut doc, &mut ids, &Edit::RemoveColumn { table, index: 0 }), Err(EditError::Unsupported));
-
-        let mut doc = table_only(1, 2);
         let mut ids = IdMap::bind(&doc, 1);
         let table = ids.id_at(0).expect("the table id");
-        {
-            let table_mut = doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
-            table_mut.rows[0].props.grid_before = 1;
-        }
-        let minted = ids.allocate_many(2).expect("room");
-        assert_eq!(apply(&mut doc, &mut ids, &Edit::InsertColumn { table, index: 0, ids: minted }), Err(EditError::Unsupported));
+        // A cell spanning the insertion point widens instead of gaining a cell, so no id is minted.
+        let effect = apply(&mut doc, &mut ids, &Edit::InsertColumn { table, index: 1, ids: Vec::new() }).expect("the merged cell widens");
+        let widened = doc.table(StoryRef::Body, &Path::top(0)).expect("the table");
+        assert_eq!(widened.grid.len(), 3, "the grid gained the column");
+        assert_eq!(widened.rows[0].cells[0].span(), 3, "the spanning cell widened over it");
+        let removal = apply(&mut doc, &mut ids, &effect.inverse).expect("the column goes");
+        let restored = doc.table(StoryRef::Body, &Path::top(0)).expect("the table");
+        assert_eq!(restored.rows[0].cells[0].span(), 2, "the cell shrank back to the merge");
+        assert!(matches!(removal.inverse, Edit::ReplaceTable { .. }), "the inverse is the exact previous table");
     }
 
     #[test]
-    fn a_column_of_another_width_is_not_removed() {
+    fn a_column_of_another_width_is_restored_with_its_width() {
         let mut doc = table_only(1, 2);
         let mut ids = IdMap::bind(&doc, 1);
         let table = ids.id_at(0).expect("the table id");
@@ -1322,10 +1405,10 @@ mod tests {
             let table_mut = doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
             table_mut.grid = vec![60.0, 120.0];
         }
-        // `insert_col` copies the width now at the index; here that would be 120, not the removed
-        // 60, so the inverse would restore a different grid.
-        assert_eq!(apply(&mut doc, &mut ids, &Edit::RemoveColumn { table, index: 0 }), Err(EditError::Unsupported));
-        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid, vec![60.0, 120.0]);
+        let effect = apply(&mut doc, &mut ids, &Edit::RemoveColumn { table, index: 0 }).expect("the column goes");
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid, vec![120.0]);
+        apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid, vec![60.0, 120.0], "the width came back");
     }
 
     #[test]
@@ -1338,7 +1421,7 @@ mod tests {
         let minted = ids.allocate_many(2).expect("one row gains one cell");
         let effect = apply(&mut doc, &mut ids, &Edit::InsertColumn { table, index: 1, ids: minted.clone() }).expect("the column lands");
         let removal = apply(&mut doc, &mut ids, &effect.inverse).expect("the column goes");
-        assert_eq!(removal.inverse, Edit::InsertColumn { table, index: 1, ids: minted.clone() }, "the inverse hands the removed ids back");
+        assert!(matches!(removal.inverse, Edit::ReplaceTable { .. }), "the inverse is the exact table that held the column");
         let table_now = doc.table(StoryRef::Body, &Path::top(0)).expect("the table");
         assert_eq!(table_now.grid, widths, "the removed column's width came back");
         assert_eq!(table_now.rows[0].cells.len(), 2);
@@ -1400,5 +1483,107 @@ mod tests {
         apply(&mut doc, &mut ids, &undone.inverse).expect("the redo lands");
         assert!(doc.numbering.num(3).is_some(), "the redo recreates the same list id");
         assert_eq!(doc.para(StoryRef::Body, &Path::top(0)).and_then(|para| para.props.numbering), Some(NumRef { num: 3, level: 1 }));
+    }
+
+    fn table_with_text(rows: usize, cols: usize, texts: &[&str]) -> Document {
+        let mut doc = Document::new();
+        doc.body.clear();
+        let mut table = Table::new(rows, cols, 200.0);
+        for (index, text) in texts.iter().enumerate() {
+            let (r, c) = (index / cols, index % cols);
+            if let Some(cell) = table.rows.get_mut(r).and_then(|row| row.cells.get_mut(c)) {
+                *cell = wordcraft_doc::Cell::with_text(text);
+            }
+        }
+        doc.body.push(std::sync::Arc::new(Block::Table(table)));
+        doc
+    }
+
+    #[test]
+    fn a_paragraph_inside_a_cell_is_inserted_and_removed_with_its_id() {
+        let mut doc = table_with_text(1, 1, &["A"]);
+        let mut ids = IdMap::bind(&doc, 1);
+        let cell_paragraph = ids.id_for(&[0, 0, 0, 0]).expect("cell A");
+        let minted = ids.allocate().expect("room");
+        apply(&mut doc, &mut ids, &Edit::InsertParagraph { after: Some(cell_paragraph), id: minted, text: "second".into() })
+            .expect("the paragraph lands inside the cell");
+        assert_eq!(ids.path(minted), Some(&[0, 0, 0, 1][..]), "the new paragraph took the next cell slot");
+        let cell = &doc.table(StoryRef::Body, &Path::top(0)).expect("the table").rows[0].cells[0];
+        assert_eq!(cell.blocks.len(), 2);
+        assert_eq!(cell.blocks[1].as_para().map(Paragraph::plain_text).as_deref(), Some("second"));
+
+        let effect = apply(&mut doc, &mut ids, &Edit::RemoveParagraph { block: cell_paragraph }).expect("the first paragraph goes");
+        assert_eq!(ids.path(cell_paragraph), None);
+        assert_eq!(ids.path(minted), Some(&[0, 0, 0, 0][..]), "the second paragraph moved up");
+        apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse puts the first paragraph back at the top of the cell");
+        assert_eq!(ids.path(cell_paragraph), Some(&[0, 0, 0, 0][..]));
+        assert_eq!(cell_text_one(&doc, 0), "A\nsecond", "the restored paragraph is the first in the cell and the other keeps its order");
+        assert_eq!(ids.id_for(&[0, 0, 0, 1]), Some(minted), "the second paragraph kept its id");
+    }
+
+    fn cell_text_one(doc: &Document, row: usize) -> String {
+        doc.table(StoryRef::Body, &Path::top(0))
+            .and_then(|table| table.rows.get(row))
+            .and_then(|row| row.cells.first())
+            .map(|cell| cell.blocks.iter().filter_map(|block| block.as_para()).map(Paragraph::plain_text).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_content_carrying_column_removal_restores_the_cells_it_dropped() {
+        let mut doc = table_with_text(2, 2, &["A", "B", "C", "D"]);
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        let a = ids.id_for(&[0, 0, 0, 0]).expect("cell A's paragraph");
+        let c = ids.id_for(&[0, 1, 0, 0]).expect("cell C's paragraph");
+        let effect = apply(&mut doc, &mut ids, &Edit::RemoveColumn { table, index: 0 }).expect("the column goes with its text");
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid.len(), 1);
+        assert_eq!(ids.path(a), None, "the removed cell's paragraph is gone");
+        assert_eq!(ids.path(c), None);
+        assert_eq!(cell_text_one(&doc, 0), "B", "the right column moved left");
+        assert!(matches!(effect.inverse, Edit::ReplaceTable { .. }), "the inverse is the exact previous table");
+        apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid.len(), 2);
+        assert_eq!(cell_text_one(&doc, 0), "A");
+        assert_eq!(ids.path(a), Some(&[0, 0, 0, 0][..]), "the old id is back on its node");
+        assert_eq!(ids.path(c), Some(&[0, 1, 0, 0][..]));
+    }
+
+    #[test]
+    fn removing_a_column_of_merged_cells_restores_the_merge_exactly() {
+        let mut doc = table_with_text(2, 2, &["A", "B", "C", "D"]);
+        {
+            let table = doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
+            table.merge(0, 0, 0, 1);
+        }
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        let merged = ids.id_for(&[0, 0, 0]).expect("the merged cell");
+        let effect = apply(&mut doc, &mut ids, &Edit::RemoveColumn { table, index: 1 }).expect("the spanning cell shrinks");
+        let after = doc.table(StoryRef::Body, &Path::top(0)).expect("the table");
+        assert_eq!(after.rows[0].cells[0].span(), 1, "the merged cell became one grid column");
+        assert_eq!(ids.path(merged), Some(&[0, 0, 0][..]), "the spanning cell kept its id");
+        apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
+        let restored = doc.table(StoryRef::Body, &Path::top(0)).expect("the table");
+        assert_eq!(restored.rows[0].cells[0].span(), 2, "the merge is back");
+        assert_eq!(restored.rows[1].cells[1].blocks[0].as_para().map(Paragraph::plain_text).as_deref(), Some("D"), "the dropped cell came back");
+    }
+
+    #[test]
+    fn a_table_replacement_keeps_the_table_id_and_restores_the_old_ids() {
+        let mut doc = table_with_text(1, 2, &["A", "B"]);
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        let old_b = ids.id_for(&[0, 0, 1, 0]).expect("cell B's paragraph");
+        let mut after = doc.table(StoryRef::Body, &Path::top(0)).expect("the table").clone();
+        after.rows[0].cells[1] = wordcraft_doc::Cell::with_text("replaced");
+        let mut minted = ids.allocate_many(block_node_paths(&Block::Table(after.clone())).len()).expect("room");
+        minted[0] = table;
+        let effect = apply(&mut doc, &mut ids, &Edit::ReplaceTable { table, content: Box::new(after), ids: minted }).expect("the replacement lands");
+        assert_eq!(ids.id_at(0), Some(table), "the table kept its id");
+        assert_eq!(ids.path(old_b), None, "the old cell content is not addressed any more");
+        apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
+        assert_eq!(ids.path(old_b), Some(&[0, 0, 1, 0][..]), "the inverse restores the old identity");
+        assert_eq!(cell_text_one(&doc, 0), "A", "and its content");
     }
 }

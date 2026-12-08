@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use wordcraft_collab_adapter::edit::{Edit, EditError, FormatPatch};
-use wordcraft_collab_adapter::ids::BlockId;
+use wordcraft_collab_adapter::ids::{BlockId, IdMap, block_node_paths};
 use wordcraft_collab_adapter::relay::MockRelay;
 use wordcraft_collab_adapter::seam::{RefusalCode, Role, Session};
 use wordcraft_collab_adapter::session::DocSession;
@@ -424,6 +424,96 @@ fn a_removed_row_returns_with_its_content_through_its_inverse() {
     assert_eq!(table_of(&alice.doc).rows.len(), 2);
     assert_eq!(cell_text(&alice.doc, 1, 0), "C");
     assert_eq!(cell_text(&alice.doc, 1, 1), "D");
+    assert_eq!(alice.text(), bob.text());
+    assert_eq!(body_text(&relay.document().expect("the relay document")), body_text(&alice.doc));
+}
+
+/// The ids the nodes of `table` (at `table_path`) already have, in document order.
+fn table_node_ids(ids: &IdMap, table_path: &[u32], table: &Table) -> Vec<BlockId> {
+    block_node_paths(&Block::Table(table.clone()))
+        .into_iter()
+        .map(|relative| {
+            let mut node = table_path.to_vec();
+            node.extend(relative);
+            ids.id_for(&node).expect("every node of a table has an id")
+        })
+        .collect()
+}
+
+#[test]
+fn a_merge_crosses_the_relay_and_its_inverse_restores_the_cells() {
+    let base = table_document();
+    let ids = IdMap::bind(&base, 0);
+    let table = ids.id_for(&[1]).expect("the table");
+    let before = table_of(&base).clone();
+    let before_ids = table_node_ids(&ids, &[1], &before);
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    alice.merge_cells(table, (0, 0), (0, 1)).expect("the merge lands");
+    bob.sync().expect("bob syncs");
+    assert_eq!(table_of(&bob.doc).rows[0].cells.len(), 1, "row 0 is one merged cell on bob");
+    assert_eq!(cell_text(&bob.doc, 0, 0), "A\nB", "the merge put the removed cell's paragraph beside the first");
+    assert_eq!(alice.text(), bob.text());
+
+    // The inverse the undo stack stores is the table exactly as it was, with the ids it had.
+    alice.submit(Edit::ReplaceTable { table, content: Box::new(before.clone()), ids: before_ids.clone() }).expect("the inverse lands");
+    bob.sync().expect("bob syncs the undo");
+    assert_eq!(table_of(&bob.doc).rows[0].cells.len(), 2, "the two cells came back");
+    assert_eq!((cell_text(&alice.doc, 0, 0), cell_text(&alice.doc, 0, 1)), ("A".to_owned(), "B".to_owned()));
+    assert_eq!(alice.text(), bob.text());
+    assert_eq!(before_ids.iter().filter(|id| alice.ids.path(**id).is_some()).count(), before_ids.len(), "the old ids are live again");
+    assert_eq!(body_text(&relay.document().expect("the relay document")), body_text(&alice.doc));
+}
+
+#[test]
+fn a_content_carrying_column_removal_crosses_the_relay_and_restores() {
+    let base = table_document();
+    let ids = IdMap::bind(&base, 0);
+    let table = ids.id_for(&[1]).expect("the table");
+    let before = table_of(&base).clone();
+    let before_ids = table_node_ids(&ids, &[1], &before);
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    alice.remove_column(table, 0).expect("the column goes with its text");
+    bob.sync().expect("bob syncs");
+    assert_eq!(table_of(&bob.doc).grid.len(), 1);
+    assert_eq!(cell_text(&bob.doc, 0, 0), "B", "the surviving column moved left with its text");
+    assert_eq!(cell_text(&bob.doc, 1, 0), "D");
+    assert_eq!(alice.text(), bob.text());
+
+    alice.submit(Edit::ReplaceTable { table, content: Box::new(before.clone()), ids: before_ids.clone() }).expect("the inverse lands");
+    bob.sync().expect("bob syncs the undo");
+    assert_eq!(table_of(&bob.doc).grid.len(), 2);
+    assert_eq!(cell_text(&alice.doc, 0, 0), "A", "the dropped cells came back with their text");
+    assert_eq!(cell_text(&alice.doc, 1, 0), "C");
+    assert_eq!(alice.text(), bob.text());
+    assert_eq!(body_text(&relay.document().expect("the relay document")), body_text(&alice.doc));
+}
+
+#[test]
+fn a_paragraph_inside_a_cell_crosses_the_relay_and_keeps_its_id() {
+    let base = table_document();
+    let ids = IdMap::bind(&base, 0);
+    let cell_a = ids.id_for(&[1, 0, 0, 0]).expect("cell A's paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    let minted = alice.next_block_id().expect("room for the paragraph");
+    alice.submit(Edit::InsertParagraph { after: Some(cell_a), id: minted, text: "second".into() }).expect("the paragraph lands in the cell");
+    bob.sync().expect("bob syncs");
+    assert_eq!(cell_text(&bob.doc, 0, 0), "A\nsecond", "the cell holds both paragraphs on bob");
+    assert_eq!(bob.ids.path(minted), Some(&[1, 0, 0, 1][..]), "bob addresses the new paragraph by the id alice minted");
+
+    // Bob types into the inserted paragraph by its id; the paragraph inside the cell is an
+    // ordinary text target.
+    bob.submit(Edit::InsertText { block: minted, at: 6, text: "!".into() }).expect("bob types in the cell paragraph");
+    alice.sync().expect("alice syncs");
+    assert_eq!(cell_text(&alice.doc, 0, 0), "A\nsecond!", "the text landed inside the cell");
     assert_eq!(alice.text(), bob.text());
     assert_eq!(body_text(&relay.document().expect("the relay document")), body_text(&alice.doc));
 }

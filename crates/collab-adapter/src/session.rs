@@ -20,10 +20,10 @@
 //! caller rebuilds the edit against the paragraph's text after syncing — resubmitting the same
 //! bytes can address characters somebody else inserted.
 
-use wordcraft_doc::{Document, ListKind, Path, StoryRef, free_id};
+use wordcraft_doc::{Block, Document, ListKind, Path, StoryRef, Table, free_id};
 
 use crate::edit::{Edit, apply, column_cells_created};
-use crate::ids::{BlockId, IdMap, row_paths};
+use crate::ids::{BlockId, IdMap, block_node_paths, row_paths};
 use crate::seam::{Delivery, Peer, Recovered, Refusal, RefusalCode, Role, Session};
 
 /// A joined replica of the document.
@@ -140,6 +140,63 @@ impl DocSession {
         let ids = self.ids.allocate_many(column_cells_created(current, index).saturating_mul(2))?;
         self.submit(Edit::InsertColumn { table, index, ids })?;
         Ok(index)
+    }
+
+    /// Remove grid column `index` with the content of every cell it takes away. The inverse is the
+    /// exact previous table, so a merged cell or a full cell restores.
+    pub fn remove_column(&mut self, table: BlockId, index: usize) -> Result<u64, Refusal> {
+        self.submit(Edit::RemoveColumn { table, index })
+    }
+
+    /// Merge the rectangle rows `rows` × grid columns `cols` into one cell per row, the way the
+    /// document's own merge does (content is concatenated, a vertical merge is `Restart` and
+    /// `Continue`). The author computes the result and submits it as a whole-table replacement; a
+    /// replica applies the content and the ids the author minted for the nodes inside.
+    pub fn merge_cells(&mut self, table: BlockId, rows: (usize, usize), cols: (usize, usize)) -> Result<u64, Refusal> {
+        if rows.0 > rows.1 || cols.0 > cols.1 {
+            return Err(Refusal::new(RefusalCode::BadRequest, "a merge rectangle names a first row and column before its last"));
+        }
+        let before = self.table_copy(table)?;
+        if rows.1 >= before.rows.len() || cols.1 >= before.grid.len() {
+            return Err(Refusal::new(RefusalCode::BadRequest, "the merge rectangle is past the table"));
+        }
+        let mut after = before.clone();
+        after.merge(rows.0, rows.1, cols.0, cols.1);
+        if after == before {
+            return Err(Refusal::new(RefusalCode::Unsupported, "the rectangle is one cell already"));
+        }
+        self.replace_table(table, after)
+    }
+
+    /// Split cell `col` of row `row` into `cols` × `rows` cells, the way the document's own split
+    /// does (a grid finer inside the cell, the content in the first part). Refused when the split
+    /// cannot be made; nothing is submitted.
+    pub fn split_cell(&mut self, table: BlockId, row: usize, col: usize, cols: usize, rows: usize) -> Result<u64, Refusal> {
+        let before = self.table_copy(table)?;
+        let mut after = before.clone();
+        if !after.split_cell_grid(row, col, cols, rows) || after == before {
+            return Err(Refusal::new(RefusalCode::Unsupported, "the cell cannot be split that way"));
+        }
+        self.replace_table(table, after)
+    }
+
+    /// Submit a whole-table replacement, keeping the table's own id and minting an id for every
+    /// node inside it. The inverse every replica records is the exact previous table and its ids,
+    /// so an undo restores the cells, their text and their identities.
+    pub fn replace_table(&mut self, table: BlockId, content: Table) -> Result<u64, Refusal> {
+        let count = block_node_paths(&Block::Table(content.clone())).len();
+        let mut ids = self.ids.allocate_many(count)?;
+        // The table keeps the id the session already knows it by; the id allocated for it is not
+        // needed (the counter has moved past it, which is harmless).
+        if let Some(first) = ids.first_mut() {
+            *first = table;
+        }
+        self.submit(Edit::ReplaceTable { table, content: Box::new(content), ids })
+    }
+
+    fn table_copy(&self, table: BlockId) -> Result<Table, Refusal> {
+        let path = self.ids.path(table).ok_or_else(|| Refusal::new(RefusalCode::Gone, "the table is gone"))?;
+        self.doc.table(StoryRef::Body, &Path(path.to_vec())).cloned().ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the node is not a table"))
     }
 
     /// The list an application of `kind` should use: an existing list of that kind, or the ids of
