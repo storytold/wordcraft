@@ -4,9 +4,9 @@
 //! between the shared `craft-wordmodel` and WordCraft's application document model.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
 mod fit;
 mod model_bridge;
-mod project_data;
 
 pub use craft_docx::{
     DEFAULT_SPIN_COUNT, DocxError, EmbeddedFont, Flavor, MAX_PASSWORD_CHARS, MAX_SOURCES, MAX_XML_FILE, PASSWORD_REQUIRED, PasswordCheck,
@@ -166,3 +166,4 @@ pub struct Sources {
     pub sources: Vec<wordcraft_doc::Source>,
     pub style: Option<String>,
 }
+}} // wingman:host

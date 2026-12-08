@@ -59,7 +59,6 @@ impl Document {
     /// A blank document: one empty Normal paragraph, Letter, built-in styles.
     pub fn new() -> Self {
         Document {
-            extensions: BTreeMap::new(),
             body: vec![para_block(Paragraph::new())],
             last_section: SectionProps::default(),
             parts: BTreeMap::new(),
@@ -139,7 +138,6 @@ impl Document {
     /// change to it counts (the same rule the session's edit snapshot follows).
     pub fn same_content(&self, other: &Document) -> bool {
         let Document {
-            extensions,
             body,
             last_section,
             parts,
@@ -162,7 +160,6 @@ impl Document {
             fit_state: _,
         } = self;
         let Document {
-            extensions: other_extensions,
             body: other_body,
             last_section: other_section,
             parts: other_parts,
@@ -184,8 +181,7 @@ impl Document {
             missing_pictures: _,
             fit_state: _,
         } = other;
-        extensions == other_extensions
-            && same_blocks(body, other_body)
+        same_blocks(body, other_body)
             && same_parts(parts, other_parts)
             && last_section == other_section
             && styles == other_styles

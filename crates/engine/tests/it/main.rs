@@ -1,3 +1,4 @@
+::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
 mod comment_ids;
 mod content_controls;
 mod date_fields;
@@ -18,3 +19,4 @@ mod safe_save;
 mod three_column_headers;
 
 mod ref_paragraph_numbers;
+}} // wingman:host

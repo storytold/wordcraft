@@ -10,6 +10,7 @@
 //! compare in document order.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
 pub mod bidi;
 mod byte_store;
 pub mod cfb_guard;
@@ -101,8 +102,6 @@ pub use text_walk::{PARA_WALK_DEPTH, count_chars, count_chars_no_spaces, count_w
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Document {
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub extensions: BTreeMap<String, Arc<serde_json::Value>>,
     pub body: Blocks,
     /// Properties of the last section (OOXML's body-level `w:sectPr`).
     pub last_section: SectionProps,
@@ -157,3 +156,4 @@ pub struct Document {
 mod test_log;
 #[cfg(test)]
 mod tests;
+}} // wingman:host

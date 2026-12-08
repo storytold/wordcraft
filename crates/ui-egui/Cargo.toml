@@ -86,3 +86,7 @@ toml = "1"
 [[example]]
 name = "ui_shot"
 harness = false
+
+[features]
+default = ["wingman"]
+wingman = []

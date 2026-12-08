@@ -1,7 +1,6 @@
 //! File format dispatch by extension. Format crates plug in here.
 
 use wordcraft_doc::Document;
-mod json_guard;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod safe_save;
@@ -462,11 +461,7 @@ pub fn save_bytes_opts(name: &str, doc: &Document, opts: &ExportOptions) -> Resu
             let bytes = wordcraft_formats::txt::export(doc);
             Ok(if opts.markup && opts.comments { wordcraft_formats::comments::append("txt", doc, bytes) } else { bytes })
         }
-        "json" => {
-            let bytes = serde_json::to_vec_pretty(doc).map_err(|e| e.to_string())?;
-            json_guard::validate(&bytes)?;
-            Ok(bytes)
-        }
+        "json" => serde_json::to_vec_pretty(doc).map_err(|e| e.to_string()),
         other => match crate::io_ext::save(other, doc, opts) {
             Some(r) => r,
             None => Err(format!("{name}: can't save as `.{other}`")),

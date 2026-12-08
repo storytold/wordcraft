@@ -8637,6 +8637,7 @@ name = "wordcraft"
 version = "0.20.2"
 dependencies = [
  "craft",
+ "craft-ai-agents",
  "craft-nightly",
  "craft-proof",
  "eframe",
@@ -8686,6 +8687,7 @@ name = "wordcraft-doc"
 version = "0.20.2"
 dependencies = [
  "base64 0.23.1",
+ "craft-ai-agents",
  "craft-codepage",
  "craft-zip",
  "log",
@@ -8715,6 +8717,7 @@ version = "0.20.2"
 dependencies = [
  "base64 0.23.1",
  "cfb",
+ "craft-ai-agents",
  "craft-docx",
  "craft-wordmodel",
  "craft-xml",
@@ -8734,6 +8737,7 @@ version = "0.20.2"
 dependencies = [
  "cfb",
  "chrono",
+ "craft-ai-agents",
  "craft-codepage",
  "craft-font-catalog",
  "craft-font-store",
@@ -8898,6 +8902,7 @@ dependencies = [
  "cfb",
  "chrono",
  "craft",
+ "craft-ai-agents",
  "craft-fonts-build",
  "craft-html",
  "craft-ui-test-kit",
