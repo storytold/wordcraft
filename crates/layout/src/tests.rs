@@ -7740,6 +7740,21 @@ fn a_tight_outline_is_worked_out_at_the_size_the_object_is_drawn() {
     assert_eq!(drawn, outline(&shape(300.0, 100.0), (300.0, 100.0)), "the outline of the shape at the size it is drawn");
     assert_ne!(drawn, outline(&shape(50.0, 100.0), (50.0, 100.0)), "not at its own size");
 }
+
+/// #6770 review: a group's members fill it however far its share of the page sizes it, past the
+/// 4000 pt an object's own size stops at.
+#[test]
+fn a_groups_members_fill_it_past_4000_pt() {
+    use wordcraft_doc::para::{GroupChild, RelSize, SizeFrom};
+    let mut d = Document::from_text("One");
+    let float = wordcraft_doc::para::Float { rel_h: Some(RelSize { from: SizeFrom::Page, pct: 600_000 }), ..page_float(0.0, 0.0) };
+    let member = GroupChild { x: 0.0, y: 0.0, obj: rect_shape(100.0, 100.0, Default::default()) };
+    let g = InlineObject::Group { w: 100.0, h: 100.0, float, ch_w: 100.0, ch_h: 100.0, children: vec![member], canvas: None };
+    d.insert_object(&Pos::body(0, 3), g, &Default::default()).unwrap();
+    let want = d.last_section.page_h * 6.0;
+    let r = shapes(&lay(&d).pages[0].items)[0];
+    assert!((r.h - want).abs() < 0.5, "{r:?}, not {want} high");
+}
 #[test]
 fn text_boxes_show_in_headers_footers_cells_and_notes() {
     crate::test_fonts();
@@ -11224,6 +11239,66 @@ fn chart_text_the_font_lacks_is_drawn_in_a_fallback_face() {
     assert!(runs.iter().any(|(_, t, _)| t.contains("销售额")), "{:?}", runs.iter().map(|r| r.1).collect::<Vec<_>>());
     let xs: Vec<f32> = runs.iter().flat_map(|(_, _, g)| g.iter().map(|g| g.1)).collect();
     assert!(xs.windows(2).all(|w| w[0] <= w[1]), "{xs:?}");
+}
+
+/// Chart titles and SmartArt labels use the same graphic text path, but both are laid out here.
+#[test]
+fn graphic_labels_use_one_covering_face_for_a_base_and_its_marks() {
+    use wordcraft_doc::graphic::{Graphic, GraphicItem, GraphicKind, TextAlign};
+    use wordcraft_doc::props::Rgb;
+    crate::test_fonts();
+    let (base, mark) = ('\u{221e}', '\u{338}');
+
+    let draw = |kind, label: &str, family: &str| {
+        let items = vec![GraphicItem::Text {
+            rect: [0.0, 20.0, 216.0, 20.0],
+            text: label.into(),
+            size: 12.0,
+            color: Rgb::BLACK,
+            bold: kind == GraphicKind::Chart,
+            align: TextAlign::Center,
+            font: Some(family.into()),
+            angle: 0.0,
+        }];
+        let graphic = Graphic { kind, items, ..Default::default() };
+        let object = InlineObject::Graphic { w: 216.0, h: 72.0, alt: String::new(), float: Default::default(), graphic: Arc::new(graphic) };
+        let mut doc = Document::new();
+        doc.insert_object(&Pos::body(0, 0), object, &Default::default()).unwrap();
+        let layout = lay(&doc);
+        assert!(layout.missing_glyphs(&doc, &Default::default(), None).chars.is_empty(), "{label:?} with {family}");
+        flat(display::page_display(&doc, &layout.pages[0], &Default::default()))
+            .into_iter()
+            .filter_map(|item| match item {
+                display::Draw::Glyphs { face, text, glyphs, .. } if !text.is_empty() => Some((face, text, glyphs)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let cluster = "\u{221e}\u{338}";
+    let label = "x \u{221e}\u{338} y";
+    for kind in [GraphicKind::Chart, GraphicKind::Diagram] {
+        let bold = kind == GraphicKind::Chart;
+        let serif = wordcraft_fonts::word::resolve("Source Serif 4", bold, false).face;
+        let sans = wordcraft_fonts::word::resolve("Source Sans 3", bold, false).face;
+        assert!(serif.covers(base) && !serif.covers(mark));
+        assert!(sans.covers(base) && sans.covers(mark));
+        let runs = draw(kind, label, "Source Serif 4");
+        let [(before, prefix, left), (fallback, marked, middle), (after, suffix, right)] = runs.as_slice() else { panic!("{kind:?}: {runs:?}") };
+        assert_eq!((prefix.as_str(), marked.as_str(), suffix.as_str()), ("x ", cluster, " y"));
+        assert_eq!((before.id(), after.id()), (serif.id(), serif.id()));
+        assert!(fallback.covers(base) && fallback.covers(mark));
+        assert!(middle.iter().all(|g| g.0 != 0));
+        assert!(left[0].1 < middle[0].1 && middle[0].1 < right[right.len() - 1].1);
+
+        // A covering face stays, as does a face that composes the pair into a glyph it has.
+        for (text, family, face) in [(label, "Source Sans 3", sans), ("x =\u{338} y", "Source Serif 4", serif)] {
+            let runs = draw(kind, text, family);
+            let [(actual, drawn, glyphs)] = runs.as_slice() else { panic!("{kind:?}: {runs:?}") };
+            assert_eq!(drawn, text);
+            assert_eq!(actual.id(), face.id());
+            assert!(glyphs.iter().all(|g| g.0 != 0));
+        }
+    }
 }
 
 /// A bundled Source Sans 3 font patched so its last cmap group (U+1F916) maps `first..=last`,
@@ -21675,4 +21750,249 @@ fn top_and_bottom_float_in_cell_keeps_cache_hits_on_shift() {
     let y_after = after.caret(&cell_pos(4)).unwrap().top;
     assert!(y_after > y_before + 10.0, "cell paragraphs below shifted down ({y_before} -> {y_after})");
     assert_eq!(c.misses, misses + 1, "only the edited cell paragraph should miss the cache");
+}
+
+/// #9830 review: a share in a header or footer is of the page as headers and footers are laid out
+/// on it, upright, even on a page whose body text runs down; the body's is of the page on its side.
+#[test]
+fn a_header_share_is_of_the_upright_page_in_a_turned_section() {
+    let mut d = Document::from_text("Body");
+    d.last_section.text_direction = wordcraft_doc::props::TextDirection::Down;
+    let (w, h) = (d.last_section.page_w, d.last_section.page_h);
+    let l = lay(&d);
+    let opts = LayoutOptions::default();
+    let base = |si| crate::share_base_on(&d, &l.pages[0], si, &opts, wordcraft_doc::para::SizeFrom::Page, true);
+    assert_eq!(base(None), w, "a header's share across is of the page's width");
+    assert_eq!(base(Some(0)), h, "the body's, laid out on the page on its side, is of its height");
+}
+
+/// #8530: a body paragraph framed against the page draws its pictures and shapes at the frame, in
+/// line with its text and floating (a letterhead's logo in a frame, say). They were left out.
+#[test]
+fn a_page_anchored_frame_draws_its_objects() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Logo \nBody");
+    let frame = TextFrame {
+        x: 300.0,
+        y: 100.0,
+        w: Some(200.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    d.insert_object(&Pos::body(0, 5), rect_shape(40.0, 20.0, Default::default()), &Default::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), rect_shape(30.0, 30.0, page_float(400.0, 500.0)), &Default::default()).unwrap();
+    let l = lay(&d);
+    // The floating one is drawn where it says; the one in line is drawn with its line.
+    let s = shapes(&l.pages[0].items);
+    assert!(s.iter().any(|r| (r.x - 400.0).abs() < 0.5 && (r.y - 500.0).abs() < 0.5), "floating, where it says: {s:?}");
+    // Both can be clicked and selected there: the one in line in the frame.
+    let objects: Vec<Rect> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Object { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(objects.len(), 2, "{objects:?}");
+    assert!(
+        objects.iter().any(|r| (r.w - 40.0).abs() < 0.5 && r.x >= 300.0 && r.x < 500.0 && r.y >= 99.0 && r.y < 140.0),
+        "in line, in the frame: {objects:?}"
+    );
+}
+
+/// #9835 review: the body text after a page-anchored framed paragraph wraps around the paragraph's
+/// floating objects as their wrapping says, as it did when the paragraph flowed.
+#[test]
+fn body_text_wraps_around_a_page_anchored_frames_floats() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Logo\nBody text that runs along the top of the page beside the logo.");
+    let frame = TextFrame {
+        x: 400.0,
+        y: 20.0,
+        w: Some(100.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, ..page_float(72.0, 72.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(150.0, 100.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let body = l.caret(&Pos::body(1, 0)).unwrap();
+    assert!(body.x >= 222.0, "the body text starts right of the logo: {body:?}");
+}
+
+/// #9835 review: a page-anchored framed paragraph's own text goes around its floating objects as
+/// their wrapping says, as the flow's does.
+#[test]
+fn a_page_anchored_frames_text_wraps_around_its_floats() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Framed text that runs over a few lines of the frame beside its picture.\nBody");
+    let frame = TextFrame {
+        x: 300.0,
+        y: 20.0,
+        w: Some(200.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, ..page_float(300.0, 20.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(80.0, 60.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let first = l.caret(&Pos::body(0, 1)).unwrap();
+    assert!(first.x >= 380.0, "the frame's first line starts right of its picture: {first:?}");
+}
+
+/// #9835 review: a page-anchored framed paragraph's object in front of the text is raised over
+/// the text laid out after it, as the flow's floating objects are.
+#[test]
+fn a_page_anchored_frames_front_object_is_drawn_over_later_text() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Logo\nBody text under the logo.");
+    let frame =
+        TextFrame { x: 300.0, y: 20.0, w: Some(100.0), h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    d.insert_object(&Pos::body(0, 0), rect_shape(150.0, 100.0, page_float(72.0, 72.0)), &Default::default()).unwrap();
+    let l = lay(&d);
+    let items = &l.pages[0].items;
+    let shape = items.iter().position(|it| matches!(it, Placed::Shape { .. })).unwrap();
+    let body = items.iter().position(|it| matches!(it, Placed::Lines { path, .. } if *path == Path::top(1))).unwrap();
+    assert!(shape > body, "the shape ({shape}) comes after the body text ({body})");
+}
+
+/// #9791: removing a section break from an empty shaded paragraph must invalidate its cached
+/// layout and bump its revision so its shading is drawn on the next pass.
+#[test]
+fn removing_section_break_invalidates_cached_empty_para_layout() {
+    crate::test_fonts();
+    let mut d = Document::new();
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.shading = Some(wordcraft_doc::props::Rgb(220, 230, 240));
+    p.section = Some(Box::default());
+    let rev_before = p.rev;
+
+    let mut c = LayoutCache::new();
+    let before = layout(&d, &mut c, &LayoutOptions::default());
+    let fill_count = |l: &DocLayout| l.pages[0].items.iter().filter(|it| matches!(it, Placed::Fill { .. })).count();
+    assert_eq!(fill_count(&before), 0, "empty section-ending paragraph hides its shading");
+    let misses = c.misses;
+
+    assert!(d.remove_section_break(0));
+    assert_ne!(d.para(StoryRef::Body, &Path::top(0)).unwrap().rev, rev_before, "remove_section_break bumps rev");
+    let after = layout(&d, &mut c, &LayoutOptions::default());
+    assert!(c.misses > misses, "removing the section break must miss the layout cache");
+    assert_eq!(fill_count(&after), 1, "shading appears once the section break is removed");
+}
+
+/// #9835 review: a framed paragraph's float that covers the rest of the page is an obstruction at
+/// the page's top as the frame is: the body text it pushes down goes on to the next page.
+#[test]
+fn a_frames_float_covering_the_page_moves_the_body_text_on() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Logo\nBody");
+    let frame =
+        TextFrame { x: 300.0, y: 20.0, w: Some(100.0), h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::TopAndBottom, ..page_float(72.0, 72.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(200.0, 720.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let body = l.caret(&Pos::body(1, 0)).unwrap();
+    assert_eq!(body.page, 1, "the body text below the float's foot is on the next page: {body:?}");
+}
+
+/// #9835 review: a float wrapped top and bottom over a frame's first line moves the frame's text
+/// below it, as in the flow: the text is not drawn back at the frame's top, over the float.
+#[test]
+fn a_frames_top_and_bottom_float_moves_its_text_down() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Framed text.\nBody");
+    let frame = TextFrame {
+        x: 300.0,
+        y: 100.0,
+        w: Some(200.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::TopAndBottom, ..page_float(300.0, 100.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(200.0, 40.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let first = l.caret(&Pos::body(0, 1)).unwrap();
+    assert!(first.top >= 140.0 - 0.5, "the frame's text starts below its float: {first:?}");
+}
+
+/// #9835 review: a frame aligned to the page's bottom moves up when its own float pushes its text
+/// down; its text is laid out again around the float where the frame ends up, not where it was.
+#[test]
+fn a_bottom_aligned_frames_text_keeps_clear_of_its_float() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Framed text that runs over a few lines at the foot of the page here.\nBody");
+    let frame = TextFrame {
+        w: Some(150.0),
+        y_align: Some("bottom".into()),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        x: 300.0,
+        ..Default::default()
+    };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.frame = Some(frame);
+    let page_h = d.last_section.page_h;
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::TopAndBottom, ..page_float(300.0, page_h - 30.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(150.0, 20.0, float), &Default::default()).unwrap();
+    let l = lay(&d);
+    let (top, bottom) = (page_h - 30.0, page_h - 10.0);
+    let len = d.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    for off in 1..len {
+        let c = l.caret(&Pos::body(0, off)).unwrap();
+        assert!(c.top + c.height <= top + 0.5 || c.top >= bottom - 0.5, "a line at {off} overlaps the float ({top}..{bottom}): {c:?}");
+    }
+}
+
+/// #9835 review: laying a framed paragraph out again for its floats doesn't count its automatic
+/// equation number again: it and the next paragraph's read (1) and (2).
+#[test]
+fn a_frame_laid_out_again_keeps_its_equation_number() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let eq = |s: &str| InlineObject::Equation {
+        linear: s.into(),
+        display: true,
+        math: wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear(s), ..Default::default() },
+    };
+    let mut d = Document::from_text("\nAfter");
+    let frame = TextFrame {
+        x: 300.0,
+        y: 100.0,
+        w: Some(200.0),
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "around".into(),
+        ..Default::default()
+    };
+    let p0 = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props.frame = Some(frame);
+    p0.insert_object(0, eq("a=b#"), &Default::default()).unwrap();
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, ..page_float(300.0, 100.0) };
+    d.insert_object(&Pos::body(0, 0), rect_shape(40.0, 40.0, float), &Default::default()).unwrap();
+    let p1 = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let n = p1.len();
+    p1.insert_object(n, eq("c=d#"), &Default::default()).unwrap();
+    assert_eq!(equation_numbers(&lay(&d)), ["(1)", "(2)"]);
 }

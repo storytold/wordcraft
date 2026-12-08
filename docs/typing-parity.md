@@ -246,7 +246,7 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   (`backspacing_an_automatic_i_keeps_the_retyped_word_lowercase`,
   `automatic_i_keeps_pending_first_letter_exception_from_earlier_sentence_capital`,
   `restoring_a_lowercase_i_preserves_the_deleted_separators_formatting_for_typing`,
-  `restoring_a_lowercase_i_keeps_its_hyperlink`, #7662).
+  `restoring_a_lowercase_i_keeps_its_hyperlink`, #7662; not yet checked in Word).
 - Correct accidental usage of cAPS LOCK: `wORD`→`Word` (three or more letters; not `iOS`,
   `mRNA`, …). Word also switches Caps Lock off; we only correct the word
   (`accidental_caps_lock_is_corrected`).

@@ -184,11 +184,45 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
 }
 
 /// Whether `family` names a monospace/coding font by whole word (including CamelCase boundaries
-/// such as `DejaVuSansMono`, `SourceCodePro`, and `SFMono-Regular`), so `Unicode`, `Monotype`,
-/// and `Barcode` do not match `code` or `mono` (#9542, #9694).
+/// such as `DejaVuSansMono`, `SourceCodePro`, and `SFMono-Regular`) or case-insensitive run suffix
+/// (`dejavusansmono`, `DEJAVUSANSMONO`, `sourcecodepro`), so `Unicode`, `Monotype`, and `Barcode`
+/// do not match `code` or `mono` (#9542, #9694, #9740).
 fn is_mono_name(family: &str) -> bool {
+    const STYLE_SUFFIXES: [&str; 15] = [
+        "pro",
+        "regular",
+        "bold",
+        "italic",
+        "oblique",
+        "light",
+        "extralight",
+        "ultralight",
+        "semilight",
+        "medium",
+        "semibold",
+        "demibold",
+        "extrabold",
+        "black",
+        "thin",
+    ];
+    const CODE_PREFIXES: [&str; 7] = ["fira", "source", "cascadia", "jetbrains", "maple", "lilex", "intelone"];
+
     let bytes = family.as_bytes();
     let is_token = |s: &[u8]| [b"mono".as_slice(), b"monospace", b"monospaced", b"code"].iter().any(|w| s.eq_ignore_ascii_case(w));
+    let is_joined_mono = |run: &[u8]| {
+        let lower = run.to_ascii_lowercase();
+        let mut stem = std::str::from_utf8(&lower).unwrap_or("");
+        // Shortest remaining stem = longest suffix, so `semibold` is stripped whole, not as `bold` (#9838).
+        while let Some(prefix) = STYLE_SUFFIXES.iter().filter_map(|sfx| stem.strip_suffix(sfx)).min_by_key(|p| p.len()).filter(|p| !p.is_empty()) {
+            stem = prefix;
+        }
+        if (stem.ends_with("mono") && !stem.ends_with("kimono")) || stem.ends_with("monospace") || stem.ends_with("monospaced") {
+            return true;
+        }
+        stem.strip_suffix("code").is_some_and(|prefix| CODE_PREFIXES.contains(&prefix))
+    };
+
+    let mut run_start = None;
     let mut start = None;
     for (i, &b) in bytes.iter().enumerate() {
         if !b.is_ascii_alphanumeric() {
@@ -197,7 +231,15 @@ fn is_mono_name(family: &str) -> bool {
             {
                 return true;
             }
+            if let Some(rs) = run_start.take()
+                && is_joined_mono(&bytes[rs..i])
+            {
+                return true;
+            }
             continue;
+        }
+        if run_start.is_none() {
+            run_start = Some(i);
         }
         if let Some(s) = start {
             let prev = bytes[i - 1];
@@ -212,7 +254,7 @@ fn is_mono_name(family: &str) -> bool {
             start = Some(i);
         }
     }
-    start.is_some_and(|s| is_token(&bytes[s..]))
+    start.is_some_and(|s| is_token(&bytes[s..])) || run_start.is_some_and(|rs| is_joined_mono(&bytes[rs..]))
 }
 
 /// Ascent and descent (em) of Word's symbol fonts, which aren't open fonts. Their characters are
@@ -1322,8 +1364,9 @@ mod tests {
         assert!(cached >= 2, "{cached} lists classified");
     }
 
-    /// #9542: whole-word `mono`/`code` names take the monospace fallback, while sans and script
-    /// fonts containing `unicode`, `monotype`, or `barcode` keep the generic sans fallback.
+    /// #9542, #9694, #9740: whole-word `mono`/`code` names take the monospace fallback regardless of
+    /// letter case, while sans and script fonts containing `unicode`, `monotype`, or `barcode` keep
+    /// the generic sans fallback.
     #[test]
     fn mono_and_code_fallback_matches_whole_words_not_unicode_monotype_or_barcode() {
         for mono in [
@@ -1333,14 +1376,56 @@ mod tests {
             "Noto Sans Mono",
             "Monospace",
             "DejaVuSansMono",
+            "dejavusansmono",
+            "DEJAVUSANSMONO",
             "SourceCodePro",
+            "sourcecodepro",
+            "SOURCECODEPRO",
             "SFMono-Regular",
+            "sfmono-regular",
+            "SFMONO-REGULAR",
             "UbuntuMono",
+            "ubuntumono",
+            "UBUNTUMONO",
+            "firacode",
+            "FIRACODE",
         ] {
             assert!(uses_generic_serif_or_monospace_fallback(mono), "{mono} should use MONO");
         }
-        for sans in ["Lucida Sans Unicode", "Monotype Corsiva", "Free 3 of 9 Barcode"] {
+        for sans in [
+            "Lucida Sans Unicode",
+            "lucida sans unicode",
+            "LUCIDA SANS UNICODE",
+            "Monotype Corsiva",
+            "monotype corsiva",
+            "MONOTYPE CORSIVA",
+            "Free 3 of 9 Barcode",
+            "free 3 of 9 barcode",
+            "FREE 3 OF 9 BARCODE",
+        ] {
             assert!(!uses_generic_serif_or_monospace_fallback(sans), "{sans} should not use MONO");
+        }
+    }
+
+    /// #9838: a joined name ending in `semibold`, `demibold` or `extrabold` loses the whole weight,
+    /// not just its trailing `bold`, so the stem still ends in `mono` or `code`.
+    #[test]
+    fn joined_mono_names_with_compound_bold_weights_use_mono() {
+        for mono in ["jetbrainsmonosemibold", "ubuntumonodemibold", "JETBRAINSMONOEXTRABOLD", "sourcecodeprosemibold"] {
+            assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
+        }
+    }
+
+    /// #9843: joined compound-light styles leave the same monospace stem as plain light.
+    #[test]
+    fn joined_mono_names_with_compound_light_weights_use_mono() {
+        for mono in ["jetbrainsmonoextralight", "robotomonoultralight", "UBUNTUMONOSEMILIGHT", "sourcecodeproextralightitalic"] {
+            assert_eq!(substitutes(charset_base_family(mono)), MONO, "{mono} should use MONO");
+        }
+        for sans in
+            ["lucidasansunicodeextralight", "monotypecorsivaultralight", "free3of9barcodesemilight", "kimonosemilight", "paperclipcodeultralight"]
+        {
+            assert_eq!(substitutes(charset_base_family(sans)), SANS, "{sans} should keep SANS");
         }
     }
 }

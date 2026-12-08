@@ -3530,6 +3530,60 @@ fn imposed_links_and_outlines_target_physical_sheets() {
 }
 
 #[test]
+fn pdf_inline_picture_links_use_the_drawn_rectangles() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+
+    let mut doc = Document::new();
+    let media = doc.add_media(png(), "png");
+    let wrapped = "https://example.com/wrapped-picture";
+    let drawing = "https://example.com/drawing-picture";
+    let text = "https://example.com/text-control";
+    let picture = |link: Option<&str>, (w, h)| {
+        let mut p = Paragraph::new();
+        let img = InlineObject::Image {
+            media: media.clone(),
+            w,
+            h,
+            alt: "Test picture".into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        p.insert_object(0, img, &CharProps { link: link.map(str::to_owned), ..Default::default() }).unwrap();
+        para_block(p)
+    };
+    doc.body = vec![
+        picture(Some(wrapped), (90., 45.)),
+        picture(Some(drawing), (120., 60.)),
+        para_block(Paragraph::with_text("Ordinary text link", CharProps { link: Some(text.into()), ..Default::default() })),
+        picture(None, (48., 24.)),
+        picture(Some("file:///unlinked-test.png"), (20., 10.)),
+    ];
+    let bytes = export(&doc, &PdfOptions::default()).unwrap();
+    let drawn = pdf_drawn_images(&bytes);
+    assert_eq!(drawn.len(), 4);
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").unwrap();
+    let links: Vec<_> = annotations
+        .iter::<Dict>()
+        .map(|annot| {
+            let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+            let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
+            (String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3]))
+        })
+        .collect();
+    assert_eq!(links.iter().map(|(target, _)| target.as_str()).collect::<Vec<_>>(), [wrapped, drawing, text]);
+    assert!(same_box(links[0].1, drawn[0].2), "{:?} {:?}", links[0], drawn[0]);
+    assert!(same_box(links[1].1, drawn[1].2), "{:?} {:?}", links[1], drawn[1]);
+
+    let without_links = export(&doc, &PdfOptions { links: false, ..Default::default() }).unwrap();
+    assert_eq!(pdf_drawn_images(&without_links), drawn);
+    let no_links = hayro_syntax::Pdf::new(without_links).unwrap();
+    assert!(no_links.pages()[0].raw().get::<Array>(b"Annots").is_none_or(|a| a.iter::<Dict>().next().is_none()));
+}
+
+#[test]
 fn only_safe_link_targets_become_annotations() {
     use hayro_syntax::object::{Array, Dict, String as PdfString};
 
