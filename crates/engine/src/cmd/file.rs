@@ -70,6 +70,8 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
             {
                 crate::io::rename_file(path, &destination).map_err(CmdError::Failed)?;
             }
+            // Renamed, the file is the same one, with the same size and modified time: the stamp
+            // taken when it was read or saved still says whether another program changed it.
             s.path = Some(destination);
             s.relayout();
         }
@@ -94,13 +96,13 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("file.save", "Save", "File", save)
             .key("Mod+S / Shift+F12 / Alt+Shift+F2")
-            .params(r#"{"path"?: string, "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport)}"#)
+            .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
             .pure(),
-        CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save)}"#).pure(),
+        CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save)}"#).pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
         // to undo; it marks the document as changed itself.
         CommandSpec::new("file.encrypt", "Encrypt with Password", "File › Info › Protect Document", encrypt)
-            .params(r#"{"password": string (Word packages and OpenDocument text files (.odt, .ott) are saved encrypted with it) | null or "" (saved unencrypted)}"#)
+            .params(r#"{"password": string (Word packages and OpenDocument text files (.odt, .ott) are saved encrypted with it; a save in another format is refused, a `copy` is not) | null or "" (saved unencrypted)}"#)
             .pure(),
         CommandSpec::new("file.exportPdf", "Export PDF", "File › Export", |s, v| {
             // No path (the command search, say): the app asks where to save, as File › Export
@@ -145,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             sel_result(s)
         })
         .key("Mod+W / Mod+F4")
-        .params(r#"{"force"?: bool (desktop app's control channel and MCP bridge only: without it a document with unsaved changes is an error and stays open; with it the changes are discarded. Headless sessions never ask; file.closeDocument closes a document there)}"#)
+        .params(r#"{"save"?: bool (desktop app's control channel and MCP bridge only: save the shown document, then close it; it does not apply to a background `doc`, which needs force or its own save first), "force"?: bool (desktop app's control channel and MCP bridge only: without save or force a document with unsaved changes is an error and stays open; with force the changes are discarded. Headless sessions never ask; file.closeDocument closes a document there)}"#)
         .pure(),
         CommandSpec::new("file.closeDocument", "Close Document", "Agents", close_document)
             .params(r#"{"id"?: n (an open document, see view.switchWindows; default the active one), "force"?: bool (discard unsaved changes; without it a document with unsaved changes is an error and stays open)} → {"closed": id, "active": id, "documents": [{"id", "title", "path", "dirty", "active"}]}; closing the last document leaves a new blank one"#)
@@ -256,6 +258,9 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         );
     }
     let password = p::str(v, "password");
+    // How the file looks before it is read (none for bytes passed in): one another program
+    // replaces while it is being read then no longer matches, and AutoSave leaves it (#7069).
+    let disk_stamp = if p::str(v, "data").is_none() { crate::io::file_stamp(std::path::Path::new(path)) } else { None };
     // An empty file opens as a new blank document that saves back to it (#1384).
     let (doc, encrypted) = read_document(s, path, v)?;
     match s.used_because() {
@@ -269,6 +274,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         super::view::restore_zoom(s, z);
     }
     s.path = Some(path.into());
+    s.disk_stamp = disk_stamp;
     // A Markdown file's own text, for the view to show and Save to write back as it is.
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
         s.md_file = markdown_file_text(path, v);
@@ -342,6 +348,8 @@ pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     let path = p::req_str(v, "path")?;
     let (mut doc, _) = read_document(s, path, v)?;
     doc.settings.attached_template = Some(path.to_string());
+    // A new document: not created when the template was. Saving stamps its creation date.
+    doc.core.created.clear();
     if p::bool(v, "replaceBlank") == Some(true) && s.used_because().is_none() {
         s.set_document(doc);
     } else {
@@ -393,6 +401,14 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
 /// Executes `file.save`: writes the document or text to disk, preserving exact file text for
 /// unedited Markdown files, and updating session path and dirty state.
 fn save(s: &mut Session, v: &Value) -> CmdResult {
+    // A copy (File › Export, #6131) is written and nothing else: the document keeps its own file,
+    // its unsaved changes and its save stamps, so the next Save still goes to the original.
+    // It never falls back to the document's own file or opens the Save As picker (whose answer is
+    // an ordinary save that adopts the file).
+    let as_copy = p::bool(v, "copy") == Some(true);
+    if as_copy && p::str(v, "path").is_none() {
+        return Err(CmdError::Params("`copy` needs a `path`: the copy has to go somewhere".into()));
+    }
     let path = match p::str(v, "path").map(std::path::PathBuf::from).or_else(|| s.path.clone()) {
         Some(p) => p,
         None => {
@@ -401,6 +417,27 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         }
     };
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
+    // AutoSave (`ifUnchanged`) never writes over the document's own file once another program has
+    // changed it since the document was read from it or last saved to it: that program's changes
+    // would be lost without a word (#7069). Checked again just before the new bytes replace the
+    // file (`unchanged`); first here, so a changed file costs no serializing. A save the user asks
+    // for writes as before.
+    let own_conditional = p::bool(v, "ifUnchanged") == Some(true) && s.path.as_deref() == Some(path.as_path());
+    let unchanged = if own_conditional { s.disk_stamp } else { None };
+    let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
+    // Without a record of how the file looked (it was missing a moment when it was read, say),
+    // nothing says another program left it alone: no conditional write over it.
+    if own_conditional && unchanged.is_none() {
+        return Err(CmdError::Failed(format!("{} could not be checked against the file as it was opened or saved here", name())));
+    }
+    if let Some(stamp) = unchanged
+        && crate::io::file_stamp(&path) != Some(stamp)
+    {
+        return Err(CmdError::Failed(format!("{} was changed or removed by another program after it was opened or saved here", name())));
+    }
+    if as_copy && v.get("password").is_some_and(|pw| !pw.is_null()) {
+        return Err(CmdError::Params("`password` changes the document's own saves, so it can't come with `copy` (use file.encrypt)".into()));
+    }
     if let Some(pw) = v.get("password").filter(|pw| !pw.is_null()) {
         let Some(pw) = pw.as_str().filter(|pw| !pw.is_empty()) else {
             return Err(CmdError::Params("`password` must be a non-empty string (file.encrypt removes a password)".into()));
@@ -413,6 +450,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         wordcraft_docx::check_password(pw).map_err(|e| CmdError::Params(e.to_string()))?;
         s.clear_recovery_before_password()?;
         s.password = Some(crate::io::Password::new(pw));
+    }
+    if !as_copy {
+        check_keeps_password(s, &name()).map_err(CmdError::Params)?;
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let mut opts = export_options(s, v);
@@ -439,15 +479,35 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // once it doesn't (an edit in the formatted view), the document is written out again.
     let exact = super::md_source::text_to_save(s, &path, opts.markup);
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
+    let doc = copy.as_ref().unwrap_or(&s.doc);
+    let mut metric_font_notices = None;
     let written = match &exact {
-        Some(text) => crate::io::save_text_path(&path, text),
-        None => crate::io::save_path_with(&path, copy.as_ref().unwrap_or(&s.doc), password, &opts),
+        Some(text) => crate::io::save_text_path_checked(&path, text, unchanged),
+        None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
+            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
+                metric_font_notices = Some(notices);
+                stamp
+            })
+        }
+        None => crate::io::save_path_checked(&path, doc, password, &opts, unchanged),
     };
-    if let Err(e) = written {
-        (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
-        return Err(CmdError::Failed(e));
-    }
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
+    if written.is_err() || as_copy {
+        (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
+    }
+    let stamp = written.map_err(CmdError::Failed)?;
+    let mut result = json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted});
+    if let Some(notices) = metric_font_notices {
+        result["metricFontNotices"] = json!(notices);
+    }
+    if as_copy {
+        // A copy over the document's own file is the file now: what AutoSave checks against.
+        if s.path.as_deref() == Some(path.as_path()) {
+            s.disk_stamp = Some(stamp);
+        }
+        result["copy"] = json!(true);
+        return Ok(result);
+    }
     // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
     // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
     // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
@@ -455,12 +515,15 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
     if own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str()) {
         s.path = Some(path.clone());
+        // The file this save wrote, not whatever is there by the time it is looked at again.
+        s.disk_stamp = Some(stamp);
         s.dirty = false;
         s.relayout();
         // What the file holds now.
         s.md_file = super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path)));
     }
-    Ok(json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted, "rewritten": rewritten}))
+    result["rewritten"] = json!(rewritten);
+    Ok(result)
 }
 
 /// Does `path` hold a Word 2003 XML Document already (so a plain save keeps that format)?
@@ -503,6 +566,18 @@ pub fn export_options(s: &Session, v: &Value) -> crate::io::ExportOptions {
 fn check_strict_output(strict: bool, path: &str) -> Result<(), CmdError> {
     if strict && !crate::strict::is_strict_output(path) {
         return Err(CmdError::Params("`strict` applies to a .pdf or .png output only".into()));
+    }
+    Ok(())
+}
+
+/// A save (not a copy) to the file `name` while the document has a password (#7593): only the
+/// formats [`crate::io::can_encrypt`] names keep it, so any other is refused, writing nothing, as a
+/// `password` given to that save is, instead of putting the document on disk in the clear.
+pub fn check_keeps_password(s: &Session, name: &str) -> Result<(), String> {
+    if s.password.is_some() && !crate::io::can_encrypt(name) {
+        return Err(format!(
+            "{name} can't keep the document's password: only Word documents (.docx, .docm, .dotx, .dotm) and OpenDocument text files (.odt, .ott) can be saved with one. Remove the password (Encrypt with Password) or export a copy"
+        ));
     }
     Ok(())
 }
@@ -729,6 +804,25 @@ fn field_json(instr: &str, result: &str) -> Value {
     json!({"code": instr.trim(), "result": result, "perPage": per_page})
 }
 
+/// Add the effective language over nonempty stored text ranges, including unformatted runs.
+fn inspect_languages(doc: &wordcraft_doc::Document, p: &wordcraft_doc::Paragraph, block: &mut Value) {
+    let mut ranges = p.run_ranges().filter(|(range, _)| !range.is_empty());
+    let languages: Vec<_> = ranges
+        .by_ref()
+        .take(50)
+        .filter_map(|(range, props)| {
+            let lang = doc.styles.resolve_char(p.props.style.as_deref(), props).lang?;
+            Some(json!({"start": range.start, "end": range.end, "lang": lang}))
+        })
+        .collect();
+    if !languages.is_empty() {
+        block["languageRuns"] = Value::Array(languages);
+    }
+    if ranges.next().is_some() {
+        block["languageRunsTruncated"] = json!(true);
+    }
+}
+
 /// Structure for agents: blocks with text and formatting summary, selection, stats.
 fn inspect(s: &mut Session, v: &Value) -> CmdResult {
     let with_text = p::bool(v, "text").unwrap_or(true);
@@ -762,6 +856,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
                 if p.section.is_some() {
                     o["sectionBreak"] = json!(true);
                 }
+                inspect_languages(&s.doc, p, &mut o);
                 blocks.push(o);
             }
             Block::Table(t) => {
@@ -806,6 +901,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         "sections": s.doc.sections().iter().map(|(end, sp)| json!({"endBlock": end, "props": sp})).collect::<Vec<_>>(),
         "comments": s.doc.comments.len(),
         "trackChanges": s.doc.settings.track_changes,
+        "defaultLanguage": super::doc_lang(&s.doc),
         "properties": s.doc.core,
         "canUndo": s.can_undo(),
         "canRedo": s.can_redo(),

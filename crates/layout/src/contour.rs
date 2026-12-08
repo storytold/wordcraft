@@ -135,10 +135,16 @@ impl Contour {
 
 /// The outline (unit coordinates across its frame, unrotated) that Tight and Through wrapping
 /// follow around `o`: its wrap polygon, a shape's geometry, or a picture's opaque pixels.
-/// `None`: its rectangle (or it isn't wrapped that way). `picture` works out a picture's
-/// outline from its media key and crop.
-pub fn wrap_outline(o: &InlineObject, picture: impl FnOnce(&str, [f32; 4]) -> Option<Arc<Vec<(f32, f32)>>>) -> Option<Arc<Vec<(f32, f32)>>> {
-    let (w, h, float) = o.frame()?;
+/// `None`: its rectangle (or it isn't wrapped that way). `size` is the frame it is drawn in (a
+/// share of the page or a margin sizes it, #6770), which a shape's geometry is worked out at, as
+/// it is drawn. `picture` works out a picture's outline from its media key and crop.
+pub fn wrap_outline(
+    o: &InlineObject,
+    size: (f32, f32),
+    picture: impl FnOnce(&str, [f32; 4]) -> Option<Arc<Vec<(f32, f32)>>>,
+) -> Option<Arc<Vec<(f32, f32)>>> {
+    let (_, _, float) = o.frame()?;
+    let (w, h) = size;
     if !matches!(float.wrap, Wrap::Tight | Wrap::Through) {
         return None;
     }

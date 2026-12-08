@@ -78,6 +78,69 @@ fn status_text(a: &WordApp) -> String {
     a.status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
 }
 
+#[test]
+fn insert_object_picks_a_file_and_inserts_its_contents() {
+    let dir = scratch("insert-object");
+    let path = dir.join("quote.txt");
+    std::fs::write(&path, "Imported quotation").unwrap();
+    let (mut a, files) = async_app();
+
+    a.run("insert.object", json!({})).unwrap();
+    assert_eq!(request(&files, 0).purpose, "object");
+    answer(&files, None);
+    a.poll_file_dialog().unwrap().unwrap();
+    assert!(!a.session.dirty);
+
+    a.run("insert.object", json!({})).unwrap();
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Imported quotation"));
+    assert!(a.session.dirty);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn object_picker_result_does_not_insert_into_a_replacement_document() {
+    let dir = scratch("object-replaced-document");
+    let path = dir.join("object.txt");
+    std::fs::write(&path, "Text from the picked file").unwrap();
+    let (mut a, files) = async_app();
+    let original = a.session.document_id();
+    a.run("insert.object", json!({})).unwrap();
+    a.execute("file.closeDocument", json!({"force": true})).unwrap();
+    assert_ne!(a.session.document_id(), original);
+
+    answer(&files, Some(&path.to_string_lossy()));
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert_eq!(status_text(&a), error);
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).is_empty());
+    assert!(!a.session.dirty);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn browse_in_wordcraft_keeps_the_pending_object_insertion() {
+    let dir = scratch("object-fallback");
+    let path = dir.join("object.txt");
+    std::fs::write(&path, "Text from the picked file").unwrap();
+    let (mut a, files) = async_app();
+    let original = a.session.document_id();
+    a.run("insert.object", json!({})).unwrap();
+    a.run("ui.backstage", json!({"value": true, "page": "open"})).unwrap();
+    assert!(a.ui.backstage);
+    a.run("ui.fileBrowser", json!({"folder": dir})).unwrap();
+    assert!(!a.ui.backstage);
+    let fallback = request(&files, 1);
+    assert!(fallback.fallback);
+    assert_eq!(fallback.purpose, "object");
+
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(a.session.document_id(), original);
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Text from the picked file"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// #2445: Save on an imported binary Word file asks for DOCX, preserving the import on Cancel.
 #[test]
 fn imported_word_save_asks_for_docx_and_preserves_the_original() {
@@ -165,6 +228,19 @@ fn imported_word_close_waits_for_save_as_and_keeps_failed_or_cancelled_drafts() 
     assert!(saved_text(&saved).contains("Revised Legacy contract"));
     assert_eq!(std::fs::read(&original).unwrap(), bytes);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Spec rules 5 and 6: cancelling the Save As a quit's Save opened cancels the quit.
+#[test]
+fn cancelling_save_as_cancels_the_quit() {
+    let (mut a, files) = async_app();
+    a.run("text.insert", json!({"text": "Draft"})).unwrap();
+    assert!(!a.quit());
+    assert_eq!(a.run("ui.saveChanges", json!({"answer": "save"})).unwrap()["pending"], "saveAs");
+    answer(&files, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["done"], false);
+    assert!(a.closing.is_none() && !a.quit_requested && a.session.dirty, "nothing closes, nothing is lost");
+    assert!(!a.quit(), "the next quit asks again");
 }
 
 /// A late Save As answer belongs to the imported document that opened the picker: once that
@@ -466,6 +542,24 @@ fn failed_web_saves_restore_the_save_stamps() {
         assert!(!a.session.doc.core.created.is_empty() && !a.session.doc.core.modified.is_empty());
         assert!(!a.session.dirty);
     }
+}
+
+/// #7593: a web save to a format that can't be encrypted is refused while Encrypt with Password
+/// is set, so no download hands the browser the document in the clear.
+#[test]
+fn a_web_save_that_cannot_keep_the_password_downloads_nothing() {
+    let files = Arc::new(ScriptedFiles::new().in_browser());
+    let mut a = app_over(&files, wordcraft_doc::Document::from_text(UNSAVED));
+    a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
+    for id in ["file.save", "file.saveAs"] {
+        for name in ["memo.rtf", "memo.txt"] {
+            let result = a.run(id, json!({"path": name}));
+            assert!(result.as_ref().is_err_and(|e| e.contains("password")), "{id}: {name}: {result:?}");
+            assert!(status_text(&a).contains("password"), "{id}: {name}: the refusal is shown: {}", status_text(&a));
+        }
+    }
+    assert!(files.requests().is_empty(), "nothing was handed to the browser");
+    assert!(a.session.dirty && a.session.password.is_some());
 }
 
 /// An explicit web PDF export keeps an existing PDF suffix regardless of ASCII case.
@@ -780,6 +874,8 @@ fn an_imported_sources_file_adds_its_sources() {
 /// A workbook with several sheets (#334) shows Select Table; its answer loads that sheet.
 #[test]
 fn a_workbook_with_several_sheets_asks_which_one() {
+    use egui_kittest::kittest::Queryable;
+
     let dir = scratch("workbook");
     let book = dir.join("people.ods");
     let table = |name: &str, cells: &[&str]| {
@@ -810,7 +906,14 @@ fn a_workbook_with_several_sheets_asks_which_one() {
     assert_eq!(fields["sheets"], json!(["Notes", "Guests"]));
     assert_eq!(fields["headers"], json!(true));
     assert!(a.session.merge.headers.is_empty(), "nothing loads before a sheet is chosen");
-    a.load_recipients(json!({"path": book.to_string_lossy(), "headers": true, "sheet": 2})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1000.0, 750.0)).build_eframe(|_| a);
+    h.run_steps(4);
+    h.get_by_label("Guests").click();
+    h.run_steps(4);
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    let a = h.state();
+    assert!(a.dialog_host.open_dialogs().is_empty(), "choosing a worksheet closes Select Table");
     assert_eq!(a.session.merge.headers, vec!["Name"]);
     assert_eq!(a.session.merge.rows.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -992,4 +1095,79 @@ fn entries_expose_names_selection_and_picking() {
 
     let answer = h.state_mut().dialog_host.take::<FileChooser>();
     assert_eq!(answer, Some(DialogResult::Ok(Answer::Paths(vec![PathBuf::from("/d/chapter.docx")]))));
+}
+
+/// A Save As opened inside an agent's folders (its request, or a frame playing its input) keeps
+/// them for its answer, which arrives on a later frame with nothing in force: a path outside them
+/// is refused, one inside is saved.
+#[test]
+fn a_dialog_an_agent_opened_keeps_its_folders_for_the_answer() {
+    use wordcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = scratch("agent-dialog");
+    let inside = dir.join("agents");
+    std::fs::create_dir_all(&inside).unwrap();
+    let roots = AutomationRoots::new(Some(&inside), Some(&inside)).unwrap();
+    let (mut a, files) = async_app();
+    a.run("text.insert", json!({"text": UNSAVED})).unwrap();
+    let outside = dir.join("outside.docx");
+    confine(roots.as_ref(), || a.save_as_dialog());
+    assert!(a.file_dialog_open(), "Save As asks for a file");
+    answer(&files, Some(&outside.to_string_lossy()));
+    let refused = a.poll_file_dialog().unwrap();
+    assert_eq!(refused.unwrap()["saved"], false, "refused outside the agent's folder");
+    assert!(!outside.exists());
+
+    let kept = inside.join("kept.docx");
+    confine(roots.as_ref(), || a.save_as_dialog());
+    answer(&files, Some(&kept.to_string_lossy()));
+    assert!(a.poll_file_dialog().unwrap().is_ok());
+    assert!(kept.is_file(), "saved inside it");
+}
+
+/// #6131: File › Export to DOCX, ODT or RTF writes a copy. It ran a plain Save As, which made
+/// the copy the document's file and cleared its unsaved changes, so the next Save updated the
+/// copy and the original kept its old text.
+#[test]
+fn export_writes_a_copy_and_keeps_the_documents_file() {
+    let dir = scratch("export-copy");
+    for ext in ["docx", "odt", "rtf"] {
+        let original = dir.join(format!("a-{ext}.docx"));
+        let (mut a, _) = async_app();
+        a.run("text.insert", json!({"text": "first"})).unwrap();
+        a.run("file.save", json!({"path": original.to_string_lossy()})).unwrap();
+        a.run("text.insert", json!({"text": " edited"})).unwrap();
+        let copy = dir.join(format!("copy.{ext}"));
+        a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(copy.to_string_lossy().into_owned())).unwrap();
+        assert_eq!(saved_text(&copy), "first edited", "{ext}: the copy has the edits");
+        assert_eq!(a.session.path.as_deref(), Some(original.as_path()), "{ext}: the document keeps its file");
+        assert!(a.session.dirty, "{ext}: the document keeps its unsaved changes");
+        a.run("file.save", json!({})).unwrap();
+        assert_eq!(saved_text(&original), "first edited", "{ext}: Save still writes the original");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #6131, browser: exporting a DOCX, ODT or RTF copy downloads it and leaves the document's
+/// unsaved changes and save stamps alone.
+#[test]
+fn web_export_downloads_a_copy_and_keeps_unsaved_changes() {
+    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+    let mut a = app_over(&files, wordcraft_doc::Document::new());
+    typed(&mut a);
+    for ext in ["docx", "odt", "rtf"] {
+        let revision = a.session.doc.core.revision;
+        let name = format!("copy.{ext}");
+        let result = a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(name.clone())).unwrap();
+        assert_eq!(result["downloaded"], name, "{ext}");
+        let request = files.requests().pop().unwrap();
+        assert_eq!(request.file_name.as_deref(), Some(name.as_str()), "{ext}");
+        assert!(!request.save_as, "{ext}: a copy is never Save As");
+        let bytes = files.file(std::path::Path::new(&name)).unwrap();
+        let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
+        assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), UNSAVED, "{ext}: the copy has the text");
+        a.settle_saves();
+        assert!(a.session.dirty, "{ext}: the document keeps its unsaved changes");
+        assert!(a.session.path.is_none(), "{ext}: the document keeps no file of its own");
+        assert_eq!(a.session.doc.core.revision, revision, "{ext}: the document's save stamps are untouched");
+    }
 }
