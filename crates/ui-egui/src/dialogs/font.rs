@@ -95,6 +95,9 @@ pub(crate) struct FontForm {
     /// The `(font, font_ea, font_gen)` that `shown_as` and `shown_as_ea` were computed for.
     #[serde(skip)]
     notes_for: Option<(String, String, u64)>,
+    /// Set As Default's question was answered: Font closes, as Word's does (#4237).
+    #[serde(skip)]
+    default_saved: bool,
 }
 
 /// What opens the Font dialog over another dialog.
@@ -577,7 +580,7 @@ impl WordForm for FontForm {
     }
 
     /// Set As Default asks this document only or all new ones, then sets every field (#4237); the Font dialog stays
-    /// open under the question.
+    /// open under the question, and closes once the question is answered. Cancelling the question returns here.
     fn extra_buttons(&self) -> Vec<FooterButton> {
         if self.for_bullet {
             return Vec::new();
@@ -593,8 +596,10 @@ impl WordForm for FontForm {
     }
 
     fn answer(&mut self, answer: ChildAnswer) {
-        if let ChildAnswer::Color { field: "color", hex } = answer {
-            self.color = hex;
+        match answer {
+            ChildAnswer::Color { field: "color", hex } => self.color = hex,
+            ChildAnswer::Form { key, .. } if key == "setDefault" => self.default_saved = true,
+            _ => {}
         }
     }
 
@@ -606,6 +611,9 @@ impl WordForm for FontForm {
     }
 
     fn prepare_mut(&mut self, app: &mut WordApp) {
+        if self.default_saved {
+            app.dialog_host.close_by_id(dialog_id(self.key()));
+        }
         self.prepare(app);
         self.sync_notes(app);
     }
