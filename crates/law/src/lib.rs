@@ -106,6 +106,8 @@ fn uninstall(session: &mut Session) {
     session.uninstall_commands(&ids);
     session.retain_export_check_commands(|id| !id.starts_with("law."));
     session.clear_lint_findings("law.");
+    // A failed export check is filed under `export:<command id>`.
+    session.clear_lint_findings("export:law.");
 }
 
 #[cfg(test)]

@@ -176,3 +176,36 @@ fn rebuilding_adds_a_category_the_table_did_not_have() {
     // Building once more adds nothing new.
     assert_eq!(run(&mut s, "law.toa.build", json!({"pack": "missouri"}))["inserted"], json!([]));
 }
+
+/// A table of authorities with no `\c` (Word's own, an older WordCraft's) lists every category:
+/// building again updates it and adds no table beside it.
+#[test]
+fn a_table_without_a_category_lists_them_all() {
+    let mut s = brief();
+    run(&mut s, "law.toa.build", json!({"pack": "missouri"}));
+    for path in s.doc.para_paths(StoryRef::Body) {
+        let Ok(para) = s.doc.para_mut(StoryRef::Body, &path) else { continue };
+        for o in &mut para.objects {
+            if let InlineObject::Field { instr, .. } = o
+                && instr.trim_start().starts_with("TOA")
+            {
+                *instr = "TOA \\p".to_string();
+            }
+        }
+    }
+    s.touch();
+    let tables = |s: &Session| fields(s).iter().filter(|f| f.starts_with("TOA")).count();
+    let before = tables(&s);
+    let r = run(&mut s, "law.toa.build", json!({"pack": "missouri"}));
+    assert_eq!(r["inserted"], json!([]), "{r}");
+    assert_eq!(tables(&s), before, "no new table beside the one that lists everything");
+}
+
+/// A profile the caller names that doesn't exist is refused, not quietly replaced by the defaults.
+#[test]
+fn a_named_profile_that_does_not_exist_is_refused() {
+    let mut s = brief();
+    let e = super::tests::err(&mut s, "law.toa.build", json!({"pack": "missouri", "id": "no-such-court-profile"}));
+    assert!(e.to_string().contains("no-such-court-profile"), "{e}");
+    assert!(fields(&s).is_empty(), "nothing was marked or inserted");
+}

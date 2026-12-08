@@ -30,7 +30,7 @@ fn category(kind: &str) -> u8 {
 pub fn build(s: &mut Session, v: &Value) -> Result<Value, CmdError> {
     let pack_id = pack_id(s, v)?;
     let pack = crate::cmd::pack_by_id(&pack_id)?;
-    let (profile, doc_type) = applied_profile(s, v);
+    let (profile, doc_type) = applied_profile(s, v)?;
     let spec = profile.as_ref().and_then(|p| doc_type.as_ref().and_then(|d| p.docs.get(d)));
     let passim = p::bool(v, "passim").unwrap_or_else(|| spec.and_then(|d| d.toa_passim).unwrap_or(true));
     let at_cursor = match p::str(v, "at") {
@@ -63,8 +63,11 @@ pub fn build(s: &mut Session, v: &Value) -> Result<Value, CmdError> {
     } else {
         // A category the table doesn't have yet (the brief's first statute, say) gets its own
         // table after the last one; then every table is brought up to date.
+        // A table without `\c` (Word's own, or an older WordCraft's) lists every category, so
+        // nothing is missing from it.
+        let lists_all = existing.iter().any(|instr| field_category(instr).is_none());
         let have: Vec<u8> = existing.iter().filter_map(|instr| field_category(instr)).collect();
-        let missing: Vec<u8> = used.iter().copied().filter(|c| !have.contains(c)).collect();
+        let missing: Vec<u8> = if lists_all { Vec::new() } else { used.iter().copied().filter(|c| !have.contains(c)).collect() };
         if !missing.is_empty()
             && let Some(at) = after_last_table(s)
         {
@@ -185,10 +188,15 @@ fn pack_id(s: &Session, v: &Value) -> Result<String, CmdError> {
     profile.citation_pack.clone().ok_or_else(|| CmdError::Params(format!("court profile `{profile_id}` has no `citationPack`")))
 }
 
-/// The profile and document type to use: `id` and `doc`, else the document's applied ones.
-fn applied_profile(s: &Session, v: &Value) -> (Option<Profile>, Option<String>) {
-    let profile_id = p::str(v, "id").map(str::to_string).or_else(|| s.doc.custom_prop(checks::PROP_PROFILE).map(str::to_string));
+/// The profile and document type to use: `id` and `doc`, else the document's applied ones. An
+/// `id` the caller names must exist; a document's own applied profile that is gone falls back to
+/// the defaults.
+fn applied_profile(s: &Session, v: &Value) -> Result<(Option<Profile>, Option<String>), CmdError> {
     let doc_type = p::str(v, "doc").map(str::to_string).or_else(|| s.doc.custom_prop(checks::PROP_DOC_TYPE).map(str::to_string));
-    let profile = profile_id.and_then(|id| crate::cmd::store().get(&id).cloned());
-    (profile, doc_type)
+    if let Some(id) = p::str(v, "id") {
+        let profile = crate::cmd::store().get(id).cloned().ok_or_else(|| CmdError::Failed(format!("no court profile `{id}`")))?;
+        return Ok((Some(profile), doc_type));
+    }
+    let profile = s.doc.custom_prop(checks::PROP_PROFILE).and_then(|id| crate::cmd::store().get(id).cloned());
+    Ok((profile, doc_type))
 }

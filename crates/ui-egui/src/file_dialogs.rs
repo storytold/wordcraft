@@ -359,6 +359,11 @@ impl WordApp {
                     }
                     AfterPick::Picture => self.insert_or_change_picture(json!({"data": data})),
                     AfterPick::Recipients => self.load_recipients(json!({"path": name, "data": data})),
+                    // An add-in takes a path: tell it the pick came to nothing so it stops waiting.
+                    AfterPick::AddIn { id, tag } => {
+                        self.addin_file_picked(&id, tag, None)?;
+                        Err("this kind of pick answers with a path".into())
+                    }
                     _ => Err("this kind of pick answers with a path".into()),
                 }
             }

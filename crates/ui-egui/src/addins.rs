@@ -122,10 +122,18 @@ impl WordApp {
 
     /// Ask for a file for the add-in `id`; its [`AddIn::file_picked`] gets the answer with `tag`.
     pub fn addin_ask_file(&mut self, id: &str, req: FileDialogRequest, tag: &str) {
-        if let crate::file_dialogs::Asked::Done(Err(e)) =
-            self.ask_file(req.pick_request(), crate::file_dialogs::AfterPick::AddIn { id: id.to_string(), tag: tag.to_string() })
-        {
-            self.status(e);
+        // Every answer reaches the add-in through `file_picked`, even one that came to nothing, so
+        // it never waits on a dialog that didn't open.
+        let asked = self.ask_file(req.pick_request(), crate::file_dialogs::AfterPick::AddIn { id: id.to_string(), tag: tag.to_string() });
+        match asked {
+            // Another dialog is still open: this one never showed, so the add-in hears it as cancelled.
+            crate::file_dialogs::Asked::Busy => {
+                if let Err(e) = self.addin_file_picked(id, tag.to_string(), None) {
+                    self.status(e);
+                }
+            }
+            crate::file_dialogs::Asked::Done(Err(e)) => self.status(e),
+            crate::file_dialogs::Asked::Pending | crate::file_dialogs::Asked::Done(Ok(_)) => {}
         }
     }
 
@@ -477,6 +485,32 @@ mod tests {
         a.add_addin(Box::new(Probe::default()));
         a.with_addin("probe", |_, app| app.addin_ask_file("probe", FileDialogRequest::Open { purpose: "json".into() }, "import"));
         assert_eq!(probe(&mut a).picked, Some(("import".to_string(), Some("/tmp/x.json".to_string()))));
+    }
+
+    /// Asked while another dialog is still open: the add-in hears it as cancelled.
+    #[test]
+    fn a_file_dialog_that_could_not_open_is_a_cancel() {
+        use craft::host::ScriptedFiles;
+        let files = std::sync::Arc::new(ScriptedFiles::held());
+        let host = craft::host::Host::builder(craft::host::AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(files).build();
+        let mut a = WordApp::new(Session::new(Document::new()), Services::default()).with_host(std::sync::Arc::new(host));
+        a.add_addin(Box::new(Probe::default()));
+        a.addin_ask_file("probe", FileDialogRequest::Open { purpose: "json".into() }, "first");
+        assert_eq!(probe(&mut a).picked, None, "the first dialog is still open");
+        a.addin_ask_file("probe", FileDialogRequest::Open { purpose: "json".into() }, "second");
+        assert_eq!(probe(&mut a).picked, Some(("second".to_string(), None)));
+    }
+
+    /// A host that hands back file contents, not a path: the add-in hears it as cancelled.
+    #[test]
+    fn contents_in_place_of_a_path_are_a_cancel() {
+        use craft::host::{Picked, ScriptedFiles};
+        let files = std::sync::Arc::new(ScriptedFiles::answering([Picked::Contents(vec![("x.json".into(), b"{}".to_vec())])]));
+        let host = craft::host::Host::builder(craft::host::AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(files).build();
+        let mut a = WordApp::new(Session::new(Document::new()), Services::default()).with_host(std::sync::Arc::new(host));
+        a.add_addin(Box::new(Probe::default()));
+        a.addin_ask_file("probe", FileDialogRequest::Open { purpose: "json".into() }, "import");
+        assert_eq!(probe(&mut a).picked, Some(("import".to_string(), None)));
     }
 
     /// A file it can't use says why on the status line, picked at once or handed over later.

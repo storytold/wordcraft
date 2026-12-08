@@ -374,6 +374,10 @@ impl Profile {
     }
 }
 
+/// Ids no profile can have: a profile is `<id>.json` in the profiles folder, and these files there
+/// hold the firm details and the saved courts.
+const RESERVED_IDS: [(&str, &str); 2] = [("firm", "the firm details"), ("courts", "the saved courts")];
+
 /// Every problem with `p`, most fundamental first; empty when the profile is valid.
 pub fn problems(p: &Profile) -> Vec<String> {
     let mut out = Vec::new();
@@ -382,6 +386,9 @@ pub fn problems(p: &Profile) -> Vec<String> {
         return out;
     }
     check_id(&mut out, "`id`", &p.id);
+    if let Some((_, what)) = RESERVED_IDS.iter().find(|(id, _)| *id == p.id) {
+        out.push(format!("`id` `{}` is taken: `{}.json` in the profiles folder holds {what}", p.id, p.id));
+    }
     check_text(&mut out, "`name`", &p.name);
     check_text(&mut out, "`jurisdiction`", &p.jurisdiction);
     if let Some(pack) = &p.citation_pack {

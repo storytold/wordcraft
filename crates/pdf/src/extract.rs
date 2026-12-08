@@ -263,5 +263,19 @@ fn page_coverage(page: &PageText) -> Coverage {
 /// whatever the characters. Whether that text certifies a page-dominating picture is a different
 /// question, answered by [`page_coverage`]: text on the same page never verifies the picture.
 fn has_text_layer(content: &str) -> bool {
-    content.chars().any(|c| !c.is_whitespace())
+    // A glyph with no Unicode mapping is extracted as U+FFFD: nothing in it can be searched.
+    content.chars().any(|c| !c.is_whitespace() && c != char::REPLACEMENT_CHARACTER)
+}
+
+#[cfg(test)]
+mod text_layer_tests {
+    use super::has_text_layer;
+
+    #[test]
+    fn unmapped_glyphs_are_not_a_text_layer() {
+        assert!(!has_text_layer("\u{FFFD}\u{FFFD} \u{FFFD}\n"), "only unmapped glyphs: nothing to search");
+        assert!(!has_text_layer(" \n\t"));
+        assert!(has_text_layer("\u{FFFD}Brief\u{FFFD}"), "a mapped word is a text layer");
+        assert!(has_text_layer("§ 12"));
+    }
 }

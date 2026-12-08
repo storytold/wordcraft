@@ -46,6 +46,36 @@ fn certificate_word_count_matches_the_word_limit_check() {
     }
 }
 
+/// A profile that counts the certificate's own words: the command reports the count the
+/// certificate now shows, not the one from before it was written.
+#[test]
+fn certificate_reports_the_count_it_wrote() {
+    const COUNTED: &str = "test-counted-certificate";
+    let mut p = serde_json::to_value(store().get(MISSOURI).expect("profile")).expect("json");
+    p["id"] = json!(COUNTED);
+    p["docs"]["brief"]["checks"] = json!([{
+        "kind": "wordLimit",
+        "limit": 100000,
+        "excludeSections": ["cover", "tableOfContents", "tableOfAuthorities", "certificateOfService"],
+        "source": "Test Rule"
+    }]);
+    p["docs"]["brief"]["certificateOfCompliance"] = json!({
+        "template": "I certify that this brief contains {wordCount} words and complies with the limit of {wordLimit} words ({rule}).",
+        "source": "Test Rule"
+    });
+    let mut s = law();
+    if store().get(COUNTED).is_none() {
+        run(&mut s, "law.profiles.create", p);
+    }
+    run(&mut s, "law.profiles.apply", json!({"id": COUNTED, "doc": "brief"}));
+    let profile = store().get(COUNTED).expect("profile").clone();
+    write_skeleton(&mut s, &profile, "brief");
+    let r = compliance(&mut s, COUNTED, "brief");
+    let counted = checks::word_count(&s.doc, &profile, "brief").expect("count");
+    assert_eq!(cert_wordcount_in_doc(&s.doc), Some(counted), "the certificate shows the count with its own words");
+    assert_eq!(r["wordCount"].as_u64(), Some(u64::from(counted)), "and the command reports the same count: {r}");
+}
+
 #[test]
 fn editing_then_save_refreshes_the_certificate_count() {
     let profile = store().get(MISSOURI).expect("profile").clone();

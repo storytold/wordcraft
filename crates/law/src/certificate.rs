@@ -49,10 +49,13 @@ pub fn insert_or_refresh(session: &mut Session, profile: &Profile, doc_type: &st
     // also (re-)registers the pre-export refresh hook. Nothing is mutated before this point.
     crate::checks::remember_applied(session, &profile.id, doc_type);
     refresh_wordcount_fields_for(session, Some(&profile.id), Some(doc_type)).map_err(|e| LawError::Failed(e.to_string()))?;
+    // Count again now the certificate is in: a profile that counts its words reports the number
+    // the document shows, not the one from before it was written.
+    let written = word_count(&session.doc, profile, doc_type)?;
     let mut out = json!({
         "profile": profile.id,
         "doc": doc_type,
-        "wordCount": values.word_count,
+        "wordCount": written,
         "wordLimit": values.word_limit,
         "section": CERT_SECTION_ID,
     });

@@ -895,3 +895,28 @@ fn write_temp(name: &str, text: &str) -> PathBuf {
     std::fs::write(&path, text).expect("write the file");
     path
 }
+
+/// Turning LawCraft off takes back the failures its export checks left in Proofing, and leaves
+/// another module's alone.
+#[test]
+fn turning_lawcraft_off_takes_back_its_export_failures() {
+    use wordcraft_engine::lint::Finding;
+    let mut s = law();
+    s.set_lint_findings("export:law.checks.run", vec![Finding::error("law.checks.run", "the checks failed")]);
+    s.set_lint_findings("export:other.check", vec![Finding::error("other.check", "it failed")]);
+    s.prefs.modules.insert(crate::MODULE.into(), false);
+    crate::install(&mut s);
+    assert!(s.lint_findings_of("export:law.checks.run").is_empty(), "LawCraft's failure is gone");
+    assert_eq!(s.lint_findings_of("export:other.check").len(), 1, "another module's stays");
+}
+
+/// A profile can't be named after the firm details or saved courts file beside it.
+#[test]
+fn a_profile_cannot_take_the_firm_or_courts_file_name() {
+    let mut s = law();
+    for id in ["firm", "courts"] {
+        let e = err(&mut s, "law.profiles.create", profile_json(id));
+        assert!(e.to_string().contains(&format!("{id}.json")), "{id}: {e}");
+        assert!(crate::cmd::store().get(id).is_none(), "{id} was not saved");
+    }
+}
