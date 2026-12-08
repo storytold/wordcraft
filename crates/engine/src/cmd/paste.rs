@@ -499,15 +499,23 @@ fn stored_field_text(object: &InlineObject) -> Option<&str> {
 /// Word's Paste does it (rows inserted or cells overwritten, #6739; see [`super::paste_cells`]);
 /// anything else is [`insert_as_is`].
 pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    // Automation can't paste in fields Word acts on that the document doesn't have (#3628).
+    crate::active_fields::check_incoming(crate::active_fields::fragment_content(&frag), &s.doc)?;
     if super::paste_cells::paste_cells(s, &frag)? {
         return Ok(());
     }
-    insert_as_is(s, frag)
+    insert_checked(s, frag)
 }
 
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
-pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
+pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    crate::active_fields::check_incoming(crate::active_fields::fragment_content(&frag), &s.doc)?;
+    insert_checked(s, frag)
+}
+
+/// [`insert_as_is`] once the active-field check has passed.
+fn insert_checked(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
