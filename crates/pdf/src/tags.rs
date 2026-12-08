@@ -158,20 +158,27 @@ fn into_tag_group(doc: &Document, node: StructNode) -> TagGroup {
             // counts them (`take_while(|r| r.props.header)`); a row marked as a header further down
             // is a body row, so its cells get TD and not TH.
             let header_rows = doc_table.map(|dt| dt.rows.iter().take_while(|r| r.props.header).count()).unwrap_or(0);
+            // A table continued on a later page is split (`insert_into_nodes`): a row span stays
+            // within the rows this part holds.
+            let held: Vec<usize> = t.rows.iter().map(|r| r.index).collect();
             let row_nodes = t
                 .rows
                 .into_iter()
                 .map(|r| {
                     let doc_row = doc_table.and_then(|dt| dt.rows.get(r.index));
                     let is_header = r.index < header_rows;
+                    let room = (r.index..).take_while(|i| held.binary_search(i).is_ok()).count() as u32;
                     let cell_nodes = r
                         .cells
                         .into_iter()
                         .map(|c| {
                             let doc_cell = doc_row.and_then(|dr| dr.cells.get(c.index));
                             let col_span = doc_cell.and_then(|dc| NonZeroU32::new(dc.span() as u32)).filter(|n| n.get() > 1);
-                            let row_span =
-                                doc_table.and_then(|dt| cell_row_span(dt, r.index, c.index)).and_then(NonZeroU32::new).filter(|n| n.get() > 1);
+                            let row_span = doc_table
+                                .and_then(|dt| cell_row_span(dt, r.index, c.index))
+                                .map(|n| n.min(room))
+                                .and_then(NonZeroU32::new)
+                                .filter(|n| n.get() > 1);
                             let tag: TagKind = if is_header {
                                 Tag::TH(TableHeaderScope::Column).with_col_span(col_span).with_row_span(row_span).into()
                             } else {
