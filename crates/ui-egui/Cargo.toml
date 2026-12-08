@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "WordCraft egui front end (Word-style ribbon UI); swappable: nothing below depends on it"
 
+[features]
+default = ["brand-assets"]
+# The Discord community icons and the WordCraft app icon. A redistributed build that must not carry
+# them (the brand terms ask modified versions to drop the logos) turns default features off.
+brand-assets = []
+
 [lints]
 workspace = true
 

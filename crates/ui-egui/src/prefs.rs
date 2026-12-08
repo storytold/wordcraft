@@ -203,7 +203,8 @@ impl Default for Prefs {
             pane_places: Default::default(),
             pane_order: Vec::new(),
             nav_collapsed: Default::default(),
-            show_discord: true,
+            // Without the `brand-assets` feature there is no Discord icon to draw on the button.
+            show_discord: cfg!(feature = "brand-assets"),
             author: None,
             language: i18n::AUTO.into(),
             editing: wordcraft_engine::Prefs::default(),

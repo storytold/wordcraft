@@ -1060,6 +1060,7 @@ fn title_bar_discord_button_keeps_accent_fill_and_icon_contrast_in_wide_and_narr
 /// with `on_strong` contrast over the solid accent pill, while the ribbon's Review › Help › Community
 /// Discord button retains the branded `discord` icon with `class="accent"` ink.
 #[test]
+#[cfg(feature = "brand-assets")]
 fn discord_icons_distinguish_title_bar_pill_and_ribbon_accent() {
     use egui::accesskit::Role;
 

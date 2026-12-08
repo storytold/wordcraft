@@ -89,7 +89,9 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("demote", include_bytes!("../icons/demote.svg")),
     ("designMode", include_bytes!("../icons/designMode.svg")),
     ("dictate", include_bytes!("../icons/dictate.svg")),
+    #[cfg(feature = "brand-assets")]
     ("discord", include_bytes!("../icons/discord.svg")),
+    #[cfg(feature = "brand-assets")]
     ("discordPill", include_bytes!("../icons/discordPill.svg")),
     ("distributeCols", include_bytes!("../icons/distributeCols.svg")),
     ("distributeRows", include_bytes!("../icons/distributeRows.svg")),
@@ -602,7 +604,8 @@ mod tests {
                                 })
                         }
                     };
-                    if !known {
+                    // Without `brand-assets` the Discord icons are left out of the build on purpose.
+                    if !known && (cfg!(feature = "brand-assets") || !name.starts_with("discord")) {
                         missing.push(format!("{name} ({})", file.display()));
                     }
                 }
@@ -611,6 +614,15 @@ mod tests {
         assert!(seen > 200, "the scan found only {seen} names");
         assert!(missing.is_empty(), "icons used but not in the app set or the catalog: {missing:?}");
         assert!(svg_only.is_empty(), "text glyphs passed through the SVG-only IconId::new / icons::id: {svg_only:?}");
+    }
+
+    /// Without `brand-assets` neither Discord icon is registered, so neither file's bytes are in the build.
+    #[test]
+    #[cfg(not(feature = "brand-assets"))]
+    fn brand_assets_off_leaves_the_discord_icons_out() {
+        let names: Vec<&str> = WORDCRAFT_ICONS.icons.iter().map(|(name, _)| *name).collect();
+        assert!(!names.iter().any(|n| n.starts_with("discord")), "{names:?}");
+        assert!(!crate::prefs::Prefs::default().show_discord);
     }
 
     /// #7317: the `fitOnePage` app icon is a document the registry resolves and the rasteriser draws.
