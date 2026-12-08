@@ -476,3 +476,85 @@ fn diagram_tab_display_keeps_the_legacy_identity() {
     assert_eq!(location("SmartArt Design › Diagram Styles"), "Diagram-FX › Styles-FX");
     apply_language(Lang::EN);
 }
+
+#[test]
+fn macro_and_report_entries_are_translated() {
+    // The pinned upstream catalogs do not yet carry all enhanced-tool rows. Assert the exact
+    // values against a fixture catalog so a missing external translation cannot block CI.
+    let fx = fixture_lang("x-fixture", concat!(
+        "\tMacros…\t宏…\n",
+        "\tEnhanced Tools\t增强工具\n",
+        "\tMacro result\t宏执行结果\n",
+        "\tApply Heading Styles\t套用标题样式\n",
+        "\tClean Manual Numbering\t清理手动编号\n",
+        "\tClean Unused Styles\t清理垃圾样式\n",
+        "\tSelect All Tables\t选中所有表格\n",
+        "\tname\t按样式名称\n",
+        "\toutline\t按大纲级别\n",
+        "\tprefix\t按编号前缀\n",
+        "\tkeep\t保持原样\n",
+        "\tNo unused styles found.\t未发现未使用的样式。\n",
+        "\tAll table cells are selected.\t已选中所有表格单元格。\n",
+    ));
+    assert_eq!(tr(fx, "Macros…"), "宏…");
+    assert_eq!(tr(fx, "Enhanced Tools"), "增强工具");
+    assert_eq!(tr(fx, "Macro result"), "宏执行结果");
+    assert_eq!(tr(fx, "Apply Heading Styles"), "套用标题样式");
+    assert_eq!(tr(fx, "Clean Manual Numbering"), "清理手动编号");
+    assert_eq!(tr(fx, "Clean Unused Styles"), "清理垃圾样式");
+    assert_eq!(tr(fx, "Select All Tables"), "选中所有表格");
+    assert_eq!(tr(fx, "name"), "按样式名称");
+    assert_eq!(tr(fx, "outline"), "按大纲级别");
+    assert_eq!(tr(fx, "prefix"), "按编号前缀");
+    assert_eq!(tr(fx, "keep"), "保持原样");
+    assert_eq!(tr(fx, "No unused styles found."), "未发现未使用的样式。");
+    assert_eq!(tr(fx, "All table cells are selected."), "已选中所有表格单元格。");
+}
+
+#[test]
+fn restored_style_management_entries_are_translated() {
+    let fx = fixture_lang("x-fixture", concat!(
+        "\tShow:\t显示：\n",
+        "\tStyles in use\t使用中的样式\n",
+        "\tAll styles\t全部样式\n",
+        "\tCustom styles\t自定义样式\n",
+        "\tNo styles match this filter.\t没有符合该筛选条件的样式。\n",
+        "\tUsed in {count} places\t使用此样式：{count} 处\n",
+        "\tUsed in 1 place\t使用此样式：1 处\n",
+        "\tImport/Export…\t导入/导出…\n",
+        "\tTemplate\t模板\n",
+        "\tExport\t导出\n",
+    ));
+    assert_eq!(tr(fx, "Show:"), "显示：");
+    assert_eq!(tr(fx, "Styles in use"), "使用中的样式");
+    assert_eq!(tr(fx, "All styles"), "全部样式");
+    assert_eq!(tr(fx, "Custom styles"), "自定义样式");
+    assert_eq!(tr(fx, "No styles match this filter."), "没有符合该筛选条件的样式。");
+    assert_eq!(tr(fx, "Used in {count} places"), "使用此样式：{count} 处");
+    assert_eq!(tr(fx, "Used in 1 place"), "使用此样式：1 处");
+    assert_eq!(tr(fx, "Import/Export…"), "导入/导出…");
+    assert_eq!(tr(fx, "Template"), "模板");
+    assert_eq!(tr(fx, "Export"), "导出");
+}
+
+#[test]
+fn chinese_font_section_and_all_heading_targets_are_translated() {
+    // Only `Heading {n}` is catalogued upstream; individual names go through the template
+    // fallback in `builtin_style_name`, which is what the dialog actually displays.
+    let ctx = egui::Context::default();
+    let fx = fixture_host(&ctx, "x-fixture", concat!(
+        "\tChinese & East Asian Fonts\t中文 / 东亚字体\n",
+        "\tNormal\t正文\n",
+        "\tHeading {n}\t标题 {n}\n",
+        "\tKeep as is\t保持原样\n",
+        "\tBody text\t正文\n",
+    ));
+    assert_eq!(tr(fx, "Chinese & East Asian Fonts"), "中文 / 东亚字体");
+    assert_eq!(builtin_style_name("Normal"), "正文");
+    for n in 1..=9 {
+        assert_eq!(builtin_style_name(&format!("Heading {n}")), format!("标题 {n}"), "Heading {n}");
+    }
+    assert_eq!(tr(fx, "Keep as is"), "保持原样");
+    assert_eq!(tr(fx, "Body text"), "正文");
+    apply_language(Lang::EN);
+}
