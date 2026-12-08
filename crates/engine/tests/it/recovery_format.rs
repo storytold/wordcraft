@@ -51,6 +51,33 @@ fn complete_document() -> Document {
 }
 
 #[test]
+fn native_json_never_publishes_extension_nesting_it_cannot_reopen() {
+    let mut outcomes = (false, false);
+    for depth in 118..=130 {
+        let mut doc = Document::new();
+        let mut value = serde_json::Value::Null;
+        for _ in 0..depth {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        doc.extensions.insert("fixture".into(), std::sync::Arc::new(value));
+        let reader_accepts = serde_json::from_slice::<Document>(&serde_json::to_vec(&doc).unwrap()).is_ok();
+        match wordcraft_engine::io::save_bytes("deep.json", &doc) {
+            Ok(bytes) => {
+                assert!(reader_accepts, "depth {depth}");
+                assert_eq!(wordcraft_engine::io::open_bytes("deep.json", &bytes).unwrap(), doc);
+                outcomes.0 = true;
+            }
+            Err(error) => {
+                assert!(!reader_accepts, "must not reject a readable document at depth {depth}");
+                assert!(error.contains("recursion limit"), "{error}");
+                outcomes.1 = true;
+            }
+        }
+    }
+    assert_eq!(outcomes, (true, true));
+}
+
+#[test]
 fn native_json_preserves_the_entire_document() {
     let doc = complete_document();
     let bytes = wordcraft_engine::io::save_bytes("recovery.json", &doc).unwrap();
