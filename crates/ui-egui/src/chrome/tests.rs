@@ -1263,16 +1263,19 @@ fn use_system_title_bar_swaps_the_window_buttons_for_the_desktop_frame() {
     assert!(window_buttons(&h) < drawn, "and the app's buttons go");
     let saved = serde_json::to_string(&h.state().prefs()).unwrap();
     assert!(saved.contains(r#""systemTitleBar":true"#), "the choice is kept: {saved}");
+    let framed = WindowHost::of(&h.ctx).frame();
 
     assert!(h.state_mut().run("ui.systemTitleBar", json!({"value": "no"})).is_err());
     let read = h.state_mut().run("ui.systemTitleBar", json!({"value": false})).unwrap();
     assert_eq!(read, json!({"systemTitleBar": false, "appDrawsFrame": true}));
     crate::test_harness::frames(&mut h, 4);
-    // Turning it off re-decides from the machine's own desktop, as at start-up (its button layout included), so
-    // the frame is the policy's for this OS: the app's on GNOME, the system's on macOS.
+    // Turning it off re-decides from the machine's own desktop, as at start-up (its button layout included): the
+    // app's frame on GNOME, macOS's inset frame there. An open window can't move to or from the inset frame (egui
+    // sets it only when the window is made), so there the window keeps its frame until the app starts again.
     let host = WindowHost::of(&h.ctx);
     let decided = craft::window::policy::decide_for(craft::window::Prefix::new("WORDCRAFT"), host.shell().backend, crate::app::title_bar_pref(false));
-    assert_eq!(host.frame(), decided.frame, "the window takes the frame the policy decides for the app's title bar");
+    let expected = if craft::window::policy::reframe(&framed, &decided.frame).is_some() { decided.frame } else { framed };
+    assert_eq!(host.frame(), expected, "the window takes the policy's frame for the app's title bar wherever it can change live");
     #[cfg(target_os = "linux")]
     assert!(matches!(host.frame(), craft::ui::shell::Frame::Integrated(_)), "the app frames the window again");
 }
