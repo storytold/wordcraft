@@ -207,6 +207,9 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
             || (!formatting_restricted(s)
                 && s.doc.numbering.level(n.num, n.level).is_some_and(|l| l.format == wordcraft_doc::section::NumFormat::Bullet)))
     {
+        let whole = Pos { story: f.story, path: f.path.clone(), off: 0 };
+        let end = Pos { off: para.len(), ..whole.clone() };
+        crate::cmd::controls::check_edit(s, &whole, &end)?;
         let para = s.doc.para_mut(f.story, &f.path)?;
         let level = n.level.saturating_add(1).min(8);
         para.props.numbering = Some(NumRef { num: n.num, level });

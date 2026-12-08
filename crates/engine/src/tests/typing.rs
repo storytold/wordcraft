@@ -402,6 +402,22 @@ fn tab_anywhere_in_bullet_item_indents_to_nested_levels() {
 }
 
 #[test]
+fn tab_in_bullet_item_refuses_locked_content_control() {
+    let mut s = typed("* One\nTwo");
+    let w = wordcraft_doc::para::OBJ.len_utf8();
+    run(&mut s, "select.range", json!({"anchor": {"story": "body", "path": [1], "off": 0}, "focus": {"story": "body", "path": [1], "off": 3}}));
+    run(&mut s, "developer.richText", json!({"tag": "locked"}));
+    run(&mut s, "developer.properties", json!({"control": "locked", "lockEdit": true}));
+    let before = s.doc.clone();
+    // Caret inside the locked bulleted paragraph (both mid-word and at offset 0).
+    for off in [w + 2, 0] {
+        s.sel = crate::Selection::caret(Pos::body(1, off));
+        assert!(s.run("text.tab", &json!({})).is_err(), "Tab at offset {off} must be refused inside locked content");
+        assert_eq!(s.doc, before, "locked paragraph numbering must remain unchanged");
+    }
+}
+
+#[test]
 fn backspace_at_the_start_of_an_item_removes_the_number_then_the_indent() {
     let mut s = typed("* One\nTwo");
     run(&mut s, "caret.home", json!({}));
