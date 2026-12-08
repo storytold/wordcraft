@@ -7795,6 +7795,21 @@ fn core_xml_with_created_probe(created_inner: &str) -> String {
     )
 }
 
+/// Campaign tag legend for the `COREPROP-TIMESTAMP` measured tables below (every tag corresponds
+/// to a Windows Word probe v2 campaign documented in `crates/validate/corpus/EVIDENCE.md`):
+///
+/// - `[T]`: Law trial (61 fixtures on `dcterms:modified`: 16 OPEN, 45 REFUSE; refusals re-probed in Tranche A, zero flips).
+/// - `[A]`, `[A §6]`: Tranche A finish sweep (43 fixtures, including the 14-form `dcterms:created` suite `[A §6]`).
+/// - `[B]`, `[B3]`, `[B10-control]`, `[B25]`, `[B27]`–`[B39]`: Boundary campaign fixtures 1–39 (two independent fresh Word sessions, zero flips); `[A/B]` and `[B/A]` denote rows corroborated across Tranche A and the boundary campaign.
+/// - `[T+]`, `[B/T+]`: Positive-offset top-up (and boundary corroboration).
+/// - `[N]`: Negative-offset top-up.
+/// - `[F: R1]`–`[F: R5]`, `[F: R3 / A]`: Fraction-residual batch (and Tranche A corroboration).
+/// - `[M]`, `[M/F]`, `[M/T+]`, `[M/N]`: Offset-minutes batch (and fraction/offset top-up corroborations).
+/// - `[Top-up 2026-12-04]`: Fraction-offset and no-timezone top-up (two independent fresh sessions).
+/// - `[CTRL]`: Canonical control (`2026-12-02T15:04:05Z`, `RESULTS2` and `RESULTS3`).
+/// - `[G01]`–`[G18]`, `[G20]`–`[G89]`: `RESULTS2` generalized-cells campaign (88 numbered cells; no `G19` in record; two fresh sessions, zero flips).
+/// - `[H01]`–`[H29]`: `RESULTS3` round-3 boundary-settling campaign (29 numbered cells; two fresh sessions, zero flips).
+///
 /// `[T]` Law trial: 16 measured OPEN rows on `dcterms:modified`.
 const COREPROP_TRIAL_OPENS: &[(&str, &str)] = &[
     ("[T] canonical UTC", "2026-12-02T15:04:05Z"),
@@ -8089,9 +8104,109 @@ const COREPROP_RESULTS2_CREATED_REFUSES: &[(&str, &str, &str)] = &[
     ("[G81] G81-cre-leading-space", " 2026-12-02T15:04:05Z", "whitespace"),
 ];
 
+/// `RESULTS3` measured OPEN rows on `dcterms:modified` (`[H12]`): 1 row.
+const COREPROP_RESULTS3_MODIFIED_OPENS: &[(&str, &str)] = &[("[H12] H12-frac9-notz", "2026-12-02T15:04:05.123456789")];
+
+/// `RESULTS3` measured OPEN rows on `dcterms:created` (`[H27-H29]`): 3 rows.
+const COREPROP_RESULTS3_CREATED_OPENS: &[(&str, &str)] = &[
+    ("[H27] H27-cre-frac6-z", "2026-12-02T15:04:05.123456Z"),
+    ("[H28] H28-cre-frac7-z", "2026-12-02T15:04:05.1234567Z"),
+    ("[H29] H29-cre-frac8-z", "2026-12-02T15:04:05.12345678Z"),
+];
+
+/// `RESULTS3` measured REFUSE rows on `dcterms:modified` (`[H01-H11]`, `[H13-H21]`): 20 rows.
+const COREPROP_RESULTS3_MODIFIED_REFUSES: &[(&str, &str, &str)] = &[
+    // FRAC-Z (5)
+    ("[H01] H01-frac10-z", "2026-12-02T15:04:05.1234567890Z", "fraction"),
+    ("[H02] H02-frac11-z", "2026-12-02T15:04:05.12345678901Z", "fraction"),
+    ("[H03] H03-frac12-z", "2026-12-02T15:04:05.123456789012Z", "fraction"),
+    ("[H04] H04-frac13-z", "2026-12-02T15:04:05.1234567890123Z", "fraction"),
+    ("[H05] H05-frac16-z", "2026-12-02T15:04:05.1234567890123456Z", "fraction"),
+    // FRAC-POS (3)
+    ("[H06] H06-frac10-posoffset", "2026-12-02T15:04:05.1234567890+02:00", "fraction"),
+    ("[H07] H07-frac11-posoffset", "2026-12-02T15:04:05.12345678901+02:00", "fraction"),
+    ("[H08] H08-frac16-posoffset", "2026-12-02T15:04:05.1234567890123456+02:00", "fraction"),
+    // FRAC-NEG (3)
+    ("[H09] H09-frac10-negoffset", "2026-12-02T15:04:05.1234567890-05:00", "fraction"),
+    ("[H10] H10-frac11-negoffset", "2026-12-02T15:04:05.12345678901-05:00", "fraction"),
+    ("[H11] H11-frac16-negoffset", "2026-12-02T15:04:05.1234567890123456-05:00", "fraction"),
+    // FRAC-NOTZ (2)
+    ("[H13] H13-frac10-notz", "2026-12-02T15:04:05.1234567890", "fraction"),
+    ("[H14] H14-frac16-notz", "2026-12-02T15:04:05.1234567890123456", "fraction"),
+    // FRAC-LOWZ (4)
+    ("[H15] H15-frac1-lowerz", "2026-12-02T15:04:05.1z", "timezone"),
+    ("[H16] H16-frac2-lowerz", "2026-12-02T15:04:05.12z", "timezone"),
+    ("[H17] H17-frac9-lowerz", "2026-12-02T15:04:05.123456789z", "timezone"),
+    ("[H18] H18-frac16-lowerz", "2026-12-02T15:04:05.1234567890123456z", "timezone"),
+    // FRAC-TOCOMMA (3)
+    ("[H19] H19-timeonly-comma-1digit", "15:04:05,1Z", "fraction"),
+    ("[H20] H20-timeonly-comma-2digit", "15:04:05,12Z", "fraction"),
+    ("[H21] H21-timeonly-comma-9digit", "15:04:05,123456789Z", "fraction"),
+];
+
+/// `RESULTS3` measured REFUSE rows on `dcterms:created` (`[H22-H26]`): 5 rows.
+const COREPROP_RESULTS3_CREATED_REFUSES: &[(&str, &str, &str)] = &[
+    ("[H22] H22-cre-leading-tab", "\t2026-12-02T15:04:05Z", "whitespace"),
+    ("[H23] H23-cre-trailing-space", "2026-12-02T15:04:05Z ", "whitespace"),
+    ("[H24] H24-cre-leading-newline", "\n2026-12-02T15:04:05Z", "whitespace"),
+    ("[H25] H25-cre-trailing-newline", "2026-12-02T15:04:05Z\n", "whitespace"),
+    ("[H26] H26-cre-leading-space-ctrl", " 2026-12-02T15:04:05Z", "whitespace"),
+];
+
+/// Every non-numbered tag allowed by the campaign tag legend above.
+const DOCUMENTED_CAMPAIGN_TAGS: &[&str] = &[
+    "T",
+    "A",
+    "A §6",
+    "A §6 / B34",
+    "A §6 / B35",
+    "A/B",
+    "B",
+    "B/A",
+    "B/T+",
+    "B3",
+    "B10-control",
+    "B25",
+    "B27",
+    "B28",
+    "B29",
+    "B30",
+    "B31",
+    "B32",
+    "B33",
+    "B36",
+    "T+",
+    "N",
+    "F: R1",
+    "F: R2",
+    "F: R3 / A",
+    "F: R4",
+    "F: R5",
+    "M",
+    "M/F",
+    "M/T+",
+    "M/N",
+    "Top-up 2026-12-04",
+    "CTRL",
+];
+
+fn assert_documented_campaign_tag(label: &str) {
+    let tag = label
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(tag, _)| tag)
+        .unwrap_or_else(|| panic!("missing bracketed campaign/fixture ID on {label:?}"));
+    let is_numbered_g = tag.strip_prefix('G').and_then(|n| n.parse::<u16>().ok()).is_some_and(|n| (1..=89).contains(&n) && n != 19);
+    let is_numbered_h = tag.strip_prefix('H').and_then(|n| n.parse::<u16>().ok()).is_some_and(|n| (1..=29).contains(&n));
+    assert!(
+        is_numbered_g || is_numbered_h || DOCUMENTED_CAMPAIGN_TAGS.contains(&tag),
+        "undocumented campaign/fixture tag [{tag}] on {label:?}"
+    );
+}
+
 fn assert_coreprop_opens(rows: &[(&str, &str)], build_xml: impl Fn(&str) -> String) {
     for &(label, val) in rows {
-        assert!(label.starts_with('[') && label.contains(']'), "missing campaign/fixture ID on {label:?}");
+        assert_documented_campaign_tag(label);
         let report = validate(&doc_with_core_xml(&build_xml(val)));
         assert_eq!(report.verdict, Verdict::Pass, "OPENS {label} ({val:?}): {report:?}");
         assert!(report.findings.is_empty(), "OPENS {label} ({val:?}): {:?}", report.findings);
@@ -8101,7 +8216,7 @@ fn assert_coreprop_opens(rows: &[(&str, &str)], build_xml: impl Fn(&str) -> Stri
 
 fn assert_coreprop_refuses(rows: &[(&str, &str, &str)], carrier_seg: &str, build_xml: impl Fn(&str) -> String) {
     for &(label, val, reason_leaf) in rows {
-        assert!(label.starts_with('[') && label.contains(']'), "missing campaign/fixture ID on {label:?}");
+        assert_documented_campaign_tag(label);
         let report = validate(&doc_with_core_xml(&build_xml(val)));
         assert_eq!(report.verdict, Verdict::Fail, "REFUSES {label} ({val:?}): {report:?}");
         let f = assert_finding(&report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
@@ -8115,7 +8230,7 @@ fn assert_coreprop_refuses(rows: &[(&str, &str, &str)], carrier_seg: &str, build
 
 #[test]
 fn coreprop_timestamp_exact_measured_table_end_to_end() {
-    // Exact auditable row counts matching RESULTS.md / BRIEF.md §3 (160) + RESULTS2.md (88 G-cells + CTRL).
+    // Exact auditable row counts matching RESULTS.md / BRIEF.md §3 (160) + RESULTS2.md (88 G-cells + CTRL) + RESULTS3.md (29 H-cells).
     assert_eq!(COREPROP_TRIAL_OPENS.len(), 16);
     assert_eq!(COREPROP_TRIAL_REFUSES.len(), 45);
     assert_eq!(COREPROP_TRIAL_OPENS.len() + COREPROP_TRIAL_REFUSES.len(), 61);
@@ -8144,7 +8259,17 @@ fn coreprop_timestamp_exact_measured_table_end_to_end() {
         + COREPROP_RESULTS2_CREATED_REFUSES.len()
         + prec_rows;
     assert_eq!(round2_cells, 88);
-    assert_eq!(round1_total + round2_cells, 248);
+
+    assert_eq!(COREPROP_RESULTS3_MODIFIED_OPENS.len(), 1);
+    assert_eq!(COREPROP_RESULTS3_CREATED_OPENS.len(), 3);
+    assert_eq!(COREPROP_RESULTS3_MODIFIED_REFUSES.len(), 20);
+    assert_eq!(COREPROP_RESULTS3_CREATED_REFUSES.len(), 5);
+    let round3_cells = COREPROP_RESULTS3_MODIFIED_OPENS.len()
+        + COREPROP_RESULTS3_CREATED_OPENS.len()
+        + COREPROP_RESULTS3_MODIFIED_REFUSES.len()
+        + COREPROP_RESULTS3_CREATED_REFUSES.len();
+    assert_eq!(round3_cells, 29);
+    assert_eq!(round1_total + round2_cells + round3_cells, 277);
 
     // §3.1 + §3.2 dcterms:modified trial [T] (61 rows) and post-trial campaigns (81 rows).
     assert_coreprop_opens(COREPROP_TRIAL_OPENS, core_xml_with_modified);
@@ -8162,6 +8287,12 @@ fn coreprop_timestamp_exact_measured_table_end_to_end() {
     assert_coreprop_opens(COREPROP_RESULTS2_CREATED_OPENS, core_xml_with_created);
     assert_coreprop_refuses(COREPROP_RESULTS2_MODIFIED_REFUSES, "dcterms-modified", core_xml_with_modified);
     assert_coreprop_refuses(COREPROP_RESULTS2_CREATED_REFUSES, "dcterms-created", core_xml_with_created);
+
+    // RESULTS3 all 29 H01–H29 cells.
+    assert_coreprop_opens(COREPROP_RESULTS3_MODIFIED_OPENS, core_xml_with_modified);
+    assert_coreprop_opens(COREPROP_RESULTS3_CREATED_OPENS, core_xml_with_created);
+    assert_coreprop_refuses(COREPROP_RESULTS3_MODIFIED_REFUSES, "dcterms-modified", core_xml_with_modified);
+    assert_coreprop_refuses(COREPROP_RESULTS3_CREATED_REFUSES, "dcterms-created", core_xml_with_created);
 
     // RESULTS2 PREC structural shapes [G82]–[G86] on dcterms:modified.
     let digits_300 = "1".repeat(300);
