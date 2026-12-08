@@ -13,7 +13,7 @@ use wordcraft_collab_adapter::relay::MockRelay;
 use wordcraft_collab_adapter::seam::{RefusalCode, Role, Session};
 use wordcraft_collab_adapter::session::DocSession;
 use wordcraft_doc::props::CharProps;
-use wordcraft_doc::{Block, Cell, Document, Paragraph, Path, Run, StoryRef, Table};
+use wordcraft_doc::{Block, Cell, Document, ListKind, Paragraph, Path, Run, StoryRef, Table};
 
 fn document(texts: &[&str]) -> Document {
     let mut doc = Document::new();
@@ -335,6 +335,33 @@ fn formatting_crosses_the_relay_and_a_stale_run_list_is_refused() {
     alice.sync().expect("alice syncs");
     let seen = alice.doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
     assert_eq!(seen.props.align, Some(wordcraft_doc::props::Align::Center), "the paragraph properties reached alice");
+}
+
+#[test]
+fn two_clients_apply_lists_and_the_numbering_converges() {
+    let base = document(&["One", "Two", "Three"]);
+    let ids = wordcraft_collab_adapter::ids::IdMap::bind(&base, 0);
+    let blocks: Vec<BlockId> = (0..3).filter_map(|index| ids.id_at(index)).collect();
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    // The first list is created from the same document on both sides: the ids the edit carries
+    // are the ones every replica computes, so both join one definition.
+    alice.apply_list(&blocks[..2], ListKind::Bullet, 0).expect("alice bullets two paragraphs");
+    bob.sync().expect("bob syncs");
+    assert_eq!(alice.doc.numbering.nums, bob.doc.numbering.nums, "both replicas hold the same definitions");
+    assert_eq!(alice.doc.numbering.nums.len(), 1);
+    assert_eq!(relay.document().expect("the relay document").numbering.nums, alice.doc.numbering.nums);
+
+    // A different kind gets the next free id, not the bullet list's.
+    bob.apply_list(&blocks[2..], ListKind::Numbered, 0).expect("bob numbers the third");
+    alice.sync().expect("alice syncs");
+    assert_eq!(alice.doc.numbering.nums, bob.doc.numbering.nums);
+    assert_eq!(alice.doc.numbering.nums.len(), 2);
+    assert_ne!(alice.doc.numbering.nums[0].id, alice.doc.numbering.nums[1].id);
+    assert_eq!(alice.text(), bob.text());
+    assert_eq!(body_text(&alice.doc), ["One", "Two", "Three"]);
 }
 
 #[test]

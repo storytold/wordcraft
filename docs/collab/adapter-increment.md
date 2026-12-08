@@ -29,16 +29,17 @@ So this crate names the seam itself, in the RFC's vocabulary, and nothing else:
 | module | lines | what it does |
 |---|---|---|
 | `seam` | 170 | the trait: join at a role and a sequence point, ordered submission against the version applied, the operations after that version, presence per peer, the text a removal orphaned. `RefusalCode` says why a submission did not land. |
-| `ids` | 476 | session node ids: every node of the body — a block, a table row, a cell and the paragraphs inside it — numbered alike on every replica; a peer's own ids minted in the space the relay grants it (RFC-0020 constraint 3); paths rebased by id after a structural edit; a gone id is refused, never re-pointed. |
-| `edit` | 631 | eight edits — insert text, delete a range, remove a paragraph, insert one, replace a paragraph's formatting, insert or remove a table row, insert or remove a grid column — applied through the document's own primitives; each reports the inverse a per-user undo stack stores; every refusal is decided before the document changes. |
-| `relay` | 333 | the in-process backend the cases run against: one sequence number that outlives a peer's handle, the journal a reconnect replays, one authoritative role per peer, presence latest-wins, and the stale rule (a text edit built behind another change of the same paragraph is refused and retried, never applied out of order). |
-| `session` | 228 | a replica: joins, applies what the relay sequenced in that order, submits against the version it applied, replays only the tail on reconnect, rebuilds from the document only when the journal refuses the point, refuses a viewer before a submission leaves the process. |
+| `ids` | 500 | session node ids: every node of the body — a block, a table row, a cell and the paragraphs inside it — numbered alike on every replica; a peer's own ids minted in the space the relay grants it (RFC-0020 constraint 3); paths rebased by id after a structural edit; a gone id is refused, never re-pointed. |
+| `edit` | 970 | the edits — text, a fragment, a paragraph or block, formatting, table geometry, a list — applied through the document's own primitives; each reports the inverse a per-user undo stack stores; every refusal is decided before the document changes. |
+| `relay` | 380 | the in-process backend the cases run against: one sequence number that outlives a peer's handle, the journal a reconnect replays, one authoritative role per peer, presence latest-wins, and scope locks: the last version that wrote a paragraph or a table's shape refuses an edit built before it as `Stale`, never applied out of order. |
+| `session` | 260 | a replica: joins, applies what the relay sequenced in that order, submits against the version it applied, replays only the tail on reconnect, rebuilds from the document only when the journal refuses the point, refuses a viewer before a submission leaves the process, and resolves the list id a list edit carries. |
 
 The document model is `wordcraft_doc::Document`; nothing here re-encodes a part it does not model.
-The body only: parts, lists and the fragment-carrying text inverse stay with the collaboration
-branch's `collab-doc` and move behind the same seam next, not in this change.
+The body only: part stories (footnotes, text boxes) are not edited directly; an object that a
+session or an undo carries keeps the story id it had, and a part the model does not read still
+round-trips byte for byte.
 
-## The five cases (`tests/conformance.rs`)
+## The first five cases (`tests/conformance.rs`)
 
 | case | what it shows |
 |---|---|
@@ -50,14 +51,14 @@ branch's `collab-doc` and move behind the same seam next, not in this change.
 
 ## What this increment does not restore
 
-Two gaps are named here rather than fixed, because both need per-character or per-fragment data
-that this increment's payloads do not carry:
+Two gaps were named here rather than fixed, because both need per-character or per-fragment data
+that the first increment's payloads did not carry. The third increment (§ below) closed the first;
+the second stays open:
 
-- **An inverse restores text only.** `Effect::inverse` of a removal re-creates the paragraph with
+- **An inverse restored text only.** The first increment's removal re-created the paragraph with
   default paragraph and character properties and without the non-text content the removal dropped;
-  a deleted range's inverse re-inserts its characters without their formatting. The undo stack
-  must not present these as a full restore until the fragment-carrying inverse (the branch's
-  `collab-doc`) sits behind the same seam.
+  a deleted range's inverse re-inserted its characters without their formatting. Increment 3's
+  fragment-carrying inverse replaced both.
 - **Accepted typing that another peer's removal takes away is not in the recovery list.** The list
   holds the text of edits the relay *refused* (`Gone`): an insertion under a removed anchor, a text
   edit whose paragraph is gone. When a paragraph that already holds somebody's accepted typing is
@@ -98,19 +99,60 @@ What is deliberately not here, and why:
 - **Paragraph insertion and removal inside a cell.** A cell paragraph can be edited and formatted,
   but the two top-level paragraph edits still check for a top-level path. The ids and the walk are
   in place; the edit variant is a next-increment change.
-- **Lists, parts, comments and tracked changes.** Unchanged from the first increment.
+- **Lists, parts, comments and tracked changes.** Lists and the fragment-carrying inverse arrive in
+  increment 3; part stories, comments and tracked changes are still not edited by the adapter.
 
 Conformance cases added (`tests/conformance.rs`): formatting crosses the relay and a run list that
 does not cover the text is refused without a sequence number; two clients type in different cells,
 a row insert lands on both and a cell keeps its id across the shift; a removed row comes back with
 its content through its inverse on both replicas.
 
+## The third increment: fragment-carrying inverses, lists and scope locks (2026-12-08)
+
+The first gap of the first increment is closed and lists join the seam. The same document half,
+three changes:
+
+- **A deletion and a block removal restore everything, not only characters.** `Edit::DeleteRange`
+  carries a `TextFragment` — the removed span's stored text, the runs clipped to it and the inline
+  objects wholly inside it. Its inverse, `Edit::InsertFragment`, splices the fragment into the
+  paragraph directly (not through a paste), so a picture, field, note reference or text-box anchor
+  comes back with the formatting and the story id it had. `Edit::RemoveBlock`'s inverse is
+  `Edit::InsertBlock`, carrying the removed block and the ids of every node inside it
+  (`ids::block_node_paths`); a replay therefore mints no id and a restored table (or paragraph)
+  keeps the identities the session knew. A deletion over an object is no longer refused.
+- **Lists are document-level definitions, so the edit names one.** `Edit::ApplyList` carries the
+  list id and abstract id it attaches to; `DocSession::list_target` reuses a list of the same
+  `ListKind` (`Numbering::find_kind`) or computes the next free ids from the document at the
+  caller's version. `ensure_list` creates the definition when it is absent and refuses `Stale` when
+  another kind already took the id, so two peers never join different lists under one number. The
+  inverse `Edit::RestoreList` puts every paragraph's previous numbering back and drops the
+  definition it created when nothing else references it; its own inverse is the same `ApplyList`,
+  so undo of an undo recreates the same list id. Lists on paragraphs that are gone are refused
+  `Gone`, never re-pointed.
+- **Scope locks formalise the ordering.** `Edit::scopes` names the paragraph a text, formatting,
+  fragment or list edit depends on, and the table a positional row/column edit depends on. The
+  relay keeps one map from scope to the last version that wrote it and refuses an edit built before
+  that version as `Stale`; a block removed by an acknowledged structural edit is still checked
+  first and answered `Gone`, so its text reaches the author's recovery list. The room lock is held
+  for the whole submission, so the version guard is a logical lock: no interleaving inside an
+  edit, and no half-applied command.
+
+Parts are carried, not edited: an object restored by a fragment keeps its part id, a text box's
+story is not re-adopted, and the hundred-page case still round-trips a custom XML part byte for
+byte. Editing text inside a part story, merged cells and content-carrying column removal remain
+below.
+
+Tests: 38 unit (five new: block paths, a deleted object and its runs returning, a list's creation
+and its inverse dropping it, a taken list id of another kind being `Stale`, and a redo recreating
+the definition) and 9 conformance (the new one: two clients apply different list kinds and both
+numbering tables converge, the relay's copy included).
+
 ## What the next increment owes
 
 1. The shared contract supersedes `seam::Session`; the adapter delegates instead of declaring.
-2. The rest of the branch's document half: lists, parts, the fragment-carrying text inverse, merged
-   cells and content-carrying column removal.
-3. Scope locks for commands that do not commute, and the `crdt.*` passthrough for text once `Texts`
-   exists; this increment orders text and formatting through the relay and says so.
-4. The cabinet commit surface (`commit` → `committed {version, etag}`, a stale etag refused, a
+2. Merged cells, merge/split and content-carrying column removal, with the exact restore data the
+   collaboration branch's `collab-doc` carries; paragraph insertion and removal inside a cell.
+3. Part stories (footnotes, text boxes) addressed like the body, comments and tracked changes.
+4. The `crdt.*` passthrough for text once `Texts` exists.
+5. The cabinet commit surface (`commit` → `committed {version, etag}`, a stale etag refused, a
    `409` offering the room's bytes as a copy) and the lease, in the web/desktop wiring.

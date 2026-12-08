@@ -20,7 +20,7 @@
 //! caller rebuilds the edit against the paragraph's text after syncing — resubmitting the same
 //! bytes can address characters somebody else inserted.
 
-use wordcraft_doc::{Document, Path, StoryRef};
+use wordcraft_doc::{Document, ListKind, Path, StoryRef, free_id};
 
 use crate::edit::{Edit, apply, column_cells_created};
 use crate::ids::{BlockId, IdMap, row_paths};
@@ -140,6 +140,36 @@ impl DocSession {
         let ids = self.ids.allocate_many(column_cells_created(current, index).saturating_mul(2))?;
         self.submit(Edit::InsertColumn { table, index, ids })?;
         Ok(index)
+    }
+
+    /// The list an application of `kind` should use: an existing list of that kind, or the ids of
+    /// the definition this replica's next [`DocSession::apply_list`] creates.
+    ///
+    /// The ids are read from the document this replica has applied, so every replica at the same
+    /// version computes the same ones. When another peer already took them for a different kind,
+    /// the relay refuses the edit `Stale`: sync and ask again.
+    pub fn list_target(&self, kind: ListKind) -> Result<(u32, u32), Refusal> {
+        let numbering = &*self.doc.numbering;
+        if let Some(num) = numbering.find_kind(kind) {
+            let abstract_id = numbering
+                .num(num)
+                .map(|entry| entry.abstract_id)
+                .ok_or_else(|| Refusal::new(RefusalCode::Unsupported, "the matching list has no numbering definition to attach to"))?;
+            return Ok((num, abstract_id));
+        }
+        let abstract_id = free_id(numbering.abstracts.iter().map(|entry| entry.id).max(), numbering.abstracts.iter().map(|entry| entry.id), 0)
+            .ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "the document has no free abstract list id"))?;
+        let num = free_id(numbering.nums.iter().map(|entry| entry.id).max(), numbering.nums.iter().map(|entry| entry.id), 1)
+            .ok_or_else(|| Refusal::new(RefusalCode::BadRequest, "the document has no free list number"))?;
+        Ok((num, abstract_id))
+    }
+
+    /// Make `blocks` items at `level` of a list of `kind`, creating the definition the first time
+    /// this kind is used. The edit carries the list id, so every replica attaches to one list and
+    /// the definition converges with the paragraphs.
+    pub fn apply_list(&mut self, blocks: &[BlockId], kind: ListKind, level: u8) -> Result<u64, Refusal> {
+        let (num, abstract_id) = self.list_target(kind)?;
+        self.submit(Edit::ApplyList { blocks: blocks.to_vec(), level, kind, num, abstract_id })
     }
 
     /// Apply every operation the relay sequenced after this replica's version.

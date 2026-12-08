@@ -25,10 +25,13 @@
 //! The adapter addresses every node of the body, not only the top-level blocks: a table, its rows,
 //! its cells and the paragraphs inside a cell each carry an id ([`ids`]), so typing in a cell is an
 //! ordinary text edit and a table edit names the table by id. This increment edits text, character
-//! and paragraph formatting, and the table structure it can reverse exactly — row insert and
-//! remove, column insert, and the removal of a plain empty column. Parts, lists, merged cells,
-//! content-carrying column removal and the fragment-carrying text inverse stay app-side and move
-//! behind the same seam next.
+//! and paragraph formatting, the table structure it can reverse exactly — row insert and remove,
+//! column insert, and the removal of a plain empty column — built-in lists, and the fragments a
+//! deletion and a block removal put back: the removed runs and inline objects, and the removed
+//! block with the ids its nodes had. [`edit::Scope`] names the parts two commands may not share,
+//! and the relay refuses an edit built before the last writer as `Stale`. Part stories are carried
+//! through fragments but not edited directly; merged cells and content-carrying column removal
+//! stay app-side and move behind the same seam next.
 //!
 //! ## The conformance cases
 //!
@@ -47,7 +50,7 @@ pub mod relay;
 pub mod seam;
 pub mod session;
 
-pub use edit::{Edit, EditError, Effect, FormatPatch, apply};
+pub use edit::{Edit, EditError, Effect, FormatPatch, Scope, TextFragment, apply};
 pub use ids::{BlockId, IdMap};
 pub use relay::{MockClient, MockRelay};
 pub use seam::{Accepted, Delivery, Join, Peer, Recovered, Refusal, RefusalCode, Role, Session};

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use wordcraft_doc::Document;
 
-use crate::edit::{Edit, EditError, apply};
+use crate::edit::{Edit, EditError, Scope, apply};
 use crate::ids::{BlockId, IdMap};
 use crate::seam::{Accepted, Delivery, Join, Peer, Recovered, Refusal, RefusalCode, Role, Session};
 
@@ -138,10 +138,10 @@ struct Room {
     ids: IdMap,
     head: u64,
     journal: Vec<Delivery>,
-    /// The version that last changed each block's text, for the stale rule.
-    touched: BTreeMap<BlockId, u64>,
-    /// The version that last changed each table's shape, for the positional-table rule.
-    restructured: BTreeMap<BlockId, u64>,
+    /// The version that last wrote each scope, for the stale rule: an edit built before it is
+    /// refused rather than applied over a change it did not see. A scope is the paragraph a text,
+    /// formatting or list edit names, or the table a positional row/column edit names.
+    locks: BTreeMap<Scope, u64>,
     roles: BTreeMap<String, Role>,
     presence: BTreeMap<String, Option<String>>,
     replicas: BTreeMap<String, u8>,
@@ -155,8 +155,7 @@ impl Room {
             ids,
             head: 0,
             journal: Vec::new(),
-            touched: BTreeMap::new(),
-            restructured: BTreeMap::new(),
+            locks: BTreeMap::new(),
             roles: BTreeMap::new(),
             presence: BTreeMap::new(),
             replicas: BTreeMap::new(),
@@ -191,30 +190,42 @@ impl Room {
     }
 
     fn submit(&mut self, peer: &str, edit: Edit, base: u64) -> Result<Accepted, Refusal> {
-        if let Some(block) = edit.text_block()
-            && self.ids.path(block).is_some()
-            && self.touched.get(&block).is_some_and(|version| *version > base)
-        {
-            return Err(Refusal::new(RefusalCode::Stale, format!("the paragraph {} changed after version {base}", block)));
+        // A block that a structural edit removed is gone, not stale: the text the edit carried
+        // comes back to its author through `Recovered`, and the block is never resurrected under
+        // the id that used to name it. This check goes before the scope locks so a removal always
+        // wins over an older text or formatting edit.
+        let gone = edit.text_block().filter(|block| self.ids.path(*block).is_none()).or_else(|| {
+            edit.scopes().into_iter().find_map(|scope| match scope {
+                Scope::Paragraph(block) if self.ids.path(block).is_none() => Some(block),
+                _ => None,
+            })
+        });
+        if let Some(block) = gone {
+            if let Some((block, text)) = recoverable(&edit) {
+                self.recovered.entry(peer.to_owned()).or_default().push(Recovered {
+                    block,
+                    text: text.to_owned(),
+                    detail: "the block this edit addressed was removed before it was sequenced".to_owned(),
+                });
+            }
+            return Err(Refusal::new(RefusalCode::Gone, format!("the block {block} was removed by an acknowledged edit")));
         }
-        // A row or column is named by its position, which means one row only against the table
-        // shape its author saw. A shape change after their version makes the index point at a
-        // different row, and the edit is refused rather than applied to the wrong one; edits that
-        // address a block by id stay valid across an unrelated text change.
-        if let Some(container) = edit.container()
-            && self.restructured.get(&container).is_some_and(|version| *version > base)
-        {
-            return Err(Refusal::new(RefusalCode::Stale, format!("the table {container} changed shape after version {base}")));
+        // A scope lock is the last version that wrote the scope. An edit built before it saw a
+        // state the edit's offsets or positions no longer describe, so it is refused rather than
+        // applied over the change; the author syncs and rebuilds it.
+        for scope in edit.scopes() {
+            if let Some(version) = self.locks.get(&scope)
+                && *version > base
+            {
+                return Err(Refusal::new(RefusalCode::Stale, format!("{scope:?} changed after version {base}")));
+            }
         }
         match apply(&mut self.doc, &mut self.ids, &edit) {
             Ok(_) => {
                 self.head = self.head.saturating_add(1);
                 let version = self.head;
-                if let Some(block) = edit.text_block() {
-                    self.touched.insert(block, version);
-                }
-                if let Some(container) = edit.container() {
-                    self.restructured.insert(container, version);
+                for scope in edit.scopes() {
+                    self.locks.insert(scope, version);
                 }
                 self.journal.push(Delivery { version, author: peer.to_owned(), edit });
                 Ok(Accepted { version })
@@ -230,6 +241,7 @@ impl Room {
                 Err(Refusal::new(RefusalCode::Gone, "the block was removed by an acknowledged edit"))
             }
             Err(EditError::Unsupported) => Err(Refusal::new(RefusalCode::Unsupported, "the adapter does not model this block or edit")),
+            Err(EditError::Stale) => Err(Refusal::new(RefusalCode::Stale, "the edit was built on a document state that has since changed")),
             Err(error @ (EditError::BadOffset | EditError::LastParagraph | EditError::Mismatch | EditError::Exhausted)) => {
                 Err(Refusal::new(RefusalCode::BadRequest, error.to_string()))
             }
@@ -264,7 +276,7 @@ mod tests {
     use crate::ids::{IdMap, row_paths};
     use crate::seam::Role;
     use wordcraft_doc::props::CharProps;
-    use wordcraft_doc::{Block, Paragraph, Table};
+    use wordcraft_doc::{Block, ListKind, Paragraph, Table};
 
     fn document(texts: &[&str]) -> Document {
         let mut doc = Document::new();
@@ -344,6 +356,24 @@ mod tests {
         let mut extra = relay.connect("peer-256");
         let refused = extra.join(Role::Viewer, None).expect_err("no replica number is left");
         assert_eq!(refused.code, RefusalCode::NoReplica);
+    }
+
+    #[test]
+    fn a_list_edit_locks_the_paragraph_against_an_older_text_edit() {
+        let base = document(&["one", "two"]);
+        let ids = IdMap::bind(&base, 0);
+        let one = ids.id_at(0).expect("an id");
+        let relay = MockRelay::new(base);
+        let mut alice = relay.connect("alice");
+        alice.join(Role::Editor, None).expect("alice joins");
+        let mut bob = relay.connect("bob");
+        bob.join(Role::Editor, None).expect("bob joins");
+
+        alice.submit(Edit::ApplyList { blocks: vec![one], level: 0, kind: ListKind::Bullet, num: 1, abstract_id: 1 }, 0).expect("the list lands");
+        let stale = bob.submit(Edit::InsertText { block: one, at: 0, text: "b".into() }, 0).expect_err("the paragraph changed after bob's base");
+        assert_eq!(stale.code, RefusalCode::Stale);
+        bob.submit(Edit::InsertText { block: one, at: 0, text: "b".into() }, 1).expect("the rebuilt edit lands");
+        assert_eq!(relay.head(), 2);
     }
 
     #[test]

@@ -319,6 +319,20 @@ fn index_row(ids: &mut IdMap, table_path: &mut Vec<u32>, index: usize, row: &Row
     table_path.pop();
 }
 
+/// The paths, relative to the block's own path, of every node a [`Block`] holds.
+///
+/// The block itself is `[]`; a paragraph carries nothing else, and a table adds its rows (`[r]`),
+/// the cells of each (`[r, c]`) and the blocks inside those (`[r, c, b, …]`, recursively for a
+/// nested table). A block restored from an inverse hands back one id per path in this order;
+/// [`block_ids`] in [`crate::edit`] captures them before the removal.
+pub fn block_node_paths(block: &Block) -> Vec<Vec<u32>> {
+    let mut out = vec![Vec::new()];
+    if let Block::Table(table) = block {
+        table_paths(&[], table, &mut out, 1);
+    }
+    out
+}
+
 /// The paths, relative to the row's own path, of every node a [`Row`] holds.
 ///
 /// The order is the one a join numbers nodes in: the row itself (`[]`), then each cell (`[c]`)
@@ -421,6 +435,20 @@ mod tests {
         assert!(ids.id_for(&[1, 0, 1]).is_some(), "a cell");
         assert!(ids.id_for(&[1, 0, 1, 0]).is_some(), "a paragraph in a cell");
         assert_eq!(ids.path(ids.id_for(&[1, 1, 0, 0]).expect("an id")), Some(&[1, 1, 0, 0][..]));
+    }
+
+    #[test]
+    fn a_block_carries_the_paths_of_every_node_it_holds() {
+        let table = Table::new(2, 1, 200.0);
+        let paths = block_node_paths(&Block::Table(table));
+        assert_eq!(paths.first(), Some(&Vec::new()), "the table itself is the first node");
+        assert!(paths.contains(&vec![0]), "row 0");
+        assert!(paths.contains(&vec![1, 0]), "the cell in row 1");
+        assert!(paths.contains(&vec![1, 0, 0]), "the paragraph inside that cell");
+        assert_eq!(paths.len(), 1 + 2 * (1 + 2), "a 2×1 table: itself, each row, cell and paragraph");
+
+        let paragraph = Paragraph::with_text("one", CharProps::default());
+        assert_eq!(block_node_paths(&Block::Para(paragraph)), vec![Vec::<u32>::new()], "a paragraph holds only itself");
     }
 
     #[test]
