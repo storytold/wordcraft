@@ -613,7 +613,7 @@ pub(super) fn spun(spin: Spin, rect: Rect, items: Vec<Draw>, out: &mut Vec<Draw>
 }
 
 /// Attach a link marker inside the current coordinate frame when `items` drew something.
-fn with_link(mut items: Vec<Draw>, rect: Rect, link: Option<&str>) -> Vec<Draw> {
+pub(super) fn with_link(mut items: Vec<Draw>, rect: Rect, link: Option<&str>) -> Vec<Draw> {
     if let Some(target) = link
         && !items.is_empty()
     {

@@ -109,14 +109,14 @@ impl Exporter<'_> {
                 Draw::Figure { draws, .. } => {
                     self.object_links_in(draws, transform, clip);
                 }
-                Draw::Clip { rect, items } => {
+                Draw::Clip { rect, items } if super::rect_path(rect).is_some() => {
                     let clipped = clip.intersect(bounds(rect));
                     self.object_links_in(items, transform, clipped);
                 }
-                Draw::Rotated { cx, cy, spin, items } => {
+                Draw::Rotated { cx, cy, spin, items } if super::ok(*cx) && super::ok(*cy) => {
                     self.object_links_in(items, transform * affine(spin.matrix(*cx, *cy)), clip);
                 }
-                Draw::Turned { x, y, turn, items } => {
+                Draw::Turned { x, y, turn, items } if super::ok(*x) && super::ok(*y) => {
                     self.object_links_in(items, transform * affine(Draw::turn_matrix(*turn, *x, *y)), clip);
                 }
                 _ => {}

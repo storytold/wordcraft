@@ -3722,6 +3722,14 @@ fn pdf_inline_shape_group_and_chart_links_use_their_drawn_frames() {
         }
     };
 
+    let empty_chart = InlineObject::Graphic {
+        w: 60.0,
+        h: 30.0,
+        alt: "Empty chart".into(),
+        float: Default::default(),
+        graphic: Arc::new(Graphic { kind: GraphicKind::Chart, w: 60.0, h: 30.0, items: Vec::new(), ..Default::default() }),
+    };
+
     let u_shape = "https://example.com/shape";
     let u_described = "https://example.com/described-shape";
     let u_rot_shape = "https://example.com/rotated-shape";
@@ -3748,8 +3756,9 @@ fn pdf_inline_shape_group_and_chart_links_use_their_drawn_frames() {
         object_para(chart(140.0, 60.0, Default::default()), Some(u_chart)),
         object_para(chart(90.0, 24.0, rot90), Some(u_rot_chart)),
         para_block(Paragraph::with_text("Ordinary text link", CharProps { link: Some(u_text.into()), ..Default::default() })),
-        // Unlinked and unsafe-target controls produce no annotations.
+        // Unlinked, empty, and unsafe-target controls produce no annotations.
         object_para(rect_shape(40.0, 20.0, Default::default()), None),
+        object_para(empty_chart, Some("https://example.com/empty-chart")),
         object_para(group(40.0, 20.0, Default::default(), None), Some("file:///refused-group")),
         object_para(chart(40.0, 20.0, Default::default()), Some("javascript:alert(1)")),
     ];

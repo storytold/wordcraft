@@ -1,5 +1,5 @@
 use super::glyphs::{Authors, check_box, text_color, upright_in_vertical};
-use super::objects::{graphic_draws, inline_rect, object_draws, spun};
+use super::objects::{graphic_draws, inline_rect, object_draws, spun, with_link};
 use super::options::DisplayOptions;
 use super::page::{char_box, stroke_of};
 use super::paint::Stroke;
@@ -729,10 +729,7 @@ fn inline_objects(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 object_draws(o, rect, Spin::default(), alpha, opts, link, out)
             }
             Some(InlineObject::Graphic { graphic, alt, .. }) => {
-                let mut items = graphic_draws(doc, graphic, rect, alpha);
-                if let Some(target) = link {
-                    items.push(Draw::Link { rect, target: target.to_string() });
-                }
+                let items = with_link(graphic_draws(doc, graphic, rect, alpha), rect, link);
                 let mut draws = Vec::new();
                 spun(spin, rect, items, &mut draws);
                 out.push(Draw::Figure { alt: alt.clone(), kind: Some(graphic.kind), draws })
