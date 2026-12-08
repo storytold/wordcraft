@@ -4261,6 +4261,54 @@ fn header_and_footer_link_annotations_are_tagged_on_every_page() {
     assert_eq!(top_roles, vec!["Div", "P", "Div", "Div", "P", "Div"], "header link before body, footer link after body");
 }
 
+/// A table that continues onto the next page: the rows there are read after page 1's footer link
+/// and page 2's header link, as a continued paragraph is (#8928).
+#[test]
+fn table_rows_on_the_next_page_are_read_after_the_footer_and_header_links() {
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::props::{HeightRule, RowProps};
+    use wordcraft_doc::{Cell, Row};
+
+    let header_props = CharProps { link: Some("https://header.example.com".into()), ..Default::default() };
+    let footer_props = CharProps { link: Some("https://footer.example.com".into()), ..Default::default() };
+    let mut d = Document::new();
+    let header_id = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Header site", header_props))]);
+    let footer_id = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(Paragraph::with_text("Footer site", footer_props))]);
+    d.last_section.headers.default = Some(header_id);
+    d.last_section.footers.default = Some(footer_id);
+    // A first row taller than most of the page pushes the second onto page 2.
+    let tall = Row {
+        props: RowProps { height: Some(640.0), height_rule: HeightRule::Exact, ..Default::default() },
+        cells: vec![Cell::with_text("Page one")],
+        ..Default::default()
+    };
+    let next = Row { cells: vec![Cell::with_text("Page two")], ..Default::default() };
+    d.body = vec![Arc::new(Block::Table(Table { grid: vec![200.0], rows: vec![tall, next], ..Default::default() }))];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2, "the second row goes to page 2");
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+    fn kids<'a>(d: &Dict<'a>) -> Vec<Dict<'a>> {
+        match d.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        }
+    }
+    let mut tops: Vec<Dict> = kids(&struct_tree);
+    while let [only] = tops.as_slice()
+        && only.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document")
+    {
+        tops = kids(only);
+    }
+    let top_roles: Vec<String> = tops.iter().map(|d| d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()).collect();
+    // Page 1 header link, page 1 rows, page 1 footer link, page 2 header link, page 2 rows,
+    // page 2 footer link.
+    assert_eq!(top_roles, vec!["Div", "Table", "Div", "Div", "Table", "Div"], "page 2's rows come after the links between the pages");
+}
+
 /// Neighbouring table cells carrying the same link URL keep separate Link elements, MCIDs, and
 /// OBJRs inside their own TD cells (both in RTL tables and when a right-aligned first cell puts
 /// the two runs within one em of each other).
