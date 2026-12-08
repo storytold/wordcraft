@@ -1,5 +1,7 @@
 //! Namespace-aware reader for already decoded XML parts, plus parse-level attribute taint.
 
+use std::collections::HashSet;
+
 use quick_xml::{
     Reader,
     events::{BytesStart, Event, attributes::Attribute},
@@ -324,10 +326,20 @@ impl<'a> XmlReader<'a> {
     }
 
     fn push(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<()> {
+        observation_contract! {
+            rules: "-";
+            collections: "type.HashSet*1";
+            scope: "namespace declarations on one element, capped by max_declarations_per_element";
+            loss: "declaration cap exceeded, malformed or duplicate namespace binding, or nesting overflow";
+            fallback: "poison duplicate or unreadable bindings as unknown/unresolved and return cap or nesting errors";
+            package_loss: "independent";
+        }
+
         let level = self.resolver.level().checked_add(1).ok_or_else(|| std::io::Error::other("XML namespace nesting overflow"))?;
         self.resolver.set_level(level);
         let cap = self.resolver.max_declarations_per_element();
         let mut count = 0;
+        let mut seen = HashSet::new();
         // Match quick-xml's resolver traversal. The callers check the original attributes
         // for syntax separately, which preserves the diagnostics on a malformed event.
         for attr in element.attributes().with_checks(false) {
@@ -339,10 +351,13 @@ impl<'a> XmlReader<'a> {
             count += 1;
             // Expand each declaration once. Resolving inherited names then borrows the URI
             // regardless of the size of the original spelling or the number of descendants.
-            // A value that cannot be fully resolved (an entity or character reference that does not
-            // expand, bad encoding) is not a namespace. Its spelling is never bound: a prefix becomes
-            // unknown, so consumers can neither match nor refute a URI with it.
-            let attr_val = attr_value(&attr);
+            // A duplicate namespace binding on the same start tag is poisoned (unresolved)
+            // rather than letting the later duplicate win. A value that cannot be fully resolved
+            // (an entity or character reference that does not expand, bad encoding) is not a
+            // namespace: its spelling is never bound, so consumers can neither match nor refute
+            // a URI with it.
+            let duplicate = !seen.insert(attr.key.into_inner());
+            let attr_val = (!duplicate).then(|| attr_value(&attr)).flatten();
             let value: &[u8] = match (attr_val.as_ref().and_then(AttrValue::operative), &prefix) {
                 (Some(uri), _) => uri.as_bytes(),
                 (None, PrefixDeclaration::Default) => UNRESOLVED_DEFAULT,
@@ -571,6 +586,38 @@ mod tests {
                 ("root".to_string(), Some("urn:outer".to_string()), false),
                 ("obscured".to_string(), None, true),
                 ("charref".to_string(), Some("urn:a&b".to_string()), false),
+            ]
+        );
+
+        // Duplicate default or named namespace bindings on a single start tag are poisoned
+        // (Unknown) rather than letting the later duplicate win or falling back to an outer scope.
+        let dup_default = concat!(
+            r#"<outer xmlns="urn:outer">"#,
+            r#"<dup xmlns="urn:a" xmlns="urn:b"><child/></dup>"#,
+            r#"<triple xmlns="urn:a" xmlns="urn:b" xmlns="urn:c"/>"#,
+            r#"</outer>"#,
+        );
+        assert_eq!(
+            resolve_inner(dup_default),
+            vec![
+                ("outer".to_string(), Some("urn:outer".to_string()), false),
+                ("dup".to_string(), None, true),
+                ("child".to_string(), None, true),
+                ("triple".to_string(), None, true),
+            ]
+        );
+
+        let dup_named = concat!(
+            r#"<p:outer xmlns:p="urn:outer">"#,
+            r#"<p:dup xmlns:p="urn:a" xmlns:p="urn:b"><p:child/></p:dup>"#,
+            r#"</p:outer>"#,
+        );
+        assert_eq!(
+            resolve_inner(dup_named),
+            vec![
+                ("outer".to_string(), Some("urn:outer".to_string()), false),
+                ("dup".to_string(), None, true),
+                ("child".to_string(), None, true),
             ]
         );
     }

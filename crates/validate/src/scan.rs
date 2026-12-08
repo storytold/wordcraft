@@ -3964,24 +3964,30 @@ fn nearest_binding(declared: &[Vec<String>], extra: &[String], pfx: &str) -> Bin
 fn declarations(attrs: &[Attribute]) -> Vec<String> {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*2";
+        collections: "type.HashSet*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
+    let mut seen = HashSet::new();
     let mut v = Vec::new();
     for a in attrs {
         if let Some(p) = a.key.as_ref().strip_prefix(b"xmlns:")
             && !p.is_empty()
         {
-            v.push(lossy(p));
+            let prefix = lossy(p);
+            if !seen.insert(p) {
+                v.push(format!("{UNRESOLVED_MARK}{prefix}"));
+                continue;
+            }
+            v.push(prefix.clone());
             // The declaration exists but its value cannot be expanded: unknown, not undeclared. An empty
             // value un-declares the prefix for the scope it opens.
             match crate::xml::attr_value_legacy(a) {
-                None => v.push(format!("{UNRESOLVED_MARK}{}", lossy(p))),
-                Some(value) if value.is_empty() => v.push(format!("{RESET_MARK}{}", lossy(p))),
+                None => v.push(format!("{UNRESOLVED_MARK}{prefix}")),
+                Some(value) if value.is_empty() => v.push(format!("{RESET_MARK}{prefix}")),
                 Some(_) => {}
             }
         }
@@ -5873,5 +5879,28 @@ mod tests {
         assert!(matches!(read_mc_ignorable(&attr(b"&#0;"), Some(&decls)), IgnorableAttr::DeliberatelyExpandedMalformedRef(ref v) if v == "\0"));
         assert!(matches!(read_mc_ignorable(&attr(b"&u;"), None), IgnorableAttr::Unreadable));
         assert!(matches!(read_mc_ignorable(&attr(b"&#0;"), None), IgnorableAttr::Unreadable));
+    }
+
+    #[test]
+    fn duplicate_xmlns_prefix_is_marked_unresolved_without_false_undeclared_prefix() {
+        let xml = r#"<p:elem xmlns:p="urn:a" xmlns:p="urn:b"/>"#;
+        let mut reader = XmlReader::new(xml);
+        let mut buf = Vec::new();
+        let ev = reader.read_event_into(&mut buf);
+        assert!(matches!(ev, Ok(Event::Empty(_))));
+        if let Ok(Event::Empty(e)) = ev {
+            let decls = own_declarations(&e);
+            assert!(nearest_binding(&[], &decls, "p") == Binding::Unresolved);
+        }
+
+        // Full scan_part reports XML-MALFORMED for the duplicate xmlns:p without a false XML-UNDECLARED-PREFIX.
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><p:elem xmlns:p="urn:a" xmlns:p="urn:b"/></w:body></w:document>"#,
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let scan = scan_part("word/document.xml", doc, PartRole::Main, &mut acc);
+        assert!(scan.malformed.is_some(), "duplicate xmlns:p must report malformed XML");
+        assert!(scan.unknown_prefixes.is_empty(), "duplicate xmlns:p must not report a false undeclared prefix: {:?}", scan.unknown_prefixes);
     }
 }
