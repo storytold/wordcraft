@@ -105,8 +105,8 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
     tree
 }
 
-/// The first row of each part of each table, by table, in reading order.
-type Starts = HashMap<(StoryRef, DocPath), VecDeque<usize>>;
+/// The first and last rows of each part of each table, by table, in reading order.
+type Starts = HashMap<(StoryRef, DocPath), VecDeque<(usize, usize)>>;
 
 fn part_starts(doc: &Document, nodes: &[StructNode], starts: &mut Starts) {
     for node in nodes {
@@ -114,7 +114,8 @@ fn part_starts(doc: &Document, nodes: &[StructNode], starts: &mut Starts) {
         // A part starts at its first body row: header rows repeat at the top of each page.
         let header_rows = doc.table(t.story, &t.path).map_or(0, |dt| dt.rows.iter().take_while(|r| r.props.header).count());
         let first = t.rows.iter().map(|r| r.index).find(|&i| i >= header_rows).or_else(|| t.rows.first().map(|r| r.index)).unwrap_or(0);
-        starts.entry((t.story, t.path.clone())).or_default().push_back(first);
+        let last = t.rows.last().map_or(0, |r| r.index);
+        starts.entry((t.story, t.path.clone())).or_default().push_back((first, last));
         for c in t.rows.iter().flat_map(|r| &r.cells) {
             part_starts(doc, &c.children, starts);
         }
@@ -184,8 +185,11 @@ fn into_tag_group(doc: &Document, node: StructNode, starts: &mut Starts) -> TagG
             // is a body row, so its cells get TD and not TH.
             let header_rows = doc_table.map(|dt| dt.rows.iter().take_while(|r| r.props.header).count()).unwrap_or(0);
             // A table continued on a later page is split (`insert_into_nodes`): a row span stops
-            // where the table's next part starts.
-            let until = starts.get_mut(&(t.story, t.path.clone())).and_then(VecDeque::pop_front);
+            // where the table's next part starts. A next part that goes no further down is a copy
+            // (a table in a repeated header row), not a continuation.
+            let last = t.rows.last().map_or(0, |r| r.index);
+            let until =
+                starts.get_mut(&(t.story, t.path.clone())).and_then(VecDeque::pop_front).filter(|&(_, end)| end > last).map(|(start, _)| start);
             let row_nodes = t
                 .rows
                 .into_iter()
