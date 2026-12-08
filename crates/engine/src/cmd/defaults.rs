@@ -1,4 +1,4 @@
-//! Set As Default and the Normal template (#4237, ADR 0001): the commands that save formatting
+//! Set As Default and the Normal template (#4237, ADR 0002): the commands that save formatting
 //! for new documents (Design › Set as Default, the Font, Paragraph and Page Setup dialogs' Set As
 //! Default, Modify Style › New documents based on this template), Reset, and
 //! [`Session::normal_document`], the one function every new blank document comes from.

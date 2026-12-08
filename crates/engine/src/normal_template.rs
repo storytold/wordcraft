@@ -1,4 +1,4 @@
-//! The Normal template (#4237, ADR 0001): the saved defaults every new blank document starts
+//! The Normal template (#4237, ADR 0002): the saved defaults every new blank document starts
 //! from. It is a WordCraft-written `Normal.dotx` (in the settings folder on the desktop, under
 //! its own `localStorage` key on the web), read with the same docx reader as any document.
 //!
