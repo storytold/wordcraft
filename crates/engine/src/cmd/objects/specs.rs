@@ -1,14 +1,42 @@
 use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, unalign};
 use super::group::{add_object, group, ungroup};
-use super::picture::{adjust, adjust_media, clear_lum, crop, original_media, recolor, relook, remove_background, reset, size};
+use super::picture::{
+    adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
+};
 use super::select::{
-    all_objects, alt_text, can_group, edit_obj, has_floating, has_group, has_movable, has_object, has_picture, has_placeable, has_shape,
-    has_shape_or_canvas, has_sizable, obj_size, objects_list, selected, with_float, with_obj,
+    all_objects, alt_text, can_group, edit_obj, has_any_movable, has_any_picture, has_any_shape, has_floating, has_group, has_movable, has_object,
+    has_picture, has_placeable, has_shape, has_shape_or_canvas, has_sizable, is_shape_or_canvas, obj_size, objects_list, selected_or_text_box,
+    target_objects, with_float, with_floats_matching, with_movable_floats, with_obj,
 };
 use super::shape::{NO_TEXT_BOX, can_link, has_text_box, link_text_box, set_text_body, shape_effects, text_box_target};
 use super::{CmdError, CommandSpec, InlineObject, Pos, Rgb, Selection, Spin, TextVert, VAlign, Wrap, WrapText, json, p, sel_result};
 use wordcraft_doc::picfx::PicFx;
 
+fn run_rotation(s: &mut crate::Session, v: &serde_json::Value, pred: impl Fn(&InlineObject) -> bool) -> crate::CmdResult {
+    let deg = p::req_f32(v, "degrees")?;
+    let (fh, fv) = (p::bool(v, "flipH"), p::bool(v, "flipV"));
+    with_floats_matching(s, pred, |f| {
+        let cur = f.spin();
+        f.set_spin(Spin::new(deg, fh.unwrap_or(cur.flip_h), fv.unwrap_or(cur.flip_v)));
+    })
+}
+
+/// Returns the section properties of the target object's anchor story (including text boxes anchored
+/// in a later body section or header/footer), falling back to `page::sect`.
+fn target_sect(s: &crate::Session) -> wordcraft_doc::SectionProps {
+    if let Some((pos, _)) = selected_or_text_box(s) {
+        let i = match pos.story {
+            wordcraft_doc::StoryRef::Body => s.doc.section_index_of(pos.path.0.first().copied().unwrap_or(0) as usize),
+            wordcraft_doc::StoryRef::Part(id) => crate::cmd::page::section_of_part(s, id),
+        };
+        if let Some((_, sp)) = s.doc.sections().get(i) {
+            return (*sp).clone();
+        }
+    }
+    crate::cmd::page::sect(s)
+}
+
+/// Returns all command specifications for objects (pictures, shapes, text boxes, and drawing canvases).
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("picture.size", "Size", "Picture Format › Size", size)
@@ -32,98 +60,112 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"text"?: string, "title"?: string, "decorative"?: bool} (the selected picture, shape, text box, group or chart)"#)
             .when(has_object),
         CommandSpec::new("picture.corrections", "Corrections", "Picture Format › Adjust", |s, v| {
-            let b = p::f32(v, "brightness").unwrap_or(0.0).clamp(-100.0, 100.0);
-            let c = p::f32(v, "contrast").unwrap_or(0.0).clamp(-100.0, 100.0);
-            let sharpen = p::f32(v, "sharpen").unwrap_or(0.0).clamp(-100.0, 100.0);
-            // Absolute from the original (like transparency): re-setting all three to 0
-            // restores the original pixels instead of stacking on the last pass.
-            // The file's own brightness and contrast (`fx`) are replaced, not stacked on.
-            let base = original_media(s)?;
-            adjust_media(s, &base, clear_lum, move |img| {
-                let mut img = img;
-                if b != 0.0 {
-                    img = image::DynamicImage::ImageRgba8(image::imageops::colorops::brighten(&img, (b * 2.55) as i32));
-                }
-                if c != 0.0 {
-                    img = image::DynamicImage::ImageRgba8(image::imageops::colorops::contrast(&img, c));
-                }
-                if sharpen > 0.0 {
-                    img = img.unsharpen(1.0 + sharpen / 50.0, 2);
-                } else if sharpen < 0.0 && (-sharpen / 25.0).is_normal() {
-                    // `blur` asserts on a subnormal width.
-                    img = img.blur(-sharpen / 25.0);
-                }
-                Ok(img)
+            each_picture(s, |s| {
+                let b = p::f32(v, "brightness").unwrap_or(0.0).clamp(-100.0, 100.0);
+                let c = p::f32(v, "contrast").unwrap_or(0.0).clamp(-100.0, 100.0);
+                let sharpen = p::f32(v, "sharpen").unwrap_or(0.0).clamp(-100.0, 100.0);
+                // Absolute from the original (like transparency): re-setting all three to 0
+                // restores the original pixels instead of stacking on the last pass.
+                // The file's own brightness and contrast (`fx`) are replaced, not stacked on.
+                let base = original_media(s)?;
+                adjust_media(s, &base, clear_lum, move |img| {
+                    let mut img = img;
+                    if b != 0.0 {
+                        img = image::DynamicImage::ImageRgba8(image::imageops::colorops::brighten(&img, (b * 2.55) as i32));
+                    }
+                    if c != 0.0 {
+                        img = image::DynamicImage::ImageRgba8(image::imageops::colorops::contrast(&img, c));
+                    }
+                    if sharpen > 0.0 {
+                        img = img.unsharpen(1.0 + sharpen / 50.0, 2);
+                    } else if sharpen < 0.0 && (-sharpen / 25.0).is_normal() {
+                        // `blur` asserts on a subnormal width.
+                        img = img.blur(-sharpen / 25.0);
+                    }
+                    Ok(img)
+                })
             })
         })
         .params(r#"{"brightness"?: -100..100, "contrast"?: -100..100, "sharpen"?: -100..100}"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.color", "Color", "Picture Format › Adjust", |s, v| {
-            let mode = p::str(v, "mode").unwrap_or("grayscale").to_string();
-            let sat = p::f32(v, "saturation").unwrap_or(100.0);
-            // Absolute from the original (like transparency): saturation 100 restores it.
-            // Color and Corrections are independent, as in Word: only Washout, which Word stores
-            // as brightness and contrast (`a:lum`), replaces the file's own (`fx`).
-            let base = original_media(s)?;
-            let fx: fn(&mut PicFx) = if mode == "washout" { clear_lum } else { |_| {} };
-            adjust_media(s, &base, fx, move |img| Ok(recolor(img, &mode, sat)))
+            each_picture(s, |s| {
+                let mode = p::str(v, "mode").unwrap_or("grayscale").to_string();
+                let sat = p::f32(v, "saturation").unwrap_or(100.0);
+                // Absolute from the original (like transparency): saturation 100 restores it.
+                // Color and Corrections are independent, as in Word: only Washout, which Word stores
+                // as brightness and contrast (`a:lum`), replaces the file's own (`fx`).
+                let base = original_media(s)?;
+                let fx: fn(&mut PicFx) = if mode == "washout" { clear_lum } else { |_| {} };
+                adjust_media(s, &base, fx, move |img| Ok(recolor(img, &mode, sat)))
+            })
         })
         .params(r#"{"mode": "grayscale|sepia|washout|blackAndWhite|saturation|tint", "saturation"?: 0..400}"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.iconColor", "Icon Color", "Picture Format › Adjust", |s, v| {
-            let c = p::str(v, "color").and_then(Rgb::parse).ok_or_else(|| CmdError::Params("`color` (RRGGBB) is required".into()))?;
-            // One colour everywhere, transparency kept: recolours an inserted icon or other
-            // one-colour line art without redrawing it.
-            adjust(s, move |img| {
-                let mut rgba = img.to_rgba8();
-                for px in rgba.pixels_mut() {
-                    px.0 = [c.0, c.1, c.2, px.0[3]];
-                }
-                Ok(image::DynamicImage::ImageRgba8(rgba))
+            each_picture(s, |s| {
+                let c = p::str(v, "color").and_then(Rgb::parse).ok_or_else(|| CmdError::Params("`color` (RRGGBB) is required".into()))?;
+                // One colour everywhere, transparency kept: recolours an inserted icon or other
+                // one-colour line art without redrawing it.
+                adjust(s, move |img| {
+                    let mut rgba = img.to_rgba8();
+                    for px in rgba.pixels_mut() {
+                        px.0 = [c.0, c.1, c.2, px.0[3]];
+                    }
+                    Ok(image::DynamicImage::ImageRgba8(rgba))
+                })
             })
         })
         .params(r#"{"color": "RRGGBB"}"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.effects", "Artistic Effects", "Picture Format › Adjust", |s, v| {
-            // One effect at a time, as in Word: a second one replaces the first (#2052).
-            let e = p::str(v, "effect").unwrap_or("blur").to_string();
-            relook(s, move |l| l.effect = (e != "none").then_some(e))
+            each_picture(s, |s| {
+                // One effect at a time, as in Word: a second one replaces the first (#2052).
+                let e = p::str(v, "effect").unwrap_or("blur").to_string();
+                relook(s, move |l| l.effect = (e != "none").then_some(e))
+            })
         })
         .params(r#"{"effect": "blur|sharpen|invert|posterize|pixelate|none"} (replaces the picture's effect)"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.transparency", "Transparency", "Picture Format › Adjust", |s, v| {
-            let t = p::f32(v, "percent").unwrap_or(50.0).clamp(0.0, 100.0);
-            // Absolute, not compounding: 0% is always the original pixels fully opaque.
-            // The base is the pre-edit original (kept for Reset Picture), so dragging a
-            // slider back and forth never fades what a previous pass already faded.
-            // (Combining with other pixel edits then re-setting transparency drops those
-            // edits; a full live-effect stack is future work.)
-            // The file's own transparency (`fx`, `a:alphaModFix`) is replaced too: it's baked
-            // into the pixels from here on.
-            let base = original_media(s)?;
-            adjust_media(s, &base, |fx: &mut PicFx| fx.transparency = 0, move |img| {
-                let mut rgba = img.to_rgba8();
-                for px in rgba.pixels_mut() {
-                    px.0[3] = (px.0[3] as f32 * (1.0 - t / 100.0)) as u8;
-                }
-                Ok(image::DynamicImage::ImageRgba8(rgba))
+            each_picture(s, |s| {
+                let t = p::f32(v, "percent").unwrap_or(50.0).clamp(0.0, 100.0);
+                // Absolute, not compounding: 0% is always the original pixels fully opaque.
+                // The base is the pre-edit original (kept for Reset Picture), so dragging a
+                // slider back and forth never fades what a previous pass already faded.
+                // (Combining with other pixel edits then re-setting transparency drops those
+                // edits; a full live-effect stack is future work.)
+                // The file's own transparency (`fx`, `a:alphaModFix`) is replaced too: it's baked
+                // into the pixels from here on.
+                let base = original_media(s)?;
+                adjust_media(s, &base, |fx: &mut PicFx| fx.transparency = 0, move |img| {
+                    let mut rgba = img.to_rgba8();
+                    for px in rgba.pixels_mut() {
+                        px.0[3] = (px.0[3] as f32 * (1.0 - t / 100.0)) as u8;
+                    }
+                    Ok(image::DynamicImage::ImageRgba8(rgba))
+                })
             })
         })
         .params(r#"{"percent": 0..100}"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.removeBackground", "Remove Background", "Picture Format › Adjust", |s, v| {
-            let tol = p::f32(v, "tolerance").unwrap_or(30.0).clamp(0.0, 255.0);
-            adjust(s, move |img| Ok(remove_background(img, tol)))
+            each_picture(s, |s| {
+                let tol = p::f32(v, "tolerance").unwrap_or(30.0).clamp(0.0, 255.0);
+                adjust(s, move |img| Ok(remove_background(img, tol)))
+            })
         })
         .params(r#"{"tolerance"?: 0..255}"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.compress", "Compress Pictures", "Picture Format › Adjust", |s, v| {
-            let max = p::u64(v, "maxPixels").unwrap_or(1600).clamp(32, 20000) as u32;
-            adjust(s, move |img| Ok(if img.width().max(img.height()) > max { img.resize(max, max, image::imageops::FilterType::Lanczos3) } else { img }))
+            each_picture(s, |s| {
+                let max = p::u64(v, "maxPixels").unwrap_or(1600).clamp(32, 20000) as u32;
+                adjust(s, move |img| Ok(if img.width().max(img.height()) > max { img.resize(max, max, image::imageops::FilterType::Lanczos3) } else { img }))
+            })
         })
         .params(r#"{"maxPixels"?: n}"#)
-        .when(has_picture),
-        CommandSpec::new("picture.reset", "Reset Picture", "Picture Format › Adjust", reset).when(has_picture),
+        .when(has_any_picture),
+        CommandSpec::new("picture.reset", "Reset Picture", "Picture Format › Adjust", |s, v| each_picture(s, |s| reset(s, v))).when(has_any_picture),
         CommandSpec::new("picture.change", "Change Picture", "Picture Format › Adjust", |s, v| {
             let bytes = if let Some(d) = p::str(v, "data") {
                 crate::cmd::insert::base64_decode(d).ok_or_else(|| CmdError::Params("bad base64".into()))?
@@ -158,23 +200,27 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"path"?: string, "data"?: base64}"#)
         .when(has_picture),
         CommandSpec::new("picture.style", "Picture Styles", "Picture Format › Picture Styles", |s, v| {
-            // A style replaces the picture's style and border, as Word's gallery does (#2052).
-            let style = p::str(v, "style").unwrap_or("simpleFrame").to_string();
-            relook(s, move |l| {
-                l.style = Some(style);
-                l.border = None;
+            each_picture(s, |s| {
+                // A style replaces the picture's style and border, as Word's gallery does (#2052).
+                let style = p::str(v, "style").unwrap_or("simpleFrame").to_string();
+                relook(s, move |l| {
+                    l.style = Some(style);
+                    l.border = None;
+                })
             })
         })
         .params(r#"{"style": "simpleFrame|thickFrame|rounded|softEdge|shadow"} (replaces the picture's style and border)"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("picture.border", "Picture Border", "Picture Format › Picture Styles", |s, v| {
-            let c = p::str(v, "color").and_then(Rgb::parse).unwrap_or(Rgb::BLACK);
-            let w = p::u64(v, "width").unwrap_or(4).clamp(1, 200) as u32;
-            // Replaces the picture's border, keeping its style (#2052).
-            relook(s, move |l| l.border = Some((c, w)))
+            each_picture(s, |s| {
+                let c = p::str(v, "color").and_then(Rgb::parse).unwrap_or(Rgb::BLACK);
+                let w = p::u64(v, "width").unwrap_or(4).clamp(1, 200) as u32;
+                // Replaces the picture's border, keeping its style (#2052).
+                relook(s, move |l| l.border = Some((c, w)))
+            })
         })
         .params(r#"{"color"?: "RRGGBB", "width"?: px} (replaces the picture's border)"#)
-        .when(has_picture),
+        .when(has_any_picture),
         CommandSpec::new("arrange.rotate", "Rotate", "Layout › Arrange", |s, v| {
             // Turns and flips are the object's angle and mirroring (DrawingML `a:xfrm`): the
             // picture's pixels are never rewritten. A flip mirrors what is on the page, so a
@@ -186,20 +232,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 "right" => Spin::new(90.0, false, false),
                 other => return Err(CmdError::Params(format!("unknown direction `{other}`"))),
             };
-            with_float(s, |f| f.set_spin(f.spin().within(by)))
+            with_movable_floats(s, |f| f.set_spin(f.spin().within(by)))
         })
         .params(r#"{"direction": "right|left|flipVertical|flipHorizontal"}  (turns 90° or mirrors the selected picture, shape or text box; its pixels are kept)"#)
-        .when(has_movable),
+        .when(has_any_movable),
         CommandSpec::new("arrange.rotation", "Rotation", "Layout › Arrange", |s, v| {
-            let deg = p::req_f32(v, "degrees")?;
-            let (fh, fv) = (p::bool(v, "flipH"), p::bool(v, "flipV"));
-            with_float(s, |f| {
-                let cur = f.spin();
-                f.set_spin(Spin::new(deg, fh.unwrap_or(cur.flip_h), fv.unwrap_or(cur.flip_v)));
-            })
+            run_rotation(s, v, |o| !matches!(o, InlineObject::Graphic { .. }) && o.is_drawing())
         })
         .params(r#"{"degrees": number, "flipH"?: bool, "flipV"?: bool}  (the exact angle, clockwise, of the selected picture, shape or text box; normalised to 0–360)"#)
-        .when(has_movable),
+        .when(has_any_movable),
         CommandSpec::new("arrange.wrap", "Wrap Text", "Layout › Arrange", |s, v| {
             let wrap: Wrap = serde_json::from_value(v.get("wrap").cloned().unwrap_or(json!("square"))).map_err(|e| CmdError::Params(e.to_string()))?;
             with_float(s, |f| f.wrap = wrap)
@@ -219,8 +260,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("arrange.position", "Position", "Layout › Arrange", |s, v| {
             let preset = p::str(v, "preset").unwrap_or("middleCenter").to_string();
             let (x, y) = (p::f32(v, "x"), p::f32(v, "y"));
-            let sect = crate::cmd::page::sect(s);
-            let size = selected(s).map(|(_, o)| obj_size(&o)).unwrap_or((72.0, 72.0));
+            let sect = target_sect(s);
+            let size = selected_or_text_box(s).map(|(_, o)| obj_size(&o)).unwrap_or((72.0, 72.0));
             with_float(s, |f| {
                 if f.wrap == Wrap::Inline {
                     f.wrap = Wrap::Square;
@@ -241,8 +282,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("arrange.sendBackward", "Send Backward", "Layout › Arrange", |s, _| with_float(s, |f| f.wrap = Wrap::BehindText)).when(has_placeable),
         CommandSpec::new("arrange.align", "Align", "Layout › Arrange", |s, v| {
             let h = p::str(v, "value").unwrap_or("center").to_string();
-            let tw = crate::cmd::page::sect(s).text_width();
-            let w = selected(s).map(|(_, o)| obj_size(&o).0).unwrap_or(72.0);
+            let tw = target_sect(s).text_width();
+            let w = selected_or_text_box(s).map(|(_, o)| obj_size(&o).0).unwrap_or(72.0);
             with_float(s, |f| {
                 if f.wrap == Wrap::Inline {
                     f.wrap = Wrap::Square;
@@ -297,31 +338,91 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"index"?: n}"#)
         .pure(),
         CommandSpec::new("shape.outline", "Shape Outline", "Shape Format › Shape Styles", |s, v| {
-            let c = p::str(v, "color").and_then(Rgb::parse);
-            let w = p::f32(v, "width").map(|w| w.clamp(0.0, 72.0));
-            with_obj(s, |o| {
-                if let InlineObject::Shape { stroke, stroke_width, extra, .. } = o {
-                    *stroke = c;
-                    // A colour chosen here replaces an outline gradient from a file.
-                    extra.outline_fill = None;
-                    if let Some(w) = w {
-                        *stroke_width = w;
-                    }
-                } else if let Some(style) = crate::cmd::canvas::style_mut(o) {
-                    style.stroke = c;
-                    if let Some(w) = w {
-                        style.stroke_width = w;
-                    }
+            let color = match v.get("color") {
+                None => None,
+                Some(serde_json::Value::Null) => Some(None),
+                Some(_) => {
+                    let hex = p::str(v, "color")
+                        .and_then(Rgb::parse)
+                        .ok_or_else(|| CmdError::Params("`color`: \"RRGGBB\" or null".into()))?;
+                    Some(Some(hex))
                 }
-            })
+            };
+            let w = p::f32(v, "width").map(|w| w.clamp(0.0, 72.0));
+            let dash = match v.get("dash") {
+                None => None,
+                Some(val) => {
+                    let d = val.as_str().ok_or_else(|| {
+                        CmdError::Params(
+                            "`dash`: \"solid|dot|dash|lgDash|dashDot|lgDashDot|lgDashDotDot|sysDash|sysDot|sysDashDot|sysDashDotDot\"".into(),
+                        )
+                    })?;
+                    let parsed = wordcraft_doc::line_dash::LineDash::from_ooxml(d);
+                    if d != "solid" && parsed.is_solid() {
+                        return Err(CmdError::Params(format!("unknown `dash` preset `{d}`")));
+                    }
+                    Some(parsed)
+                }
+            };
+            let cap = match v.get("cap") {
+                None => None,
+                Some(val) => {
+                    let c = val.as_str().ok_or_else(|| CmdError::Params("`cap`: \"flat|rnd|sq\"".into()))?;
+                    let parsed = wordcraft_doc::connector::LineCap::from_ooxml(c);
+                    if c != "flat" && parsed.is_flat() {
+                        return Err(CmdError::Params(format!("unknown `cap` style `{c}`")));
+                    }
+                    Some(parsed)
+                }
+            };
+            let targets = target_objects(s, is_shape_or_canvas);
+            if targets.is_empty() {
+                return Err(CmdError::Disabled("no shape selected".into()));
+            }
+            let mut last = serde_json::Value::Null;
+            for (pos, _) in &targets {
+                let o = edit_obj(s, pos, |o| {
+                    if let InlineObject::Shape { stroke, stroke_width, extra, .. } = o {
+                        if let Some(c) = color {
+                            *stroke = c;
+                            // A colour chosen here replaces an outline gradient from a file.
+                            extra.outline_fill = None;
+                        }
+                        if let Some(w) = w {
+                            *stroke_width = w;
+                        }
+                        if let Some(d) = dash.clone() {
+                            extra.dash = d;
+                        }
+                        if let Some(cp) = cap {
+                            extra.cap = cp;
+                        }
+                    } else if let Some(style) = crate::cmd::canvas::style_mut(o) {
+                        if let Some(c) = color {
+                            style.stroke = c;
+                        }
+                        if let Some(w) = w {
+                            style.stroke_width = w;
+                        }
+                    }
+                })?;
+                last = serde_json::to_value(o).unwrap_or(serde_json::Value::Null);
+            }
+            Ok(json!({"object": last, "count": targets.len()}))
         })
-        .params(r#"{"color": "RRGGBB" | null, "width"?: pt}  (a selected drawing canvas: its border)"#)
+        .params(r#"{"color"?: "RRGGBB" | null, "width"?: pt, "dash"?: "solid|dot|dash|lgDash|dashDot|lgDashDot|lgDashDotDot|sysDash|sysDot|sysDashDot|sysDashDotDot", "cap"?: "flat|rnd|sq"}  (a selected drawing canvas: its border)"#)
         .when(has_shape_or_canvas),
+        CommandSpec::new("shape.size", "Size", "Shape Format › Size", shape_size)
+            .params(r#"{"width"?: pt, "height"?: pt, "lockAspect"?: bool, "scale"?: percent} (resizes the selected shapes, text boxes, and drawing canvases, or the active text box)"#)
+            .when(has_shape_or_canvas),
+        CommandSpec::new("shape.rotation", "Rotation", "Shape Format › Arrange", |s, v| run_rotation(s, v, is_shape_or_canvas))
+            .params(r#"{"degrees": number, "flipH"?: bool, "flipV"?: bool}  (rotates the selected shapes, text boxes, and drawing canvases, or the active text box)"#)
+            .when(has_shape_or_canvas),
         CommandSpec::new("shape.effects", "Shape Effects", "Shape Format › Shape Styles", shape_effects)
             .params(
                 r#"{"shadow"?: preset|{"preset"?, "color"?: "RRGGBB", "transparency"?: %, "blur"?: pt, "distance"?: pt, "angle"?: deg}|null, "glow"?: pt|{"color"?: "RRGGBB", "size"?: pt, "transparency"?: %}|null, "softEdge"?: pt|null}  (shadow presets: offsetBottomRight, offsetBottom, offsetBottomLeft, offsetRight, offsetCenter, offsetLeft, offsetTopRight, offsetTop, offsetTopLeft; an omitted key is left as it is; applies to every shape in the selection)"#,
             )
-            .when(has_shape),
+            .when(has_any_shape),
         CommandSpec::new("shape.change", "Change Shape", "Shape Format › Insert Shapes", |s, v| {
             let kind: wordcraft_doc::para::ShapeKind = serde_json::from_value(v.get("kind").cloned().unwrap_or(json!("rectangle"))).map_err(|e| CmdError::Params(e.to_string()))?;
             with_obj(s, |o| {

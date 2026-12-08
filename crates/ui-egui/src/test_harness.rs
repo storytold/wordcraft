@@ -10,6 +10,10 @@
 //! Use [`builder`] instead of `egui_kittest::Harness::builder()` (the framework lint `test/kit`
 //! flags direct use); chain `with_size`, `with_step_dt` and the rest on the result as before.
 //! [`builder_with`] takes a custom install spec, e.g. a memory clipboard or a fake system.
+//!
+//! A test of the whole app window builds with `build_eframe(|_| app)`: the harness then runs the app
+//! as the desktop driver does (the `eframe::App` impl below), handing the runtime the app's input
+//! before every pass, the build pass included.
 
 use craft::ui::InstallSpec;
 use egui_kittest::HarnessBuilder;
@@ -33,34 +37,57 @@ pub(crate) fn builder<S>() -> HarnessBuilder<S> {
 /// Like [`builder`], with the install spec `spec` makes (called when the context is set up).
 pub(crate) fn builder_with<S>(spec: impl FnOnce() -> InstallSpec + 'static) -> HarnessBuilder<S> {
     egui_kittest::Harness::builder().with_context_setup(move |ctx| {
-        // Before the runtime's plugin: egui runs input hooks in registration order, and the runtime's key stage reads
-        // the input this hands it.
-        ctx.add_plugin(HandOver);
         // A frame may draw a file name or language name in CJK on its first pass; a CI runner has no CJK font.
         cjk_stand_in(ctx);
         craft::ui::shell::embed::install(ctx, spec(), &crate::ui_fonts(Lang::EN)).expect("the craft runtime installs on a fresh test context");
     })
 }
 
-thread_local! {
-    /// The input the app made in the last pass ([`driver_logic`]), waiting for the next pass to start.
-    static PENDING: std::cell::RefCell<Option<craft::ui::runtime::frame::FrameInput>> = const { std::cell::RefCell::new(None) };
+/// Like [`builder`], with custom interface fonts (e.g. a recording `FontCandidates` spy).
+pub(crate) fn builder_with_fonts<S>(fonts: impl FnOnce() -> craft::ui::fonts::UiFonts<'static> + 'static) -> HarnessBuilder<S> {
+    egui_kittest::Harness::builder().with_context_setup(move |ctx| {
+        cjk_stand_in(ctx);
+        craft::ui::shell::embed::install(ctx, install_spec(), &fonts()).expect("the craft runtime installs on a fresh test context");
+    })
 }
 
-/// Hands the runtime the input [`driver_logic`] left, before the next pass begins (egui's input hook runs
-/// before `begin_pass`). The runtime refuses input during a pass, and a kittest harness has no eframe
-/// `raw_input_hook` to give it at the right time.
-struct HandOver;
+/// Recording `FontCandidates` spy that delegates to `SystemCandidates` while capturing the
+/// script tags requested on demand.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct RecordingCandidates {
+    scripts: std::sync::Mutex<Vec<String>>,
+}
 
-impl egui::Plugin for HandOver {
-    fn debug_name(&self) -> &'static str {
-        "wordcraft::test_harness::HandOver"
+#[cfg(not(target_arch = "wasm32"))]
+impl RecordingCandidates {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { scripts: std::sync::Mutex::new(Vec::new()) })
     }
 
-    fn input_hook(&mut self, ctx: &egui::Context, _input: &mut egui::RawInput) {
-        if let Some(input) = PENDING.with(|p| p.borrow_mut().take()) {
-            craft::ui::runtime::frame::set_input(ctx, input);
+    pub(crate) fn scripts(&self) -> Vec<String> {
+        self.scripts.lock().map(|guard| guard.clone()).unwrap_or_default()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl craft::ui::fonts::FontCandidates for RecordingCandidates {
+    fn files(&self, script: &str, han: Option<craft::i18n::Han>) -> Vec<std::path::PathBuf> {
+        if let Ok(mut scripts) = self.scripts.lock() {
+            scripts.push(script.to_owned());
         }
+        craft::ui::fonts::SystemCandidates.files(script, han)
+    }
+
+    fn covers(&self, data: &[u8], c: char) -> Option<u32> {
+        craft::ui::fonts::SystemCandidates.covers(data, c)
+    }
+
+    fn pending(&self) -> bool {
+        craft::ui::fonts::SystemCandidates.pending()
+    }
+
+    fn wake_when_ready(&self, wake: craft::host::Wake) {
+        craft::ui::fonts::SystemCandidates.wake_when_ready(wake);
     }
 }
 
@@ -83,11 +110,12 @@ pub(crate) fn context_with(spec: impl FnOnce() -> InstallSpec) -> egui::Context 
     ctx
 }
 
-/// One frame of `h` as the app's driver runs it: the runtime is first handed the input the app makes
-/// (`WordApp::frame_input`: the command catalog, each command's state, the fired commands), as
-/// eframe's raw-input hook does (`embed::before_input`). `Harness::step` and `run_steps` skip the
-/// hook, so a command-bound control is named by its command id and a clicked control's command never
-/// runs. A test that finds such a control by its label, or needs its command to run, steps here.
+/// One frame of `h`, a harness built with a ui closure, as the app's driver runs it: the runtime is first handed the
+/// input the app makes (`WordApp::frame_input`: the command catalog, each command's state, the fired commands), as
+/// eframe's raw-input hook does (`embed::before_input`). On such a harness `Harness::step` and `run_steps` skip the
+/// hook, so a command-bound control is named by its command id and a clicked control's command never runs. A test
+/// that finds such a control by its label, or needs its command to run, steps here. A `build_eframe` harness hands
+/// the input itself on every step.
 pub(crate) fn frame(h: &mut egui_kittest::Harness<'_, crate::WordApp>) {
     let ctx = h.ctx.clone();
     craft::ui::shell::embed::before_input(&ctx, |out| h.state_mut().frame_input(out));
@@ -153,14 +181,21 @@ pub(crate) fn logic(ctx: &egui::Context, app: &mut crate::WordApp) {
     craft::ui::shell::embed::logic(ctx, || app.close_decision());
 }
 
-/// [`logic`] for a kittest closure, where the harness's `step` and `run_steps` skip eframe's input hook: the app
-/// makes its input (`WordApp::frame_input`) at the head of the pass, and the runtime takes it when the next pass
-/// begins (it refuses input during a pass), so command states, fired commands and focus requests reach the
-/// passes after it, one frame behind. Needs a harness from [`builder`] or [`builder_with`].
-pub(crate) fn driver_logic(ctx: &egui::Context, app: &mut crate::WordApp) {
-    let input = app.frame_input(craft::ui::runtime::frame::take_output(ctx));
-    PENDING.with(|p| *p.borrow_mut() = Some(input));
-    logic(ctx, app);
+/// The app as the desktop driver runs it (apps/wordcraft's `eframe::App`), for a `build_eframe` harness: kittest
+/// calls the raw-input hook before every pass, so each pass has the app's input (the root env with the host, the
+/// command states, the fired commands), as in production.
+impl eframe::App for crate::WordApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _raw: &mut egui::RawInput) {
+        craft::ui::shell::embed::before_input(ctx, |out| self.frame_input(out));
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        logic(ctx, self);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::WordApp::ui(self, ui);
+    }
 }
 
 /// One frame of `app` on a bare context from [`context`], as the app's driver runs it: the runtime is handed the
@@ -180,5 +215,62 @@ pub(crate) fn pass(ctx: &egui::Context, app: &mut crate::WordApp, input: egui::R
 pub(crate) fn frames(h: &mut egui_kittest::Harness<'_, crate::WordApp>, n: usize) {
     for _ in 0..n {
         frame(h);
+    }
+}
+
+/// A font catalog scanned synchronously from the bundled `assets/fonts/` directory, with no
+/// host system fonts or background font service.
+pub(crate) fn fixed_catalog() -> std::sync::Arc<craft::font_manager::Catalog> {
+    use craft::font_manager::Catalog;
+    use craft::font_manager::craft_font_catalog::{FontEnv, Os};
+    let env = FontEnv { os: Os::None, ..Default::default() };
+    let catalog = std::sync::Arc::new(Catalog::new(env).with_font_service(false));
+    catalog.set_app_dirs(vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")]);
+    catalog.rescan();
+    assert!(catalog.is_ready(), "fixed font catalog scanned synchronously");
+    assert!(catalog.families().iter().any(|f| f == "Inter"), "fixed catalog loaded assets/fonts");
+    catalog
+}
+
+/// Evaluate whether a test missing an embedded `script` face should skip under
+/// `CRAFT_FONTS_REQUIRED` (`None` / `""` skips, `"1"` fails, any other value fails naming the
+/// variable and accepted values).
+fn should_skip_missing_script(test: &str, script: &str, required: Option<&str>) -> bool {
+    match required {
+        None | Some("") => {
+            eprintln!("SKIPPED ({test}): no embedded {script} face in CRAFT_FONTS (set CRAFT_FONTS_DIR)");
+            true
+        }
+        Some("1") => panic!("{test}: missing embedded {script} face in CRAFT_FONTS (CRAFT_FONTS_REQUIRED=1)"),
+        Some(other) => panic!("{test}: invalid CRAFT_FONTS_REQUIRED={other:?}; accepted values are empty/unset (skip) or \"1\" (require)"),
+    }
+}
+
+/// Skip `test` when no embedded `craft-fonts` face covers `script`, unless `CRAFT_FONTS_REQUIRED`
+/// requires or rejects the value.
+pub(crate) fn skip_without_embedded_script(test: &str, script: &str) -> bool {
+    if crate::app::fonts::CRAFT_FONTS.iter().any(|f| f.has_script(script)) {
+        return false;
+    }
+    let required = std::env::var("CRAFT_FONTS_REQUIRED").ok();
+    should_skip_missing_script(test, script, required.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_missing_script;
+
+    #[test]
+    fn craft_fonts_required_controls_skip_and_rejects_unknown_values() {
+        assert!(should_skip_missing_script("t", "Arab", None));
+        assert!(should_skip_missing_script("t", "Arab", Some("")));
+
+        let required_err = std::panic::catch_unwind(|| should_skip_missing_script("t", "Arab", Some("1"))).unwrap_err();
+        let required_msg = required_err.downcast_ref::<String>().map(String::as_str).unwrap_or("");
+        assert!(required_msg.contains("CRAFT_FONTS_REQUIRED=1"), "{required_msg}");
+
+        let invalid_err = std::panic::catch_unwind(|| should_skip_missing_script("t", "Arab", Some("yes"))).unwrap_err();
+        let invalid_msg = invalid_err.downcast_ref::<String>().map(String::as_str).unwrap_or("");
+        assert!(invalid_msg.contains("CRAFT_FONTS_REQUIRED") && invalid_msg.contains("\"1\""), "{invalid_msg}");
     }
 }
