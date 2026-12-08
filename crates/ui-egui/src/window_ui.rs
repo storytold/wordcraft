@@ -172,6 +172,7 @@ impl WordApp {
                 agents: _,
             pass_roots: _,
             capture_token: _,
+            file_panel_queue: _,
             fallback_chooser: _,
             // The current command's origin, set and cleared around it.
             ime_origin: _,
