@@ -941,7 +941,32 @@ impl<'r> Builder<'r> {
         false
     }
 
+    /// Ends the current table's implicit row group (rows outside any `thead`, `tbody` or
+    /// `tfoot`) with its open row and cell, as a stray `</tbody>`, `<caption>`, `<colgroup>`
+    /// or `<col>` does. A table flattened at the depth limit still owns these tags.
+    fn close_implicit_group(&mut self) {
+        let Some(table) = self.find_open(|e| e.name == "table", |_| false) else { return };
+        if self.tables.is_empty() || self.stack.get(table).is_none_or(|e| e.kind != ElKind::Table) {
+            return;
+        }
+        let inside = self.stack.get(table + 1..).unwrap_or_default();
+        if inside.iter().any(|e| e.kind == ElKind::RowGroup) {
+            return;
+        }
+        if let Some(k) = inside.iter().position(|e| matches!(e.kind, ElKind::Tr | ElKind::Cell)) {
+            self.pop_to(table + 1 + k);
+        }
+        if let Some(t) = self.tables.last_mut()
+            && (t.row.is_some() || t.rows.len() > t.group_start)
+        {
+            t.finish_group();
+        }
+    }
+
     fn close_implicitly(&mut self, name: &str, is_table_part: bool) {
+        if matches!(name, "caption" | "colgroup" | "col") {
+            self.close_implicit_group();
+        }
         if matches!(name, "thead" | "tbody" | "tfoot") && !self.tables.is_empty() {
             // Row-group end tags, like row and cell end tags, can be omitted.
             // A table flattened at the depth limit still owns its row-group tags.
@@ -1211,7 +1236,11 @@ impl<'r> Builder<'r> {
         } else if name == "tr" {
             self.find_open(|e| e.kind == ElKind::Tr, |e| e.kind == ElKind::Table)
         } else if matches!(name, "thead" | "tbody" | "tfoot") {
-            self.find_open(|e| e.name == name, |e| e.name == "table")
+            let open = self.find_open(|e| e.name == name, |e| e.name == "table");
+            if open.is_none() {
+                self.close_implicit_group();
+            }
+            open
         } else {
             self.find_open(|e| e.name == name, |e| !crosses && matches!(e.kind, ElKind::Table | ElKind::Cell))
         };

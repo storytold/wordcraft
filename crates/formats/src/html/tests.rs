@@ -682,6 +682,33 @@ fn zero_rowspan_stops_at_explicit_and_implicit_row_group_ends() {
 }
 
 #[test]
+fn a_stray_tbody_end_closes_the_implicit_row_group() {
+    // The rows before `</tbody>` form one implicit group, the rows after it another.
+    let f = parse("<table><tr><td rowspan=0>A<td>B<tr><td>C</tbody><tr><td>D<td>E</table>");
+    let FBlock::Table(t) = &f.blocks[0] else { panic!() };
+    assert_eq!(t.rows.len(), 3);
+    assert_eq!(t.rows[0][0].rowspan, 2);
+    assert!(t.rows[1][0].covered);
+    assert_eq!(t.rows[1][1].text(), "C");
+    assert_eq!(t.rows[2].len(), 2);
+    assert!(!t.rows[2][0].covered);
+    assert_eq!(t.rows[2][0].text(), "D");
+}
+
+#[test]
+fn a_caption_inside_a_row_group_closes_the_implicit_group() {
+    let f = parse("<table><tr><td rowspan=0>A<td>B<tr><td>C<caption>Title</caption><tr><td>D<td>E</table>");
+    let Some(FBlock::Table(t)) = f.blocks.iter().find(|b| matches!(b, FBlock::Table(_))) else { panic!() };
+    assert_eq!(t.rows.len(), 3);
+    assert_eq!(t.rows[0][0].rowspan, 2);
+    assert!(t.rows[1][0].covered);
+    assert_eq!(t.rows[1][1].text(), "C");
+    assert_eq!(t.rows[2].len(), 2);
+    assert!(!t.rows[2][0].covered);
+    assert_eq!(t.rows[2][0].text(), "D");
+}
+
+#[test]
 fn zero_rowspan_uses_its_own_table_and_preserves_other_spans() {
     let f = parse(
         "<table><tbody><tr><td rowspan=0>Outer<td><table><tbody><tr><td rowspan=0>Inner<td>A<tr><td>B</tbody></table>\
