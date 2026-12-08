@@ -103,3 +103,36 @@ impl ThumbSource<ThumbKey> for TemplateThumbs {
         ThumbRender::Ready(egui::ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &pixels))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #4237: the blank tile follows the stored template, so one saved by another window redraws it (and shows its
+    /// page); the other templates' pictures stay.
+    #[test]
+    fn the_blank_tile_follows_the_stored_template() {
+        let store = wordcraft_engine::normal_template::MemoryStore::new();
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.session.normal_store = Some(store.clone());
+        let (blank, other) = (ThumbKey::Template("blank".into()), ThumbKey::Template("letter".into()));
+        let request = ThumbRequest::for_cell(64.0, 1.0);
+        let shape = |source: &TemplateThumbs| match source.render(&blank, &request) {
+            ThumbRender::Ready(image) => image.size,
+            _ => panic!("the blank tile renders"),
+        };
+        let before = TemplateThumbs::of(&app, &egui::Context::default());
+        let was = (before.revision(&blank, &request), before.revision(&other, &request));
+
+        // Another window saves the template: this one's commands never ran.
+        let mut elsewhere = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+        elsewhere.normal_store = Some(store);
+        elsewhere.run("layout.orientation", &json!({"value": "landscape"})).unwrap();
+        elsewhere.run("layout.setDefault", &json!({})).unwrap();
+
+        let after = TemplateThumbs::of(&app, &egui::Context::default());
+        assert!(after.revision(&blank, &request) != was.0, "the blank tile is redrawn");
+        assert!(after.revision(&other, &request) == was.1, "the others keep their picture");
+        assert!(shape(&after)[0] > shape(&after)[1], "and shows the landscape page");
+    }
+}
