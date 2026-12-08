@@ -8190,15 +8190,46 @@ const DOCUMENTED_CAMPAIGN_TAGS: &[&str] = &[
     "CTRL",
 ];
 
-fn assert_documented_campaign_tag(label: &str) {
-    let tag = label
+const COREPROP_RESULTS2_PREC_LABELS: [&str; 5] = [
+    "[G82] G82-prec-long300-nochild",
+    "[G83] G83-prec-long300-child",
+    "[G84] G84-prec-canon-child",
+    "[G85] G85-prec-child-only",
+    "[G86] G86-prec-longtail",
+];
+
+fn extract_campaign_tag(label: &str) -> &str {
+    label
         .strip_prefix('[')
         .and_then(|rest| rest.split_once(']'))
         .map(|(tag, _)| tag)
-        .unwrap_or_else(|| panic!("missing bracketed campaign/fixture ID on {label:?}"));
-    let is_numbered_g = tag.strip_prefix('G').and_then(|n| n.parse::<u16>().ok()).is_some_and(|n| (1..=89).contains(&n) && n != 19);
-    let is_numbered_h = tag.strip_prefix('H').and_then(|n| n.parse::<u16>().ok()).is_some_and(|n| (1..=29).contains(&n));
+        .unwrap_or_else(|| panic!("missing bracketed campaign/fixture ID on {label:?}"))
+}
+
+fn is_exact_two_digit_tag(tag: &str, prefix: u8, lo: u8, hi: u8) -> bool {
+    let b = tag.as_bytes();
+    if b.len() != 3 || b[0] != prefix || !b[1].is_ascii_digit() || !b[2].is_ascii_digit() {
+        return false;
+    }
+    let n = (b[1] - b'0') * 10 + (b[2] - b'0');
+    (lo..=hi).contains(&n)
+}
+
+fn assert_documented_campaign_tag(label: &str) {
+    let tag = extract_campaign_tag(label);
+    let is_numbered_g = is_exact_two_digit_tag(tag, b'G', 1, 89) && tag != "G19";
+    let is_numbered_h = is_exact_two_digit_tag(tag, b'H', 1, 29);
     assert!(is_numbered_g || is_numbered_h || DOCUMENTED_CAMPAIGN_TAGS.contains(&tag), "undocumented campaign/fixture tag [{tag}] on {label:?}");
+}
+
+fn assert_unique_exact_tags<'a>(labels: impl IntoIterator<Item = &'a str>, prefix: u8, lo: u8, hi: u8, exclude: Option<&str>, expected: usize) {
+    let mut seen = std::collections::BTreeSet::new();
+    for label in labels {
+        let tag = extract_campaign_tag(label);
+        assert!(is_exact_two_digit_tag(tag, prefix, lo, hi) && exclude != Some(tag), "invalid campaign tag [{tag}] on {label:?}");
+        assert!(seen.insert(tag), "duplicate campaign tag [{tag}] on {label:?}");
+    }
+    assert_eq!(seen.len(), expected);
 }
 
 fn assert_coreprop_opens(rows: &[(&str, &str)], build_xml: impl Fn(&str) -> String) {
@@ -8248,13 +8279,26 @@ fn assert_coreprop_measured_row_counts() {
     assert_eq!(COREPROP_RESULTS2_CREATED_OPENS.len(), 1);
     assert_eq!(COREPROP_RESULTS2_MODIFIED_REFUSES.len(), 69);
     assert_eq!(COREPROP_RESULTS2_CREATED_REFUSES.len(), 11);
-    let prec_rows = 5; // [G82], [G83], [G84], [G85], [G86]
+    let prec_rows = COREPROP_RESULTS2_PREC_LABELS.len(); // [G82], [G83], [G84], [G85], [G86]
     let round2_cells = COREPROP_RESULTS2_MODIFIED_OPENS.len()
         + COREPROP_RESULTS2_CREATED_OPENS.len()
         + COREPROP_RESULTS2_MODIFIED_REFUSES.len()
         + COREPROP_RESULTS2_CREATED_REFUSES.len()
         + prec_rows;
     assert_eq!(round2_cells, 88);
+    assert_unique_exact_tags(
+        COREPROP_RESULTS2_MODIFIED_OPENS
+            .iter()
+            .chain(COREPROP_RESULTS2_CREATED_OPENS)
+            .map(|&(label, _)| label)
+            .chain(COREPROP_RESULTS2_MODIFIED_REFUSES.iter().chain(COREPROP_RESULTS2_CREATED_REFUSES).map(|&(label, _, _)| label))
+            .chain(COREPROP_RESULTS2_PREC_LABELS),
+        b'G',
+        1,
+        89,
+        Some("G19"),
+        88,
+    );
 
     assert_eq!(COREPROP_RESULTS3_MODIFIED_OPENS.len(), 1);
     assert_eq!(COREPROP_RESULTS3_CREATED_OPENS.len(), 3);
@@ -8265,6 +8309,18 @@ fn assert_coreprop_measured_row_counts() {
         + COREPROP_RESULTS3_MODIFIED_REFUSES.len()
         + COREPROP_RESULTS3_CREATED_REFUSES.len();
     assert_eq!(round3_cells, 29);
+    assert_unique_exact_tags(
+        COREPROP_RESULTS3_MODIFIED_OPENS
+            .iter()
+            .chain(COREPROP_RESULTS3_CREATED_OPENS)
+            .map(|&(label, _)| label)
+            .chain(COREPROP_RESULTS3_MODIFIED_REFUSES.iter().chain(COREPROP_RESULTS3_CREATED_REFUSES).map(|&(label, _, _)| label)),
+        b'H',
+        1,
+        29,
+        None,
+        29,
+    );
     assert_eq!(round1_total + round2_cells + round3_cells, 277);
 }
 
@@ -8272,11 +8328,11 @@ fn assert_coreprop_prec_and_package_rows() {
     // RESULTS2 PREC structural shapes [G82]–[G86] on dcterms:modified.
     let digits_300 = "1".repeat(300);
     let prec_cases: &[(&str, String, &str)] = &[
-        ("[G82] G82-prec-long300-nochild", digits_300.clone(), "overlong"),
-        ("[G83] G83-prec-long300-child", format!("{digits_300}<probe:child/>"), "nested-child"),
-        ("[G84] G84-prec-canon-child", "2026-12-02T15:04:05Z<probe:child/>".to_string(), "nested-child"),
-        ("[G85] G85-prec-child-only", "<probe:child/>".to_string(), "nested-child"),
-        ("[G86] G86-prec-longtail", format!("2026-12-02T15:04:05Z{}", "1".repeat(260)), "overlong"),
+        (COREPROP_RESULTS2_PREC_LABELS[0], digits_300.clone(), "overlong"),
+        (COREPROP_RESULTS2_PREC_LABELS[1], format!("{digits_300}<probe:child/>"), "nested-child"),
+        (COREPROP_RESULTS2_PREC_LABELS[2], "2026-12-02T15:04:05Z<probe:child/>".to_string(), "nested-child"),
+        (COREPROP_RESULTS2_PREC_LABELS[3], "<probe:child/>".to_string(), "nested-child"),
+        (COREPROP_RESULTS2_PREC_LABELS[4], format!("2026-12-02T15:04:05Z{}", "1".repeat(260)), "overlong"),
     ];
     assert_eq!(prec_cases.len(), 5);
     for (label, inner, reason_leaf) in prec_cases {
