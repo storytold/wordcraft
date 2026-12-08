@@ -317,6 +317,9 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         while s.doc.body.get(i + 1).and_then(|b| b.as_para()).is_some_and(is_list_entry) {
             s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
         }
+        // The pages are read from the layout: one kept from before the entries went (a contents
+        // table updated just before leaves one) has every caption that many blocks further on.
+        s.touch();
         let lines = entries_for(s, &kind);
         let width = crate::cmd::page::sect(s).text_width();
         for (k, (text, hanging)) in lines.into_iter().enumerate() {
