@@ -851,15 +851,6 @@ impl<'a> MceProjector<'a> {
     /// the projector's active delta stacks. `mc:MustUnderstand` is explicitly ignored per
     /// measured Windows Word behaviour (critic-probes M1/M2, 2026-12-05).
     fn push_scope_attrs(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<Result<(), BudgetLimit>> {
-        observation_contract! {
-            rules: "-";
-            collections: "field.ignorable_strip_uris*3,field.process_content_rules*2";
-            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
-            loss: "malformed XML or event, depth, or MCE scope-table budget";
-            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
-            package_loss: "independent";
-        }
-
         for attr_res in element.attributes() {
             let attr = attr_res?;
             if attr.key.as_namespace_binding().is_some() {
@@ -868,56 +859,13 @@ impl<'a> MceProjector<'a> {
             let (attr_ns, attr_local) = self.reader.resolver().resolve_attribute(attr.key);
             match (attr_ns, attr_local.as_ref()) {
                 (ResolveResult::Bound(Namespace(ns)), b"Ignorable") if ns == NS_MC.as_bytes() => {
-                    // AttrValue (PR 3) is not on main yet: normalize via quick-xml and treat
-                    // any unresolvable general entity as an unresolved Ignorable scope.
-                    let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) else {
-                        self.unresolved_ignorable_depth += 1;
-                        continue;
-                    };
-                    for prefix in split_xml_whitespace(&value) {
-                        let Some(uri) = resolve_prefix(self.reader.resolver(), prefix) else {
-                            self.unresolved_ignorable_depth += 1;
-                            continue;
-                        };
-                        // ECMA-376 Part 3 §10.1.1: the MC namespace itself is never ignorable.
-                        if uri == NS_MC.as_bytes() || classify_ignorable(uri) == IgnorableAction::Keep {
-                            continue;
-                        }
-                        if !self.ignorable_strip_uris.iter().any(|entry| entry.as_slice() == uri) {
-                            if self.ignorable_strip_uris.len() >= MAX_SCOPE_ENTRIES {
-                                return Ok(Err(BudgetLimit::Scope));
-                            }
-                            self.ignorable_strip_uris.push(uri.to_vec());
-                        }
+                    if let Err(limit) = self.push_ignorable_attr(&attr) {
+                        return Ok(Err(limit));
                     }
                 }
                 (ResolveResult::Bound(Namespace(ns)), b"ProcessContent") if ns == NS_MC.as_bytes() => {
-                    let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) else {
-                        self.unresolved_process_content_depth += 1;
-                        continue;
-                    };
-                    for token in split_xml_whitespace(&value) {
-                        let Some((prefix, local_name)) = token.split_once(':') else {
-                            self.unresolved_process_content_depth += 1;
-                            continue;
-                        };
-                        if prefix.is_empty() || local_name.is_empty() || local_name.find(':').is_some() {
-                            self.unresolved_process_content_depth += 1;
-                            continue;
-                        }
-                        let Some(uri) = resolve_prefix(self.reader.resolver(), prefix) else {
-                            self.unresolved_process_content_depth += 1;
-                            continue;
-                        };
-                        if self.process_content_rules.len() >= MAX_SCOPE_ENTRIES {
-                            return Ok(Err(BudgetLimit::Scope));
-                        }
-                        let target = if local_name == "*" {
-                            ProcessContentTarget::Wildcard
-                        } else {
-                            ProcessContentTarget::Local(local_name.as_bytes().to_vec())
-                        };
-                        self.process_content_rules.push(ProcessContentRule { namespace_uri: uri.to_vec(), target });
+                    if let Err(limit) = self.push_process_content_attr(&attr) {
+                        return Ok(Err(limit));
                     }
                 }
                 (ResolveResult::Bound(Namespace(ns)), b"MustUnderstand") if ns == NS_MC.as_bytes() => {
@@ -934,6 +882,77 @@ impl<'a> MceProjector<'a> {
             }
         }
         Ok(Ok(()))
+    }
+
+    fn push_ignorable_attr(&mut self, attr: &quick_xml::events::attributes::Attribute<'_>) -> Result<(), BudgetLimit> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.ignorable_strip_uris*3";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        // AttrValue (PR 3) is not on main yet: normalize via quick-xml and treat
+        // any unresolvable general entity as an unresolved Ignorable scope.
+        let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) else {
+            self.unresolved_ignorable_depth += 1;
+            return Ok(());
+        };
+        for prefix in split_xml_whitespace(&value) {
+            let Some(uri) = resolve_prefix(self.reader.resolver(), prefix) else {
+                self.unresolved_ignorable_depth += 1;
+                continue;
+            };
+            // ECMA-376 Part 3 §10.1.1: the MC namespace itself is never ignorable.
+            if uri == NS_MC.as_bytes() || classify_ignorable(uri) == IgnorableAction::Keep {
+                continue;
+            }
+            if !self.ignorable_strip_uris.iter().any(|entry| entry.as_slice() == uri) {
+                if self.ignorable_strip_uris.len() >= MAX_SCOPE_ENTRIES {
+                    return Err(BudgetLimit::Scope);
+                }
+                self.ignorable_strip_uris.push(uri.to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    fn push_process_content_attr(&mut self, attr: &quick_xml::events::attributes::Attribute<'_>) -> Result<(), BudgetLimit> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.process_content_rules*2";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) else {
+            self.unresolved_process_content_depth += 1;
+            return Ok(());
+        };
+        for token in split_xml_whitespace(&value) {
+            let Some((prefix, local_name)) = token.split_once(':') else {
+                self.unresolved_process_content_depth += 1;
+                continue;
+            };
+            if local_name != "*" && !is_xml_ncname(local_name) {
+                self.unresolved_process_content_depth += 1;
+                continue;
+            }
+            let Some(uri) = resolve_prefix(self.reader.resolver(), prefix) else {
+                self.unresolved_process_content_depth += 1;
+                continue;
+            };
+            if self.process_content_rules.len() >= MAX_SCOPE_ENTRIES {
+                return Err(BudgetLimit::Scope);
+            }
+            let target = if local_name == "*" { ProcessContentTarget::Wildcard } else { ProcessContentTarget::Local(local_name.as_bytes().to_vec()) };
+            self.process_content_rules.push(ProcessContentRule { namespace_uri: uri.to_vec(), target });
+        }
+        Ok(())
     }
 }
 
@@ -953,21 +972,62 @@ fn split_xml_whitespace(value: &str) -> impl Iterator<Item = &str> {
     value.split([' ', '\t', '\r', '\n']).filter(|token| !token.is_empty())
 }
 
+/// Whether `c` is a legal XML 1.0 (5th ed.) `NCNameStartChar` (`NameStartChar` without `':'`).
+fn is_ncname_start_char(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x0041..=0x005A
+            | 0x005F
+            | 0x0061..=0x007A
+            | 0x00C0..=0x00D6
+            | 0x00D8..=0x00F6
+            | 0x00F8..=0x02FF
+            | 0x0370..=0x037D
+            | 0x037F..=0x1FFF
+            | 0x200C..=0x200D
+            | 0x2070..=0x218F
+            | 0x2C00..=0x2FEF
+            | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF
+            | 0xFDF0..=0xFFFD
+            | 0x10000..=0xEFFFF
+    )
+}
+
+/// Whether `c` is a legal XML 1.0 (5th ed.) `NCNameChar` (`NameChar` without `':'`).
+fn is_ncname_char(c: char) -> bool {
+    if is_ncname_start_char(c) {
+        return true;
+    }
+    let u = c as u32;
+    matches!(u, 0x002D | 0x002E | 0x0030..=0x0039 | 0x00B7 | 0x0300..=0x036F | 0x203F..=0x2040)
+}
+
+/// Whether `s` is a valid XML 1.0 Namespaces `NCName` (`NCNameStartChar NCNameChar*`).
+fn is_xml_ncname(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_ncname_start_char(first) && chars.all(is_ncname_char)
+}
+
 /// Resolve an XML namespace prefix against the current scope.
 ///
-/// Returns `None` for empty, malformed (contains `:`), reserved (`xmlns`), undeclared, or
-/// entity-obscured (`xmlns:p="&ent;"`) prefixes.
+/// Returns `None` for invalid XML 1.0 `NCName`s (empty, containing `:` or `&`, starting with a
+/// digit, etc.), reserved (`xmlns`), undeclared, or entity-obscured (`xmlns:p="&ent;"`) prefixes.
 fn resolve_prefix<'r>(res: &'r NamespaceResolver, prefix: &str) -> Option<&'r [u8]> {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
         scope: "namespace prefix lookup for one MCE token in the active XML scope";
-        loss: "undeclared or entity-obscured namespace declaration";
+        loss: "undeclared, malformed, or entity-obscured namespace declaration";
         fallback: "return None so the caller treats the MCE reference as unresolved";
         package_loss: "independent";
     }
 
-    if prefix.is_empty() || prefix == "xmlns" || prefix.find(':').is_some() {
+    if prefix == "xmlns" || !is_xml_ncname(prefix) {
         return None;
     }
     let mut qname = Vec::with_capacity(prefix.len().saturating_add(2));
