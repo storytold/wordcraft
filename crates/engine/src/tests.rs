@@ -11528,13 +11528,19 @@ More"}),
     assert_eq!((p.props.shading, p.props_of_char(0).shading), (orange, None));
 }
 
+/// The shading of the cell holding `pos`.
+fn cell_shading(s: &Session, pos: &Pos) -> Option<wordcraft_doc::Rgb> {
+    let (tp, r, c) = pos.path.cell().expect("in a cell");
+    s.doc.table(pos.story, &tp).and_then(|t| t.rows.get(r)).and_then(|row| row.cells.get(c)).and_then(|cl| cl.props.shading)
+}
+
 /// #4685 review: in a cell's last paragraph all of its text stands for the paragraph with its
-/// mark (a selection can't reach the next paragraph's start there), so Shading shades the
-/// paragraph; part of the text is text.
+/// mark (a selection can't reach the next paragraph's start there), so Shading doesn't shade it as
+/// text; part of the text is text. What isn't text shades the cell (#7873).
 #[test]
-fn shading_all_of_a_cells_last_paragraph_shades_the_paragraph() {
+fn shading_all_of_a_cells_last_paragraph_shades_the_cell() {
     let orange = wordcraft_doc::Rgb::parse("FFA500");
-    for (from, to, paragraph) in [(0, 9, true), (0, 4, false)] {
+    for (from, to, whole) in [(0, 9, true), (0, 4, false)] {
         let mut s = s();
         run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
         run(&mut s, "text.insert", json!({"text": "Cell text"}));
@@ -11543,9 +11549,51 @@ fn shading_all_of_a_cells_last_paragraph_shades_the_paragraph() {
         run(&mut s, "select.range", json!({"anchor": Pos { off: from, ..cell.clone() }, "focus": Pos { off: to, ..cell.clone() }}));
         run(&mut s, "para.shading", json!({"color": "FFA500"}));
         let p = s.doc.para_at(&cell).unwrap();
-        let want = if paragraph { (orange, None) } else { (None, orange) };
-        assert_eq!((p.props.shading, p.props_of_char(0).shading), want, "{from}..{to}");
+        let want = if whole { (orange, None, None) } else { (None, None, orange) };
+        assert_eq!((cell_shading(&s, &cell), p.props.shading, p.props_of_char(0).shading), want, "{from}..{to}");
     }
+}
+
+/// #7873: with the caret in a table cell, Home › Paragraph › Shading shades the cell, to its edges, as in Word: a
+/// paragraph's shading stops at the cell's margins. No Color takes it off, with a shading the paragraph carries;
+/// Borders and Shading › Apply to: Paragraph still shades the paragraph.
+#[test]
+fn shading_in_a_table_cell_shades_the_cell() {
+    let orange = wordcraft_doc::Rgb::parse("FFA500");
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "text.insert", json!({"text": "Cell"}));
+    let cell = s.sel.focus.clone();
+    let shadings = |s: &Session| (cell_shading(s, &cell), s.doc.para_at(&cell).unwrap().props.shading);
+    run(&mut s, "para.shading", json!({"color": "FFA500"}));
+    assert_eq!(shadings(&s), (orange, None), "the cell is shaded, not its paragraph");
+    let other = s.doc.table(cell.story, &cell.path.cell().unwrap().0).and_then(|t| t.rows.get(1)).and_then(|r| r.cells.first()).unwrap();
+    assert_eq!(other.props.shading, None, "only the caret's cell");
+    run(&mut s, "para.shading", json!({"color": "FFA500", "paragraph": true}));
+    assert_eq!(shadings(&s), (orange, orange), "Apply to: Paragraph shades the paragraph");
+    run(&mut s, "para.shading", json!({"color": null}));
+    assert_eq!(shadings(&s), (None, None), "No Color clears the cell and the paragraph");
+}
+
+/// A selected cell that starts with a nested table has one end of its selection in that table; Shading still
+/// shades the selected cell, as Table Design's Shading does, and not its paragraphs (noted in review).
+#[test]
+fn shading_a_selected_cell_that_starts_with_a_nested_table_shades_that_cell() {
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Table, para_block};
+    let mut outer = Table::new(1, 2, 200.0);
+    outer.rows[0].cells[0].blocks =
+        vec![std::sync::Arc::new(Block::Table(Table::new(1, 1, 80.0))), para_block(Paragraph::with_text("tail", Default::default()))];
+    let mut d = Document::new();
+    d.body = vec![std::sync::Arc::new(Block::Table(outer)), para_block(Paragraph::new())];
+    let mut s = Session::new(d);
+    let tail = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 1]), 0);
+    run(&mut s, "caret.set", json!({"pos": tail}));
+    run(&mut s, "table.selectCell", json!({}));
+    assert_ne!(s.sel.anchor.path.cell().map(|c| c.0), s.sel.focus.path.cell().map(|c| c.0), "the ends are in different tables");
+    run(&mut s, "para.shading", json!({"color": "FFA500"}));
+    let nested = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(cell_shading(&s, &tail), wordcraft_doc::Rgb::parse("FFA500"), "the selected cell");
+    assert_eq!((cell_shading(&s, &nested), s.doc.para_at(&tail).unwrap().props.shading), (None, None), "not the nested cell or the paragraph");
 }
 
 /// #2738: Home › Underline › Underline Color sets the underline's own colour and leaves its style
