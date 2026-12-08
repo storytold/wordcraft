@@ -51,6 +51,11 @@
 //! and answers `{version, etag}`, a stale etag is refused with the room's bytes as a copy, and
 //! [`Session::lease`] names the cabinet session that may write and commit. [`relay::MockCabinet`]
 //! is the file store the cases commit to.
+//!
+//! The lock-free `crdt.*` half is there too: [`Session::submit_crdt`] sequences the shared layer's
+//! opaque update without a scope or a base, `Session::crdt_updates` and the join's replay hand the
+//! journal to whoever merges it, and the bytes are never decoded here. The conformance case applies
+//! them in order, backwards and twice, and compares the merged state.
 
 pub mod edit;
 pub mod ids;
@@ -61,5 +66,7 @@ pub mod session;
 pub use edit::{CommentAnchor, CommentEntry, Edit, EditError, Effect, FormatPatch, Scope, TextFragment, apply};
 pub use ids::{BlockId, IdMap};
 pub use relay::{MockCabinet, MockClient, MockRelay};
-pub use seam::{Accepted, CommitRefusal, CommitRefusalCode, Committed, Delivery, Join, Lease, Peer, Recovered, Refusal, RefusalCode, Role, Session};
+pub use seam::{
+    Accepted, CommitRefusal, CommitRefusalCode, Committed, CrdtDelivery, Delivery, Join, Lease, Peer, Recovered, Refusal, RefusalCode, Role, Session,
+};
 pub use session::DocSession;

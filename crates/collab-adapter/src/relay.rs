@@ -18,6 +18,11 @@
 //! to, with its own version and etag, and the room holds a lease for one cabinet session at a time.
 //! A commit builds the room's `.docx`, sends the etag the previous commit returned, and a `409`
 //! comes back as [`CommitRefusal::conflict`] with the room's bytes intact as a copy.
+//!
+//! The CRDT journal is kept apart from the edit journal: [`Session::submit_crdt`] sequences an
+//! opaque shared-layer update without a scope or a base, so it is never `Stale` and never moves the
+//! edit counter, and [`Join::crdt_replay`] hands a joiner the whole journal. The bytes are never
+//! decoded here — the merge belongs to the shared layer.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,7 +32,7 @@ use wordcraft_doc::Document;
 use crate::edit::{Edit, EditError, Scope, apply};
 use crate::ids::{BlockId, IdMap};
 use crate::seam::{
-    Accepted, CommitRefusal, CommitRefusalCode, Committed, Delivery, Join, Lease, Peer, Recovered, Refusal, RefusalCode, Role, Session,
+    Accepted, CommitRefusal, CommitRefusalCode, Committed, CrdtDelivery, Delivery, Join, Lease, Peer, Recovered, Refusal, RefusalCode, Role, Session,
 };
 
 /// The cabinet session a plain [`MockRelay::connect`] peer belongs to: the cases that do not
@@ -108,6 +113,16 @@ impl MockRelay {
         room(&self.room).map(|room| room.journal.len()).unwrap_or(0)
     }
 
+    /// The sequence number of the last sequenced CRDT update.
+    pub fn crdt_head(&self) -> u64 {
+        room(&self.room).map(|room| room.crdt_head).unwrap_or(0)
+    }
+
+    /// How many CRDT updates the relay's journal keeps.
+    pub fn crdt_journal_len(&self) -> usize {
+        room(&self.room).map(|room| room.crdt_journal.len()).unwrap_or(0)
+    }
+
     /// The roles the room currently holds.
     pub fn roles(&self) -> BTreeMap<String, Role> {
         room(&self.room).map(|room| room.roles.clone()).unwrap_or_default()
@@ -152,7 +167,14 @@ impl Session for MockClient {
         self.role = role;
         self.replica = replica;
         self.started = true;
-        Ok(Join { version: room.head, replica, replay: room.journal_after(from), peers: room.peers() })
+        Ok(Join {
+            version: room.head,
+            replica,
+            replay: room.journal_after(from),
+            crdt_version: room.crdt_head,
+            crdt_replay: room.crdt_journal.clone(),
+            peers: room.peers(),
+        })
     }
 
     fn submit(&mut self, edit: Edit, base: u64) -> Result<Accepted, Refusal> {
@@ -175,6 +197,28 @@ impl Session for MockClient {
             return Err(Refusal::new(RefusalCode::Resync, "the peer is ahead of the relay"));
         }
         Ok(lock(&self.room)?.journal_after(since))
+    }
+
+    fn submit_crdt(&mut self, update: Vec<u8>) -> Result<Accepted, Refusal> {
+        if !self.started {
+            return Err(Refusal::new(RefusalCode::Resync, "the peer has not joined a session"));
+        }
+        let mut room = lock(&self.room)?;
+        if !room.role_of(&self.peer).may_edit() {
+            return Err(Refusal::new(RefusalCode::ReadOnly, "a viewer reads and does not write"));
+        }
+        if !room.holds_lease(&self.peer) {
+            return Err(Refusal::new(RefusalCode::Lease, "another cabinet session holds this document"));
+        }
+        room.touch_lease(&self.peer);
+        room.submit_crdt(&self.peer, update)
+    }
+
+    fn crdt_updates(&mut self, since: u64) -> Result<Vec<CrdtDelivery>, Refusal> {
+        if since > lock(&self.room)?.crdt_head {
+            return Err(Refusal::new(RefusalCode::Resync, "the peer is ahead of the relay's CRDT journal"));
+        }
+        Ok(lock(&self.room)?.crdt_after(since))
     }
 
     fn publish_presence(&mut self, at: Option<String>) -> Result<(), Refusal> {
@@ -300,6 +344,10 @@ struct Room {
     ids: IdMap,
     head: u64,
     journal: Vec<Delivery>,
+    /// The CRDT journal, sequenced apart from the edit journal: a text update is not an edit, and
+    /// its ordering never gates a structural submission.
+    crdt_head: u64,
+    crdt_journal: Vec<CrdtDelivery>,
     /// The version that last wrote each scope, for the stale rule: an edit built before it is
     /// refused rather than applied over a change it did not see. A scope is the paragraph a text,
     /// formatting or list edit names, or the table a positional row/column edit names.
@@ -328,6 +376,8 @@ impl Room {
             ids,
             head: 0,
             journal: Vec::new(),
+            crdt_head: 0,
+            crdt_journal: Vec::new(),
             locks: BTreeMap::new(),
             roles: BTreeMap::new(),
             presence: BTreeMap::new(),
@@ -407,6 +457,10 @@ impl Room {
         self.journal.iter().filter(|delivery| delivery.version > since).cloned().collect()
     }
 
+    fn crdt_after(&self, since: u64) -> Vec<CrdtDelivery> {
+        self.crdt_journal.iter().filter(|delivery| delivery.version > since).cloned().collect()
+    }
+
     fn peers(&self) -> Vec<Peer> {
         self.roles.iter().map(|(id, role)| Peer { id: id.clone(), role: *role, at: self.presence.get(id).cloned().flatten() }).collect()
     }
@@ -468,6 +522,17 @@ impl Room {
                 Err(Refusal::new(RefusalCode::BadRequest, error.to_string()))
             }
         }
+    }
+
+    /// Sequence a CRDT update. No scope lock, no base, no document: the shared layer merges it,
+    /// this journal only keeps it for catch-up. Nothing here decodes the bytes, so a duplicate
+    /// submission is simply another journal entry — applying both is the same state, which is the
+    /// idempotence the shared layer promises.
+    fn submit_crdt(&mut self, peer: &str, update: Vec<u8>) -> Result<Accepted, Refusal> {
+        self.crdt_head = self.crdt_head.saturating_add(1);
+        let version = self.crdt_head;
+        self.crdt_journal.push(CrdtDelivery { version, author: peer.to_owned(), update });
+        Ok(Accepted { version })
     }
 }
 

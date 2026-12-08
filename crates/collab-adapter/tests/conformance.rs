@@ -766,8 +766,76 @@ fn a_session_that_lost_the_lease_cannot_write_or_commit() {
     assert_eq!(refused.code, CommitRefusalCode::Lease);
     let refused = alice.submit(Edit::InsertText { block: one, at: 1, text: "B".into() }).expect_err("the session that lost the lease does not write");
     assert_eq!(refused.code, RefusalCode::Lease, "the seam names the lease, not a generic refusal");
+    let refused = alice.submit_crdt(vec![1]).expect_err("the session that lost the lease does not publish CRDT updates");
+    assert_eq!(refused.code, RefusalCode::Lease);
 
     let committed = bob.commit().expect("the session that holds the lease commits");
     assert_eq!(committed.version, 2);
     assert_eq!(relay.head(), 1, "the refused writer sequenced nothing");
+    assert_eq!(relay.crdt_journal_len(), 0, "the refused writer journalled nothing");
+}
+
+/// A tiny grow-only set, used as the shared layer's CRDT in the passthrough case: one update adds
+/// one member, merging is union, so applying the updates in any order or twice converges. It is
+/// test code, not a type of the adapter.
+fn apply_set(state: &mut std::collections::BTreeSet<u32>, update: &[u8]) {
+    let member: [u8; 4] = update.try_into().expect("the case writes four-byte updates");
+    state.insert(u32::from_le_bytes(member));
+}
+
+#[test]
+fn crdt_updates_pass_through_lock_free_and_merge_in_any_order_or_twice() {
+    let base = document(&["one", "two"]);
+    let ids = IdMap::bind(&base, 0);
+    let one = ids.id_at(0).expect("the first paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    // A structural edit takes the paragraph's scope lock. A CRDT submission names no scope and
+    // carries no base, so it is not refused `Stale` even though it was built after the lock.
+    alice.submit(Edit::InsertText { block: one, at: 0, text: "A".into() }).expect("alice types");
+    let head = relay.head();
+    assert_eq!(alice.submit_crdt(7u32.to_le_bytes().to_vec()).expect("the update does not need a base"), 1);
+    assert_eq!(bob.submit_crdt(11u32.to_le_bytes().to_vec()).expect("the other peer's update"), 2);
+    assert_eq!(relay.head(), head, "a CRDT update does not advance the edit journal");
+
+    // The same update may be submitted again: it is another journal entry, and applying both is
+    // the same state (idempotence is the shared layer's, the journal does not deduplicate).
+    let again = bob.submit_crdt(11u32.to_le_bytes().to_vec()).expect("a duplicate submission is accepted");
+    assert_eq!(again, 3);
+    assert_eq!(relay.crdt_head(), 3);
+    assert_eq!(relay.crdt_journal_len(), 3);
+
+    // A replica applies the journal in order.
+    let delivered = alice.sync_crdt().expect("alice takes the journal");
+    assert_eq!(delivered.iter().map(|entry| entry.version).collect::<Vec<_>>(), vec![1, 2, 3]);
+    let mut in_order = std::collections::BTreeSet::new();
+    for entry in &delivered {
+        apply_set(&mut in_order, &entry.update);
+    }
+    assert_eq!(in_order, std::collections::BTreeSet::from([7, 11]));
+    assert!(alice.sync_crdt().expect("the tail is empty").is_empty(), "nothing is delivered twice");
+
+    // Another replica applies the same entries backwards and with duplicates: the state matches.
+    let mut out_of_order = std::collections::BTreeSet::new();
+    for entry in delivered.iter().rev().chain(delivered.iter()) {
+        apply_set(&mut out_of_order, &entry.update);
+    }
+    assert_eq!(out_of_order, in_order, "order and repetition do not change the merge");
+
+    // A late joiner gets the whole journal in its join and applies it to the same state.
+    let mut carol = attach(&relay, "carol", Role::Viewer, &base);
+    let joined = carol.sync_crdt().expect("the join carries the journal");
+    assert_eq!(joined.len(), 3);
+    let mut late = std::collections::BTreeSet::new();
+    for entry in &joined {
+        apply_set(&mut late, &entry.update);
+    }
+    assert_eq!(late, in_order);
+
+    // The passthrough keeps the role gate: a viewer reads the journal and submits nothing.
+    let refused = carol.submit_crdt(13u32.to_le_bytes().to_vec()).expect_err("a viewer does not write");
+    assert_eq!(refused.code, RefusalCode::ReadOnly);
+    assert_eq!(relay.crdt_head(), 3, "the refused submission journalled nothing");
 }

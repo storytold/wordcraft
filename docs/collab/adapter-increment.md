@@ -300,11 +300,39 @@ not the app — and the socket side of the callback, which is the collaboration 
 test yet; the panel's rows are plain labels and the carets are painted decoration, so the test
 belongs with the UI branch and is recorded as an open item rather than claimed here.
 
+## The eighth increment: the lock-free `crdt.*` passthrough (2026-12-08)
+
+The seam now carries RFC-0020's other submission kind, without waiting for `Texts`: the passthrough
+is contract-shaped, and only the merge stays the shared layer's.
+
+- **Two methods, no wire type.** `Session::submit_crdt(update: Vec<u8>)` and
+  `Session::crdt_updates(since)` carry the shared layer's bytes opaquely. The adapter defines no
+  message kind, envelope or encoding; when `Texts` lands it supplies the payload and the merge, and
+  the trait is replaced by the shared contract in one `impl`. A viewer is refused `ReadOnly` and a
+  writer without the lease `Lease`, the same gates as `submit`.
+- **A journal of its own.** CRDT updates are sequenced apart from the edit journal: a text update
+  moves `crdt_head`, never `head`, and takes no scope lock, so it is never refused `Stale` and can
+  never gate a structural submission. `Join` carries `crdt_version` and `crdt_replay` (the whole
+  journal), because idempotence makes replaying everything safe for a reconnect.
+- **Client half.** `DocSession::submit_crdt` delegates without applying anything; `DocSession::sync_crdt`
+  hands the pending join replay plus the journal tail to the caller and advances `crdt_version`.
+  The adapter still owns no CRDT state — that is the point of the seam.
+- **Data the test writes.** `MockRelay` exposes `crdt_head`/`crdt_journal_len`. The conformance case
+  uses a grow-only set as the shared CRDT: it submits two members after a paragraph's scope lock,
+  submits one twice, applies the journal in order, backwards and twice on separate replicas, and
+  checks a late joiner's replay and a viewer's refusal produce the same set. 52 unit and 22
+  conformance tests pass; clippy `-D warnings`, `fmt --check` and `xtask layers` (19 crates) are
+  green on the local fallback.
+
+Deliberately not here: applying updates to the document. That is `Texts` (craft-libs #345/#3235),
+and the adapter must not grow a second CRDT to fill the wait.
+
 ## What the next increment owes
 
 1. The shared contract supersedes `seam::Session` once craft-libs #3235 lands (measured above); the
    adapter delegates instead of declaring.
-2. The `crdt.*` passthrough for text once `Texts` exists.
+2. (delivered in increment 8) The `crdt.*` passthrough; what remains is the merge itself — `Texts`
+   supplies the payload and applies the journal, and the seam method bodies become delegation.
 3. (delivered in increment 7) The cabinet commit surface and the lease behind the seam. What
    remains is the web/desktop call sites: `DocSession::commit()` on the Commit button and
    `DocSession::lease()` in the panel, plus a kittest test of the participants panel and the

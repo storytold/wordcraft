@@ -13,6 +13,11 @@
 //! bytes as a copy, and [`Session::lease`] names the cabinet session that may write and commit.
 //! Neither is the wire: the room builds the file and holds the lease, the app asks and shows.
 //!
+//! [`Session::submit_crdt`] and [`Session::crdt_updates`] are the lock-free `crdt.*` half: the
+//! shared layer's updates cross the seam as opaque bytes, are sequenced into a journal of their own
+//! and are never refused `Stale`. The adapter neither parses nor encodes them; when `Texts` lands it
+//! supplies both the payload and the merge, and this seam still names no wire type of its own.
+//!
 //! When the shared contract lands, its trait replaces [`Session`] and a thin `impl` delegates to
 //! the backend below it. The document half ([`crate::edit`], [`crate::ids`], [`crate::session`])
 //! does not change, which is the point of doing the seam first.
@@ -123,6 +128,25 @@ pub struct Delivery {
     pub edit: Edit,
 }
 
+/// A CRDT update the relay sequenced, in the order it accepted it.
+///
+/// The `update` bytes are the shared layer's (`Texts` in `craft-libs#345`), not this crate's: the
+/// adapter carries them and never decodes them, so there is no message kind, envelope or encoding
+/// of ours here. A CRDT update commutes with every other update of its document, so this journal
+/// is a catch-up aid, not an ordering rule: applying its entries in another order, or twice, has
+/// the same merged state (the conformance case asserts it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrdtDelivery {
+    /// The position in the CRDT journal, independent of the edit sequence in [`Delivery`]: a
+    /// text update does not move the structural counter and a structural edit does not move this.
+    pub version: u64,
+    /// The peer whose submission it was. The relay supplies it; a submission never names its
+    /// author.
+    pub author: String,
+    /// The shared layer's opaque update.
+    pub update: Vec<u8>,
+}
+
 /// The state a joining peer receives.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Join {
@@ -133,6 +157,12 @@ pub struct Join {
     pub replica: u8,
     /// The operations after the `since` the peer asked for, in order.
     pub replay: Vec<Delivery>,
+    /// The CRDT journal's state at the join.
+    pub crdt_version: u64,
+    /// Every CRDT update the relay holds, oldest first. A joiner may apply them all in any order
+    /// and more than once: the shared layer's merge is idempotent and commutative, and replaying
+    /// the whole journal never changes a state it already has.
+    pub crdt_replay: Vec<CrdtDelivery>,
     /// Who is in the document now.
     pub peers: Vec<Peer>,
 }
@@ -243,6 +273,26 @@ pub trait Session {
 
     /// The sequenced operations after `since`, oldest first.
     fn receive(&mut self, since: u64) -> Result<Vec<Delivery>, Refusal>;
+
+    /// Submit a CRDT update from the shared layer.
+    ///
+    /// This is the lock-free half of the contract: the update names no scope, carries no `base`
+    /// and is never refused [`RefusalCode::Stale`], because a CRDT update commutes with the edits
+    /// and updates around it. The relay sequences it into its own journal and answers the version
+    /// it was given; applying it (and every other update) is the shared layer's job.
+    ///
+    /// The bytes are opaque here. The adapter does not define their format; `craft-crdt` does, and
+    /// until it lands the seam carries whatever its replacement hands over. A viewer is refused
+    /// [`RefusalCode::ReadOnly`] and a writer of a session without the lease [`RefusalCode::Lease`],
+    /// the same as [`Session::submit`].
+    fn submit_crdt(&mut self, update: Vec<u8>) -> Result<Accepted, Refusal>;
+
+    /// The CRDT updates after `since` in the relay's journal, oldest first.
+    ///
+    /// Order is a property of the journal, not of the merge: the shared layer may apply these in
+    /// any order and may apply one twice (idempotent delivery). A peer that cannot be served the
+    /// point it asked for is refused [`RefusalCode::Resync`] and joins from the document instead.
+    fn crdt_updates(&mut self, since: u64) -> Result<Vec<CrdtDelivery>, Refusal>;
 
     /// Publish this peer's position. Allowed without edit permission, never journalled.
     fn publish_presence(&mut self, at: Option<String>) -> Result<(), Refusal>;

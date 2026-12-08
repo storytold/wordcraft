@@ -19,12 +19,17 @@
 //! back. The offsets the edit carried were built on the paragraph as this replica had it, so the
 //! caller rebuilds the edit against the paragraph's text after syncing — resubmitting the same
 //! bytes can address characters somebody else inserted.
+//!
+//! [`DocSession::submit_crdt`] and [`DocSession::sync_crdt`] are the lock-free half and stay out of
+//! that rule: a CRDT update has no base and no scope, the adapter never applies it, and the caller
+//! (the shared `Texts` layer) merges whatever the journal hands over, in any order and any number
+//! of times.
 
 use wordcraft_doc::{Block, Comment, Document, ListKind, Paragraph, Path, Revision, RevisionKind, StoryRef, Table, free_id, para_block};
 
 use crate::edit::{CommentAnchor, Edit, apply, column_cells_created};
 use crate::ids::{BlockId, IdMap, block_node_paths, row_paths};
-use crate::seam::{CommitRefusal, CommitRefusalCode, Committed, Delivery, Lease, Peer, Recovered, Refusal, RefusalCode, Role, Session};
+use crate::seam::{CommitRefusal, CommitRefusalCode, Committed, CrdtDelivery, Delivery, Lease, Peer, Recovered, Refusal, RefusalCode, Role, Session};
 
 /// Who wrote a comment: the fields RFC-0020 carries with it in a deployment (the session's own
 /// identity and clock). Grouped so [`DocSession::add_comment`] keeps a readable signature.
@@ -50,6 +55,10 @@ pub struct DocSession {
     /// The etag the last accepted commit returned: the next commit sends it as the expected
     /// version. A session that has not committed, or has just resynced, has none.
     cabinet_etag: Option<String>,
+    /// The CRDT journal point this replica has handed to the shared layer, and the entries the
+    /// join carried that have not been taken yet. The adapter never applies them: `Texts` does.
+    crdt_version: u64,
+    crdt_pending: Vec<CrdtDelivery>,
     transport: Box<dyn Session>,
 }
 
@@ -63,7 +72,18 @@ impl DocSession {
         let join = transport.join(role, None)?;
         let ids = IdMap::bind(&doc, join.replica);
         let base = doc.clone();
-        let mut session = DocSession { doc, ids, base, peer: peer.to_owned(), role, version: 0, cabinet_etag: None, transport };
+        let mut session = DocSession {
+            doc,
+            ids,
+            base,
+            peer: peer.to_owned(),
+            role,
+            version: 0,
+            cabinet_etag: None,
+            crdt_version: join.crdt_version,
+            crdt_pending: join.crdt_replay,
+            transport,
+        };
         session.apply(&join.replay)?;
         session.ensure_current(join.version)?;
         Ok(session)
@@ -123,6 +143,41 @@ impl DocSession {
             ));
         }
         Ok(self.version)
+    }
+
+    /// Submit a shared-layer CRDT update.
+    ///
+    /// This is the `crdt.*` passthrough: no scope, no `base`, no [`RefusalCode::Stale`]. The
+    /// adapter does not apply the update — the caller's CRDT replica already has it — and does not
+    /// parse the bytes; it only asks the session to sequence them. A viewer is refused before the
+    /// call leaves the process, and a writer of a session without the lease is refused by the
+    /// relay.
+    pub fn submit_crdt(&mut self, update: Vec<u8>) -> Result<u64, Refusal> {
+        if !self.role.may_edit() {
+            return Err(Refusal::new(RefusalCode::ReadOnly, "a viewer reads and does not write"));
+        }
+        self.transport.submit_crdt(update).map(|accepted| accepted.version)
+    }
+
+    /// The CRDT journal entries this replica has not handed to the shared layer yet, oldest first.
+    ///
+    /// The first call after a join returns the join's replay (the whole journal) followed by
+    /// anything sequenced since. Applying an entry twice or out of order is safe — the shared
+    /// layer's merge is idempotent and commutative — so a reconnect replays rather than asks for a
+    /// point it does not track.
+    pub fn sync_crdt(&mut self) -> Result<Vec<CrdtDelivery>, Refusal> {
+        let mut entries = std::mem::take(&mut self.crdt_pending);
+        let tail = self.transport.crdt_updates(self.crdt_version)?;
+        if let Some(last) = tail.last() {
+            self.crdt_version = last.version;
+        }
+        entries.extend(tail);
+        Ok(entries)
+    }
+
+    /// The CRDT journal point this replica has taken.
+    pub fn crdt_version(&self) -> u64 {
+        self.crdt_version
     }
 
     /// Insert a paragraph after `after` (or at the start of its story), minting its id first.
@@ -427,6 +482,8 @@ impl DocSession {
             Ok(join) => {
                 self.apply(&join.replay)?;
                 self.ensure_current(join.version)?;
+                self.crdt_version = join.crdt_version;
+                self.crdt_pending = join.crdt_replay;
                 self.transport = transport;
                 Ok(())
             }
@@ -439,6 +496,8 @@ impl DocSession {
                 self.version = 0;
                 self.apply(&join.replay)?;
                 self.ensure_current(join.version)?;
+                self.crdt_version = join.crdt_version;
+                self.crdt_pending = join.crdt_replay;
                 self.transport = transport;
                 Ok(())
             }
