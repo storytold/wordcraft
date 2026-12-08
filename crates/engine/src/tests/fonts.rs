@@ -257,6 +257,46 @@ fn doc_of(paras: Vec<wordcraft_doc::Paragraph>) -> wordcraft_doc::Document {
 }
 
 #[test]
+fn inter_defaults_and_explicit_aptos_round_trip_without_embedding() {
+    use wordcraft_doc::{CharProps, Paragraph};
+
+    let body = Paragraph::with_text("New body", CharProps::default());
+    let mut heading = Paragraph::with_text("New heading", CharProps::default());
+    heading.props.style = Some("Heading1".into());
+    let round_trip = |doc| {
+        let bytes = crate::io::save_bytes("out.docx", &doc).unwrap();
+        let reopened = wordcraft_docx::read(&bytes).unwrap();
+        assert!(wordcraft_docx::embedded_fonts(&reopened).is_empty());
+        reopened
+    };
+
+    let fresh = round_trip(doc_of(vec![body, heading]));
+    assert_eq!(fresh.styles.default_chr.font.as_deref(), Some("Inter"));
+    assert_eq!(fresh.styles.get("Heading1").unwrap().chr.font.as_deref(), Some("Inter"));
+    assert!(missing_in(fresh).is_empty());
+
+    let existing = round_trip(doc_of(vec![para_in("Legacy body", "Aptos"), para_in("Custom", "Wordcraft Nowhere Face")]));
+    assert_eq!(existing.body[0].as_para().unwrap().runs[0].props.font.as_deref(), Some("Aptos"));
+    let missing = missing_in(existing);
+    assert!(missing.iter().any(|font| font.font == "Wordcraft Nowhere Face"));
+    if !wordcraft_fonts::FontDb::global().has_family("Aptos") {
+        let aptos = missing.iter().find(|font| font.font == "Aptos").expect("Aptos stays listed as missing");
+        assert_eq!(aptos.shown_as, ["Inter"]);
+        assert!(!aptos.metric_compatible);
+    }
+}
+
+#[test]
+fn setting_distinct_theme_fonts_keeps_inter_body_and_heading_roles_separate() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+    styles.get_mut("Normal").unwrap().chr.font = Some("Inter".into());
+    s.run("design.themeFonts", &json!({"heading": "Source Serif 4", "body": "Source Sans 3"})).unwrap();
+    assert_eq!(s.doc.styles.get("Normal").unwrap().chr.font.as_deref(), Some("Source Sans 3"));
+    assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.font.as_deref(), Some("Source Serif 4"));
+}
+
+#[test]
 fn fonts_that_are_not_installed_are_reported_with_the_font_shown_instead() {
     // A family no system has, with no Serif/Mono in its name: it's drawn in a sans substitute.
     const MISSING: &str = "Wordcraft Nowhere Face";

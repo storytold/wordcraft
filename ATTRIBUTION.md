@@ -36,6 +36,9 @@ The UI icons are SVG files in `crates/ui-egui/icons/`, one row each below. Gener
 | `assets/fonts/Inter-Regular.ttf` | Rasmus Andersson / The Inter Project Authors | https://github.com/rsms/inter | OFL-1.1 (`assets/fonts/OFL-Inter.txt`) | Open-source typeface (Latin UI/document font, carried over from DesignCraft) |
 | `assets/fonts/Inter-SemiBold.ttf` | Rasmus Andersson / The Inter Project Authors | https://github.com/rsms/inter | OFL-1.1 (`assets/fonts/OFL-Inter.txt`) | Open-source typeface (Latin UI/document font, carried over from DesignCraft) |
 | `assets/fonts/JetBrainsMono-Regular.ttf` | The JetBrains Mono Project Authors | https://github.com/JetBrains/JetBrainsMono | OFL-1.1 (`assets/fonts/OFL-JetBrainsMono.txt`) | Open-source typeface (Latin UI/document font, carried over from DesignCraft) |
+| `assets/fonts/Inter-Bold.ttf` | Rasmus Andersson / The Inter Project Authors | [Inter 4.1 release](https://github.com/rsms/inter/releases/tag/v4.1), `extras/ttf/Inter-Bold.ttf` | OFL-1.1 (`assets/fonts/OFL-Inter.txt`) | Unmodified document face |
+| `assets/fonts/Inter-Italic.ttf` | Rasmus Andersson / The Inter Project Authors | [Inter 4.1 release](https://github.com/rsms/inter/releases/tag/v4.1), `extras/ttf/Inter-Italic.ttf` | OFL-1.1 (`assets/fonts/OFL-Inter.txt`) | Unmodified document face |
+| `assets/fonts/Inter-BoldItalic.ttf` | Rasmus Andersson / The Inter Project Authors | [Inter 4.1 release](https://github.com/rsms/inter/releases/tag/v4.1), `extras/ttf/Inter-BoldItalic.ttf` | OFL-1.1 (`assets/fonts/OFL-Inter.txt`) | Unmodified document face |
 | `assets/fonts/OFL-Inter.txt` | (licence text) | upstream project | — |  |
 | `assets/fonts/OFL-JetBrainsMono.txt` | (licence text) | upstream project | — |  |
 | `assets/fonts/OFL-SourceSans3.txt` | (licence text) | upstream project | — |  |

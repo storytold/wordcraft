@@ -99,8 +99,9 @@ fn set_fonts(s: &mut Session, heading: &str, body: &str) {
     s.doc.settings.minor_font = body.into();
     Arc::make_mut(&mut s.doc.styles).default_chr.font = Some(body.into());
     for st in &mut Arc::make_mut(&mut s.doc.styles).styles {
+        // Inter is shared by both defaults; the family alone identifies only the legacy Aptos Display heading face.
         if let Some(f) = &st.chr.font
-            && (f == styles::HEADING_FONT || st.id.starts_with("Heading") || st.id == "Title")
+            && (f == "Aptos Display" || st.id.starts_with("Heading") || st.id == "Title")
         {
             st.chr.font = Some(heading.into());
         } else if st.chr.font.is_some() && st.chr.font.as_deref() != Some(heading) {
