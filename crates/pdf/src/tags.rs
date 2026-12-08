@@ -94,7 +94,7 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
     // Where each later part of a table split across pages starts, in reading order: a part's row
     // spans stop where the next part starts.
     let mut starts = Starts::new();
-    part_starts(&roots, &mut starts);
+    part_starts(doc, &roots, &mut starts);
     for later in starts.values_mut() {
         later.pop_front();
     }
@@ -108,12 +108,15 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
 /// The first row of each part of each table, by table, in reading order.
 type Starts = HashMap<(StoryRef, DocPath), VecDeque<usize>>;
 
-fn part_starts(nodes: &[StructNode], starts: &mut Starts) {
+fn part_starts(doc: &Document, nodes: &[StructNode], starts: &mut Starts) {
     for node in nodes {
         let StructNode::Table(t) = node else { continue };
-        starts.entry((t.story, t.path.clone())).or_default().push_back(t.rows.first().map_or(0, |r| r.index));
+        // A part starts at its first body row: header rows repeat at the top of each page.
+        let header_rows = doc.table(t.story, &t.path).map_or(0, |dt| dt.rows.iter().take_while(|r| r.props.header).count());
+        let first = t.rows.iter().map(|r| r.index).find(|&i| i >= header_rows).or_else(|| t.rows.first().map(|r| r.index)).unwrap_or(0);
+        starts.entry((t.story, t.path.clone())).or_default().push_back(first);
         for c in t.rows.iter().flat_map(|r| &r.cells) {
-            part_starts(&c.children, starts);
+            part_starts(doc, &c.children, starts);
         }
     }
 }

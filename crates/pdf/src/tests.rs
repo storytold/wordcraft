@@ -4342,6 +4342,27 @@ fn a_merge_across_a_split_table_spans_only_its_own_part() {
     let all_merged =
         [vec![merged(VMerge::Restart, "A"), merged(VMerge::Restart, "B")], vec![merged(VMerge::Continue, ""), merged(VMerge::Continue, "")]];
     assert!(row_spans(all_merged, false) > 0, "a merge over a row of only merged cells keeps its span");
+
+    // A header row repeated at the top of page 2 doesn't cut a merge wholly on page 1.
+    use wordcraft_doc::Row;
+    use wordcraft_doc::props::{HeightRule, RowProps};
+    let mut d = two_page_table([vec![Cell::with_text("Head")], vec![Cell::with_text("Page two")]], true);
+    if let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) {
+        let row = |cells, props| Row { cells, props, ..Default::default() };
+        t.grid = vec![200.0, 200.0];
+        t.rows = vec![
+            row(vec![Cell::with_text("Head"), Cell::with_text("Col")], RowProps { header: true, ..Default::default() }),
+            row(vec![merged(VMerge::Restart, "Merged"), Cell::with_text("One")], RowProps::default()),
+            row(vec![merged(VMerge::Continue, ""), Cell::with_text("Two")], RowProps::default()),
+            row(
+                vec![Cell::with_text("Page two"), Cell::with_text("Three")],
+                RowProps { height: Some(600.0), height_rule: HeightRule::Exact, ..Default::default() },
+            ),
+        ];
+    }
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    assert_eq!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len(), 2, "the last row goes to page 2");
+    assert!(String::from_utf8_lossy(&bytes).contains("/RowSpan"), "a merge wholly on page 1 keeps its span");
 }
 
 /// Neighbouring table cells carrying the same link URL keep separate Link elements, MCIDs, and
