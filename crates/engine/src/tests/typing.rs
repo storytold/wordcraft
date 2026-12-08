@@ -373,6 +373,15 @@ fn tab_anywhere_in_bullet_item_indents_to_nested_levels() {
     typ(&mut s, "\t");
     assert_eq!(levels(&s), [Some(0), Some(0)]);
     assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Be\tta");
+
+    // Under formatting-only protection, Tab inserts a literal tab instead of writing direct numbering.
+    let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Bullet, false);
+    run(&mut s, "review.restrict", json!({"mode": "none", "formatting": true}));
+    s.sel = crate::Selection::caret(Pos::body(1, 2));
+    typ(&mut s, "\t");
+    assert_eq!(levels(&s), [Some(0), Some(0)]);
+    assert!(s.doc.para_at(&Pos::body(1, 0)).unwrap().props.numbering.is_none());
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Be\tta");
 }
 
 #[test]

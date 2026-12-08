@@ -201,6 +201,7 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
     }
     let f = s.sel.focus.clone();
     if s.sel.is_collapsed()
+        && !formatting_restricted(s)
         && let Some(para) = s.doc.para_at(&f)
         && let Some(n) = s.doc.styles.resolve_para(&para.props).numbering.filter(|n| n.num != 0)
         && ((f.off == 0 && para.props.numbering.is_some())
@@ -229,11 +230,15 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
     ins_char(s, '\t')
 }
 
+fn formatting_restricted(s: &Session) -> bool {
+    crate::cmd::protect::enforced(&s.doc) && s.doc.settings.protect_formatting
+}
+
 /// Is AutoFormat As You Type's "Set left- and first-indent with tabs and backspaces" on? Not
 /// while the document limits formatting to its styles: the indents are direct formatting.
 pub(super) fn tab_indent_on(s: &Session) -> bool {
     let ac = &s.prefs.autocorrect;
-    ac.enabled && ac.tab_indent && !(crate::cmd::protect::enforced(&s.doc) && s.doc.settings.protect_formatting)
+    ac.enabled && ac.tab_indent && !formatting_restricted(s)
 }
 
 /// Does Tab at `f` indent instead of typing a tab? Only at the start of a line of a paragraph
