@@ -901,15 +901,18 @@ impl FileStamp {
 }
 
 /// Why a save that may write only over an unchanged file ([`save_path_checked`]) wrote nothing.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct ChangedOnDisk(String);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Display for ChangedOnDisk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} was changed or removed by another program after it was opened or saved here", self.0)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::error::Error for ChangedOnDisk {}
 
 /// Write `bytes` to `path` as [`save_path_with`] does, and return the written file's stamp. With
