@@ -8549,4 +8549,17 @@ fn coreprop_timestamp_non_ascii_abstains_without_panicking() {
             assert!(report.checks_run.contains(&"COREPROP-TIMESTAMP"), "non-ASCII {val:?}");
         }
     }
+
+    // Structural overlong (>256-byte) check runs before lexical non-ASCII abstention on dcterms:modified.
+    let overlong_unicode = "\u{00E9}".repeat(130); // 260 UTF-8 bytes
+    let mod_report = validate(&doc_with_core_xml(&core_xml_with_modified(&overlong_unicode)));
+    assert_eq!(mod_report.verdict, Verdict::Fail, "overlong non-ASCII modified: {mod_report:?}");
+    let f = assert_finding(&mod_report, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed));
+    assert!(f.message.starts_with("coreprops/dcterms-modified/overlong:"), "{:?}", f.message);
+
+    // On dcterms:created, >256-byte non-ASCII abstains as Incomplete without panicking.
+    let cre_report = validate(&doc_with_core_xml(&core_xml_with_created(&overlong_unicode)));
+    assert_eq!(cre_report.verdict, Verdict::Incomplete, "overlong non-ASCII created: {cre_report:?}");
+    assert!(!cre_report.checks_run.contains(&"COREPROP-TIMESTAMP"), "{cre_report:?}");
 }
