@@ -603,6 +603,12 @@ fn update_fields(s: &mut Session) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Whether the output at `path` is written as a copy (`file.save`'s `copy`): one that can't carry
+/// the document's password stays plain, as the usage text says, where a save is refused (#7593).
+fn plain_copy(path: &str) -> bool {
+    !wordcraft_engine::io::can_encrypt(path)
+}
+
 /// `convert <in> <out>`: `rest` is the command line after `convert`, `open` opens the input.
 fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Session, Failure>) -> Result<(), Failure> {
     validate_options("convert", rest, CONVERT_OPTIONS)?;
@@ -620,8 +626,8 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
     // Before the input is opened: a wrong output type is a usage error, not a file error.
     let lower_output = o.to_ascii_lowercase();
     let to_png = lower_output.ends_with(".png");
-    let rendered = to_png || lower_output.ends_with(".pdf");
-    if strict && !rendered {
+    let to_pdf = lower_output.ends_with(".pdf");
+    if strict && !to_png && !to_pdf {
         return Err("convert: --strict needs a .pdf or .png output".into());
     }
     let password = password_from(rest)?;
@@ -636,17 +642,27 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
         if let Some(f) = format {
             params["format"] = json!(f);
         }
+        if to_pdf {
+            params["metricFontNotices"] = json!(true);
+        }
+        // `convert` writes a separate file and never re-saves the input, so an output that can't
+        // carry the password (pdf, html, txt) is a copy and stays plain, as the help says; one
+        // that can is still written with it.
+        if s.password.is_some() && !wordcraft_engine::io::can_encrypt(&o) {
+            params["copy"] = json!(true);
+        }
         s.run("file.save", &params)
     };
-    if let Err(e) = r {
-        return Err(if strict { refusal(&mut s, e, markup, to_png.then_some(1)) } else { engine_error(e) });
-    }
-    // A refusal already returned its report. Word, text and other non-rendered copies need no layout.
-    if rendered {
-        report_missing_metric_fonts(&s, markup, to_png);
+    let saved = r.map_err(|e| if strict { refusal(&mut s, e, markup, to_png.then_some(1)) } else { engine_error(e) })?;
+    if to_png {
+        for (word, used) in wordcraft_engine::cmd::font::first_page_metric_font_notices(&s, markup) {
+            report_missing_metric_font(word, &used);
+        }
+    } else if to_pdf {
+        report_pdf_metric_font_notices(&saved);
     }
     // The confirmation is a result, so it goes to stdout with the others (#7070).
-    write_stdout(|w| writeln!(w, "wrote {o}"))
+    write_stdout(|w| writeln!(w, "wrote {}", escape_output_path(&o)))
 }
 
 fn load_run_script(rest: &[String], script_path: Option<&Path>) -> Result<Option<script::Script>, Failure> {
@@ -670,15 +686,21 @@ fn run_source_paths(rest: &[String], script: Option<&script::Script>) -> (Option
     (from_file, from_template)
 }
 
-fn report_missing_metric_fonts(s: &Session, markup: bool, to_png: bool) {
-    for (word, used) in wordcraft_engine::cmd::font::output_metric_font_notices(s, markup, to_png) {
-        let used = escape_peer(&used);
-        use std::io::Write as _;
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "note: {word} is drawn in {used}, which measures differently, so lines and pages may not match Word's; uncovered characters may use glyph fallback"
-        );
+fn report_pdf_metric_font_notices(saved: &Value) {
+    for pair in saved["metricFontNotices"].as_array().into_iter().flatten() {
+        if let (Some(word), Some(used)) = (pair[0].as_str(), pair[1].as_str()) {
+            report_missing_metric_font(word, used);
+        }
     }
+}
+
+fn report_missing_metric_font(word: &str, used: &str) {
+    let used = escape_peer(used);
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "note: {word} is drawn in {used}, which measures differently, so lines and pages may not match Word's; uncovered characters may use glyph fallback"
+    );
 }
 
 /// Show a successful command's result, or its warning when results aren't printed.
@@ -839,11 +861,11 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                     }
                     s.run("file.exportPng", &v)
                 } else {
-                    s.run("file.save", &json!({"path": out}))
+                    s.run("file.save", &json!({"path": out, "copy": plain_copy(&out)}))
                 };
                 r.map_err(engine_error)?;
                 // A reader that hung up only loses the confirmation; the remaining saves still run.
-                match write_stdout(|w| writeln!(w, "wrote {out}")) {
+                match write_stdout(|w| writeln!(w, "wrote {}", escape_output_path(&out))) {
                     Ok(()) | Err(Failure::StdoutClosed) => {}
                     Err(e) => return Err(e),
                 }
@@ -915,8 +937,8 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             }
             eprintln!("{} calls, {}", out.calls, if out.completed { "completed" } else { "ended without completing (cancelled?)" });
             if let Some(o) = arg_value(&rest, "--save") {
-                s.run("file.save", &json!({"path": o})).map_err(engine_error)?;
-                write_stdout(|w| writeln!(w, "wrote {o}"))?;
+                s.run("file.save", &json!({"path": o, "copy": plain_copy(&o)})).map_err(engine_error)?;
+                write_stdout(|w| writeln!(w, "wrote {}", escape_output_path(&o)))?;
             }
             Ok(())
         }
@@ -997,21 +1019,18 @@ fn escape_peer(s: &str) -> String {
 }
 
 /// Whether `c` must not reach a terminal as itself: a control character, a line or paragraph
-/// separator, a bidi control, or one that shows nothing (soft hyphen, zero-width characters, word
-/// joiners, the byte order mark, tag characters), which can hide or reorder what a line says.
+/// separator, a bidi control, or one that shows nothing (soft hyphen, Mongolian vowel separator,
+/// zero-width characters, word joiners, the byte order mark, tag characters), which can hide or
+/// reorder what a line says.
 fn is_unsafe_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}'
-                | '\u{061c}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}'
-                | '\u{e0000}'..='\u{e007f}'
-        )
+    c.is_control() || is_invisible_format(c) || matches!(c, '\u{e0000}'..='\u{e007f}')
+}
+
+/// Escape an output path for a `wrote <path>` confirmation line: backslashes are escaped on
+/// non-Windows platforms (where `\` is a filename character and could otherwise collide with
+/// `\n`, `\r`, `\t`, or `\u{...}`), while Windows preserves `\` as the path separator.
+fn escape_output_path(path: &str) -> String {
+    escape_text(path, !cfg!(windows))
 }
 
 /// [`escape_peer`], with backslashes escaped only when `backslash` (error messages quote Windows

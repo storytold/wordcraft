@@ -52,12 +52,12 @@ pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
 /// (Enter or a double click).
 fn pick_name(ui: &mut egui::Ui, label: &str, names: &[String], current: &str) -> (Option<String>, bool) {
     let idx: Vec<usize> = (0..names.len()).collect();
-    let response =
-        List::<usize>::new(Label::from(label.to_owned())).select(SelectMode::Single).show_items(ui, &keyed(&idx, |i| *i), &mut |key, _| {
-            let name = names.get(*key).cloned().unwrap_or_default();
-            let on = name == current;
-            ListRow::new(name).selected(on)
-        });
+    let list = List::<usize>::new(Label::from(label.to_owned())).select(SelectMode::Single).max_rows(8);
+    let response = list.show_items(ui, &keyed(&idx, |i| *i), &mut |key, _| {
+        let name = names.get(*key).cloned().unwrap_or_default();
+        let on = name == current;
+        ListRow::new(name).selected(on)
+    });
     let mut picked = None;
     let mut activated = false;
     for e in response.events {

@@ -75,6 +75,8 @@ Table sorting and formulas use decimal points for Cuban and Peruvian Spanish (`e
 matching their existing region settings. Parsing and result-formatting regression tests cover
 both locales and preserve Spain's decimal comma; see [localization parity](localization-parity.md).
 
+Set As Default for new documents (#4237): Design › Set as Default, the Font dialog's Set As Default and Modify Style › New documents based on this template save into a Normal template (`Normal.dotx` in the settings folder, `localStorage` on the web) that every new blank document starts from; File › Options › Advanced › Reset… deletes it. The commands `para.setDefault` and `layout.setDefault` do the same for Paragraph and Page Setup, but those two dialogs have no Set As Default button yet: they are craft-libs widgets without a footer-button hook. Not yet: File › Open Normal template, paper source (not modelled).
+
 Set Proofing Language › Set As Default now persists in user preferences and applies to future blank documents and opened plain text (#2882). Existing document and template languages stay intact; rejected commands retain the previous saved default. This does not add proofing dictionaries.
 
 Text context menus now include the existing formatting mini toolbar (#2959), including at a caret. Object, equation and whole-cell menus keep their own controls; Read Mode and the mini-toolbar preference suppress it. The toolbar reuses the selection toolbar's commands; additional controls from Word's toolbar are not added. Context-menu paste choices remain tracked by #2583 / PR #2599.
@@ -564,6 +566,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-10 | major | First version, from the full re-measure: 29 ranked gaps with evidence, impact and hours |
 | 2026-10-10 | trivial | #307: Draw tab pens, eraser and Hide Ink landed; ink gap narrowed |
 | 2026-10-19 | trivial | #16 narrowed: Latin text with digits, spaces and punctuation after a Persian or Arabic word keeps its order (#2150) |
+| 2026-11-15 | trivial | Normal template: Set As Default for new documents and Reset (#4237); applying a saved Normal template to a new or imported document falls back to the plain document if it panics; readiness estimates unchanged |
 
 ## Layout validation fonts
 
