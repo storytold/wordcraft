@@ -255,7 +255,7 @@ fn a_picture_drawn_smaller_matches_its_box_average() {
     let media = add_named(&mut d, "box-average.png".into(), png.clone());
     let full = decode_pixmap(&png).unwrap();
     let rect = wordcraft_geom::Rect::new(0.0, 0.0, 128.0, 32.0);
-    let item = Draw::Image { rect, media, crop: [0.0; 4], alpha: 1.0, alt: String::new(), fx: Default::default(), decorative: false };
+    let item = Draw::Image { rect, media, crop: [0.0; 4], alpha: 1.0, alt: String::new(), fx: Default::default(), decorative: false, link: None };
     let r = render_items(&d, &[item], rect, 1.0, &RenderOptions::default());
     for y in 1..31u32 {
         for x in 1..127u32 {
