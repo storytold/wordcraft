@@ -1268,3 +1268,59 @@ fn projector_nested_fallback_withhold_semantics_preserved() {
         ]
     );
 }
+
+#[test]
+fn projector_many_sibling_fallbacks_under_large_inherited_namespaces_share_resolver_without_cloning() {
+    // Finding 2 regression: F sibling AlternateContent blocks with final/empty/ambiguous Fallbacks
+    // under an ancestor carrying B bytes (~64 KiB) of inherited namespace declarations. Lookahead
+    // reuses XmlReader's NamespaceResolver in place (XmlReader does not derive Clone), so no
+    // Θ(F × B) ancestor buffer copying occurs, inherited bindings stay intact, and Fallback-local
+    // xmlns bindings are accurately restored during replay and popped on exit.
+    let pad = "a".repeat(4096);
+    let big_uri = format!("urn:example:big:{pad}");
+    let mut xml = format!(r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}""#);
+    for i in 0..16 {
+        xml.push_str(&format!(r#" xmlns:big{i}="urn:example:big:{pad}""#));
+    }
+    xml.push('>');
+
+    // 100 groups of 3 sibling AlternateContent blocks = 300 sibling Fallbacks under ~64 KiB xmlns.
+    let groups = 100usize;
+    for _ in 0..groups {
+        // 1) Final Fallback with its own local xmlns:fb declaration + inherited big0 element.
+        xml.push_str(
+            r#"<mc:AlternateContent><mc:Choice Requires="mac"/><mc:Fallback xmlns:fb="urn:fb-local"><fb:local/><big0:inh/></mc:Fallback></mc:AlternateContent>"#,
+        );
+        // 2) Empty final Fallback (tests immediate pending_pop + restore without cloning ancestors).
+        xml.push_str(r#"<mc:AlternateContent><mc:Choice Requires="mac"/><mc:Fallback/></mc:AlternateContent>"#);
+        // 3) Ambiguous leading Fallback + Choice (tests early-exit unwind without leaking bindings).
+        xml.push_str(
+            r#"<mc:AlternateContent><mc:Fallback><w:drop/></mc:Fallback><mc:Choice Requires="w"><w:drop2/></mc:Choice></mc:AlternateContent>"#,
+        );
+    }
+    // Verify fb did NOT leak out of any Fallback and big0 is still bound after all 300 Fallbacks.
+    xml.push_str("<fb:leaked/><big0:tail/></w:body>");
+
+    // Exact linear raw event count:
+    //   1 (<w:body>)
+    // + groups * (7 [AC,Choice,FB,fb:local,big0:inh,/FB,/AC] + 4 [AC,Choice,FB/,/AC] + 8 [AC,FB,drop,/FB,Choice,drop2,/Choice,/AC])
+    // + 1 (<fb:leaked/>) + 1 (<big0:tail/>) + 1 (</w:body>) + 1 (Eof)
+    let expected_raw_events = 1 + groups * (7 + 4 + 8) + 4;
+    let mut proj = MceProjector::with_limits(&xml, expected_raw_events, 64);
+    let steps = project_with_ref(&mut proj).expect("many sibling Fallbacks under large inherited xmlns");
+    assert_eq!(proj.raw_events(), expected_raw_events);
+    assert!(proj.saw_unresolved());
+    assert!(proj.budget_exceeded().is_none());
+
+    let mut expected = Vec::with_capacity(groups * 3 + 4);
+    expected.push(Step::Start(NS_W.to_string(), "body".to_string()));
+    for _ in 0..groups {
+        expected.push(Step::Empty("urn:fb-local".to_string(), "local".to_string()));
+        expected.push(Step::Empty(big_uri.clone(), "inh".to_string()));
+        expected.push(Step::Unresolved("FallbackOrder"));
+    }
+    expected.push(Step::Empty("<unknown>".to_string(), "leaked".to_string()));
+    expected.push(Step::Empty(big_uri, "tail".to_string()));
+    expected.push(Step::End(NS_W.to_string(), "body".to_string()));
+    assert_eq!(steps, expected);
+}

@@ -29,7 +29,7 @@ pub(crate) fn resolve_element<'r, 'n>(res: &'r NamespaceResolver, name: QName<'n
 }
 
 /// Expand and bind `element`'s XML namespace declarations into `resolver` at a new nesting level.
-pub(crate) fn push_namespace_bindings(resolver: &mut NamespaceResolver, element: &BytesStart<'_>) -> quick_xml::Result<()> {
+fn push_namespace_bindings(resolver: &mut NamespaceResolver, element: &BytesStart<'_>) -> quick_xml::Result<()> {
     let level = resolver.level().checked_add(1).ok_or_else(|| std::io::Error::other("XML namespace nesting overflow"))?;
     resolver.set_level(level);
     let cap = resolver.max_declarations_per_element();
@@ -60,7 +60,6 @@ pub(crate) fn push_namespace_bindings(resolver: &mut NamespaceResolver, element:
 }
 
 /// Keep the original events for diagnostics, but bind XML-normalized namespace values.
-#[derive(Clone)]
 pub(crate) struct XmlReader<'a> {
     reader: Reader<&'a [u8]>,
     resolver: NamespaceResolver,
@@ -74,6 +73,34 @@ impl<'a> XmlReader<'a> {
 
     pub(crate) fn resolver(&self) -> &NamespaceResolver {
         &self.resolver
+    }
+
+    /// Current nesting depth of the namespace resolver stack.
+    pub(crate) fn resolver_level(&self) -> u16 {
+        self.resolver.level()
+    }
+
+    /// Push `element`'s namespace declarations onto [`Self::resolver`] without cloning
+    /// inherited bindings.
+    pub(crate) fn push_resolver_scope(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<()> {
+        push_namespace_bindings(&mut self.resolver, element)
+    }
+
+    /// Pop one namespace scope level from [`Self::resolver`].
+    pub(crate) fn pop_resolver_scope(&mut self) {
+        self.resolver.pop();
+    }
+
+    /// Pop namespace scope levels until [`Self::resolver_level`] is at most `level`.
+    pub(crate) fn pop_resolver_to(&mut self, level: u16) {
+        while self.resolver.level() > level {
+            self.resolver.pop();
+        }
+    }
+
+    /// Set whether the next [`Self::apply_event`] / [`Self::read_event`] pops the top scope.
+    pub(crate) fn set_pending_pop(&mut self, pending: bool) {
+        self.pending_pop = pending;
     }
 
     /// Read the next zero-copy XML event from the underlying reader without updating
