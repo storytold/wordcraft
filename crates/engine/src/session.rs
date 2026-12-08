@@ -18,6 +18,7 @@ pub use views::WindowView;
 mod history;
 mod ime;
 mod layout;
+pub use layout::{CompletedLayout, PendingLayoutJob};
 mod lifecycle;
 mod query;
 mod run;

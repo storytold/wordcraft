@@ -168,9 +168,21 @@ impl FontDb {
     /// cataloged, and on wasm.
     pub fn scan_in_background(&'static self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.cataloged.get().is_none() {
+        if self.cataloged.get().is_none() && !self.scanning.swap(true, Ordering::AcqRel) {
+            struct Reset<'a>(&'a FontDb);
+            impl Drop for Reset<'_> {
+                fn drop(&mut self) {
+                    self.0.scanning.store(false, Ordering::Release);
+                }
+            }
             // A failed spawn leaves the scan to the first lookup that needs it.
-            let _ = std::thread::Builder::new().name("font-scan".into()).spawn(move || self.ensure_catalog());
+            let spawn = std::thread::Builder::new().name("font-scan".into()).spawn(move || {
+                let _reset = Reset(self);
+                self.ensure_catalog();
+            });
+            if spawn.is_err() {
+                self.scanning.store(false, Ordering::Release);
+            }
         }
     }
 

@@ -158,11 +158,19 @@ fn markup_key(app: &WordApp) -> MarkupKey {
 /// (#6282: Save As and Rename change them without an edit), the numeral mode (#6265: it changes
 /// the display without an edit or a revision), and the font database generation the app has seen
 /// (#6283: `WordApp::watch_fonts` moves it when fonts are added or removed).
-type LayoutKey = (u64, u64, MarkupKey, wordcraft_layout::NumeralMode, (String, String), u64);
+type LayoutKey = (u64, u64, MarkupKey, wordcraft_layout::NumeralMode, (String, String), u64, u32);
 
 /// The [`LayoutKey`] now.
 fn layout_key(app: &WordApp) -> LayoutKey {
-    (app.session.document_id(), app.session.rev(), markup_key(app), app.session.view.numeral, app.session.resolved_filenames(), app.font_generation)
+    (
+        app.session.document_id(),
+        app.session.rev(),
+        markup_key(app),
+        app.session.view.numeral,
+        app.session.resolved_filenames(),
+        app.font_generation,
+        app.catalog_generation,
+    )
 }
 
 /// The output layout, kept in `cache` while what it is made from ([`LayoutKey`]) is unchanged.

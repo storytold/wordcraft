@@ -1277,3 +1277,32 @@ fn parallel_scan_catalogs_large_multi_directory_font_tree() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn without_blocking_catalog_skips_wait_and_preserves_post_scan_resolution() {
+    let dir = font_dir("defer-catalog");
+    let _ = std::fs::remove_file(dir.join("Sysfont-Regular.ttf"));
+    let _ = std::fs::remove_file(dir.join("Sub/Sysfont-Bold.TTF"));
+    let regular = "SourceSans3-Regular.ttf";
+    let family = "Deferred Sans";
+    std::fs::write(dir.join("Deferred.ttf"), mapping(regular, family, 0xF_0200, 0xF_0200)).unwrap();
+
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert!(!db.is_cataloged());
+    let gen0 = db.catalog_generation();
+
+    crate::without_blocking_catalog(|| {
+        assert!(!db.has_family(family), "deferred lookup must not trigger or wait on catalog scan");
+        assert!(!db.is_cataloged(), "deferred lookup leaves catalog uninitialized");
+        assert!(!has(&db.families(), family));
+        assert_ne!(db.face(family, "Regular").family, family);
+    });
+
+    db.ensure_catalog_ready();
+    assert!(db.is_cataloged());
+    assert!(db.catalog_generation() > gen0);
+    assert!(db.has_family(family));
+    assert_eq!(db.face(family, "Regular").family, family);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

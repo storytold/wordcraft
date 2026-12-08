@@ -2,7 +2,7 @@
 //! time a lookup needs them, native only), outline cache.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use kurbo::BezPath;
@@ -41,6 +41,35 @@ use names::{MAX_NAME_CHARS, file_face_names, font_faces, mini_font, name};
 pub(crate) use names::{last_resort_face, legacy_family};
 
 static GLOBAL: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
+
+thread_local! {
+    static DEFER_CATALOG_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` on the current thread without waiting for an in-flight system font catalog scan.
+///
+/// While the scan is still running, lookups see only already-loaded faces and skip caching
+/// provisional resolutions so off-thread and post-scan lookups keep deterministic font
+/// resolution.
+pub fn without_blocking_catalog<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEFER_CATALOG_WAIT.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = DEFER_CATALOG_WAIT.with(|flag| {
+        let was = flag.get();
+        flag.set(true);
+        was
+    });
+    let _reset = Reset(prev);
+    f()
+}
+
+fn defer_catalog_wait() -> bool {
+    DEFER_CATALOG_WAIT.with(std::cell::Cell::get)
+}
 
 /// Fixed-capacity FIFO cache shared by outline and hinting tables so old zoom/script entries evict
 /// incrementally instead of wiping the whole table at once.
@@ -116,6 +145,9 @@ pub struct FontDb {
     /// scan, so what they find doesn't depend on what ran before them.
     #[cfg(not(target_arch = "wasm32"))]
     cataloged: std::sync::OnceLock<()>,
+    /// True while a background `font-scan` thread is actively scanning system folders.
+    #[cfg(not(target_arch = "wasm32"))]
+    scanning: AtomicBool,
     /// Held while an installed family's files load, so two lookups don't load it twice.
     #[cfg(not(target_arch = "wasm32"))]
     loading: Mutex<()>,
@@ -183,6 +215,8 @@ impl FontDb {
             #[cfg(not(target_arch = "wasm32"))]
             cataloged: std::sync::OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            scanning: AtomicBool::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
             loading: Mutex::new(()),
             #[cfg(not(target_arch = "wasm32"))]
             sys: Mutex::new(SysFallback { enabled: true, ..Default::default() }),
@@ -231,6 +265,8 @@ impl FontDb {
                 installed = true;
                 let db = Self::with_static_fonts(Vec::new(), BUNDLED.iter().copied());
                 db.set_system_fallback(false);
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = db.cataloged.set(());
                 db
             });
             installed
@@ -241,10 +277,55 @@ impl FontDb {
         self.faces.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The system font catalog, scanned first if it hasn't been yet.
+    /// Whether the first system font directory scan has completed.
+    pub fn is_cataloged(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.cataloged.get().is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            true
+        }
+    }
+
+    /// Number of system font catalog scans completed so far.
+    pub fn catalog_generation(&self) -> u32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.catalog_gen.load(Ordering::Acquire)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+
+    /// Block until the initial system font catalog scan completes (native only).
+    pub fn ensure_catalog_ready(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ensure_catalog();
+    }
+
+    /// Whether the caller asked not to block on the catalog scan while it is still unfinished.
+    pub(crate) fn catalog_pending(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            defer_catalog_wait() && self.cataloged.get().is_none()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// The system font catalog, scanned first if it hasn't been yet (unless [`without_blocking_catalog`]
+    /// is active while the initial scan is still running).
     #[cfg(not(target_arch = "wasm32"))]
     fn read_catalog(&self) -> std::sync::RwLockReadGuard<'_, Vec<CatalogEntry>> {
-        self.ensure_catalog();
+        if !self.catalog_pending() {
+            self.ensure_catalog();
+        }
         self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

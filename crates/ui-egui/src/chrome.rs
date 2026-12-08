@@ -522,6 +522,7 @@ impl WordApp {
         self.ui.font_picker.favorites.hash(&mut h);
         self.ui.dark_page.hash(&mut h);
         self.font_generation.hash(&mut h);
+        self.catalog_generation.hash(&mut h);
         if self.ui.tab == "Review" {
             wordcraft_engine::proof::dictionary_generation().hash(&mut h);
         }
@@ -578,6 +579,7 @@ impl WordApp {
         self.session.read_aloud.open.hash(&mut h);
         self.chrome.status_fit.step().hash(&mut h);
         self.font_generation.hash(&mut h);
+        self.catalog_generation.hash(&mut h);
         wordcraft_engine::proof::dictionary_generation().hash(&mut h);
         self.chrome.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);

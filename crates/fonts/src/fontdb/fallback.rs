@@ -53,8 +53,9 @@ impl FontDb {
         let (found, n) = self.search_fallback(c, exclude);
         // Keyed by the face count and generation the answer was chosen from (a system fallback may
         // have loaded fonts, and another thread may have loaded or changed fonts since: an answer
-        // from before that change is returned but not cached under the new state).
-        if n != self.read_faces().len() || generation != self.generation() {
+        // from before that change is returned but not cached under the new state). Never cache
+        // provisional answers obtained while waiting on the initial catalog scan is deferred.
+        if self.catalog_pending() || n != self.read_faces().len() || generation != self.generation() {
             return found;
         }
         let mut cache = self.fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -98,7 +99,7 @@ impl FontDb {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let enabled = self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).enabled;
-            if enabled && self.family_maps(FAMILY, c) {
+            if enabled && !self.catalog_pending() && self.family_maps(FAMILY, c) {
                 self.load_cataloged(FAMILY);
             }
         }
@@ -126,7 +127,7 @@ impl FontDb {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let enabled = self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).enabled;
-                if enabled && !self.is_loaded(family) && BALLOT_BOXES.iter().all(|b| self.family_maps(family, *b)) {
+                if enabled && !self.catalog_pending() && !self.is_loaded(family) && BALLOT_BOXES.iter().all(|b| self.family_maps(family, *b)) {
                     self.load_cataloged(family);
                     if let Some(face) = self.find(family, "Regular").filter(all) {
                         return Some((face, n));
@@ -215,7 +216,7 @@ impl FontDb {
         // a face loaded or changed meanwhile by another thread (one its search, a family named by a
         // document, or a user font change) must not be overwritten with a stale answer.
         let (found, n) = self.search_run(&key.0, exclude, bold, italic);
-        if n != self.read_faces().len() || generation != self.generation() {
+        if self.catalog_pending() || n != self.read_faces().len() || generation != self.generation() {
             return found;
         }
         let mut cache = self.run_fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -336,7 +337,7 @@ impl FontDb {
         // a face loaded or added meanwhile (for instance via `add_font`) must not be shadowed by
         // caching an older answer under the newer face count.
         let (found, n) = self.search_diagram(&key.0, exclude, prefer_serif);
-        if n != self.read_faces().len() || generation != self.generation() || key.0.len() > RUN_FALLBACK_CACHE_CHARS {
+        if self.catalog_pending() || n != self.read_faces().len() || generation != self.generation() || key.0.len() > RUN_FALLBACK_CACHE_CHARS {
             return found;
         }
         #[cfg(test)]
@@ -443,7 +444,7 @@ impl FontDb {
     /// before a matching installed candidate is checked, #5672).
     #[cfg(not(target_arch = "wasm32"))]
     fn system_fallback_matching(&self, c: char, style: Option<(u32, bool)>) -> bool {
-        if c.is_control() || c.is_whitespace() {
+        if c.is_control() || c.is_whitespace() || self.catalog_pending() {
             return false;
         }
         {
@@ -551,7 +552,10 @@ impl FontDb {
     /// `(exclude, prefer_serif)` to stop scanning (#5672).
     #[cfg(not(target_arch = "wasm32"))]
     fn indexed_run_fallback_matching(&self, chars: &[char], style: Option<(u32, bool)>) {
-        if !self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).enabled || chars.iter().any(|c| c.is_control()) {
+        if self.catalog_pending()
+            || !self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).enabled
+            || chars.iter().any(|c| c.is_control())
+        {
             return;
         }
         self.load_indexed_matching(chars, true, style);

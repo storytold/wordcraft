@@ -145,6 +145,9 @@ impl WordApp {
             file_panel_queue: None,
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
+            catalog_generation: wordcraft_fonts::FontDb::global().catalog_generation(),
+            #[cfg(not(target_arch = "wasm32"))]
+            catalog_layout_pending: None,
             #[cfg(test)]
             font_catalog: None,
             recovery_seen: false,
@@ -464,6 +467,10 @@ impl WordApp {
     /// Switch Windows) ends this window's drawing for the frame: the rest would be the other
     /// window's.
     pub(crate) fn window_ui(&mut self, ui: &mut egui::Ui) {
+        wordcraft_fonts::without_blocking_catalog(|| self.window_ui_inner(ui));
+    }
+
+    fn window_ui_inner(&mut self, ui: &mut egui::Ui) {
         let window = self.windows.shown();
         let moved = |app: &WordApp| app.windows.shown() != window;
         let t0 = monotonic_ms();
@@ -491,6 +498,9 @@ impl WordApp {
             // Typing and formatting land here, after `logic` has reported.
             self.report_dirty();
         }
+        // If `file.new` opened a document during this UI pass while the font catalog scan is still
+        // running, kick off off-thread catalog layout right away instead of waiting another frame.
+        self.schedule_catalog_layout(&ctx);
         // The synthetic step this frame took is done even when drawing ended early.
         self.control_ui(&ctx);
     }
