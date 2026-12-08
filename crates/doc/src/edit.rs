@@ -12,6 +12,16 @@ use crate::props::{CharProps, ParaProps};
 use crate::{Block, Blocks, DocError, Document, Paragraph, Part, PartKind, Path, Pos, Result, para_block};
 use crate::{Table, table::MAX_TABLE_DEPTH};
 
+/// Object indices and text-box results reused while reading ranges from one unchanged document.
+#[derive(Default)]
+pub struct RangeTextHints<'a> {
+    pub start_object: Option<usize>,
+    pub end_object: Option<usize>,
+    pub text_boxes: Option<bool>,
+    pub nonempty_boxes: Option<&'a BTreeMap<u32, bool>>,
+    box_text: BTreeMap<(u32, usize), (String, bool)>,
+}
+
 /// A copied piece of a document: blocks, where the first and last paragraphs may be partial.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Fragment {
@@ -770,6 +780,7 @@ fn edge_para_in_block(blk: &Block, prefix: &mut Vec<u32>, depth: usize, last: bo
 
 /// Trim a paragraph to the offset range `from..to`, optionally clearing section breaks.
 fn trim_para(para: &Paragraph, from: usize, to: usize, clear_section: bool) -> Paragraph {
+    let (from, to) = (para.clamp(from), para.clamp(to));
     let mut p = para.clone();
     let _ = p.delete(to.min(p.len()), p.len());
     let _ = p.delete(0, from.min(p.len()));
@@ -1201,6 +1212,301 @@ impl Document {
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
         Fragment::new(blocks, parts, media)
+    }
+
+    /// For `a` and `b` in one block list (as a range field's markers are), the first `max_chars`
+    /// characters of the plain text of [`Self::copy_range`]`(a, b)`, U+FFFC left out, read in
+    /// place: nothing past them is copied or walked. True when more text follows them. `None` when
+    /// the two are in different stories or block lists. A body with no real text past leading
+    /// whitespace is read to its end to tell whether the copy gives its text boxes' text instead.
+    pub fn range_text(&self, a: &Pos, b: &Pos, max_chars: usize) -> Option<(String, bool)> {
+        self.range_text_with_hints(a, b, max_chars, None, None, None)
+    }
+
+    /// [`Self::range_text`] with values a caller reading many ranges already has:
+    /// `start_object`, the number of inline objects before `a` in its paragraph, and
+    /// `text_boxes`, whether the document has any text-box part. `None` computes each one.
+    /// `nonempty_boxes` maps text-box part IDs to whether their plain text is nonempty.
+    /// Missing entries are computed once per part during this call.
+    /// A `start_object` larger than the paragraph's object count, or given with an `a` that is
+    /// not on a character boundary, is ignored.
+    pub fn range_text_with_hints(
+        &self,
+        a: &Pos,
+        b: &Pos,
+        max_chars: usize,
+        start_object: Option<usize>,
+        text_boxes: Option<bool>,
+        nonempty_boxes: Option<&BTreeMap<u32, bool>>,
+    ) -> Option<(String, bool)> {
+        let mut hints = RangeTextHints { start_object, text_boxes, nonempty_boxes, ..Default::default() };
+        self.range_text_with_cache(a, b, max_chars, &mut hints)
+    }
+
+    /// Read a capped range with shared text-box prefixes and marker indices in `hints`.
+    pub fn range_text_with_cache(&self, a: &Pos, b: &Pos, max_chars: usize, hints: &mut RangeTextHints<'_>) -> Option<(String, bool)> {
+        let RangeTextHints { start_object, end_object, text_boxes, nonempty_boxes, box_text } = hints;
+        let (start_object, end_object, text_boxes, nonempty_boxes) = (*start_object, *end_object, *text_boxes, *nonempty_boxes);
+        let start_object = if a <= b { start_object } else { None };
+        let end_object = if a <= b { end_object } else { None };
+        let end_object = end_object.filter(|k| self.para(b.story, &b.path).is_some_and(|p| *k <= p.objects.len() && p.clamp(b.off) == b.off));
+        let start_object = start_object.filter(|k| self.para(a.story, &a.path).is_some_and(|p| *k <= p.objects.len() && p.clamp(a.off) == a.off));
+        let (mut a, mut b) = order(a, b);
+        if a.story != b.story || a.path.parent() != b.path.parent() {
+            return None;
+        }
+        for at in [&mut a, &mut b] {
+            if let Some(p) = self.para(at.story, &at.path) {
+                at.off = p.clamp(at.off);
+            }
+        }
+        let body = |t: &mut crate::text_walk::CappedText| {
+            let Some(bl) = self.container(a.story, &a.path) else { return };
+            for i in a.path.last()..=b.path.last() {
+                let Some(blk) = bl.get(i) else { break };
+                if t.cut {
+                    break;
+                }
+                match &**blk {
+                    Block::Para(p) => {
+                        crate::work::steps(1);
+                        let to = if i == b.path.last() { b.off } else { p.len() };
+                        let from = if i == a.path.last() { a.off } else { 0 };
+                        t.para_from_object(p, from, to, if i == a.path.last() { start_object } else { None });
+                    }
+                    Block::Table(_) => t.block(blk, 0),
+                }
+            }
+        };
+        let mut t = crate::text_walk::CappedText::new(max_chars);
+        body(&mut t);
+        let overflow_visible = t.overflow_visible;
+        let (text, more) = t.finish();
+        if overflow_visible || text.chars().any(|c| !c.is_whitespace()) {
+            return Some((text, more));
+        }
+        if more {
+            if !text_boxes.unwrap_or_else(|| {
+                self.parts.values().any(|p| {
+                    crate::work::steps(1);
+                    p.kind == PartKind::TextBox
+                })
+            }) {
+                return Some((text, more));
+            }
+            let mut possible_box = false;
+            let mut first_object = start_object;
+            // A text box that the caller already knows to be empty cannot supply text.
+            let known_empty = |id: u32| nonempty_boxes.and_then(|hints| hints.get(&id)) == Some(&false);
+            let is_box = |o: &crate::para::InlineObject| {
+                crate::work::steps(1);
+                o.text_boxes().into_iter().any(|id| {
+                    crate::work::steps(1);
+                    !known_empty(id) && self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
+                })
+            };
+            let mut body_text = false;
+            self.each_para_in_range(&a, &b, &mut |p, from, to, depth, last| {
+                let hint = first_object.take();
+                let span = p.text.get(from..to.min(p.text.len())).unwrap_or_default();
+                // A paragraph without objects cannot supply a text box. Leading real text
+                // settles the result before later paragraphs are read.
+                if p.objects.is_empty() {
+                    if depth <= 16
+                        && span.chars().take(max_chars.saturating_add(1)).any(|c| {
+                            crate::work::steps(1);
+                            c != OBJ && !c.is_whitespace()
+                        })
+                    {
+                        body_text = true;
+                        return false;
+                    }
+                    return true;
+                }
+                // Read the span one character at a time and stop at the first character
+                // that settles the result. Alongside, the paragraph's objects are checked one
+                // per character read; when no object at or after the scan position is a text
+                // box, the rest of the span cannot supply one. The scan pauses at a text box
+                // until the span reaches or passes it.
+                let mut k = hint;
+                let mut scan = hint.unwrap_or(0);
+                let end = if last { end_object.unwrap_or(p.objects.len()) } else { p.objects.len() };
+                let mut paused = false;
+                for c in span.chars() {
+                    crate::work::steps(1);
+                    if c != OBJ {
+                        if depth <= 16 && !c.is_whitespace() {
+                            body_text = true;
+                            return false;
+                        }
+                    } else {
+                        let i = *k.get_or_insert_with(|| crate::text_walk::object_index_before(p, from));
+                        k = Some(i + 1);
+                        if p.objects.get(i).is_some_and(&is_box) {
+                            possible_box = true;
+                            return false;
+                        }
+                        if i >= scan {
+                            scan = i + 1;
+                            paused = false;
+                        }
+                    }
+                    if !paused {
+                        if scan >= end {
+                            return true;
+                        }
+                        match p.objects.get(scan) {
+                            None => return true,
+                            Some(o) if is_box(o) => paused = true,
+                            Some(_) => scan += 1,
+                        }
+                    }
+                }
+                true
+            });
+            let possible_box = possible_box && !body_text;
+            if !possible_box {
+                return Some((text, more));
+            }
+            let mut has_box = false;
+            let mut has_text = false;
+            let mut first_object = start_object;
+            self.each_para_in_range(&a, &b, &mut |p, from, to, depth, _| {
+                let mut k = first_object.take();
+                if depth > 16 && p.objects.is_empty() {
+                    return true;
+                }
+                for c in p.text.get(from..to.min(p.text.len())).unwrap_or_default().chars() {
+                    crate::work::steps(1);
+                    if c != OBJ {
+                        if depth <= 16 && !c.is_whitespace() {
+                            has_text = true;
+                            return false;
+                        }
+                        continue;
+                    }
+                    let k = k.get_or_insert_with(|| crate::text_walk::object_index_before(p, from));
+                    let Some(o) = p.objects.get(*k) else { continue };
+                    *k += 1;
+                    if o.text_boxes().into_iter().any(|id| {
+                        crate::work::steps(1);
+                        !known_empty(id) && self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
+                    }) {
+                        has_box = true;
+                        return false;
+                    }
+                    if depth <= 16 && o.plain_text().chars().any(|c| !c.is_whitespace() && c != OBJ) {
+                        has_text = true;
+                        return false;
+                    }
+                }
+                true
+            });
+            if has_text || !has_box {
+                return Some((text, more));
+            }
+            let mut rest = crate::text_walk::CappedText::first_text();
+            body(&mut rest);
+            if rest.cut {
+                return Some((text, more));
+            }
+        }
+        // The body has no real text, so the copy's plain text is the text of its non-empty text
+        // boxes joined by line breaks ([`Fragment::plain_text`]), read here in order with the
+        // same cap; with none, it is the body's.
+        let mut t = crate::text_walk::CappedText::new(max_chars);
+        let mut any = false;
+        let mut probed_boxes = BTreeMap::new();
+        let mut first_object = start_object;
+        self.each_para_in_range(&a, &b, &mut |p, from, to, _, _| {
+            for o in crate::text_walk::objects_in_range(p, from, to, first_object.take()) {
+                if t.cut {
+                    break;
+                }
+                for id in o.text_boxes() {
+                    if t.cut {
+                        break;
+                    }
+                    let Some(part) = self.parts.get(&id).filter(|p| p.kind == PartKind::TextBox) else { continue };
+                    // A part whose plain text is empty is left out.
+                    let nonempty = nonempty_boxes.and_then(|hints| hints.get(&id)).copied().unwrap_or_else(|| {
+                        *probed_boxes.entry(id).or_insert_with(|| {
+                            let mut probe = crate::text_walk::CappedText::probe();
+                            for blk in &part.blocks {
+                                if probe.cut {
+                                    break;
+                                }
+                                probe.block(blk, 0);
+                            }
+                            probe.cut
+                        })
+                    });
+                    if !nonempty {
+                        continue;
+                    }
+                    any = true;
+                    let (prefix, cut) = box_text.entry((id, max_chars)).or_insert_with(|| {
+                        let mut cached = crate::text_walk::CappedText::new(max_chars);
+                        for blk in &part.blocks {
+                            if cached.cut {
+                                break;
+                            }
+                            cached.block(blk, 0);
+                        }
+                        cached.finish()
+                    });
+                    t.append(prefix, *cut);
+                }
+                if t.cut {
+                    break;
+                }
+            }
+            !t.cut
+        });
+        if !any {
+            return Some((text, more));
+        }
+        Some(t.finish())
+    }
+
+    /// For ordered `a` and `b` in one block list, each paragraph `a..b` covers with the byte range
+    /// of it that lies inside, tables' paragraphs whole.
+    fn each_para_in_range(&self, a: &Pos, b: &Pos, f: &mut dyn FnMut(&Paragraph, usize, usize, usize, bool) -> bool) {
+        let Some(bl) = self.container(a.story, &a.path) else { return };
+        for i in a.path.last()..=b.path.last() {
+            let Some(blk) = bl.get(i) else { break };
+            crate::work::steps(1);
+            match &**blk {
+                Block::Para(p) => {
+                    let to = if i == b.path.last() { b.off } else { p.len() };
+                    let from = if i == a.path.last() { a.off } else { 0 };
+                    if !f(p, from, to, 0, i == b.path.last()) {
+                        return;
+                    }
+                }
+                Block::Table(t) => {
+                    fn children(t: &crate::Table) -> impl Iterator<Item = &Block> {
+                        t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).map(|b| &**b)
+                    }
+                    let mut todo: Vec<Box<dyn Iterator<Item = &Block>>> = vec![Box::new(children(t))];
+                    while let Some(blocks) = todo.last_mut() {
+                        let Some(block) = blocks.next() else {
+                            todo.pop();
+                            continue;
+                        };
+                        crate::work::steps(1);
+                        match block {
+                            Block::Para(p) => {
+                                if !f(p, 0, p.len(), todo.len(), false) {
+                                    return;
+                                }
+                            }
+                            Block::Table(t) => todo.push(Box::new(children(t))),
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A copy of the block at `path` (a whole table, say) as a fragment, with its text boxes.

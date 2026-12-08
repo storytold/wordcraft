@@ -118,6 +118,725 @@ fn copy_paste_round_trip() {
     assert!(d.plain_text(StoryRef::Body).starts_with("XYalpha"));
 }
 
+/// `range_text` gives the first characters of a copied range's plain text, U+FFFC left out, and
+/// says when there is more: multibyte text, an object's text, a table with empty paragraphs at
+/// the end of a cell and a table nested in a cell, for every pair of positions in one block list
+/// and several limits. Positions in different block lists give `None`.
+#[test]
+fn range_text_is_the_start_of_the_copied_text() {
+    let mut d = doc(&["añ😀b", "", "zé"]);
+    let field = InlineObject::Field { instr: "AUTHOR".into(), result: "Ünï".into(), locked: false, dirty: false, code: false, form: String::new() };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(1, field, &CharProps::default()).unwrap();
+    let mut inner = Table::new(1, 2, 100.0);
+    inner.rows[0].cells[1].blocks = vec![crate::para_block(Paragraph::with_text("in", CharProps::default()))];
+    let mut t = Table::new(2, 2, 200.0);
+    t.rows[0].cells[0].blocks = vec![
+        crate::para_block(Paragraph::with_text("c😀", CharProps::default())),
+        crate::para_block(Paragraph::new()),
+        crate::para_block(Paragraph::new()),
+    ];
+    t.rows[1].cells[1].blocks.insert(0, Arc::new(Block::Table(inner)));
+    t.rows[1].cells[1].blocks.push(crate::para_block(Paragraph::with_text("d", CharProps::default())));
+    d.insert_block(StoryRef::Body, &Path::top(2), Block::Table(t)).unwrap();
+    assert_range_text_is_the_copied_text(&d);
+    // A range holding only a text box gives the box's text, as its copy does; body text next to
+    // a box gives the body text.
+    let mut d = doc(&["", "x"]);
+    text_box(&mut d, &Pos::body(0, 0), "Bøx one");
+    text_box(&mut d, &Pos::body(1, 1), "Box two");
+    assert_eq!(d.range_text(&Pos::body(0, 0), &Pos::body(0, 3), 3), Some(("Bøx".into(), true)));
+    assert_eq!(d.range_text(&Pos::body(1, 0), &Pos::body(1, 4), 9), Some(("x".into(), false)));
+    assert_range_text_is_the_copied_text(&d);
+    // A box longer than a range field's 2000-character limit gives its first 2000 characters.
+    let mut d = doc(&[""]);
+    text_box(&mut d, &Pos::body(0, 0), &"b".repeat(2500));
+    assert_eq!(d.range_text(&Pos::body(0, 0), &Pos::body(0, 3), 2000), Some(("b".repeat(2000), true)));
+    // More spaces than the limit before a box still give the box's text; real text after them
+    // gives the body's.
+    let mut d = doc(&["   ", "  y"]);
+    text_box(&mut d, &Pos::body(0, 3), "Box");
+    text_box(&mut d, &Pos::body(1, 3), "Other");
+    assert_eq!(d.range_text(&Pos::body(0, 0), &Pos::body(0, 6), 2), Some(("Bo".into(), true)));
+    assert_eq!(d.range_text(&Pos::body(1, 0), &Pos::body(1, 6), 1), Some((" ".into(), true)));
+    assert_range_text_is_the_copied_text(&d);
+    // A box whose only text is a field result of U+FFFC still counts as a box with text.
+    let mut d = doc(&[""]);
+    let mut p = Paragraph::new();
+    let obj =
+        InlineObject::Field { instr: "AUTHOR".into(), result: "\u{FFFC}".into(), locked: false, dirty: false, code: false, form: String::new() };
+    p.insert_object(0, obj, &CharProps::default()).unwrap();
+    let mut cell = Table::new(1, 1, 100.0);
+    cell.rows[0].cells[0].blocks = vec![para_block(p.clone())];
+    let id = d.add_part(PartKind::TextBox, vec![para_block(p)]);
+    d.insert_object(&Pos::body(0, 0), box_shape(Some(id)), &CharProps::default()).unwrap();
+    // The same in a one-cell table.
+    let id = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Table(cell))]);
+    d.insert_object(&Pos::body(0, 3), box_shape(Some(id)), &CharProps::default()).unwrap();
+    // A one-cell table holding only a soft line break has no text: the cell drops it.
+    let mut soft = Table::new(1, 1, 100.0);
+    soft.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("\n", CharProps::default()))];
+    let id = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Table(soft))]);
+    d.insert_object(&Pos::body(0, 6), box_shape(Some(id)), &CharProps::default()).unwrap();
+    // So has a one-cell table holding an empty two-row table: the cell drops its row breaks.
+    let mut outer = Table::new(1, 1, 100.0);
+    outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(Table::new(2, 1, 50.0)))];
+    let id = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Table(outer))]);
+    d.insert_object(&Pos::body(0, 9), box_shape(Some(id)), &CharProps::default()).unwrap();
+    text_box(&mut d, &Pos::body(0, 12), "abc");
+    assert_eq!(d.range_text(&Pos::body(0, 0), &Pos::body(0, 15), 9), Some(("\n\nabc".into(), false)));
+    assert_range_text_is_the_copied_text(&d);
+}
+
+fn assert_range_text_is_the_copied_text(d: &Document) {
+    let mut at = Vec::new();
+    for path in d.para_paths(StoryRef::Body) {
+        let text = d.para(StoryRef::Body, &path).unwrap().text.clone();
+        for (off, _) in text.char_indices().chain([(text.len(), ' ')]) {
+            at.push(Pos { story: StoryRef::Body, path: path.clone(), off });
+        }
+    }
+    for a in &at {
+        for b in &at {
+            if a.path.parent() != b.path.parent() {
+                assert_eq!(d.range_text(a, b, 5), None, "{a:?} {b:?}");
+                continue;
+            }
+            let full: String = d.copy_range(a, b).plain_text().chars().filter(|c| *c != crate::para::OBJ).collect();
+            let n = full.chars().count();
+            for max in [0, 1, 2, 5, n.saturating_sub(1), n, n + 1] {
+                let want: String = full.chars().take(max).collect();
+                assert_eq!(d.range_text(a, b, max), Some((want, n > max)), "{a:?} {b:?} {max}");
+            }
+        }
+    }
+}
+
+/// `range_text` stops reading at its limit: a range 8x as long costs no more.
+#[test]
+fn range_text_reads_no_further_than_its_limit() {
+    let cost = |n: usize| {
+        let d = doc(&[&"é".repeat(n), "tail"]);
+        let (a, b) = (Pos::body(0, 0), Pos::body(1, 4));
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&a, &b, 2000).unwrap_or_default());
+        assert_eq!((got.0.chars().count(), got.0.len(), got.1), (2000, 4000, true));
+        steps
+    };
+    assert_eq!(cost(80_000), cost(10_000));
+    // So does a range of spaces in a document without text boxes.
+    let space_cost = |n: usize| {
+        let d = doc(&[&" ".repeat(n)]);
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, n), 2000).unwrap_or_default());
+        assert_eq!((got.0.chars().count(), got.1), (2000, true));
+        steps
+    };
+    assert_eq!(space_cost(80_000), space_cost(10_000));
+    // So does a range holding only a text box, read from the box.
+    let box_cost = |n: usize| {
+        let mut d = doc(&[""]);
+        text_box(&mut d, &Pos::body(0, 0), &"é".repeat(n));
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, 3), 2000).unwrap_or_default());
+        assert_eq!((got.0.chars().count(), got.1), (2000, true));
+        steps
+    };
+    assert_eq!(box_cost(80_000), box_cost(10_000));
+
+    let unrelated_box_cost = |len: usize| {
+        let mut d = doc(&[&" ".repeat(len), ""]);
+        text_box(&mut d, &Pos::body(1, 0), "Elsewhere");
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, len), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(unrelated_box_cost(80_000), unrelated_box_cost(10_000));
+
+    let box_after_range_cost = |tail: usize| {
+        let mut d = doc(&[&format!("{}{}", " ".repeat(10_000), "x".repeat(tail)), ""]);
+        text_box(&mut d, &Pos::body(0, 10_000 + tail), "Elsewhere");
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, 10_000), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    // A text box after the range in the same paragraph has the range read once more, and
+    // nothing after it.
+    assert_eq!(box_after_range_cost(80_000), box_after_range_cost(10_000));
+    assert!(box_after_range_cost(10_000) <= unrelated_box_cost(10_000) + 10_100);
+
+    // Real text in that paragraph ends the look for a text box: the text after it is not read.
+    let text_then_box_cost = |tail: usize| {
+        let mut d = doc(&[&format!("{}x{}", " ".repeat(10_000), "y".repeat(tail)), ""]);
+        text_box(&mut d, &Pos::body(0, 10_001 + tail), "Elsewhere");
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, 10_001 + tail), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(text_then_box_cost(80_000), text_then_box_cost(10_000));
+
+    // A paragraph in the range with no text box is not read while looking for one.
+    let box_free_para_cost = |len: usize| {
+        let mut d = doc(&[&" ".repeat(10_000), &" ".repeat(len), ""]);
+        text_box(&mut d, &Pos::body(2, 0), "Elsewhere");
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(2, 0), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(box_free_para_cost(80_000), box_free_para_cost(3000));
+
+    // A caller that already knows whether the document has text boxes does not have every part
+    // visited again for each range; with no text boxes, nothing past the cap is walked.
+    let unrelated_parts_cost = |parts: u32, paras: usize| {
+        let mut lines = vec![" ".repeat(10_000)];
+        lines.extend((0..paras).map(|_| " ".to_string()));
+        let mut d = doc(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        for id in 0..parts {
+            d.parts.insert(id, Part { kind: PartKind::Header, ..Part::default() });
+        }
+        let end = if paras == 0 { Pos::body(0, 10_000) } else { Pos::body(paras, 1) };
+        crate::work::count(|| {
+            for _ in 0..8 {
+                assert_eq!(d.range_text_with_hints(&Pos::body(0, 0), &end, 2000, None, Some(false), None), Some((" ".repeat(2000), true)));
+            }
+            assert_eq!(d.range_text(&Pos::body(0, 0), &end, 2000), Some((" ".repeat(2000), true)));
+        })
+    };
+    assert_eq!(unrelated_parts_cost(10_000, 0), unrelated_parts_cost(0, 0) + 10_000);
+    assert_eq!(unrelated_parts_cost(0, 10_000), unrelated_parts_cost(0, 10));
+
+    // An object index hint past the paragraph's objects is ignored.
+    let mut d = doc(&["ab"]);
+    text_box(&mut d, &Pos::body(0, 1), "Box");
+    let end = Pos::body(0, 100);
+    assert_eq!(d.range_text_with_hints(&Pos::body(0, 0), &end, 2000, Some(usize::MAX), None, None), d.range_text(&Pos::body(0, 0), &end, 2000));
+    // So is one given for a start inside an object marker, which moves back to the marker.
+    let mut d = doc(&[""]);
+    let props = CharProps::default();
+    for (at, result) in [(0, "First"), (OBJ.len_utf8(), "Second")] {
+        let field =
+            InlineObject::Field { instr: "AUTHOR".into(), result: result.into(), locked: false, dirty: false, code: false, form: String::new() };
+        d.insert_object(&Pos::body(0, at), field, &props).unwrap();
+    }
+    let end = Pos::body(0, OBJ.len_utf8());
+    assert!(d.range_text(&Pos::body(0, 1), &end, 2000).is_some_and(|(t, _)| t.contains("First") && !t.contains("Second")));
+    assert_eq!(d.range_text_with_hints(&Pos::body(0, 1), &end, 2000, Some(1), None, None), d.range_text(&Pos::body(0, 1), &end, 2000));
+
+    let text_after_cap_cost = |tail: usize| {
+        let body = format!("{}x{}", " ".repeat(2000), "y".repeat(tail));
+        let mut d = doc(&[&body, ""]);
+        let field = InlineObject::Field { instr: "AUTHOR".into(), result: " ".into(), locked: false, dirty: false, code: false, form: String::new() };
+        d.insert_object(&Pos::body(0, 0), field, &CharProps::default()).unwrap();
+        text_box(&mut d, &Pos::body(1, 0), "Elsewhere");
+        let end = Pos::body(0, d.para_at(&Pos::body(0, 0)).unwrap().len());
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &end, 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(text_after_cap_cost(80_000), text_after_cap_cost(10_000));
+
+    let text_before_object_cost = |len: usize, paragraphs: usize, text: &str| {
+        let mut lines = vec![" ".repeat(3000), text.into(), " ".repeat(len)];
+        lines.extend((0..paragraphs).map(|_| String::new()));
+        lines.push(String::new());
+        let mut d = doc(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let field = InlineObject::Field { instr: "AUTHOR".into(), result: " ".into(), locked: false, dirty: false, code: false, form: String::new() };
+        d.insert_object(&Pos::body(2, len), field, &CharProps::default()).unwrap();
+        text_box(&mut d, &Pos::body(3 + paragraphs, 0), "Box");
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(3 + paragraphs, 3), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    for text in ["x", " x"] {
+        assert_eq!(text_before_object_cost(80_000, 8192, text), text_before_object_cost(10_000, 1024, text));
+    }
+
+    let short = doc(&["abc"]);
+    assert_eq!(short.range_text(&Pos::body(0, 0), &Pos::body(0, 10), 2000), Some(("abc".into(), false)));
+
+    let no_box_cost = |with_field: bool| {
+        let mut d = doc(&[&" ".repeat(80_000)]);
+        if with_field {
+            let field =
+                InlineObject::Field { instr: "AUTHOR".into(), result: "A".into(), locked: false, dirty: false, code: false, form: String::new() };
+            d.insert_object(&Pos::body(0, 80_000), field, &CharProps::default()).unwrap();
+        }
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, 80_000), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(no_box_cost(true), no_box_cost(false));
+
+    let late_cost = |prefix_len: usize, text: &str| {
+        let prefix = "\u{e9}".repeat(prefix_len);
+        let d = doc(&[&format!("{prefix}{text}")]);
+        let (a, b) = (Pos::body(0, prefix.len()), Pos::body(0, prefix.len() + text.len()));
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&a, &b, 2000).unwrap_or_default());
+        assert_eq!(got, (text.chars().take(2000).collect(), text.chars().count() > 2000));
+        steps
+    };
+    for text in ["\u{e9}".repeat(4000), " ".repeat(32)] {
+        assert_eq!(late_cost(80_000, &text), late_cost(0, &text));
+    }
+
+    let late_object_cost = |prefix_len: usize, tail_len: usize, result: &str| {
+        let prefix = "\u{e9}".repeat(prefix_len);
+        let mut d = doc(&[&prefix]);
+        let props = CharProps::default();
+        let field = |result: &str| InlineObject::Field {
+            instr: "AUTHOR".into(),
+            result: result.into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        d.insert_object(&Pos::body(0, 0), field("Before"), &props).unwrap();
+        let marker = prefix.len() + OBJ.len_utf8();
+        d.insert_object(&Pos::body(0, marker), InlineObject::FieldStart { instr: "AUTHOR".into(), locked: false, dirty: false }, &props).unwrap();
+        let start = marker + OBJ.len_utf8();
+        d.insert_object(&Pos::body(0, start), field(result), &props).unwrap();
+        let end = start + OBJ.len_utf8();
+        d.insert_object(&Pos::body(0, end), InlineObject::FieldEnd, &props).unwrap();
+        let after = end + OBJ.len_utf8();
+        d.insert_object(&Pos::body(0, after), field("After"), &props).unwrap();
+        d.insert_text(&Pos::body(0, after + OBJ.len_utf8()), &"x".repeat(tail_len), &props).unwrap();
+        let ranges = d.field_ranges(StoryRef::Body);
+        let range = &ranges[0];
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(range.start.off, marker);
+        assert_eq!(range.end.off, end);
+        assert_eq!(range.start_object, 1);
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| {
+            got = d.range_text_with_hints(&Pos::body(0, start), &range.end, 2000, Some(range.start_object + 1), None, None).unwrap_or_default();
+        });
+        assert_eq!(got, (result.chars().take(2000).collect(), result.chars().count() > 2000));
+        assert_eq!(Some(got), d.range_text(&Pos::body(0, start), &range.end, 2000));
+        steps
+    };
+    for result in ["\u{e9}".repeat(4000), " ".repeat(32)] {
+        let cost = late_object_cost(0, 0, &result);
+        assert_eq!(late_object_cost(80_000, 0, &result), cost);
+        assert_eq!(late_object_cost(80_000, 80_000, &result), cost);
+    }
+
+    let trailing_table_cost = |with_table: bool, in_table: bool| {
+        let mut d = doc(&[""]);
+        let at = if in_table {
+            d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(Table::new(1, 1, 100.0))).unwrap();
+            Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 }
+        } else {
+            Pos::body(0, 0)
+        };
+        text_box(&mut d, &at, &"x".repeat(4000));
+        let after_box = Pos { off: 3, ..at };
+        d.insert_text(&after_box, &"x".repeat(3000), &CharProps::default()).unwrap();
+        if with_table {
+            let mut table = Table::new(1, 1, 100.0);
+            table.rows[0].cells[0].blocks = (0..10_000).map(|_| para_block(Paragraph::new())).collect();
+            if in_table {
+                let outer = d.table_mut(StoryRef::Body, &Path::top(0)).unwrap();
+                outer.rows[0].cells[0].blocks.push(Arc::new(Block::Table(table)));
+            } else {
+                d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(table)).unwrap();
+            }
+        }
+        let end = Pos::body(d.body.len() - 1, if !in_table && !with_table { 3003 } else { 0 });
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &end, 2000).unwrap_or_default());
+        assert_eq!(got, ("x".repeat(2000), true));
+        let mut visited = 0;
+        d.each_para_in_range(&Pos::body(0, 0), &end, &mut |_, _, _, _, _| {
+            visited += 1;
+            false
+        });
+        assert_eq!(visited, 1);
+        steps
+    };
+    for in_table in [false, true] {
+        assert_eq!(trailing_table_cost(true, in_table), trailing_table_cost(false, in_table));
+    }
+
+    let box_trailing_table_cost = |with_table: bool| {
+        let mut d = doc(&[""]);
+        let id = text_box(&mut d, &Pos::body(0, 0), &"x".repeat(4000));
+        if with_table {
+            let mut table = Table::new(1, 1, 100.0);
+            table.rows[0].cells[0].blocks = (0..10_000).map(|_| para_block(Paragraph::new())).collect();
+            d.parts.get_mut(&id).unwrap().blocks.push(Arc::new(Block::Table(table)));
+        }
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, 3), 2000).unwrap_or_default());
+        assert_eq!(got, ("x".repeat(2000), true));
+        steps
+    };
+    assert_eq!(box_trailing_table_cost(true), box_trailing_table_cost(false));
+}
+
+#[test]
+fn range_text_bounds_box_probes_at_field_end_objects() {
+    let cost = |spaces: usize, multiple_paragraphs: bool| {
+        let mut d = doc(&[""]);
+        let props = CharProps::default();
+        let mut p = Paragraph::new();
+        for _ in 0..8 {
+            p.insert_object(p.len(), InlineObject::FieldStart { instr: "TOC".into(), locked: false, dirty: false }, &props).unwrap();
+        }
+        if multiple_paragraphs {
+            d.body[0] = para_block(p);
+            p = Paragraph::new();
+        }
+        p.insert_text(p.len(), &" ".repeat(spaces), &props).unwrap();
+        for _ in 0..8 {
+            p.insert_object(p.len(), InlineObject::FieldEnd, &props).unwrap();
+        }
+        let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Outside", props.clone()))]);
+        p.insert_object(p.len(), box_shape(Some(id)), &props).unwrap();
+        if multiple_paragraphs {
+            d.body.push(para_block(p));
+        } else {
+            d.body[0] = para_block(p);
+        }
+        let mut hints = RangeTextHints { text_boxes: Some(true), ..Default::default() };
+        let ranges = d.field_ranges(StoryRef::Body);
+        assert_eq!(ranges.len(), 8);
+        crate::work::count(|| {
+            for range in &ranges {
+                let from = Pos { off: range.start.off + OBJ.len_utf8(), ..range.start.clone() };
+                hints.start_object = Some(range.start_object + 1);
+                hints.end_object = Some(range.end_object);
+                let prefix = if multiple_paragraphs { format!("\n{}", " ".repeat(1999)) } else { " ".repeat(2000) };
+                assert_eq!(d.range_text_with_cache(&from, &range.end, 2000, &mut hints), Some((prefix, true)));
+            }
+        })
+    };
+    for multiple_paragraphs in [false, true] {
+        assert_eq!(cost(24_000, multiple_paragraphs), cost(3000, multiple_paragraphs));
+    }
+}
+
+#[test]
+fn range_text_work_does_not_grow_with_objects_outside_fields() {
+    let cost = |outside: usize, inside_box: bool| {
+        let mut d = doc(&[""]);
+        let props = CharProps::default();
+        let field =
+            InlineObject::Field { instr: "AUTHOR".into(), result: "Outside".into(), locked: false, dirty: false, code: false, form: String::new() };
+        let mut at = 0;
+        for _ in 0..outside {
+            d.insert_object(&Pos::body(0, at), field.clone(), &props).unwrap();
+            at += OBJ.len_utf8();
+        }
+        for _ in 0..8 {
+            d.insert_object(&Pos::body(0, at), InlineObject::FieldStart { instr: "TOC".into(), locked: false, dirty: false }, &props).unwrap();
+            at += OBJ.len_utf8();
+            d.insert_text(&Pos::body(0, at), &" ".repeat(3000), &props).unwrap();
+            at += 3000;
+            if inside_box {
+                text_box(&mut d, &Pos::body(0, at), "Inside");
+                at += OBJ.len_utf8();
+            }
+            d.insert_object(&Pos::body(0, at), InlineObject::FieldEnd, &props).unwrap();
+            at += OBJ.len_utf8();
+        }
+        for _ in 0..outside {
+            d.insert_object(&Pos::body(0, at), field.clone(), &props).unwrap();
+            at += OBJ.len_utf8();
+        }
+        text_box(&mut d, &Pos::body(0, at), "Outside");
+        let ranges = d.field_ranges(StoryRef::Body);
+        assert_eq!(ranges.len(), 8);
+        let want = if inside_box { ("Inside".into(), false) } else { (" ".repeat(2000), true) };
+        crate::work::count(|| {
+            for range in &ranges {
+                let from = Pos { off: range.start.off + OBJ.len_utf8(), ..range.start.clone() };
+                assert_eq!(d.range_text_with_hints(&from, &range.end, 2000, Some(range.start_object + 1), Some(true), None), Some(want.clone()));
+            }
+        })
+    };
+    for inside_box in [false, true] {
+        assert_eq!(cost(8192, inside_box), cost(4096, inside_box));
+    }
+}
+
+/// Spaces in a paragraph whose objects hold no text box cost the same however many there are,
+/// with few or many objects outside the range and a text box elsewhere in the document.
+#[test]
+fn range_text_skips_spaces_in_a_paragraph_without_boxes() {
+    let cost = |n: usize, outside: usize| {
+        let mut d = doc(&["", "after"]);
+        let props = CharProps::default();
+        let field =
+            InlineObject::Field { instr: "AUTHOR".into(), result: String::new(), locked: false, dirty: false, code: false, form: String::new() };
+        d.insert_object(&Pos::body(0, 0), field.clone(), &props).unwrap();
+        d.insert_text(&Pos::body(0, OBJ.len_utf8()), &" ".repeat(n), &props).unwrap();
+        for i in 0..outside {
+            d.insert_object(&Pos::body(0, OBJ.len_utf8() * (1 + i) + n), field.clone(), &props).unwrap();
+        }
+        text_box(&mut d, &Pos::body(1, 5), "Elsewhere");
+        let end = Pos::body(0, OBJ.len_utf8() + n);
+        let steps = crate::work::count(|| assert_eq!(d.range_text(&Pos::body(0, 0), &end, 2000), Some((" ".repeat(2000), true))));
+        assert!(steps < n as u64, "{steps} steps examined a range of {n} spaces");
+        steps
+    };
+    for outside in [0, 100] {
+        assert_eq!(cost(24_000, outside), cost(3000, outside));
+    }
+}
+
+#[test]
+fn range_text_stops_at_visible_field_overflow_before_a_text_box() {
+    let cost = |suffix: usize| {
+        let mut d = doc(&[""]);
+        let props = CharProps::default();
+        let field = InlineObject::Field {
+            instr: "AUTHOR".into(),
+            result: format!("{}x", " ".repeat(2000)),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        let mut p = Paragraph::new();
+        p.insert_object(0, field, &props).unwrap();
+        p.insert_text(p.len(), &" ".repeat(suffix), &props).unwrap();
+        let box_at = Pos::body(0, p.len());
+        d.body[0] = para_block(p);
+        text_box(&mut d, &box_at, "Box");
+        let from = Pos::body(0, 0);
+        let end = Pos::body(0, box_at.off + OBJ.len_utf8());
+        let full = d.copy_range(&from, &end).plain_text();
+        let want = (full.chars().take(2000).collect(), full.chars().count() > 2000);
+        assert_eq!(want, (" ".repeat(2000), true));
+        crate::work::count(|| assert_eq!(d.range_text(&from, &end, 2000), Some(want.clone())))
+    };
+    assert_eq!(cost(24_000), cost(3000));
+}
+
+#[test]
+fn range_text_bounds_empty_object_suffix_and_whitespace_objects() {
+    let cost = |spaces: usize, suffix: usize, tab: bool| {
+        let mut d = doc(&["", ""]);
+        let props = CharProps::default();
+        let mut p = Paragraph::with_text(&" ".repeat(spaces), props.clone());
+        let object = if tab {
+            InlineObject::PositionalTab { align: Default::default(), relative_to: Default::default(), leader: Default::default() }
+        } else {
+            InlineObject::FieldEnd
+        };
+        p.insert_object(p.len(), object, &props).unwrap();
+        let end = Pos::body(0, p.len());
+        for _ in 0..suffix {
+            p.insert_object(p.len(), InlineObject::FieldEnd, &props).unwrap();
+        }
+        d.body[0] = para_block(p);
+        text_box(&mut d, &Pos::body(1, 0), "Elsewhere");
+        let from = Pos::body(0, 0);
+        let full = d.copy_range(&from, &end).plain_text();
+        let want = (full.chars().take(2000).collect(), full.chars().count() > 2000);
+        let steps = crate::work::count(|| assert_eq!(d.range_text(&from, &end, 2000), Some(want.clone())));
+        assert_eq!(want, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(cost(3000, 8192, false), cost(3000, 4096, false));
+    assert_eq!(cost(24_000, 0, true), cost(3000, 0, true));
+}
+
+/// Body text before a run of objects settles the result, so objects after it are not read,
+/// whether they are fields with blank results or empty field ends.
+#[test]
+fn range_text_stops_at_body_text_before_objects() {
+    let cost = |objects: usize, result: usize, blank_fields: bool| {
+        let mut d = doc(&["", ""]);
+        let props = CharProps::default();
+        let mut p = Paragraph::with_text(&" ".repeat(3000), props.clone());
+        p.insert_object(p.len(), InlineObject::FieldEnd, &props).unwrap();
+        p.insert_text(p.len(), "x", &props).unwrap();
+        for _ in 0..objects {
+            let object = if blank_fields {
+                InlineObject::Field {
+                    instr: "AUTHOR".into(),
+                    result: " ".repeat(result),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                }
+            } else {
+                InlineObject::FieldEnd
+            };
+            p.insert_object(p.len(), object, &props).unwrap();
+        }
+        let end = Pos::body(0, p.len());
+        d.body[0] = para_block(p);
+        text_box(&mut d, &Pos::body(1, 0), "Elsewhere");
+        let from = Pos::body(0, 0);
+        let full = d.copy_range(&from, &end).plain_text();
+        let want: (String, bool) = (full.chars().take(2000).collect(), full.chars().count() > 2000);
+        assert_eq!(want, (" ".repeat(2000), true));
+        crate::work::count(|| assert_eq!(d.range_text(&from, &end, 2000), Some(want.clone())))
+    };
+    assert_eq!(cost(8192, 0, false), cost(4096, 0, false));
+    assert_eq!(cost(8192, 64, true), cost(4096, 8, true));
+}
+
+/// A text box the caller reports as empty is not a candidate, so the spaces after it are not read.
+#[test]
+fn range_text_skips_text_boxes_known_to_be_empty() {
+    let cost = |n: usize| {
+        let mut d = doc(&[""]);
+        let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::new())]);
+        let props = CharProps::default();
+        let mut p = Paragraph::new();
+        p.insert_object(0, box_shape(Some(id)), &props).unwrap();
+        p.insert_text(p.len(), &" ".repeat(n), &props).unwrap();
+        let end = Pos::body(0, p.len());
+        d.body[0] = para_block(p);
+        let hints = BTreeMap::from([(id, false)]);
+        crate::work::count(|| {
+            assert_eq!(d.range_text_with_hints(&Pos::body(0, 0), &end, 2000, None, Some(true), Some(&hints)), Some((" ".repeat(2000), true)))
+        })
+    };
+    assert_eq!(cost(24_000), cost(3000));
+}
+
+#[test]
+fn range_text_does_not_index_objects_before_an_object_free_range() {
+    let cost = |prefix: usize| {
+        let mut d = doc(&[&format!("{}{}", "x".repeat(prefix), " ".repeat(3000))]);
+        text_box(&mut d, &Pos::body(0, 0), "Outside");
+        let from = Pos::body(0, OBJ.len_utf8() + prefix);
+        let end = Pos::body(0, from.off + 3000);
+        assert_eq!(d.copy_range(&from, &end).plain_text(), " ".repeat(3000));
+        crate::work::count(|| assert_eq!(d.range_text(&from, &end, 2000), Some((" ".repeat(2000), true))))
+    };
+    assert_eq!(cost(24_000), cost(3000));
+}
+
+#[test]
+fn range_text_reuses_shared_nonempty_box_prefixes() {
+    let cost = |fields: usize, paragraphs: usize, max_chars: usize| {
+        let mut d = doc(&[""]);
+        let props = CharProps::default();
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0].blocks = (0..paragraphs).map(|_| para_block(Paragraph::new())).collect();
+        table.rows[0].cells[0].blocks.push(para_block(Paragraph::with_text("Result", props.clone())));
+        let id = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Table(table))]);
+        let mut p = Paragraph::new();
+        p.insert_object(0, InlineObject::FieldStart { instr: "TOC".into(), locked: false, dirty: false }, &props).unwrap();
+        p.insert_object(p.len(), box_shape(Some(id)), &props).unwrap();
+        p.insert_object(p.len(), InlineObject::FieldEnd, &props).unwrap();
+        d.body = vec![para_block(p); fields];
+        let nonempty = BTreeMap::from([(id, true)]);
+        let mut hints = RangeTextHints { text_boxes: Some(true), nonempty_boxes: Some(&nonempty), ..Default::default() };
+        let ranges = d.field_ranges(StoryRef::Body);
+        let full = format!("{}Result", " ".repeat(paragraphs));
+        let want = (full.chars().take(max_chars).collect(), full.chars().count() > max_chars);
+        crate::work::count(|| {
+            for range in &ranges {
+                let from = Pos { off: range.start.off + OBJ.len_utf8(), ..range.start.clone() };
+                hints.start_object = Some(range.start_object + 1);
+                hints.end_object = Some(range.end_object);
+                assert_eq!(d.range_text_with_cache(&from, &range.end, max_chars, &mut hints), Some(want.clone()));
+            }
+        })
+    };
+    for max_chars in [512, 2000] {
+        let small = cost(8, 128, max_chars);
+        let large = cost(64, 1024, max_chars);
+        assert!(large <= small * 10, "{max_chars}: {small} -> {large}");
+    }
+}
+
+#[test]
+fn range_text_probes_a_shared_empty_box_once_without_hints() {
+    let cost = |references: usize, blocks: usize| {
+        let mut d = doc(&[""]);
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0].blocks = (0..blocks).map(|_| para_block(Paragraph::new())).collect();
+        let id = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Table(table))]);
+        let props = CharProps::default();
+        let mut p = Paragraph::new();
+        for _ in 0..references {
+            p.insert_object(p.len(), box_shape(Some(id)), &props).unwrap();
+        }
+        let end = Pos::body(0, p.len());
+        d.body[0] = para_block(p);
+        assert_eq!(d.copy_range(&Pos::body(0, 0), &end).plain_text(), "");
+        crate::work::count(|| assert_eq!(d.range_text(&Pos::body(0, 0), &end, 2000), Some((String::new(), false))))
+    };
+    let small = cost(8, 128);
+    let large = cost(64, 1024);
+    assert!(large <= small * 10, "{small} -> {large}");
+}
+
+#[test]
+fn range_text_uses_extraction_depth_for_body_text_only() {
+    for depth in [16, 17] {
+        for field in [false, true] {
+            let mut d = doc(&[&" ".repeat(3000), ""]);
+            let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Box", CharProps::default()))]);
+            let mut p = Paragraph::new();
+            if field {
+                let object =
+                    InlineObject::Field { instr: "AUTHOR".into(), result: "x".into(), locked: false, dirty: false, code: false, form: String::new() };
+                p.insert_object(0, object, &CharProps::default()).unwrap();
+            } else {
+                p = Paragraph::with_text("x", CharProps::default());
+            }
+            p.insert_object(p.len(), box_shape(Some(id)), &CharProps::default()).unwrap();
+            let mut block = Block::Para(p);
+            for _ in 0..depth {
+                let mut table = Table::new(1, 1, 100.0);
+                table.rows[0].cells[0].blocks = vec![Arc::new(block)];
+                block = Block::Table(table);
+            }
+            d.insert_block(StoryRef::Body, &Path::top(1), block).unwrap();
+            let (a, b) = (Pos::body(0, 0), Pos::body(2, 0));
+            let copied = d.copy_range(&a, &b).plain_text();
+            let want = if depth > 16 { "Box".into() } else { " ".repeat(2000) };
+            assert_eq!(copied.chars().take(2000).collect::<String>(), want);
+            assert_eq!(d.range_text(&a, &b, 2000), Some((want, depth <= 16)));
+        }
+    }
+}
+
+#[test]
+fn range_text_normalizes_byte_offsets_like_copy_range() {
+    let mut body = doc(&["\u{e9}x\u{1f642}", "\u{e9}"]);
+    text_box(&mut body, &Pos::body(1, 2), "Box");
+    let mut boxes = doc(&["\u{2003}"]);
+    text_box(&mut boxes, &Pos::body(0, 3), "Box");
+    for d in [&body, &boxes] {
+        let paths = d.para_paths(StoryRef::Body);
+        for ap in &paths {
+            for bp in &paths {
+                let alen = d.para(StoryRef::Body, ap).unwrap().len();
+                let blen = d.para(StoryRef::Body, bp).unwrap().len();
+                for ao in 0..=alen + 1 {
+                    for bo in 0..=blen + 1 {
+                        let a = Pos { story: StoryRef::Body, path: ap.clone(), off: ao };
+                        let b = Pos { story: StoryRef::Body, path: bp.clone(), off: bo };
+                        let full: String = d.copy_range(&a, &b).plain_text().chars().filter(|c| *c != OBJ).collect();
+                        for max in [0, 1, 3, 20] {
+                            let want = full.chars().take(max).collect();
+                            assert_eq!(d.range_text(&a, &b, max), Some((want, full.chars().count() > max)), "{a:?} {b:?} {max}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Shading a pasted paragraph gets from its style is kept as direct shading on an empty unshaded destination (#6157).
 #[test]
 fn paste_keeps_source_style_shading() {

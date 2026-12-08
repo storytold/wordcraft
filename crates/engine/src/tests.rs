@@ -16146,6 +16146,127 @@ fn inspect_lists_range_fields() {
     assert!(part.get("fieldsTruncated").is_none(), "{part}");
 }
 
+/// A range field's result in `document.inspect` is the first 2000 characters of its text, counted
+/// as characters for multibyte text across paragraphs, and marked when it is cut.
+#[test]
+fn inspect_cuts_a_multibyte_range_field_result_at_2000_characters() {
+    use wordcraft_doc::{CharProps, InlineObject, Paragraph, para_block};
+    let mut s = s();
+    let id = run(&mut s, "insert.pageNumber", json!({}))["story"].as_u64().unwrap();
+    let key = u32::try_from(id).unwrap();
+    let c = CharProps::default();
+    let mut first = Paragraph::new();
+    first.insert_object(0, InlineObject::FieldStart { instr: "BIBLIOGRAPHY".into(), locked: false, dirty: false }, &c).unwrap();
+    first.insert_text(first.len(), &"é😀".repeat(999), &c).unwrap();
+    let mut second = Paragraph::with_text(&"ü".repeat(5000), c.clone());
+    second.insert_object(second.len(), InlineObject::FieldEnd, &c).unwrap();
+    s.doc.parts.get_mut(&key).unwrap().blocks.extend([para_block(first), para_block(second)]);
+    let doc = run(&mut s, "document.inspect", json!({}));
+    let part = doc["parts"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone();
+    let bib = part["fields"].as_array().unwrap().iter().find(|f| f["code"] == "BIBLIOGRAPHY").unwrap().clone();
+    let want = format!("{}\nü", "é😀".repeat(999));
+    assert_eq!((bib["result"].as_str(), &bib["resultTruncated"]), (Some(want.as_str()), &json!(true)));
+}
+
+/// A range field whose markers hold only spaces and a text box gives the box's text in
+/// `document.inspect`, cut at 2000 characters and marked when it is cut.
+#[test]
+fn inspect_gives_a_range_field_its_text_box_text() {
+    use wordcraft_doc::{CharProps, InlineObject, Paragraph, PartKind, para_block};
+    let mut s = s();
+    let id = run(&mut s, "insert.pageNumber", json!({}))["story"].as_u64().unwrap();
+    let key = u32::try_from(id).unwrap();
+    let c = CharProps::default();
+    let range = |s: &mut crate::Session, instr: &str, text: &str| {
+        let story = s.doc.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(text, CharProps::default()))]);
+        let shape = InlineObject::Shape {
+            kind: wordcraft_doc::para::ShapeKind::TextBox,
+            w: 72.0,
+            h: 36.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.75,
+            float: Default::default(),
+            story: Some(story),
+            freeform: None,
+            effects: Default::default(),
+            extra: Default::default(),
+        };
+        let mut p = Paragraph::new();
+        p.insert_object(0, InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false }, &c).unwrap();
+        p.insert_text(p.len(), "  ", &c).unwrap();
+        p.insert_object(p.len(), shape, &c).unwrap();
+        p.insert_object(p.len(), InlineObject::FieldEnd, &c).unwrap();
+        para_block(p)
+    };
+    let short = range(&mut s, "TOC", "Boxed");
+    let long = range(&mut s, "BIBLIOGRAPHY", &"b".repeat(2500));
+    s.doc.parts.get_mut(&key).unwrap().blocks.extend([short, long]);
+    let doc = run(&mut s, "document.inspect", json!({}));
+    let part = doc["parts"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone();
+    let fields = part["fields"].as_array().unwrap();
+    let toc = fields.iter().find(|f| f["code"] == "TOC").unwrap();
+    assert_eq!((toc["result"].as_str(), toc.get("resultTruncated")), (Some("Boxed"), None), "{fields:?}");
+    let bib = fields.iter().find(|f| f["code"] == "BIBLIOGRAPHY").unwrap();
+    assert_eq!((bib["result"].as_str(), &bib["resultTruncated"]), (Some("b".repeat(2000).as_str()), &json!(true)));
+}
+
+#[test]
+fn inspect_range_fields_share_empty_text_box_hints() {
+    use wordcraft_doc::{Block, CharProps, InlineObject, Paragraph, PartKind, Pos, StoryRef, Table, para_block};
+    let cost = |fields: usize, paragraphs: usize, nonempty: bool| {
+        let mut s = s();
+        let header = s.doc.add_part(PartKind::Header, Vec::new());
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0].blocks = (0..paragraphs).map(|_| para_block(Paragraph::new())).collect();
+        if nonempty {
+            table.rows[0].cells[0].blocks.push(para_block(Paragraph::with_text("Result", CharProps::default())));
+        }
+        let boxed = s.doc.add_part(PartKind::TextBox, vec![std::sync::Arc::new(Block::Table(table))]);
+        let props = CharProps::default();
+        let mut p = Paragraph::new();
+        p.insert_object(0, InlineObject::FieldStart { instr: "TOC".into(), locked: false, dirty: false }, &props).unwrap();
+        p.insert_object(
+            p.len(),
+            InlineObject::Shape {
+                kind: wordcraft_doc::para::ShapeKind::TextBox,
+                w: 72.0,
+                h: 36.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.75,
+                float: Default::default(),
+                story: Some(boxed),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            },
+            &props,
+        )
+        .unwrap();
+        p.insert_object(p.len(), InlineObject::FieldEnd, &props).unwrap();
+        let block = para_block(p);
+        s.doc.parts.get_mut(&header).unwrap().blocks = vec![block; fields];
+        let from = Pos { story: StoryRef::Part(header), path: wordcraft_doc::Path::top(0), off: wordcraft_doc::para::OBJ.len_utf8() };
+        let end = Pos { off: from.off * 2, ..from.clone() };
+        let expected = if nonempty { format!("{}Result", " ".repeat(paragraphs)) } else { String::new() };
+        assert_eq!(s.doc.copy_range(&from, &end).plain_text(), expected);
+        s.layout();
+        let mut inspected = serde_json::Value::Null;
+        let steps = wordcraft_doc::work::count(|| inspected = run(&mut s, "document.inspect", json!({"text": false})));
+        let part = inspected["parts"].as_array().unwrap().iter().find(|p| p["id"] == header).unwrap();
+        let results = part["fields"].as_array().unwrap();
+        assert_eq!(results.len(), fields);
+        assert!(results.iter().all(|f| f["result"] == expected && f.get("resultTruncated").is_none()));
+        steps
+    };
+    for nonempty in [false, true] {
+        let small = cost(8, 128, nonempty);
+        let large = cost(64, 1024, nonempty);
+        assert!(large <= small * 10, "{nonempty}: {small} -> {large}");
+    }
+}
+
 /// #4467 review: a field name in lower case is a page field all the same, and a field in a table
 /// nested deeper than `document.inspect` walks (8 tables) is left out with `fieldsTruncated`.
 #[test]
