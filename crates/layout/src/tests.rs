@@ -12390,29 +12390,41 @@ fn kinsoku_keeps_a_manual_line_break_before_a_closing_bracket() {
     assert_eq!(lines[1].0, bracket, "the second line starts at the bracket: {lines:?}");
 }
 
-/// 行頭禁則 (JIS X 4051 §4) end to end: a paragraph wrapping in a narrow column never starts a
-/// line with a small kana or the prolonged sound mark, even where the break opportunity that
-/// would put one there sits right after a kanji.
+/// 行頭禁則 end to end: the default set (ECMA-376 Part 1 §17.3.1.16) holds no small kana and no
+/// prolonged sound mark, so a paragraph of ideographs and these wraps where it does with kinsoku
+/// off, and a line starts with one of them.
 #[test]
-fn a_line_never_starts_with_a_small_kana_or_the_prolonged_sound_mark() {
-    let text = "漢っ漢ゃ漢ー漢ッ漢ャ漢ゕ漢ヶ漢ㇺ漢ｯ漢ｬ漢ｰ漢";
-    let mut d = Document::from_text(text);
-    d.last_section.page_w = 72.0 + 72.0 + 72.0; // 72 pt of text: a few East Asian characters
-    let l = lay(&d);
-    let mut lines = Vec::new();
-    for p in &l.pages {
-        for it in &p.items {
-            if let Placed::Lines { para, l0, l1, .. } = it {
-                lines.extend(para.lines[*l0..*l1].iter().map(|line| (line.start, line.stop)));
+fn a_line_may_start_with_a_small_kana_or_the_prolonged_sound_mark() {
+    crate::test_fonts();
+    let starts = |text: &str, kinsoku: bool| {
+        let mut para = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        para.props.kinsoku = Some(kinsoku);
+        let mut d = Document::from_text("");
+        d.body = vec![wordcraft_doc::para_block(para)];
+        d.last_section.page_w = 72.0 + 72.0 + 72.0; // 72 pt of text: a few East Asian characters
+        let l = lay(&d);
+        let mut starts = Vec::new();
+        for p in &l.pages {
+            for it in &p.items {
+                if let Placed::Lines { para, l0, l1, .. } = it {
+                    starts.extend(para.lines[*l0..*l1].iter().map(|line| line.start));
+                }
             }
         }
+        starts
+    };
+    let small = "ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿｧｨｩｪｫｬｭｮｯーｰ";
+    // Every other character is one of them; the second text shifts them by one, so whichever
+    // number of characters the line holds, one of the two wraps right before one.
+    let mut started = false;
+    for text in ["漢っ漢ゃ漢ー漢ッ漢ャ漢ゕ漢ヶ漢ㇺ漢ョ漢ュ漢", "漢漢っ漢ゃ漢ー漢ッ漢ャ漢ゕ漢ヶ漢ㇺ漢ョ漢ュ漢"]
+    {
+        let on = starts(text, true);
+        assert!(on.len() > 1, "the paragraph wraps: {on:?}");
+        assert_eq!(on, starts(text, false), "kinsoku moves no break of {text}");
+        started |= on.iter().any(|&i| text.get(i..).and_then(|t| t.chars().next()).is_some_and(|c| small.contains(c)));
     }
-    assert!(lines.len() > 1, "the paragraph wraps: {lines:?}");
-    let non_starters = "ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿｧｨｩｪｫｬｭｮｯーｰ";
-    for &(start, _) in &lines {
-        let first = text.get(start..).and_then(|t| t.chars().next()).unwrap_or_default();
-        assert!(!non_starters.contains(first), "a line must not start with {first}: {lines:?}");
-    }
+    assert!(started, "a line starts with a small kana or the prolonged sound mark");
 }
 
 /// #332: a rotated floating shape keeps text clear of its rotated bounds (it reaches further at
