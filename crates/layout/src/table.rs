@@ -813,7 +813,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     let probe = layout_box_with_upright_tables(
                         ctx,
                         BoxInput::cell(story, &cell.blocks, &cpath, *h, text, depth),
-                        UprightTables::Turned { width: cw, reserve_space: false },
+                        UprightTables::Turned { width: cw, reserve_space: false, turn },
                     );
                     (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
                     probe.height.max(probe.floats_bottom) <= cw + 0.01
@@ -825,7 +825,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                         let probe = layout_box_with_upright_tables(
                             ctx,
                             BoxInput::cell(story, &cell.blocks, &cpath, TURNED_MAX, text, depth),
-                            UprightTables::Turned { width: cw, reserve_space: false },
+                            UprightTables::Turned { width: cw, reserve_space: false, turn },
                         )
                         .items;
                         (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
@@ -835,7 +835,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 let BoxLayout { items, upright_tables, height, floats_bottom, .. } = layout_box_with_upright_tables(
                     ctx,
                     BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth),
-                    UprightTables::Turned { width: cw, reserve_space: true },
+                    UprightTables::Turned { width: cw, reserve_space: true, turn },
                 );
                 let across = height.max(floats_bottom);
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t, upright_tables });
@@ -1109,7 +1109,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     let b = layout_box_with_upright_tables(
                         ctx,
                         BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth),
-                        UprightTables::Turned { width: cw, reserve_space: true },
+                        UprightTables::Turned { width: cw, reserve_space: true, turn: tn.turn },
                     );
                     (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
                     tn.upright_tables = b.upright_tables;

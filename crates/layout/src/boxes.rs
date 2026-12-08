@@ -225,7 +225,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
 #[derive(Clone, Copy)]
 pub(crate) enum UprightTables {
     Normal,
-    Turned { width: f32, reserve_space: bool },
+    Turned { width: f32, reserve_space: bool, turn: TextDirection },
 }
 
 pub(crate) fn layout_box_with_upright_tables(ctx: &mut Ctx, input: BoxInput<'_>, tables: UprightTables) -> BoxLayout {
@@ -448,15 +448,19 @@ pub(crate) fn layout_box_with_upright_tables(ctx: &mut Ctx, input: BoxInput<'_>,
                 prev_style = Some((pl.rp.style.clone(), ctxl));
             }
             Block::Table(t) => {
-                if let UprightTables::Turned { width, reserve_space } = tables
+                if let UprightTables::Turned { width, reserve_space, turn } = tables
                     && t.props.float.is_none()
                     && depth <= 8
                 {
                     let layout = table::layout_table(ctx, story, t, &path, width, depth + 1);
                     if reserve_space {
-                        let width = layout.width;
-                        upright_tables.push(UprightTable::from_layout(layout, y, items.len() - behind));
-                        y += width;
+                        // Convert the upright table's horizontal shift into the cell's flow
+                        // direction. An offset towards earlier content cannot run over it.
+                        let shift = if turn == TextDirection::Up { layout.x } else { -layout.x };
+                        let leading = if items.len() > behind || !upright_tables.is_empty() { shift.max(0.0) } else { shift };
+                        let offset = y + leading;
+                        y = y.max(offset + layout.width);
+                        upright_tables.push(UprightTable::from_layout(layout, offset, items.len() - behind));
                     }
                     prev_after = 0.0;
                     prev_style = None;
@@ -556,7 +560,7 @@ impl UprightTable {
         let mut items = Vec::new();
         for row in layout.rows {
             items.extend(row.items.into_iter().map(|mut item| {
-                item.translate(layout.x, height);
+                item.translate(0.0, height);
                 item
             }));
             height += row.height;

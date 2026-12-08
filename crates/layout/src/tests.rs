@@ -21274,3 +21274,30 @@ fn top_and_bottom_float_in_cell_keeps_cache_hits_on_shift() {
     assert!(y_after > y_before + 10.0, "cell paragraphs below shifted down ({y_before} -> {y_after})");
     assert_eq!(c.misses, misses + 1, "only the edited cell paragraph should miss the cache");
 }
+
+#[test]
+fn aligned_upright_nested_tables_do_not_overlap_in_turned_cells() {
+    for (turn, aligns) in [(TextDirection::Up, [Align::Right, Align::Left]), (TextDirection::Down, [Align::Left, Align::Right])] {
+        let mut doc = turned_table(turn, "Before", Some(80.0));
+        let outer = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        let blocks = &mut outer.rows[0].cells[1].blocks;
+        for align in aligns {
+            let mut inner = Table::new(1, 1, 32.0);
+            inner.props.width = Some(32.0);
+            inner.props.align = Some(align);
+            blocks.push(Arc::new(Block::Table(inner)));
+        }
+        let layout = lay(&doc);
+        let rects: Vec<_> = layout.pages[0]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Cell { table, rect, .. } if table.0.starts_with(&[1, 0, 1]) => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        let [first, second] = rects.as_slice() else { panic!("two nested table cells: {rects:?}") };
+        let gap = if turn == TextDirection::Up { second.x - first.right() } else { first.x - second.right() };
+        assert!(gap >= -0.1, "{turn:?}: {first:?} and {second:?} must follow the cell flow without overlap");
+    }
+}
