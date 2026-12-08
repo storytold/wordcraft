@@ -803,15 +803,25 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
                     o["runs"] = json!(runs);
                 }
                 if !p.objects.is_empty() {
-                    // Each with the offset it sits at: `text` leaves the objects out and positions
-                    // count them, so without it nothing says where in the paragraph the text is (#9928).
+                    // Each with where it is: positions count an object as one placeholder character,
+                    // while `text` has the text it shows instead (a field's result) or nothing, so
+                    // without these nothing says where in the paragraph a piece of `text` is (#9928).
+                    // `off` is its position; `textAt` and `textLen` are the place and length of what
+                    // it shows in `text`. All in UTF-8 bytes, as positions are.
+                    let placeholder = wordcraft_doc::para::OBJ.len_utf8();
+                    let mut shown_before = 0;
                     let objects: Vec<Value> = p
                         .objects_with_offsets()
-                        .map(|(off, ob)| {
+                        .enumerate()
+                        .map(|(k, (off, ob))| {
+                            let shown = ob.plain_text().len();
                             let mut j = serde_json::to_value(ob).unwrap_or(Value::Null);
                             if let Some(m) = j.as_object_mut() {
                                 m.insert("off".into(), json!(off));
+                                m.insert("textAt".into(), json!(off - k * placeholder + shown_before));
+                                m.insert("textLen".into(), json!(shown));
                             }
+                            shown_before += shown;
                             j
                         })
                         .collect();

@@ -6693,6 +6693,23 @@ fn inspect_gives_each_object_its_offset() {
     run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": offs[1]}, "extend": true}));
     assert_eq!(s.selected_text(), "Intro");
     assert!(para["len"].as_u64().unwrap() > "An Intro here".len() as u64);
+
+    // #9936 review: `text` has what an object shows (a caption's number), and non-ASCII text
+    // counts in bytes. `textAt`/`textLen` say where that is in `text`; `off` where it is to select.
+    let mut c = Session::new(wordcraft_doc::Document::new());
+    run(&mut c, "document.setText", json!({"text": "Body"}));
+    run(&mut c, "references.caption", json!({"label": "Table", "text": "été"}));
+    let r = run(&mut c, "document.inspect", json!({}));
+    let (i, para) = r["blocks"].as_array().unwrap().iter().enumerate().find(|(_, b)| b["style"] == "Caption").expect("the caption");
+    let text = para["text"].as_str().unwrap();
+    let field = para["objects"].as_array().unwrap().iter().find(|o| o["type"] == "field").expect("the number's field");
+    let (off, at, len) = (field["off"].as_u64().unwrap(), field["textAt"].as_u64().unwrap() as usize, field["textLen"].as_u64().unwrap() as usize);
+    assert_eq!(&text[at..at + len], field["result"].as_str().unwrap(), "{para}");
+    assert!(len > 0);
+    run(&mut c, "caret.set", json!({"pos": {"story": "body", "path": [i], "off": off + obj}}));
+    run(&mut c, "caret.set", json!({"pos": {"story": "body", "path": [i], "off": para["len"]}, "extend": true}));
+    assert_eq!(c.selected_text(), &text[at + len..], "the text after the field");
+    assert!(text.ends_with("été"));
 }
 
 #[test]
