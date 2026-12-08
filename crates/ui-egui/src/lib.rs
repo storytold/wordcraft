@@ -68,6 +68,7 @@ pub mod read_aloud;
 mod restrict_pane;
 pub mod ribbon;
 mod save_types;
+pub mod screen_text;
 pub mod scroll;
 pub use scroll::ScrollSpeed;
 pub mod desktop_theme; // owed by ribbon batch 2 (S-L348)
@@ -468,6 +469,10 @@ pub struct WordApp {
     pub(crate) capture_token: u64,
     /// The Navigation pane's search box takes the keyboard on its next frame (Ctrl+F, #712).
     pub(crate) nav_search_focus: bool,
+    /// The query currently shown in the Navigation pane's search box (#9408).
+    pub(crate) nav_query: String,
+    /// The `FindState::results_gen` produced by the Navigation pane's last search (#9698).
+    pub(crate) nav_results_gen: Option<u64>,
     /// The display scale (native pixels per point) seen in the last frame, 1.0 before the first;
     /// `ui.interfaceSize` reports the size Auto draws at with it.
     native_scale: f32,
@@ -535,6 +540,8 @@ pub struct WordApp {
     pub(crate) closing: Option<app::Closing>,
     /// The file dialog the host is showing, and what its answer is for ([`file_dialogs`]).
     file_dialog: Option<file_dialogs::PendingDialog>,
+    /// Desktop hosts that parent native panels by window submit one pick at a time.
+    file_panel_queue: Option<file_dialogs::FilePanelQueue>,
     /// Whether the in-app file chooser is forced in place of the system one.
     pub(crate) fallback_chooser: bool,
     /// File › Info: the property field being typed in and the document revision after its last

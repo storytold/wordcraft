@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use craft::automation::control::{ControlRequest, Reply};
-use craft::host::{Picked, ScriptedFiles};
+use craft::host::{Files, Picked, ScriptedFiles};
 use craft_ui_test_kit::windows::Windows as Kit;
 use egui::{ViewportCommand, ViewportEvent, ViewportId, ViewportInfo};
 use serde_json::json;
@@ -128,6 +128,37 @@ fn app(text: &str) -> WordApp {
 
 fn text(a: &WordApp) -> String {
     a.session.doc.plain_text(StoryRef::Body).trim().to_string()
+}
+
+#[test]
+fn a_reply_draft_keeps_its_target_in_another_window_on_the_same_document() {
+    let mut a = app("Shared document");
+    let doc = a.session.document_id();
+    let first = a.windows.shown();
+    let root = a.run("review.newComment", json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap();
+    let reply = |a: &mut WordApp, text: &str| {
+        u32::try_from(a.run("review.reply", json!({"id": root, "text": text})).unwrap()["id"].as_u64().unwrap()).unwrap()
+    };
+    let earlier = reply(&mut a, "Earlier reply");
+    let target = reply(&mut a, "Target reply");
+    crate::panes::set_comment_draft(&mut a, target, "Target draft".into());
+
+    a.new_window();
+    assert_ne!(a.windows.shown(), first);
+    assert_eq!(a.session.document_id(), doc);
+    assert_eq!(a.canvas.comment_draft_id, Some(target));
+    assert_eq!(a.canvas.comments.editing.as_ref().unwrap().2, "Target draft");
+    a.run("review.resolveComment", json!({"id": root})).unwrap();
+
+    a.show_window(first);
+    assert_eq!(a.session.document_id(), doc);
+    assert!(a.canvas.comment_draft_id.is_none());
+    assert!(a.canvas.comments.editing.is_none());
+    let read = |id| a.session.doc.plain_text(StoryRef::Part(a.session.doc.comments[&id].part));
+    assert_eq!(read(u32::try_from(root).unwrap()), "Original");
+    assert_eq!(read(earlier), "Earlier reply");
+    assert_eq!(read(target), "Target draft");
+    assert!(a.session.doc.comments.values().all(|comment| comment.resolved));
 }
 
 #[test]
@@ -737,6 +768,34 @@ fn a_request_for_another_windows_document_is_handled_there() {
     assert_eq!(other, Some((true, "print")), "the Print page opened in the document's window");
 }
 
+#[test]
+fn finishing_a_mail_merge_dismisses_the_dialog_in_the_source_window() {
+    for (command, print) in [("mailings.finish", false), ("mailings.printDocuments", true)] {
+        let mut rig = Rig::windowless();
+        let mut a = app("Dear ");
+        a.run("mailings.recipients", json!({"csv": "Name\nAda"})).unwrap();
+        a.run("mailings.insertField", json!({"field": "Name"})).unwrap();
+        rig.frames(&mut a, 2);
+        let source = a.windows.shown();
+        let original = a.session.document_id();
+        a.run(command, json!({})).unwrap();
+        rig.frames(&mut a, 2);
+        let dialog = a.dialog_host.open_dialogs()[0].id;
+        let _ = a.dialog_host.confirm_by_id(&rig.ctx(), dialog);
+
+        rig.frames(&mut a, 4);
+        assert_ne!(a.windows.shown(), source, "{command} brings the merged document forward");
+        assert_ne!(a.session.document_id(), original);
+        assert_eq!(text(&a), "Dear Ada");
+        assert_eq!(a.ui.backstage, print, "only Merge to Printer opens Backstage");
+        if print {
+            assert_eq!(a.ui.backstage_page, "print");
+        }
+        let source_dialogs = a.window_dialog_host_mut(source).unwrap().open_dialogs();
+        assert!(source_dialogs.is_empty(), "{command} closes the source dialog");
+    }
+}
+
 /// Quitting from the Start screen's empty window asks about the documents other windows
 /// show (one an agent made and typed in).
 #[test]
@@ -992,6 +1051,36 @@ fn blank_beside_a_document() -> (Rig, WordApp, Shown, u64) {
     assert!(a.window_count() == 2 && a.session.is_untouched_blank());
     let blank = a.windows.shown();
     (rig, a, files, blank)
+}
+
+#[test]
+fn queued_save_as_stays_with_its_requesting_window() {
+    let (mut rig, app, files, second) = blank_beside_a_document();
+    let mut a = app.with_window_file_panels();
+    let first = a.windows.root_key();
+    assert_ne!(first, second);
+    assert!(a.enter_window(first));
+    a.run("file.saveAs", json!({})).unwrap();
+    assert_eq!(a.file_panel_owner(), Some(first));
+    assert!(files.pending_pick().is_none());
+    a.submit_file_panel(first);
+    assert!(files.pending_pick().is_some());
+
+    assert!(a.enter_window(second));
+    a.run("file.saveAs", json!({})).unwrap();
+    assert_eq!(a.file_panel_owner(), Some(first));
+    a.submit_file_panel(second);
+    assert!(files.answer(Picked::Cancelled).is_some());
+    rig.frames(&mut a, 2);
+    assert!(files.pending_pick().is_none(), "the second request still needs its own window");
+
+    assert!(a.enter_window(first));
+    assert_eq!(a.file_panel_owner(), Some(second));
+    a.submit_file_panel(second);
+    assert_eq!(a.file_panel_owner(), Some(second));
+    assert!(files.answer(Picked::Cancelled).is_some());
+    rig.frames(&mut a, 2);
+    assert_eq!(a.file_panel_owner(), None);
 }
 
 /// Each way of opening a file replaces an untouched blank document in its own window, even

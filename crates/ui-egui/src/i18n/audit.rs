@@ -781,6 +781,7 @@ fn frame_at(ctx: &egui::Context, app: &mut WordApp, width: f32) -> Vec<(String, 
             egui::Shape::Text(t) if egui_debug_text(t.galley.text()) => {}
             egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos.x)),
             egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| collect(&c.shape, out)),
             _ => {}
         }
     }

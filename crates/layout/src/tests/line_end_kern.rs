@@ -386,3 +386,23 @@ fn auto_hyphenation_uses_the_unkerned_width_before_a_negative_pair() {
     assert!(f0.end_x() <= f0.right + 0.01, "end_x {} ran past right edge {}", f0.end_x(), f0.right);
     assert!((f0.end_x() - alone).abs() < 0.01);
 }
+
+#[test]
+fn kerning_applies_to_single_glyph_text_clusters_across_segments() {
+    let text = "hi x\u{0301}V AVAV";
+    let mut d = Document::from_text(text);
+    Arc::make_mut(&mut d.styles).default_chr.kern = Some(1.0);
+    // Split the paragraph into two styled segments so the second starts with non-zero glyph offset.
+    d.format_range(&Pos::body(0, 0), &Pos::body(0, 2), &|c| c.bold = Some(true)).unwrap();
+    let l = lay(&d);
+    let para = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.clone()) } else { None }).unwrap();
+    // Space and multi-glyph (letter + combining mark) clusters never store kerning.
+    let space = para.clusters.iter().find(|c| c.kind == crate::para::ClKind::Space).unwrap();
+    assert_eq!(space.kern, 0.0);
+    let combining = para.clusters.iter().find(|c| c.g1 > c.g0 + 1).unwrap();
+    assert_eq!(combining.kern, 0.0);
+    // In the second segment ("AVAV"), the single-glyph 'A' before 'V' keeps its kerning pair.
+    let second_a = para.clusters.iter().find(|c| &text[c.start..c.end] == "A" && c.start >= 7).unwrap();
+    assert!(second_a.g0 > 0, "second segment starts after earlier glyphs");
+    assert!(second_a.kern < -0.1, "expected kerning on 'AV' in later segment, got {}", second_a.kern);
+}
