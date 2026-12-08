@@ -62,9 +62,11 @@ pub fn apply(text: &str, opps: &mut Vec<usize>, kinsoku: bool, word_wrap: bool) 
     if kinsoku {
         opps.retain(|&i| !next_char(i).is_some_and(|c| NO_START.contains(c)) && !prev_char(i).is_some_and(|c| NO_END.contains(c)));
         // A small kana or the prolonged sound mark may start a line after East Asian text, like
-        // the kana or ideograph it is written with (not after an opening bracket).
+        // the kana or ideograph it is written with (not after an opening bracket). A kana written
+        // with a combining sound mark (キ + U+3099) counts as its base, like the precomposed ギ.
+        let base_before = |i: usize| text.get(..i).and_then(|t| t.chars().rev().find(|c| !matches!(c, '\u{3099}' | '\u{309A}')));
         for (i, c) in text.char_indices().skip(1) {
-            if SMALL_KANA.contains(c) && prev_char(i).is_some_and(|p| is_east_asian(p) && !NO_END.contains(p)) {
+            if SMALL_KANA.contains(c) && base_before(i).is_some_and(|p| is_east_asian(p) && !NO_END.contains(p)) {
                 opps.push(i);
             }
         }
@@ -186,6 +188,11 @@ mod tests {
         let on = breaks(ja, true, true);
         for c in starters {
             assert!(on.iter().any(|s| s == c), "kinsoku: a line may start with {c}: {on:?}");
+        }
+        // A kana written with a combining sound mark breaks like the precomposed one.
+        for ja in ["ギャ漢", "キ\u{3099}ャ漢", "ピュ漢", "ヒ\u{309A}ュ漢"] {
+            let on = breaks(ja, true, true);
+            assert!(on.iter().any(|s| s == "ャ" || s == "ュ"), "{ja:?}: {on:?}");
         }
         // Kinsoku on and off agree where no character of the lists is involved.
         let plain = "漢っ漢ゃ漢ー漢ッ漢";
