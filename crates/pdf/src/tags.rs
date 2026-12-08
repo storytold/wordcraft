@@ -1,3 +1,5 @@
+use std::collections::{HashMap, VecDeque};
+
 use super::{ArtifactType, DocPath, Document, Draw, GraphicKind, Node, NonZeroU32, StoryRef, TableHeaderScope, Tag, TagGroup, TagKind, TagTree};
 
 /// A chart's or diagram's alt text: its own, else what it is ("chart", "diagram").
@@ -89,11 +91,31 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
             _ => {}
         }
     }
+    // Where each later part of a table split across pages starts, in reading order: a part's row
+    // spans stop where the next part starts.
+    let mut starts = Starts::new();
+    part_starts(&roots, &mut starts);
+    for later in starts.values_mut() {
+        later.pop_front();
+    }
     let mut tree = TagTree::new().with_lang(doc.styles.default_chr.lang.clone());
     for node in roots {
-        tree.push(into_tag_group(doc, node));
+        tree.push(into_tag_group(doc, node, &mut starts));
     }
     tree
+}
+
+/// The first row of each part of each table, by table, in reading order.
+type Starts = HashMap<(StoryRef, DocPath), VecDeque<usize>>;
+
+fn part_starts(nodes: &[StructNode], starts: &mut Starts) {
+    for node in nodes {
+        let StructNode::Table(t) = node else { continue };
+        starts.entry((t.story, t.path.clone())).or_default().push_back(t.rows.first().map_or(0, |r| r.index));
+        for c in t.rows.iter().flat_map(|r| &r.cells) {
+            part_starts(&c.children, starts);
+        }
+    }
 }
 
 fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &DocPath, page: usize, group: Option<TagGroup>) {
@@ -149,7 +171,7 @@ fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &Do
     }
 }
 
-fn into_tag_group(doc: &Document, node: StructNode) -> TagGroup {
+fn into_tag_group(doc: &Document, node: StructNode, starts: &mut Starts) -> TagGroup {
     match node {
         StructNode::Leaf(g) => g,
         StructNode::Table(t) => {
@@ -158,27 +180,16 @@ fn into_tag_group(doc: &Document, node: StructNode) -> TagGroup {
             // counts them (`take_while(|r| r.props.header)`); a row marked as a header further down
             // is a body row, so its cells get TD and not TH.
             let header_rows = doc_table.map(|dt| dt.rows.iter().take_while(|r| r.props.header).count()).unwrap_or(0);
-            // A table continued on a later page is split (`insert_into_nodes`): a row span stays
-            // within the rows this part holds.
-            // How many rows run on without a gap from each one, counted once from the last.
-            let mut room: Vec<u32> = Vec::with_capacity(t.rows.len());
-            let mut next: Option<(usize, u32)> = None;
-            for r in t.rows.iter().rev() {
-                let run = match next {
-                    Some((i, n)) if i == r.index.saturating_add(1) => n.saturating_add(1),
-                    _ => 1,
-                };
-                room.push(run);
-                next = Some((r.index, run));
-            }
-            room.reverse();
+            // A table continued on a later page is split (`insert_into_nodes`): a row span stops
+            // where the table's next part starts.
+            let until = starts.get_mut(&(t.story, t.path.clone())).and_then(VecDeque::pop_front);
             let row_nodes = t
                 .rows
                 .into_iter()
-                .zip(room)
-                .map(|(r, room)| {
+                .map(|r| {
                     let doc_row = doc_table.and_then(|dt| dt.rows.get(r.index));
                     let is_header = r.index < header_rows;
+                    let room = until.map_or(u32::MAX, |u| u32::try_from(u.saturating_sub(r.index).max(1)).unwrap_or(u32::MAX));
                     let cell_nodes = r
                         .cells
                         .into_iter()
@@ -195,7 +206,7 @@ fn into_tag_group(doc: &Document, node: StructNode) -> TagGroup {
                             } else {
                                 Tag::TD.with_col_span(col_span).with_row_span(row_span).into()
                             };
-                            let children = c.children.into_iter().map(|ch| Node::Group(into_tag_group(doc, ch))).collect();
+                            let children = c.children.into_iter().map(|ch| Node::Group(into_tag_group(doc, ch, starts))).collect();
                             Node::Group(TagGroup::with_children(tag, children))
                         })
                         .collect();

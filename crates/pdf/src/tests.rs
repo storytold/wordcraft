@@ -4329,15 +4329,19 @@ fn a_merge_across_a_split_table_spans_only_its_own_part() {
         c.props.vmerge = vmerge;
         c
     };
-    let row_spans = |links| {
-        let rows =
-            [vec![merged(VMerge::Restart, "Merged"), Cell::with_text("Page one")], vec![merged(VMerge::Continue, ""), Cell::with_text("Page two")]];
+    let row_spans = |rows, links| {
         let d = two_page_table(rows, links);
         let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap()).into_owned();
         raw.matches("/RowSpan").count()
     };
-    assert!(row_spans(false) > 0, "the whole table keeps its row span");
-    assert_eq!(row_spans(true), 0, "a split table's first part doesn't span into the second");
+    let one_merge =
+        || [vec![merged(VMerge::Restart, "Merged"), Cell::with_text("Page one")], vec![merged(VMerge::Continue, ""), Cell::with_text("Page two")]];
+    assert!(row_spans(one_merge(), false) > 0, "the whole table keeps its row span");
+    assert_eq!(row_spans(one_merge(), true), 0, "a split table's first part doesn't span into the second");
+    // A row of only merged cells has no content of its own to tag.
+    let all_merged =
+        [vec![merged(VMerge::Restart, "A"), merged(VMerge::Restart, "B")], vec![merged(VMerge::Continue, ""), merged(VMerge::Continue, "")]];
+    assert!(row_spans(all_merged, false) > 0, "a merge over a row of only merged cells keeps its span");
 }
 
 /// Neighbouring table cells carrying the same link URL keep separate Link elements, MCIDs, and
