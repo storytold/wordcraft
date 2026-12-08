@@ -11,6 +11,7 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{PreviewPane, PreviewState, PreviewZoom};
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::primitives::textures::{Priority, Revision, TextureState, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
+use craft::ui::style::SurfaceKind;
 use egui::{Color32, ColorImage, Mesh, Rect, Shape, Stroke, StrokeKind, Ui, Vec2, pos2};
 use wordcraft_layout::DocLayout;
 
@@ -99,20 +100,19 @@ fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i6
     }
 }
 
-/// Paper stays white in every theme. This neutral outline has 3:1 contrast against it.
-const SHEET_EDGE: Color32 = Color32::from_gray(145);
 const EDGE_WIDTH: f32 = 1.0;
 /// Fit inside the plot frame with room for the stroke and its antialiasing.
 const FIT_INSET: f32 = 5.0;
 
 fn paint_sheet_edge(draw: &ContentPainterCx, picture: Rect) {
     let painter = &draw.painter;
+    let edge_color = draw.ink_on(SurfaceKind::Well);
     let gap = 1.0 / painter.ctx().pixels_per_point();
     let outline = picture.expand(gap);
     let clip = painter.clip_rect();
     let room = (picture.min - clip.min).min(clip.max - picture.max).min_elem();
     if room <= 0.0 || clip.contains_rect(outline.expand(EDGE_WIDTH)) {
-        painter.rect_stroke(outline, 0, Stroke::new(EDGE_WIDTH, SHEET_EDGE), StrokeKind::Outside);
+        painter.rect_stroke(outline, 0, Stroke::new(EDGE_WIDTH, edge_color), StrokeKind::Outside);
         return;
     }
 
@@ -128,7 +128,7 @@ fn paint_sheet_edge(draw: &ContentPainterCx, picture: Rect) {
         Rect::from_min_max(pos2(outer.min.x, inner.min.y), pos2(inner.min.x, inner.max.y)),
         Rect::from_min_max(pos2(inner.max.x, inner.min.y), pos2(outer.max.x, inner.max.y)),
     ] {
-        edge.add_colored_rect(band, SHEET_EDGE);
+        edge.add_colored_rect(band, edge_color);
     }
     painter.add(Shape::mesh(edge));
 }
@@ -311,22 +311,52 @@ mod tests {
         }
     }
 
+    fn preview_well_fill(shapes_before_picture: &[(&egui::Shape, Rect)], clip: Rect) -> Color32 {
+        shapes_before_picture
+            .iter()
+            .rev()
+            .find_map(|&(shape, fill_clip)| match shape {
+                egui::Shape::Rect(r) if r.fill.a() == 255 && r.rect.contains_rect(clip) && fill_clip.contains_rect(clip) => Some(r.fill),
+                _ => None,
+            })
+            .expect("the preview well paints an opaque background behind the sheet")
+    }
+
+    fn band_outline<'a>(shapes: &[(&'a egui::Shape, Rect)], picture: Rect, clip: Rect) -> Option<&'a Mesh> {
+        shapes.iter().find_map(|&(shape, shape_clip)| match shape {
+            egui::Shape::Mesh(mesh)
+                if shape_clip == clip
+                    && mesh.texture_id == egui::TextureId::default()
+                    && mesh.vertices.len() == 16
+                    && mesh.calc_bounds().contains_rect(picture) =>
+            {
+                Some(mesh.as_ref())
+            }
+            _ => None,
+        })
+    }
+
     #[test]
     fn print_preview_paints_an_outside_outline_around_the_actual_picture() {
-        let app = WordApp::new(Session::new(preview_document(Some(PAPER))), crate::Services::default());
-        let mut h = crate::test_harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
-            |ui, app: &mut WordApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+        let light = check_preview_outline("light", craft::theme::Mode::Light);
+        let dark = check_preview_outline("dark", craft::theme::Mode::Dark);
+        assert_ne!(light.0, dark.0, "the built-in modes paint different wells");
+        assert_ne!(light.1, dark.1, "the outline follows the mode");
+    }
+
+    fn check_preview_outline(theme: &str, mode: craft::theme::Mode) -> (Color32, Color32) {
+        let mut app = WordApp::new(Session::new(preview_document(Some(PAPER))), crate::Services::default());
+        app.run("ui.theme", serde_json::json!({"value": theme})).unwrap();
+        let mut h = crate::test_harness::builder_with(|| crate::test_harness::install_spec().app_id(crate::os_window::app_id()))
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(|_| app);
         h.state_mut().run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
         h.run_steps(6);
+        assert_eq!(h.state().root_env().resolved(&h.ctx).mode, mode);
         let fit_scale = h.state().print.view.transform.scale;
         assert!(h.state().print.view.fit);
 
+        let mut colors = None;
         for (factor, fits) in [(1.0, true), (0.65, true), (1.25, false)] {
             if factor != 1.0 {
                 h.state_mut().print.view = h.state().print.view.zoomed_to(fit_scale * factor);
@@ -334,38 +364,50 @@ mod tests {
             }
             let mut shapes = Vec::new();
             sheet_shapes(&h.output().shapes, &mut shapes);
-            let (outline, clip) = shapes
+            let gap = 1.0 / h.ctx.pixels_per_point();
+            let (picture_idx, picture_bounds, picture_clip) = shapes
                 .iter()
-                .find_map(|&(shape, clip)| match shape {
-                    egui::Shape::Rect(rect) if rect.stroke.color == SHEET_EDGE => Some((rect, clip)),
+                .enumerate()
+                .filter_map(|(i, &(shape, clip))| match shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => Some((i, mesh.calc_bounds(), clip)),
                     _ => None,
                 })
-                .expect("the actual preview emits its outline");
+                .max_by(|(_, a, _), (_, b, _)| a.area().total_cmp(&b.area()))
+                .expect("the actual preview draws the page texture");
+            let (outline, clip) = shapes[picture_idx + 1..]
+                .iter()
+                .find_map(|&(shape, clip)| match shape {
+                    egui::Shape::Rect(rect) if clip == picture_clip && rect.stroke.width > 0.0 => {
+                        let picture = rect.rect.shrink(gap);
+                        let visible = if fits { picture } else { picture.intersect(clip) };
+                        let surrounds_picture = (picture_bounds.center() - visible.center()).length() < 2.0
+                            && (picture_bounds.size() - visible.size()).abs().max_elem() < 4.0;
+                        surrounds_picture.then_some((rect, clip))
+                    }
+                    _ => None,
+                })
+                .expect("the actual preview emits its outline around the page texture");
             assert_eq!(outline.stroke_kind, StrokeKind::Outside);
             assert_eq!(outline.fill, Color32::TRANSPARENT);
-            let contrast = contrast_against_white(outline.stroke.color);
-            assert!(contrast >= 3.0, "rendered sheet edge contrast {contrast:.2}:1 is below 3:1");
-            let picture = outline.rect.shrink(1.0 / h.ctx.pixels_per_point());
-            let visible = if fits { picture } else { picture.intersect(clip) };
-            let draws_picture = shapes.iter().any(|&(shape, _)| match shape {
-                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
-                    let bounds = mesh.calc_bounds();
-                    (bounds.center() - visible.center()).length() < 2.0 && (bounds.size() - visible.size()).abs().max_elem() < 4.0
-                }
-                _ => false,
-            });
-            assert!(draws_picture, "the outline follows the page texture at zoom factor {factor}");
+            let bg = preview_well_fill(&shapes[..picture_idx], clip);
+            colors.get_or_insert((bg, outline.stroke.color));
+            let contrast = contrast_ratio(outline.stroke.color, bg);
+            assert!(contrast >= 3.0, "{theme}: rendered sheet edge contrast against {bg:?} ({contrast:.2}:1) is below 3:1");
+            let picture = outline.rect.shrink(gap);
             if fits {
                 assert!(clip.contains_rect(outline.rect.expand(outline.stroke.width)), "all four outline sides fit");
             } else {
                 assert!(!clip.contains_rect(picture), "the actual page extends past the clip when zoomed in");
             }
         }
+        colors.unwrap()
     }
 
     #[test]
     fn discrete_preview_zoom_keeps_the_outline_of_a_visible_sheet() {
+        use craft::theme::ModeChoice;
         use craft::ui::patterns::form_dialogs::PreviewView;
+        use craft::ui::runtime::{env::RootEnv, frame::FrameInput};
         use egui::load::SizedTexture;
 
         struct Fixture {
@@ -375,7 +417,8 @@ mod tests {
             geometry: Option<(Rect, Rect)>,
         }
 
-        for (ppp, previous) in [(1.0, 0.5), (2.0, 0.125)] {
+        let mut colors = Vec::new();
+        for (ppp, previous, mode) in [(1.0, 0.5, ModeChoice::Light), (2.0, 0.125, ModeChoice::Dark)] {
             // At this well width the real thumbnail request rounds to a 368px or 736px long side.
             // Pick a viewport height just beyond the resulting sheet at the next discrete zoom.
             let view = PrintPage::fit_view().zoomed_to(previous).zoomed_in();
@@ -401,6 +444,7 @@ mod tests {
                 },
                 Fixture { texture, view, well, geometry: None },
             );
+            craft::ui::shell::embed::before_input(&h.ctx, |_| FrameInput::new(RootEnv::new().mode(mode)));
             h.run_steps(2);
             let (picture, clip) = h.state().geometry.unwrap();
             let size_at_zoom = texture_size * h.state().view.transform.scale;
@@ -412,19 +456,21 @@ mod tests {
 
             let mut shapes = Vec::new();
             sheet_shapes(&h.output().shapes, &mut shapes);
-            assert!(
-                shapes.iter().any(|(shape, _)| matches!(shape, egui::Shape::Mesh(mesh)
-                if mesh.texture_id == texture.id && (mesh.calc_bounds().size() - picture.size()).abs().max_elem() < 0.01)),
-                "the full sheet is drawn"
-            );
-            let edge = shapes
+            let picture_idx = shapes
                 .iter()
-                .find_map(|(shape, _)| match shape {
-                    egui::Shape::Mesh(mesh) if mesh.vertices.len() == 16 && mesh.vertices.iter().all(|v| v.color == SHEET_EDGE) => Some(mesh),
-                    _ => None,
+                .position(|(shape, _)| {
+                    matches!(shape, egui::Shape::Mesh(mesh)
+                    if mesh.texture_id == texture.id && (mesh.calc_bounds().size() - picture.size()).abs().max_elem() < 0.01)
                 })
-                .expect("the viewport contains the outline on all four sides");
+                .expect("the full sheet is drawn");
+            let bg = preview_well_fill(&shapes[..picture_idx], clip);
+            let edge = band_outline(&shapes[picture_idx + 1..], picture, clip).expect("the viewport contains the outline on all four sides");
             assert!(clip.contains_rect(edge.calc_bounds()));
+            let edge_color = edge.vertices[0].color;
+            colors.push((bg, edge_color));
+            assert!(edge.vertices.iter().all(|vertex| vertex.color == edge_color));
+            let contrast = contrast_ratio(edge_color, bg);
+            assert!(contrast >= 3.0, "{mode:?}: band outline contrast against {bg:?} ({contrast:.2}:1) is below 3:1");
             for band in edge.vertices.as_chunks::<4>().0 {
                 let bounds = Rect::from_points(&[band[0].pos, band[1].pos, band[2].pos, band[3].pos]);
                 let overlap = bounds.intersect(picture);
@@ -443,10 +489,12 @@ mod tests {
             sheet_shapes(&h.output().shapes, &mut shapes);
             assert!(
                 shapes.iter().any(|(shape, _)| matches!(shape, egui::Shape::Rect(rect)
-                if rect.stroke.color == SHEET_EDGE && rect.rect == picture.expand(1.0 / ppp))),
-                "the offscreen outline still follows the paper's real edge"
+                if rect.stroke_kind == StrokeKind::Outside && rect.stroke.color == edge_color && rect.rect == picture.expand(1.0 / ppp))),
+                "the offscreen outline still follows the paper's real edge and uses the same color as the bands"
             );
         }
+        assert_ne!(colors[0].0, colors[1].0, "both built-in well colors were exercised");
+        assert_ne!(colors[0].1, colors[1].1, "the band color follows the mode");
     }
 
     #[test]
@@ -494,31 +542,21 @@ mod tests {
             assert!(room > 0.0 && room < 1.0, "expected sub-point room, got {room}");
             let mut shapes = Vec::new();
             sheet_shapes(&h.output().shapes, &mut shapes);
-            let edge = shapes
-                .iter()
-                .find_map(|(shape, _)| match shape {
-                    egui::Shape::Mesh(mesh) if mesh.vertices.len() == 16 && mesh.vertices.iter().all(|v| v.color == SHEET_EDGE) => Some(mesh),
-                    _ => None,
-                })
-                .expect("sub-point room still emits the band outline inside the clip");
+            let edge = band_outline(&shapes, picture, clip).expect("sub-point room still emits the band outline inside the clip");
             assert!(clip.contains_rect(edge.calc_bounds()));
         }
     }
 
-    #[test]
-    fn sheet_edge_meets_3_to_1_contrast_against_white() {
-        let srgb = f64::from(SHEET_EDGE.r()) / 255.0;
-        let lum = if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) };
-        let contrast = 1.05 / (lum + 0.05);
-        assert!(contrast >= 3.0, "sheet edge contrast {contrast:.2}:1 is below 3:1");
-    }
-
-    fn contrast_against_white(c: Color32) -> f64 {
-        let lin = |u: u8| {
-            let srgb = f64::from(u) / 255.0;
-            if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let luminance = |c: Color32| {
+            let lin = |u: u8| {
+                let srgb = f64::from(u) / 255.0;
+                if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
         };
-        let lum = 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
-        1.05 / (lum + 0.05)
+        let (la, lb) = (luminance(a), luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
     }
 }

@@ -52,8 +52,11 @@ impl TokenFile {
 }
 
 fn remove(path: Option<&Path>) {
-    if let Some(path) = path {
-        let _ = std::fs::remove_file(path);
+    if let Some(path) = path
+        && let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("couldn't remove {}: {e}", path.display());
     }
 }
 

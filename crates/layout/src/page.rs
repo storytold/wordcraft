@@ -395,7 +395,17 @@ impl PageBuilder<'_> {
         self.page_items_start = decor.len();
         self.block_marks.clear();
         self.page_valign = s.valign;
-        self.pages.push(Page { w, h, section: self.sect_idx, number: self.number, body, first_block, items: decor, ..Default::default() });
+        self.pages.push(Page {
+            w,
+            h,
+            section: self.sect_idx,
+            number: self.number,
+            body,
+            first_block,
+            items: decor,
+            sect_frames: vec![(self.sect_idx, std::sync::Arc::new(s.clone()))],
+            ..Default::default()
+        });
         self.behind.push(0);
         self.front.push(Vec::new());
         self.col = 0;

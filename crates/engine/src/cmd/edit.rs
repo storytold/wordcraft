@@ -250,6 +250,7 @@ pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResu
     // all at once.
     s.clipboard_text = text;
     s.clipboard = Some(f);
+    s.clipboard_styles = Some(d.styles);
     s.clipboard_html = html;
     s.clipboard_rtf = rtf;
     Ok(r)
@@ -342,8 +343,7 @@ fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Merge Formatting: the pasted text takes the destination's formatting, keeping its emphasis.
 fn paste_merge(s: &mut Session, v: &Value) -> CmdResult {
-    let mut frag = super::paste::paste_fragment(s, v)?;
-    super::paste::merge_formatting(s, &mut frag);
+    let frag = super::paste::merge_fragment(s, v)?;
     super::paste::insert(s, frag)?;
     sel_result(s)
 }
@@ -736,7 +736,7 @@ fn find(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(json!({"count": s.find.results.len()}));
     }
     let story = s.sel.focus.story;
-    s.find.results = search(s, story)?;
+    s.find.set_results(search(s, story)?);
     // Select the first match after the caret.
     let caret = s.sel.focus.clone();
     let idx = s.find.results.iter().position(|(a, _)| *a >= caret).unwrap_or(0);
@@ -775,13 +775,13 @@ fn advanced_find(s: &mut Session, v: &Value) -> CmdResult {
     let n = found.len();
     let matches: Vec<Value> = found.iter().take(200).map(|(a, b)| json!({"start": pos_json(a), "end": pos_json(b)})).collect();
     s.find.current = 0;
-    s.find.results = found;
+    s.find.set_results(found);
     Ok(json!({"count": n, "matches": matches, "highlight": s.find.highlight}))
 }
 
 fn step(s: &mut Session, dir: i64) -> CmdResult {
     let story = s.sel.focus.story;
-    s.find.results = search(s, story)?;
+    s.find.set_results(search(s, story)?);
     let n = s.find.results.len();
     if n == 0 {
         return Err(CmdError::Failed("no matches".into()));

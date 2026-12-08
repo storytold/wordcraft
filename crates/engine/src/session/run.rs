@@ -62,12 +62,12 @@ impl Session {
 
     /// A navigated style change is for the Accept or Reject that follows: a command that edits
     /// or moves the selection forgets it.
-    fn forget_review_style(&mut self, id: &str, mutates: bool) {
+    fn forget_review_target(&mut self, id: &str, mutates: bool) {
         if (mutates && !matches!(id, "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"))
             || id.starts_with("caret.")
             || id.starts_with("select.")
         {
-            self.review_style = None;
+            self.review_target = None;
         }
     }
 
@@ -90,7 +90,19 @@ impl Session {
         // locked content control) leaves it as it was.
         let document_before = self.document_id;
         let waiting_before = (self.pending.clone(), self.pending_at.clone());
+        let sel_before = self.sel.clone();
         let result = self.run_command(id, params);
+        // A command that moves the selection (a caret or select command, Next Comment, Find…)
+        // ends the change Next / Previous Change selected, unless it is that navigation or the
+        // Accept or Reject that follows it, which set or end it themselves.
+        if self.sel != sel_before
+            && !matches!(
+                id,
+                "review.nextChange" | "review.previousChange" | "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"
+            )
+        {
+            self.review_target = None;
+        }
         if result.is_ok() {
             self.settle_carried(carried_before);
         } else if self.document_id == document_before {
@@ -120,7 +132,7 @@ impl Session {
         let ime_text_join = self.ime_text_join.take();
         let reg = self.registry.clone();
         let Some(spec) = reg.get(id) else { return Err(CmdError::Unknown(id.to_string())) };
-        self.forget_review_style(id, spec.mutates);
+        self.forget_review_target(id, spec.mutates);
         let join = join
             || (equation_join && matches!(id, "equation.type" | "equation.backspace"))
             || (id == "text.insert" && ime_text_join.as_ref().is_some_and(|sel| sel == &self.sel));

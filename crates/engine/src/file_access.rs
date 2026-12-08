@@ -239,7 +239,11 @@ fn same_entry(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
 /// (`(dev, ino)`) covers non-ASCII case folding and Unicode normalization; elsewhere, compare
 /// Unicode-lowercased names.
 fn accept_canonical_entry(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path) -> bool {
-    let name_ok = cfg!(unix) || canon.file_name().is_some_and(|c| c.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase());
+    accept_canonical_entry_with(resolved_folder, name, entry_meta, canon, cfg!(unix))
+}
+
+fn accept_canonical_entry_with(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path, is_unix: bool) -> bool {
+    let name_ok = is_unix || canon.file_name().is_some_and(|c| c.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase());
     canon.parent() == Some(resolved_folder)
         && name_ok
         && std::fs::symlink_metadata(canon).is_ok_and(|canon_meta| !canon_meta.file_type().is_symlink() && same_entry(entry_meta, &canon_meta))
@@ -558,6 +562,21 @@ mod tests {
         let canon = std::fs::canonicalize(&dir).unwrap();
         assert!(accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("ÜBER"), &entry_meta, &canon));
         assert!(accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("u\u{0308}ber"), &entry_meta, &canon));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// #9368 / #9776: the non-Unix branch of `accept_canonical_entry` accepts Unicode-lowercased
+    /// names (`ÜBER` vs `über`) and refuses a different name on all platforms.
+    #[test]
+    fn non_unix_accept_canonical_entry_checks_unicode_lowercase_name() {
+        let (base, _roots) = folders("non-unix-unicode-case");
+        let dir = base.join("über");
+        std::fs::create_dir(&dir).unwrap();
+        let entry_meta = std::fs::symlink_metadata(&dir).unwrap();
+        let resolved_folder = std::fs::canonicalize(&base).unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        assert!(super::accept_canonical_entry_with(&resolved_folder, std::ffi::OsStr::new("ÜBER"), &entry_meta, &canon, false));
+        assert!(!super::accept_canonical_entry_with(&resolved_folder, std::ffi::OsStr::new("other"), &entry_meta, &canon, false));
         let _ = std::fs::remove_dir_all(base);
     }
 
