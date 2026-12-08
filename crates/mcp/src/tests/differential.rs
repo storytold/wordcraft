@@ -112,7 +112,6 @@ fn script() -> Vec<Step> {
         br#"{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"x"}}"#,
         br#"{"jsonrpc":"2.0","id":7}"#,
         br#"{"jsonrpc":"2.0","id":7,"method":5}"#,
-        br#"{"id":8,"method":"ping"}"#,
         br#"[]"#,
         br#"42"#,
         br#""text""#,
@@ -316,6 +315,20 @@ fn prompts_list_is_empty_and_prompts_get_is_not_found() {
     assert_eq!(r["result"]["capabilities"], json!({"tools": {"listChanged": false}, "resources": {"listChanged": false}}));
 }
 
+/// Difference 7 (accepted, stricter): a request without `"jsonrpc": "2.0"` is refused as an
+/// invalid request (-32600, no id) before dispatch; the old server answered it.
+#[test]
+fn a_request_without_the_jsonrpc_version_is_refused() {
+    let mut old = oracle::Server::new(Box::new(Headless::default()));
+    let mut new = Server::new(Box::new(Headless::default()));
+    let line = r#"{"id":8,"method":"ping"}"#;
+    let o: Value = serde_json::from_str(&old.handle_line(line).unwrap()).unwrap();
+    let n: Value = serde_json::from_str(&new.handle_line(line).unwrap()).unwrap();
+    assert_eq!(o["result"], json!({}));
+    assert_eq!(n["error"]["code"], -32600);
+    assert_eq!(n["id"], Value::Null);
+}
+
 /// Difference 4 (accepted hardening): a batch of more than 1000 messages is refused whole; the old
 /// server answered every member.
 #[test]
@@ -393,11 +406,12 @@ fn every_documented_call_passes_the_argument_check() {
         ("click", json!({"x": 1, "y": 2, "count": 2, "button": "right", "shift": true, "alt": true, "cmd": true, "ctrl": true, "command": true})),
         ("key", json!({"key": "B", "shift": true, "alt": true, "cmd": true, "ctrl": true, "command": true})),
         ("ui_inspect", json!({})),
+        ("agent_folders", json!({})),
     ] {
         assert_eq!(check_arguments(defs, name, &args), Ok(()), "{name}");
     }
     // Every tool is covered above.
-    assert_eq!(defs.len(), 18);
+    assert_eq!(defs.len(), 19);
 }
 
 /// Hostile and random input never panics or breaks the stream: every reply is one JSON line.

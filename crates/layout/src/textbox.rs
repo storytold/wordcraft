@@ -5,11 +5,13 @@
 //! The text is laid out in the box's own frame (lines `len` long, stacking `across` deep), cut to
 //! what fits, aligned, then turned onto the page as a table cell's turned text is. A chain of
 //! linked boxes lays out the first box's story and gives each box the next stretch of it: the
-//! sizes come from the boxes' shapes, so a box shows the same text wherever it is laid out.
+//! sizes come from the boxes' shapes, so a box shows the same text wherever it is laid out (one
+//! sized as a share of the page or a margin, at its size on the page the pass before drew it on).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use wordcraft_doc::para::{Float, InlineObject, Wrap};
 use wordcraft_doc::props::{TextDirection, TextVert, VAlign};
 use wordcraft_doc::{Block, Blocks, Path, StoryRef, TextBody};
 use wordcraft_geom::Rect;
@@ -25,9 +27,17 @@ pub(crate) struct Chains {
     chains: Vec<Vec<u32>>,
     /// Each chain's text split over its boxes: per box, items in its unturned frame.
     flows: HashMap<usize, Vec<Vec<Placed>>>,
+    /// Linked boxes sized as a share of the page or a margin that the pass before drew on an even
+    /// page ([`chain_pages`]): their text is split at the size they have there.
+    even: Arc<BTreeSet<u32>>,
 }
 
 impl Chains {
+    /// Chains for a layout pass, with the boxes `even` the pass before drew on an even page.
+    pub(crate) fn with_even(even: Arc<BTreeSet<u32>>) -> Self {
+        Chains { even, ..Default::default() }
+    }
+
     fn build(&mut self, doc: &wordcraft_doc::Document) {
         if self.built {
             return;
@@ -190,6 +200,65 @@ fn extent(items: &[Placed]) -> f32 {
     bottom
 }
 
+/// The boxes `ids` of the body sized as a share of the page or a margin (#6770), floating (one in
+/// line with text keeps its own size), each with its own size, placement and anchor block.
+fn shared_boxes<'d>(doc: &'d wordcraft_doc::Document, ids: Option<&BTreeSet<u32>>) -> Vec<(u32, f32, f32, &'d Float, usize)> {
+    let mut out = Vec::new();
+    for (bi, b) in doc.body.iter().enumerate() {
+        let Block::Para(p) = &**b else { continue };
+        for o in &p.objects {
+            let (InlineObject::Shape { story: Some(id), .. }, Some((w, h, float))) = (o, o.frame()) else { continue };
+            if ids.is_some_and(|ids| !ids.contains(id)) || float.wrap == Wrap::Inline || (float.rel_w.is_none() && float.rel_h.is_none()) {
+                continue;
+            }
+            out.push((*id, w, h, float, bi));
+        }
+    }
+    out
+}
+
+/// The sizes a chain's boxes `ids` split its text at: their shapes', or for a floating box in the
+/// body sized as a share of the page or a margin (#6770), that share of its page, as it is drawn
+/// there ([`crate::floats::relative_size`]). The text is split before the boxes are placed, so the
+/// page is the one the pass before drew the box on ([`chain_pages`]), at first an odd one: only
+/// inside and outside margins, and left and right ones with mirror margins, tell the two apart.
+fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32, (f32, f32)> {
+    let mut sizes = ctx.doc.text_box_sizes(ids);
+    let sections = ctx.doc.sections();
+    for (id, w, h, float, bi) in shared_boxes(ctx.doc, Some(ids)) {
+        let sect = sections.iter().find(|(end, _)| *end >= bi).map_or(&ctx.doc.last_section, |(_, s)| *s);
+        let number = if ctx.chains.even.contains(&id) { 2 } else { 1 };
+        let page = crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number, mirror: ctx.mirror };
+        sizes.insert(id, crate::floats::relative_size(&page, float, w, h));
+    }
+    sizes
+}
+
+/// Most layout passes done again for [`chain_pages`]: a box the text split anew moves to a page of
+/// the other kind can move back, so the passes stop.
+pub(crate) const MAX_CHAIN_PASSES: usize = 2;
+
+/// The linked boxes sized as a share of the page or a margin that `pages` draw on an even page,
+/// for the next pass to split their chains' text at the size they have there ([`chain_sizes`]).
+pub(crate) fn chain_pages(doc: &wordcraft_doc::Document, pages: &[crate::Page]) -> BTreeSet<u32> {
+    let linked: BTreeSet<u32> = doc.text_box_chains().into_iter().flatten().collect();
+    if linked.is_empty() {
+        return BTreeSet::new();
+    }
+    let shared: HashMap<u32, usize> = shared_boxes(doc, Some(&linked)).into_iter().map(|(id, .., bi)| (id, bi)).collect();
+    let mut even = BTreeSet::new();
+    for page in pages.iter().filter(|p| p.number.is_multiple_of(2)) {
+        for it in &page.items {
+            let Placed::Object { story: StoryRef::Body, path, off, .. } = it else { continue };
+            let Some(InlineObject::Shape { story: Some(id), .. }) = doc.para(StoryRef::Body, path).and_then(|p| p.object_at(*off)) else { continue };
+            if shared.get(id).is_some_and(|&bi| path.0.len() == 1 && path.0.first().map(|&b| b as usize) == Some(bi)) {
+                even.insert(*id);
+            }
+        }
+    }
+    even
+}
+
 /// Box `id`'s share of its chain's text (items in its unturned frame), if it is linked.
 fn chain_share(ctx: &mut Ctx, id: u32, depth: usize) -> Option<Vec<Placed>> {
     ctx.chains.build(ctx.doc);
@@ -283,7 +352,7 @@ fn flow(ctx: &mut Ctx, chain: &[u32], depth: usize) -> Vec<Vec<Placed>> {
         return vec![Vec::new(); chain.len()];
     }
     let ids: BTreeSet<u32> = chain.iter().copied().collect();
-    let sizes = ctx.doc.text_box_sizes(&ids);
+    let sizes = chain_sizes(ctx, &ids);
     let blocks = ctx.doc.parts.get(&head).map(|p| p.blocks.clone()).unwrap_or_default();
     // Each box lays the whole story out at its own line length (the same list numbers every
     // time), sharing a layout with the boxes before it of the same length.

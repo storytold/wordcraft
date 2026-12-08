@@ -1330,6 +1330,8 @@ fn hinted_east_asian_or_cs_font_does_not_replace_the_latin_font() {
     assert_eq!((ea.font.as_str(), ea.font_ea.as_deref()), ("Times New Roman", Some("宋体")));
     let cs = d.styles.resolve_char(p.props.style.as_deref(), &p.runs[1].props);
     assert_eq!((cs.font.as_str(), cs.font_cs.as_str()), ("Times New Roman", "Arial"));
+    assert_eq!(ea.font_ea_theme, None, "named w:eastAsia replaces Heading2's w:eastAsiaTheme");
+    assert_eq!(cs.font_ea_theme, Some(wordcraft_doc::props::ThemeFont::MajorEastAsia));
 }
 
 #[test]
@@ -2124,9 +2126,10 @@ fn rotated_ole_objects_round_trip() {
     let body = text(&unzip(&out), "word/document.xml");
     assert_eq!(attr_values(&body, "a:xfrm", "rot"), ["5400000"]);
     assert_eq!(attr_values(&body, "a:xfrm", "flipH"), ["1"]);
-    // 72 × 36 pt turned 90°: 18 pt narrower each side, 18 pt taller each side.
-    assert_eq!(attr_values(&body, "wp:effectExtent", "l"), ["-228600"]);
-    assert_eq!(attr_values(&body, "wp:effectExtent", "t"), ["228600"]);
+    // 72 × 36 pt turned 90°: Word measures that against the frame turned with it, so a quarter
+    // turn adds no effect extent.
+    assert_eq!(attr_values(&body, "wp:effectExtent", "l"), ["0"]);
+    assert_eq!(attr_values(&body, "wp:effectExtent", "t"), ["0"]);
     let back = wordcraft_docx::read(&out).unwrap();
     let o = &paras(&back)[0].objects[0];
     assert!(matches!(o, InlineObject::Image { ole: Some(_), .. }), "{o:?}");
@@ -2441,6 +2444,54 @@ fn note_separators_and_continuation_notice_round_trip() {
     let settings = part("word/settings.xml");
     assert!(settings.contains(r#"<w:footnote w:id="-1"/><w:footnote w:id="0"/><w:footnote w:id="1"/>"#), "{settings}");
     check(&wordcraft_docx::read(&out).unwrap());
+}
+
+/// A hyperlinked nested group in a footnote or endnote separator is flattened through the block
+/// mapping just as it is in the document body.
+#[test]
+fn linked_nested_group_in_a_note_separator_is_flattened() {
+    let inner = r#"<wpg:grpSp><wpg:cNvPr id="3" name="Inner"><a:hlinkClick r:id="rId9"/></wpg:cNvPr><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="635000" y="0"/><a:ext cx="635000" cy="635000"/><a:chOff x="0" y="0"/><a:chExt cx="635000" cy="635000"/></a:xfrm></wpg:grpSpPr><wps:wsp><wps:cNvPr id="4" name="Frame"/><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="635000" cy="635000"/></a:xfrm><a:prstGeom prst="frame"/></wps:spPr><wps:bodyPr/></wps:wsp></wpg:grpSp>"#;
+    let group = format!(
+        r#"<w:r><w:drawing><wp:inline><wp:extent cx="1270000" cy="635000"/><wp:docPr id="1" name="Outer"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"><wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/><a:chOff x="0" y="0"/><a:chExt cx="1270000" cy="635000"/></a:xfrm></wpg:grpSpPr>{inner}</wpg:wgp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+    );
+    let notes = |root: &str, item: &str| {
+        format!(r#"<w:{root} {W_NS}><w:{item} w:type="separator" w:id="-1"><w:p>{group}<w:r><w:separator/></w:r></w:p></w:{item}></w:{root}>"#)
+    };
+    let footnotes = notes("footnotes", "footnote");
+    let endnotes = notes("endnotes", "endnote");
+    let link_rels = rels(&[("rId9", "hyperlink", "https://example.com/")]);
+    let bytes = docx(
+        &format!("<w:p>{group}</w:p>"),
+        &[("rId1", "footnotes", "footnotes.xml"), ("rId2", "endnotes", "endnotes.xml"), ("rId9", "hyperlink", "https://example.com/")],
+        &[
+            ("word/footnotes.xml", &footnotes),
+            ("word/_rels/footnotes.xml.rels", &link_rels),
+            ("word/endnotes.xml", &endnotes),
+            ("word/_rels/endnotes.xml.rels", &link_rels),
+        ],
+    );
+    let d = wordcraft_docx::read(&bytes).unwrap();
+    let flattened = |p: &Paragraph| -> Vec<(f32, f32, ShapeKind, f32)> {
+        let Some(children) = p.objects.iter().find_map(|o| match o {
+            InlineObject::Group { children, .. } => Some(children),
+            _ => None,
+        }) else {
+            panic!("{:?}", p.objects);
+        };
+        children
+            .iter()
+            .map(|c| match &c.obj {
+                InlineObject::Shape { kind, w, .. } => (c.x, c.y, *kind, *w),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let in_body = flattened(d.body[0].as_para().unwrap());
+    assert_eq!(in_body, [(50.0, 0.0, ShapeKind::Frame, 50.0)]);
+    for separators in [&d.footnote_separators, &d.endnote_separators] {
+        let sep = separators.separator.as_ref().unwrap()[0].as_para().unwrap();
+        assert_eq!(flattened(sep), in_body);
+    }
 }
 
 /// Issue #534: East Asian number formats are read, labelled and written back as they were; a
@@ -3316,7 +3367,7 @@ fn native_ink_markup_limit_does_not_write_a_dangling_reference() {
 fn native_ink_preserves_inner_transform_and_rotation_padding_on_unrelated_saves() {
     let mut files = unzip(&ink_docx(false, false));
     let body = text(&files, "word/document.xml")
-        .replace("<wp:docPr", r#"<wp:effectExtent l="55468" t="512668" r="55468" b="512668"/><wp:docPr"#)
+        .replace("<wp:docPr", r#"<wp:effectExtent l="512668" t="55468" r="512668" b="55468"/><wp:docPr"#)
         .replace("<q:xfrm>", r#"<q:xfrm rot="2700000">"#)
         .replace(r#"<a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/>"#, r#"<a:off x="127000" y="254000"/><a:ext cx="914400" cy="457200"/>"#);
     files.insert("word/document.xml".into(), body.into_bytes());
@@ -3933,6 +3984,29 @@ fn bidi_theme_slots_follow_the_theme_font_language() {
         let d = wordcraft_docx::read(&docx(&body, &rels, &parts)).unwrap();
         let fonts: Vec<_> = paras(&d).iter().map(|p| p.runs[0].props.font.clone().unwrap_or_default()).collect();
         assert_eq!(fonts, [want[0], want[1], "Verdana"], "case {i}");
+    }
+}
+
+/// #8903: `w:settings/w:themeFontLang/@w:eastAsia` populates `Settings::theme_ea_script` when
+/// it resolves to an East Asian script (`Hans`, `Hant`, `Jpan`, `Hang`), and leaves it `None`
+/// for non-East-Asian languages or when omitted.
+#[test]
+fn east_asian_theme_script_is_populated_from_theme_font_lang() {
+    let cases = [
+        (Some(r#"w:eastAsia="zh-CN""#), Some("Hans")),
+        (Some(r#"w:eastAsia="zh-TW""#), Some("Hant")),
+        (Some(r#"w:eastAsia="zh-Hant-CN""#), Some("Hant")),
+        (Some(r#"w:eastAsia="ja-JP""#), Some("Jpan")),
+        (Some(r#"w:eastAsia="ko-KR""#), Some("Hang")),
+        (Some(r#"w:eastAsia="en-US""#), None),
+        (None, None),
+    ];
+    let rels = [("rId7", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings", "settings.xml")];
+    for (lang, expected) in cases {
+        let font_lang = lang.map(|l| format!("<w:themeFontLang {l}/>")).unwrap_or_default();
+        let settings = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings {W_NS}>{font_lang}</w:settings>"#);
+        let d = wordcraft_docx::read(&docx("<w:p><w:r><w:t>x</w:t></w:r></w:p>", &rels, &[("word/settings.xml", settings.as_str())])).unwrap();
+        assert_eq!(d.settings.theme_ea_script.as_deref(), expected, "lang={lang:?}");
     }
 }
 
@@ -4779,4 +4853,21 @@ fn vml_horizontal_rules_are_read_and_kept() {
     .concat();
     let d = read_body(&body);
     assert_eq!(rules(&d).iter().map(|r| r.0).collect::<Vec<_>>(), [None, None]);
+}
+
+#[test]
+fn hide_spelling_and_grammar_errors_survive_a_save() {
+    let settings_xml = |d: &Document| {
+        let bytes = wordcraft_docx::write(d).unwrap();
+        let mut z = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+        String::from_utf8(z.read("word/settings.xml", 16 << 20).unwrap().unwrap()).unwrap()
+    };
+    let d = with_settings(Some("<w:hideSpellingErrors/><w:hideGrammaticalErrors/>"));
+    let saved = settings_xml(&d);
+    assert!(saved.contains("<w:hideSpellingErrors") && saved.contains("<w:hideGrammaticalErrors"), "{saved}");
+    let again = wordcraft_docx::read(&wordcraft_docx::write(&d).unwrap()).unwrap();
+    let saved = settings_xml(&again);
+    assert!(saved.contains("<w:hideSpellingErrors") && saved.contains("<w:hideGrammaticalErrors"), "second save: {saved}");
+    let plain = settings_xml(&with_settings(Some("")));
+    assert!(!plain.contains("hideSpellingErrors") && !plain.contains("hideGrammaticalErrors"), "not invented: {plain}");
 }
