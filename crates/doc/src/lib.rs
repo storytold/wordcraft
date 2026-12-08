@@ -101,6 +101,8 @@ pub use text_walk::{PARA_WALK_DEPTH, count_chars, count_chars_no_spaces, count_w
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Document {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, Arc<serde_json::Value>>,
     pub body: Blocks,
     /// Properties of the last section (OOXML's body-level `w:sectPr`).
     pub last_section: SectionProps,

@@ -252,6 +252,7 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
     document.core = convert(core)?;
     document.sources = convert(sources)?;
     document.custom_props = convert(custom_props)?;
+    crate::project_data::read(&mut document)?;
     document.footnote_separators = note_separators_from_shared(footnote_separators, &mut graphics)?;
     document.endnote_separators = note_separators_from_shared(endnote_separators, &mut graphics)?;
     document.media = media;
@@ -426,7 +427,7 @@ pub fn to_shared_model(source: &wordcraft_doc::Document) -> Result<craft_wordmod
     document.settings = convert_ref(&source.settings)?;
     document.core = convert_ref(&source.core)?;
     document.sources = convert_ref(&source.sources)?;
-    document.custom_props = convert_ref(&source.custom_props)?;
+    document.custom_props = convert_ref(&crate::project_data::properties(source)?)?;
     document.footnote_separators = convert_ref(&source.footnote_separators)?;
     document.endnote_separators = convert_ref(&source.endnote_separators)?;
     document.media = source.media.clone();
