@@ -433,6 +433,7 @@ enum ElementOutcome {
 ///   skips their undecided subtrees rather than silently passing them through.
 pub(crate) struct MceProjector<'a> {
     reader: XmlReader<'a>,
+    base_resolver_level: u16,
     max_events: usize,
     max_depth: usize,
     raw_events: usize,
@@ -447,6 +448,7 @@ pub(crate) struct MceProjector<'a> {
     pending_empty_restore: Option<ScopeSnapshot>,
     saw_unresolved: bool,
     budget_limit: Option<BudgetLimit>,
+    fused: bool,
 }
 
 impl<'a> MceProjector<'a> {
@@ -472,8 +474,10 @@ impl<'a> MceProjector<'a> {
             package_loss: "independent";
         }
 
+        let base_resolver_level = reader.resolver_level();
         Self {
             reader,
+            base_resolver_level,
             max_events,
             max_depth,
             raw_events: 0,
@@ -488,6 +492,7 @@ impl<'a> MceProjector<'a> {
             pending_empty_restore: None,
             saw_unresolved: false,
             budget_limit: None,
+            fused: false,
         }
     }
 
@@ -589,7 +594,7 @@ impl<'a> MceProjector<'a> {
         if let Some(snapshot) = self.pending_empty_restore.take() {
             self.restore_scope(snapshot);
         }
-        if self.budget_limit.is_some() {
+        if self.fused || self.budget_limit.is_some() {
             return Ok(ProjectedEvent::Event(Event::Eof));
         }
 
@@ -643,6 +648,38 @@ impl<'a> MceProjector<'a> {
     fn read_next_raw_event(&mut self) -> quick_xml::Result<Option<BufferedEvent<'a>>> {
         observation_contract! {
             rules: "-";
+            collections: "field.buffered*1,field.frames*1";
+            scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
+            loss: "malformed XML or event, depth, or MCE scope-table budget";
+            fallback: "return read error or BudgetExceeded; undecided MCE branches yield Unresolved and skip";
+            package_loss: "independent";
+        }
+
+        let open_level = self.base_resolver_level.saturating_add(u16::try_from(self.frames.len()).unwrap_or(u16::MAX));
+        if let Some(buffered) = self.buffered.pop_front() {
+            if let Err(err) = self.reader.apply_event(&buffered.event) {
+                self.abort_stream(open_level, None);
+                return Err(err);
+            }
+            return Ok(Some(buffered));
+        }
+        if self.raw_events >= self.max_events {
+            self.abort_stream(open_level, Some(BudgetLimit::Events));
+            return Ok(None);
+        }
+        self.raw_events += 1;
+        match self.reader.read_event() {
+            Ok(event) => Ok(Some(BufferedEvent { event, fallback_check: None })),
+            Err(err) => {
+                self.abort_stream(open_level, None);
+                Err(err)
+            }
+        }
+    }
+
+    fn abort_stream(&mut self, resolver_level: u16, limit: Option<BudgetLimit>) {
+        observation_contract! {
+            rules: "-";
             collections: "field.buffered*1";
             scope: "streaming MCE projection state bounded by event, depth, and scope-entry limits";
             loss: "malformed XML or event, depth, or MCE scope-table budget";
@@ -650,17 +687,18 @@ impl<'a> MceProjector<'a> {
             package_loss: "independent";
         }
 
-        if let Some(buffered) = self.buffered.pop_front() {
-            self.reader.apply_event(&buffered.event)?;
-            return Ok(Some(buffered));
+        self.reader.pop_resolver_to(resolver_level);
+        self.reader.set_pending_pop(false);
+        self.buffered.clear();
+        self.fused = true;
+        if let Some(limit) = limit {
+            self.budget_limit = Some(limit);
         }
-        if self.raw_events >= self.max_events {
-            self.budget_limit = Some(BudgetLimit::Events);
-            return Ok(None);
-        }
-        self.raw_events += 1;
-        let event = self.reader.read_event()?;
-        Ok(Some(BufferedEvent { event, fallback_check: None }))
+    }
+
+    fn abort_open(&mut self, scope: ScopeSnapshot, pre_open_level: u16, limit: Option<BudgetLimit>) {
+        self.restore_scope(scope);
+        self.abort_stream(pre_open_level, limit);
     }
 
     fn snapshot(&self) -> ScopeSnapshot {
@@ -712,10 +750,12 @@ impl<'a> MceProjector<'a> {
             package_loss: "independent";
         }
 
+        let pre_open_level = self.reader.resolver_level().saturating_sub(1);
+
         if self.skip_depth > 0 {
             if !is_empty {
                 if self.frames.len() >= self.max_depth {
-                    self.budget_limit = Some(BudgetLimit::Depth);
+                    self.abort_stream(pre_open_level, Some(BudgetLimit::Depth));
                     return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
                 }
                 self.skip_depth += 1;
@@ -726,19 +766,25 @@ impl<'a> MceProjector<'a> {
         }
 
         if !is_empty && self.frames.len() >= self.max_depth {
-            self.budget_limit = Some(BudgetLimit::Depth);
+            self.abort_stream(pre_open_level, Some(BudgetLimit::Depth));
             return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
         }
 
         let scope = self.snapshot();
-        if let Err(limit) = self.push_scope_attrs(&element)? {
-            self.restore_scope(scope);
-            self.budget_limit = Some(limit);
-            return Ok(Some(ProjectedEvent::BudgetExceeded(limit)));
+        match self.push_scope_attrs(&element) {
+            Ok(Ok(())) => {}
+            Ok(Err(limit)) => {
+                self.abort_open(scope, pre_open_level, Some(limit));
+                return Ok(Some(ProjectedEvent::BudgetExceeded(limit)));
+            }
+            Err(err) => {
+                self.abort_open(scope, pre_open_level, None);
+                return Err(err);
+            }
         }
 
-        match self.classify_open(&element, is_empty, fallback_check)? {
-            ElementOutcome::Emit => {
+        match self.classify_open(&element, is_empty, fallback_check) {
+            Ok(ElementOutcome::Emit) => {
                 if is_empty {
                     self.pending_empty_restore = Some(scope);
                     Ok(Some(ProjectedEvent::Event(Event::Empty(element))))
@@ -747,37 +793,46 @@ impl<'a> MceProjector<'a> {
                     Ok(Some(ProjectedEvent::Event(Event::Start(element))))
                 }
             }
-            ElementOutcome::Skip => {
+            Ok(ElementOutcome::Skip) => {
+                self.restore_scope(scope);
                 if is_empty {
-                    self.restore_scope(scope);
+                    self.reader.pop_resolver_to(pre_open_level);
+                    self.reader.set_pending_pop(false);
                 } else {
                     self.skip_depth += 1;
                     self.frames.push(Frame { kind: FrameKind::Skipped, scope });
                 }
                 Ok(None)
             }
-            ElementOutcome::PushFrame(kind) => {
+            Ok(ElementOutcome::PushFrame(kind)) => {
                 if is_empty {
                     self.restore_scope(scope);
+                    self.reader.pop_resolver_to(pre_open_level);
+                    self.reader.set_pending_pop(false);
                 } else {
                     self.frames.push(Frame { kind, scope });
                 }
                 Ok(None)
             }
-            ElementOutcome::Unresolved(reason) => {
+            Ok(ElementOutcome::Unresolved(reason)) => {
                 self.saw_unresolved = true;
+                self.restore_scope(scope);
                 if is_empty {
-                    self.restore_scope(scope);
+                    self.reader.pop_resolver_to(pre_open_level);
+                    self.reader.set_pending_pop(false);
                 } else {
                     self.skip_depth += 1;
                     self.frames.push(Frame { kind: FrameKind::Skipped, scope });
                 }
                 Ok(Some(ProjectedEvent::Unresolved(reason)))
             }
-            ElementOutcome::BudgetExceeded(limit) => {
-                self.restore_scope(scope);
-                self.budget_limit = Some(limit);
+            Ok(ElementOutcome::BudgetExceeded(limit)) => {
+                self.abort_open(scope, pre_open_level, Some(limit));
                 Ok(Some(ProjectedEvent::BudgetExceeded(limit)))
+            }
+            Err(err) => {
+                self.abort_open(scope, pre_open_level, None);
+                Err(err)
             }
         }
     }
@@ -911,19 +966,14 @@ impl<'a> MceProjector<'a> {
     /// `self.max_events`; nested `mc:Fallback` elements inside the scanned subtree have
     /// their finality precomputed during the same pass so replay never rescans descendants.
     /// The reader's `NamespaceResolver` is reused in place and restored on every exit path
-    /// without cloning ancestor namespace bindings.
+    /// (`Final`, `Ambiguous`, `Budget`, `Err`) without cloning ancestor namespace bindings;
+    /// on terminal exits (`Budget` and `Err`), `handle_open` also restores the projector's
+    /// MCE scope, clears buffered lookahead events, and fuses `next_event()` to `Event::Eof`.
     fn scan_fallback_is_final(&mut self, element: &BytesStart<'_>, is_empty: bool) -> quick_xml::Result<FallbackCheck> {
         let fallback_level = self.reader.resolver_level();
         let mut popped_fallback_level = false;
         let result = self.scan_fallback_loop(is_empty, fallback_level, &mut popped_fallback_level);
-        let restore = self.restore_resolver_after_scan(element, is_empty, fallback_level, popped_fallback_level);
-        match result {
-            Ok(verdict) => {
-                restore?;
-                Ok(verdict)
-            }
-            Err(err) => Err(err),
-        }
+        self.finish_fallback_scan(element, is_empty, fallback_level, popped_fallback_level, result)
     }
 
     fn scan_fallback_loop(&mut self, is_empty: bool, fallback_level: u16, popped_fallback_level: &mut bool) -> quick_xml::Result<FallbackCheck> {
@@ -997,22 +1047,43 @@ impl<'a> MceProjector<'a> {
         }
     }
 
-    fn restore_resolver_after_scan(
+    fn finish_fallback_scan(
         &mut self,
         element: &BytesStart<'_>,
         is_empty: bool,
         fallback_level: u16,
         popped_fallback_level: bool,
-    ) -> quick_xml::Result<()> {
-        if popped_fallback_level {
-            let alt_level = fallback_level.saturating_sub(1);
-            self.reader.pop_resolver_to(alt_level);
-            self.reader.push_resolver_scope(element)?;
-        } else {
-            self.reader.pop_resolver_to(fallback_level);
+        result: quick_xml::Result<FallbackCheck>,
+    ) -> quick_xml::Result<FallbackCheck> {
+        let pre_fallback_level = fallback_level.saturating_sub(1);
+        match result {
+            Ok(verdict @ (FallbackCheck::Final | FallbackCheck::Ambiguous)) => {
+                if is_empty {
+                    self.reader.pop_resolver_to(pre_fallback_level);
+                } else if popped_fallback_level {
+                    self.reader.pop_resolver_to(pre_fallback_level);
+                    if let Err(err) = self.reader.push_resolver_scope(element) {
+                        self.reader.pop_resolver_to(pre_fallback_level);
+                        self.reader.set_pending_pop(false);
+                        return Err(err);
+                    }
+                } else {
+                    self.reader.pop_resolver_to(fallback_level);
+                }
+                self.reader.set_pending_pop(false);
+                Ok(verdict)
+            }
+            Ok(FallbackCheck::Budget(limit)) => {
+                self.reader.pop_resolver_to(pre_fallback_level);
+                self.reader.set_pending_pop(false);
+                Ok(FallbackCheck::Budget(limit))
+            }
+            Err(err) => {
+                self.reader.pop_resolver_to(pre_fallback_level);
+                self.reader.set_pending_pop(false);
+                Err(err)
+            }
         }
-        self.reader.set_pending_pop(is_empty);
-        Ok(())
     }
 
     fn scan_step_open(&mut self, scan_stack: &mut Vec<ScanFrame>, element: &BytesStart<'_>, is_empty: bool, buf_idx: usize) -> Option<FallbackCheck> {
