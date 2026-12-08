@@ -329,6 +329,7 @@ fn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_thei
 
 /// #6721: the default local file location is saved with the other preferences, read back by
 /// `file.options`, forgotten by `auto`, and a bad value changes nothing.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn default_file_location_is_set_read_cleared_and_refuses_bad_folders() {
     let base = scratch_dir("default-location");
