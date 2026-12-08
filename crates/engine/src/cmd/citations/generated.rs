@@ -211,6 +211,7 @@ pub(in crate::cmd) fn is_list_entry(p: &Paragraph) -> bool {
 pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
     let mut i = 0;
     let mut relocated_index_leader = None;
+    let mut relocated_wrapped_sel: Option<(u64, Option<(usize, usize)>, Option<(usize, usize)>)> = None;
     while i < s.doc.body.len() {
         // A list held as a field around its entries (as Word and ODT files hold them): made the
         // field's own paragraph, as WordCraft inserts one, its old entries rebuilt below.
@@ -219,9 +220,14 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         // (The field it is made: what comes before it in its paragraph may hold other fields.)
         let mut converted = None;
         let mut index_leader = None;
+        let mut wrapped_anchor = None;
+        let mut wrapped_focus = None;
         if let Some((instr, start, last, end)) = wrapped_list(s, i) {
             if instr.starts_with("INDEX") {
                 index_leader = crate::cmd::index::wrapped_entry_leader(s, i, start, last, end);
+            } else {
+                wrapped_anchor = save_wrapped_entry_pos(&s.sel.anchor, i, start, last, end);
+                wrapped_focus = save_wrapped_entry_pos(&s.sel.focus, i, start, last, end);
             }
             // The entries between its first and last paragraphs go.
             for _ in i.saturating_add(1)..last {
@@ -268,6 +274,9 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
                 // Rebuilding the preceding list can shift the new paragraph's block index.
                 if let Some(leader) = index_leader.take() {
                     relocated_index_leader = Some((list.rev, leader));
+                }
+                if wrapped_anchor.is_some() || wrapped_focus.is_some() {
+                    relocated_wrapped_sel = Some((list.rev, wrapped_anchor.take(), wrapped_focus.take()));
                 }
                 s.doc.insert_block(StoryRef::Body, &Path::top(i + 1), Block::Para(list))?;
                 shift_sel_body_block(s, i + 1, 1);
@@ -322,9 +331,16 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             .and_then(|p| p.props.tabs.as_ref()?.last().map(|t| t.leader))
             .or(saved_leader)
             .unwrap_or(TabLeader::Dot);
+        let (relocated_anchor, relocated_focus) = s
+            .doc
+            .body
+            .get(i)
+            .and_then(|b| b.as_para())
+            .and_then(|p| relocated_wrapped_sel.take_if(|(rev, _, _)| *rev == p.rev))
+            .map_or((None, None), |(_, a, f)| (a, f));
         let old_count = s.doc.body[i + 1..].iter().take_while(|b| b.as_para().is_some_and(is_list_entry)).count();
-        let saved_anchor = save_entry_pos(&s.sel.anchor, i, old_count);
-        let saved_focus = save_entry_pos(&s.sel.focus, i, old_count);
+        let saved_anchor = wrapped_anchor.or(relocated_anchor).or_else(|| save_entry_pos(&s.sel.anchor, i, old_count));
+        let saved_focus = wrapped_focus.or(relocated_focus).or_else(|| save_entry_pos(&s.sel.focus, i, old_count));
         for _ in 0..old_count {
             s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
             shift_sel_body_block(s, i + 1, -1);
@@ -399,6 +415,26 @@ fn shift_sel_body_block(s: &mut Session, at: usize, delta: isize) {
     shift(&mut s.sel.focus);
 }
 
+/// If `pos` is inside the wrapped list entries spanning `first..=last` (between `start` and
+/// `end`), returns `(entry_index, off)` so it can be restored after the wrapped list is rebuilt.
+fn save_wrapped_entry_pos(pos: &Pos, first: usize, start: usize, last: usize, end: usize) -> Option<(usize, usize)> {
+    if pos.story != StoryRef::Body {
+        return None;
+    }
+    let idx = *pos.path.0.first()? as usize;
+    let text_start = start + wordcraft_doc::para::OBJ.len_utf8();
+    if idx == first && pos.off >= start && (last > first || pos.off <= end) {
+        return Some((0, pos.off.saturating_sub(text_start)));
+    }
+    if last > first && idx > first && idx < last {
+        return Some((idx - first, pos.off));
+    }
+    if last > first && idx == last && pos.off <= end {
+        return Some((last - first, pos.off));
+    }
+    None
+}
+
 /// If `pos` is inside the contiguous list entries starting at `list_block + 1` (of length
 /// `old_count`), returns `(entry_index, off)` so it can be restored after the rebuild.
 fn save_entry_pos(pos: &Pos, list_block: usize, old_count: usize) -> Option<(usize, usize)> {
@@ -437,8 +473,10 @@ fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: 
         if captioned_as(&s.doc, p, &ident) {
             let raw = if bare { caption_body(p, &label_text) } else { p.plain_text() };
             let text = raw.replace(['\u{000C}', '\n', '\t'], " ").trim().to_string();
-            let lead = super::leading_breaks(&s.doc, &Pos { story: StoryRef::Body, path: path.clone(), off: 0 });
-            entries.push((path, text, lead));
+            if !text.is_empty() {
+                let lead = super::leading_breaks(&s.doc, &Pos { story: StoryRef::Body, path: path.clone(), off: 0 });
+                entries.push((path, text, lead));
+            }
         }
     }
     if entries.is_empty() {
