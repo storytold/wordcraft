@@ -435,7 +435,8 @@ fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: 
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         if captioned_as(&s.doc, p, &ident) {
-            let text = if bare { caption_body(p, &label_text) } else { p.plain_text() };
+            let raw = if bare { caption_body(p, &label_text) } else { p.plain_text() };
+            let text = raw.replace(['\u{000C}', '\n', '\t'], " ").trim().to_string();
             let lead = super::leading_breaks(&s.doc, &Pos { story: StoryRef::Body, path: path.clone(), off: 0 });
             entries.push((path, text, lead));
         }

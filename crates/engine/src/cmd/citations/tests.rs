@@ -1122,8 +1122,10 @@ fn table_of_figures_places_toc_bookmark_after_leading_page_break_and_ref_bookmar
     let brk_off = cap.text.find('\u{0C}').expect("leading page break");
     assert!(toc_off > brk_off, "_Toc bookmark ({toc_off}) must start after leading page break ({brk_off})");
     let entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
-    let page: usize = entry.plain_text().split('\t').nth(1).unwrap().parse().unwrap();
-    assert!(page >= 2, "caption after leading page break must report page >= 2, got {page}");
+    let entry_text = entry.plain_text();
+    assert!(!entry_text.contains('\u{000C}'), "entry must strip leading page break: {entry_text:?}");
+    let page: usize = entry_text.split('\t').nth(1).unwrap().parse().unwrap();
+    assert_eq!(page, 2, "caption after leading page break must report page 2, got {page}");
 }
 
 #[test]
@@ -1197,4 +1199,33 @@ fn update_figures_preserves_caret_inside_entry_with_clamped_offset() {
     let rebuilt_len = s.doc.para(StoryRef::Body, &Path::top(entry2_idx)).unwrap().len();
     assert!(rebuilt_len < end_off);
     assert_eq!(s.sel.focus, Pos { story: StoryRef::Body, path: Path::top(entry2_idx), off: rebuilt_len });
+}
+
+#[test]
+fn table_of_figures_strips_control_chars_from_entries() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Top\nPic\n"));
+    s.run("select.text", &json!({"text": "Pic"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "Part1\tPart2\nPart3"})).unwrap();
+    let cap_idx = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.plain_text().contains("Part1"))).unwrap();
+    s.doc.para_mut(StoryRef::Body, &Path::top(cap_idx)).unwrap().insert_text(0, "\u{0C}", &wordcraft_doc::CharProps::default()).unwrap();
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Figure"})).unwrap();
+    let entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    assert_eq!(entry.plain_text(), "Figure 1: Part1 Part2 Part3\t2");
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    let mut bare = Session::new(s.doc.clone());
+    let head_idx = bare.doc.body.iter().position(|b| b.as_para().is_some_and(|p| !p.objects.is_empty())).unwrap();
+    bare.doc.para_mut(StoryRef::Body, &Path::top(head_idx)).unwrap().objects[0] = InlineObject::Field {
+        instr: r#"TOC \a "Figure" \h"#.into(),
+        result: String::new(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    bare.run("references.updateFigures", &json!({})).unwrap();
+    let bare_entry = bare.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).unwrap();
+    assert_eq!(bare_entry.plain_text(), "Part1 Part2 Part3\t2");
 }
