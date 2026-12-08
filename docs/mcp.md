@@ -139,9 +139,9 @@ config works across the suite) keep the agent to the folders you give it:
   `picture.change` with a `path`, `mailings.recipients` with a `path` (csv, tsv, txt, xlsx, xlsm,
   ods), `review.compare` (`path` and `original`), the templates and documents `tools.updateStyles`,
   `styles.organizer` and `styles.copyFrom` read, and the folders `file.options` takes
-  (`dictionariesFolder`, `userTemplatesFolder`). The pictures an opened HTML file names are read
-  from beside that file and must be inside the read root too, even when the file was opened through
-  a link (#3736).
+  (`dictionariesFolder`, `userTemplatesFolder`, `defaultFileLocation`). The pictures an opened HTML
+  file names are read from beside that file and must be inside the read root too, even when the
+  file was opened through a link (#3736).
 - Every file a command writes must lie inside the **write root**: `save_document`, `file.save`,
   `file.saveAs`, `file.rename` (the file and its new name), `file.exportPdf`, `file.exportPng`, `file.printPdf`,
   `file.saveTemplate`, and `mailings.finish` with a `path`. `font.add` and `font.remove` change the
@@ -228,7 +228,7 @@ test source in File › Options › Language and on the bar's Install.
 | `list_documents` | the open documents: `id`, `title`, `path`, `dirty`, `active` |
 | `type_text` | type at the caret (`paragraphs: true` splits lines into paragraphs: one undo step; each break is the Enter it stands for, so AutoFormat and AutoCorrect run and a one-line control refuses; at most 10,000 lines — the cap is `text.insert`'s own, so a control-channel or CLI call is held to it too) |
 | `select_text` | select the n-th occurrence of some text |
-| `get_text` / `inspect_document` | read the document back (verify without screenshots); a header or footer's `fields` mark those with `perPage` (PAGE, NUMPAGES, STYLEREF…), whose stored result isn't what every page shows (`render_page` shows that); `fieldsTruncated` means a part has more than the 200 listed; a field kept as a range (a TOC, a bibliography) gives at most 2000 characters of its result, with `resultTruncated` when it has more |
+| `get_text` / `inspect_document` | read the document back (verify without screenshots); positions and `len` count UTF-8 bytes, and count each object in a paragraph (a bookmark end, a field, a picture) as one 3-byte placeholder, while a paragraph's `text` has no placeholders, only the text an object shows (a field's result, an equation's linear text): each entry in `objects` has `off`, its position, and `textAt` and `textLen`, the place and length in `text` of what it shows, so the text after an object starts at position `off` + 3; a header or footer's `fields` mark those with `perPage` (PAGE, NUMPAGES, STYLEREF…), whose stored result isn't what every page shows (`render_page` shows that); `fieldsTruncated` means a part has more than the 200 listed; a field kept as a range (a TOC, a bibliography) gives at most 2000 characters of its result, with `resultTruncated` when it has more |
 | `render_page` | a page as PNG |
 | `parity` | feature coverage |
 | `screenshot`, `click`, `key`, `ui_inspect` | the open window only |

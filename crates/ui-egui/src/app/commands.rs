@@ -62,6 +62,10 @@ impl WordApp {
             self.ui.backstage = true;
             self.ui.backstage_page = "recover".into();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "insert.object" && !has_value(&params, "path") && command_enabled(self, id) {
+            return self.pick_object();
+        }
         // A button whose command needs input the user hasn't given yet opens its dialog (#240).
         if let Some(name) = input_dialog(id, &params)
             && command_enabled(self, id)
@@ -248,6 +252,14 @@ impl WordApp {
                     return Err("only Word documents (.docx, .docm, .dotx, .dotm) and OpenDocument text files (.odt, .ott) can be saved with a password, and it can't be empty".into());
                 }
                 self.session.run("file.encrypt", &json!({"password": pw})).map_err(|e| e.to_string())?;
+            }
+            // Said in the status bar too: this branch returns before the one below that does.
+            if matches!(id, "file.save" | "file.saveAs")
+                && !as_copy
+                && let Err(e) = wordcraft_engine::cmd::file::check_keeps_password(&self.session, &name)
+            {
+                self.status(e.clone());
+                return Err(e);
             }
             // Like a failed native save, a failed serialization or delivery keeps the save stamps.
             let dirty_before = self.session.dirty;
@@ -917,8 +929,8 @@ impl WordApp {
                 json!({"dir": dir})
             }
             // The built-in file browser (#576), for when the system's file dialog doesn't show up
-            // (desktop only): `purpose` is document (default), picture, recipients, save or export. A system
-            // dialog still waiting for an answer is given up as cancelled.
+            // (desktop only). The default document request can recover a pending insertion.
+            // Use open to open a document explicitly, or object to continue that insertion.
             #[cfg(not(target_arch = "wasm32"))]
             "ui.fileBrowser" => {
                 return Some(self.ask_file_browser(s("purpose").unwrap_or("document"), s("folder")));
@@ -1105,11 +1117,19 @@ impl WordApp {
         let _ = self.ask_file(Self::recipients_request(), file_dialogs::AfterPick::Recipients);
     }
 
-    /// `ui.fileBrowser`: the in-app chooser for `purpose` (document, picture, recipients, save,
-    /// export), even when a system dialog was asked for and never showed up (it is given up as
-    /// cancelled). `folder` is where it starts, when it lies inside the automation folder.
+    /// `ui.fileBrowser`: document, open, object, picture, recipients, save or export.
+    /// An explicit open gives up a pending system dialog as cancelled. An object request
+    /// continues only a pending insertion. A starting folder must lie inside the automation root.
     #[cfg(not(target_arch = "wasm32"))]
     fn ask_file_browser(&mut self, purpose: &str, folder: Option<&str>) -> Result<Value, String> {
+        if matches!(purpose, "document" | "object")
+            && let Some(result) = self.recover_object_picker(folder)
+        {
+            return result;
+        }
+        if purpose == "object" {
+            return Ok(json!({"open": false}));
+        }
         // An export that was waiting on the system dialog keeps its format.
         let pending = self.give_up_file_dialog();
         let document = self.session.document_id();
