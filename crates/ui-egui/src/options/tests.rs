@@ -179,6 +179,104 @@ fn options_panes_open_and_change_settings() {
     }
 }
 
+#[test]
+fn autosave_option_reflects_document_opt_out_and_reenables_on_tick() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let dir = std::env::temp_dir().join(format!("wc-ui-autosave-optout-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (first_path, second_path) = (dir.join("first.docx"), dir.join("second.docx"));
+
+    let mut seed = app();
+    seed.run("text.insert", json!({"text": "Second document."})).unwrap();
+    seed.run("file.save", json!({"path": second_path.to_string_lossy()})).unwrap();
+
+    let mut a = app();
+    a.run("text.insert", json!({"text": "First document."})).unwrap();
+    a.run("file.save", json!({"path": first_path.to_string_lossy()})).unwrap();
+    let first = a.session.document_id();
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    a.run("file.open", json!({"path": second_path.to_string_lossy()})).unwrap();
+    let second = a.session.document_id();
+    a.run("file.autosave", json!({"value": true})).unwrap();
+    a.show_document(first).unwrap();
+    assert!(!a.autosaves(), "the first document keeps its opt-out");
+
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "save"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+
+    let box_label = "AutoSave documents you have saved in WordCraft";
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, box_label).accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False),
+        "Options must show unticked while the active document's own switch is off"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, box_label).click();
+    options_frames(&mut h, 3);
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, box_label).accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "ticking re-enables AutoSave for the active document"
+    );
+    assert!(h.state().autosaves(), "AutoSave is enabled again for the first document");
+    h.state_mut().show_document(second).unwrap();
+    assert!(h.state().autosaves(), "the second document stays AutoSaved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autosave_option_enables_saved_files_without_authorizing_open_only_files() {
+    let dir = std::env::temp_dir().join(format!("wc-ui-autosave-option-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("saved.docx");
+    let path = path.to_string_lossy();
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Saved for the AutoSave test."})).unwrap();
+    a.run("file.save", json!({"path": path})).unwrap();
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    assert!(!a.autosaves());
+    let enable = |m: &mut OptionsModel<'_>| m.set("save.autosave", PrefValue::Bool(true));
+    with_model(&mut a, true, enable);
+    assert!(a.autosaves(), "Options re-enables an explicitly saved file");
+
+    let mut opened = app();
+    opened.run("file.open", json!({"path": path})).unwrap();
+    with_model(&mut opened, true, enable);
+    assert!(!opened.autosaves(), "Options must not grant permission to write an opened file");
+    opened.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opened.autosaves(), "the document's switch may explicitly grant permission");
+    opened.run("file.autosave", json!({"value": false})).unwrap();
+    with_model(&mut opened, true, enable);
+    assert!(!opened.autosaves(), "Options must not restore a withdrawn grant for an opened file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autosave_option_retick_keeps_the_switch_approval_of_an_opened_file() {
+    let dir = std::env::temp_dir().join(format!("wc-ui-autosave-retick-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("opened.docx");
+    let mut seed = app();
+    seed.run("text.insert", json!({"text": "Opened for the AutoSave test."})).unwrap();
+    seed.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+
+    let mut opened = app();
+    opened.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    opened.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opened.autosaves(), "the document's switch grants permission");
+    with_model(&mut opened, true, |m| m.set("save.autosave", PrefValue::Bool(false)));
+    with_model(&mut opened, true, |m| m.set("save.autosave", PrefValue::Bool(true)));
+    assert!(opened.autosaves(), "ticking the Options box again keeps the approval");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One table over the Choice rows and the document's privacy options.
 #[test]
 fn save_privacy_checkboxes_set_the_privacy_options() {
@@ -202,8 +300,8 @@ fn save_privacy_checkboxes_set_the_privacy_options() {
     assert_eq!(a.session.prefs.region.as_deref(), Some("pl-PL"));
 }
 
-/// File › Options › Accessibility › Animation effects: the help line follows the runtime's resolved
-/// motion while System is chosen, and an explicit choice overrides it.
+/// File › Options › Accessibility › Animation effects: the help line reports the system setting
+/// while System is chosen and hardware is drawing.
 #[test]
 fn animation_effects_is_an_accessibility_option() {
     use crate::theme::Animations;
@@ -219,6 +317,48 @@ fn animation_effects_is_an_accessibility_option() {
     assert_eq!(h.state().ui.animations, Animations::On);
     options_frames(&mut h, 3);
     assert_eq!(system_help(&h), None, "only said while the system is followed");
+}
+
+/// #8364: Software drawing provides a separate reason when the system allows animations.
+#[test]
+fn animation_help_distinguishes_software_drawing_from_the_system_setting() {
+    use egui_kittest::kittest::Queryable;
+
+    const SOFTWARE_HELP: &str = "Animation effects are turned off because the window is drawn using software rendering.";
+    const GENERAL_HELP: &str = "Smooth scrolling and zooming, and menus and buttons that fade in. Off shows every change at once.";
+    let mut a = app();
+    a.set_software_drawing(true);
+    let mut h = options_harness(a, system_reducing_motion(false));
+    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_some());
+    assert_eq!(system_help(&h), None);
+
+    for choice in ["on", "off"] {
+        h.state_mut().run("ui.animations", json!({"value": choice})).unwrap();
+        options_frames(&mut h, 3);
+        assert!(h.query_by_label_contains(GENERAL_HELP).is_some(), "{choice}: general help");
+        assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none(), "{choice}: no software restriction help");
+        assert_eq!(system_help(&h), None, "{choice}: no system setting help");
+    }
+
+    let mut a = app();
+    a.set_software_drawing(true);
+    let h = options_harness(a, system_reducing_motion(true));
+    assert_eq!(system_help(&h).as_deref(), Some("Your system has animation effects turned off."));
+    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none());
+}
+
+/// #2221: a window drawn by the processor stops the animations that follow the system; On still plays.
+#[test]
+fn software_drawing_stops_animations_that_follow_the_system() {
+    use crate::theme::Animations;
+    use craft::behavior::MotionMode;
+    let mut a = app();
+    assert_eq!(a.ui.animations, Animations::System);
+    assert_ne!(a.resolved_root().motion, MotionMode::Off, "a graphics card animates");
+    a.set_software_drawing(true);
+    assert_eq!(a.resolved_root().motion, MotionMode::Off);
+    a.ui.animations = Animations::On;
+    assert_eq!(a.resolved_root().motion, MotionMode::Full, "the person's own choice stands");
 }
 
 /// #838: in a Polish region lengths read `2,54 cm` (the region's unit and decimal comma).
@@ -260,6 +400,23 @@ fn length_units_follow_the_interface_language() {
 }
 
 #[test]
+fn screen_text_smoothing_options_round_trip_and_work_without_a_document() {
+    use wordcraft_engine::cmd::view::TextSmoothing;
+    let mut a = app();
+    a.start_screen();
+    a.run("view.textSmoothing", json!({"value":"grayscale"})).unwrap();
+    let saved = serde_json::to_vec(&a.prefs()).unwrap();
+    let mut b = app();
+    b.apply_prefs(serde_json::from_slice::<Prefs>(&saved).unwrap());
+    assert_eq!(b.session.prefs.text_smoothing, TextSmoothing::Grayscale);
+    with_model(&mut b, true, |m| m.set("general.textSmoothing", PrefValue::Choice("subpixel".into())));
+    assert_eq!(b.session.prefs.text_smoothing, TextSmoothing::Subpixel);
+    // A value the option doesn't have changes nothing.
+    with_model(&mut b, true, |m| m.set("general.textSmoothing", PrefValue::Choice("lcd".into())));
+    assert_eq!(b.session.prefs.text_smoothing, TextSmoothing::Subpixel);
+}
+
+#[test]
 fn screen_paper_color_options_round_trip_and_work_without_a_document() {
     use wordcraft_engine::cmd::view::PaperColor;
     let mut a = app();
@@ -281,6 +438,65 @@ fn proofing_custom_dictionary_file_setting_is_visible() {
         m.pages().iter().flat_map(|p| p.groups.iter()).flat_map(|g| g.rows.iter()).any(|r| r.key == "proofing.customDictionaryFile")
     });
     assert!(found);
+}
+
+/// #6721: File › Options › Save applies or clears the default folder, and refuses a path
+/// that does not name a usable folder.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_options_default_file_location_applies_and_clears() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let dir = std::env::temp_dir().join(format!(
+        "wordcraft-options-folder-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "save"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 4);
+    let label = "Default local file location:";
+    h.get_by_role_and_label(Role::TextInput, label).focus();
+    options_frames(&mut h, 2);
+    h.get_by_role_and_label(Role::TextInput, label).type_text("relative/folder");
+    options_frames(&mut h, 4);
+    h.get_by_label("Apply").click();
+    options_frames(&mut h, 4);
+    assert!(h.state().session.prefs.default_file_location.is_none());
+    let rejection = "isn't a full path";
+    assert!(h.query_by_label_contains(rejection).is_some(), "Options shows why it refused the folder");
+
+    let field = h.get_by_role_and_label(Role::TextInput, label);
+    field.focus();
+    options_frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    options_frames(&mut h, 2);
+    h.get_by_role_and_label(Role::TextInput, label).type_text(dir.to_str().unwrap());
+    options_frames(&mut h, 4);
+    assert!(h.query_by_label_contains(rejection).is_none(), "editing the path clears the error");
+    h.get_by_label("Apply").click();
+    options_frames(&mut h, 4);
+    assert_eq!(h.state().session.prefs.default_file_location.as_deref(), dir.to_str());
+
+    let mut restarted = app();
+    let saved = serde_json::to_value(h.state().prefs()).unwrap();
+    restarted.apply_prefs(serde_json::from_value(saved).unwrap());
+    assert_eq!(restarted.session.prefs.default_file_location.as_deref(), dir.to_str());
+
+    h.get_by_label("Clear").click();
+    options_frames(&mut h, 4);
+    assert!(h.state().session.prefs.default_file_location.is_none());
+    std::fs::remove_dir(&dir).unwrap();
 }
 
 /// #5840: File › Options › Proofing sets, clears and validates the custom dictionary path.

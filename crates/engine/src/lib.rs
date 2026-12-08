@@ -16,7 +16,9 @@ pub mod io;
 mod io_ext;
 pub mod keymap;
 pub(crate) mod locale;
+pub mod malloc_tuning;
 pub mod math_gallery;
+pub mod normal_template;
 pub mod packs;
 pub(crate) mod prefs;
 pub mod print;
@@ -38,7 +40,7 @@ pub use locale::{set_bookmark_error, set_reference_error, system_locale};
 pub use ribbon::RibbonLayout;
 pub use session::{
     CellRange, ColumnBlock, DocInfo, DocState, EditSnapshot, FindState, MathEdit, Prefs, Selection, Session, StylesPaneDock, UNDO_LIST_MAX,
-    ViewState, WindowView, blank_document, next_math_session, set_system_locale,
+    ViewState, WindowView, next_math_session, set_system_locale,
 };
 /// The outcome a command reports for IME receipt classification.
 ///
@@ -83,6 +85,8 @@ pub enum CmdError {
     Params(String),
     #[error("not available: {0}")]
     Disabled(String),
+    #[error("the clipboard is empty")]
+    ClipboardEmpty,
     #[error("{0}")]
     Failed(String),
 }

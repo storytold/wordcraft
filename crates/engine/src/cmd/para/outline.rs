@@ -105,6 +105,31 @@ pub(crate) fn ensure_heading_style(s: &mut Session, n: u8) -> String {
     id
 }
 
+/// Make sure the built-in style `id` is in the document, with the styles it is based on and
+/// linked to, for a file that didn't bring it (#9927): a paragraph a command puts in that style
+/// otherwise names a style the document doesn't have. A style of the file's own with that id or
+/// name is left as it is.
+pub(crate) fn ensure_builtin_style(s: &mut Session, id: &str) {
+    if s.doc.styles.get(id).is_some() {
+        return;
+    }
+    let builtin = wordcraft_doc::styles::StyleSheet::builtin();
+    let mut wanted = vec![id.to_string()];
+    let mut added = false;
+    while let Some(sid) = wanted.pop() {
+        let Some(st) = builtin.get(&sid) else { continue };
+        if s.doc.styles.get(&sid).is_some() || s.doc.styles.find(&st.name).is_some() {
+            continue;
+        }
+        wanted.extend(st.based_on.iter().chain(&st.linked).cloned());
+        Arc::make_mut(&mut s.doc.styles).upsert(st.clone());
+        added = true;
+    }
+    if added {
+        touch_all(s);
+    }
+}
+
 /// Promote / Demote (Alt+Shift+Left/Right, ⌃⇧←/→ on macOS), Word's outline keys outside Outline
 /// view: a heading goes up or down one level (Heading 1 and Heading 9 are the ends); body text
 /// promoted becomes a heading at the level of the heading before it (Heading 1 when there is
@@ -113,7 +138,7 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
     // Outline view: the headings hidden under a collapsed heading move a level with it.
     let carried = crate::cmd::outline::hidden_subheadings(s);
     let (a, b) = s.sel.ordered();
-    let paths = s.doc.paths_between(&a, &b);
+    let paths = if s.cell_range().is_some_and(|range| !range.stream) { crate::cmd::selected_paths(s) } else { s.doc.paths_between(&a, &b) };
     // The heading before the selection, for promoted body text.
     let before = s
         .doc
@@ -133,6 +158,8 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
                 if level != n.level {
                     let para = s.doc.para_mut(a.story, &path)?;
                     para.props.numbering = Some(NumRef { num: n.num, level });
+                    // As Tab / Shift+Tab: the item takes the new level's indents (#8905).
+                    super::format::drop_direct_indents(&mut para.props);
                     para.touch();
                     changed = true;
                 }
