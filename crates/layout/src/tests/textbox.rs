@@ -535,3 +535,21 @@ fn a_linked_box_on_an_even_page_splits_the_text_at_its_size_there() {
     assert!(drawn > 0);
     assert_eq!(drawn, own, "the first box takes the text that fits it on page 2");
 }
+
+/// #6770 review: a text box that fits its text keeps the height of its text whatever share of a
+/// height it holds (Word for Windows: five lines 120.95 pt high where half the margin is 346.9 pt).
+#[test]
+fn a_fitted_box_keeps_its_text_height_over_a_share_of_a_height() {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past a narrow box. ".repeat(3);
+    let fitted = |rel: bool| {
+        let mut d = Document::from_text("one");
+        let rel_h = rel.then_some(RelSize { from: SizeFrom::Margin, pct: 50_000 });
+        let body = TextBody { auto_fit: true, ..Default::default() };
+        let id = text_box_with(&mut d, 0, &text, 144.0, 20.0, body, Float { rel_h, ..super::page_float(72.0, 72.0) });
+        frame_of(&lay(&d), id).h
+    };
+    let (shared, own) = (fitted(true), fitted(false));
+    assert!((shared - own).abs() < 0.01 && own < 200.0, "{shared}, not {own}");
+}

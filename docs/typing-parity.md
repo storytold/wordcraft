@@ -246,7 +246,7 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   (`backspacing_an_automatic_i_keeps_the_retyped_word_lowercase`,
   `automatic_i_keeps_pending_first_letter_exception_from_earlier_sentence_capital`,
   `restoring_a_lowercase_i_preserves_the_deleted_separators_formatting_for_typing`,
-  `restoring_a_lowercase_i_keeps_its_hyperlink`, #7662).
+  `restoring_a_lowercase_i_keeps_its_hyperlink`, #7662; not yet checked in Word).
 - Correct accidental usage of cAPS LOCK: `wORD`→`Word` (three or more letters; not `iOS`,
   `mRNA`, …). Word also switches Caps Lock off; we only correct the word
   (`accidental_caps_lock_is_corrected`).
@@ -605,8 +605,10 @@ address are checked (`address_after_a_wide_space_is_an_internet_token`, in craft
   start after the first non-Latin character. Later letters then go in before what was typed
   since the field was last cleared, so `hello` then `мир` gives `риhelloм`. The text is no
   longer repeated, but the cause of the caret jump hasn't been found and isn't worked around.
-- Word's body font Aptos isn't installed outside Office; our substitute (Carlito, else Helvetica
-  Neue) is wider, so lines wrap earlier than in Word. Needs a metric-matched open substitute.
+- Word's body font Aptos isn't installed outside Office; where it is missing we draw it in Inter,
+  which we bundle and which is wider, so lines wrap earlier than in Word. Needs a metric-matched
+  open substitute. New documents name Inter itself, so they need no substitute, but the same text
+  still wraps differently than it would in Word's Aptos.
 - Moving paragraphs with Track Changes on isn't recorded as a tracked move; whole table rows
   don't move yet (a selection across cells is refused). Go Back's places aren't mapped through
   later edits (they are clamped to the document).

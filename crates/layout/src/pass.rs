@@ -188,6 +188,27 @@ fn reflow_sect(first: &SectionProps, opts: &LayoutOptions) -> SectionProps {
     s
 }
 
+/// What a share of `from` is a share of, across or down, for a floating object drawn on `page` and
+/// anchored in section `si` (`None`: a header's or footer's, laid out upright on the page with its section's own frame), in a layout
+/// made with `opts`: as layout sized it, on the page frame it placed that section's objects with
+/// there ([`Page::sect_frames`]: as wide as the window in the continuous views, on its side in a
+/// turned section). Ungrouping a share-sized group works its members' shares out from it (#9830).
+pub fn share_base_on(doc: &Document, page: &Page, si: Option<usize>, opts: &LayoutOptions, from: wordcraft_doc::para::SizeFrom, across: bool) -> f32 {
+    let sections = doc.sections();
+    let sect: &SectionProps = match si {
+        // Headers and footers are laid out upright on the page, with its section's own frame.
+        None => match sections.get(page.section) {
+            Some((_, s)) => s,
+            None => return 0.0,
+        },
+        Some(si) => match page.sect_frames.iter().rev().find(|(s, _)| *s <= si).or_else(|| page.sect_frames.first()) {
+            Some((_, s)) => s,
+            None => return 0.0,
+        },
+    };
+    let mirror = doc.settings.mirror_margins && !Mode::of(opts.view).reflow;
+    crate::floats::share_base(&crate::page::PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number: page.number, mirror }, from, across)
+}
 fn new_page_builder<'p>(
     sect: &'p SectionProps,
     page_format: wordcraft_doc::section::NumFormat,
@@ -367,6 +388,11 @@ fn start_section_page<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLinks<
 
 /// Continuous: new column layout below the current text (its tallest column).
 fn continue_page(pb: &mut PageBuilder, sect: &SectionProps, block: usize) {
+    // Its objects are placed with its own section frame from here down.
+    let frame = (pb.sect_idx, Arc::new(sect.clone()));
+    if let Some(page) = pb.pages.last_mut() {
+        page.sect_frames.push(frame);
+    }
     pb.close_column_lines();
     pb.cols = sect.column_boxes();
     pb.col = 0;

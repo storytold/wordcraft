@@ -745,7 +745,7 @@ fn drop_files(a: &mut WordApp, files: Vec<DroppedFile>) {
 
 /// An in-memory dropped file.
 fn dropped_bytes(name: &str, bytes: Vec<u8>) -> DroppedFile {
-    DroppedFile { path: None, name: name.into(), bytes: Some(bytes.into()) }
+    DroppedFile { path: None, name: name.into(), bytes: Some(bytes.into()), handle: None }
 }
 
 /// #2184: the Linux display server is a UI command, kept in `ui.json` for the desktop app to
@@ -1760,7 +1760,7 @@ fn a_command_line_file_still_asks_for_its_password_after_the_startup_document_is
     s.run("file.save", &json!({"path": path.to_string_lossy(), "password": "sesame"})).unwrap();
 
     let mut a = app();
-    let blank = a.session.blank_document();
+    let blank = a.session.normal_document();
     a.replace_startup_document(blank);
     a.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(prompt(&a), Some("password"));
@@ -2092,13 +2092,16 @@ fn save_prompt_shows_why_the_save_failed() {
     h.run_steps(4);
     // The prompt shows it, and so does the status line the failed save wrote it to (`prompt_message` above is the prompt's own).
     assert!(h.query_all_by_label(reason.as_str()).next().is_some(), "the reason is in the prompt");
-    // The accepting button: the platform's word for Save (the framework asks Yes, No, Cancel off macOS). macOS also
-    // keeps a hidden, greyed Save in the title bar, so ask for the one on screen.
-    let accept = if cfg!(target_os = "macos") { "Save" } else { "Yes" };
+    // The accepting button: Save on every platform (the framework asks Save, Don't Save, Cancel). The title bar
+    // also keeps a hidden, greyed Save, so ask for the one on screen.
     let offered = h
-        .query_all_by_role_and_label(egui::accesskit::Role::Button, accept)
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Save")
         .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
-    assert!(offered, "{accept} again is offered");
+    assert!(offered, "Save again is offered");
+    let dont_save = h
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Don't Save")
+        .any(|n| !n.accesskit_node().is_hidden() && !n.accesskit_node().is_disabled());
+    assert!(dont_save, "the prompt itself is up, not just the title bar's Save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2486,8 +2489,7 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
     let menu_open = |ctx: &egui::Context| craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Any);
     assert!(menu_open(&h.ctx), "the language menu opened");
     // Bare status bar: past the language item, and past the missing-fonts item after it when the
-    // document's fonts aren't installed (Aptos Display for Heading 1, on most machines without
-    // Office), however many there are.
+    // document's fonts aren't installed, however many there are.
     let right = h.query_by_label_contains(" not installed").map_or(lang.max.x, |n| n.rect().max.x);
     let elsewhere = egui::pos2(right + 40.0, lang.center().y);
     for pressed in [true, false] {
@@ -3647,6 +3649,32 @@ fn navigation_pane_visibility_survives_restart() {
     assert!(!old.session.view.nav_pane, "no saved value: closed");
 }
 
+/// #8812: the Numerals choice (File › Options › Advanced) is the one in use at the next launch, a
+/// new or reopened document keeps it, and settings from before it was saved, or with junk in
+/// it, start at the default.
+#[test]
+fn numerals_choice_survives_restart() {
+    use wordcraft_layout::NumeralMode;
+    let mut first = app();
+    let default = first.session.view.numeral;
+    first.run("view.numeral", json!({"value": "hindi"})).unwrap();
+    assert_ne!(first.session.view.numeral, default);
+    let saved = serde_json::to_vec(&first.prefs()).unwrap();
+
+    let mut second = app();
+    second.apply_prefs(serde_json::from_slice(&saved).unwrap());
+    assert_eq!(second.session.view.numeral, NumeralMode::Hindi, "the choice is back");
+    second.run("file.new", json!({})).unwrap();
+    assert_eq!(second.session.view.numeral, NumeralMode::Hindi, "and a new document keeps it");
+
+    for old in [r#"{"navTab": "headings"}"#, r#"{"numerals": "roman", "navPane": true}"#, r#"{"numerals": 7, "navPane": true}"#] {
+        let mut app = app();
+        app.apply_prefs(serde_json::from_str(old).unwrap());
+        assert_eq!(app.session.view.numeral, default, "{old}");
+        assert_eq!(app.session.view.nav_pane, old.contains("navPane"), "the rest of {old} still loads");
+    }
+}
+
 /// The same across windows: Check spelling as you type turned off in a second window on a document
 /// stays off when the first window's own view of it comes back, in a window on another document,
 /// back in the second window, and in the saved settings (#5740).
@@ -4491,7 +4519,7 @@ fn a_drop_before_font_warm_up_is_not_lost() {
     let mut app = app();
     let path = std::env::temp_dir().join(format!("wordcraft-drop-warmup-{}.txt", std::process::id()));
     std::fs::write(&path, b"dropped text").expect("write the dropped document");
-    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "warmup.txt".into(), bytes: None }]);
+    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "warmup.txt".into(), bytes: None, handle: None }]);
     let mut h = harness(app);
     h.run_steps(4);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim_end_matches(['\r', '\n']), "dropped text");
@@ -4507,7 +4535,7 @@ fn a_drop_behind_a_modal_dialog_does_nothing() {
     app.run("ui.dialog", json!({"name": "font"})).unwrap();
     let path = std::env::temp_dir().join(format!("wordcraft-drop-modal-{}.txt", std::process::id()));
     std::fs::write(&path, b"dropped text").expect("write the dropped document");
-    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "modal.txt".into(), bytes: None }]);
+    drop_files(&mut app, vec![DroppedFile { path: Some(path.clone()), name: "modal.txt".into(), bytes: None, handle: None }]);
     let mut h = harness(app);
     h.run_steps(4);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "", "nothing opened behind the dialog");
@@ -4663,4 +4691,28 @@ fn touchpad_and_mouse_scroll_speed_scaling_and_preferences() {
     restored.apply_prefs(a.prefs());
     assert_eq!(restored.ui.touchpad_scroll_speed, ScrollSpeed::Fast);
     assert_eq!(restored.ui.scroll_speed, ScrollSpeed::Fast);
+}
+
+/// #7069: AutoSave doesn't write over a file another program changed after it was saved here: it
+/// says so in the status bar and stops until the user saves.
+#[test]
+fn autosave_leaves_a_file_another_program_changed() {
+    let dir = scratch("autosave-theirs");
+    let path = dir.join("shared.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(a.autosaves());
+    let theirs = wordcraft_engine::io::save_bytes("shared.docx", &wordcraft_doc::Document::from_text("Theirs")).unwrap();
+    std::fs::write(&path, &theirs).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    a.run("text.insert", json!({"text": "More "})).unwrap();
+    a.status = None;
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "their changes stay");
+    let msg = status_text(&a).unwrap_or_default().to_string();
+    assert!(msg.contains("AutoSave") && msg.contains("shared.docx"), "{msg:?}");
+    assert!(!a.autosaves(), "AutoSave stops for the file");
+    assert!(a.session.dirty);
+    let _ = std::fs::remove_dir_all(&dir);
 }

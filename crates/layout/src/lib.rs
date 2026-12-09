@@ -96,6 +96,7 @@ use notes::{NOTE_SEP, note_numbers};
 use page::item_bottom;
 use pass::layout_pass;
 pub use pass::now_ms;
+pub use pass::share_base_on;
 pub use placed::{HfSlot, Placed, turn_point, turn_rect, unturn_point};
 pub use strict::{MAX_PDF_PICTURE_SIDE, MAX_PNG_PICTURE_SIDE, StrictOutput, media_check, undecodable_pictures};
 pub use substituted::MAX_SUBSTITUTED;
@@ -328,6 +329,10 @@ pub struct Page {
     /// The top-level body tables placed on this page as floating tables (`w:tblpPr`): a click
     /// outside one doesn't land in its cells ([`DocLayout::hit`]).
     pub float_tables: Vec<Path>,
+    /// The section frames floating objects on this page were placed with, top down: its own
+    /// section's, then that of each continuous section starting on it, as laid out in the view
+    /// (reflowed in the continuous views, unturned in a turned section) ([`share_base_on`]).
+    pub sect_frames: Vec<(usize, Arc<SectionProps>)>,
 }
 
 /// The whole layout.
