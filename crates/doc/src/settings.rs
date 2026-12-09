@@ -97,6 +97,10 @@ pub struct Settings {
     /// Theme fonts (major = headings, minor = body).
     pub major_font: String,
     pub minor_font: String,
+    /// East Asian script (`Hans`, `Hant`, `Jpan`, `Hang`) from `w:themeFontLang/@w:eastAsia`,
+    /// populated by `craft-docx` when reading `.docx` settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_ea_script: Option<String>,
     /// Theme colours: dk1 lt1 dk2 lt2 accent1..6 hlink folHlink.
     pub theme_colors: Vec<Rgb>,
     pub theme_name: String,
@@ -183,6 +187,13 @@ pub struct Settings {
     /// comments and tracked changes are saved without `w:date`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub remove_date_time: bool,
+    /// Hide spelling errors in this document only (`w:hideSpellingErrors`): no squiggles under
+    /// misspelled words.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_spelling_errors: bool,
+    /// Hide grammar errors in this document only (`w:hideGrammaticalErrors`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_grammar_errors: bool,
     /// The document was opened from ODF: the standard's rules that differ from Word's apply as
     /// it is laid out.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,6 +334,7 @@ impl Default for Settings {
             watermark: None,
             major_font: styles::HEADING_FONT.into(),
             minor_font: styles::BODY_FONT.into(),
+            theme_ea_script: None,
             theme_colors: THEME_COLORS.to_vec(),
             theme_name: "Craft".into(),
             footnote_format: section::NumFormat::Decimal,
@@ -349,6 +361,8 @@ impl Default for Settings {
             zoom: None,
             remove_personal_info: false,
             remove_date_time: false,
+            hide_spelling_errors: false,
+            hide_grammar_errors: false,
             odf: None,
         }
     }

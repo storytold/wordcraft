@@ -88,14 +88,80 @@ pub fn save(ext: &str, doc: &Document, opts: &crate::io::ExportOptions) -> Optio
         "xml" if opts.word2003 => Some(wordcraft_docx::write_wordml2003(doc).map_err(|e| e.to_string())),
         "xml" => Some(wordcraft_docx::write_flat(doc).map_err(|e| e.to_string())),
         "png" => Some(render_png(doc, 0, 2.0, opts)),
-        "pdf" => {
-            // Output shows the fields Word fills in as it prints (see `output_fields`).
-            let out = crate::cmd::references::output_fields(doc);
-            let doc = out.as_ref().unwrap_or(doc);
-            Some(crate::strict::export_pdf(doc, opts))
+        "pdf" => Some(export_pdf(doc, opts, |_| {})),
+        "htm" | "html" | "xhtml" | "rtf" => {
+            let with_pictures = with_chart_pictures(doc);
+            wordcraft_formats::export_with(ext, &with_pictures, &wordcraft_formats::ExportOptions { comments: opts.markup && opts.comments })
         }
         other => wordcraft_formats::export_with(other, doc, &wordcraft_formats::ExportOptions { comments: opts.markup && opts.comments }),
     }
+}
+
+/// Export an appearance of charts to formats that write images but cannot write editable charts.
+fn with_chart_pictures(doc: &Document) -> Document {
+    use wordcraft_doc::graphic::GraphicKind;
+    use wordcraft_doc::para::InlineObject;
+
+    let mut output = doc.clone();
+    let mut media = Document::new();
+    media.media = std::mem::take(&mut output.media);
+    let visible_chart = |o: &InlineObject| {
+        matches!(o, InlineObject::Graphic { graphic, w, h, float, .. }
+            if graphic.kind == GraphicKind::Chart && !graphic.items.is_empty() && !float.hidden
+                && w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+    };
+    output.objects_mut(&visible_chart, &mut |obj| {
+        let InlineObject::Graphic { w, h, alt, float, graphic } = obj else { return };
+        let area = wordcraft_geom::Rect::new(0.0, 0.0, *w, *h);
+        let items = wordcraft_layout::display::graphic_draws(doc, graphic, area, 1.0);
+        // Keep high-resolution appearances for common chart sizes and cap large rasters.
+        let scale = 2.0_f32.min(1024.0 / w.max(*h));
+        let png = wordcraft_render::render_items(doc, &items, area, scale, &Default::default()).to_png();
+        if !png.is_empty() {
+            *obj = InlineObject::Image {
+                media: media.add_media(png, "png"),
+                w: *w,
+                h: *h,
+                alt: alt.clone(),
+                float: float.clone(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            };
+        }
+    });
+    output.media = media.media;
+    output
+}
+
+/// Write the PDF and let the caller inspect its rendered layout.
+pub(crate) fn export_pdf(
+    doc: &Document,
+    opts: &crate::io::ExportOptions,
+    inspect: impl FnOnce(&wordcraft_layout::DocLayout),
+) -> Result<Vec<u8>, String> {
+    // Output shows the fields Word fills in as it prints.
+    let out = crate::cmd::references::output_fields(doc);
+    let doc = out.as_ref().unwrap_or(doc);
+    crate::strict::export_pdf(&pdf_document(doc), opts, inspect)
+}
+
+/// A UTC date and time (a `Z` or an offset) as Word writes `w:date`: the wall-clock time in the
+/// zone `zone` gives for an instant (seconds east of UTC), with a `Z` Word writes but doesn't
+/// mean. Word read the UTC dates WordCraft wrote as local time, shifted by the user's offset from
+/// UTC (#6851). None for anything else (no zone or no time of day, before 1970, unreadable).
+pub(crate) fn word_date(date: &str, zone: impl Fn(u64) -> i64) -> Option<String> {
+    let utc = u64::try_from(chrono::DateTime::parse_from_rfc3339(date.trim()).ok()?.timestamp()).ok()?;
+    Some(crate::cmd::iso_from_unix_secs(utc.checked_add_signed(zone(utc))?))
+}
+
+/// How a page image is drawn: the printed page, headers and footers at full strength, tracked
+/// changes marked as Track Changes Options mark them. One place for `file.exportPng`,
+/// `file.strictReport`'s page check and a downloaded page image.
+pub(crate) fn page_image_options(opts: &crate::io::ExportOptions) -> wordcraft_render::RenderOptions {
+    let mut ro = wordcraft_render::RenderOptions { display: crate::strict::png_display(), ..Default::default() };
+    ro.display.revisions = opts.revisions.clone();
+    ro
 }
 
 /// Render page `page` as PNG at `scale` px/pt. With Print Markup's comments the page has its
@@ -105,6 +171,7 @@ pub fn render_png(doc: &Document, page: usize, scale: f32, opts: &crate::io::Exp
     let doc = out.as_ref().unwrap_or(doc);
     let lo = wordcraft_layout::LayoutOptions {
         comment_balloons: opts.markup && opts.comments,
+        hide_marked: opts.revisions.hidden_deletions(),
         numeral: opts.numeral,
         output_page_refs: true,
         bookmark_error: crate::locale::bookmark_error(),
@@ -113,11 +180,108 @@ pub fn render_png(doc: &Document, page: usize, scale: f32, opts: &crate::io::Exp
     let l = wordcraft_layout::layout(doc, &mut wordcraft_layout::LayoutCache::new(), &lo);
     let p = l.pages.get(page).ok_or_else(|| format!("no page {}", page + 1))?;
     if opts.strict {
-        let report = crate::strict::strict_report(doc, &l, &crate::strict::png_display(), Some(page..=page), wordcraft_layout::StrictOutput::Png);
+        let display = page_image_options(opts).display;
+        let report = crate::strict::strict_report(doc, &l, &display, Some(page..=page), wordcraft_layout::StrictOutput::Png);
         if !report.passed() {
             return Err(report.refusal());
         }
     }
-    let img = wordcraft_render::render_page(doc, p, scale, &Default::default());
+    let img = wordcraft_render::render_page(doc, p, scale, &page_image_options(opts));
     Ok(img.to_png())
+}
+
+/// Supply an absent or unreadable PDF creation date without changing the document or advancing
+/// its revision. This covers direct exports and web downloads, which do not pass through
+/// `stamp_save`.
+///
+/// Unreadable, not only absent: the DOCX reader takes `core.created` as it finds it, so a file can
+/// arrive carrying something like `not-a-date`. The PDF writer cannot put that in a document and
+/// falls back to the clock, which is the one thing a pinned date is meant to stop -- so the
+/// question asked here is the writer's own (`reads_as_date`), not whether the string is empty
+/// (noted in review).
+pub(crate) fn pdf_document(doc: &Document) -> std::borrow::Cow<'_, Document> {
+    let mut output = std::borrow::Cow::Borrowed(doc);
+    if !wordcraft_pdf::reads_as_date(&doc.core.created) {
+        output.to_mut().core.created = crate::cmd::saved_iso();
+    }
+    output
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// New York in 2026: daylight saving time from 8 March 07:00 UTC to 1 November 06:00 UTC.
+    pub(crate) fn new_york(t: u64) -> i64 {
+        if (1_772_953_200..1_793_512_800).contains(&t) { -4 * 3600 } else { -5 * 3600 }
+    }
+
+    /// Word dates `w:date` in local wall-clock time with a `Z`; the change keeps UTC (#6851).
+    #[test]
+    fn word_dates_tracked_changes_in_local_time() {
+        let plus8 = |_| 8 * 3600;
+        // The issue's edit: 08:33:24 UTC at UTC+8, which Word showed as 8:33 AM.
+        assert_eq!(word_date("2026-11-16T08:33:24Z", plus8).as_deref(), Some("2026-11-16T16:33:24Z"));
+        // A date naming its offset is that instant, whatever the zone.
+        assert_eq!(word_date("2026-11-16T16:33:24+08:00", plus8).as_deref(), Some("2026-11-16T16:33:24Z"));
+        // West of UTC, the date can go back a day.
+        assert_eq!(word_date("2026-01-01T03:00:00Z", new_york).as_deref(), Some("2025-12-31T22:00:00Z"));
+
+        // The repeated hour: 05:30 and 06:30 UTC are both 01:30 in New York; `dateUtc` keeps them
+        // apart. Either side of a change of offset takes the offset at that instant.
+        assert_eq!(word_date("2026-11-01T05:30:00Z", new_york).as_deref(), Some("2026-11-01T01:30:00Z"));
+        assert_eq!(word_date("2026-11-01T06:30:00Z", new_york).as_deref(), Some("2026-11-01T01:30:00Z"));
+        assert_eq!(word_date("2026-11-01T04:30:00Z", new_york).as_deref(), Some("2026-11-01T00:30:00Z"));
+        assert_eq!(word_date("2026-11-01T07:30:00Z", new_york).as_deref(), Some("2026-11-01T02:30:00Z"));
+        assert_eq!(word_date("2026-03-08T06:30:00Z", new_york).as_deref(), Some("2026-03-08T01:30:00Z"));
+        assert_eq!(word_date("2026-03-08T07:30:00Z", new_york).as_deref(), Some("2026-03-08T03:30:00Z"));
+
+        // Anything else is left as it is: no zone, no time of day, before 1970, not a date.
+        for date in ["", "2026-11-16T08:33:24", "2026-11-16", "1969-12-31T23:00:00Z", "yesterday", "2026-13-01T00:00:00Z"] {
+            assert_eq!(word_date(date, plus8), None, "{date:?}");
+        }
+        // A hostile zone or a far date doesn't overflow.
+        for zone in [i64::MAX, i64::MIN] {
+            let _ = word_date("2026-11-16T08:33:24Z", |_| zone);
+        }
+        assert!(word_date("9999-12-31T23:59:59Z", plus8).is_some());
+    }
+
+    /// A page image is the printed page: headers and footers draw at full strength (#6267).
+    #[test]
+    fn a_page_image_draws_headers_at_full_strength() {
+        let opts = crate::io::ExportOptions::default();
+        let ro = page_image_options(&opts);
+        assert!(!ro.display.dim_header, "a page image is the printed page");
+        assert_eq!(ro.display.revisions, opts.revisions, "the Track Changes Options reach the image");
+
+        let mut d = Document::from_text("body");
+        let png = wordcraft_geom::picture::encode_format(
+            &image::DynamicImage::from(image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 0, 0, 255]))),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let media = d.add_media(png, "png");
+        let mut hp = wordcraft_doc::Paragraph::new();
+        let obj = wordcraft_doc::para::InlineObject::Image {
+            media,
+            w: 40.0,
+            h: 40.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        hp.insert_object(0, obj, &Default::default()).unwrap();
+        let id = d.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+        d.last_section.headers.default = Some(id);
+
+        let rendered = render_png(&d, 0, 1.0, &opts).unwrap();
+        let l = wordcraft_layout::layout(&d, &mut wordcraft_layout::LayoutCache::new(), &wordcraft_layout::LayoutOptions::default());
+        let full = wordcraft_render::render_page(&d, &l.pages[0], 1.0, &ro).to_png();
+        let dimmed = wordcraft_render::render_page(&d, &l.pages[0], 1.0, &wordcraft_render::RenderOptions::default()).to_png();
+        assert_eq!(rendered, full, "render_png draws headers at full strength");
+        assert_ne!(rendered, dimmed, "render_png does not dim headers");
+    }
 }

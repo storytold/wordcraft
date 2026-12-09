@@ -1,28 +1,63 @@
 # MCP server
 
-> **Last updated:** 2026-11-17 · The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Earlier: Keep the complete `type_text` description in one tool-table row; behavior wording unchanged. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
+> **Last updated:** 2026-11-18 · A `tools/call` with an extra top-level argument the tool's schema does not list still runs, as it did before the shared core, while declared arguments are checked as before (#6972). Previously: the protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Earlier: Keep the complete `type_text` description in one tool-table row; behavior wording unchanged. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
+> **Last updated:** 2026-12-03 · Command `format.set`/`para.set`/`styles.modify`/table-style `para` params refuse unknown field names, and a `null` keeps the current value (#8350). Earlier: 2026-12-02 · Agents in the open window: while ArtCraft Launcher › Settings › AI agents is on, plain `wordcraft-cli mcp` sends each tool call to the open WordCraft window, confined to its agent folder, and `agent_folders` says where that is; `--connect` is deprecated (#8415). Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
 
 WordCraft speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so
 Claude and other agents can write and edit documents.
 
+## With the ArtCraft Launcher
+
+Turn on **ArtCraft Launcher › Settings › AI agents › Let AI agents use Craft apps**. The launcher
+adds one `ArtCraft` entry to your AI apps (Claude Desktop, Claude Code, Cursor, LM Studio), which
+reaches every Craft app installed; WordCraft writes no MCP client configuration itself. While the
+switch is on:
+
+- The open WordCraft window takes agents. Its agent link listens on loopback (127.0.0.1) with a
+  token kept in an owner-only file in the settings folder (`agent-control.token`), and publishes
+  where in `agent-connection.json` there. Turning the switch off stops it and removes the file,
+  with no restart. File › Options › Agents shows where it stands.
+- `wordcraft-cli mcp` (what the launcher starts) reads that file before every tool call, so
+  WordCraft may open, close or change port while the AI app stays connected. It signs in with the
+  challenge handshake: the window proves it holds the token before anything derived from the token
+  is sent ([Token](control-protocol.md#token)). Calls then act in the window: the person sees the
+  document change, and `screenshot`, `click`, `key` and `ui_inspect` work.
+- What agents do in the window reads and writes only in the **agent folders**: by default
+  `Documents/ArtCraft/Agents/WordCraft` (made when first used), or the folders chosen in File ›
+  Options › Agents. That covers their commands, the screenshots they save, and the keys and clicks
+  they send: an agent's Ctrl+S on a document saved elsewhere is refused, the person's own is not.
+  The `agent_folders` tool tells an agent where they are. Agents can't change these settings.
+- While WordCraft is closed, File › Options › Agents › *When WordCraft is closed* decides what a
+  tool call does: **Open WordCraft** (the default; it starts the app and waits up to 45 s for it),
+  **Work without a window** (a headless session in the agent folders), or **Ask to open WordCraft**
+  (the call fails and says so). `--when-closed launch|headless|error` overrides it for one server.
+  A session that went headless stays headless, so documents don't move under the agent.
+
+Without the suite's `AI-MCP` flag (`ArtCraft/flags.toml`) the launcher's switch means nothing and
+`mcp` works as below. A WordCraft Nightly window takes no agents.
+
+## Headless
+
 ```sh
-wordcraft-cli mcp                          # headless session (no window)
-wordcraft --control 7981 &                 # or: drive the running app…
-wordcraft-cli mcp --connect 127.0.0.1:7981 # …including clicks, keys and screenshots
+wordcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
-Claude Code: `claude mcp add wordcraft -- wordcraft-cli mcp`.
+With `--headless`, or while the launcher's switch is off, the server runs a headless session (no
+window) and starts only with both roots: see [Confining file access](#confining-file-access).
+Without them it stops with an error naming the two flags (shared rule 18, #7124). With the switch
+on, roots given to `mcp` replace the agent folders for its headless sessions.
 
-With `--connect`, the bridge sends the app's control key, which it reads from
-`WORDCRAFT_CONTROL_KEY` or from the key file the app writes at start. It sends the key only to
-loopback addresses; see [Keys](control-protocol.md#keys). The bridge serves even when the app
-isn't open yet: tool calls return "not reachable … will retry on each call" and succeed once the
-app's port opens (#4078), so a client that starts before WordCraft doesn't lose the server for
-its whole session.
+`--connect HOST:PORT` is deprecated and will be removed in the next release: plain `mcp` finds the
+open window by itself. Until then `--connect` prints a note on standard error and is otherwise
+ignored. `wordcraft --control PORT` still starts a control channel for scripts and tests
+([control protocol](control-protocol.md)); `mcp` doesn't use it, and it is not confined.
+
+The window client's calls are tried again once when nothing was sent yet or the call only reads;
+a mutation whose outcome is unknown is never sent again (see below).
 
 ## Delivery failures
 
-The connected bridge retries a request once if no write was attempted (for example, a failed
+The window client retries a request once if no write was attempted (for example, a failed
 connection). Once sending starts, a write or flush failure can mean the app already received
 the complete JSON body, even if its newline was not delivered. A lost reply has the same
 uncertainty. Mutations then return an `outcome unknown` error and are never automatically
@@ -41,9 +76,13 @@ crate; WordCraft supplies the tools, resources and instructions. What that means
 
 - A request line over 1 MiB gets `-32600` "request too large" and the server keeps serving.
 - A JSON-RPC batch holds at most 1000 messages; a larger one gets `-32600` "batch too large".
-- A `tools/call` whose arguments do not match the tool's schema (a missing required argument, an
-  argument the tool does not list, or one of the wrong type) or that names an unknown tool returns
-  a tool result with `isError: true` naming the problem, not a JSON-RPC error.
+- A `tools/call` whose declared arguments do not match the tool's schema (a missing required
+  argument or one of the wrong type) or that names an unknown tool returns a tool result with
+  `isError: true` naming the problem, not a JSON-RPC error.
+- An extra top-level argument the tool's schema does not list is ignored and the call runs, as it
+  did before the shared core (#6972); the schemas leave the argument object open, so a client
+  following one may send it. Only the top level is affected: `execute`'s `params` are the
+  command's own and are passed on as sent.
 - `resources/read` with no `uri` is `-32002` (unknown resource), like any unknown `uri`.
 - `initialize` reports `listChanged: false` for tools and resources; `prompts/list` is empty.
 
@@ -64,18 +103,24 @@ PDF in one run without a window:
 `file` (a document to open) and `template` are optional, and `--file` / `--template` on the command
 line win. A command is `{"command": id, "params": {…}}` or just the id. `save` is a path or a list;
 each output's format follows its extension. Relative `file` and `save` paths resolve against the
-script's folder (the working folder for stdin). `--cmd` flags run after the script's commands and
-`--save` after its outputs. The run starts with one open document. `file.new` and `file.open`
+script's folder (the working folder for stdin). `--cmd` flags run after the script's commands.
+Repeat `--save OUT` to write additional outputs in command-line order, after the script's outputs.
+Each `--save` requires a path. The run starts with one open document. `file.new` and `file.open`
 open another one and make it active; later commands and the saves work on the active document.
 `view.switchWindows` lists the open documents (with `--print` their ids show), and
 `view.switchWindows={"id": n}` makes one active. A failing command stops the run with `command N (id): …` and exit
 status 1, and nothing is saved. Every output is checked (known extension, folder exists) before the first is written. Paths inside command params (a picture to insert, say) are relative to the working folder, not the script's. Scripts are capped at 4 MiB.
 
+With `--print`, successful commands write `id: <JSON>` records to stdout. Successful saves then
+write `wrote <path>` confirmations on the same stream, including when `--print` is absent. A script
+that consumes command results should parse the JSON only in the result records. Use the MCP server
+for framed JSON responses.
+
 ## Tracked changes by an agent
 
 Tracked changes and comments are recorded under the session's user name ("WordCraft User" by
 default). Name the agent so reviewers can tell its edits from people's: start the headless server
-with `wordcraft-cli mcp --author "Claude (copyedit)"`, or run
+with `wordcraft-cli mcp --automation-read-root DIR --automation-write-root DIR --author "Claude (copyedit)"`, or run
 `file.setAuthor {"name": "Claude (copyedit)"}`. Turn tracking on explicitly with
 `review.trackChanges {"value": true}`; without `value` it toggles, which turns tracking *off* in
 a document that was saved with it on. `wordcraft-cli run` takes `--author` too.
@@ -99,9 +144,9 @@ config works across the suite) keep the agent to the folders you give it:
   `picture.change` with a `path`, `mailings.recipients` with a `path` (csv, tsv, txt, xlsx, xlsm,
   ods), `review.compare` (`path` and `original`), the templates and documents `tools.updateStyles`,
   `styles.organizer` and `styles.copyFrom` read, and the folders `file.options` takes
-  (`dictionariesFolder`, `userTemplatesFolder`). The pictures an opened HTML file names are read
-  from beside that file and must be inside the read root too, even when the file was opened through
-  a link (#3736).
+  (`dictionariesFolder`, `userTemplatesFolder`, `defaultFileLocation`). The pictures an opened HTML
+  file names are read from beside that file and must be inside the read root too, even when the
+  file was opened through a link (#3736).
 - Every file a command writes must lie inside the **write root**: `save_document`, `file.save`,
   `file.saveAs`, `file.rename` (the file and its new name), `file.exportPdf`, `file.exportPng`, `file.printPdf`,
   `file.saveTemplate`, and `mailings.finish` with a `path`. `font.add` and `font.remove` change the
@@ -111,24 +156,26 @@ config works across the suite) keep the agent to the folders you give it:
   the name it is given, so that name must be inside the write root as well as what it leads to:
   a link outside the root pointing in is refused (#3735).
 - Read and write access are separate. Give the same folder twice for both; a root left out grants
-  none of its access (with only `--automation-read-root`, nothing can be written to disk). Without
-  either flag nothing changes.
+  none of its access at the engine level. A headless `wordcraft-cli mcp` needs both flags and
+  refuses to start with one or neither.
 - A path is made absolute against the server's working directory, then its links are followed: a
   file (or folder) link that leads out of a root is outside it. For a file that doesn't exist yet,
   its nearest existing folder's links are followed and the rest must be plain names, so `..` below a
   folder that doesn't exist is refused, as is a link that leads nowhere (writing through it would
   create its target). The result is compared with the root by whole folder names: `/work2/x` is not
-  inside `/work`. On Windows case is ignored, UNC paths (`\\server\share\...`) are resolved like
-  drive-letter ones, and device names (`CON`, `NUL`, `COM1`...) are refused.
+  inside `/work`. On Windows names are compared exactly after what exists is resolved to its real
+  case (so `OUT\x` reaches the root `out` on an ordinary volume, but not in a case-sensitive
+  folder), UNC paths (`\\server\share\...`) are resolved like drive-letter ones, and device names
+  (`CON`, `NUL`, `COM1`, `COM¹`..., also followed by an extension or a colon) are refused.
 - A refused path is an ordinary tool error the agent can read and correct, for example
   `automation path rejected: outside the write root /work/project/out: /etc/x.docx` or
   `automation filesystem access is not granted: write authority is absent: /work/project/out/x.docx`.
 - The roots must be existing folders; a missing one stops the server with an error. Each flag is
   given once (`--flag <dir>` or `--flag=<dir>`).
 
-The flags confine the headless server; `--connect` with them is an error, since the server would
-otherwise talk to an app that isn't confined. WordCraft's desktop app has no equivalent flags yet,
-so a running app (`wordcraft --control`) is not confined.
+The flags confine the headless server. In the open window the agent folders confine agents the
+same way ([With the ArtCraft Launcher](#with-the-artcraft-launcher)). A control channel started
+with `wordcraft --control` has no such flags yet and is not confined (#3695, #5819).
 
 What the roots do not cover: commands that take no path (`text.insert`, `execute` of anything that
 works on the open document) can still read and change that document, and `get_text` and
@@ -149,14 +196,14 @@ the suite's font store (see [installing languages](spelling-dictionaries.md#lang
 | Command | Params | Returns |
 |---|---|---|
 | `proof.packs` | `{"refresh"?: bool}` (fetch the pinned index again) | `{"packs": [{"locale", "name", "size", "licence", "class", "source" (upstream), "archive", "spelling", "hyphenation", "installed"}], "languages": [{"tags", "pack", "installed", "size", "proofing" (built_in, installed, own_dictionary, system_dictionary, install, grammar_built_in, not_available), "default"}] (Options › Language › Your languages), "installed": [...], "installing": [{"locale", "done", "total"}], "refreshing", "errors": {locale: message}, "network", "available"}` |
-| `proof.installPack` | `{"locale": "nl"}` | `{"locale", "name", "licence", "installed": true}` (`"already": true` when it was); with `--connect`, `{"locale", "started": true}` |
+| `proof.installPack` | `{"locale": "nl"}` | `{"locale", "name", "licence", "installed": true}` (`"already": true` when it was); in the open window, `{"locale", "started": true}` |
 | `proof.removePack` | `{"locale": "nl"}` | `{"locale", "installed": false}` |
 
 None opens anything. Downloading is the font store's single consent setting: an agent can install
 only while the person has turned it on in the app (File › Options › Language: Install or Add a
 language…), and can never turn it on itself; otherwise `proof.installPack` fails with
 *downloading is turned off*. `refresh` likewise needs it on. Every archive is checked against the
-sha256 in the pinned index before it is unpacked. With `--connect` the commands act on the running
+sha256 in the pinned index before it is unpacked. In the open window the commands act on the
 app's packs, and an install or a `refresh` runs in the background so the window keeps working: the
 command returns `"started": true` at once, and `proof.packs` shows it under `installing` (or
 `refreshing`), then under `installed`, or its failure under `errors`. A removal waits until that
@@ -186,10 +233,11 @@ test source in File › Options › Language and on the bar's Install.
 | `list_documents` | the open documents: `id`, `title`, `path`, `dirty`, `active` |
 | `type_text` | type at the caret (`paragraphs: true` splits lines into paragraphs: one undo step; each break is the Enter it stands for, so AutoFormat and AutoCorrect run and a one-line control refuses; at most 10,000 lines — the cap is `text.insert`'s own, so a control-channel or CLI call is held to it too) |
 | `select_text` | select the n-th occurrence of some text |
-| `get_text` / `inspect_document` | read the document back (verify without screenshots); a header or footer's `fields` mark those with `perPage` (PAGE, NUMPAGES, STYLEREF…), whose stored result isn't what every page shows (`render_page` shows that); `fieldsTruncated` means a part has more than the 200 listed; a field kept as a range (a TOC, a bibliography) gives at most 2000 characters of its result, with `resultTruncated` when it has more |
+| `get_text` / `inspect_document` | read the document back (verify without screenshots); positions and `len` count UTF-8 bytes, and count each object in a paragraph (a bookmark end, a field, a picture) as one 3-byte placeholder, while a paragraph's `text` has no placeholders, only the text an object shows (a field's result, an equation's linear text): each entry in `objects` has `off`, its position, and `textAt` and `textLen`, the place and length in `text` of what it shows, so the text after an object starts at position `off` + 3; a header or footer's `fields` mark those with `perPage` (PAGE, NUMPAGES, STYLEREF…), whose stored result isn't what every page shows (`render_page` shows that); `fieldsTruncated` means a part has more than the 200 listed; a field kept as a range (a TOC, a bibliography) gives at most 2000 characters of its result, with `resultTruncated` when it has more |
 | `render_page` | a page as PNG |
 | `parity` | feature coverage |
-| `screenshot`, `click`, `key`, `ui_inspect` | app only (`--connect`) |
+| `screenshot`, `click`, `key`, `ui_inspect` | the open window only |
+| `agent_folders` | where agents put files to open and find what they saved: `read_folder`, `write_folder` (a path or `null`) |
 
 ### Several documents
 
@@ -208,7 +256,8 @@ document: the tool works on that document and the active one stays active.
 
 An id that names no open document, or a value that isn't a whole number from 0 up, is a tool error.
 `execute` with `view.switchWindows {"id": n}` makes a document active, and `file.closeDocument
-{"id": n, "force"?: true}` closes one (unsaved changes need `force`). Through `--connect`, `doc`
+{"id": n, "force"?: true}` closes one (unsaved changes need `force`); `file.close {"save"?: true, "force"?: true}` closes the shown
+document, and unsaved changes need `save` (write, then close) or `force`. In the open window, `doc`
 reaches the app's control channel (see [Open documents](control-protocol.md#open-documents)); the
 app's window keeps showing the document it showed. `screenshot`, `click` and `key` act on the
 window, so they work on the document on screen.
@@ -225,8 +274,13 @@ The acceptance test `crates/mcp/src/tests.rs` writes a formatted document using 
 `format.set {"props": CharProps}`, `para.set {"props": ParaProps}`,
 `styles.modify {"style": …, "chr"?: CharProps, "para"?: ParaProps}` and the `para` of
 `table.newStyle` / `table.modifyStyle` take these two objects. Every field is optional: a field
-left out keeps what the style chain gives. A field name the object doesn't know is ignored, not
-refused, so check the spelling. Lengths are points. A colour is a hex string `"RRGGBB"` or
+left out keeps what the style chain gives. A field name the object doesn't know is refused, with
+an error naming it; `styles.modify` also refuses unknown keys inside nested objects such as borders, a
+border, the frame, tab stops, line spacing, and text-effects fill (#9203, #9301). A field set to
+`null` supplies no direct update; it does not clear the field, though the command's own fallback rules
+can still change a related field (for example `format.set` fills `sizeCs` from `size` when `sizeCs` is
+omitted or null). (An unknown name set to `null` is still ignored, except by `styles.modify`, which
+refuses it.) Lengths are points. A colour is a hex string `"RRGGBB"` or
 `"#RRGGBB"`, or `[r, g, b]` (three numbers 0–255); it reads back as `[r, g, b]` (#865).
 
 ```json
@@ -266,7 +320,7 @@ refused, so check the spelling. Lengths are points. A colour is a hex string `"R
 | `ins`, `del`, `fmtChange` | | Track Changes bookkeeping (revision indexes) |
 
 `format.set` also applies `size`, `bold` and `italic` to `sizeCs`, `boldCs` and `italicCs` when
-those aren't given; `styles.modify` sets only what it is given.
+those are omitted or null; `styles.modify` sets only what it is given.
 
 A **Border** is `{"style": …, "width": pt, "color": colour | null, "space": pt}` (`space` is
 the distance from the text). Missing fields are `none`, 0, no colour and 0, so a border needs a

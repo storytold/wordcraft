@@ -1,14 +1,53 @@
 //! Character formatting (Home › Font).
 
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError};
+
 use serde_json::{Value, json};
 use wordcraft_doc::eq::{EncloseShape, EncloseStyle, Enclosure};
 use wordcraft_doc::props::{Border, CharProps, Highlight, Rgb, TextColor, Underline, VertAlign};
 use wordcraft_doc::resolve::ResolvedChar;
-use wordcraft_doc::{InlineObject, PartKind, Pos, RevisionKind, StoryRef};
+use wordcraft_doc::{Document, InlineObject, PartKind, Pos, RevisionKind, StoryRef};
 
 use super::sel_result;
 use super::tools::{is_turkic, lower_char, upper_char};
+use crate::doc_state::{ColumnBlock, Selection};
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
+
+#[derive(Clone, PartialEq)]
+struct StateKey {
+    document_id: u64,
+    rev: u64,
+    sel: Selection,
+    pending: Option<CharProps>,
+    pending_at: Option<Pos>,
+    column: Option<ColumnBlock>,
+    font_gen: u64,
+}
+
+/// Cached result of [`cached_state`] and the session inputs it depends on.
+pub(crate) struct StateCache {
+    key: StateKey,
+    value: Arc<Value>,
+}
+
+impl StateCache {
+    pub(crate) fn rev(&self) -> u64 {
+        self.key.rev
+    }
+}
+
+fn state_key(s: &Session) -> StateKey {
+    StateKey {
+        document_id: s.document_id(),
+        rev: s.rev(),
+        sel: s.sel.clone(),
+        pending: s.pending.clone(),
+        pending_at: s.pending_at.clone(),
+        column: s.column.clone(),
+        font_gen: wordcraft_fonts::FontDb::global().generation(),
+    }
+}
 
 /// Word's font size list.
 pub const SIZES: [f32; 17] = [8.0, 9.0, 10.0, 10.5, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0, 72.0];
@@ -21,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             toggle(
                 s,
                 v,
-                |r| r.bold,
+                shown_bold,
                 |c, on| {
                     c.bold = Some(on);
                     c.bold_cs = Some(on);
@@ -34,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             toggle(
                 s,
                 v,
-                |r| r.italic,
+                shown_italic,
                 |c, on| {
                     c.italic = Some(on);
                     c.italic_cs = Some(on);
@@ -171,7 +210,8 @@ fn target(s: &Session) -> Option<(Pos, Pos)> {
         return Some((a, b));
     }
     let p = s.doc.para_at(&a)?;
-    let is_w = |c: char| c.is_alphanumeric() || c == '\'' || c == '_';
+    // Word takes a typographic apostrophe (’) like `'` here (#6517).
+    let is_w = |c: char| c.is_alphanumeric() || matches!(c, '\'' | '’' | '_');
     let before = p.text.get(..a.off)?.chars().next_back();
     let after = p.text.get(a.off..)?.chars().next();
     if before.is_some_and(is_w) && after.is_some_and(is_w) {
@@ -281,7 +321,10 @@ fn resolved(s: &Session) -> Vec<ResolvedChar> {
             return out;
         }
     }
-    let Some((a, b)) = selected_text_box(s).or_else(|| target(s)) else {
+    // Formatting waiting at a caret is what the caret shows, also inside a word: after Backspace
+    // it is the deleted character's (#6518), as Word's buttons show it.
+    let waiting = s.sel.is_collapsed() && s.waiting().is_some();
+    let Some((a, b)) = selected_text_box(s).or_else(|| target(s)).filter(|_| !waiting) else {
         let f = &s.sel.focus;
         let style = s.doc.para_at(f).and_then(|p| p.props.style.clone());
         out.push(s.doc.styles.resolve_char(style.as_deref(), &s.typing_props()));
@@ -310,10 +353,35 @@ fn resolved(s: &Session) -> Vec<ResolvedChar> {
     out
 }
 
+/// Whether a toggle without a `value` turns its format on. A selection (including a selected
+/// text box or a non-empty column block, whose `sel` is non-collapsed) follows its first
+/// character in document order, as Word does: one that starts formatted loses the format, all of
+/// it (#6516). A collapsed caret (including an empty column block) requires the whole word to
+/// carry the format before toggling it off.
+fn turns_on(s: &Session, has: impl Fn(&ResolvedChar) -> bool) -> bool {
+    let chars = resolved(s);
+    if !s.sel.is_collapsed() {
+        return !chars.first().is_some_and(has);
+    }
+    !chars.iter().all(has)
+}
+
+/// Bold as drawn: a run marked complex script (`w:cs`) or right to left (`w:rtl`) shows its
+/// complex-script bold.
+fn shown_bold(r: &ResolvedChar) -> bool {
+    if r.cs || r.rtl { r.bold_cs } else { r.bold }
+}
+
+/// Italic as drawn: a run marked complex script (`w:cs`) or right to left (`w:rtl`) shows its
+/// complex-script italic.
+fn shown_italic(r: &ResolvedChar) -> bool {
+    if r.cs || r.rtl { r.italic_cs } else { r.italic }
+}
+
 fn toggle(s: &mut Session, v: &Value, get: fn(&ResolvedChar) -> bool, set: fn(&mut CharProps, bool)) -> CmdResult {
     let on = match p::bool(v, "value") {
         Some(b) => b,
-        None => !resolved(s).iter().all(get),
+        None => turns_on(s, get),
     };
     apply(s, &|c| set(c, on))
 }
@@ -323,7 +391,7 @@ fn underline(s: &mut Session, v: &Value) -> CmdResult {
     let on = match (p::bool(v, "value"), style) {
         (Some(b), _) => b,
         (None, Some(_)) => true,
-        (None, None) => !resolved(s).iter().all(|r| r.underline != Underline::None),
+        (None, None) => turns_on(s, |r| r.underline != Underline::None),
     };
     let u = if on { style.unwrap_or(Underline::Single) } else { Underline::None };
     apply(s, &|c| c.underline = Some(u))
@@ -360,6 +428,7 @@ fn font(s: &mut Session, v: &Value) -> CmdResult {
         }
         if let Some(n) = &ea {
             c.font_ea = Some(n.clone());
+            c.font_ea_theme = None;
         }
     })
 }
@@ -855,7 +924,7 @@ fn char_style(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn set(s: &mut Session, v: &Value) -> CmdResult {
-    let mut props: CharProps = serde_json::from_value(v.get("props").cloned().unwrap_or(Value::Null)).map_err(|e| CmdError::Params(e.to_string()))?;
+    let mut props: CharProps = p::props(v, "props")?.ok_or_else(|| CmdError::Params("`props` is required".into()))?;
     // The font dialog and callers supplying one value format both scripts. Explicit
     // complex-script values still take precedence; importing a DOCX never uses this command.
     props.size_cs = props.size_cs.or(props.size);
@@ -864,8 +933,54 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     apply(s, &|c| c.overlay(&props))
 }
 
+/// What the ribbon shows: the formatting at the selection (mixed values are null), cached per
+/// document revision, selection, pending caret state, column selection, and font generation.
+pub fn cached_state(s: &Session) -> Arc<Value> {
+    let key = state_key(s);
+    {
+        let cache = s.format_state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref()
+            && cached.key == key
+        {
+            return Arc::clone(&cached.value);
+        }
+    }
+    let value = Arc::new(compute_state(s));
+    let mut cache = s.format_state.lock().unwrap_or_else(PoisonError::into_inner);
+    *cache = Some(StateCache { key, value: Arc::clone(&value) });
+    value
+}
+
 /// What the ribbon shows: the formatting at the selection (mixed values are null).
 pub fn state(s: &Session) -> Value {
+    (*cached_state(s)).clone()
+}
+
+/// The common East Asian family shown by the font controls. A theme slot without a face uses
+/// the run's ordinary font, as layout does. Resolve each theme slot once per selection.
+fn selection_east_asian_font<'a>(doc: &'a Document, runs: &'a [ResolvedChar]) -> (Option<&'a str>, bool) {
+    let mut themes = HashMap::new();
+    let mut fonts = runs.iter().map(|run| match run.font_ea_theme {
+        Some(slot) => {
+            let face = *themes.entry(slot).or_insert_with(|| wordcraft_layout::para::east_asian_font(doc, run));
+            (Some(face.unwrap_or(&run.font)), face.is_some())
+        }
+        None => {
+            let face = run.font_ea.as_deref();
+            (face, face.is_some_and(|name| !name.trim().is_empty()))
+        }
+    });
+    let Some((Some(first), mut named)) = fonts.next() else { return (None, false) };
+    for (font, from_named_face) in fonts {
+        if font != Some(first) {
+            return (None, false);
+        }
+        named |= from_named_face;
+    }
+    (Some(first), named)
+}
+
+fn compute_state(s: &Session) -> Value {
     let all = resolved(s);
     let first = all.first().cloned();
     let same = |f: &dyn Fn(&ResolvedChar) -> Value| -> Value {
@@ -882,15 +997,18 @@ pub fn state(s: &Session) -> Value {
     // characters the substitute lacks. `font.missing` lists every face the shown text is drawn
     // in, fallback faces too, and which fonts change the layout.
     let shown_as = font.as_str().and_then(|f| crate::cmd::font::shown_as(&s.doc, f));
+    let (font_ea, named_east_asian) = selection_east_asian_font(&s.doc, &all);
     json!({
         "font": font,
         "fontShownAs": shown_as,
-        "fontEastAsia": same(&|r| json!(r.font_ea)),
+        "fontEastAsia": font_ea,
+        "namedEastAsianFont": named_east_asian,
         "size": same(&|r| json!(r.size)),
-        "bold": all.iter().all(|r| r.bold),
-        "italic": all.iter().all(|r| r.italic),
+        "bold": all.iter().all(shown_bold),
+        "italic": all.iter().all(shown_italic),
         "underline": all.iter().all(|r| r.underline != Underline::None),
         "underlineColor": same(&|r| json!(r.underline_color.map_or_else(|| "auto".to_string(), |c| c.hex()))),
+        "shading": same(&|r| json!(r.shading.map(|c| c.hex()))),
         "strike": all.iter().all(|r| r.strike),
         "border": all.iter().all(|r| r.border.is_some()),
         "subscript": all.iter().all(|r| r.vert_align == VertAlign::Subscript),
@@ -910,6 +1028,14 @@ pub fn state(s: &Session) -> Value {
         "lang": same(&|r| json!(r.lang)),
         "noProof": all.iter().all(|r| r.no_proof),
     })
+}
+
+/// The selection's uniform highlight colour (`Some(None)` when uniformly unhighlighted), or `None`
+/// when the selection is mixed or empty.
+pub fn uniform_highlight(s: &Session) -> Option<Option<Rgb>> {
+    let all = resolved(s);
+    let first = all.first()?.highlight;
+    all.iter().all(|r| r.highlight == first).then_some(first)
 }
 
 /// What Enclose Characters works on: the selected text (one full-width or up to two half-width
@@ -1038,5 +1164,31 @@ mod tests {
         // #3485: A period between two digits is a decimal point, not a sentence boundary.
         assert_eq!(convert("one 3.14 apples and two 2.5 pears.", "sentence", true), "One 3.14 apples and two 2.5 pears.");
         assert_eq!(convert("pi is 3.14. next sentence.", "sentence", true), "Pi is 3.14. Next sentence.");
+    }
+
+    #[test]
+    fn cached_state_hits_until_selection_format_or_pending_changes() {
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let mut s = crate::Session::new(wordcraft_doc::Document::new());
+        let a = super::cached_state(&s);
+        let b = super::cached_state(&s);
+        assert!(Arc::ptr_eq(&a, &b), "unchanged session should reuse cached format state Arc");
+
+        s.run("text.insert", &json!({"text": "hello world"})).unwrap();
+        let c = super::cached_state(&s);
+        assert!(!Arc::ptr_eq(&b, &c), "text edit bumps rev and invalidates cache");
+
+        s.run("format.bold", &json!({})).unwrap();
+        let d = super::cached_state(&s);
+        assert!(!Arc::ptr_eq(&c, &d), "pending bold changes caret formatting");
+        assert_eq!(d["bold"], json!(true));
+        assert!(Arc::ptr_eq(&d, &super::cached_state(&s)));
+
+        s.run("select.text", &json!({"text": "hello"})).unwrap();
+        let e = super::cached_state(&s);
+        assert!(!Arc::ptr_eq(&d, &e), "selection change updates format state");
+        assert_eq!(e["bold"], json!(false));
     }
 }
