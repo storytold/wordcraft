@@ -361,7 +361,7 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
     let style = table_style(ctx, t);
     if t.props.bidi_visual {
-        if ctx.doc.settings.compat_mode < 15 {
+        if ctx.doc.settings.effective_compat_mode() < 15 {
             return 0.0;
         }
         let borders = table_borders(t, style.as_ref());
@@ -369,7 +369,7 @@ pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
         let start = if first_row_left_border(t, &borders, 0) > 0.0 { 0.0 } else { RTL_FLOAT_BARE_START };
         return first_row_left_border(t, &borders, last) / 2.0 - start;
     }
-    if ctx.doc.settings.compat_mode < 15 {
+    if ctx.doc.settings.effective_compat_mode() < 15 {
         first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - t.props.indent.unwrap_or(0.0)
     } else {
         -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0
@@ -651,7 +651,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // keeps its edge at the cell's text, so its own margin insets its text (Word's PDFs of
     // documents in mode 12). Before mode 15 a table outside cells, or floating in one, moves out by
     // its margin.
-    let start_offset = if ctx.doc.settings.compat_mode >= 15 || (in_cell && t.props.float.is_none()) {
+    let start_offset = if ctx.doc.settings.effective_compat_mode() >= 15 || (in_cell && t.props.float.is_none()) {
         // The border is centred on the edge, so half of it sits outside: Word moves the table in
         // by that half. Word moves a right-to-left table in by half its first row's last cell's
         // `w:left` border too, drawn between that cell and the one before it (#8949, measured in
