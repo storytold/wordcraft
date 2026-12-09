@@ -597,6 +597,161 @@ fn combine_replacement_with_pending_deleted_shared_text_preserves_both_endpoints
 }
 
 #[test]
+fn combine_revised_only_pending_deleted_footnote_ref_restores_note_text_on_reject() {
+    let body_note_ids = |doc: &Document| -> Vec<u32> {
+        doc.body[0]
+            .as_para()
+            .unwrap()
+            .objects
+            .iter()
+            .filter_map(|o| match o {
+                InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. P2 reproduction: original "The draft audit timetable was agreed."; revised appends a
+    //    footnote containing "Note.", enables Track Changes, selects only the footnote reference
+    //    with `select.range`, and runs `text.delete`.
+    let orig = Document::from_text("The draft audit timetable was agreed.");
+    let base_len = orig.body[0].as_para().unwrap().len();
+    let mut rev_s = session_with_note("The draft audit timetable was agreed.", "Note.", false);
+    rev_s.author = "Prior Author".into();
+    rev_s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    rev_s
+        .run(
+            "select.range",
+            &json!({
+                "anchor": Pos::body(0, base_len),
+                "focus": Pos::body(0, base_len + wordcraft_doc::para::OBJ.len_utf8()),
+            }),
+        )
+        .unwrap();
+    rev_s.run("text.delete", &json!({})).unwrap();
+
+    // Save and reopen the revised DOCX to match the round-6 probe and confirm direct resolution.
+    let rev_path = save_temp_docx(&rev_s.doc, "combine-p2-rev-fn-del");
+    let reopened = crate::io::open_path(&rev_path).unwrap();
+    let _ = std::fs::remove_file(&rev_path);
+    let reopened_p0 = reopened.body[0].as_para().unwrap();
+    assert!(reopened_p0.props_of_char(base_len).del.is_some(), "reopened revised DOCX must carry pending deletion on NoteRef");
+    assert!(reopened_p0.props_of_char(base_len).ins.is_none());
+
+    let mut direct_acc = Session::new(reopened.clone());
+    direct_acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(direct_acc.doc.plain_text(StoryRef::Body), "The draft audit timetable was agreed.");
+    assert!(body_note_ids(&direct_acc.doc).is_empty(), "direct Accept All must remove deleted footnote ref");
+
+    let mut direct_rej = Session::new(reopened.clone());
+    direct_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(direct_rej.doc.plain_text(StoryRef::Body), "The draft audit timetable was agreed.");
+    let direct_rej_ids = body_note_ids(&direct_rej.doc);
+    assert_eq!(direct_rej_ids.len(), 1, "direct Reject All must restore live footnote ref");
+    let expected_note_text = direct_rej.doc.plain_text(StoryRef::Part(direct_rej_ids[0]));
+    assert!(expected_note_text.contains("Note."), "direct Reject All must keep footnote text, got {expected_note_text:?}");
+
+    for level in ["word", "character"] {
+        let (combined, _) = combine_docs_at_level(&orig, &reopened, level, &format!("combine-p2-fn-del-{level}"));
+        assert_all_revision_indices_valid(&combined.doc);
+
+        let mut acc = Session::new(combined.doc.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.plain_text(StoryRef::Body), "The draft audit timetable was agreed.", "Accept All body mismatch at level={level}");
+        assert!(body_note_ids(&acc.doc).is_empty(), "Accept All must drop pending-deleted footnote ref at level={level}");
+
+        let mut rej = Session::new(combined.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.plain_text(StoryRef::Body), "The draft audit timetable was agreed.", "Reject All body mismatch at level={level}");
+        let rej_ids = body_note_ids(&rej.doc);
+        assert_eq!(rej_ids.len(), 1, "Reject All must restore live footnote ref at level={level}");
+        assert_eq!(
+            rej.doc.plain_text(StoryRef::Part(rej_ids[0])),
+            expected_note_text,
+            "Reject All must restore footnote text alongside live ref at level={level}"
+        );
+
+        // Step-by-step Next Change -> Accept / Reject must agree with Accept All / Reject All.
+        let mut step_acc = Session::new(combined.doc.clone());
+        step_acc.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+        step_acc.run("review.nextChange", &json!({})).unwrap();
+        step_acc.run("review.accept", &json!({})).unwrap();
+        assert!(body_note_ids(&step_acc.doc).is_empty(), "Next Change -> Accept must remove deleted footnote ref at level={level}");
+
+        let mut step_rej = Session::new(combined.doc.clone());
+        step_rej.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+        step_rej.run("review.nextChange", &json!({})).unwrap();
+        step_rej.run("review.reject", &json!({})).unwrap();
+        let step_rej_ids = body_note_ids(&step_rej.doc);
+        assert_eq!(step_rej_ids.len(), 1, "Next Change -> Reject must restore footnote ref at level={level}");
+        assert_eq!(step_rej.doc.plain_text(StoryRef::Part(step_rej_ids[0])), expected_note_text);
+    }
+
+    // 2. Control: live revised-only footnote (not deleted) + track-deleted body word "draft ".
+    //    Reject All must still remove the inserted footnote ref and restore the original body.
+    let mut rev_live_fn = session_with_note("The draft audit timetable was agreed.", "Note.", false);
+    rev_live_fn.author = "Prior Author".into();
+    rev_live_fn.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    rev_live_fn.run("review.trackChanges", &json!({"value": true})).unwrap();
+    rev_live_fn.run("select.text", &json!({"text": "draft "})).unwrap();
+    rev_live_fn.run("text.delete", &json!({})).unwrap();
+
+    for level in ["word", "character"] {
+        let (combined, _) = combine_docs_at_level(&orig, &rev_live_fn.doc, level, &format!("combine-p2-live-fn-ctrl-{level}"));
+        assert_all_revision_indices_valid(&combined.doc);
+
+        let mut acc = Session::new(combined.doc.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.plain_text(StoryRef::Body), "The audit timetable was agreed.");
+        let acc_ids = body_note_ids(&acc.doc);
+        assert_eq!(acc_ids.len(), 1, "live revised footnote must survive Accept All at level={level}");
+        assert_eq!(acc.doc.plain_text(StoryRef::Part(acc_ids[0])), expected_note_text);
+
+        let mut rej = Session::new(combined.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.plain_text(StoryRef::Body), "The draft audit timetable was agreed.");
+        assert!(body_note_ids(&rej.doc).is_empty(), "live revised-only footnote must be removed on Reject All at level={level}");
+    }
+
+    // 3. Control: pending-deleted revised-only footnote inside a replacement hunk
+    //    (original "The old audit.", revised "The new[NoteRef(del)] audit.").
+    //    Because the replacement hunk carries an insertion index, both Accept All and Reject All
+    //    remove the reference and neither leaves a dangling or empty footnote.
+    let orig_repl = Document::from_text("The old audit.");
+    let mut rev_repl = Session::new(Document::from_text("The new audit."));
+    rev_repl.author = "Prior Author".into();
+    let note_off = "The new".len();
+    rev_repl.run("caret.set", &json!({"pos": Pos::body(0, note_off)})).unwrap();
+    rev_repl.run("references.footnote", &json!({"text": "Note."})).unwrap();
+    rev_repl.run("review.trackChanges", &json!({"value": true})).unwrap();
+    rev_repl
+        .run(
+            "select.range",
+            &json!({
+                "anchor": Pos::body(0, note_off),
+                "focus": Pos::body(0, note_off + wordcraft_doc::para::OBJ.len_utf8()),
+            }),
+        )
+        .unwrap();
+    rev_repl.run("text.delete", &json!({})).unwrap();
+
+    for level in ["word", "character"] {
+        let (combined, _) = combine_docs_at_level(&orig_repl, &rev_repl.doc, level, &format!("combine-p2-repl-fn-ctrl-{level}"));
+        assert_all_revision_indices_valid(&combined.doc);
+
+        let mut acc = Session::new(combined.doc.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.plain_text(StoryRef::Body), "The new audit.");
+        assert!(body_note_ids(&acc.doc).is_empty(), "replacement deleted footnote must drop on Accept All at level={level}");
+
+        let mut rej = Session::new(combined.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.plain_text(StoryRef::Body), "The old audit.");
+        assert!(body_note_ids(&rej.doc).is_empty(), "replacement deleted footnote must drop on Reject All at level={level}");
+    }
+}
+
+#[test]
 fn compare_handles_preexisting_tracked_deletions_in_both_inputs_and_mixed_same_paragraph() {
     // Different pre-existing deletions on each side, identical accept-resolved text.
     let base = doc_with_deleted_text("The draft audit timetable was agreed.", "draft ");

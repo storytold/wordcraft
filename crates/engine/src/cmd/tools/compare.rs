@@ -148,7 +148,7 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     };
     let mut char_fallbacks = 0usize;
     let mut table_fallbacks = 0usize;
-    let (out, changes) = {
+    let changes = {
         let mut ctx = DiffCtx {
             ins,
             del,
@@ -163,12 +163,12 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
             plain_revised,
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
+        s.doc.body = out;
         if compare_notes {
             diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
         }
-        (out, ctx.changes)
+        ctx.changes
     };
-    s.doc.body = out;
     s.doc.ensure_nonempty();
     s.note_body_replaced();
     s.math = None;
@@ -723,6 +723,57 @@ fn prepare_notes(
     NotePlan { paired: paired_notes, inserted: inserted_notes, deleted: deleted_notes }
 }
 
+/// Collects note part IDs referenced by any `NoteRef` in `doc.body` (or in text boxes reachable
+/// from reject-surviving anchors) whose run has `ins.is_none()`.
+///
+/// Under `review.combine`, when a revised-only note's reference carries only a pending deletion
+/// (`ins: None, del: Some(_)`), Reject All restores that reference as live; leaving the adopted
+/// note story free of `ctx.ins` ensures Reject All restores the note with its text instead of
+/// wiping the story empty while leaving a live reference behind.
+fn notes_with_reject_surviving_refs(doc: &Document) -> std::collections::HashSet<u32> {
+    let mut surviving_notes = std::collections::HashSet::new();
+    let mut seen_boxes = std::collections::HashSet::new();
+    let mut queue: Vec<Option<u32>> = vec![None];
+
+    let mut head = 0usize;
+    while let Some(own_part) = queue.get(head).copied() {
+        head += 1;
+        let blocks = match own_part {
+            None => doc.body.as_slice(),
+            Some(bid) => match doc.parts.get(&bid) {
+                Some(part) => part.blocks.as_slice(),
+                None => continue,
+            },
+        };
+        for_each_para(blocks, |p| {
+            if p.objects.is_empty() {
+                return;
+            }
+            for ((off, _), obj) in p.text.match_indices(OBJ).zip(p.objects.iter()) {
+                if p.props_of_char(off).ins.is_some() {
+                    continue;
+                }
+                let mut found_boxes = std::collections::HashSet::new();
+                collect_object_story_refs(obj, own_part, &mut surviving_notes, &mut found_boxes);
+                for bid in found_boxes {
+                    if doc.parts.get(&bid).is_some_and(|part| part.kind == wordcraft_doc::PartKind::TextBox) && seen_boxes.insert(bid) {
+                        queue.push(Some(bid));
+                    }
+                }
+            }
+        });
+        if let Some(bid) = own_part
+            && let Some(next_id) = doc.parts.get(&bid).and_then(|part| part.body.next)
+            && next_id != bid
+            && doc.parts.get(&next_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox)
+            && seen_boxes.insert(next_id)
+        {
+            queue.push(Some(next_id));
+        }
+    }
+    surviving_notes
+}
+
 /// Diffs paired footnotes/endnotes and marks inserted or deleted note parts in `doc`.
 fn diff_notes(
     doc: &mut Document,
@@ -741,7 +792,15 @@ fn diff_notes(
             part.blocks = note_out;
         }
     }
+    let surviving_notes = if ctx.preserve_del.is_some() && !notes.inserted.is_empty() {
+        notes_with_reject_surviving_refs(doc)
+    } else {
+        std::collections::HashSet::new()
+    };
     for &new_id in &notes.inserted {
+        if surviving_notes.contains(&new_id) {
+            continue;
+        }
         if let Some(part) = doc.parts.get_mut(&new_id) {
             part.blocks = part
                 .blocks
