@@ -57,7 +57,13 @@ pub fn read_with(bytes: &[u8], opts: &ReadOptions) -> Result<wordcraft_doc::Docu
         let importer = opts.chunks?;
         let chunk = AltChunk { content_type: shared_chunk.content_type, part: shared_chunk.part, bytes: shared_chunk.bytes };
         let doc = importer(&chunk)?;
-        to_shared_model(&doc).ok()
+        match to_shared_model(&doc) {
+            Ok(shared) => Some(shared),
+            Err(e) => {
+                log::warn!("docx: dropping alt chunk {}: {e}", chunk.part);
+                None
+            }
+        }
     };
 
     let shared_opts =
@@ -106,7 +112,10 @@ pub fn chart_items(spec: &wordcraft_doc::chart::ChartSpec, theme: &[wordcraft_do
         return Vec::new();
     };
     let shared_items = craft_docx::chart_items(&shared_spec, &shared_theme, w, h);
-    model_bridge::convert(shared_items).unwrap_or_default()
+    model_bridge::convert(shared_items).unwrap_or_else(|e| {
+        log::warn!("docx: chart items could not be converted: {e}");
+        Vec::new()
+    })
 }
 
 /// Write a chart part.
@@ -131,7 +140,10 @@ pub fn smart_art_items(
         return Vec::new();
     };
     let shared_items = craft_docx::smart_art_items(&shared_spec, &shared_theme, w, h);
-    model_bridge::convert(shared_items).unwrap_or_default()
+    model_bridge::convert(shared_items).unwrap_or_else(|e| {
+        log::warn!("docx: smart art items could not be converted: {e}");
+        Vec::new()
+    })
 }
 
 /// Read bibliography sources from a `b:Sources` file.
