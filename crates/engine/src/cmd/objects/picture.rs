@@ -590,10 +590,12 @@ pub(super) fn picture_style(img: image::DynamicImage, style: &str, behind: Optio
                     let inside = if r > 0.0 && dx > 0.0 && dy > 0.0 { r - (dx * dx + dy * dy).sqrt() } else { edge };
                     let k = (inside / feather).clamp(0.0, 1.0);
                     let p = rgba.get_pixel_mut(x, y);
-                    let a = p.0[3] as f32 * k;
+                    let own = p.0[3] as f32;
+                    let a = own * k;
                     p.0[3] = a as u8;
                     if let Some(c) = behind {
-                        *p = beside(*p, a, c, 255.0 * (1.0 - k));
+                        // Only what the style removed of the picture's own alpha: clear stays clear.
+                        *p = beside(*p, a, c, own * (1.0 - k));
                     }
                 }
             }

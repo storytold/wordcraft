@@ -775,6 +775,22 @@ fn a_picture_border_fills_what_the_style_leaves_clear() {
     }
     // Rounded cuts the corner away whole, so the border's colour is all there is there.
     assert_eq!(drawn(&red(false), "rounded", true).get_pixel(4, 4).0, [0x20, 0x60, 0xC0, 255]);
+    // A picture clear at its edges and corners stays clear there: the style has nothing to remove.
+    let cutout = {
+        let img = image::RgbaImage::from_fn(40, 30, |x, y| {
+            if (10..30).contains(&x) && (8..22).contains(&y) { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0, 0, 0, 0]) }
+        });
+        let mut data = Vec::new();
+        image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut data), image::ImageFormat::Png).unwrap();
+        data
+    };
+    for style in ["rounded", "softEdge"] {
+        let out = drawn(&cutout, style, true);
+        let (w, h) = out.dimensions();
+        for (x, y) in [(4, 4), (w - 5, 4), (4, h - 5), (w - 5, h - 5), (4 + 2, 4 + 15)] {
+            assert_eq!(out.get_pixel(x, y).0[3], 0, "{style}: the clear pixel at {x},{y}");
+        }
+    }
 }
 
 #[test]
