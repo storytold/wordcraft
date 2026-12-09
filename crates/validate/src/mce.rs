@@ -760,11 +760,15 @@ impl<'a> MceProjector<'a> {
         let pre_open_level = self.reader.resolver_level().saturating_sub(1);
 
         if self.skip_depth > 0 {
+            if !is_empty && self.open_depth >= self.max_depth {
+                self.budget_limit = Some(BudgetLimit::Depth);
+                return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
+            }
+            if let Err(err) = check_element_attributes(&element) {
+                self.abort_stream(pre_open_level);
+                return Err(err);
+            }
             if !is_empty {
-                if self.open_depth >= self.max_depth {
-                    self.budget_limit = Some(BudgetLimit::Depth);
-                    return Ok(Some(ProjectedEvent::BudgetExceeded(BudgetLimit::Depth)));
-                }
                 self.skip_depth += 1;
                 self.open_depth += 1;
                 let scope = self.snapshot();
@@ -1318,6 +1322,15 @@ impl<'a> MceProjector<'a> {
         }
         Ok(())
     }
+}
+
+/// Validate attribute syntax (including duplicate-attribute detection) on an element whose
+/// attributes are not otherwise iterated by `push_scope_attrs`.
+fn check_element_attributes(element: &BytesStart<'_>) -> quick_xml::Result<()> {
+    for attr_res in element.attributes() {
+        attr_res?;
+    }
+    Ok(())
 }
 
 /// Split an XML attribute value on XML 1.0 whitespace (`S` = SP, HTAB, CR, LF).

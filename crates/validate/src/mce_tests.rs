@@ -1700,3 +1700,51 @@ fn projector_eof_is_latched_without_charging_extra_events() {
     assert_eq!(replayed.raw_events(), 3);
     assert_latched_eof(&mut replayed, 3);
 }
+
+#[test]
+fn projector_skipped_descendants_reject_malformed_and_duplicate_attributes() {
+    // Baseline: selected Choice rejects duplicate attributes with InvalidAttr.
+    let selected_dup = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="w"><x a="1" a="2"/></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    let mut p_sel = MceProjector::new(&selected_dup);
+    assert!(matches!(p_sel.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(p_sel.next_event(), Err(XmlError::InvalidAttr(_))), "selected Choice must reject duplicate attributes");
+
+    // Rejected Choice with duplicate attribute on Empty descendant (and local xmlns that must not leak).
+    let rejected_empty_dup = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}" xmlns:p="urn:outer"><mc:AlternateContent><mc:Choice Requires="mac"><x xmlns:p="urn:leak" a="1" a="2"/></mc:Choice><mc:Fallback><w:ok/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let mut p_rej = MceProjector::new(&rejected_empty_dup);
+    assert!(matches!(p_rej.next_event().expect("p"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(p_rej.next_event(), Err(XmlError::InvalidAttr(_))), "rejected Choice must reject duplicate attributes");
+    assert_eq!(resolve_element(p_rej.resolver(), QName(b"p:x")).0, ResolveResult::Bound(Namespace(b"urn:outer")));
+    assert!(matches!(p_rej.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
+
+    // Rejected Choice with malformed attribute on Start descendant, skipped Fallback after
+    // selected Choice, and stripped mc:Ignorable descendant must all return Err(InvalidAttr).
+    let rejected_start_bad = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><x a="1" b><y/></x></mc:Choice></mc:AlternateContent></w:p>"#
+    );
+    let skipped_fb_dup = format!(
+        r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Choice Requires="w"><w:ok/></mc:Choice><mc:Fallback><x a="1" a="2"/></mc:Fallback></mc:AlternateContent></w:p>"#
+    );
+    let stripped_ign_dup =
+        format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:zz="urn:example:zz" mc:Ignorable="zz"><zz:wrap><x a="1" a="2"/></zz:wrap></w:p>"#);
+    for (label, xml) in [("rejected start", rejected_start_bad), ("skipped fallback", skipped_fb_dup), ("stripped ignorable", stripped_ign_dup)] {
+        let mut p = MceProjector::new(&xml);
+        let mut saw_invalid_attr = false;
+        loop {
+            match p.next_event() {
+                Err(XmlError::InvalidAttr(_)) => {
+                    saw_invalid_attr = true;
+                    break;
+                }
+                Err(other) => panic!("{label}: expected InvalidAttr, got {other}"),
+                Ok(ProjectedEvent::Event(Event::Eof)) => break,
+                Ok(_) => {}
+            }
+        }
+        assert!(saw_invalid_attr, "{label} must reject malformed/duplicate attributes");
+    }
+}
