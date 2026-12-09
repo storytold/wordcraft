@@ -185,7 +185,7 @@ impl WordApp {
         None
     }
 
-    /// Submit the oldest queued pick once its owner has a native window.
+    /// Submit the oldest queued pick for its owner. The desktop host chooses the panel's parent.
     pub fn submit_file_panel(&mut self, owner: u64) {
         let Some(queue) = self.file_panel_queue.as_mut() else { return };
         if queue.active.is_some() || queue.waiting.front() != Some(&owner) {
@@ -748,7 +748,7 @@ mod picture_dispatch_tests {
             let services = crate::Services { intake: Some(intake), ..Default::default() };
             let mut dropped = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), services);
             let document = dropped.session.document_id();
-            sender.dropped(vec![DroppedFile { path: None, name, bytes: Some(bytes.into()) }]);
+            sender.dropped(vec![DroppedFile { path: None, name, bytes: Some(bytes.into()), handle: None }]);
             dropped.drain_inbox();
             assert_eq!(dropped.session.document_id(), document, "drop inserts into the current document: {ext}");
             let pictures = dropped.session.run("arrange.selectionPane", &json!({})).unwrap();
