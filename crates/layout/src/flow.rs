@@ -69,6 +69,7 @@ fn place_para_joined(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, (block,
     // layouts are reused from one pass to the next: the cache tells them apart by `Joining`.
     let mut q = p.clone();
     q.props.space_before = Some(0.0);
+    q.props.space_before_lines = Some(0.0);
     q.props.space_before_auto = Some(false);
     let outer = ctx.joined.replace(Joining::new(q.rev, 0.0));
     let (gap, areas) = j.fit(ctx, &q, pb.col_w(), None);
@@ -86,7 +87,7 @@ fn place_para_joined(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, (block,
     // The shared line is at least as tall as the first paragraph's, with its bottom border: what
     // follows starts below it.
     if (pb.pages.len(), pb.col) == (j.page, j.col) {
-        pb.y = pb.y.max(j.bottom() + ctx.doc.styles.resolve_para(&q.props).space_after);
+        pb.y = pb.y.max(j.bottom() + ctx.resolve_spaced(&q.props).space_after);
     }
 }
 
@@ -407,7 +408,9 @@ impl<'a> Flow<'a> {
         // Floating objects anchored here join the page's wrap areas before the text is laid out; if
         // the paragraph then starts somewhere else (another column or page, or contextual spacing
         // drops its space before), they are placed again there.
-        let space_before = ctx.doc.styles.resolve_para(&p.props).space_before;
+        // Spacing in lines is a line of the section's grid, as the paragraph will be laid out.
+        let rp = ctx.resolve_spaced(&p.props);
+        let space_before = rp.space_before;
         let excl_mark = pb.excl.len();
         let guess = pb.y + space_before;
         let label = ctx.next_label(p);
@@ -1351,7 +1354,8 @@ fn gap_after(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara,
         return 0.0;
     }
     let Some(Block::Para(next)) = ctx.doc.body.get(block + 1).map(|b| &**b) else { return after };
-    let nrp = ctx.doc.styles.resolve_para(&next.props);
+    // Its space before in lines is of the section's grid, as it will be placed.
+    let nrp = ctx.resolve_spaced(&next.props);
     // The next paragraph's contextual spacing, and automatic spacing between two list items,
     // drop its own space before.
     let dropped = (nrp.style == rp.style && nrp.contextual_spacing) || (listed && nrp.before_auto && ctx.has_label(next));
@@ -1465,6 +1469,26 @@ mod tests {
     use wordcraft_doc::para::{Anchor, Float, LINE_BREAK, Wrap, WrapText};
     use wordcraft_doc::props::LineSpacing;
     use wordcraft_geom::Rect;
+
+    /// The room kept for the gap below a paragraph counts the next one's space before in lines
+    /// at the section's line pitch, as it is placed: 30 pt after less one 18 pt grid line.
+    #[test]
+    fn the_gap_after_counts_the_next_space_before_in_lines_at_the_grid_pitch() {
+        crate::test_fonts();
+        let mut doc = Document::from_text("Kept\nNext");
+        doc.last_section.doc_grid =
+            Some(wordcraft_doc::section::DocGrid { kind: wordcraft_doc::section::DocGridType::Lines, line_pitch: 18.0, char_space: 0 });
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(30.0);
+        let next = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        next.props.space_before = Some(5.0);
+        next.props.space_before_lines = Some(1.0);
+        crate::pass::with_flow_page(&doc, |ctx, _| {
+            ctx.grid = crate::para::Grid::of(ctx.doc, &doc.last_section);
+            let rp = ctx.resolve_spaced(&doc.body[0].as_para().unwrap().props);
+            let gap = gap_after(ctx, 0, &rp, false);
+            assert!((gap - 12.0).abs() < 0.01, "the gap left below is {gap}, not 30 - 18");
+        });
+    }
 
     #[test]
     fn kept_paragraphs_reserve_no_room_for_suppressed_spacing() {

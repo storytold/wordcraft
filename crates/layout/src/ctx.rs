@@ -221,6 +221,16 @@ pub(crate) fn picture_outline(
 }
 
 impl Ctx<'_> {
+    /// A paragraph's resolved properties with its spacing in lines turned into points as layout
+    /// places it: a line is the section's line pitch when it has a line grid, else 12 pt.
+    pub(crate) fn resolve_spaced(&self, props: &wordcraft_doc::props::ParaProps) -> wordcraft_doc::resolve::ResolvedPara {
+        let mut rp = self.doc.styles.resolve_para(props);
+        if rp.space_lines.iter().any(|l| *l != 0.0) {
+            rp.set_line_unit(self.grid.line.unwrap_or(wordcraft_doc::resolve::LINE_UNIT));
+        }
+        rp
+    }
+
     /// The outline Tight and Through wrapping follow around `o` drawn in a frame of `size` (see
     /// [`contour::wrap_outline`]); pictures' are worked out once per picture and crop.
     pub(crate) fn wrap_outline(&mut self, o: &InlineObject, size: (f32, f32)) -> Option<Arc<Vec<(f32, f32)>>> {
@@ -248,6 +258,7 @@ impl Ctx<'_> {
         let mut p = Paragraph::with_text(&n.to_string(), CharProps { style, ..Default::default() });
         p.props.space_after = Some(0.0);
         p.props.space_before = Some(0.0);
+        (p.props.space_before_lines, p.props.space_after_lines) = (Some(0.0), Some(0.0));
         let env = para::ParaEnv {
             doc: self.doc,
             width: 60.0,
