@@ -503,6 +503,40 @@ fn date_pictures() {
     assert_eq!(date_picture("DATE"), None);
 }
 
+/// #8384: Word accepts `A/P` and `a/p` as day-period tokens and displays the same `AM`/`PM` as
+/// `am/pm` (Word's date-field reference). The token must not print as literal text.
+#[test]
+fn date_pictures_take_the_day_period_token() {
+    let at = |h: u32, m: u32, pic: &str| format_date_parts(pic, 2026, 10, 21, (h, m, 0), 0);
+
+    // Afternoon and morning, with the 12-hour clock's no-leading-zero hour.
+    assert_eq!(at(17, 27, "h:mm A/P"), "5:27 PM");
+    assert_eq!(at(5, 7, "h:mm A/P"), "5:07 AM");
+    // Noon is PM, midnight is AM, and both show 12.
+    assert_eq!(at(12, 0, "h:mm A/P"), "12:00 PM");
+    assert_eq!(at(0, 0, "h:mm A/P"), "12:00 AM");
+
+    // Lowercase and mixed-case tokens are accepted and print the same day period.
+    assert_eq!(at(17, 27, "h:mm a/p"), "5:27 PM");
+    assert_eq!(at(5, 7, "h:mm a/p"), "5:07 AM");
+    assert_eq!(at(17, 27, "h:mm A/p"), "5:27 PM");
+    assert_eq!(at(5, 7, "h:mm a/P"), "5:07 AM");
+
+    // Quoted text stays literal.
+    assert_eq!(at(17, 27, "h:mm 'A/P'"), "5:27 A/P");
+
+    // The token is exactly three characters; the next one is not consumed.
+    assert_eq!(at(17, 27, "h:mm A/Px"), "5:27 PMx");
+    // A picture may begin with the token.
+    assert_eq!(at(17, 27, "A/P h:mm"), "PM 5:27");
+
+    // The existing `am/pm` token is unchanged, including noon and midnight.
+    assert_eq!(at(17, 27, "h:mm am/pm"), "5:27 PM");
+    assert_eq!(at(5, 7, "h:mm am/pm"), "5:07 AM");
+    assert_eq!(at(12, 0, "h:mm am/pm"), "12:00 PM");
+    assert_eq!(at(0, 0, "h:mm am/pm"), "12:00 AM");
+}
+
 /// #1707: Insert ▸ Date & Time and DATE/TIME fields use the local civil date, time and
 /// weekday, not UTC's.
 #[test]
