@@ -146,8 +146,9 @@ fn font_sample_props(form: &FontForm, paper: Rgb) -> CharProps {
     let (size, color, spacing) = (form.size, form.color.as_str(), form.spacing.unwrap_or(0.0) as f32);
     let (bold, italic, underline, strike) = (form.bold, form.italic, form.underline, form.strike);
     let (small_caps, caps, hidden) = (form.small_caps, form.caps, form.hidden);
-    // Automatic text is black, or white on a dark page.
-    let auto = if dark_paper(paper) { 255 } else { 0 };
+    // Choose Automatic in the document's colour space. The renderer will map the text in dark
+    // mode, while `paper` is already mapped, so choose the opposite light/dark input there.
+    let auto = if dark_paper(paper) ^ form.dark { 255 } else { 0 };
     let ink = Rgb::parse(color).unwrap_or(Rgb(auto, auto, auto));
     // A hidden run is dotted, as Word draws hidden text when it is shown.
     let line = if underline {
@@ -639,6 +640,17 @@ mod tests {
         a.session.view.dark_mode = true;
         let mapped = wordcraft_render::RenderOptions { dark: true, ..Default::default() }.ink(Rgb(0xF0, 0xE0, 0xD0));
         assert_eq!(FontForm::read(&mut a).paper, Some(mapped));
+    }
+
+    #[test]
+    fn automatic_sample_text_stays_contrasted_after_dark_mapping() {
+        let mut a = app();
+        a.session.view.dark_mode = true;
+        let form = FontForm::read(&mut a);
+        let paper = form.paper.unwrap();
+        let props = font_sample_props(&form, paper);
+        let image = crate::previews::font_sample("Visible", &props, None, (300.0, 56.0, 1.0), paper, true).expect("renders");
+        assert!(image.pixels.iter().any(|pixel| pixel.r() > paper.0 && pixel.g() > paper.1 && pixel.b() > paper.2), "mapped Automatic text is visible against dark paper");
     }
 
     #[test]

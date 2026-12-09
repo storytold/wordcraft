@@ -518,7 +518,7 @@ fn color_button(ui: &mut Ui, palette: &Palette, label: &str, c: Rgb, empty: &Col
 /// the field belonged to rides in the key: a document change under the modal rebinds the draft,
 /// and the answer must not land in that new one.
 fn open_more_colors(app: &mut WordApp, field: DraftColor, current: Rgb) {
-    let at = format!("{}|{}|{}", field.key(), app.session.document_id(), app.background.base);
+    let at = format!("{}|{}|{}|{}", field.key(), app.session.document_id(), app.background.base, app.background.visit);
     let dialog = crate::colors::more_colors(Some(current), at, Default::default());
     crate::dialogs::host::open_with(app, None, dialog, DialogHooks { prepare: None, settle: settle_more_colors });
 }
@@ -529,11 +529,12 @@ fn settle_more_colors(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> 
         Some(DialogResult::Ok(result)) => {
             // The draft is still the one the dialog was opened for, or the answer (and its
             // result) is consumed here: an external change while the dialog was up wins.
-            let mut parts = result.key.splitn(3, '|');
+            let mut parts = result.key.splitn(4, '|');
             let key = parts.next().unwrap_or_default();
             let doc = parts.next().and_then(|d| d.parse::<u64>().ok());
             let base = parts.next().and_then(|b| b.parse::<u64>().ok());
-            let same_draft = doc == Some(app.session.document_id()) && base == Some(app.background.base);
+            let visit = parts.next().and_then(|v| v.parse::<u32>().ok());
+            let same_draft = doc == Some(app.session.document_id()) && base == Some(app.background.base) && visit == Some(app.background.visit);
             let c = result.picked.color;
             let channel = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
             if same_draft
@@ -824,7 +825,7 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
                         .media
                         .get(media)
                         .filter(|b| b.len() as u64 <= MAX_PREVIEW_BYTES)
-                        .map(std::borrow::Cow::Borrowed)
+                        .map(|bytes| std::borrow::Cow::Borrowed(bytes.as_slice()))
                 } else {
                     data.as_deref()
                         .and_then(|d| wordcraft_engine::cmd::insert::base64_decode_bounded(d, MAX_PREVIEW_BYTES as usize)?.or(Some(Vec::new())))

@@ -112,7 +112,7 @@ pub(crate) struct PendingDialog {
 /// A Format Background picture pick's origin: the document whose pane opened the picker, and the
 /// `(tile, transparency)` its picture draft had at that moment. Captured when the request starts,
 /// because the draft can reload another document's fill while the picker is open.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct BackgroundPick {
     document: u64,
     /// The document's fill as it was when the picker opened: an answer whose fill has changed
@@ -183,7 +183,7 @@ impl WordApp {
             // The window may show another document than the one the Format Background picker was
             // opened for. Its draft now belongs to that document, so the stale answer is dropped
             // rather than written into it.
-            let stale = background.is_some_and(|pick| {
+            let stale = background.as_ref().is_some_and(|pick| {
                 pick.document != self.session.document_id()
                     || pick.fill != crate::format_background::fill_fingerprint(&self.session.doc)
                     || pick.visit != self.background.visit
