@@ -439,7 +439,7 @@ impl WordApp {
         if let Ok(v) = &r {
             self.keep_web_font(id, &params, v);
         }
-        self.after_command(id);
+        self.after_command(id, undoing_ink_stroke && r.is_ok());
         panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
             self.status(e.clone());
@@ -538,7 +538,7 @@ impl WordApp {
         }
     }
 
-    fn after_command(&mut self, id: &str) {
+    fn after_command(&mut self, id: &str, undo_keeps_view: bool) {
         self.canvas.glide.restart(craft::platform::clock::monotonic_ms());
         if id == "view.outline" {
             self.ui.nav_tab = "headings".into();
@@ -576,10 +576,7 @@ impl WordApp {
                 | "file.share"
                 | "file.options"
         );
-        if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
-            || id == "select.all"
-            || self.canvas.keep_view
-            || (undoing_ink_stroke && r.is_ok())
+        if (self.session.selects_whole_story() && !self.session.sel.is_collapsed()) || id == "select.all" || self.canvas.keep_view || undo_keeps_view
         {
             self.canvas.scroll_to_caret = false;
         } else if !file_keeps_view && !["ui.", "view.", "document.", "format.state", "draw."].iter().any(|p| id.starts_with(p)) {
