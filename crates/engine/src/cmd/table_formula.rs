@@ -190,7 +190,10 @@ pub fn format_picture(value: f64, picture: &str) -> String {
     let letter = |i: usize| matches!(items.get(i), Some(&(c, false)) if c.is_alphabetic());
     let in_word = |i: usize| letter(i + 1) || i.checked_sub(1).is_some_and(letter);
     let placeholder = |i: usize| unquoted(i, &['#', '0']) || (unquoted(i, &['x']) && (beside_number(i) || !in_word(i)));
-    let starts = |i: usize| placeholder(i) || (unquoted(i, &['.']) && placeholder(i + 1));
+    // A `.` starts the number only when no letter comes right before it: the period in `Rs.#,##0.00`
+    // or `No.0` ends the text.
+    let after_letter = |i: usize| i.checked_sub(1).and_then(|j| items.get(j)).is_some_and(|&(c, _)| c.is_alphabetic());
+    let starts = |i: usize| placeholder(i) || (unquoted(i, &['.']) && !after_letter(i) && placeholder(i + 1));
     let Some(start) = (0..items.len()).find(|&i| starts(i)) else { return items.iter().map(|&(c, _)| c).collect() };
     let len = items.iter().skip(start).take_while(|&&(c, quoted)| !quoted && NUMBER.contains(&c)).count();
     let (prefix, rest) = items.split_at(start);
@@ -1136,6 +1139,15 @@ mod tests {
         assert_eq!(format_picture(5.0, "000x"), "5");
         assert_eq!(format_picture(5.0, "x00"), "05", "zeros on the right of x still pad");
         assert_eq!(format_picture(1234.0, "Max"), "Max", "an x ending a word is text");
+    }
+
+    #[test]
+    fn a_period_after_a_letter_is_text_not_the_decimal_point() {
+        assert_eq!(format_picture(1234.5, "Rs.#,##0.00"), "Rs.1,234.50");
+        assert_eq!(format_picture(-1234.5, "Rs.#,##0.00"), "-Rs.1,234.50");
+        assert_eq!(format_picture(5.0, "No.0"), "No.5");
+        assert_eq!(format_picture(0.5, ".00"), ".50", "a period at the start still starts the number");
+        assert_eq!(format_picture(0.75, "$.x"), "$.8", "and one after a sign of currency");
     }
 
     #[test]
