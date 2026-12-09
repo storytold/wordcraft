@@ -11,6 +11,8 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
 
 use super::arrange::{align_menu, group_menu, rotate_menu, rotation_field, wrap_menu};
+use wordcraft_engine::cmd::objects::drawn_frame_size;
+
 use super::common::{menu_button, size_field};
 use super::shape::alt_text_group;
 use super::{WordApp, json};
@@ -140,7 +142,10 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     // The launcher opens the Size dialog: scale, Lock aspect ratio, the original size (#2573).
     row.group(RibbonGroup::new("picture.size", tl!("Size"), IconId::new("wordcraft.more").into()).launcher(CommandRef::new("picture.size")), |ui| {
         let (media, w0, h0, crop0, alt0) = match wordcraft_engine::cmd::objects::selected(&app.session) {
-            Some((_, wordcraft_doc::para::InlineObject::Image { media, w, h, alt, crop, .. })) => (media, w, h, crop, alt),
+            Some((at, wordcraft_doc::para::InlineObject::Image { media, w, h, float, alt, crop, .. })) => {
+                let (w, h) = drawn_frame_size(&mut app.session, &at, (w, h, &float));
+                (media, w, h, crop, alt)
+            }
             _ => (String::new(), 0.0, 0.0, [0.0; 4], String::new()),
         };
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {

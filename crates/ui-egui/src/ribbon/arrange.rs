@@ -56,7 +56,7 @@ pub(crate) fn wrap_text_items(ui: &mut Ui, app: &mut WordApp) -> bool {
 /// Arrange › Wrap Text: how the selected object sits in the text, and (Square, Tight, Through)
 /// which of its sides text flows on.
 pub(super) fn wrap_menu(ui: &mut Ui, app: &mut WordApp) {
-    let (wrap, side) = wordcraft_engine::cmd::objects::selected(&app.session)
+    let (wrap, side) = wordcraft_engine::cmd::objects::selected_or_text_box(&app.session)
         .and_then(|(_, o)| o.frame().map(|(_, _, f)| (f.wrap, f.wrap_text)))
         .unwrap_or_default();
     let face = Button::new(tl!("Wrap\nText")).icon(IconId::new("wrapText")).tooltip(tl!("Wrap Text")).arrangement(Arrangement::Stacked);
@@ -95,7 +95,7 @@ pub(super) fn rotate_menu(ui: &mut Ui) {
 /// an empty field writes nothing.
 pub(super) fn rotation_field(ui: &mut Ui, app: &mut WordApp) {
     let mut deg: Option<f64> =
-        wordcraft_engine::cmd::objects::selected(&app.session).and_then(|(_, o)| o.frame().map(|(_, _, f)| f64::from(f.spin().deg)));
+        wordcraft_engine::cmd::objects::selected_or_text_box(&app.session).and_then(|(_, o)| o.frame().map(|(_, _, f)| f64::from(f.spin().deg)));
     let out = NumberField::new(tl!("Rotation"), Bind::bound(&mut deg)).unit_kind(UnitKind::Degrees).range(-360.0..=360.0).commit_decimals(1).show(ui);
     apply_edits(app, out.edit.events, |app, v: Option<f64>| {
         if let Some(degrees) = v {
