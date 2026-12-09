@@ -32,6 +32,7 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::windows::WindowHost;
 use wordcraft_engine::file_access::AutomationRoots;
 
+use crate::prefs::Integrations;
 use crate::{WordApp, i18n};
 
 /// The id the ArtCraft Launcher's app list names WordCraft by (its catalog id).
@@ -159,9 +160,10 @@ impl WordApp {
 /// AI agents use this window) with where the link stands, then the framework's Agents page over
 /// the agent settings. A change applies at once, as every other Options row does, and the agent
 /// link follows on the next frame. Only the person changes these settings: the page writes them
-/// directly, not through a command, and a change made in a pass that plays input an automation
-/// client sent (an agent's or a `--control` script's click or key) is dropped and the page says
-/// why, so agents can't let themselves in, keep themselves in, or widen their own folders.
+/// directly, not through a command, and in a pass that plays input an automation client sent (an
+/// agent's or a `--control` script's click or key) only turning agents off applies; anything else
+/// is dropped and the page says why, so agents can't let themselves in or widen their own folders,
+/// and can't keep the person from turning them off by flooding the window with input.
 pub(crate) fn page(app: &mut WordApp, ui: &mut egui::Ui) -> bool {
     let status = app.agents.as_ref().map(|agents| agents.link.status().clone()).unwrap_or_default();
     let mcp_flag = app.agents.as_ref().is_some_and(|agents| agents.switch.mcp_flag());
@@ -196,13 +198,29 @@ pub(crate) fn page(app: &mut WordApp, ui: &mut egui::Ui) -> bool {
     if next == app.ui.integrations {
         return false;
     }
-    if WindowHost::of(ui.ctx()).injected_pass() {
+    // A pass that plays an automation client's input may hold the person's own click or key too, so
+    // turning agents off always applies: an agent that keeps sending input can't stop the person
+    // revoking it. Only what would let agents in further is dropped.
+    let applied = if WindowHost::of(ui.ctx()).injected_pass() { only_revoked(&app.ui.integrations, &next) } else { next.clone() };
+    if applied == next {
+        ui.ctx().data_mut(|d| d.remove::<u64>(refused_id));
+    } else {
         ui.ctx().data_mut(|d| d.insert_temp(refused_id, pass));
+    }
+    if applied == app.ui.integrations {
         return false;
     }
-    ui.ctx().data_mut(|d| d.remove::<u64>(refused_id));
-    app.ui.integrations = next;
+    app.ui.integrations = applied;
     true
+}
+
+/// `current` with what `next` turns off of it: Let AI agents use this window and Allow Agent
+/// Control. Nothing else changes (the port, the folders, the closed-app choice, turning either on).
+fn only_revoked(current: &Integrations, next: &Integrations) -> Integrations {
+    let mut kept = current.clone();
+    kept.connect_agents &= next.connect_agents;
+    kept.agents.allow_agent_control &= next.agents.allow_agent_control;
+    kept
 }
 
 /// Without the suite's `AI-MCP` flag: the checkbox that lets agents use this window (`on`), what it

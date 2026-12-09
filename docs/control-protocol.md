@@ -1,6 +1,6 @@
 # Control protocol
 
-> **Last updated:** 2026-12-07 · `wordcraft-cli mcp` reaches the agent link with the agent folders as both roots. Earlier: the agent link serves without the suite's `AI-MCP` flag while File › Options › Agents › Let AI agents use this window is on; agents are set up with `wordcraft-cli mcp` ([MCP server](mcp.md)). Earlier: the window's agent link (#8415); `--connect` is deprecated. Earlier: The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` was refused (#7124). Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
+> **Last updated:** 2026-12-09 · with the suite's `AI-MCP` flag `wordcraft-cli mcp` sends no `agentRoots`; a request without them is confined to the agent folders. Earlier: `wordcraft-cli mcp` reaches the agent link with the agent folders as both roots; the agent link serves without the suite's `AI-MCP` flag while File › Options › Agents › Let AI agents use this window is on; agents are set up with `wordcraft-cli mcp` ([MCP server](mcp.md)). Earlier: the window's agent link (#8415); `--connect` is deprecated. Earlier: The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` was refused (#7124). Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
 
 Start the app with a control port: `wordcraft --control 7981` (or `WORDCRAFT_CONTROL_PORT=7981`).
 A missing or invalid port after `--control` (not 1–65535) prints an error and exits with status 2.
@@ -102,9 +102,11 @@ confined. `ui.inspect` reports the link as `agentLink`: `port`, `launchFlags` (a
 runs instead), `error`, `mcpFlag` and `launcher` (the switch names WordCraft).
 
 A request may carry `"agentRoots": {"read": DIR, "write": DIR}` in its params; `wordcraft-cli mcp`
-adds the roots it was started with to every request. The window takes it out and runs the request
+adds the roots it was started with to every request (without the suite's `AI-MCP` flag; with it,
+none). The window takes it out and runs the request
 only while those are exactly the roots it confines agents to at that moment (resolved paths), and
-otherwise refuses it before it runs (RFC-0015 §6). A request without it is handled as before.
+otherwise refuses it before it runs (RFC-0015 §6). A request without it skips that check only:
+over the agent link it still reads and writes only in the agent folders, as above.
 
 ## Delivery and startup failures
 

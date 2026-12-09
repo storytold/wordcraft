@@ -1000,7 +1000,7 @@ fn run_mcp(rest: &[String]) -> Result<(), Failure> {
         .is_some_and(|f| roots.as_deref().is_some_and(|r| wordcraft_mcp::live::same_folders(f, r.read_root(), r.write_root())));
     if let Some(folders) = window_folders.as_ref().filter(|_| !same_folders && roots.is_some()) {
         eprintln!(
-            "wordcraft-cli: the roots aren't the open window's agent folders (read {}, write {}), so tool calls go to a headless session in the roots; give those folders as the roots to work in the window",
+            "wordcraft-cli: the roots aren't WordCraft's agent folders (read {}, write {}), so tool calls go to a headless session in the roots; give those folders as the roots to work in the window",
             show(folders.read.as_deref()),
             show(folders.write.as_deref())
         );
@@ -1025,6 +1025,9 @@ fn run_mcp(rest: &[String]) -> Result<(), Failure> {
                     wordcraft_engine::file_access::confine_process(roots.clone());
                 }
             }
+            // Without the flag the window checks each call against the roots (RFC-0015 §6); with it the
+            // roots are for headless work only and the window confines calls to its agent folders.
+            config.bind_roots = !flag;
             config.when_closed = when_closed;
             config.author = author;
             config.launch = std::env::current_exe().ok().and_then(|exe| wordcraft_mcp::live::launcher(&exe));

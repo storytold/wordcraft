@@ -145,7 +145,9 @@ fn without_the_flag_the_saved_consent_lets_calls_reach_the_window() {
 
 /// Given roots, every call to the window carries them, so the window checks them against the roots
 /// it confines agents to when it runs the call (RFC-0015 §6) instead of this process trusting the
-/// settings file; without roots (the launcher's route with the flag) calls carry none.
+/// settings file; without roots (the launcher's route with the flag) calls carry none, and with the
+/// flag neither do calls given roots: those are for headless work, and the window confines the call
+/// to its own agent folders, so roots other than those still work in the window.
 #[test]
 fn calls_to_the_window_carry_the_servers_roots() {
     let dir = Folder::new("bound-roots");
@@ -156,6 +158,11 @@ fn calls_to_the_window_carry_the_servers_roots() {
     cfg.write_root = Some(work.clone());
     let mut bound = Live::new(cfg);
     let mut unbound = Live::new(config(&dir, |_| true));
+    let mut flagged = config(&dir, |_| true);
+    flagged.read_root = Some(work.clone());
+    flagged.write_root = Some(work.clone());
+    flagged.bind_roots = false;
+    let mut flagged = Live::new(flagged);
     let _frames = serve_window(&settings);
     let reply = bound.call("document.inspect", json!({"x": 1})).unwrap();
     assert_eq!(reply["window"], "document.inspect");
@@ -164,6 +171,8 @@ fn calls_to_the_window_carry_the_servers_roots() {
     assert_eq!(sent["write"].as_str().map(PathBuf::from), Some(work), "{reply}");
     assert!(bound.call("document.inspect", Value::Null).unwrap()["agentRoots"].is_object(), "no params: the roots still go");
     assert!(unbound.call("document.inspect", json!({})).unwrap()["agentRoots"].is_null(), "no roots given: none sent");
+    let reply = flagged.call("document.inspect", json!({})).unwrap();
+    assert!(reply["window"] == "document.inspect" && reply["agentRoots"].is_null(), "with the flag: the window's call, no roots: {reply}");
 }
 
 /// A saved agent folder that is relative matches no root: the window resolves it in its own working

@@ -148,6 +148,11 @@ pub struct LiveConfig {
     /// The folder agents use when the person chose none: `Documents/ArtCraft/Agents/WordCraft`;
     /// tests replace it.
     pub default_folder: Option<PathBuf>,
+    /// Whether calls to the window carry the roots ([`AGENT_ROOTS`]), so the window runs them only
+    /// while those are the roots it confines agents to (RFC-0015 §6): without the suite's `AI-MCP`
+    /// flag. With it the roots are for headless work only and the window confines calls to its own
+    /// agent folders, as before the person's own consent.
+    pub bind_roots: bool,
 }
 
 impl LiveConfig {
@@ -163,6 +168,7 @@ impl LiveConfig {
             launch_timeout: agents::LAUNCH_TIMEOUT,
             allowed: agents_allowed_now,
             default_folder: craft::control::agents::default_folder(APP_NAME),
+            bind_roots: true,
         }
     }
 
@@ -185,6 +191,7 @@ pub struct Live {
     read_root: Option<PathBuf>,
     write_root: Option<PathBuf>,
     allowed: fn(bool) -> bool,
+    bind_roots: bool,
 }
 
 /// A headless session confined to `folders`: never one without folders (rule 18).
@@ -205,7 +212,7 @@ fn headless(folders: &HeadlessFolders, author: Option<&str>) -> Result<Arc<Mutex
 
 impl Live {
     pub fn new(cfg: LiveConfig) -> Self {
-        let LiveConfig { config_dir, when_closed, read_root, write_root, author, launch, launch_timeout, allowed, default_folder } = cfg;
+        let LiveConfig { config_dir, when_closed, read_root, write_root, author, launch, launch_timeout, allowed, default_folder, bind_roots } = cfg;
         let consent = move |dir: &Path| {
             let saved = read_integrations(dir);
             Consent::new(allowed(saved.connect_agents), saved.agents)
@@ -219,7 +226,7 @@ impl Live {
         shared.launch = launch;
         shared.launch_timeout = launch_timeout;
         shared.default_folder = default_folder.clone();
-        Self { shared: agents::Live::new(shared), config_dir, default_folder, when_closed, read_root, write_root, allowed }
+        Self { shared: agents::Live::new(shared), config_dir, default_folder, when_closed, read_root, write_root, allowed, bind_roots }
     }
 }
 
@@ -228,7 +235,7 @@ impl Backend for Live {
         match self.shared.resolve()? {
             Route::Window(window) => {
                 let params = match (&self.read_root, &self.write_root) {
-                    (Some(read), Some(write)) => bound_to_roots(params, read, write)?,
+                    (Some(read), Some(write)) if self.bind_roots => bound_to_roots(params, read, write)?,
                     _ => params,
                 };
                 window.lock().unwrap_or_else(PoisonError::into_inner).call(method, params)

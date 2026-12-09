@@ -771,6 +771,79 @@ fn an_injected_click_never_lets_agents_in() {
     assert!(h.query_by_label_contains("Only you can change these settings").is_none(), "gone once the person left the page");
 }
 
+/// The Agents page on Let AI agents use this window, with agents let in.
+fn agents_page_let_in() -> egui_kittest::Harness<'static, WordApp> {
+    let mut a = app();
+    a.ui.integrations.connect_agents = true;
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    h
+}
+
+/// An agent can't keep the person from turning agents off: the person's own Space on Let AI agents
+/// use this window while an automation client floods the window with typing (so the person's key
+/// shares a pass with the client's input) still turns it off.
+#[test]
+fn the_person_turns_agents_off_while_an_agent_floods_the_window() {
+    use craft::ui::runtime::windows::WindowHost;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    const LABEL: &str = "Let AI agents use this window";
+    let mut h = agents_page_let_in();
+    h.get_by_role_and_label(Role::CheckBox, LABEL).focus();
+    options_frames(&mut h, 1);
+    let ctx = h.ctx.clone();
+    // One step a frame, so the client's typing outlasts the frames below.
+    let replies: Vec<_> = (0..50)
+        .map(|_| {
+            let (req, reply) = craft::automation::control::ControlRequest::new("ui.type", json!({"text": "x"}));
+            let _ = crate::control::handle(h.state_mut(), &ctx, &req);
+            reply
+        })
+        .collect();
+    options_frames(&mut h, 3);
+    let host = WindowHost::of(&ctx);
+    assert!(!host.injected_idle(), "the client is still typing");
+    h.key_press(egui::Key::Space);
+    options_frames(&mut h, 3);
+    assert!(!h.state().ui.integrations.connect_agents, "the person's Space turned agents off");
+    host.end_injection();
+    drop(replies);
+}
+
+/// Turning agents off applies even from a client's own click (it only gives up its access); what
+/// lets agents in is what an injected click can't change ([`an_injected_click_never_lets_agents_in`]).
+#[test]
+fn an_injected_click_may_turn_agents_off() {
+    use craft::ui::runtime::windows::WindowHost;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT as _, Queryable};
+    let mut h = agents_page_let_in();
+    let at = h.get_by_role_and_label(Role::CheckBox, "Let AI agents use this window").rect().center();
+    let ctx = h.ctx.clone();
+    let (req, _reply) = craft::automation::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
+    let _ = crate::control::handle(h.state_mut(), &ctx, &req);
+    let host = WindowHost::of(&ctx);
+    for _ in 0..200 {
+        options_frames(&mut h, 1);
+        if host.injected_idle() {
+            break;
+        }
+    }
+    host.end_injection();
+    options_frames(&mut h, 3);
+    assert!(!h.state().ui.integrations.connect_agents, "turned off");
+    assert!(h.query_by_label_contains("Only you can change these settings").is_none(), "and nothing was refused");
+}
+
 /// #7987: a hint sits under the setting it explains, not in a page footnote at the bottom.
 #[test]
 fn display_and_save_hints_sit_under_their_rows() {
