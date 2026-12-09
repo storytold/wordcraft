@@ -449,8 +449,8 @@ impl Component for TableBorders<'_> {
         if let Some(d) = &self.app.canvas.table_resize {
             let tg = &d.target;
             let plan = d.plan(self.mods);
-            let (left, top) = (tg.left(), tg.top());
-            let right = plan.widths.as_ref().map_or(tg.right(), |w| left + w.iter().sum::<f32>());
+            let top = tg.top();
+            let (left, right) = tg.planned_edges(&plan);
             let bottom =
                 top + tg.rows.iter().map(|r| plan.heights.iter().find(|(i, _)| *i == r.row).map_or(r.bottom - r.top, |(_, h)| *h)).sum::<f32>();
             let line = |a: Option<Pos2>, b: Option<Pos2>| {
