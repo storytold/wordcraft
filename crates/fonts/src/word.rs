@@ -85,6 +85,7 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
             return substitutes_by_name(first);
         }
     }
+    const APTOS: &[&str] = &["Inter", "Carlito", "Helvetica Neue", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans", "Source Sans 3"];
     const ARIAL: &[&str] = &["Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
     const ARIAL_UNICODE: &[&str] = &["Arial", "Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
     const TIMES: &[&str] = &["Liberation Serif", "Tinos", "Times", "Source Serif 4"];
@@ -169,6 +170,9 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
         return (ARABIC_SANS, true);
     }
     match f.as_str() {
+        // Aptos (and "Aptos Display", "Aptos Narrow"…): Inter first; not a metric twin, so it is still reported missing.
+        "aptos" => (APTOS, true),
+        _ if f.starts_with("aptos ") && !f.contains("serif") && !f.contains("mono") => (APTOS, true),
         "palatino linotype" | "book antiqua" | "palatino" => (PALATINO, true),
         "arial" | "helvetica" | "arial nova" => (ARIAL, true),
         "arial unicode ms" => (ARIAL_UNICODE, true),
@@ -946,6 +950,17 @@ mod tests {
             if r.substituted && metric_twins(family).any(|t| db.has_family(t)) {
                 assert!(metric_compatible(family, &r.face.family), "{family} → {}", r.face.family);
             }
+        }
+    }
+
+    #[test]
+    fn a_missing_aptos_is_drawn_in_inter_but_still_reported() {
+        for name in ["Aptos", "Aptos Display", "Aptos Narrow"] {
+            assert_eq!(substitutes(name).first(), Some(&"Inter"), "{name}");
+            assert!(!metric_compatible(name, "Inter"), "{name}");
+        }
+        for name in ["Aptos Serif", "Aptos Mono"] {
+            assert_ne!(substitutes(name).first(), Some(&"Inter"), "{name}");
         }
     }
 
