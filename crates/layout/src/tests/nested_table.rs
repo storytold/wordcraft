@@ -74,6 +74,8 @@ fn an_outer_table_still_moves_out_by_its_margin() {
     let mut d = document(0);
     let Some(Block::Table(t)) = d.body.first_mut().map(Arc::make_mut) else { panic!("table") };
     t.props.cell_margins = Some([0.0, MARGIN, 0.0, MARGIN]);
+    // An older-mode table moves out only with an explicit indent (#3407).
+    t.props.indent = Some(0.0);
     assert!(inset(&d).abs() < 0.01);
 }
 
@@ -82,7 +84,10 @@ fn a_table_at_the_top_of_a_text_box_still_moves_out_by_its_margin() {
     let mut d = Document::new();
     d.settings.compat_mode = 12;
     let inner = vec![para_block(Paragraph::with_text("Inner", Default::default()))];
-    let story = vec![Arc::new(Block::Table(table(200.0, MARGIN, inner))), para_block(Paragraph::with_text("After", Default::default()))];
+    let mut t = table(200.0, MARGIN, inner);
+    // An older-mode table moves out only with an explicit indent (#3407).
+    t.props.indent = Some(0.0);
+    let story = vec![Arc::new(Block::Table(t)), para_block(Paragraph::with_text("After", Default::default()))];
     let id = d.add_part(PartKind::TextBox, story);
     let shape = InlineObject::Shape {
         kind: ShapeKind::TextBox,
@@ -162,7 +167,10 @@ fn a_right_to_left_nested_table_keeps_its_edge_at_its_cells_text_on_the_right() 
 fn a_table_at_the_top_of_a_header_still_moves_out_by_its_margin() {
     let mut d = document(0);
     let inner = vec![para_block(Paragraph::with_text("Inner", Default::default()))];
-    let header = vec![Arc::new(Block::Table(table(200.0, MARGIN, inner))), para_block(Paragraph::with_text("After", Default::default()))];
+    let mut t = table(200.0, MARGIN, inner);
+    // An older-mode table moves out only with an explicit indent (#3407).
+    t.props.indent = Some(0.0);
+    let header = vec![Arc::new(Block::Table(t)), para_block(Paragraph::with_text("After", Default::default()))];
     let id = d.add_part(PartKind::Header, header);
     d.last_section.headers.default = Some(id);
     assert!(inset_in(&d, StoryRef::Part(id)).abs() < 0.01);
