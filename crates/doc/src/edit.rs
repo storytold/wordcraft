@@ -1372,9 +1372,14 @@ impl Document {
         let mut comments = BTreeMap::new();
         for (id, c) in &src.comments {
             if src.parts.get(&c.part).is_some_and(|p| p.kind == PartKind::Comment) {
-                notes.insert(c.part, self.try_add_part(PartKind::Comment, Vec::new())?);
+                let part = self.try_add_part(PartKind::Comment, Vec::new())?;
+                notes.insert(c.part, part);
                 let comment = self.next_comment_id().ok_or_else(|| DocError::Invalid("comment id space exhausted".into()))?;
                 comments.insert(*id, comment);
+                // Reserve now: `next_comment_id` consults `self.comments`, and the relinking pass
+                // below fills this map only later. Without this, two imports into an empty default
+                // space both take id 0 and the second overwrites the first.
+                self.comments.insert(comment, crate::Comment { parent: None, part, durable_id: None, ..c.clone() });
             }
         }
         let boxes: BTreeMap<u32, Part> = src.parts.iter().filter(|(_, p)| p.kind == PartKind::TextBox).map(|(k, p)| (*k, p.clone())).collect();

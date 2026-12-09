@@ -309,11 +309,12 @@ pub fn status(app: &WordApp, ui: &mut Ui) {
 }
 
 /// Others' selections (shaded in their colours), carets (a bar with their name) and recent
-/// edits (a fading mark). `scale(page, page rect)` is the page's screen scale.
-pub fn paint_remote(app: &WordApp, painter: &Painter, layout: &DocLayout, rects: &[Rect], scale: &dyn Fn(usize, Rect) -> f32) {
+/// edits (a fading mark). `placements` pairs each visible page's document index with its
+/// screen rectangle; `scale(page, page rect)` is the page's screen scale.
+pub fn paint_remote(app: &WordApp, painter: &Painter, layout: &DocLayout, placements: &[(usize, Rect)], scale: &dyn Fn(usize, Rect) -> f32) {
     let to_screen = |pi: usize, x: f32, y: f32, w: f32, h: f32| -> Option<Rect> {
-        let pr = *rects.get(pi)?;
-        let s = scale(pi, pr);
+        let (_, pr) = placements.iter().find(|(page, _)| *page == pi)?;
+        let s = scale(pi, *pr);
         Some(Rect::from_min_size(pos2(pr.min.x + x * s, pr.min.y + y * s), vec2(w * s, h * s)))
     };
     let now = crate::now_ms();

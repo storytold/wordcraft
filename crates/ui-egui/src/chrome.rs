@@ -334,10 +334,19 @@ impl WordApp {
         // frames) must also invalidate it, or the memo serves stale controls (#8297).
         crate::chat_ui::has_button(self).hash(&mut h);
         self.collab.chat.unread.hash(&mut h);
-        if (wordcraft_engine::cmd::now_ms() as f64) < self.collab.chat.flash_until {
+        if crate::now_ms() < self.collab.chat.flash_until {
             return None;
         }
-        self.session.active_room().map(|room| room.peers().into_iter().map(|peer| (peer.client_id, peer.user)).collect::<Vec<_>>()).hash(&mut h);
+        // `User` is not `Hash`, and its peer list changes when someone joins or leaves; hash
+        // the stable identity fields instead so the memo invalidates on participant changes.
+        if let Some(room) = self.session.active_room() {
+            for peer in room.peers() {
+                peer.client_id.hash(&mut h);
+                peer.user.id.hash(&mut h);
+                peer.user.name.hash(&mut h);
+                peer.user.color.hash(&mut h);
+            }
+        }
         self.chrome.title_fit.step().hash(&mut h);
         self.chrome.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);

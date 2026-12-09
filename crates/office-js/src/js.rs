@@ -1054,7 +1054,7 @@ async fn load_settings() -> Result<(), JsValue> {
         .first()
         .and_then(Json::as_object)
         .cloned()
-        .ok_or_else(|| js_sys::Error::new("The host did not return settings").into())?;
+        .ok_or_else(|| JsValue::from(js_sys::Error::new("The host did not return settings")))?;
     SETTINGS.with(|s| *s.borrow_mut() = saved);
     Ok(())
 }

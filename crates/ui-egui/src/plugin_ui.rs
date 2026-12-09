@@ -200,8 +200,9 @@ pub struct Install {
     pending: Option<std::sync::mpsc::Receiver<Result<Done, String>>>,
     /// The last install's (or load's) outcome: `Ok(message)` or `Err(error)`.
     pub outcome: Option<Result<String, String>>,
-    /// A download whose version an installed add-in that needs it doesn't accept: what to say.
-    pub confirm_update: Option<(wordcraft_plugin::install::Fetched, String, Vec<String>)>,
+    /// A download whose version an installed add-in that needs it doesn't accept: what to say,
+    /// and the conflicts the user actually confirmed (identities, not just display messages).
+    pub confirm_update: Option<(wordcraft_plugin::install::Fetched, String, Vec<wordcraft_plugin::requires::Conflict>)>,
     /// The add-ins an add-in needs, offered for installing ("Install it too?").
     pub offer: Option<Offer>,
     /// Turning off or unloading an add-in others need: asking first.
@@ -225,10 +226,14 @@ pub struct ConfirmOff {
 
 /// What a download thread hands back.
 enum Done {
-    /// Downloaded; the add-ins that need it don't accept its version (the messages).
-    Conflicts(Box<wordcraft_plugin::install::Fetched>, Vec<String>),
-    /// Unpacked into this folder.
-    Unpacked(std::path::PathBuf, bool),
+    /// Downloaded; the add-ins that need it don't accept its version.
+    Conflicts(Box<wordcraft_plugin::install::Fetched>, Vec<wordcraft_plugin::requires::Conflict>),
+    /// Unpacked into this folder, with the conflicts the user confirmed before unpacking.
+    Unpacked {
+        dir: std::path::PathBuf,
+        confirmed: Vec<wordcraft_plugin::requires::Conflict>,
+        fetched: Option<Box<wordcraft_plugin::install::Fetched>>,
+    },
     /// Required add-ins: per add-in, its folder and release, or why it failed.
     Requirements(Vec<(String, Result<(std::path::PathBuf, Option<String>), String>)>),
 }
@@ -286,9 +291,9 @@ pub fn start_install(app: &mut WordApp, url: &str) {
         let fetched = wordcraft_plugin::install::fetch(&url, None)?;
         let conflicts = wordcraft_plugin::conflicts(&fetched.manifest);
         if !conflicts.is_empty() {
-            return Ok(Done::Conflicts(Box::new(fetched), conflicts.into_iter().map(|c| c.message).collect()));
+            return Ok(Done::Conflicts(Box::new(fetched), conflicts));
         }
-        fetched.unpack(&root).map(|dir| Done::Unpacked(dir, false))
+        fetched.unpack(&root).map(|dir| Done::Unpacked { dir, confirmed: Vec::new(), fetched: Some(Box::new(fetched)) })
     });
 }
 
@@ -345,10 +350,23 @@ pub fn can_install_missing(id: &str) -> bool {
     wordcraft_plugin::missing(id).iter().any(|m| !m.optional && m.github.is_some())
 }
 
+/// A conflict's identity: two dependents can print the same message (#8297).
+fn conflict_id(c: &wordcraft_plugin::requires::Conflict) -> (&str, &str, &str) {
+    (c.dependent.as_str(), c.need.as_str(), c.version.as_str())
+}
+
+/// Current conflicts the user has not confirmed yet, compared by identity, not by display text.
+fn newly_blocked(
+    current: &[wordcraft_plugin::requires::Conflict],
+    confirmed: &[wordcraft_plugin::requires::Conflict],
+) -> Vec<wordcraft_plugin::requires::Conflict> {
+    current.iter().filter(|c| !confirmed.iter().any(|k| conflict_id(k) == conflict_id(c))).cloned().collect()
+}
+
 /// Loads an add-in unpacked by a download thread, carrying any checked user consent.
 fn load_unpacked(app: &mut WordApp, dir: &std::path::Path, force: bool) -> Result<Value, String> {
-    // Ordinary installs keep the engine's conflict check; only a user-confirmed update bypasses
-    // the conflicts that were shown to them. Newly appeared conflicts get a separate prompt.
+    // Ordinary installs keep the engine's conflict check; only conflicts confirmed against the
+    // current state bypass it. Newly appeared conflicts get a separate prompt before loading.
     app.run("plugins.load", json!({"path": dir, "force": force}))
 }
 
@@ -452,12 +470,29 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
     app.plugin_install.pending = None;
     match result {
         Err(e) => app.plugin_install.outcome = Some(Err(e)),
-        Ok(Done::Conflicts(fetched, why)) => {
+        Ok(Done::Conflicts(fetched, conflicts)) => {
             let name = format!("{} {}", fetched.manifest.name, fetched.manifest.version);
+            let why: Vec<String> = conflicts.iter().map(|c| c.message.clone()).collect();
             let text = crate::i18n::fmt(tl!("{why}. Install {name} anyway?"), &[("why", &why.join("; ")), ("name", name.trim())]);
-            app.plugin_install.confirm_update = Some((*fetched, text, why));
+            app.plugin_install.confirm_update = Some((*fetched, text, conflicts));
         }
-        Ok(Done::Unpacked(dir, force)) => {
+        Ok(Done::Unpacked { dir, confirmed, fetched }) => {
+            // Recheck at load, not just when the prompt was shown: another dependent can be
+            // activated while the download unpacks, and `force` would bypass its conflict (#8297).
+            let current: Vec<wordcraft_plugin::requires::Conflict> =
+                fetched.as_ref().map(|f| wordcraft_plugin::conflicts(&f.manifest)).unwrap_or_default();
+            let new = newly_blocked(&current, &confirmed);
+            if !new.is_empty()
+                && let Some(fetched) = fetched
+            {
+                settle_update(&dir, false);
+                let name = format!("{} {}", fetched.manifest.name, fetched.manifest.version);
+                let why: Vec<String> = new.iter().map(|c| c.message.clone()).collect();
+                let text = crate::i18n::fmt(tl!("{why}. Install {name} anyway?"), &[("why", &why.join("; ")), ("name", name.trim())]);
+                app.plugin_install.confirm_update = Some((*fetched, text, current));
+                return;
+            }
+            let force = !confirmed.is_empty();
             let outcome =
                 load_unpacked(app, &dir, force).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
             settle_update(&dir, outcome.is_ok());
@@ -565,15 +600,15 @@ pub fn install_row(app: &mut WordApp, ui: &mut Ui) {
                     && let Some((fetched, _, confirmed)) = app.plugin_install.confirm_update.take()
                     && let Some(root) = install_root(app)
                 {
-                    let current_conflicts: Vec<String> = wordcraft_plugin::conflicts(&fetched.manifest).into_iter().map(|c| c.message).collect();
-                    let newly_blocked: Vec<String> = current_conflicts.iter().cloned().filter(|message| !confirmed.contains(message)).collect();
-                    if newly_blocked.is_empty() {
-                        spawn(app, move || fetched.unpack(&root).map(|dir| Done::Unpacked(dir, true)));
+                    let current: Vec<wordcraft_plugin::requires::Conflict> = wordcraft_plugin::conflicts(&fetched.manifest);
+                    let new = newly_blocked(&current, &confirmed);
+                    if new.is_empty() {
+                        spawn(app, move || fetched.unpack(&root).map(|dir| Done::Unpacked { dir, confirmed, fetched: Some(Box::new(fetched)) }));
                     } else {
                         let name = format!("{} {}", fetched.manifest.name, fetched.manifest.version);
-                        let text =
-                            crate::i18n::fmt(tl!("{why}. Install {name} anyway?"), &[("why", &newly_blocked.join("; ")), ("name", name.trim())]);
-                        app.plugin_install.confirm_update = Some((fetched, text, current_conflicts));
+                        let why: Vec<String> = new.iter().map(|c| c.message.clone()).collect();
+                        let text = crate::i18n::fmt(tl!("{why}. Install {name} anyway?"), &[("why", &why.join("; ")), ("name", name.trim())]);
+                        app.plugin_install.confirm_update = Some((fetched, text, current));
                     }
                 }
                 if ui.button(tl!("Cancel")).clicked() {
@@ -787,5 +822,22 @@ pub fn page(app: &mut WordApp, ui: &mut Ui, commands: bool) {
     ui.add_space(4.0);
     if ui.button(tl!("Load Add-in…")).on_hover_text(tl!("Pick the add-in's plugin.json or manifest.xml")).clicked() {
         load_from_file(app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_plugin::requires::Conflict;
+
+    #[test]
+    fn confirmed_conflicts_are_matched_by_identity_not_display_text() {
+        let a =
+            Conflict { dependent: "A".into(), need: "^1.0".into(), version: "2.0".into(), message: "Reports needs X ^1.0; 2.0 doesn't match".into() };
+        let same = a.clone();
+        let other = Conflict { dependent: "B".into(), ..a.clone() };
+        assert!(newly_blocked(&[same], &[a.clone()]).is_empty(), "the same dependent is already confirmed");
+        let new = newly_blocked(&[other], &[a]);
+        assert_eq!(new.len(), 1, "a different dependent needs its own confirmation even with the same message");
     }
 }

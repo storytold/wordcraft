@@ -984,6 +984,27 @@ fn a_table_nested_deeper_than_the_paragraph_walk_is_never_removed_whole() {
     assert!(d.body.get(1).is_some_and(|b| b.as_table().is_some()), "a table with paragraphs the walk never saw was removed");
 }
 #[test]
+fn adopting_two_comments_reserves_each_id_in_default_and_room_spaces() {
+    use crate::Comment;
+    for start in [0, crate::IdSpace::BLOCK] {
+        let mut ours = doc(&["ours"]);
+        ours.set_id_space(crate::IdSpace::new(start));
+        let mut theirs = doc(&["theirs"]);
+        for author in ["A", "B"] {
+            let part = theirs.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text(author, CharProps::default()))]);
+            theirs.comments.insert(theirs.comments.len() as u32, Comment { author: author.into(), part, ..Comment::default() });
+        }
+        ours.adopt(theirs).unwrap();
+        let ids: Vec<u32> = ours.comments.keys().copied().collect();
+        assert_eq!(ids.len(), 2, "both imported comments survive in id space starting at {start}");
+        assert_ne!(ids[0], ids[1], "each import reserves its id before the next allocation (start {start})");
+        let mut authors: Vec<&str> = ids.iter().map(|id| ours.comments[id].author.as_str()).collect();
+        authors.sort_unstable();
+        assert_eq!(authors, ["A", "B"]);
+    }
+}
+
+#[test]
 fn adopting_a_document_renumbers_what_it_refers_to() {
     use crate::para::NoteKind;
     use crate::{Comment, Revision, RevisionKind};
