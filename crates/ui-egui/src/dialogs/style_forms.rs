@@ -23,7 +23,7 @@ use egui::{Context, Ui};
 use serde_json::{Value, json};
 use wordcraft_geom::Unit;
 
-use super::host::{DialogHooks, Settle, open_with};
+use super::host::{DialogHooks, Settle, open_with, run_as_one_step};
 use super::styles::{ManageStylesDialog, label};
 use crate::WordApp;
 
@@ -63,6 +63,11 @@ pub(crate) struct ModifyStyleForm {
     tab: u8,
     /// Interface measurement unit for length fields.
     unit: Unit,
+    /// "New documents based on this template": OK also saves the style in the Normal template
+    /// (`styles.setDefault`, #4237); off, the change is this document's only.
+    new_documents: bool,
+    /// The fields as the dialog opened: OK sends only what changed since (#4237 review, #5833).
+    start: Option<Box<ModifyStyleForm>>,
 }
 
 impl ModifyStyleForm {
@@ -83,7 +88,7 @@ impl ModifyStyleForm {
             other => (None, Some(other)),
         };
         let (vl, vr) = rp.visual_indents();
-        Some(ModifyStyleForm {
+        let form = ModifyStyleForm {
             id: id.into(),
             name: st.name.clone(),
             font: rc.font,
@@ -106,44 +111,38 @@ impl ModifyStyleForm {
             bidi: rp.bidi,
             tab: 0,
             unit: app.session.units(),
-        })
+            new_documents: false,
+            start: None,
+        };
+        Some(ModifyStyleForm { start: Some(Box::new(form.clone())), ..form })
     }
 
-    /// The `styles.modify` parameters for fields that changed since `start`; `font` and `start_font` are the family
-    /// names as the document stores them. Returns `None` when nothing changed so an untouched OK leaves the style's
-    /// own properties and base-style inheritance intact (#5833).
-    fn params(&self, start: &ModifyStyleForm, font: &str, start_font: &str) -> Option<Value> {
-        let mut params = serde_json::Map::new();
-        params.insert("style".into(), json!(self.id));
-        if self.name != start.name {
-            params.insert("name".into(), json!(self.name));
-        }
+    /// Builds `(name_changed, chr, para)` diffs against `self.start`; `font` is the family as the document stores it.
+    fn diff_parts(&self, font: &str, font_changed: bool) -> (bool, serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
+        let w = self.start.as_deref();
+        let name_changed = w.is_none_or(|w| w.name != self.name);
         let mut chr = serde_json::Map::new();
-        if font != start_font {
+        if font_changed {
             chr.insert("font".into(), json!(font));
         }
-        if (self.size - start.size).abs() > 1e-3 {
+        if w.is_none_or(|w| (self.size - w.size).abs() > 1e-3) {
             chr.insert("size".into(), json!(self.size));
         }
-        if self.bold != start.bold {
+        if w.is_none_or(|w| w.bold != self.bold) {
             chr.insert("bold".into(), json!(self.bold));
         }
-        if self.italic != start.italic {
+        if w.is_none_or(|w| w.italic != self.italic) {
             chr.insert("italic".into(), json!(self.italic));
         }
-        if self.color != start.color {
-            if let Some(c) = wordcraft_doc::Rgb::parse(&self.color) {
-                chr.insert("color".into(), json!({"Rgb": [c.0, c.1, c.2]}));
-            } else if self.color.eq_ignore_ascii_case("auto") {
-                chr.insert("color".into(), json!("Auto"));
-            }
+        // Automatic too, as the Font dialog sends it; an unparsable colour sends none.
+        if w.is_none_or(|w| w.color != self.color)
+            && let Some(c) = wordcraft_doc::TextColor::parse(&self.color).and_then(|c| serde_json::to_value(c).ok())
+        {
+            chr.insert("color".into(), c);
         }
-        if !chr.is_empty() {
-            params.insert("chr".into(), Value::Object(chr));
-        }
+        let mut para = serde_json::Map::new();
         if !self.is_char {
-            let mut para = serde_json::Map::new();
-            if self.align != start.align {
+            if w.is_none_or(|w| w.align != self.align) {
                 let logical_align = if self.bidi {
                     match self.align.as_str() {
                         "left" => "right",
@@ -155,9 +154,9 @@ impl ModifyStyleForm {
                 };
                 para.insert("align".into(), json!(logical_align));
             }
-            let left_changed = (self.left - start.left).abs() > 1e-3;
-            let right_changed = (self.right - start.right).abs() > 1e-3;
-            let first_changed = (self.first - start.first).abs() > 1e-3;
+            let left_changed = w.is_none_or(|w| (self.left - w.left).abs() > 1e-3);
+            let right_changed = w.is_none_or(|w| (self.right - w.right).abs() > 1e-3);
+            let first_changed = w.is_none_or(|w| (self.first - w.first).abs() > 1e-3);
             if self.bidi {
                 if left_changed {
                     para.insert("indentRight".into(), json!(self.left));
@@ -176,13 +175,13 @@ impl ModifyStyleForm {
             if first_changed {
                 para.insert("indentFirst".into(), json!(self.first));
             }
-            if (self.before - start.before).abs() > 1e-3 {
+            if w.is_none_or(|w| (self.before - w.before).abs() > 1e-3) {
                 para.insert("spaceBefore".into(), json!(self.before));
             }
-            if (self.after - start.after).abs() > 1e-3 {
+            if w.is_none_or(|w| (self.after - w.after).abs() > 1e-3) {
                 para.insert("spaceAfter".into(), json!(self.after));
             }
-            let line_changed = match (self.line, start.line) {
+            let line_changed = match (self.line, w.and_then(|w| w.line)) {
                 (Some(now), Some(was)) => (now - was).abs() > 1e-3,
                 (Some(_), None) => true,
                 _ => false,
@@ -190,9 +189,35 @@ impl ModifyStyleForm {
             if line_changed && let Some(line) = self.line {
                 para.insert("lineSpacing".into(), json!({"rule": "multiple", "value": line}));
             }
-            if !para.is_empty() {
-                params.insert("para".into(), Value::Object(para));
-            }
+        }
+        (name_changed, chr, para)
+    }
+
+    /// The `styles.modify` parameters; `font` is the family as the document stores it. Only what changed since the
+    /// dialog opened: it shows the style's resolved formatting, and sending it all would give the style a font and
+    /// size of its own, in this document and, saved for new documents, in those; and a change made meanwhile (an
+    /// agent) stays on the fields the user left alone (#4237 review).
+    #[cfg(test)]
+    fn params(&self, font: &str) -> Value {
+        let font_changed = self.start.as_deref().is_none_or(|w| w.font != self.font);
+        let (_, chr, para) = self.diff_parts(font, font_changed);
+        json!({"style": self.id, "name": self.name, "chr": chr, "para": para})
+    }
+
+    /// The `styles.modify` parameters for fields that changed since `start`, or `None` when nothing changed so an
+    /// untouched OK leaves the style's own properties and base-style inheritance intact (#5833).
+    fn edited_params(&self, font: &str, start_font: &str) -> Option<Value> {
+        let (name_changed, chr, para) = self.diff_parts(font, font != start_font);
+        let mut params = serde_json::Map::new();
+        params.insert("style".into(), json!(self.id));
+        if name_changed {
+            params.insert("name".into(), json!(self.name));
+        }
+        if !chr.is_empty() {
+            params.insert("chr".into(), Value::Object(chr));
+        }
+        if !para.is_empty() {
+            params.insert("para".into(), Value::Object(para));
         }
         (params.len() > 1).then_some(Value::Object(params))
     }
@@ -208,8 +233,6 @@ enum Request {
 pub(crate) struct ModifyStyleDialog {
     id: DialogId,
     form: ModifyStyleForm,
-    /// Snapshot of the form as opened, used to send only edited properties on OK (#5833).
-    start: ModifyStyleForm,
     held: HeldAnswer<ModifyStyleForm>,
     catalog: Arc<Catalog>,
     settings: FontPickerSettings,
@@ -248,7 +271,6 @@ fn modify_dialog(app: &mut WordApp, id: &str) -> Option<ModifyStyleDialog> {
     // PLAN: assumed `WordApp::font_catalog(&self) -> Arc<Catalog>` and `WordApp::font_picker_settings(&self) -> FontPickerSettings` (ribbon-w11, rb.A5).
     Some(ModifyStyleDialog {
         id: dialog_id(MODIFY_KEY),
-        start: form.clone(),
         form,
         held: HeldAnswer::default(),
         catalog: app.font_catalog(),
@@ -398,6 +420,7 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
         }
         _ => {}
     }
+    Checkbox::new(Bind::bound(&mut form.new_documents)).label(label(tl!("New documents based on this template"))).id_salt("newDocuments").show(ui);
 }
 
 impl StackDialog for ModifyStyleDialog {
@@ -459,6 +482,7 @@ impl StackDialog for ModifyStyleDialog {
                 let tab = value.as_u64().and_then(|t| u8::try_from(t).ok()).filter(|&t| t == 0 || (t == 1 && !f.is_char)).ok_or_else(wrong)?;
                 f.tab = tab;
             }
+            "newDocuments" => f.new_documents = value.as_bool().ok_or_else(wrong)?,
             _ => return Err(format!("unknown field {field}")),
         }
         Ok(())
@@ -483,6 +507,7 @@ impl StackDialog for ModifyStyleDialog {
             "isChar": f.is_char,
             "bidi": f.bidi,
             "tab": f.tab,
+            "newDocuments": f.new_documents,
         }))
     }
 }
@@ -503,7 +528,6 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     let Some(d) = app.dialog_host.get_mut_by_id::<ModifyStyleDialog>(id) else { return Settle::Done };
     let requests = std::mem::take(&mut d.requests);
     let settings = d.settings.clone();
-    let start = d.start.clone();
     let filed = d.held.take();
     for Request::AddFont in requests {
         let _ = app.run("font.add", json!({}));
@@ -511,11 +535,17 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     app.set_font_picker_settings(settings);
     if let Some(form) = filed {
         let font = app.previews.font_stored(&form.font);
-        let start_font = app.previews.font_stored(&start.font);
-        let answer = match form.params(&start, &font, &start_font) {
-            Some(params) => app.run("styles.modify", params).map(|_| ()).map_err(label),
-            None => Ok(()),
-        };
+        let start_font = form.start.as_deref().map(|s| app.previews.font_stored(&s.font)).unwrap_or_default();
+        // New documents too: in the same step, so a template that can't be saved changes nothing here either and the
+        // dialog stays open with the user's edits (#4237 review).
+        let mut commands = Vec::new();
+        if let Some(params) = form.edited_params(&font, &start_font) {
+            commands.push(("styles.modify".to_string(), params));
+        }
+        if form.new_documents {
+            commands.push(("styles.setDefault".to_string(), json!({"style": form.id, "scope": "new"})));
+        }
+        let answer = if commands.is_empty() { Ok(()) } else { run_as_one_step(app, commands).map_err(label) };
         if answer.is_ok()
             && let Some(parent) = app.dialog_host.stack().parent(id)
             && let Some(manage) = app.dialog_host.get_mut_by_id::<ManageStylesDialog>(parent)
@@ -576,4 +606,71 @@ fn new_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
         d.answer_ok(answer);
     }
     Settle::Keep
+}
+
+#[cfg(test)]
+mod tests {
+    use wordcraft_doc::{Document, TextColor};
+
+    use super::*;
+
+    fn app() -> WordApp {
+        WordApp::new(wordcraft_engine::Session::new(Document::new()), crate::Services::default())
+    }
+
+    fn keys(v: &Value, part: &str) -> Vec<String> {
+        v[part].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    /// The dialog shows the resolved formatting, so sending it all would give Strong a font and size of its own.
+    #[test]
+    fn modify_style_saves_only_what_was_changed() {
+        let a = app();
+        let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
+        form.italic = true;
+        let params = form.params("Calibri");
+        assert_eq!(keys(&params, "chr"), ["italic"], "{params}");
+        assert!(keys(&params, "para").is_empty(), "{params}");
+    }
+
+    #[test]
+    fn modify_style_sets_colour_back_to_automatic() {
+        let mut a = app();
+        a.run("styles.modify", json!({"style": "Strong", "chr": {"color": "FF0000"}})).unwrap();
+        let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
+        form.color = "auto".into();
+        a.run("styles.modify", form.params("Calibri")).unwrap();
+        assert_eq!(a.session.doc.styles.get("Strong").and_then(|s| s.chr.color), Some(TextColor::Auto));
+    }
+
+    #[test]
+    fn modify_style_sends_each_changed_field() {
+        let mut a = app();
+        a.run("styles.modify", json!({"style": "Heading1", "chr": {"bold": true}})).unwrap();
+        let font = a.session.doc.styles.get("Heading1").and_then(|s| s.chr.font.clone());
+        let mut form = ModifyStyleForm::read(&a, "Heading1").expect("Heading1");
+        form.size = 23.0;
+        form.bold = false;
+        form.color = "00FF00".into();
+        form.before = 7.0;
+        form.after = 9.0;
+        a.run("styles.modify", form.params("Calibri")).unwrap();
+        let st = a.session.doc.styles.get("Heading1").expect("Heading1");
+        assert_eq!((st.chr.size, st.chr.bold), (Some(23.0), Some(false)));
+        assert_eq!(st.chr.color, Some(TextColor::Rgb(wordcraft_doc::Rgb(0, 255, 0))));
+        assert_eq!((st.para.space_before, st.para.space_after), (Some(7.0), Some(9.0)));
+        assert_eq!(st.chr.font, font, "the font was left alone");
+    }
+
+    /// A change made while the dialog is open (an agent over the control channel) stays on fields the user left alone.
+    #[test]
+    fn modify_style_keeps_changes_made_while_it_is_open() {
+        let mut a = app();
+        let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
+        form.italic = true;
+        a.run("styles.modify", json!({"style": "Strong", "chr": {"size": 30.0}})).unwrap();
+        a.run("styles.modify", form.params("Calibri")).unwrap();
+        let st = a.session.doc.styles.get("Strong").expect("Strong");
+        assert_eq!((st.chr.italic, st.chr.size), (Some(true), Some(30.0)), "the size set meanwhile stays");
+    }
 }

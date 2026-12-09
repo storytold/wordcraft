@@ -27,6 +27,16 @@ pub fn user_dict_path() -> Option<PathBuf> {
     wordcraft_control_key::settings_dir().map(|b| b.join(wordcraft_engine::Session::USER_DICT_FILE))
 }
 
+/// `Normal.dotx` in the settings folder: the Normal template new documents start from (#4237).
+/// Runs without preferences have none, so they use the built-in formatting and never change it.
+pub fn normal_store() -> Option<std::sync::Arc<dyn wordcraft_engine::normal_template::NormalStore>> {
+    if !enabled() {
+        return None;
+    }
+    let dir = wordcraft_control_key::settings_dir()?;
+    Some(wordcraft_engine::normal_template::FileStore::in_dir(&dir))
+}
+
 /// Opens the settings store in the settings folder, or in memory when `enabled` is false or there
 /// is no folder. On a first run after the move from `ui.json` the old file's settings are
 /// imported, and its window entry goes into `placement`, which `LegacyFile::parse` cannot reach.
