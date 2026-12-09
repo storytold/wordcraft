@@ -290,7 +290,23 @@ fn settle(app: &mut WordApp, ctx: &Context, id: DialogId) -> Settle {
                 }
             }
             Request::Move(style, up) => {
-                let _ = app.run("styles.setPriority", json!({"style": style, "move": if up { "up" } else { "down" }}));
+                let moved = app.run("styles.setPriority", json!({"style": style, "move": if up { "up" } else { "down" }}));
+                if moved.is_ok_and(|out| out["changed"].as_array().is_some_and(|c| !c.is_empty())) {
+                    // The row moved away from the button that has the focus: the list follows it, and a screen
+                    // reader hears where the style now is (rule 21).
+                    let list = wordcraft_engine::cmd::para::manage_list(&app.session, false);
+                    let rows = list.as_array().map(Vec::as_slice).unwrap_or_default();
+                    if let Some(at) = rows.iter().position(|x| text_of(x, "id") == style) {
+                        let said = crate::i18n::fmt_plain(
+                            tl!("{style}: place {n} of {count} in the recommended order."),
+                            &[("style", &text_of(&rows[at], "name")), ("n", &(at + 1).to_string()), ("count", &rows.len().to_string())],
+                        );
+                        craft::ui::contract::announce(ctx, said, craft::ui::contract::Politeness::Polite);
+                    }
+                    if let Some(d) = app.dialog_host.get_mut_by_id::<ManageStylesDialog>(id) {
+                        d.revealed.clear();
+                    }
+                }
             }
             Request::Modify(style) => {
                 super::style_forms::open_modify_child(app, &style, id);

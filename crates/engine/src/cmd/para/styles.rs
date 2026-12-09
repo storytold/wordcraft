@@ -604,9 +604,8 @@ pub(super) fn set_visibility(s: &mut Session, v: &Value) -> CmdResult {
 /// and Manage Styles follow (`w:uiPriority`). Either `priority` gives the value, or `move` takes
 /// the style one place up or down that order, or to its start or end.
 ///
-/// A move changes as few styles as it can: the moved style takes the lowest value that puts it
-/// in its new place, and a style after it is given a higher value only where it would otherwise
-/// come before the one ahead of it (styles of one value are in name order).
+/// A move keeps every value between 0 and 99 and writes few styles: see [`plan_move`]. `changed`
+/// lists every style whose value was written, the other half of a linked pair included.
 pub(super) fn set_priority(s: &mut Session, v: &Value) -> CmdResult {
     let id = style_id(s, p::req_str(v, "style")?)?;
     let (value, mv) = (v.get("priority").filter(|x| !x.is_null()), p::str(v, "move"));
@@ -635,43 +634,99 @@ pub(super) fn set_priority(s: &mut Session, v: &Value) -> CmdResult {
             if to != at {
                 let moved = order.remove(at);
                 order.insert(to, moved);
-                // Walk the new order, keeping each style's value while it still comes after the one before it.
-                let mut prev: Option<(u32, String)> = None;
-                for (k, st) in order.iter().enumerate() {
-                    let (mut pri, name) = super::lists::recommended_key(st);
-                    if k == to {
-                        // The moved style starts from the lowest value its place allows.
-                        pri = prev.as_ref().map_or(0, |(pp, _)| *pp);
-                    }
-                    if let Some((pp, pn)) = &prev
-                        && (pri, &name) <= (*pp, pn)
-                    {
-                        pri = if name > *pn { *pp } else { pp + 1 };
-                    }
-                    if st.priority != Some(pri) && (k == to || pri != st.priority.unwrap_or(99)) {
-                        changed.push((st.id.clone(), pri));
-                    }
-                    prev = Some((pri, name));
-                }
+                changed = plan_move(&order, to)
+                    .ok_or_else(|| CmdError::Params("the styles have no room left between priorities 0 and 99 for this order".into()))?;
             }
         }
         _ => return Err(CmdError::Params("give `priority` or `move`".into())),
     }
     let sheet = Arc::make_mut(&mut s.doc.styles);
+    // Every style written, a linked half included.
+    let mut written: Vec<String> = Vec::new();
     for (sid, pri) in &changed {
         // A linked pair is one entry in the list: its other half keeps the same value.
         let linked = sheet.get(sid).and_then(|st| st.linked.clone());
         for x in std::iter::once(sid.clone()).chain(linked) {
-            if let Some(st) = sheet.get_mut(&x) {
+            if let Some(st) = sheet.get_mut(&x)
+                && st.priority != Some(*pri)
+            {
                 st.priority = Some(*pri);
+                written.push(x);
             }
         }
     }
-    let out = json!({"style": id, "priority": sheet.get(&id).and_then(|st| st.priority), "changed": changed.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>()});
-    if !changed.is_empty() {
+    let out = json!({"style": id, "priority": sheet.get(&id).and_then(|st| st.priority), "changed": written});
+    if !written.is_empty() {
         touch_all(s);
     }
     Ok(out)
+}
+
+/// The priorities to write so that `order` (the recommended list with the style at `to` just
+/// moved there) is the order the list and the gallery show: each style's id and new value.
+/// `None` when the order needs more than the values 0 to 99.
+///
+/// A style keeps its value where it can. Styles are pushed either down the list (later styles
+/// take higher values) or up it (earlier styles take lower ones), whichever stays in range and
+/// writes fewer; when neither does, every style is numbered again from 0.
+fn plan_move(order: &[&Style], to: usize) -> Option<Vec<(String, u32)>> {
+    let value = |k: usize| i64::from(order[k].priority.unwrap_or(99));
+    // Whether the style at `k` may share a value with the one after it and still come first. The
+    // list compares names without case and the gallery with it: beside the moved style both must
+    // agree, so the two show the same order.
+    let ties = |k: usize| {
+        let (a, b) = (order[k], order[k + 1]);
+        a.name.to_lowercase() < b.name.to_lowercase() && (a.name < b.name || (k != to && k + 1 != to))
+    };
+    let n = order.len();
+    let down = |keep: bool| {
+        let mut out = vec![0i64; n];
+        for k in 0..n {
+            let prev = k.checked_sub(1).map(|j| out[j]);
+            // The moved style starts from the lowest value its place allows.
+            let mut pri = if keep && k != to { value(k) } else { prev.unwrap_or(0) };
+            if let Some(pp) = prev
+                && (pri < pp || (pri == pp && !ties(k - 1)))
+            {
+                pri = if ties(k - 1) { pp } else { pp + 1 };
+            }
+            out[k] = pri;
+        }
+        out
+    };
+    let up = || {
+        let mut out = vec![0i64; n];
+        for k in (0..n).rev() {
+            let next = (k + 1 < n).then(|| out[k + 1]);
+            // The moved style starts from the highest value its place allows.
+            let mut pri = if k == to { next.unwrap_or(99) } else { value(k) };
+            if let Some(np) = next
+                && (pri > np || (pri == np && !ties(k)))
+            {
+                pri = if ties(k) { np } else { np - 1 };
+            }
+            out[k] = pri;
+        }
+        out
+    };
+    let writes = |plan: &[i64]| -> Vec<(String, u32)> {
+        (0..n)
+            // The moved style always has its value stored; another only when its value changes.
+            .filter(|&k| if k == to { order[k].priority.map(i64::from) != Some(plan[k]) } else { plan[k] != value(k) })
+            .map(|k| (order[k].id.clone(), plan[k] as u32))
+            .collect()
+    };
+    let in_range = |plan: &[i64]| plan.iter().all(|p| (0..=99).contains(p));
+    let mut best: Option<Vec<(String, u32)>> = None;
+    for plan in [down(true), up()] {
+        if in_range(&plan) {
+            let w = writes(&plan);
+            if best.as_ref().is_none_or(|b| w.len() < b.len()) {
+                best = Some(w);
+            }
+        }
+    }
+    best.or_else(|| Some(down(false)).filter(|p| in_range(p)).map(|p| writes(&p)))
 }
 
 #[cfg(test)]
@@ -718,6 +773,66 @@ mod tests {
     }
 
     /// A value can be given outright; a linked style's character half takes it too.
+    #[test]
+    fn set_priority_moves_stay_between_0_and_99() {
+        // #10097 review: a move into or within the styles that count as 99 wrote 100 and more.
+        let in_range = |s: &Session| s.doc.styles.styles.iter().all(|st| st.priority.is_none_or(|p| p <= 99));
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("styles.create", &json!({"name": "aaa"})).unwrap();
+        s.run("styles.setPriority", &json!({"style": "aaa", "move": "last"})).unwrap();
+        assert_eq!(recommended(&s).last().map(String::as_str), Some("aaa"));
+        assert!(in_range(&s));
+        // Up and down through the end of the list, where the styles share 99.
+        let mut want = recommended(&s);
+        let mut k = want.len() - 1;
+        for dir in ["up", "up", "up", "up", "down", "down", "up", "down", "down", "down"] {
+            let to = if dir == "up" { k - 1 } else { k + 1 };
+            want.swap(k, to);
+            k = to;
+            s.run("styles.setPriority", &json!({"style": "aaa", "move": dir})).unwrap();
+            assert_eq!(recommended(&s), want, "after {dir}");
+            assert!(in_range(&s), "after {dir}");
+        }
+    }
+
+    #[test]
+    fn set_priority_reports_a_linked_half_and_keeps_the_gallery_in_step() {
+        // #10097 review: `changed` names every style written, the other half of a linked pair too.
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        {
+            let sheet = Arc::make_mut(&mut s.doc.styles);
+            let mut half = sheet.get("Hyperlink").unwrap().clone();
+            (half.id, half.name, half.linked) = ("Heading1Char".into(), "Heading 1 Char".into(), Some("Heading1".into()));
+            sheet.styles.retain(|st| st.id != "Heading1Char");
+            sheet.styles.push(half);
+            sheet.get_mut("Heading1").unwrap().linked = Some("Heading1Char".into());
+        }
+        let r = s.run("styles.setPriority", &json!({"style": "Heading 1", "priority": 3})).unwrap();
+        assert_eq!(r["changed"], json!(["Heading1", "Heading1Char"]));
+        assert_eq!(s.doc.styles.get("Heading1Char").unwrap().priority, Some(3));
+        // The same value again writes nothing.
+        let r = s.run("styles.setPriority", &json!({"style": "Heading 1", "priority": 3})).unwrap();
+        assert_eq!(r["changed"], json!([]));
+
+        // The list compares names without case and the gallery with it: after a move both show
+        // the moved style on the same side of its neighbour.
+        s.run("styles.create", &json!({"name": "alpha"})).unwrap();
+        s.run("styles.create", &json!({"name": "Bravo"})).unwrap();
+        for st in ["alpha", "Bravo"] {
+            s.run("styles.setPriority", &json!({"style": st, "priority": 50})).unwrap();
+            s.run("styles.addToGallery", &json!({"style": st})).unwrap();
+        }
+        let place = |names: Vec<String>, n: &str| names.iter().position(|x| x == n).unwrap();
+        let gallery = |s: &Session| s.doc.styles.gallery().iter().map(|st| st.name.clone()).collect::<Vec<_>>();
+        assert!(place(recommended(&s), "alpha") < place(recommended(&s), "Bravo"));
+        s.run("styles.setPriority", &json!({"style": "Bravo", "move": "up"})).unwrap();
+        assert!(place(recommended(&s), "Bravo") < place(recommended(&s), "alpha"));
+        assert!(place(gallery(&s), "Bravo") < place(gallery(&s), "alpha"));
+        s.run("styles.setPriority", &json!({"style": "Bravo", "move": "down"})).unwrap();
+        assert!(place(recommended(&s), "alpha") < place(recommended(&s), "Bravo"));
+        assert!(place(gallery(&s), "alpha") < place(gallery(&s), "Bravo"), "{:?}", gallery(&s));
+    }
+
     #[test]
     fn set_priority_assigns_a_value() {
         let mut s = Session::new(wordcraft_doc::Document::new());
