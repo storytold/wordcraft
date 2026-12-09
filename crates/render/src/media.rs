@@ -405,7 +405,7 @@ pub(crate) fn draw_vector(ctx: &mut RenderContext, v: &Vector, r: &kurbo::Rect, 
                 let c = transform.as_coeffs();
                 // Upright and not mirrored: the bitmap fills `rect`.
                 if c[1] == 0.0 && c[2] == 0.0 && c[0] > 0.0 && c[3] > 0.0 {
-                    ctx.set_paint_transform(Affine::translate((rect.x0() as f64, rect.y0() as f64)) * Affine::scale_non_uniform(rect.width() / pw, rect.height() / ph));
+                    ctx.set_paint_transform(Affine::translate((rect.x0 as f64, rect.y0 as f64)) * Affine::scale_non_uniform(rect.width() / pw, rect.height() / ph));
                     ctx.fill_rect(&rect);
                 } else {
                     // A turned, skewed or mirrored bitmap: `transform` maps the unit square onto its place.
@@ -762,8 +762,8 @@ pub(crate) fn page_pattern_at(
         for sx in 0..SUB {
             let dx = ((sx as f32 + 0.5) / SUB as f32 - 0.5) * 0.25;
             let dy = ((sy as f32 + 0.5) / SUB as f32 - 0.5) * 0.25;
-            let fx = (x - rect.x0() as f32 + dx).rem_euclid(TILE) / TILE;
-            let fy = (y - rect.y0() as f32 + dy).rem_euclid(TILE) / TILE;
+            let fx = (x - rect.x0 as f32 + dx).rem_euclid(TILE) / TILE;
+            let fy = (y - rect.y0 as f32 + dy).rem_euclid(TILE) / TILE;
             n += 1;
             if in_pattern_tile(&tile, fx, fy) {
                 hits += 1;
