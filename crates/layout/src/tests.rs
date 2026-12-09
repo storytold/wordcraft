@@ -10231,6 +10231,37 @@ fn a_footnote_pushed_on_by_a_float_coming_back_is_on_its_reference_s_page_only()
     assert_eq!(notes[..2], [0, 1], "the note is on its reference's page, once");
 }
 
+/// Word keeps a footnote reference mark on the line of the text it follows: no line starts with
+/// a mark that follows a word (only a space or tab before it is a break; an object anchor still
+/// breaks, as above). Sweeping the content width moves the fit boundary across the mark.
+#[test]
+fn no_line_starts_with_a_note_mark_after_a_word() {
+    let text = format!("aa bb cc dd tail {}", "tail ".repeat(20));
+    let k = "aa bb cc dd".len();
+    for w in (80..300).map(|w| w as f32 / 2.0) {
+        let mut d = Document::from_text(&text);
+        d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + w;
+        let short = d.add_part(
+            wordcraft_doc::PartKind::Footnote,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A short note.", Default::default()).styled("FootnoteText"))],
+        );
+        let noteref = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: short, custom: String::new() };
+        d.insert_object(&Pos::body(0, k), noteref, &Default::default()).unwrap();
+        let l = lay(&d);
+        for (pi, pg) in l.pages.iter().enumerate() {
+            for it in &pg.items {
+                if let Placed::Lines { para, l0, l1, story: StoryRef::Body, path, .. } = it
+                    && path.0 == [0]
+                {
+                    for li in &para.lines[*l0..*l1] {
+                        assert_ne!(li.start, k, "w={w}: a line on page {pi} starts with the mark after 'dd'");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// #4250: of two floats held back for page two, the one whose anchor comes back to page one stays
 /// there; the other is still drawn on page two.
 #[test]
