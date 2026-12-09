@@ -4317,6 +4317,37 @@ fn drawing_ink_keeps_the_view_where_it_is() {
     assert!(a.canvas.scroll_to_caret, "typing still brings the caret into view");
 }
 
+/// #10223: Undo for one ink stroke keeps the drawing in view, even when its
+/// anchor and the text caret live on different pages.
+#[test]
+fn undoing_a_pen_stroke_keeps_the_view_but_undoing_text_reveals_the_caret() {
+    let mut a = typed();
+    a.run("text.newParagraph", json!({})).unwrap();
+    a.run("insert.pageBreak", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Drawing page"})).unwrap();
+    a.run("caret.set", json!({"pos": {"story": "body", "path": [0], "off": 1}})).unwrap();
+    let caret = a.session.sel.clone();
+    for y in [300, 400] {
+        a.run("draw.stroke", json!({"page": 1, "points": [[100, y], [200, y + 20]], "tool": "pen"})).unwrap();
+    }
+    let objects = |a: &WordApp| a.session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.objects.len()).sum::<usize>();
+    assert_eq!(objects(&a), 2);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(objects(&a), 1, "one Undo removes exactly one stroke");
+    assert_eq!(a.session.sel, caret);
+    assert!(!a.canvas.scroll_to_caret, "stroke Undo must not reveal the off-page text caret");
+
+    let before = body_text(&a);
+    a.run("text.insert", json!({"text": "x"})).unwrap();
+    assert_ne!(body_text(&a), before);
+    a.canvas.scroll_to_caret = false;
+    a.run("edit.undo", json!({})).unwrap();
+    assert_eq!(body_text(&a), before);
+    assert_eq!(objects(&a), 1);
+    assert!(a.canvas.scroll_to_caret, "ordinary text Undo still requests caret reveal");
+}
+
 /// #3864: Save (Ctrl+S, the Save button) jumped the view back to the caret, pages away from
 /// where the user was reading. Saving, exporting, printing and the document's properties move
 /// neither the caret nor the text, so the view stays, as in Word; opening another document

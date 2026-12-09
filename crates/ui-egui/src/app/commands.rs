@@ -378,6 +378,10 @@ impl WordApp {
         let math_session = self.session.math.as_ref().map(|m| m.session);
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
+        // A freehand stroke leaves the text caret where it was, possibly on another page.
+        // Undoing that stroke should keep the viewport on the drawing too.
+        let undoing_ink_stroke =
+            id == "edit.undo" && self.session.registry.get("draw.stroke").is_some_and(|spec| self.session.undo_label() == Some(spec.label));
         let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
         // Only the engine's no-content result can fall back. Protection and insertion failures
         // still report their own error, and the empty paste did not create an undo step.
@@ -572,7 +576,11 @@ impl WordApp {
                 | "file.share"
                 | "file.options"
         );
-        if (self.session.selects_whole_story() && !self.session.sel.is_collapsed()) || id == "select.all" || self.canvas.keep_view {
+        if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
+            || id == "select.all"
+            || self.canvas.keep_view
+            || (undoing_ink_stroke && r.is_ok())
+        {
             self.canvas.scroll_to_caret = false;
         } else if !file_keeps_view && !["ui.", "view.", "document.", "format.state", "draw."].iter().any(|p| id.starts_with(p)) {
             self.canvas.scroll_to_caret = true;
