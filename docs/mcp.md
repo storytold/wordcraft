@@ -47,6 +47,11 @@ window) and starts only with both roots: see [Confining file access](#confining-
 Without them it stops with an error naming the two flags (shared rule 18, #7124). With the switch
 on, roots given to `mcp` replace the agent folders for its headless sessions.
 
+The headless CLI server uses the system region for its initial blank page, New documents and
+plain-text, Markdown and HTML imports. `WORDCRAFT_REGION` overrides locale detection, as in `run` and
+`convert`. Opening a file with an explicit page size keeps that size. RTF and ODT retain their existing
+format-specific geometry defaults.
+
 `--connect HOST:PORT` is deprecated and will be removed in the next release: plain `mcp` finds the
 open window by itself. Until then `--connect` prints a note on standard error and is otherwise
 ignored. `wordcraft --control PORT` still starts a control channel for scripts and tests

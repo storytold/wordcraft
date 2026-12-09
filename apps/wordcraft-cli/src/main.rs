@@ -238,6 +238,8 @@ fn headless_mcp(
     author: Option<&str>,
 ) -> Result<wordcraft_mcp::Headless, String> {
     let mut headless = wordcraft_mcp::Headless::default().with_automation_roots(Some(roots));
+    headless.session.system_region = system_region();
+    headless.session.doc = headless.session.normal_document();
     if let Some(name) = author {
         set_author(&mut headless.session, name)?;
     }
@@ -979,6 +981,7 @@ fn run_mcp(rest: &[String]) -> Result<(), Failure> {
             }
             config.when_closed = when_closed;
             config.author = author;
+            config.region = system_region();
             config.launch = std::env::current_exe().ok().and_then(|exe| wordcraft_mcp::live::launcher(&exe));
             eprintln!(
                 "wordcraft-cli: tool calls go to the open WordCraft window while AI agents are on in ArtCraft Launcher, otherwise to a headless session (read root {}, write root {}; none: WordCraft's agent folder)",

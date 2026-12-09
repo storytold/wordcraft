@@ -28,6 +28,8 @@
 > **Highlight update:** 2026-10-25 · Highlight shortcut toggles the last chosen colour off when the whole selection has it; explicit colour commands remain setters (#4085). Readiness estimates unchanged.
 > **Legacy form update:** 2026-10-22 · trivial: numeric XML references decode in field names and labels; readiness estimates unchanged.
 > **Comment command update:** 2026-10-14 · malformed explicit IDs rejected; synthetic refusal, undo/redo and DOCX save/reopen checks (#1690 finding 3). Readiness estimates unchanged.
+> **Headless MCP region update:** 2026-10-28 · Headless MCP uses the system region for blank documents and plain-text, Markdown and HTML imports, #4728; readiness estimates unchanged.
+
 
 WordCraft aims for complete parity with Microsoft Word, then goes further on speed, openness and
 agent control. This page is the summary; the assessment is
@@ -162,6 +164,8 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
    harness; an Aptos-metric font decision (30–50 h + owner).
 6. Formatting revisions and content controls (8–12 h); native printing (6–10 h); dialog depth
    (20–30 h).
+
+Headless MCP now uses the same region resolver as other CLI commands. Its initial blank document, later New commands and plain-text, Markdown and HTML imports use the region's paper. Explicit file sizes and proofing-language defaults are unchanged; synthetic stdio, save and fresh-reopen checks cover A4 and Letter.
 
 ## Progress log
 
@@ -1067,6 +1071,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-11-23 | trivial | Progress log: the `\#` picture's sign items, quoted text and `x` placeholder (#6332) |
 | 2026-11-23 | trivial | Progress log: symbols that Unicode stands upright (▲ ※ ①) stand upright in vertical text (#6059) |
 | 2026-11-18 | trivial | Progress log: at-least spacing, a line of only pictures takes no descent below them |
+| 2026-10-28 | trivial | headless MCP uses the system region for blank documents and text/Markdown/HTML imports, #4728; readiness estimates unchanged |
 | 2026-10-28 | trivial | Equation editing refuses excessive nesting with atomic command failure; empty slots, native matrix/list arrays and table context count (#3618). |
 | 2026-11-04 | trivial | Explicit list IDs must be non-negative 32-bit JSON integers; malformed IDs no longer select, create or change another list (#5517). Omitted defaults, valid IDs and readiness estimates unchanged |
 | 2026-11-27 | trivial | Progress log: a quote typed in Replace with goes in curly when smart quotes are on (#7307) |
