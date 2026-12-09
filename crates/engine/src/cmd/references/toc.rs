@@ -121,8 +121,14 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
     // Every numbered paragraph advances the list counters, so an entry carries the number its
     // heading shows (`1.1`), followed by the level's separator, as Word writes it.
     let mut counters = Counters::default();
+    // The paragraph before ended a section: the lists that start over there do (#7382).
+    let mut section_ended = false;
     for path in s.doc.para_paths(StoryRef::Body) {
+        if std::mem::take(&mut section_ended) {
+            counters.section_break(&s.doc.numbering);
+        }
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        section_ended = p.section.is_some();
         let number = p
             .props
             .numbering
@@ -412,6 +418,7 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
         // its paragraph ending the title's section, and the new entries follow in their columns.
         Some((start, _)) if title_above_break(s, start).is_some() => {
             replace_toc_above_break(s, v, start, &tabs)?;
+            caret_after_toc(s)?;
             return sel_result(s);
         }
         Some((start, end)) => {
@@ -427,6 +434,7 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Failed("a table of contents goes in the main text".into()));
     }
     // Title paragraph carrying the TOC field marker.
+    crate::cmd::para::ensure_builtin_style(s, "TOCHeading");
     let mut head = Paragraph::with_text(&title, CharProps::default()).styled("TOCHeading");
     head.insert_object(
         head.len(),
@@ -438,14 +446,51 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
             s.doc.remove_block(StoryRef::Body, &at.path)?;
         }
         at.path.last()
+    } else if at.off == 0 {
+        at.path.last()
     } else {
         s.doc.split_paragraph(&at)?.path.last()
     };
     s.doc.insert_block(StoryRef::Body, &Path::top(i), Block::Para(head))?;
     let leader = leader(p::str(v, "tabLeader").unwrap_or("dot"));
     regenerate_toc(s, Some(leader), &tabs)?;
-    s.clamp_selection();
+    caret_after_toc(s)?;
     sel_result(s)
+}
+
+/// Like Word, the caret lands in the paragraph right after the table, ready to keep typing — not
+/// inside the table's own title or entries, where typing (or Enter) would corrupt them. When a
+/// table (or nothing) follows, or another generated list's title/field paragraph starts there, a
+/// paragraph is added first, and the entries are rebuilt so their page numbers count it.
+fn caret_after_toc(s: &mut Session) -> Result<(), CmdError> {
+    if let Some((_, end)) = toc_range(s) {
+        let after = end + 1;
+        let next = s.doc.body.get(after);
+        let starts_list = next.and_then(|b| b.as_para()).is_some_and(crate::cmd::citations::starts_generated_list);
+        if starts_list || !next.is_some_and(|b| b.as_para().is_some()) {
+            s.doc.insert_block(StoryRef::Body, &Path::top(after), Block::Para(Paragraph::new()))?;
+            // Rebuilt as they now are (their leader and tabs), only the page numbers can change.
+            let tabs = cached_toc_tabs(s);
+            regenerate_toc(s, None, &tabs)?;
+        }
+        if let Some((_, end)) = toc_range(s) {
+            // Past the markers the paragraph starts with (a heading's `_Toc` bookmark, which its
+            // entry links to): Delete there takes the first character, not the bookmark.
+            let off = s.doc.body.get(end + 1).and_then(|b| b.as_para()).map_or(0, |p| {
+                let mut off = 0;
+                for (at, o) in p.objects_with_offsets() {
+                    if at != off || !o.is_marker() {
+                        break;
+                    }
+                    off += OBJ.len_utf8();
+                }
+                off
+            });
+            s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(end + 1), off });
+        }
+    }
+    s.clamp_selection();
+    Ok(())
 }
 
 /// Replaces a TOC whose title sits above the section break its field's paragraph ends
@@ -562,6 +607,9 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     let column = |x: &wordcraft_doc::SectionProps| x.column_boxes().first().map_or(x.text_width(), |(_, w)| *w);
     let width = s.doc.sections().get(section).map_or_else(|| column(&crate::cmd::page::sect(s)), |(_, x)| column(x));
     let entries = toc_entries(s, &f);
+    for level in entries.iter().map(|e| e.level + 1).collect::<std::collections::BTreeSet<_>>() {
+        crate::cmd::para::ensure_builtin_style(s, &format!("TOC{level}"));
+    }
     let links: Vec<Option<String>> = if f.has('h') {
         let mut v = Vec::new();
         for e in &entries {
@@ -580,7 +628,7 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
         // Pass 1 lays out with the entries in place, so headings below the TOC sit `entries.len()`
         // blocks further down and their pages account for the TOC's own length.
         s.touch();
-        let l = s.layout();
+        let l = s.page_layout();
         if pass == 1 {
             // Replace the page numbers now that the entries exist.
             for _ in 0..entries.len() {

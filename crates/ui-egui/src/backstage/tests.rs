@@ -566,6 +566,92 @@ fn save_as_saves_in_wordcraft_when_the_system_dialog_never_shows() {
     assert!(back.plain_text(wordcraft_doc::StoryRef::Body).contains("Saved past a silent portal"));
 }
 
+/// Browse always opens a separate document, even if an Insert Object picker is waiting.
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn open_page_browse_opens_a_document_instead_of_inserting_it() {
+    use wordcraft_doc::{Document, StoryRef};
+
+    let dir = std::env::temp_dir().join(format!("wordcraft-open-pending-object-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = dir.join("original.docx");
+    let picked = dir.join("picked.docx");
+    let saved = wordcraft_engine::io::save_bytes("original.docx", &Document::from_text("Original file")).unwrap();
+    let new_bytes = wordcraft_engine::io::save_bytes("picked.docx", &Document::from_text("Separate document")).unwrap();
+    std::fs::write(&original, &saved).unwrap();
+    std::fs::write(&picked, &new_bytes).unwrap();
+
+    for (pending_object, cancel) in [(true, false), (true, true), (false, false)] {
+        let files = Arc::new(ScriptedFiles::held());
+        let mut app = app_with_files(&files);
+        app.open_file(original.to_str().unwrap(), None).unwrap();
+        app.run("text.insert", json!({"text": "Unsaved "})).unwrap();
+        let original_id = app.session.document_id();
+        let draft = app.session.doc.clone();
+        let caret = app.session.sel.clone();
+        if pending_object {
+            app.run("insert.object", json!({})).unwrap();
+        }
+        let mut h = file_page(app, "open");
+        h.get_by_label("Browse in WordCraft…").click();
+        h.run_steps(4);
+        let requests = files.requests();
+        assert_eq!(requests.len(), if pending_object { 2 } else { 1 });
+        let browse = requests.last().unwrap();
+        assert_eq!(browse.purpose, "document");
+        assert!(browse.fallback);
+        assert!(h.query_by_label("Continue Insert Object…").is_none());
+
+        let answer = if cancel { Picked::Cancelled } else { Picked::Paths(vec![picked.clone()]) };
+        assert!(files.answer(answer).is_some());
+        h.run_steps(4);
+        let app = h.state_mut();
+        assert!(!app.file_dialog_open());
+        assert!(files.answer(Picked::Cancelled).is_none(), "the abandoned system picker was forgotten");
+        if cancel {
+            assert!(app.ui.backstage);
+            assert_eq!(app.session.document_id(), original_id);
+        } else {
+            assert_ne!(app.session.document_id(), original_id);
+            assert_eq!(app.session.path.as_deref(), Some(picked.as_path()));
+            assert_eq!(app.session.doc.plain_text(StoryRef::Body), "Separate document");
+            app.show_document(original_id).unwrap();
+        }
+        assert_eq!(app.session.doc, draft);
+        assert_eq!(app.session.sel, caret);
+        assert!(app.session.dirty);
+        assert_eq!(std::fs::read(&original).unwrap(), saved);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The named recovery action still continues the original insertion in the same document.
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn open_page_can_continue_the_pending_object_picker() {
+    let file = std::env::temp_dir().join(format!("wordcraft-recover-object-{}.txt", std::process::id()));
+    std::fs::write(&file, "Recovered insertion").unwrap();
+    let files = Arc::new(ScriptedFiles::held());
+    let mut app = app_with_files(&files);
+    let document = app.session.document_id();
+    app.run("insert.object", json!({})).unwrap();
+    let mut h = file_page(app, "open");
+    h.get_by_label("Continue Insert Object…").click();
+    h.run_steps(4);
+    let requests = files.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].purpose, "object");
+    assert!(requests[1].fallback);
+    assert!(files.answer(Picked::Paths(vec![file.clone()])).is_some());
+    h.run_steps(4);
+    assert!(!h.state().file_dialog_open());
+    assert_eq!(h.state().session.document_id(), document);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Recovered insertion");
+    assert!(h.state().session.dirty);
+    assert!(files.answer(Picked::Cancelled).is_none());
+    std::fs::remove_file(file).unwrap();
+}
+
 /// #3535: File › Export offers WordCraft's own chooser as well, for its formats: the request
 /// asks for the fallback with the PDF type.
 #[test]
@@ -748,7 +834,7 @@ fn about_stays_at_the_bottom_of_a_side_menu_that_fits() {
 }
 
 /// The side menu is production's rail: 200 pt wide (five rail columns, `LeastWidth::SideMenu`), its page rows about
-/// 38 pt tall one after another. The footer's links are rows of the same place, so they read in the rail's white ink;
+/// 38 pt tall a tight gap apart. The footer's links are rows of the same place, so they read in the rail's white ink;
 /// production's were a little shorter (32 pt), which the side menu place has no row for.
 #[test]
 fn the_side_menu_rows_are_production_s_rail_rows() {
@@ -758,7 +844,9 @@ fn the_side_menu_rows_are_production_s_rail_rows() {
     // The least width holds in the row beside the page: before, the row gave the menu only its widest name (~123 pt).
     assert!((190.0..=260.0).contains(&info.width()), "the menu is production's 200 pt rail: {info:?}");
     assert!((34.0..=44.0).contains(&info.height()), "a page row is a rail row: {info:?}");
-    assert!((recover.min.y - info.max.y).abs() < 1.0, "the rows follow each other without a gap: {info:?} {recover:?}");
+    // v0.19.1's pitch was ~42 pt for 38 pt rows: the rows are a little apart, not touching and not far apart.
+    let gap = recover.min.y - info.max.y;
+    assert!((1.0..=8.0).contains(&gap), "the rows have a small gap between them: {info:?} {recover:?}");
     assert!(about.height() <= info.height() + 1.0, "the footer link is no taller than a page row: {info:?} {about:?}");
 }
 
@@ -891,4 +979,69 @@ fn file_open_recent_list_has_no_thumbnail_letterboxing() {
     let h2 = file_page(populated, "open");
     let row = recent_row(&h2, "sample.docx").expect("recent row renders");
     assert!(row.rect().height() > 0.0, "recent row has non-zero height: {:?}", row.rect());
+}
+
+/// #2931: File › New › Blank document with a document open returns to the editor without
+/// AccessKit losing the focused node; and so does Home's Blank document tile and Escape.
+#[test]
+fn blank_document_from_the_file_page_with_accessibility_on() {
+    let work = || {
+        let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Work")), Services::default());
+        harness(a, egui::vec2(1440.0, 900.0))
+    };
+    for page in ["new", "home"] {
+        // A fresh "Work" document each time, so each path must really make a blank one.
+        let mut h = work();
+        h.state_mut().run("ui.backstage", json!({"value": true, "page": page})).unwrap();
+        h.run_steps(4);
+        h.get_by_label("Blank document").click();
+        h.run_steps(4);
+        assert!(!h.state().ui.backstage, "{page}: Blank document returns to the editor");
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "", "{page}: a new blank document");
+        assert!(h.state().dialog_host.is_empty(), "{page}: nothing asks first");
+    }
+    let mut h = work();
+    h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Back").click();
+    h.run_steps(4);
+    assert!(!h.state().ui.backstage, "the Back button closes the File page");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Work", "Back keeps the document");
+}
+
+/// #3041: clicking the plain sidebar background next to the back arrow must not also close
+/// the File page — only the button itself does (#2972, #3041).
+#[test]
+fn clicking_beside_the_back_arrow_does_not_close_the_file_page() {
+    let a = new_app();
+    let mut h = harness(a, egui::vec2(1440.0, 900.0));
+    h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    assert!(h.state().ui.backstage, "File page opened");
+    let back = h.get_by_label("Back").rect();
+    // Well clear of the back button but still inside the side menu rail.
+    let beside = egui::pos2(back.max.x + 50.0, back.center().y);
+    h.event(egui::Event::PointerMoved(beside));
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(4);
+    assert!(h.state().ui.backstage, "clicking beside the arrow leaves the File page open");
+}
+
+/// #7171: in a window too short for the settings column its scroll bar shows, and the buttons stop where the bar's lane
+/// starts instead of running under it. The column also ends short of the preview.
+#[test]
+fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    a.run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
+    let mut h = harness(a, egui::vec2(700.0, 500.0));
+    h.run_steps(6);
+    let column = h.query_all_by_label("Print").map(|n| n.rect()).max_by(|a, b| a.height().total_cmp(&b.height())).expect("the settings column");
+    let pane = h.query_all_by_label("Sheet 1 of 1").map(|n| n.rect()).max_by(|a, b| a.height().total_cmp(&b.height())).expect("the preview");
+    assert!(pane.min.x >= column.max.x + 8.0, "a gap between the column and the preview: {column:?} {pane:?}");
+    for name in ["Save these pages as PDF…", "PDF document (*.pdf)"] {
+        let button = h.get_by_label(name).rect();
+        assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
+    }
 }

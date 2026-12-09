@@ -10,7 +10,9 @@ use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::overlay::close_popups;
 
 use super::arrange::{align_menu, rotate_menu, rotation_field, wrap_menu};
-use super::common::{menu_button, size_field, weight_menu};
+use wordcraft_engine::cmd::objects::drawn_frame_size;
+
+use super::common::{menu_button, size_field, two_rows, weight_menu};
 use super::{Ui, WordApp, json};
 use crate::colors::Target;
 
@@ -21,7 +23,7 @@ const VARIATION_GRID: [ColumnWidth; 5] = [ColumnWidth::Content; 5];
 /// Gradients… (the Format Shape pane). A pick closes the menus, as a colour pick does.
 pub(crate) fn gradient_menu(ui: &mut Ui, app: &mut WordApp, fill: Option<&wordcraft_doc::fill::Fill>) {
     use wordcraft_engine::cmd::shape_fill;
-    let pos = wordcraft_engine::cmd::objects::selected(&app.session).map(|(p, _)| p);
+    let pos = wordcraft_engine::cmd::objects::selected_or_text_box(&app.session).map(|(p, _)| p);
     let main = match (fill, &pos) {
         (Some(f), Some(p)) => crate::format_shape::variation_base(app, p, f),
         (Some(f), None) => f.main_color(),
@@ -57,7 +59,7 @@ pub(crate) fn gradient_menu(ui: &mut Ui, app: &mut WordApp, fill: Option<&wordcr
 /// The outline (colour, width) Shape Outline changes: the selected shape's, or the selected
 /// drawing canvas's border.
 pub(super) fn selected_outline(s: &wordcraft_engine::Session) -> Option<(wordcraft_doc::Rgb, f32)> {
-    match wordcraft_engine::cmd::objects::selected(s)?.1 {
+    match wordcraft_engine::cmd::objects::selected_or_text_box(s)?.1 {
         wordcraft_doc::para::InlineObject::Shape { stroke, stroke_width, .. } => stroke.map(|c| (c, stroke_width)),
         o => o.canvas_style().and_then(|c| c.stroke.map(|stroke| (stroke, c.stroke_width))),
     }
@@ -72,7 +74,7 @@ pub(super) fn shape_weight_menu(ui: &mut Ui, app: &mut WordApp) {
 
 /// Shape Format: fill, outline and effects of the selected shape, and its arrangement.
 pub(super) fn shape_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
-    let (glow_size, fill) = match wordcraft_engine::cmd::objects::selected(&app.session) {
+    let (glow_size, fill) = match wordcraft_engine::cmd::objects::selected_or_text_box(&app.session) {
         Some((_, wordcraft_doc::para::InlineObject::Shape { effects, fill, .. })) => (effects.glow.map(|g| g.size), fill),
         Some((_, o)) => (None, o.canvas_style().and_then(|c| c.fill.clone())),
         _ => (None, None),
@@ -116,17 +118,18 @@ pub(super) fn shape_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
     }
     row.group(RibbonGroup::new("shape.wordart", tl!("Decorative Text Styles"), IconId::new("wordcraft.more").into()), |ui| {
-        let styles = Button::new(tl!("Styles")).icon(IconId::new("wordArt")).tooltip(tl!("Decorative Text Styles")).arrangement(Arrangement::Stacked);
+        let styles =
+            Button::new(tl!("Styles")).icon(crate::icons::spec("wordArt")).tooltip(tl!("Decorative Text Styles")).arrangement(Arrangement::Stacked);
         menu_button(ui, styles, tl!("Decorative Text Styles"), None, |ui, cx| super::galleries::wordart(ui, cx, app, "wordArt.style"));
         let outline = crate::wordart_menus::current_outline(app);
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            menu_button(ui, Button::new(tl!("Text Fill")).icon(IconId::new("textFill")), tl!("Text Fill"), None, |ui, cx| {
+            menu_button(ui, Button::new(tl!("Text Fill")).icon(crate::icons::spec("textFill")), tl!("Text Fill"), None, |ui, cx| {
                 crate::wordart_menus::fill_menu(ui, cx, app, &theme)
             });
-            menu_button(ui, Button::new(tl!("Text Outline")).icon(IconId::new("textOutline")), tl!("Text Outline"), None, |ui, _| {
+            menu_button(ui, Button::new(tl!("Text Outline")).icon(crate::icons::spec("textOutline")), tl!("Text Outline"), None, |ui, _| {
                 crate::wordart_menus::outline_menu(ui, app, outline)
             });
-            menu_button(ui, Button::new(tl!("Text Effects")).icon(IconId::new("transform")), tl!("Text Effects"), None, |ui, _| {
+            menu_button(ui, Button::new(tl!("Text Effects")).icon(crate::icons::spec("transform")), tl!("Text Effects"), None, |ui, _| {
                 crate::wordart_menus::effects_menu(ui, app, true)
             });
         });
@@ -141,15 +144,21 @@ pub(super) fn shape_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
     });
     row.group(RibbonGroup::new("shape.size", tl!("Size"), IconId::new("wordcraft.more").into()), |ui| {
-        let (w0, h0) =
-            wordcraft_engine::cmd::objects::selected(&app.session).and_then(|(_, o)| o.frame().map(|(w, h, _)| (w, h))).unwrap_or((0.0, 0.0));
-        // As Picture Format › Size, each side on its own.
-        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            Row::new().show(ui, |ui, _| {
-                size_field(ui, app, "W:", "width", w0, false, 1.0..=4000.0);
-                size_field(ui, app, "H:", "height", h0, false, 1.0..=4000.0);
-            });
-            Row::new().show(ui, |ui, _| rotation_field(ui, app));
+        let (w0, h0) = wordcraft_engine::cmd::objects::selected_or_text_box(&app.session)
+            .and_then(|(at, object)| object.frame().map(|frame| drawn_frame_size(&mut app.session, &at, frame)))
+            .unwrap_or_default();
+        // As Picture Format › Size, each side on its own; the two rows spread over the ribbon's height, as Home's Font
+        // and Paragraph (`two_rows`).
+        two_rows(ui, |ui, at| {
+            if at == 0 {
+                // A row of its own, so the two fields keep the usual gap between them.
+                Row::new().show(ui, |ui, _| {
+                    size_field(ui, app, "W:", "width", w0, false, 1.0..=4000.0);
+                    size_field(ui, app, "H:", "height", h0, false, 1.0..=4000.0);
+                });
+            } else {
+                rotation_field(ui, app);
+            }
         });
     });
 }
@@ -162,7 +171,7 @@ fn shape_text_group(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let body = target.and_then(|(_, id)| app.session.doc.parts.get(&id).map(|p| p.body)).unwrap_or_default();
     row.group(RibbonGroup::new("shape.text", tl!("Text"), IconId::new("wordcraft.more").into()), |ui| {
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            menu_button(ui, Button::new(tl!("Text Direction")).icon(IconId::new("textDirection")), tl!("Text Direction"), None, |ui, _| {
+            menu_button(ui, Button::new(tl!("Text Direction")).icon(crate::icons::spec("textDirection")), tl!("Text Direction"), None, |ui, _| {
                 for (label, vert) in [
                     ("Horizontal", TextVert::Horz),
                     ("Rotate all text 90°", TextVert::Vert),

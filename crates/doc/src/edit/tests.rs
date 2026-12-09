@@ -118,6 +118,182 @@ fn copy_paste_round_trip() {
     assert!(d.plain_text(StoryRef::Body).starts_with("XYalpha"));
 }
 
+/// Shading a pasted paragraph gets from its style is kept as direct shading on an empty unshaded destination (#6157).
+#[test]
+fn paste_keeps_source_style_shading() {
+    let mut d = doc(&[""]);
+    Arc::make_mut(&mut d.styles).upsert(crate::Style {
+        id: "SourceShaded".into(),
+        name: "Source Shaded".into(),
+        kind: crate::StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: ParaProps { shading: Some(crate::Rgb(0x33, 0x33, 0x33)), ..Default::default() },
+        ..Default::default()
+    });
+    let mut src = Paragraph::with_text("X", CharProps::default());
+    src.props.style = Some("SourceShaded".into());
+    let one = Fragment { blocks: vec![Block::Para(src)], ..Default::default() };
+    d.insert_fragment(&Pos::body(0, 0), &one).unwrap();
+    let p = d.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(p.props.shading, Some(crate::Rgb(0x33, 0x33, 0x33)), "source style shading is kept on empty destination");
+}
+
+/// A one-line paste without a paragraph mark into a non-empty paragraph leaves destination shading unshaded (#6157).
+#[test]
+fn single_block_paste_into_non_empty_paragraph_leaves_destination_unshaded() {
+    let mut d = doc(&["plain"]);
+    Arc::make_mut(&mut d.styles).upsert(crate::Style {
+        id: "SourceShaded".into(),
+        name: "Source Shaded".into(),
+        kind: crate::StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: ParaProps { shading: Some(crate::Rgb(0x33, 0x33, 0x33)), ..Default::default() },
+        ..Default::default()
+    });
+    let mut src = Paragraph::with_text("X", CharProps::default());
+    src.props.style = Some("SourceShaded".into());
+    let one = Fragment { blocks: vec![Block::Para(src)], ..Default::default() };
+    d.insert_fragment(&Pos::body(0, 5), &one).unwrap();
+    let p = d.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(p.props.shading, None, "one-line paste without a paragraph mark must not shade destination paragraph");
+}
+
+/// An empty destination with direct properties keeps the first pasted paragraph's style shading (#6157).
+#[test]
+fn multi_block_paste_keeps_source_style_shading() {
+    let mut d = doc(&[""]);
+    Arc::make_mut(&mut d.styles).upsert(crate::Style {
+        id: "SourceShaded".into(),
+        name: "Source Shaded".into(),
+        kind: crate::StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: ParaProps { shading: Some(crate::Rgb(0x33, 0x33, 0x33)), ..Default::default() },
+        ..Default::default()
+    });
+    let mut a = Paragraph::with_text("A", CharProps::default());
+    a.props.style = Some("SourceShaded".into());
+    let b = Paragraph::with_text("B", CharProps::default());
+    let frag = Fragment { blocks: vec![Block::Para(a), Block::Para(b)], ..Default::default() };
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.align = Some(crate::props::Align::Center);
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+    let p = d.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(p.props.shading, Some(crate::Rgb(0x33, 0x33, 0x33)), "first pasted paragraph keeps its style shading");
+}
+
+/// The destination's resolved (default) shading is not replaced by the source's direct shading (#6157).
+#[test]
+fn multi_block_paste_keeps_destination_default_shading() {
+    let mut d = doc(&["plain"]);
+    Arc::make_mut(&mut d.styles).default_para.shading = Some(crate::Rgb(0x22, 0x22, 0x22));
+    let mut a = Paragraph::with_text("A", CharProps::default());
+    a.props.shading = Some(crate::Rgb(0x11, 0x11, 0x11));
+    let b = Paragraph::with_text("B", CharProps::default());
+    let frag = Fragment { blocks: vec![Block::Para(a), Block::Para(b)], ..Default::default() };
+    d.insert_fragment(&Pos::body(0, 5), &frag).unwrap();
+    let p = d.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(p.props.shading, None, "source direct shading must not override the destination default");
+    assert_eq!(d.styles.resolve_para(&p.props).shading, Some(crate::Rgb(0x22, 0x22, 0x22)));
+}
+
+/// An empty destination with inherited shading keeps its shading when pasting a differently shaded source style (#6157).
+#[test]
+fn multi_block_paste_keeps_destination_inherited_shading_over_source_style() {
+    let mut d = doc(&["plain"]);
+    Arc::make_mut(&mut d.styles).default_para.shading = Some(crate::Rgb(0x22, 0x22, 0x22));
+    Arc::make_mut(&mut d.styles).upsert(crate::Style {
+        id: "SourceShaded".into(),
+        name: "Source Shaded".into(),
+        kind: crate::StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: ParaProps { shading: Some(crate::Rgb(0x33, 0x33, 0x33)), ..Default::default() },
+        ..Default::default()
+    });
+    let mut a = Paragraph::with_text("A", CharProps::default());
+    a.props.style = Some("SourceShaded".into());
+    let b = Paragraph::with_text("B", CharProps::default());
+    let frag = Fragment { blocks: vec![Block::Para(a), Block::Para(b)], ..Default::default() };
+    d.insert_fragment(&Pos::body(0, 5), &frag).unwrap();
+    let p = d.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(p.props.shading, Some(crate::Rgb(0x22, 0x22, 0x22)), "destination inherited shading is preserved as a direct override");
+    assert_eq!(
+        d.styles.resolve_para(&p.props).shading,
+        Some(crate::Rgb(0x22, 0x22, 0x22)),
+        "resolved shading must match the destination background, not the source style"
+    );
+}
+
+/// Multi-block paste into an empty unshaded destination keeps a shaded source style without
+/// duplicating its color into direct paragraph shading (#6157).
+#[test]
+fn multi_block_paste_into_empty_destination_keeps_source_style_without_direct_shading() {
+    let mut d = doc(&[""]);
+    Arc::make_mut(&mut d.styles).upsert(crate::Style {
+        id: "SourceShaded".into(),
+        name: "Source Shaded".into(),
+        kind: crate::StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: ParaProps { shading: Some(crate::Rgb(0x33, 0x33, 0x33)), ..Default::default() },
+        ..Default::default()
+    });
+    let mut a = Paragraph::with_text("A", CharProps::default());
+    a.props.style = Some("SourceShaded".into());
+    let mut b = Paragraph::with_text("B", CharProps::default());
+    b.props.style = Some("SourceShaded".into());
+    let frag = Fragment { blocks: vec![Block::Para(a), Block::Para(b)], ..Default::default() };
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+    for idx in [0, 1] {
+        let p = d.para(StoryRef::Body, &Path::top(idx)).unwrap();
+        assert_eq!(p.props.style.as_deref(), Some("SourceShaded"));
+        assert_eq!(p.props.shading, None, "paragraph {idx} inherits from its style without redundant direct shading");
+        assert_eq!(d.styles.resolve_para(&p.props).shading, Some(crate::Rgb(0x33, 0x33, 0x33)));
+    }
+}
+
+/// Paragraph shading inherited from an enclosing table's style is preserved as destination shading (#6157).
+#[test]
+fn paste_keeps_destination_table_style_shading() {
+    let mut d = doc(&["outside"]);
+    Arc::make_mut(&mut d.styles).upsert(crate::Style {
+        id: "ShadedGrid".into(),
+        name: "Shaded Grid".into(),
+        kind: crate::StyleKind::Table,
+        para: ParaProps { shading: Some(crate::Rgb(0x22, 0x22, 0x22)), ..Default::default() },
+        ..Default::default()
+    });
+    Arc::make_mut(&mut d.styles).upsert(crate::Style {
+        id: "SourceShaded".into(),
+        name: "Source Shaded".into(),
+        kind: crate::StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: ParaProps { shading: Some(crate::Rgb(0x44, 0x44, 0x44)), ..Default::default() },
+        ..Default::default()
+    });
+    let mut t = Table::new(1, 2, 200.0);
+    t.props.style = Some("ShadedGrid".into());
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+
+    // Single-block paste into cell (0, 0): table-style paragraph shading is not overridden.
+    let mut src = Paragraph::with_text("cell1", CharProps::default());
+    src.props.shading = Some(crate::Rgb(0x1e, 0x1e, 0x1e));
+    let one = Fragment { blocks: vec![Block::Para(src)], ..Default::default() };
+    let cell0 = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    d.insert_fragment(&cell0, &one).unwrap();
+    let p0 = d.para(StoryRef::Body, &cell0.path).unwrap();
+    assert_eq!(p0.props.shading, None);
+    let tp = &d.styles.table_style("ShadedGrid").unwrap().para;
+    assert_eq!(d.styles.resolve_para_in(&p0.props, Some(tp)).shading, Some(crate::Rgb(0x22, 0x22, 0x22)));
+
+    // Multi-block paste with a differently shaded source style into empty cell (0, 1).
+    let mut a = Paragraph::with_text("A", CharProps::default());
+    a.props.style = Some("SourceShaded".into());
+    let b = Paragraph::with_text("B", CharProps::default());
+    let multi = Fragment { blocks: vec![Block::Para(a), Block::Para(b)], ..Default::default() };
+    let cell1 = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 1, 0]), off: 0 };
+    d.insert_fragment(&cell1, &multi).unwrap();
+    let p1 = d.para(StoryRef::Body, &cell1.path).unwrap();
+    assert_eq!(d.styles.resolve_para_in(&p1.props, Some(tp)).shading, Some(crate::Rgb(0x22, 0x22, 0x22)));
+}
+
 /// The first paragraph of the deepest cell, following the first table at each level.
 fn deepest(d: &Document) -> Path {
     let (mut path, mut blocks) = (Vec::new(), &d.body);
@@ -305,6 +481,33 @@ fn fragment_without_parts_never_shows_an_unrelated_story() {
 }
 
 #[test]
+fn fragment_extracts_text_box_stories_in_object_order() {
+    let mut p = Paragraph::new();
+    p.insert_object(0, box_shape(Some(20)), &CharProps::default()).unwrap();
+    p.insert_object(p.text.len(), box_shape(Some(10)), &CharProps::default()).unwrap();
+    let mut parts = BTreeMap::new();
+    parts.insert(
+        10,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("Second", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    parts.insert(
+        20,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("First", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let f = Fragment { blocks: vec![Block::Para(p)], parts, ..Default::default() };
+    assert_eq!(f.plain_text(), "First\nSecond");
+    assert_eq!(f.clipboard_text(), "First\nSecond");
+}
+
+#[test]
 fn self_nested_text_box_paste_is_bounded() {
     let mut d = doc(&["x"]);
     let id = text_box(&mut d, &Pos::body(0, 1), "loop");
@@ -371,6 +574,163 @@ fn a_box_over_the_budget_leaves_later_smaller_boxes_their_stories() {
     assert_eq!(got.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, false, true], "{got:?}");
     assert_eq!(budget.skipped, 2);
     assert_eq!(budget.costs.len(), 2, "each story costed once");
+}
+
+#[test]
+fn part_allocation_failure_warns_once_per_paste_with_adopt_text_box_label() {
+    let small = para_block(Paragraph::with_text("small", CharProps::default()));
+    let mut p = Paragraph::new();
+    for _ in 0..3 {
+        p.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    }
+    let mut parts = BTreeMap::new();
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![small], body: Default::default() });
+    let mut blocks = vec![Block::Para(p)];
+    let mut d = doc(&["x"]);
+    let mut budget = BoxBudget::new();
+    let mut remaining = 1usize;
+    let (_, during) = crate::test_log::warnings(|| {
+        d.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, &mut |doc, bl| {
+            if remaining > 0 {
+                remaining -= 1;
+                doc.try_add_part(PartKind::TextBox, bl)
+            } else {
+                Err(DocError::Invalid("no free part id".into()))
+            }
+        });
+    });
+    assert!(during.is_empty(), "must not log once per failing box: {during:?}");
+    let Some(Block::Para(p)) = blocks.first() else { panic!() };
+    let got: Vec<bool> = p.objects.iter().map(|o| matches!(o, InlineObject::Shape { story: Some(_), .. })).collect();
+    assert_eq!(got, [true, false, false], "first box allocates, remaining two stay empty");
+    assert_eq!(budget.alloc.failed, 2);
+
+    let (_, summary) = crate::test_log::warnings(|| budget.alloc.warn());
+    assert_eq!(summary.len(), 1, "must log one summary warning: {summary:?}");
+    assert!(summary[0].starts_with("adopt_text_box:"), "{summary:?}");
+    assert!(summary[0].contains("2 text boxes are left empty"), "{summary:?}");
+    assert!(summary[0].contains("no free part id"), "{summary:?}");
+}
+
+#[test]
+fn cross_document_paste_combines_note_and_body_alloc_warnings_into_one() {
+    let make_src = || {
+        let mut src = Document::new();
+        let tb1 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("note box", CharProps::default()))]);
+        let tb2 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("body box 1", CharProps::default()))]);
+        let tb3 = src.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("body box 2", CharProps::default()))]);
+        let mut note_para = Paragraph::with_text("fn", CharProps::default());
+        note_para.insert_object(2, box_shape(Some(tb1)), &CharProps::default()).unwrap();
+        let fn_id = src.add_part(PartKind::Footnote, vec![para_block(note_para)]);
+        let mut body_para = Paragraph::with_text("hi", CharProps::default());
+        body_para
+            .insert_object(
+                2,
+                InlineObject::NoteRef { kind: crate::para::NoteKind::Footnote, id: fn_id, custom: String::new() },
+                &CharProps::default(),
+            )
+            .unwrap();
+        body_para.insert_object(0, box_shape(Some(tb2)), &CharProps::default()).unwrap();
+        body_para.insert_object(0, box_shape(Some(tb3)), &CharProps::default()).unwrap();
+        src.body = vec![para_block(body_para)];
+        src
+    };
+
+    // adopt_blocks: note + body failures combine into one summary warning.
+    let mut d = doc(&["x"]);
+    let mut perms = 1;
+    let (_, warned) = crate::test_log::warnings(|| {
+        d.adopt_blocks_with(make_src(), false, &mut perms, &mut |_, _| Err(DocError::Invalid("no free part id".into())))
+    });
+    assert_eq!(warned.len(), 1, "adopt_blocks must log once across notes and body: {warned:?}");
+    assert!(warned[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{warned:?}");
+
+    // adopt_with + insert_fragment: zero warnings during adopt_with, one combined warning on insert_fragment.
+    let mut d = doc(&["x"]);
+    let (frag, during_adopt) =
+        crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert!(during_adopt.is_empty(), "adopt_with must defer note alloc warnings to paste: {during_adopt:?}");
+    let (_, during_insert) = crate::test_log::warnings(|| {
+        d.insert_fragment_with(&Pos::body(0, 1), &frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))).unwrap()
+    });
+    assert_eq!(during_insert.len(), 1, "insert_fragment must log one combined warning: {during_insert:?}");
+    assert!(during_insert[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{during_insert:?}");
+
+    // adopt_with + adopt_fragment: one combined warning, and pending count is drained.
+    let mut d = doc(&["x"]);
+    let (frag, during_adopt) =
+        crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert!(during_adopt.is_empty(), "{during_adopt:?}");
+    let (_, during_frag) = crate::test_log::warnings(|| d.adopt_fragment_with(&frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
+    assert_eq!(during_frag.len(), 1, "adopt_fragment must log one combined warning: {during_frag:?}");
+    assert!(during_frag[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{during_frag:?}");
+    // A subsequent paste with no failures must not re-log the drained note failures.
+    let (_, after) = crate::test_log::warnings(|| d.adopt_fragment(&Fragment::from_text("ok")));
+    assert!(after.is_empty(), "{after:?}");
+}
+
+fn source_with_boxed_note(note_boxes: usize, body_boxes: usize) -> Document {
+    let mut source = Document::new();
+    let textbox = source.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("box", CharProps::default()))]);
+    let mut note = Paragraph::with_text("note", CharProps::default());
+    for _ in 0..note_boxes {
+        note.insert_object(note.len(), box_shape(Some(textbox)), &CharProps::default()).unwrap();
+    }
+    let note_id = source.add_part(PartKind::Footnote, vec![para_block(note)]);
+    let mut body = Paragraph::with_text("body", CharProps::default());
+    body.insert_object(
+        body.len(),
+        InlineObject::NoteRef { kind: crate::para::NoteKind::Footnote, id: note_id, custom: String::new() },
+        &CharProps::default(),
+    )
+    .unwrap();
+    for _ in 0..body_boxes {
+        body.insert_object(body.len(), box_shape(Some(textbox)), &CharProps::default()).unwrap();
+    }
+    source.body = vec![para_block(body)];
+    source
+}
+
+#[test]
+fn deferred_adoptions_warn_only_for_the_fragment_inserted() {
+    let mut d = doc(&["destination"]);
+    let ((first, second), during_adopt) = crate::test_log::warnings(|| {
+        let first = d.adopt_with_allocator(source_with_boxed_note(1, 1), false, &mut |_, _| Err(DocError::Invalid("first note".into())));
+        let second = d.adopt_with_allocator(source_with_boxed_note(2, 1), false, &mut |_, _| Err(DocError::Invalid("second note".into())));
+        (first, second)
+    });
+    assert!(during_adopt.is_empty(), "{during_adopt:?}");
+
+    let (_, first_paste) =
+        crate::test_log::warnings(|| d.insert_fragment_with(&Pos::body(0, 0), &first, &mut |_, _| Err(DocError::Invalid("body".into()))).unwrap());
+    assert_eq!(first_paste.len(), 1, "{first_paste:?}");
+    assert!(first_paste[0].starts_with("adopt_text_box: 2 text boxes are left empty"), "{first_paste:?}");
+    assert!(first_paste[0].contains("first note"), "{first_paste:?}");
+
+    let (_, second_paste) = crate::test_log::warnings(|| d.adopt_fragment_with(&second.clone(), &mut |_, _| Err(DocError::Invalid("body".into()))));
+    assert_eq!(second_paste.len(), 1, "{second_paste:?}");
+    assert!(second_paste[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{second_paste:?}");
+    assert!(second_paste[0].contains("second note"), "{second_paste:?}");
+
+    let (_, discarded) = crate::test_log::warnings(|| drop((first, second)));
+    assert!(discarded.is_empty(), "consumed reports must stay consumed across clones: {discarded:?}");
+}
+
+#[test]
+fn an_abandoned_fragment_warns_after_a_real_insert_failure() {
+    let mut d = doc(&["destination"]);
+    let (result, failed_insert) = crate::test_log::warnings(|| {
+        let frag = d.adopt_with_allocator(source_with_boxed_note(1, 0), false, &mut |_, _| Err(DocError::Invalid("abandoned note".into())));
+        d.insert_fragment(&Pos::body(10, 0), &frag)
+    });
+    assert!(matches!(result, Err(DocError::BadPath(_))), "{result:?}");
+    assert_eq!(failed_insert.len(), 1, "{failed_insert:?}");
+    assert!(failed_insert[0].starts_with("adopt_text_box: 1 text box is left empty"), "{failed_insert:?}");
+    assert!(failed_insert[0].contains("abandoned note"), "{failed_insert:?}");
+
+    let (_, unrelated) = crate::test_log::warnings(|| d.insert_fragment(&Pos::body(0, 0), &Fragment::from_text("unrelated ")).unwrap());
+    assert!(unrelated.is_empty(), "{unrelated:?}");
+    assert_eq!(d.plain_text(crate::StoryRef::Body), "unrelated destination");
 }
 
 #[test]
@@ -973,7 +1333,7 @@ fn insert_fragment_remaps_conflicting_media_keys() {
         fx: Default::default(),
         ole: None,
     });
-    let frag = Fragment { blocks: vec![Block::Para(p)], parts: Default::default(), media: frag_media };
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), frag_media);
 
     let pos = Pos::body(0, 0);
     d.insert_fragment(&pos, &frag).unwrap();
@@ -987,6 +1347,61 @@ fn insert_fragment_remaps_conflicting_media_keys() {
     let para = d.para(StoryRef::Body, &Path::top(0)).unwrap();
     let remapped = para.objects.iter().find_map(|o| if let InlineObject::Image { media, .. } = o { Some(media.as_str()) } else { None }).unwrap();
     assert_eq!(remapped, other_key);
+}
+
+#[test]
+fn adopt_fragment_copies_and_remaps_conflicting_media_in_blocks_and_text_boxes() {
+    let mut d = doc(&["destination"]);
+    d.media.insert("image1.png".into(), Arc::new(vec![1, 1, 1]));
+
+    let mut frag_media = std::collections::BTreeMap::new();
+    frag_media.insert("image1.png".into(), Arc::new(vec![2, 2, 2]));
+    frag_media.insert("missing.png".into(), Arc::new(vec![3, 3, 3]));
+
+    let img = |key: &str| InlineObject::Image {
+        media: key.into(),
+        w: 10.0,
+        h: 10.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+
+    let mut tb_para = Paragraph::with_text(&crate::para::OBJ.to_string(), CharProps::default());
+    tb_para.objects.push(img("image1.png"));
+    let mut parts = std::collections::BTreeMap::new();
+    parts.insert(7, Part { kind: PartKind::TextBox, blocks: vec![para_block(tb_para)], body: Default::default() });
+
+    let mut top_para = Paragraph::with_text(&format!("{}{}", crate::para::OBJ, crate::para::OBJ), CharProps::default());
+    top_para.objects.push(img("missing.png"));
+    top_para.objects.push(InlineObject::Shape {
+        kind: crate::para::ShapeKind::TextBox,
+        w: 40.0,
+        h: 40.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: Some(7),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    });
+    let frag = Fragment::new(vec![Block::Para(top_para)], parts, frag_media);
+
+    let adopted = d.adopt_fragment(&frag);
+    assert_eq!(d.media["image1.png"].as_slice(), &[1, 1, 1]);
+    assert_eq!(d.media["missing.png"].as_slice(), &[3, 3, 3]);
+    let remapped_key = d.media.keys().find(|k| k.as_str() != "image1.png" && k.as_str() != "missing.png").unwrap();
+    assert_eq!(d.media[remapped_key].as_slice(), &[2, 2, 2]);
+
+    let adopted_para = adopted[0].as_para().unwrap();
+    assert!(matches!(&adopted_para.objects[0], InlineObject::Image { media, .. } if media == "missing.png"));
+    let adopted_tb_id = adopted_para.objects[1].text_box().unwrap();
+    let adopted_tb_para = d.parts[&adopted_tb_id].blocks[0].as_para().unwrap();
+    assert!(matches!(&adopted_tb_para.objects[0], InlineObject::Image { media, .. } if media == remapped_key));
 }
 
 /// #6788: splitting a paragraph after its first letters leaves the drop cap on the first
@@ -1022,4 +1437,131 @@ fn split_paragraph_keeps_the_drop_cap_on_the_first_paragraph_only() {
     let mut d = capped("Sugar");
     d.split_paragraph(&Pos::body(0, 0)).unwrap();
     assert_eq!((drop_cap(&d, 0), drop_cap(&d, 1)), (cap.clone(), cap));
+}
+
+/// #5906: Copying a range spanning from inside a table to an outside paragraph preserves the table.
+#[test]
+fn copy_range_preserves_table_structure_across_blocks() {
+    let mut d = Document::new();
+    let mut t = Table::new(2, 2, 200.0);
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("A1", CharProps::default()))];
+    t.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text("B1", CharProps::default()))];
+    t.rows[1].cells[0].blocks = vec![para_block(Paragraph::with_text("A2", CharProps::default()))];
+    t.rows[1].cells[1].blocks = vec![para_block(Paragraph::with_text("B2", CharProps::default()))];
+    d.body = vec![Arc::new(Block::Table(t)), Arc::new(Block::Para(Paragraph::with_text("Trailing", CharProps::default())))];
+    let start = d.start_of(StoryRef::Body);
+    let end = d.end_of(StoryRef::Body);
+    let frag = d.copy_range(&start, &end);
+    assert_eq!(frag.blocks.len(), 2, "expected table and trailing paragraph, got {:?}", frag.blocks);
+    let Block::Table(tbl) = &frag.blocks[0] else { panic!("first block should be Table") };
+    assert_eq!(tbl.rows.len(), 2, "copied table row count");
+    assert_eq!(tbl.cols(), 2, "copied table col count");
+    let c00 = tbl.rows[0].cells[0].blocks.first().and_then(|b| match &**b {
+        Block::Para(p) => Some(p.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(c00, Some("A1"), "cell (0, 0) text");
+    let Block::Para(trail) = &frag.blocks[1] else { panic!("second block should be Para") };
+    assert_eq!(trail.text.as_str(), "Trailing");
+}
+
+/// #5906: Copying a range enclosing a table between paragraphs preserves the table block.
+#[test]
+fn copy_range_preserves_table_between_paragraphs() {
+    let mut d = Document::new();
+    let mut t = Table::new(2, 2, 200.0);
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("A1", CharProps::default()))];
+    t.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text("B1", CharProps::default()))];
+    t.rows[1].cells[0].blocks = vec![para_block(Paragraph::with_text("A2", CharProps::default()))];
+    t.rows[1].cells[1].blocks = vec![para_block(Paragraph::with_text("B2", CharProps::default()))];
+    d.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Intro", CharProps::default()))),
+        Arc::new(Block::Table(t)),
+        Arc::new(Block::Para(Paragraph::with_text("Outro", CharProps::default()))),
+    ];
+    let start = Pos { story: StoryRef::Body, path: Path(vec![0]), off: 0 };
+    let end = d.end_of(StoryRef::Body);
+    let frag = d.copy_range(&start, &end);
+    assert_eq!(frag.blocks.len(), 3, "expected intro, table, and outro, got {:?}", frag.blocks);
+    assert!(matches!(&frag.blocks[0], Block::Para(p) if p.text == "Intro"));
+    let Block::Table(tbl) = &frag.blocks[1] else { panic!("second block should be Table") };
+    assert_eq!(tbl.rows.len(), 2, "copied table row count");
+    assert_eq!(tbl.cols(), 2, "copied table col count");
+    assert!(matches!(&frag.blocks[2], Block::Para(p) if p.text == "Outro"));
+}
+
+/// #5906: Copy range across cells inside a table preserves all traversed paragraphs in linear order.
+#[test]
+fn copy_range_linear_cross_cells_preserves_all_traversed_paragraphs() {
+    let mut d = Document::new();
+    let mut t = Table::new(3, 3, 300.0);
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        for (c, cell) in row.cells.iter_mut().enumerate() {
+            cell.blocks = vec![para_block(Paragraph::with_text(&format!("R{r}C{c}"), CharProps::default()))];
+        }
+    }
+    d.body = vec![Arc::new(Block::Table(t))];
+    // Start at (0, 1) offset 1 ("0C1"), end at (1, 1) offset 3 ("R1C")
+    let a = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 1, 0]), off: 1 };
+    let b = Pos { story: StoryRef::Body, path: Path(vec![0, 1, 1, 0]), off: 3 };
+    let frag = d.copy_range(&a, &b);
+    assert_eq!(frag.blocks.len(), 4, "all 4 traversed cells in linear order");
+    let texts: Vec<&str> = frag
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Para(p) => Some(p.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["0C1", "R0C2", "R1C0", "R1C"]);
+}
+
+/// #5906: Copy range from paragraph before table into non-corner cell preserves all traversed text in linear order.
+#[test]
+fn copy_range_from_para_before_table_to_non_corner_cell() {
+    let mut d = Document::new();
+    let mut t = Table::new(3, 3, 300.0);
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        for (c, cell) in row.cells.iter_mut().enumerate() {
+            cell.blocks = vec![para_block(Paragraph::with_text(&format!("R{r}C{c}"), CharProps::default()))];
+        }
+    }
+    d.body = vec![Arc::new(Block::Para(Paragraph::with_text("LeadingText", CharProps::default()))), Arc::new(Block::Table(t))];
+    let a = Pos { story: StoryRef::Body, path: Path(vec![0]), off: 7 };
+    let b = Pos { story: StoryRef::Body, path: Path(vec![1, 1, 1, 0]), off: 3 };
+    let frag = d.copy_range(&a, &b);
+    let texts: Vec<&str> = frag
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Para(p) => Some(p.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["Text", "R0C0", "R0C1", "R0C2", "R1C0", "R1C"]);
+}
+
+/// #5906: Copy range from non-corner cell into following paragraph preserves all traversed text in linear order.
+#[test]
+fn copy_range_from_cell_into_para_after_table() {
+    let mut d = Document::new();
+    let mut t = Table::new(2, 2, 200.0);
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Hello", CharProps::default()))];
+    t.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text("World", CharProps::default()))];
+    t.rows[1].cells[0].blocks = vec![para_block(Paragraph::with_text("Foo", CharProps::default()))];
+    t.rows[1].cells[1].blocks = vec![para_block(Paragraph::with_text("Bar", CharProps::default()))];
+    d.body = vec![Arc::new(Block::Table(t)), Arc::new(Block::Para(Paragraph::with_text("Trailing", CharProps::default())))];
+    let a = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 1, 0]), off: 1 };
+    let b = Pos { story: StoryRef::Body, path: Path(vec![1]), off: 5 };
+    let frag = d.copy_range(&a, &b);
+    let texts: Vec<&str> = frag
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Para(p) => Some(p.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
