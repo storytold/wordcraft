@@ -569,7 +569,7 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
     let break_only =
         b.clusters.iter().any(|c| c.kind == ClKind::PageBreak) && b.clusters.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::Marker));
     let (text, lvl) = cx.env.label.as_ref().filter(|_| !break_only && !cx.env.joined)?;
-    let mut rc = cx.res.char(&p.mark.clone().overlaid(&lvl.chr));
+    let mut rc = label_char(&cx.res.char(&p.mark.clone().overlaid(&lvl.chr)), &lvl.chr);
     // Word never kerns a list number, whatever the kerning of the paragraph mark or the level
     // (measured in Word for Mac: "11)" in Times New Roman with kerning on is 16 pt wide, not
     // the 15.55 pt of the kerned "11", so it passes a 312-twip hanging indent and the text goes on
@@ -613,6 +613,22 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
     let metric_notice = b.merge_metric_notices(cl.clusters.iter().map(|cluster| cluster.metric_notice));
     let substituted_mask = cl.clusters.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
     Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, metric_notice, substituted_mask })
+}
+
+/// A list number's resolved formatting: the paragraph mark's (direct, style, character style)
+/// with the level's laid over it, except that its underline and shading come from the level
+/// alone and it is never small caps, as Word draws it.
+fn label_char(rc: &Arc<ResolvedChar>, level: &CharProps) -> Arc<ResolvedChar> {
+    let underline = level.underline.unwrap_or(wordcraft_doc::props::Underline::None);
+    if rc.underline == underline && rc.underline_color == level.underline_color && rc.shading == level.shading && !rc.small_caps {
+        return rc.clone();
+    }
+    let mut r = ResolvedChar::clone(rc);
+    r.underline = underline;
+    r.underline_color = level.underline_color;
+    r.shading = level.shading;
+    r.small_caps = false;
+    Arc::new(r)
 }
 
 /// A label's clusters (in visual order) and the glyphs they index, shaped and taken back out of
