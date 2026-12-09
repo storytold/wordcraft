@@ -1058,8 +1058,7 @@ fn blank_document_from_the_file_page_with_accessibility_on() {
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Work", "Back keeps the document");
 }
 
-/// #3041: clicking the plain sidebar background next to the back arrow must not also close
-/// the File page — only the button itself does (#2972, #3041).
+/// #3041: clicking outside the Back action leaves the File page open.
 #[test]
 fn clicking_beside_the_back_arrow_does_not_close_the_file_page() {
     let a = new_app();
@@ -1068,13 +1067,28 @@ fn clicking_beside_the_back_arrow_does_not_close_the_file_page() {
     h.run_steps(4);
     assert!(h.state().ui.backstage, "File page opened");
     let back = h.get_by_label("Back").rect();
-    // Well clear of the back button but still inside the side menu rail.
+    // Well clear of the back button, on the report's content side of the File page.
     let beside = egui::pos2(back.max.x + 50.0, back.center().y);
     h.event(egui::Event::PointerMoved(beside));
     h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
     h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
     h.run_steps(4);
     assert!(h.state().ui.backstage, "clicking beside the arrow leaves the File page open");
+}
+
+#[test]
+fn the_back_row_is_clickable_across_the_file_sidebar() {
+    let mut h = file_page(new_app(), "home");
+    let back = h.get_by_label("Back").rect();
+    let open = h.get_by_label("Open").rect();
+    let at = egui::pos2(open.max.x - 12.0, back.center().y);
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.run_steps(4);
+    assert!(!h.state().ui.backstage, "the far end of the Back row returns to the editor");
 }
 
 /// #7171: in a window too short for the settings column its scroll bar shows, and the buttons stop where the bar's lane
