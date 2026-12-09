@@ -142,6 +142,24 @@ fn legacy() -> &'static [(&'static str, CommandRef)] {
     })
 }
 
+/// Cached `Phase::Tabs` keytip sequences (`SEARCH_LETTER` when Backstage is closed, plus Word
+/// 2003 legacy menu keys on non-macOS).
+fn sequences(backstage: bool) -> &'static [(&'static str, CommandRef)] {
+    static WITH_SEARCH: OnceLock<Vec<(&'static str, CommandRef)>> = OnceLock::new();
+    static SEARCH_ONLY: OnceLock<[(&'static str, CommandRef); 1]> = OnceLock::new();
+
+    match (cfg!(target_os = "macos"), backstage) {
+        (true, true) => &[],
+        (true, false) => SEARCH_ONLY.get_or_init(|| [(SEARCH_LETTER, CommandRef::new("tools.search"))]),
+        (false, true) => legacy(),
+        (false, false) => WITH_SEARCH.get_or_init(|| {
+            let mut v = legacy().to_vec();
+            v.push((SEARCH_LETTER, CommandRef::new("tools.search")));
+            v
+        }),
+    }
+}
+
 /// The letter badge for a tab (empty when it has none).
 pub fn tab_letter(tab: &str) -> &'static str {
     TAB_LETTERS.iter().chain(&TABLE_TAB_LETTERS).find(|(t, _)| *t == tab).map(|(_, l)| *l).unwrap_or("")
@@ -288,7 +306,7 @@ fn controls(tab: &str) -> Vec<Control> {
             m("Theme Fonts", "design.themeFonts"),
             m("Paragraph Spacing", "design.paragraphSpacing"),
             c("Effects", "design.effects"),
-            c("Set as Default", "design.setDefault"),
+            d("Set as Default", "designSetDefault"),
             m("Watermark", "design.watermark"),
             m("Page Color", "design.pageColor"),
             m("Page Borders", "design.pageBorders"),
@@ -372,8 +390,8 @@ fn controls(tab: &str) -> Vec<Control> {
             c("Track Changes", "review.trackChanges"),
             m("Display for Review", "review.markup"),
             c("Reviewing Pane", "review.changes"),
-            m("Accept", "review.accept"),
-            m("Reject", "review.reject"),
+            p("Accept", "review.accept", serde_json::json!({"next": true})),
+            p("Reject", "review.reject", serde_json::json!({"next": true})),
             c("Previous", "review.previousChange"),
             c("Next", "review.nextChange"),
             c("Compare", "review.compare"),
@@ -509,7 +527,14 @@ pub(crate) fn show(ui: &mut Ui, app: &mut WordApp, ribbon: &RibbonOutput<String>
     let ctx = ui.ctx().clone();
     // Alt during an object drag is part of the drag (Alt moves an object freely), not a keytip tap.
     // PLAN: `CanvasState::object_gesture` is canvas-w9's (cv.A10).
-    let enabled = app.ui.keytips_enabled && app.canvas.object_gesture().is_none();
+    let mut enabled = app.ui.keytips_enabled && app.canvas.object_gesture().is_none();
+
+    let backstage_key = egui::Id::unique(("wc_backstage_keytips_active", app.windows.shown()));
+    let was_backstage_keytips: bool = ctx.data(|d| d.get_temp(backstage_key)).unwrap_or(false);
+    if was_backstage_keytips && !app.ui.backstage {
+        // #4981: the Backstage closed while its badges show (the back chevron, a mouse Save) ends them.
+        enabled = false;
+    }
 
     // A tab the ribbon shows has an element id this pass; one in the overflow menu has none and gets no badge.
     // PLAN: assumed `RibbonOutput::tab_ids: Vec<(T, egui::Id)>` (ribbon-w3, S-L361).
@@ -526,7 +551,7 @@ pub(crate) fn show(ui: &mut Ui, app: &mut WordApp, ribbon: &RibbonOutput<String>
         None => KeytipCache::new(app, &app.ui.tab),
     };
     let controls: &[KeytipControl<'_>] = if app.ui.backstage { backstage_controls() } else { &cache.tab_controls };
-    let sequences: &[(&str, CommandRef)] = if cfg!(target_os = "macos") { &[] } else { legacy() };
+    let sequences = sequences(app.ui.backstage);
     // A hidden toolbar has no badges, and a disabled command's button has none to press.
     let digits: Vec<CommandRef> = if app.ui.quick_access_toolbar {
         app.session
@@ -561,15 +586,22 @@ pub(crate) fn show(ui: &mut Ui, app: &mut WordApp, ribbon: &RibbonOutput<String>
     app.keytip_cache = Some(cache);
     // PLAN: `WordApp::keytips_active` is app-hub's (rb.A11).
     app.keytips_active = out.active;
+    ctx.data_mut(|d| d.insert_temp(backstage_key, app.ui.backstage && out.active));
     if let Some(tab) = out.tab.as_deref().and_then(tab_of_badge) {
         let _ = app.run("ui.tab", serde_json::json!({ "tab": tab }));
     }
-    if let Some(pending) = &out.pending {
+    if let Some(pending) = &out.pending
+        && should_show_legacy_hint(pending, sequences)
+    {
         // With no ribbon showing (Focus, Full Screen View) the hint hangs under the screen bar.
         if let Some(anchor) = ribbon.tabs.or(screen_bar) {
             legacy_hint(ui, pending, anchor);
         }
     }
+}
+
+fn should_show_legacy_hint(pending: &str, sequences: &[(&str, CommandRef)]) -> bool {
+    sequences.iter().any(|(keys, _)| keys.starts_with(pending))
 }
 
 /// The hint under `anchor` while a legacy menu key sequence waits for its next letter.
