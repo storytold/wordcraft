@@ -19,6 +19,7 @@ use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
 
+use super::insert::symbol_tip;
 use super::{Ui, WordApp, json};
 use crate::colors::{Remember, Target};
 
@@ -71,6 +72,7 @@ fn wheel_run_box<R>(
         }
         (wheeled, enter)
     });
+    let wheeled = wheeled && edit.response.hovered();
     let mut running = run.is_some();
     let mut wheel_commit = false;
     for event in edit.events.iter() {
@@ -175,18 +177,10 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     if armed && !sticky {
         button = button.variant(Variant::look(Emphasis::Outline, Tone::Accent));
     }
-    if button.show(ui).clicks == 2 {
-        painter_double_click(app);
+    let clicks = button.show(ui).clicks;
+    if clicks > 0 && ui.input(|i| i.pointer.any_released()) {
+        app.note_format_painter_release(ui.ctx(), clicks == 2);
     }
-}
-
-/// A double-click fires `clicked()` twice, so by now the painter has been armed and disarmed again.
-/// Arm it once more, this time sticky.
-pub(super) fn painter_double_click(app: &mut WordApp) {
-    if app.session.painter.is_some() {
-        let _ = app.run("edit.formatPainter", json!({}));
-    }
-    let _ = app.run("edit.formatPainter", json!({"sticky": true}));
 }
 
 /// The bullets of the Bullet Library, in tile order.
@@ -221,7 +215,7 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         .natural_height(true)
         .show_items(ui, &source, &mut |c, _| {
             let c: &'static str = c;
-            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c))
+            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c)).tooltip(symbol_tip(c, ""))
         });
     for event in &out.response.events {
         if let CollectionEvent::Activate(c) = event {
@@ -293,24 +287,25 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let st = wordcraft_engine::cmd::format::cached_state(&app.session);
     let flag = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
     row.group(ribbon_group("clipboard", "Clipboard", "paste", Some("edit.clipboardPane")), |ui| {
-        // The face opens the menu and runs no command, so its tooltip adds Paste's key itself, as this
-        // platform writes it ("Paste (Ctrl+V)", "Paste (⌘V)" on macOS). The name screen readers read is "Paste".
-        let paste_tip = match craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste")).chord {
-            Some(chord) => craft::ui::contract::tooltip::with_chord(tl!("Paste"), &chord, craft::ui::runtime::windows::os_of(ui.ctx())),
-            None => tl!("Paste").to_string(),
-        };
-        let face = Button::new(tl!("Paste").to_string()).icon(IconId::new("paste")).tooltip(paste_tip).arrangement(Arrangement::Stacked);
-        menu_button(ui, face, tl!("Paste").to_string(), Some("edit.paste"), |ui, _| {
-            crate::canvas::context_menu::paste_menu_item(app, ui);
-            for (label, id) in [
-                ("Keep Text Only", "edit.pasteText"),
-                ("Merge Formatting", "edit.pasteMerge"),
-                ("Paste as Nested Table", "edit.pasteNestedTable"),
-                ("Paste Special…", "edit.pasteSpecial"),
-            ] {
-                MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
-            }
-        });
+        SplitButton::<u8>::command(
+            CommandRef::new("edit.paste"),
+            SplitMenu::Body(Box::new(|ui, _| {
+                crate::canvas::context_menu::paste_menu_item(app, ui);
+                for (label, id) in [
+                    ("Keep Text Only", "edit.pasteText"),
+                    ("Merge Formatting", "edit.pasteMerge"),
+                    ("Paste as Nested Table", "edit.pasteNestedTable"),
+                    ("Paste Special…", "edit.pasteSpecial"),
+                ] {
+                    MenuItem::command(CommandRef::new(id)).label(tl!(label).to_string()).show(ui);
+                }
+            })),
+        )
+        .label(tl!("Paste").to_string())
+        .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Paste"))]))
+        .icon(IconId::new("paste"))
+        .arrangement(Arrangement::Stacked)
+        .show(ui);
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             for (icon, label, id) in [("cut", "Cut", "edit.cut"), ("copy", "Copy", "edit.copy")] {
                 Button::command(CommandRef::new(id))
@@ -758,5 +753,76 @@ mod tests {
         case_btn.click();
         crate::test_harness::frames(&mut h, 3);
         assert!(!tooltip_visible(&h), "hint must not remain visible over an open ribbon menu");
+    }
+
+    /// #9732: a MouseWheel event while the pointer is not over the box must not start a wheel run.
+    #[test]
+    fn wheel_outside_box_does_not_start_wheel_run() {
+        use craft::ui::contract::{Bind, Show as _};
+
+        #[derive(Default)]
+        struct State {
+            size: String,
+            wheel_commits: Vec<bool>,
+        }
+
+        let entries: Vec<craft::ui::contract::Entry<String>> = Vec::new();
+        let mut h = crate::test_harness::builder().with_size(vec2(320.0, 120.0)).build_ui_state(
+            move |ui, state: &mut State| {
+                let key = egui::Id::unique("test.wheelRun");
+                let (edit, _, wc) = super::wheel_run_box(
+                    ui,
+                    key,
+                    &state.size,
+                    |ui, size| {
+                        let out = craft::ui::pickers::ComboBox::new("Size".to_owned(), Bind::given(size.clone()), &entries).show(ui);
+                        (out.edit, ())
+                    },
+                    |_| None,
+                );
+                if let Some(v) = edit.events.committed() {
+                    state.size = v.clone();
+                    state.wheel_commits.push(wc);
+                }
+            },
+            State { size: "14".into(), wheel_commits: Vec::new() },
+        );
+        h.step();
+        h.step();
+
+        let node = h.get_by_role(Role::TextInput);
+        let box_rect = node.rect();
+        node.focus();
+        h.step();
+        h.step();
+
+        // Type "1" first so the draft gesture is already active, then wheel outside the box in the
+        // same pass as typing "7", then commit by clicking outside (no Enter).
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.step();
+        h.step();
+        h.event(egui::Event::Text("1".into()));
+        h.step();
+        let outside = egui::pos2(box_rect.max.x + 80.0, box_rect.max.y + 40.0);
+        h.event(egui::Event::PointerMoved(outside));
+        h.step();
+        h.input_mut().events.extend([
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            },
+            egui::Event::Text("7".into()),
+        ]);
+        h.step();
+        h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.step();
+        assert_eq!(h.state().size, "17");
+        assert_eq!(h.state().wheel_commits, vec![false], "wheel outside box must not start a wheel run");
     }
 }

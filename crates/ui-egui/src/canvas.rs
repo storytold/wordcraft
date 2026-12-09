@@ -40,6 +40,7 @@ mod cursor;
 mod equation_frame;
 mod geometry;
 mod gridlines;
+mod hf_boundary;
 mod input;
 mod links;
 mod navigation;
@@ -125,6 +126,8 @@ pub struct CanvasState {
     pub(crate) comments: craft::review::ui::CommentsPanelState,
     /// Document comment ID of the inline draft; the shared editor stores only its current ordinal.
     pub(crate) comment_draft_id: Option<u32>,
+    /// `(document_id, comment_id)` whose edit field in the Comments pane should receive focus (#10027).
+    pub(crate) pending_comment_focus: Option<(u64, u32)>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
@@ -339,6 +342,12 @@ impl CanvasState {
         taken
     }
 
+    /// Clears any pending request to return keyboard focus to the page.
+    pub(crate) fn cancel_focus_page(&mut self) {
+        self.focus_pending = false;
+        self.focus_after_pass = None;
+    }
+
     /// Asks for the page's keyboard focus once this pass is over, for a control whose press moves focus at the
     /// pass's end (a ribbon tab: the framework's press focus would override a request made in the pass).
     pub(crate) fn focus_page_after_pass(&mut self) {
@@ -436,6 +445,7 @@ impl Default for CanvasState {
             glide: crate::caret_glide::CaretGlide::default(),
             comments: Default::default(),
             comment_draft_id: None,
+            pending_comment_focus: None,
             context_request: None,
             ruler_gesture: None,
             control_popup: None,
@@ -652,11 +662,7 @@ pub(crate) fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usi
         // Highlight Navigation pane search results across all tabs while the pane is open (#9229, #9408).
         let found: Vec<(Pos, Pos)> = if app.session.find.highlight {
             app.session.find_highlights().iter().take(5000).cloned().collect()
-        } else if app.session.view.nav_pane
-            && !app.nav_query.is_empty()
-            && app.nav_query == app.session.find.query
-            && !app.session.find.results.is_empty()
-        {
+        } else if app.session.view.nav_pane && crate::panes::results_match(app) && !app.session.find.results.is_empty() {
             app.session.find.results.iter().take(5000).cloned().collect()
         } else {
             Vec::new()
@@ -782,7 +788,8 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
     let footer = Rect::from_min_max(pos2(full.min.x, columns.max.y), full.max);
     let mut state = std::mem::take(&mut app.canvas.reading);
     // Read Mode sizes its columns itself: no view scale to rasterise at.
-    let source = source::WordPages::new(app, layout, false, None, None);
+    // Read Mode edits nothing, so no page is rendered in the pass.
+    let source = source::WordPages::new(app, layout, false, None, None, None);
     let out = ReadingView::new(tl!("Document"), &source, &mut state, paper).zoom(zoom).show_at(ui, columns);
     // The page-turn row sits at the bottom right, as in v0.19.1 (the far end, so the bottom left in a right-to-left UI),
     // the page view's side margin in from the edge.
@@ -871,7 +878,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let options =
         LayoutOptions { markup: f64::from(markup_width(app)), min_columns: if app.session.view.multi_page { 2 } else { 1 }, ..LayoutOptions::WORD };
     let paper = DataColor::new(paper_color(app));
-    let source = source::WordPages::new(app, layout, dim_body, hidden, Some(scale as f32));
+    let source = source::WordPages::new(app, layout, dim_body, hidden, Some(scale as f32), caret.as_ref().map(|c| c.page));
     // The describer owns its snapshot, as the source does, so the page view can hold it while the body edits the app.
     let described = preview_sel(app).unwrap_or(app.session.sel_ends()).clone();
     let describer = crate::a11y::DocumentDescriber::new(source.doc(), layout.clone(), (described.anchor.clone(), described.focus.clone()));
@@ -899,6 +906,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .bodies(&bodies)
         .navigation(navigation_options(animations))
         .editor(craft::ui::primitives::EditorPurpose::Text)
+        .keeps_tab(true)
         .inactive_edits(inactive_edits)
         .rulers(show_rulers)
         .snap(crate::objects::snap(app, layout))
@@ -910,6 +918,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             // Canvas controls take their presses first, then the tool host runs, then the caret shows over them.
             TextMarks::over(body.pages).areas(&areas).show_at(ui, body.rect);
             gridlines::show(app, ui, layout, body);
+            hf_boundary::show(app, ui, layout, body);
             crate::content_controls::show(app, ui, layout, body);
             strip_click = equation_frame::show(app, ui, layout, body);
             crate::crop::show(app, ui, layout, body);
@@ -1068,7 +1077,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     // The same places two passes running: the view is at rest, and these are the places pictures are made for.
     let placed = |pages: &[PlacedPage]| pages.iter().map(|p| (p.page, p.rect)).collect::<Vec<_>>();
     let now = placed(&out.pages);
-    if now == placed(&app.canvas.shown.pages) && now != app.canvas.settled_pages {
+    // A pass that placed no page (a key's edit pass) is not a rest: clearing the places would make the pictures
+    // that pass asks for the unsized ones, and the next pass's sized ones render all over again.
+    if !now.is_empty() && now == placed(&app.canvas.shown.pages) && now != app.canvas.settled_pages {
         app.canvas.settled_pages = now;
         // The pictures of the places just settled are made on the next pass.
         ui.ctx().request_repaint();

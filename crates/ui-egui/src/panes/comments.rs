@@ -26,18 +26,18 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
     let list = app.session.run("review.comments", &json!({})).unwrap_or_default();
     // Comment ids are the document's own; another window's document has the same ones.
     let document = app.session.document_id();
-    let draft_blocked = resolved_comment_draft(app).is_some();
+    let kept_draft = resolved_comment_draft(app);
     Stack::new().fill_width().show(ui, |ui, _| {
         for c in list.as_array().cloned().unwrap_or_default() {
             let id = c.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
             let author = c.get("author").and_then(Value::as_str).unwrap_or("").to_owned();
-            GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c, draft_blocked));
+            GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c, kept_draft));
         }
     });
 }
 
 /// One comment's card: its time and state, its text, and its actions.
-fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, c: &Value, draft_blocked: bool) {
+fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, c: &Value, kept_draft: Option<u32>) {
     let when = app.session.doc.comments.get(&id).map(crate::local_time::comment_time).unwrap_or_default();
     let resolved = c.get("resolved").and_then(Value::as_bool).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -46,7 +46,10 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
             Text::new(tl!("Resolved").to_owned()).show(ui);
         }
     });
-    comment_field(app, ui, document, id, resolved, draft_blocked);
+    if kept_draft == Some(id) {
+        Text::new(tl!("Reopen this comment to recover its draft.").to_owned()).show(ui);
+    }
+    comment_field(app, ui, document, id, resolved, kept_draft.is_some());
     let open_key = egui::Id::unique(("comment_reply_open", document, id));
     let mut replying = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -160,6 +163,10 @@ pub(crate) fn after_comment_command(app: &mut WordApp, command: &str, succeeded:
     if !succeeded {
         return;
     }
+    let doc_id = app.session.document_id();
+    if app.canvas.pending_comment_focus.is_some_and(|(d, c)| d == doc_id && !app.session.doc.comments.contains_key(&c)) {
+        app.canvas.pending_comment_focus = None;
+    }
     reconcile_active_comment_draft(app);
     if matches!(command, "edit.undo" | "edit.undoTo" | "edit.redo")
         && let Some(comment) = resolved_comment_draft(app)
@@ -205,6 +212,10 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
     // There is room for one edit draft. A new field must not replace one waiting for Reopen.
     let editable = !resolved && !draft_blocked && crate::app::command_board::command_enabled(app, "review.editComment");
     let field = ui.make_persistent_id(("comment_edit", document, id));
+    if app.canvas.pending_comment_focus == Some((document, id)) && editable && focus::request(ui.ctx(), FocusTarget::Id(field)) {
+        app.canvas.pending_comment_focus = None;
+        app.canvas.focus_pending = false;
+    }
     let out = TextField::new(tl!("Comment").to_owned(), Bind::given(shown))
         .id(field)
         .lines(FIELD_LINES)
@@ -243,13 +254,29 @@ pub(crate) fn commit_comment(app: &mut WordApp, id: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Write an editable draft before Resolve. A draft already waiting for Reopen must not
-/// block Reopen itself or a different thread's Resolve.
-pub(crate) fn commit_open_comment_edit(app: &mut WordApp) -> Result<(), String> {
-    if resolved_comment_draft(app).is_some() {
+/// Write an editable draft before Resolve of comment `target`. A draft already waiting for Reopen must not
+/// block Reopen itself or a different thread's Resolve, and a draft in another thread stays a draft (#9390).
+pub(crate) fn commit_open_comment_edit(app: &mut WordApp, target: u32) -> Result<(), String> {
+    if resolved_comment_draft(app).is_some() || app.canvas.comment_draft_id.is_some_and(|id| !same_discussion(&app.session.doc, id, target)) {
         return Ok(());
     }
     flush_edit_draft(app)
+}
+
+/// Whether comments `a` and `b` are in one discussion: `review.resolveComment` on either resolves both.
+fn same_discussion(doc: &Document, a: u32, b: u32) -> bool {
+    let root = |id: u32| {
+        let mut root = id;
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(root) {
+            match doc.comments.get(&root).and_then(|c| c.parent).filter(|p| doc.comments.contains_key(p)) {
+                Some(parent) => root = parent,
+                None => break,
+            }
+        }
+        root
+    };
+    root(a) == root(b)
 }
 
 fn edit_params(doc: &Document, id: u32, text: &str) -> Result<Option<Value>, String> {
@@ -353,23 +380,34 @@ fn flush_edit_draft(app: &mut WordApp) -> Result<(), String> {
     app.canvas.comment_draft_id.map_or(Ok(()), |id| commit_comment(app, id))
 }
 
-pub(crate) fn flush_reply_draft(app: &mut WordApp) -> Result<(), String> {
+fn flush_reply_draft(app: &mut WordApp) -> Result<(), String> {
     let selected = drafts(app).selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok());
     selected.map_or(Ok(()), |id| commit_reply(app, id))
 }
 
-/// Write a parked document's drafts while its session is temporarily addressed by the control
-/// channel. Like a resolve in the window, try both drafts and keep any the document refuses.
-pub(crate) fn flush_parked_comment_drafts(session: &mut Session, state: &mut CommentsPanelState, draft_id: &mut Option<u32>) {
+/// Post the reply draft before Resolve of comment `target`, when the reply is to that discussion (#9390).
+pub(crate) fn flush_resolved_reply_draft(app: &mut WordApp, target: u32) -> Result<(), String> {
+    let selected = drafts(app).selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok());
+    selected.filter(|id| same_discussion(&app.session.doc, *id, target)).map_or(Ok(()), |id| commit_reply(app, id))
+}
+
+/// Write a parked document's drafts in the discussion of comment `target` before the control channel
+/// resolves it. Like a resolve in the window, try both drafts, keep any the document refuses and
+/// leave other threads' drafts alone (#9390).
+pub(crate) fn flush_parked_comment_drafts(session: &mut Session, state: &mut CommentsPanelState, draft_id: &mut Option<u32>, target: u32) {
     reconcile_comment_draft(&session.doc, state, draft_id);
-    if let (Some(id), Some((_, _, text))) = (*draft_id, &state.editing) {
+    if let (Some(id), Some((_, _, text))) = (*draft_id, &state.editing)
+        && same_discussion(&session.doc, id, target)
+    {
         let params = edit_params(&session.doc, id, text);
         if params.is_ok_and(|params| params.is_none_or(|params| session.run("review.editComment", &params).is_ok())) {
             state.editing = None;
             *draft_id = None;
         }
     }
-    if let Some(id) = state.selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok()) {
+    if let Some(id) = state.selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok())
+        && same_discussion(&session.doc, id, target)
+    {
         let params = reply_params(&session.doc, id, &state.reply);
         if params.is_none_or(|params| session.run("review.reply", &params).is_ok()) {
             state.reply.clear();

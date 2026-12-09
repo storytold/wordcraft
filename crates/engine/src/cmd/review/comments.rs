@@ -39,7 +39,9 @@ pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
     let props = Default::default();
     s.doc.insert_object(&b, InlineObject::CommentEnd { id }, &props)?;
     s.doc.insert_object(&a, InlineObject::CommentStart { id }, &props)?;
-    s.view.comments_pane = true;
+    if !s.balloons_shown() || !s.prefs.markup.comments {
+        s.view.comments_pane = true;
+    }
     Ok(json!({"id": id, "story": part}))
 }
 
@@ -186,7 +188,6 @@ fn threads_of(s: &Session, roots: impl IntoIterator<Item = u32>) -> Vec<u32> {
     ids
 }
 
-/// Resolve or reopen the whole discussion, even when the target is a reply. A toggle uses
 /// Validates `review.resolveComment` parameters and resolves the target comment id (#9389).
 pub fn resolve_comment_target(s: &Session, v: &Value) -> Result<u32, CmdError> {
     validate_comment_id(v)?;
@@ -197,6 +198,7 @@ pub fn resolve_comment_target(s: &Session, v: &Value) -> Result<u32, CmdError> {
     Ok(id)
 }
 
+/// Resolve or reopen the whole discussion, even when the target is a reply. A toggle uses
 /// the target's state, matching its Resolve/Reopen button even in a mixed-state file.
 pub(super) fn resolve_comment(s: &mut Session, v: &Value) -> CmdResult {
     let id = resolve_comment_target(s, v)?;
