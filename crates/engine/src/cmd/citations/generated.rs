@@ -114,7 +114,7 @@ pub(in crate::cmd) fn wrapped_list(s: &Session, i: usize) -> Option<(String, usi
     None
 }
 
-fn list_kind(p: &Paragraph) -> Option<String> {
+pub(super) fn list_kind(p: &Paragraph) -> Option<String> {
     p.objects.iter().find_map(list_field)
 }
 
@@ -345,6 +345,9 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
             s.doc.remove_block(StoryRef::Body, &Path::top(i + 1))?;
             shift_sel_body_block(s, i + 1, -1);
         }
+        // The pages are read from the layout: one kept from before the entries went (a contents
+        // table updated just before leaves one) has every caption that many blocks further on.
+        s.touch();
         let new_count = if figures_label(&kind).is_some() {
             rebuild_figures(s, i, leader, &kind)?
         } else {
@@ -394,7 +397,7 @@ fn add_entry_style(s: &mut Session) {
 /// The page holding `pos`: its index in the layout (to order and deduplicate by) and its number
 /// in its section's format (`ii`), as the list writes it. Page "1" (index 0) when no page holds it.
 fn page_of(s: &mut Session, formats: &[NumFormat], pos: &Pos) -> (usize, String) {
-    let l = s.layout();
+    let l = s.page_layout();
     page_at(&l, formats, pos).map_or_else(|| (0, "1".into()), |(i, n, fmt)| (i, page_text(n, fmt)))
 }
 

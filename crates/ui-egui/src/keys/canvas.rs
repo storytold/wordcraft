@@ -202,7 +202,7 @@ fn read_mode_input(app: &mut WordApp, ctx: &egui::Context, inputs: &[EditorInput
             EditorInput::Edit(EditCommand::Copy) => {
                 let selected = app.session.selected_text();
                 if !selected.is_empty() {
-                    ClipboardHandle::of(ctx).put(&[ClipItem::Text(selected.into())]);
+                    let _ = crate::system_clipboard::offer_or_copy_text(ctx, &[ClipItem::Text(selected.as_str().into())], &selected);
                 }
             }
             _ => {}
@@ -582,9 +582,10 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             };
             let _ = app.run(id, json!({}));
         }
-        EditorInput::Newline { .. } => {
+        // Shift+Enter breaks the line and stays in the paragraph (#9875).
+        EditorInput::Newline { shift, .. } => {
             if !crate::objects::key(app, Key::Enter, Modifiers::NONE) {
-                let _ = app.run("text.newParagraph", json!({}));
+                let _ = app.run(if *shift { "text.lineBreak" } else { "text.newParagraph" }, json!({}));
             }
         }
         EditorInput::Tab => {
