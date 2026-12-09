@@ -3981,6 +3981,68 @@ fn tables_nest_only_as_deep_as_a_json_save_reads() {
     assert_eq!(s.sel.focus.path.depth(), MAX_TABLE_DEPTH);
 }
 
+/// #10209: a Word file may nest tables deeper than editing builds them (its reader keeps 24),
+/// and a `.json` save of what it opened reads back whole.
+#[test]
+fn deep_tables_opened_from_a_word_file_reopen_from_a_json_save() {
+    use wordcraft_doc::{Block, CharProps, Document, Paragraph};
+    let mut blk = Block::Para(Paragraph::with_text("innermost", CharProps::default()));
+    for _ in 0..24 {
+        let mut t = wordcraft_doc::table::Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![Arc::new(blk), Arc::new(Block::Para(Paragraph::new()))];
+        blk = Block::Table(t);
+    }
+    let mut src = Document::new();
+    src.body = vec![Arc::new(blk), Arc::new(Block::Para(Paragraph::new()))];
+    let opened = crate::io::open_bytes("deep.docx", &crate::io::save_bytes("deep.docx", &src).unwrap()).unwrap();
+    // How many tables deep the first cells go, and the text of the paragraph inside the last.
+    let innermost = |d: &Document| {
+        let (mut n, mut b) = (0, d.body.first().cloned());
+        while let Some(t) = b.as_deref().and_then(Block::as_table) {
+            n += 1;
+            b = t.rows[0].cells[0].blocks.first().cloned();
+        }
+        (n, b.as_deref().and_then(Block::as_para).map(|p| p.plain_text()))
+    };
+    let (depth, text) = innermost(&opened);
+    assert!(depth > wordcraft_doc::table::MAX_TABLE_DEPTH, "the Word file opens deeper than editing nests");
+    assert_eq!(text.as_deref(), Some("innermost"));
+    let saved = crate::io::save_bytes("deep.json", &opened).unwrap();
+    let back = crate::io::open_bytes("deep.json", &saved).unwrap();
+    assert_eq!(innermost(&back), (depth, text));
+    assert!(back == opened, "the reopened document is the one saved");
+}
+
+/// #10209: the native reader's raised nesting bound still holds. A document nested right up to it
+/// reads back without exhausting the stack; one level past it, and hostile brackets, are errors.
+#[test]
+fn native_json_nesting_stays_bounded() {
+    use crate::io::{NATIVE_MAX_DEPTH, json_depth};
+    use wordcraft_doc::{Block, Document, Paragraph};
+    let nested = |levels: usize| {
+        let mut blk = Block::Para(Paragraph::new());
+        for _ in 0..levels {
+            let mut t = wordcraft_doc::table::Table::new(1, 1, 200.0);
+            t.rows[0].cells[0].blocks = vec![Arc::new(blk)];
+            blk = Block::Table(t);
+        }
+        let mut d = Document::new();
+        d.body = vec![Arc::new(blk)];
+        crate::io::save_bytes("deep.json", &d).unwrap()
+    };
+    let mut levels = 24;
+    while json_depth(&nested(levels + 1)) <= NATIVE_MAX_DEPTH {
+        levels += 1;
+    }
+    assert!(crate::io::open_bytes("deep.json", &nested(levels)).is_ok(), "{levels} tables read back");
+    assert!(crate::io::open_bytes("deep.json", &nested(levels + 1)).is_err());
+    for junk in ["[".repeat(1_000_000), format!("{{\"body\":{}", "[".repeat(100_000)), "{\"a\":".repeat(100_000)] {
+        assert!(crate::io::open_bytes("junk.json", junk.as_bytes()).is_err());
+    }
+    // Brackets inside strings are text, not nesting.
+    assert_eq!(json_depth(br#"{"a":"[[[{{\"[["}"#), 1);
+}
+
 /// #3618: a text box story sits two JSON levels below the body, and its deepest cell still reads
 /// back from a `.json` save with the richest content measured pasted in: a gradient shape, and
 /// gradient text effects changed with Track Changes on (the change keeps the old effects too).
