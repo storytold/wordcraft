@@ -224,7 +224,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         ctx.fields.page = pb.number;
     }
     let width = pb.col_w();
-    let mut tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
+    let mut tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1, false);
     if let Some(f) = t.props.float.filter(|_| !pb.web) {
         // Before Word 2013 layout (compatibility mode 15) an offset places the first cell's text,
         // so the edge sits a cell margin further out (and the indent further); from it the edge,
@@ -609,7 +609,7 @@ mod tests {
         let headers = t.rows.iter().take_while(|r| r.props.header).count();
         let legacy_headers_only = headers > 0 && ctx.doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT;
         let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
-        let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
+        let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1, false);
         (ctx.counters, ctx.eq_count) = (counters, eq_count);
         start_need_from_layout(ctx.doc, t, &tl, headers, legacy_headers_only)
     }

@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use craft::platform::clipboard::{HTML, RTF, Written};
+use craft::platform::clipboard::{ClipboardError, HTML, RTF, Written};
 // PLAN(app-hub): craft facade path of the framework's clipboard handle, and the craft-platform dependency
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
 use serde_json::Value;
@@ -185,6 +185,20 @@ fn has_copied_content(r: &Value) -> bool {
     !s("text").is_empty() || !s("html").is_empty() || !s("rtf").is_empty() || !s("mathml").is_empty()
 }
 
+/// Offer `items` to the system clipboard, falling back to `ctx.copy_text` with `plain_text` when
+/// the system clipboard is unreachable (e.g. Linux Wayland/Flatpak without `data-control` or X11
+/// access, #10254). Returns whether native clipboard ownership was published.
+pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_text: &str) -> bool {
+    let result = ClipboardHandle::of(ctx).offer(items);
+    if let Err(e) = &result {
+        log::warn!("clipboard: {e}");
+    }
+    if matches!(result, Err(ClipboardError::Unavailable)) && !plain_text.is_empty() {
+        ctx.copy_text(plain_text.to_owned());
+    }
+    matches!(result, Ok(Written::Written))
+}
+
 /// Put what Copy or Cut returned on the system clipboard: a lone picture as an image with its
 /// HTML and text; anything else as text, HTML and RTF (equations as MathML, #816; a lone
 /// equation in the MathML formats too, #1297; formatting for other programs, #1523).
@@ -214,11 +228,7 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
                 .collect()
         }
     };
-    let result = ClipboardHandle::of(ctx).offer(&items);
-    if let Err(e) = &result {
-        log::warn!("clipboard: {e}");
-    }
-    app.clipboard_published = matches!(result, Ok(Written::Written));
+    app.clipboard_published = offer_or_copy_text(ctx, &items, s("text"));
 }
 
 /// RGBA8 pixels as an egui image, refused when the length doesn't match the size.
@@ -598,5 +608,90 @@ mod tests {
         assert_eq!(urls("https://ex.test/a\u{a0}b.png"), ["https://ex.test/a\u{a0}b.png"]);
         assert_eq!(urls("a.png 1x,\u{a0}b.png 2x"), ["a.png", "\u{a0}b.png"]);
         assert_eq!(urls("a.png 1x, b.png 2x"), ["a.png", "b.png"]);
+    }
+
+    struct WriteErrorClipboard(fn() -> ClipboardError);
+
+    impl craft::platform::clipboard::ClipboardBackend for WriteErrorClipboard {
+        fn write(&mut self, _flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+            Err((self.0)())
+        }
+
+        fn read(&mut self, _mimes: &[&str], _limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+            Ok(None)
+        }
+
+        fn read_image(&mut self, _limit: u64) -> Result<Option<craft::platform::clipboard::ClipboardImage>, ClipboardError> {
+            Ok(None)
+        }
+
+        fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+            Ok(None)
+        }
+
+        fn has(&mut self, _mimes: &[&str]) -> bool {
+            false
+        }
+    }
+
+    fn app_with_write_error(error: fn() -> ClipboardError) -> WordApp {
+        let clipboard = craft::platform::clipboard::Clipboard::new(WriteErrorClipboard(error));
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(clipboard)).unwrap();
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        a.ctx = Some(ctx);
+        a
+    }
+
+    fn copied_texts(ctx: &egui::Context) -> Vec<String> {
+        ctx.output(|o| {
+            o.commands
+                .iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn unavailable_clipboard_falls_back_to_egui_copy_text_without_publishing() {
+        let mut a = app_with_write_error(|| ClipboardError::Unavailable);
+        a.run("document.setText", json!({"text": "Hello Wayland"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("edit.copy", json!({})).unwrap();
+        let ctx = a.ctx.clone().unwrap();
+        assert_eq!(copied_texts(&ctx), ["Hello Wayland"]);
+        assert!(!a.clipboard_published, "fallback copy_text must keep clipboard_published false");
+
+        let mut cut_app = app_with_write_error(|| ClipboardError::Unavailable);
+        cut_app.clipboard_published = true;
+        cut_app.run("document.setText", json!({"text": "Cut Wayland"})).unwrap();
+        cut_app.run("select.all", json!({})).unwrap();
+        cut_app.run("edit.cut", json!({})).unwrap();
+        let cut_ctx = cut_app.ctx.clone().unwrap();
+        assert_eq!(copied_texts(&cut_ctx), ["Cut Wayland"]);
+        assert!(!cut_app.clipboard_published, "fallback cut must clear clipboard_published");
+
+        // A lone picture has no plain-text payload, so fallback copy_text must not overwrite with "".
+        let mut pic_app = app_with_write_error(|| ClipboardError::Unavailable);
+        let png = paste_picture::png_from_rgba(2, 2, vec![255; 16]).unwrap();
+        let data = wordcraft_engine::cmd::insert::base64_encode(&png);
+        pic_app.run("insert.picture", json!({"data": data})).unwrap();
+        pic_app.run("select.all", json!({})).unwrap();
+        pic_app.run("edit.copy", json!({})).unwrap();
+        let pic_ctx = pic_app.ctx.clone().unwrap();
+        assert!(copied_texts(&pic_ctx).is_empty(), "empty text payload must not trigger copy_text");
+        assert!(!pic_app.clipboard_published);
+
+        // Non-Unavailable errors should not trigger the copy_text fallback.
+        let mut busy_app = app_with_write_error(|| ClipboardError::Busy);
+        busy_app.run("document.setText", json!({"text": "Busy error"})).unwrap();
+        busy_app.run("select.all", json!({})).unwrap();
+        busy_app.run("edit.copy", json!({})).unwrap();
+        let busy_ctx = busy_app.ctx.clone().unwrap();
+        assert!(copied_texts(&busy_ctx).is_empty(), "non-Unavailable error must not fall back to copy_text");
+        assert!(!busy_app.clipboard_published);
     }
 }
