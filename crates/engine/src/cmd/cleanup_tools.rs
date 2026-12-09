@@ -1,0 +1,1085 @@
+//! Two cleanup macros ported from the user's Word VBA template:
+//! `tools.cleanUnusedStyles` removes unused custom styles ("ghost" styles), and
+//! `tools.selectAllTables` selects every table in the document at once. Both mirror the VBA
+//! semantics conservatively: built-in styles and anything still referenced stay, and the table
+//! selection uses the same disjoint `ColumnBlock.segments` representation as `styles.selectAll`
+//! so the body text between tables is never part of the selection.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+use wordcraft_doc::{Block, Path, Pos, StoryRef, StyleKind};
+use wordcraft_layout::styleref;
+
+use crate::{CmdError, CmdResult, CommandSpec, ColumnBlock, Selection, Session, cmd::references::FieldCode};
+
+/// Field targets are names, not style ids. Keep them distinguishable from direct references so a
+/// paragraph using style id `ProjectHeading` cannot make an unrelated style renamed to that same
+/// display name look used (#10127 round-9 review).
+const FIELD_NAME_PREFIX: &str = "\u{0001}field:";
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        CommandSpec::new("tools.cleanUnusedStyles", "Clean Unused Styles", "View › Macros", clean_unused_styles)
+            .params("{keep?: [styleId], delete?: [styleId]} → {before, after, deleted, kept, protected, failed, deletedStyles}"),
+        CommandSpec::new("tools.previewUnusedStyles", "Preview Unused Styles", "View › Macros", preview_unused_styles)
+            .params("{} → {candidates: [{id, name}], kept, protected}")
+            .pure(),
+        CommandSpec::new("tools.selectAllTables", "Select All Tables", "View › Macros", select_all_tables)
+            .params("{} → {count, tables}")
+            .pure(),
+    ]
+}
+
+/// Stories to scan: body plus every part (headers, footers, notes, text boxes, …).
+fn stories(s: &Session) -> Vec<StoryRef> {
+    std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect()
+}
+
+/// Style ids held in run properties (a content control's `w:sdtPr/w:rPr`, or its inline
+/// `ControlStart`). A style named only there is still used by the saved control.
+fn collect_run_props_style(props: Option<&wordcraft_doc::props::CharProps>, used: &mut BTreeSet<String>) {
+    let Some(props) = props else { return };
+    if let Some(id) = &props.style {
+        used.insert(id.clone());
+    }
+    if let Some(Some(id)) = props.fmt_change.as_ref().map(|x| &x.old.style) {
+        used.insert(id.clone());
+    }
+}
+
+fn collect_control_styles(wrap: &wordcraft_doc::control::ControlWrap, used: &mut BTreeSet<String>) {
+    for c in &wrap.open {
+        collect_run_props_style(c.run_props.as_ref(), used);
+    }
+}
+
+/// Collect every paragraph/character/table style id actually referenced by content. Walks nested
+/// tables recursively, like the VBA `ScanStory` walking `rng.Paragraphs`.
+/// Walk one block: paragraphs (including runs, marks and objects) and nested table cells.
+fn walk_block(b: &wordcraft_doc::Block, used: &mut BTreeSet<String>) {
+    match b {
+            Block::Para(p) => {
+                for o in &p.objects {
+                    match o {
+                        wordcraft_doc::InlineObject::ControlStart { control, .. } => {
+                            collect_run_props_style(control.run_props.as_ref(), used);
+                        }
+                        // A phonetic guide's ruby text carries its own character style;
+                        // deleting it would silently change how the ruby is drawn.
+                        wordcraft_doc::InlineObject::Ruby { props, .. } => {
+                            collect_run_props_style(Some(props.as_ref()), used);
+                        }
+                        // A STYLEREF field can name a style in a header before any
+                        // paragraph uses it; the saved instruction still depends on it.
+                        wordcraft_doc::InlineObject::Field { instr, .. } => {
+                            let fc = FieldCode::parse(instr);
+                            // Use the same parser as layout: quoted names stay whole and unquoted
+                            // multi-word names are joined, so `STYLEREF Chapter Title` keeps the
+                            // `Chapter Title` definition (#10127 round-9 review).
+                            if fc.name.eq_ignore_ascii_case("STYLEREF") {
+                                let name = styleref::parse(instr).style;
+                                if !name.is_empty() {
+                                    used.insert(format!("{FIELD_NAME_PREFIX}{name}"));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(id) = &p.props.style {
+                    used.insert(id.clone());
+                }
+                // Reject restores the old style from a tracked formatting change; deleting
+                // that style would leave the paragraph pointing at a missing definition.
+                if let Some(Some(id)) = p.props.fmt_change.as_ref().map(|c| &c.old.style) {
+                    used.insert(id.clone());
+                }
+                // Deleting a paragraph's text keeps its mark formatting; that style is
+                // still used for paragraph metrics even when no run refers to it.
+                if let Some(id) = &p.mark.style {
+                    used.insert(id.clone());
+                }
+                // A tracked change on the mark can restore an old style too; collect it
+                // just like the paragraph and run old styles above.
+                if let Some(Some(id)) = p.mark.fmt_change.as_ref().map(|c| &c.old.style) {
+                    used.insert(id.clone());
+                }
+                for r in &p.runs {
+                    if let Some(id) = &r.props.style {
+                        used.insert(id.clone());
+                    }
+                    if let Some(Some(id)) = r.props.fmt_change.as_ref().map(|c| &c.old.style) {
+                        used.insert(id.clone());
+                    }
+                }
+            }
+            Block::Table(t) => {
+                collect_control_styles(&t.controls, used);
+                if let Some(id) = &t.props.style {
+                    used.insert(id.clone());
+                }
+                if let Some(Some(id)) = t.props.fmt_change.as_ref().map(|c| &c.old.style) {
+                    used.insert(id.clone());
+                }
+                for row in &t.rows {
+                    collect_control_styles(&row.controls, used);
+                    for cell in &row.cells {
+                        collect_control_styles(&cell.controls, used);
+                        walk_blocks(&cell.blocks, used);
+                    }
+                }
+            }
+    }
+}
+
+fn walk_blocks(blocks: &wordcraft_doc::Blocks, used: &mut BTreeSet<String>) {
+    for b in blocks {
+        walk_block(&**b, used);
+    }
+}
+
+/// A `Fragment` owns plain `Block`s; document stories and text-box parts store `Arc<Block>`s.
+fn walk_fragment_blocks(blocks: &[wordcraft_doc::Block], used: &mut BTreeSet<String>) {
+    for b in blocks {
+        walk_block(b, used);
+    }
+}
+
+/// A saved fragment can reintroduce its style ids on a later Paste or Quick Parts insertion.
+fn collect_fragment_styles(f: &wordcraft_doc::edit::Fragment, used: &mut BTreeSet<String>) {
+    walk_fragment_blocks(&f.blocks, used);
+    for part in f.parts.values() {
+        walk_blocks(&part.blocks, used);
+    }
+}
+
+pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
+    let mut used = BTreeSet::new();
+    for story in stories(s) {
+        if let Some(blocks) = s.doc.story(story) {
+            walk_blocks(blocks, &mut used);
+        }
+    }
+    // A character style picked with a collapsed caret lives only in `s.pending` until the next
+    // typed run. Cleanup must keep it or that run would name a definition that no longer exists.
+    collect_run_props_style(s.pending.as_ref(), &mut used);
+    // Quick Parts and custom note separators are stored outside `doc.parts`. A style can be
+    // referenced only there, so skipping these blocks would delete a definition that saved
+    // content still uses.
+    for entry in &s.doc.glossary {
+        if !entry.style.is_empty() {
+            used.insert(entry.style.clone());
+        }
+        walk_blocks(&entry.blocks, &mut used);
+    }
+    // Session Quick Parts (`insert.quickParts` without `"in":"document"`) and stored clipboard
+    // fragments can reintroduce a style id on a later insertion even after all live text moved
+    // off it. Scan their blocks and text-box parts with the same walker (#10127 review).
+    for f in s.building_blocks.values() {
+        collect_fragment_styles(f, &mut used);
+    }
+    if let Some(f) = &s.clipboard {
+        collect_fragment_styles(f, &mut used);
+    }
+    for item in s.clip_history.items() {
+        collect_fragment_styles(&item.fragment, &mut used);
+    }
+    for sep in [&s.doc.footnote_separators, &s.doc.endnote_separators] {
+        for blocks in [&sep.separator, &sep.continuation_separator, &sep.continuation_notice]
+            .into_iter().flatten()
+        {
+            walk_blocks(blocks, &mut used);
+        }
+    }
+    // Numbering levels can reference styles for list labels (abstract levels and per-num
+    // overrides). Layout resolves those styles, so cleanup must not delete them.
+    for a in &s.doc.numbering.abstracts {
+        for lvl in &a.levels {
+            if let Some(id) = &lvl.chr.style {
+                used.insert(id.clone());
+            }
+            if let Some(id) = &lvl.style {
+                used.insert(id.clone());
+            }
+        }
+    }
+    for n in &s.doc.numbering.nums {
+        for (_, lvl) in &n.level_overrides {
+            if let Some(id) = &lvl.chr.style {
+                used.insert(id.clone());
+            }
+            if let Some(id) = &lvl.style {
+                used.insert(id.clone());
+            }
+        }
+    }
+    // Resolve only field-name references. Direct paragraph/run/table references were inserted as
+    // ids and must not be reinterpreted as another style's display name (#10127 round-9 review).
+    let field_names: Vec<String> = used.iter()
+        .filter_map(|entry| entry.strip_prefix(FIELD_NAME_PREFIX).map(str::to_owned))
+        .collect();
+    for name in field_names {
+        for st in &s.doc.styles.styles {
+            if st.name.eq_ignore_ascii_case(&name) || st.id == name {
+                used.insert(st.id.clone());
+            }
+        }
+    }
+    // Copy Formatting and the active format painter hold a paragraph/character style that no
+    // paragraph may use any more: applying the buffer later would name a deleted definition.
+    collect_run_props_style(s.copied_format.as_ref().map(|(c, _)| c), &mut used);
+    if let Some((_, para)) = &s.copied_format
+        && let Some(id) = &para.style
+    {
+        used.insert(id.clone());
+    }
+    if let Some((c, para, _)) = &s.painter {
+        collect_run_props_style(Some(c), &mut used);
+        if let Some(id) = &para.style {
+            used.insert(id.clone());
+        }
+    }
+    used
+}
+
+/// Strip the linked-style twin suffix (`X Char`, `X 字符`, `X字符`) as the VBA `StripTwin` does.
+fn strip_twin(name: &str) -> &str {
+    let mut out = name;
+    loop {
+        if let Some(v) = out.strip_suffix(" Char") {
+            out = v;
+        } else if let Some(v) = out.strip_suffix(" 字符") {
+            out = v;
+        } else if let Some(v) = out.strip_suffix("字符") {
+            out = v;
+        } else {
+            return out;
+        }
+    }
+}
+
+/// One lookup per style display name, built once per cleanup plan. Exact ids are still checked
+/// before names by callers; the name map preserves `StyleSheet::find`'s first-definition rule for
+/// duplicate display names (#10127 round-9 review).
+struct StyleIndex {
+    names: BTreeMap<String, String>,
+}
+
+impl StyleIndex {
+    fn new(s: &Session) -> Self {
+        let mut names = BTreeMap::new();
+        for st in &s.doc.styles.styles {
+            names.entry(st.name.to_ascii_lowercase()).or_insert_with(|| st.id.clone());
+        }
+        Self { names }
+    }
+
+    fn id_for_name(&self, name: &str) -> Option<&str> {
+        self.names.get(&name.to_ascii_lowercase()).map(String::as_str)
+    }
+}
+
+/// Whether a style's linked twin is in use (VBA `TwinInUse`). The document's own naming uses
+/// `id`/`name` with `linked` references, so check both the explicit link and the suffix forms.
+fn twin_in_use(s: &Session, index: &StyleIndex, id: &str, name: &str, used: &BTreeSet<String>) -> bool {
+    let base = strip_twin(name);
+    if base != name {
+        return used.contains(base) || index.id_for_name(base).is_some_and(|id| used.contains(id));
+    }
+    if s.doc.styles.get(id).and_then(|st| st.linked.as_deref()).is_some_and(|l| used.contains(l)) {
+        return true;
+    }
+    [" Char", " 字符", "字符"].iter().any(|suffix| {
+        let twin = format!("{base}{suffix}");
+        used.contains(&twin) || index.id_for_name(&twin).is_some_and(|id| used.contains(id))
+    })
+}
+
+/// Styles that would be deleted, plus the kept/protected summary, before anything is removed.
+/// `keep` holds style ids the user unticked in the preview dialog; they stay for this run.
+fn deletion_plan(
+    s: &Session,
+    keep: &BTreeSet<String>,
+    approved: Option<&BTreeSet<String>>,
+) -> (Vec<String>, Vec<String>, BTreeSet<String>) {
+    let used = collect_used_styles(s);
+    let index = StyleIndex::new(s);
+    let mut to_delete: Vec<String> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
+
+    // Classify: built-ins and referenced custom styles stay; unused custom styles go.
+    // A .docx may mark a built-in table style custom (`w:customStyle="1"`); recognise it by
+    // id/name as `table.deleteStyle` does, so cleanup never removes the style new tables take.
+    for st in &s.doc.styles.styles {
+        if st.builtin || (st.kind == StyleKind::Table && super::table_style::is_builtin_table_style(st)) {
+            continue;
+        }
+        let by_id = used.contains(&st.id) || index.id_for_name(&st.name).is_some_and(|id| used.contains(id));
+        if by_id {
+            kept.push(st.name.clone());
+            continue;
+        }
+        // An unresolved formatting revision lives on the style definition. Deleting the style
+        // deletes the revision too, leaving no way to accept or reject it (#10127 round-8 review).
+        if st.para_change.is_some() || st.chr_change.is_some() {
+            kept.push(format!("{}（修订未处理）", st.name));
+            continue;
+        }
+        // A linked twin that is still used is kept to avoid deleting only half of a pair.
+        if twin_in_use(s, &index, &st.id, &st.name, &used) {
+            kept.push(format!("{}（孪生在用）", st.name));
+            continue;
+        }
+        // A style whose twin name is not the base name is a twin itself: keep it as VBA does.
+        if strip_twin(&st.name) != st.name {
+            kept.push(format!("{}（使用中）", st.name));
+            continue;
+        }
+        to_delete.push(st.id.clone());
+    }
+
+    // Unticked in the preview dialog: keep this time but still let it protect its parents.
+    if !keep.is_empty() {
+        let mut remaining = Vec::new();
+        for id in to_delete {
+            if keep.contains(&id) {
+                let name = s.doc.styles.get(&id).map(|x| x.name.clone()).unwrap_or_else(|| id.clone());
+                kept.push(format!("{name}（手动保留）"));
+            } else {
+                remaining.push(id);
+            }
+        }
+        to_delete = remaining;
+    }
+
+    // The dialog sends the exact IDs it reviewed. Filter before protection: an unapproved style
+    // is retained, so its parents must be protected even if they were otherwise unused.
+    if let Some(approved) = approved {
+        to_delete.retain(|id| approved.contains(id));
+    }
+
+    // Protect every dependency of every style that stays (VBA step 3). A retained style may
+    // reach an unused style through `next` or `linked`, not only through `based_on`; the visited
+    // set terminates cycles.
+    let deleting: BTreeSet<&str> = to_delete.iter().map(String::as_str).collect();
+    let mut protected: BTreeSet<String> = BTreeSet::new();
+    let mut pending: Vec<String> = Vec::new();
+    for st in &s.doc.styles.styles {
+        if deleting.contains(st.id.as_str()) {
+            continue;
+        }
+        pending.extend([st.based_on.clone(), st.next.clone(), st.linked.clone()].into_iter().flatten());
+    }
+    while let Some(id) = pending.pop() {
+        if !protected.insert(id.clone()) {
+            continue;
+        }
+        if let Some(st) = s.doc.styles.get(&id) {
+            pending.extend([st.based_on.clone(), st.next.clone(), st.linked.clone()].into_iter().flatten());
+        }
+    }
+    let mut final_list = Vec::new();
+    for id in to_delete {
+        if protected.contains(&id) {
+            let name = s.doc.styles.get(&id).map(|x| x.name.clone()).unwrap_or(id.clone());
+            kept.push(format!("{name}（被继承）"));
+        } else {
+            final_list.push(id);
+        }
+    }
+    (final_list, kept, protected)
+}
+
+/// Read-only preview for the UI: the candidate list the user may untick. Nothing is removed.
+fn preview_unused_styles(s: &mut Session, _v: &Value) -> CmdResult {
+    let (ids, kept, protected) = deletion_plan(s, &BTreeSet::new(), None);
+    let candidates: Vec<Value> = ids
+        .iter()
+        .filter_map(|id| s.doc.styles.get(id).map(|st| json!({"id": id, "name": st.name.clone()})))
+        .collect();
+    Ok(json!({"candidates": candidates, "kept": kept.len(), "protected": protected.len()}))
+}
+
+fn clean_unused_styles(s: &mut Session, v: &Value) -> CmdResult {
+    // Dispatch forwards whatever params it got. An array such as `[{"delete":["GhostA"]}]` has
+    // no `keep`/`delete` keys, so `v.get` below would see neither and plan an unrestricted cleanup
+    // that deletes every candidate. Require an object so only `{}` means "clean everything".
+    if v.is_null() {
+        // A missing/null payload is the ordinary no-argument call and stays unrestricted.
+    } else if !v.is_object() {
+        return Err(CmdError::Params("expected an object with optional keep/delete arrays".into()));
+    }
+    let before = s.doc.styles.styles.len();
+    // A malformed keep list must not silently become "keep nothing": `{"keep":"Foo"}` would
+    // otherwise delete Foo and every other candidate, the opposite of the caller's intent.
+    let keep: BTreeSet<String> = match v.get("keep") {
+        Some(value) => {
+            let array = value.as_array().ok_or_else(|| {
+                CmdError::Params("`keep` must be an array of style ids".into())
+            })?;
+            array
+                .iter()
+                .map(|item| {
+                    item.as_str().map(str::to_string).ok_or_else(|| {
+                        CmdError::Params("`keep` entries must be style ids".into())
+                    })
+                })
+                .collect::<Result<BTreeSet<String>, CmdError>>()?
+        }
+        None => BTreeSet::new(),
+    };
+    // The dialog sends the exact IDs the user reviewed. Only those may be removed; a style that
+    // became unused after the preview must not be deleted without approval. The filter runs
+    // inside `deletion_plan` so unapproved styles retain their dependencies.
+    // A malformed allowlist must not silently become "no allowlist": `{"delete":"GhostA"}` would
+    // otherwise delete every candidate, including the one the caller tried to name.
+    let approved = match v.get("delete") {
+        Some(value) => {
+            let array = value.as_array().ok_or_else(|| {
+                CmdError::Params("`delete` must be an array of style ids".into())
+            })?;
+            let ids = array
+                .iter()
+                .map(|item| {
+                    item.as_str().map(str::to_string).ok_or_else(|| {
+                        CmdError::Params("`delete` entries must be style ids".into())
+                    })
+                })
+                .collect::<Result<BTreeSet<String>, CmdError>>()?;
+            Some(ids)
+        }
+        None => None,
+    };
+    let (final_list, kept, protected) = deletion_plan(s, &keep, approved.as_ref());
+
+    let mut deleted = 0usize;
+    let mut failed = 0usize;
+    let mut deleted_names = Vec::new();
+    for id in final_list {
+        let name = s.doc.styles.get(&id).map(|x| x.name.clone()).unwrap_or_else(|| id.clone());
+        if std::sync::Arc::make_mut(&mut s.doc.styles).remove(&id).is_some() {
+            deleted += 1;
+            deleted_names.push(name);
+        } else {
+            failed += 1;
+        }
+    }
+    let after = s.doc.styles.styles.len();
+    s.status = format!("Unused styles cleaned: {deleted} removed, {after} left");
+    Ok(json!({
+        "before": before,
+        "after": after,
+        "deleted": deleted,
+        "kept": kept.len(),
+        "protected": protected.len(),
+        "failed": failed,
+        "deletedStyles": deleted_names,
+    }))
+}
+
+/// Collect the paragraph ranges of every table cell, in document order, as disjoint segments.
+fn table_segments(s: &Session) -> Vec<(Pos, Pos)> {
+    /// Recurse a table's cells, emitting one segment per paragraph inside it. Body paragraphs
+    /// outside tables (including Word's mandatory paragraph after a table) are not selected.
+    fn table_paragraphs(story: StoryRef, table_path: &[u32], blocks: &wordcraft_doc::Blocks, out: &mut Vec<(Pos, Pos)>) {
+        for (i, b) in blocks.iter().enumerate() {
+            let mut path = table_path.to_vec();
+            path.push(i as u32);
+            match &**b {
+                Block::Para(p) => {
+                    out.push((
+                        Pos { story, path: Path(path.clone()), off: 0 },
+                        Pos { story, path: Path(path), off: p.len() },
+                    ));
+                }
+                Block::Table(t) => {
+                    for (r, row) in t.rows.iter().enumerate() {
+                        for (c, cell) in row.cells.iter().enumerate() {
+                            let mut inner = path.clone();
+                            inner.extend([r as u32, c as u32]);
+                            table_paragraphs(story, &inner, &cell.blocks, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for story in stories(s) {
+        if let Some(blocks) = s.doc.story(story) {
+            for (i, b) in blocks.iter().enumerate() {
+                if let Block::Table(t) = &**b {
+                    for (r, row) in t.rows.iter().enumerate() {
+                        for (c, cell) in row.cells.iter().enumerate() {
+                            let inner = vec![i as u32, r as u32, c as u32];
+                            table_paragraphs(story, &inner, &cell.blocks, &mut out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Count top-level and nested table blocks in document order, keeping the story each path
+/// belongs to: body and a header both start at path `[0]`, so a bare path cannot be resolved.
+fn table_paths(s: &Session) -> Vec<(StoryRef, Path)> {
+    fn walk(blocks: &wordcraft_doc::Blocks, prefix: &[u32], out: &mut Vec<Path>) {
+        for (i, b) in blocks.iter().enumerate() {
+            let mut path = prefix.to_vec();
+            path.push(i as u32);
+            if let Block::Table(t) = &**b {
+                out.push(Path(path.clone()));
+                for (r, row) in t.rows.iter().enumerate() {
+                    for (c, cell) in row.cells.iter().enumerate() {
+                        let mut inner = path.clone();
+                        inner.extend([r as u32, c as u32]);
+                        walk(&cell.blocks, &inner, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for story in stories(s) {
+        if let Some(blocks) = s.doc.story(story) {
+            let mut local = Vec::new();
+            walk(blocks, &[], &mut local);
+            out.extend(local.into_iter().map(|p| (story, p)));
+        }
+    }
+    out
+}
+
+fn select_all_tables(s: &mut Session, _v: &Value) -> CmdResult {
+    let tables = table_paths(s);
+    let segments = table_segments(s);
+    // Fail before touching the selection: a recorded macro replaying this command followed by a
+    // formatting step must not silently format whatever selection was left over from recording.
+    let (Some((first, _)), Some((_, last))) = (segments.first(), segments.last()) else {
+        return Err(CmdError::Failed("there are no tables to select".into()));
+    };
+    // A new table selection supersedes any equation edit: leaving it active would make the next
+    // Backspace end the equation and move the caret instead of editing the selected cells (#10127
+    // review). Reached only after the no-tables check, so a failed selection keeps the equation.
+    s.math = None;
+    s.column = None;
+    // The disjoint pieces are in `column.segments`, but the live `sel` must span them or the
+    // canvas skips selection painting entirely (it gates on `!sel.is_collapsed()`). Anchoring
+    // from the first piece to the last makes every table visibly shaded while formatting
+    // still acts cell-by-cell through the segments, never on the body text in between.
+    s.sel = Selection { anchor: first.clone(), focus: last.clone() };
+    s.column = Some(ColumnBlock {
+        sel: s.sel.clone(),
+        anchor_x: 0.0,
+        focus_x: 0.0,
+        segments,
+        cells: None,
+        table_paragraphs: true,
+    });
+    s.column_mode = false;
+    s.widened = None;
+    s.goal_x = None;
+    s.pending = None;
+    let mut out = crate::cmd::sel_result(s)?;
+    out["count"] = json!(tables.len());
+    out["tables"] = json!(tables.iter().map(|(story, path)| json!({"story": story, "path": path.0.clone()})).collect::<Vec<_>>());
+    s.status = format!("Selected all tables: {}", tables.len());
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wordcraft_doc::{BuildingBlock, Document, InlineObject, PartKind, Paragraph, Style, StyleKind, Table};
+    use wordcraft_doc::props::{CharProps, ParaProps, PropChange};
+    use wordcraft_doc::para::Run;
+
+    fn session() -> Session {
+        Session::new(Document::new())
+    }
+
+    fn style(id: &str, name: &str, kind: StyleKind) -> Style {
+        Style { id: id.into(), name: name.into(), kind, ..Default::default() }
+    }
+
+    #[test]
+    fn read_only_macro_specs_are_pure() {
+        let specs = specs();
+        for id in ["tools.previewUnusedStyles", "tools.selectAllTables"] {
+            let spec = specs.iter().find(|s| s.id == id).unwrap();
+            assert!(!spec.mutates, "{id} must not be treated as a document edit");
+        }
+        let clean = specs.iter().find(|s| s.id == "tools.cleanUnusedStyles").unwrap();
+        assert!(clean.mutates, "cleanUnusedStyles still edits the document");
+    }
+
+    #[test]
+    fn cleanup_keeps_styles_used_only_by_quick_parts() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("QuickPartFace", "Quick Part Face", StyleKind::Paragraph));
+        let mut p = Paragraph::with_text("x".into(), CharProps::default());
+        p.props.style = Some("QuickPartFace".into());
+        let mut entry = BuildingBlock::default();
+        entry.blocks = vec![std::sync::Arc::new(Block::Para(p))];
+        s.doc.glossary.push(entry);
+
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("QuickPartFace").is_some(), "cleanup must not delete a style used by a stored Quick Part");
+    }
+
+    #[test]
+    fn cleanup_keeps_styles_used_only_by_a_session_quick_part() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("SessionQuickFace", "Session Quick Face", StyleKind::Paragraph));
+        let mut p = Paragraph::with_text("x".into(), CharProps::default());
+        p.props.style = Some("SessionQuickFace".into());
+        let fragment = wordcraft_doc::edit::Fragment::new(
+            vec![Block::Para(p)], Default::default(), Default::default()
+        );
+        s.building_blocks.insert("Q".into(), fragment);
+
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("SessionQuickFace").is_some(), "session Quick Parts are restorable content too");
+    }
+
+    #[test]
+    fn cleanup_keeps_styles_used_only_by_the_clipboard() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("CopyFace", "Copy Face", StyleKind::Character));
+        let p = Paragraph::with_text("x".into(), CharProps { style: Some("CopyFace".into()), ..Default::default() });
+        let fragment = wordcraft_doc::edit::Fragment::new(
+            vec![Block::Para(p)], Default::default(), Default::default()
+        );
+        s.clipboard = Some(fragment.clone());
+        s.clip_history.push(&fragment, "x");
+
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("CopyFace").is_some(), "Paste can reintroduce a style held only by the clipboard");
+    }
+
+    #[test]
+    fn cleanup_deletes_only_approved_style_ids() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("GhostA", "Ghost A", StyleKind::Paragraph));
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("GhostB", "Ghost B", StyleKind::Paragraph));
+        let r = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true, "delete": ["GhostA"]})).unwrap();
+        assert_eq!(r["deleted"], json!(1), "{r}");
+        assert!(s.doc.styles.get("GhostA").is_none());
+        assert!(s.doc.styles.get("GhostB").is_some(), "a style not in the approved list must stay");
+    }
+
+    #[test]
+    fn cleanup_keeps_a_style_with_an_unresolved_format_revision() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+            id: "PendingStyle".into(), name: "Pending Style".into(), kind: StyleKind::Paragraph,
+            para_change: wordcraft_doc::props::PropChange::boxed(
+                1,
+                wordcraft_doc::props::ParaProps::default(),
+            ),
+            ..Default::default()
+        });
+        let r = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true, "delete": ["PendingStyle"]})).unwrap();
+        assert_eq!(r["deleted"], json!(0), "{r}");
+        assert!(s.doc.styles.get("PendingStyle").is_some(), "the revision must stay reviewable");
+
+        // Once the revision is resolved, the now-unused style becomes eligible again.
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("PendingStyle").unwrap().para_change = None;
+        let r = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true, "delete": ["PendingStyle"]})).unwrap();
+        assert_eq!(r["deleted"], json!(1), "{r}");
+        assert!(s.doc.styles.get("PendingStyle").is_none());
+    }
+
+    #[test]
+    fn select_all_tables_formats_tables_in_every_story() {
+        let mut s = session();
+        s.doc.body = vec![std::sync::Arc::new(Block::Table(Table::new(1, 1, 100.0)))];
+        let header = s.doc.add_part(PartKind::Header, vec![std::sync::Arc::new(Block::Table(Table::new(1, 1, 100.0)))]);
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        // Character formatting walks each segment in its own story. Paragraph commands use
+        // `selected_paths`, which cannot span stories, so they are not the cross-story check.
+        s.run("format.bold", &json!({"value": true})).unwrap();
+
+        let cell = Path(vec![0, 0, 0, 0]);
+        assert_eq!(s.doc.para(StoryRef::Body, &cell).unwrap().mark.bold, Some(true));
+        assert_eq!(
+            s.doc.para(StoryRef::Part(header), &cell).unwrap().mark.bold,
+            Some(true),
+            "the header table's cell must be formatted in its own story"
+        );
+    }
+
+    #[test]
+    fn removes_unused_custom_styles_but_keeps_builtins_and_used_ones() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("UsedPara", "Used Para", StyleKind::Paragraph));
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("GhostPara", "Ghost Para", StyleKind::Paragraph));
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("GhostChar", "Ghost Char", StyleKind::Character));
+        s.run("document.setText", &json!({"text": "正文"})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.style", &json!({"style": "Used Para"})).unwrap();
+
+        let r = s.run("tools.cleanUnusedStyles", &json!({})).unwrap();
+        assert_eq!(r["deleted"], json!(1), "{r}");
+        assert!(s.doc.styles.get("UsedPara").is_some());
+        assert!(s.doc.styles.get("GhostPara").is_none());
+        // Ghost Char is the linked twin of Ghost Para; VBA deliberately keeps one half.
+        assert!(s.doc.styles.get("GhostChar").is_some());
+        assert!(s.doc.styles.get("Normal").is_some(), "built-in style must stay");
+        // Text still referencing the used style is untouched.
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text, "正文");
+    }
+
+    #[test]
+    fn protects_parent_style_of_a_kept_style() {
+        let mut s = session();
+        let base = style("MyBase", "My Base", StyleKind::Paragraph);
+        let mut derived = style("MyDerived", "My Derived", StyleKind::Paragraph);
+        derived.based_on = Some("MyBase".into());
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(base);
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(derived);
+        s.run("document.setText", &json!({"text": "正文"})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.style", &json!({"style": "My Derived"})).unwrap();
+
+        let r = s.run("tools.cleanUnusedStyles", &json!({})).unwrap();
+        assert_eq!(r["deleted"], json!(0), "{r}");
+        assert!(s.doc.styles.get("MyBase").is_some(), "parent of a used style must be protected");
+    }
+
+    #[test]
+    fn protects_the_whole_inheritance_chain_of_a_kept_style() {
+        let mut s = session();
+        let a = style("ChainA", "Chain A", StyleKind::Paragraph);
+        let mut b = style("ChainB", "Chain B", StyleKind::Paragraph);
+        b.based_on = Some("ChainA".into());
+        let mut c = style("ChainC", "Chain C", StyleKind::Paragraph);
+        c.based_on = Some("ChainB".into());
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        styles.styles.push(a);
+        styles.styles.push(b);
+        styles.styles.push(c);
+        s.run("document.setText", &json!({"text": "正文"})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.style", &json!({"style": "Chain C"})).unwrap();
+
+        let r = s.run("tools.cleanUnusedStyles", &json!({})).unwrap();
+        assert_eq!(r["deleted"], json!(0), "{r}");
+        assert!(s.doc.styles.get("ChainA").is_some(), "grandparent of a used style must stay");
+        assert!(s.doc.styles.get("ChainB").is_some(), "parent of a used style must stay");
+        assert!(s.doc.styles.get("ChainC").is_some());
+    }
+
+    #[test]
+    fn cleanup_keeps_the_old_style_of_a_tracked_formatting_change() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("OldStyle", "Old Style", StyleKind::Paragraph));
+        s.run("document.setText", &json!({"text": "正文"})).unwrap();
+        {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            p.props.fmt_change =
+                PropChange::boxed(0, ParaProps { style: Some("OldStyle".into()), ..Default::default() });
+        }
+
+        let r = s.run("tools.cleanUnusedStyles", &json!({})).unwrap();
+        assert_eq!(r["deleted"], json!(0), "{r}");
+        assert!(s.doc.styles.get("OldStyle").is_some(), "Reject must be able to restore the old style");
+    }
+
+    #[test]
+    fn cleanup_protects_next_and_linked_dependencies_of_a_parent() {
+        let mut s = session();
+        let mut parent = style("CleanBase", "Clean Base", StyleKind::Paragraph);
+        parent.next = Some("CleanNext".into());
+        parent.linked = Some("CleanLinked".into());
+        let mut used = style("CleanUsed", "Clean Used", StyleKind::Paragraph);
+        used.based_on = Some("CleanBase".into());
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        styles.styles.push(parent);
+        styles.styles.push(style("CleanNext", "Clean Next", StyleKind::Paragraph));
+        styles.styles.push(style("CleanLinked", "Clean Linked", StyleKind::Character));
+        styles.styles.push(used);
+        s.run("document.setText", &json!({"text": "正文"})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        s.run("para.style", &json!({"style": "Clean Used"})).unwrap();
+
+        let _r = s.run("tools.cleanUnusedStyles", &json!({})).unwrap();
+        assert!(s.doc.styles.get("CleanBase").is_some());
+        assert!(s.doc.styles.get("CleanNext").is_some(), "`next` of an inherited style must be protected");
+        assert!(s.doc.styles.get("CleanLinked").is_some(), "`linked` of an inherited style must be protected");
+    }
+
+    #[test]
+    fn cleanup_filters_approvals_before_protecting_dependencies() {
+        let mut s = session();
+        let mut parent = style("UnapprovedBase", "Unapproved Base", StyleKind::Paragraph);
+        parent.based_on = Some("ApprovedParent".into());
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        styles.styles.push(style("ApprovedParent", "Approved Parent", StyleKind::Paragraph));
+        styles.styles.push(parent);
+
+        let r = s.run("tools.cleanUnusedStyles", &json!({"delete": ["ApprovedParent"]})).unwrap();
+        assert_eq!(r["deleted"], json!(0), "{r}");
+        assert!(s.doc.styles.get("UnapprovedBase").is_some(), "the unapproved style stays");
+        assert!(s.doc.styles.get("ApprovedParent").is_some(), "the retained style's parent must stay");
+    }
+
+    #[test]
+    fn linked_twin_in_use_is_kept() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("Remark", "Remark", StyleKind::Paragraph));
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("RemarkChar", "Remark Char", StyleKind::Character));
+        s.run("document.setText", &json!({"text": "正文"})).unwrap();
+        {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            p.runs = vec![Run { len: p.text.len(), props: CharProps { style: Some("RemarkChar".into()), ..Default::default() } }];
+        }
+
+        let _r = s.run("tools.cleanUnusedStyles", &json!({})).unwrap();
+        assert!(s.doc.styles.get("Remark").is_some(), "base of an in-use twin must be kept");
+    }
+
+    #[test]
+    fn selects_every_table_as_disjoint_segments() {
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "正文"})).unwrap();
+        s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        s.run("edit.goto", &json!({"block": 2})).unwrap();
+        s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+
+        let r = s.run("tools.selectAllTables", &json!({})).unwrap();
+        assert_eq!(r["count"], json!(2), "{r}");
+        let block = s.column.as_ref().expect("a disjoint column block");
+        assert!(block.segments.len() >= 2, "one segment per table cell paragraph");
+        // A collapsed sel makes the canvas skip selection painting, so the tables looked unselected.
+        assert!(!s.sel.is_collapsed(), "the live selection must span the tables to be visible");
+        assert_eq!(block.sel, s.sel, "the column block must match the live selection to be painted");
+        assert!(s.column_segments().is_some(), "painting reads the disjoint segments");
+        // The body paragraph between the tables must not be part of the selection.
+        let selected: Vec<Path> = block.segments.iter().map(|(a, _)| a.path.clone()).collect();
+        let non_cells: Vec<Path> = selected.iter().filter(|p| p.cell().is_none()).cloned().collect();
+        assert!(non_cells.is_empty(), "only table cell paragraphs are selected, got {non_cells:?}");
+    }
+
+    #[test]
+    fn selecting_tables_in_a_document_without_tables_fails_without_changing_the_selection() {
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "只有正文"})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 4}})).unwrap();
+        let before = s.sel.clone();
+        let err = s.run("tools.selectAllTables", &json!({})).unwrap_err();
+        assert!(format!("{err}").contains("no tables"), "{err}");
+        assert_eq!(s.sel, before, "a failed selection must not disturb the recorded selection");
+        assert!(s.column.is_none());
+    }
+
+    #[test]
+    fn select_all_tables_formats_empty_cell_marks_without_touching_body_text() {
+        let mut s = session();
+        let mut t = Table::new(1, 1, 100.0);
+        t.rows[0].cells[0] = wordcraft_doc::Cell::with_text("");
+        s.doc.body = vec![
+            std::sync::Arc::new(Block::Para(Paragraph::with_text("正文".into(), CharProps::default()))),
+            std::sync::Arc::new(Block::Table(t)),
+        ];
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        s.run("format.bold", &json!({"value": true})).unwrap();
+
+        let body = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        assert!(body.runs.iter().all(|r| r.props.bold.is_none()), "body text between the tables must stay unformatted");
+        let cell = s.doc.para(StoryRef::Body, &Path(vec![1, 0, 0, 0])).unwrap();
+        assert_eq!(cell.mark.bold, Some(true), "an empty cell's paragraph mark must take the character format");
+    }
+
+    #[test]
+    fn cleanup_keeps_a_builtin_table_style_imported_as_custom() {
+        let mut s = session();
+        // Edit the existing definition: a fresh document already has TableGrid, and appending a
+        // duplicate would let the assertion pass on the duplicate even if the guard deleted one.
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        if let Some(tg) = styles.styles.iter_mut().find(|st| st.id == "TableGrid" || st.name.eq_ignore_ascii_case("Table Grid")) {
+            tg.builtin = false; // some .docx files import it with w:customStyle="1"
+        } else {
+            styles.styles.push(style("TableGrid", "Table Grid", StyleKind::Table));
+        }
+
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("TableGrid").is_some(), "new tables still need this style");
+    }
+
+    #[test]
+    fn cleanup_keeps_a_style_referenced_only_by_a_content_control() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("ControlFace", "Control Face", StyleKind::Character));
+        let mut c = wordcraft_doc::control::ContentControl::default();
+        c.run_props = Some(CharProps { style: Some("ControlFace".into()), ..Default::default() });
+        let mut p = Paragraph::with_text("x".into(), CharProps::default());
+        p.objects.push(wordcraft_doc::InlineObject::ControlStart { control: Box::new(c) });
+        s.doc.body = vec![std::sync::Arc::new(Block::Para(p))];
+
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("ControlFace").is_some(), "the control still names this style");
+    }
+
+    #[test]
+    fn cleanup_rejects_a_malformed_delete_allowlist() {
+        let mut s = session();
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        styles.styles.push(style("GhostA", "Ghost A", StyleKind::Paragraph));
+        styles.styles.push(style("GhostB", "Ghost B", StyleKind::Paragraph));
+        let err = s.run("tools.cleanUnusedStyles", &json!({"delete": "GhostA"})).unwrap_err();
+        assert!(format!("{err}").contains("array"), "{err}");
+        assert!(s.doc.styles.get("GhostA").is_some() && s.doc.styles.get("GhostB").is_some(), "nothing may be deleted");
+    }
+
+    #[test]
+    fn cleanup_keeps_a_pending_character_style() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("PendingFace", "Pending Face", StyleKind::Character));
+        s.pending = Some(wordcraft_doc::props::CharProps {
+            style: Some("PendingFace".into()),
+            ..Default::default()
+        });
+        let r = s.run("tools.cleanUnusedStyles", &json!({})).unwrap();
+        assert!(s.doc.styles.get("PendingFace").is_some(), "the next typed text still needs this style: {r}");
+    }
+
+    #[test]
+    fn cleanup_rejects_a_malformed_keep_list() {
+        let mut s = session();
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        styles.styles.push(style("GhostA", "Ghost A", StyleKind::Paragraph));
+        styles.styles.push(style("GhostB", "Ghost B", StyleKind::Paragraph));
+        let err = s.run("tools.cleanUnusedStyles", &json!({"keep": "GhostB"})).unwrap_err();
+        assert!(format!("{err}").contains("keep"), "{err}");
+        assert!(s.doc.styles.get("GhostA").is_some() && s.doc.styles.get("GhostB").is_some(), "nothing may be deleted");
+    }
+
+    #[test]
+    fn select_all_tables_reports_the_story_of_each_table() {
+        let mut s = session();
+        s.doc.body = vec![std::sync::Arc::new(Block::Table(Table::new(1, 1, 100.0)))];
+        let header = s.doc.add_part(PartKind::Header, vec![std::sync::Arc::new(Block::Table(Table::new(1, 1, 100.0)))]);
+        let r = s.run("tools.selectAllTables", &json!({})).unwrap();
+        let tables = r["tables"].as_array().unwrap();
+        assert_eq!(tables.len(), 2, "{r}");
+        assert_eq!(tables[0]["story"], json!("body"), "{r}");
+        assert_eq!(tables[1]["story"], json!({"part": header}), "{r}");
+    }
+
+    #[test]
+    fn preview_lists_only_deletable_styles_without_changing_the_document() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("GhostA", "Ghost A", StyleKind::Paragraph));
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("GhostB", "Ghost B", StyleKind::Paragraph));
+        let before = s.doc.styles.styles.len();
+        let r = s.run("tools.previewUnusedStyles", &json!({})).unwrap();
+        let names: Vec<&str> = r["candidates"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+        assert!(names.contains(&"Ghost A"), "{r}");
+        assert!(names.contains(&"Ghost B"), "{r}");
+        assert!(!names.contains(&"Normal"), "built-in styles are never candidates");
+        assert_eq!(s.doc.styles.styles.len(), before, "preview must not delete anything");
+    }
+
+    #[test]
+    fn unticked_styles_are_kept_during_cleanup() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("GhostA", "Ghost A", StyleKind::Paragraph));
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("GhostB", "Ghost B", StyleKind::Paragraph));
+        let r = s.run("tools.cleanUnusedStyles", &json!({"keep": ["GhostB"]})).unwrap();
+        assert_eq!(r["deleted"], json!(1), "{r}");
+        assert!(s.doc.styles.get("GhostA").is_none());
+        assert!(s.doc.styles.get("GhostB").is_some(), "unticked style must stay");
+    }
+
+    #[test]
+    fn cleanup_keeps_a_style_referenced_by_a_numbering_level() {
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("ListLabelFace", "List Label Face", StyleKind::Character));
+        let numbering = std::sync::Arc::make_mut(&mut s.doc.numbering);
+        let mut a = wordcraft_doc::numbering::AbstractNum::default();
+        let mut lvl = wordcraft_doc::numbering::Level::default();
+        lvl.chr.style = Some("ListLabelFace".into());
+        a.levels.push(lvl);
+        numbering.abstracts.push(a);
+
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("ListLabelFace").is_some(), "cleanup must not delete a numbering-level label style");
+    }
+
+    #[test]
+    fn cleanup_keeps_a_style_used_only_by_a_paragraph_mark() {
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("MarkFace", "Mark Face", StyleKind::Character));
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.style = Some("MarkFace".into());
+
+        let preview = s.run("tools.previewUnusedStyles", &json!({})).unwrap();
+        let names: Vec<&str> = preview["candidates"].as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
+        assert!(!names.contains(&"Mark Face"), "paragraph-mark formatting still uses this style: {names:?}");
+
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true, "delete": ["MarkFace"]})).unwrap();
+        assert!(s.doc.styles.get("MarkFace").is_some(), "cleanup must not delete a paragraph-mark style");
+    }
+
+    #[test]
+    fn cleanup_rejects_a_non_object_parameter_instead_of_deleting_everything() {
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("GhostA", "Ghost A", StyleKind::Paragraph));
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("GhostB", "Ghost B", StyleKind::Paragraph));
+        // An array is not an options object: `v.get("delete")` would find nothing and plan an
+        // unrestricted cleanup that removes both styles (#10127 review).
+        let err = s.run("tools.cleanUnusedStyles", &json!([{"delete": ["GhostA"]}])).unwrap_err();
+        assert!(format!("{err:?}").contains("object"), "{err:?}");
+        assert!(s.doc.styles.get("GhostA").is_some(), "a malformed payload must not delete styles");
+        assert!(s.doc.styles.get("GhostB").is_some());
+    }
+
+    #[test]
+    fn cleanup_keeps_a_style_held_only_by_copy_formatting() {
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("MyBody", "My Body", StyleKind::Paragraph));
+        // Buffer the copied style directly; no paragraph currently uses it (#10127 review).
+        s.copied_format = Some((CharProps::default(), ParaProps { style: Some("MyBody".into()), ..Default::default() }));
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("MyBody").is_some(), "copy-formatting buffer still references this style");
+    }
+
+    #[test]
+    fn cleanup_keeps_the_full_unquoted_styleref_name() {
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects.push(InlineObject::Field {
+            instr: "STYLEREF Chapter Title".into(),
+            result: "1".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        });
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("ChapterTitle", "ChapterTitle", StyleKind::Paragraph));
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("Chapter Title", "Chapter Title", StyleKind::Paragraph));
+
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("Chapter Title").is_some(), "unquoted STYLEREF names are joined like layout does");
+        assert!(s.doc.styles.get("ChapterTitle").is_none(), "the truncated name must not be protected");
+    }
+
+    #[test]
+    fn a_direct_style_id_is_not_another_styles_display_name() {
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("ProjectHeading".into());
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("Spare", "ProjectHeading", StyleKind::Paragraph));
+
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true, "delete": ["Spare"]})).unwrap();
+        assert!(s.doc.styles.get("Spare").is_none(), "a renamed style must stay deletable when only its display name matches an id");
+    }
+}

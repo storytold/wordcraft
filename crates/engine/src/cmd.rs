@@ -4,6 +4,7 @@ pub mod accessibility;
 pub mod canvas;
 pub mod caret;
 pub mod chart;
+pub mod cleanup_tools;
 pub mod citations;
 pub mod column;
 pub mod connectors;
@@ -70,6 +71,7 @@ pub fn registry() -> Registry {
     v.extend(edit::specs());
     v.extend(paste::specs());
     v.extend(format::specs());
+    v.extend(cleanup_tools::specs());
     v.extend(font::specs());
     v.extend(phonetic::specs());
     v.extend(para::specs());
