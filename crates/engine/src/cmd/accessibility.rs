@@ -602,7 +602,7 @@ mod tests {
                 // A web address gets its own wording and says how to fix it.
                 None => {
                     assert!(issue["issue"].as_str().unwrap().contains("web address"), "{issue}");
-                    assert!(issue["fix"].is_string(), "{issue}");
+                    assert!(issue["fix"].as_str().is_some_and(|fix| !fix.trim().is_empty()), "{issue}");
                 }
             }
         }
