@@ -470,7 +470,7 @@ impl WordApp {
                     return Ok(json!({"cancelled": true}));
                 };
                 let r = if ext == "png" {
-                    self.run("file.exportPng", json!({"path": path}))
+                    self.run("file.exportPng", json!({"path": path, "copy": true}))
                 } else if ext == "xml" || ext == crate::print_page::EXPORT_WORD_2003 {
                     // The engine takes an explicit format only for an .xml path, and a system Save
                     // dialog lets the user type any name: give it the extension
@@ -493,10 +493,8 @@ impl WordApp {
                     self.run("file.saveAs", json!({"path": path, "copy": true}))
                 };
                 match &r {
-                    Ok(_) => {
-                        self.clear_export_error();
-                        self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(&path))]));
-                    }
+                    Ok(result) if result.get("pendingSave").is_some() => self.clear_export_error(),
+                    Ok(_) => self.export_finished(&path),
                     Err(e) => {
                         self.fail_export(e.clone());
                     }
@@ -583,6 +581,21 @@ impl WordApp {
         self.export_error.clear();
     }
 
+    fn export_finished(&mut self, path: &str) {
+        self.clear_export_error();
+        self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(path))]));
+    }
+
+    pub(crate) fn settle_browser_export(&mut self, name: &str, picked: Picked) {
+        match picked {
+            Picked::Saved { .. } | Picked::Downloaded(_) => self.export_finished(name),
+            Picked::Failed(error) | Picked::Unavailable(error) => {
+                self.fail_export(crate::i18n::fmt(tl!("Couldn't download {name}: {error}"), &[("name", name), ("error", &error)]));
+            }
+            _ => self.clear_export_error(),
+        }
+    }
+
     /// Drop a Save As page error once a later attempt has actually saved.
     fn clear_save_as_error(&mut self) {
         self.backstage_state.clear_errors();
@@ -645,11 +658,26 @@ impl WordApp {
         dir.map(|d| d.to_string_lossy().into_owned())
     }
 
-    /// File › Export: ask where to save a copy in this format, then write it.
+    /// File › Export: save a copy in this format through the host's file service.
     pub(crate) fn export_dialog(&mut self, ext: &str) {
-        let req = self.export_request(ext);
-        // A refusal or failure is reported by `finish_pick` itself (Export page and status bar).
-        let _ = self.ask_file(req, AfterPick::Export { ext: ext.to_string() });
+        let after = AfterPick::Export { ext: ext.to_string() };
+        if self.browser_saves() {
+            if self.saves_in_flight.iter().any(|save| save.export_copy) {
+                return;
+            }
+            let file_ext = crate::print_page::export_file_ext(ext);
+            let stem = self.title_stem();
+            let mut name = format!("{stem}.{file_ext}");
+            // A hosted save sends only a name and a Save As flag. Use a distinct name so an
+            // export in the open document's format cannot overwrite that document on its host.
+            let opened_name = self.session.path.as_deref().and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str);
+            if opened_name.is_some_and(|opened| opened.eq_ignore_ascii_case(&name)) {
+                name = format!("{stem} (1).{file_ext}");
+            }
+            let _ = self.finish_pick(after, Some(name));
+        } else {
+            let _ = self.ask_file(self.export_request(ext), after);
+        }
     }
 
     /// The request that asks where to save a copy in export format `ext`: the format's name and type,

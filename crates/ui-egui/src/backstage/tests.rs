@@ -892,6 +892,37 @@ fn export_refusal_shows_on_the_print_page() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #10291: the exported format can be selected by keyboard and a browser write failure is
+/// exposed in the File page's tree while that page hides the status bar.
+#[test]
+fn web_export_reports_delivery_failure_on_the_file_page() {
+    for page in ["export", "print"] {
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        let mut h = file_page(app_with_files(&files), page);
+        let activate = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+            h.get_by_label("PDF document (*.pdf)").focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(4);
+        };
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 1, "a save was requested on {page}");
+        assert!(h.state().export_error.is_empty());
+        assert!(h.state().status.as_ref().is_none_or(|status| !status.text.starts_with("Exported")), "the save is still pending");
+        files.answer(Picked::Failed("host refused".into()));
+        h.run_steps(4);
+        let error = h.state().export_error.clone();
+        assert!(error.contains("host refused"), "{page}: {error}");
+        h.get_by_label(&error);
+
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 2, "retry on {page}");
+        files.answer(Picked::Cancelled);
+        h.run_steps(4);
+        assert!(h.query_by_label(&error).is_none(), "cancellation clears the previous export error");
+    }
+}
+
 /// A cancelled export dialog drops an earlier refusal: it is not news any more.
 #[test]
 fn cancelling_an_export_clears_its_page_error() {

@@ -422,6 +422,10 @@ impl WordApp {
             let Some(picked) = self.host.files().take_answer(ticket) else { continue };
             let Some(i) = self.saves_in_flight.iter().position(|s| s.ticket == ticket) else { continue };
             let mut save = self.saves_in_flight.swap_remove(i);
+            if save.export_copy {
+                self.settle_browser_export(&save.name, picked);
+                continue;
+            }
             let current = self.session.document_id();
             // A save that never reached its destination leaves no stamp of it, when the document is as
             // the save left it (an edit since keeps its own marks and stays unsaved).

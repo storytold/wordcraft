@@ -137,6 +137,8 @@ struct SaveInFlight {
     document: u64,
     /// Whether it marked the document saved (a Save in a format that keeps everything).
     marked_saved: bool,
+    /// Whether delivery belongs to the File page's export feedback.
+    export_copy: bool,
     /// The session revision when the save started: a later edit isn't in that save.
     rev: u64,
     /// Puts back what a Save stamped (zoom, author, dates, revision) and the dirty flag, when the

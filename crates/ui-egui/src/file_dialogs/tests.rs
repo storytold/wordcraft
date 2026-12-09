@@ -1262,27 +1262,35 @@ fn export_writes_a_copy_and_keeps_the_documents_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #6131, browser: exporting a DOCX, ODT or RTF copy downloads it and leaves the document's
-/// unsaved changes and save stamps alone.
+/// #10291: the format buttons deliver copies through the browser's save service, even when
+/// the export has the same format as the open document.
 #[test]
-fn web_export_downloads_a_copy_and_keeps_unsaved_changes() {
-    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+fn web_export_buttons_save_copies_and_keep_unsaved_changes() {
+    let files = Arc::new(ScriptedFiles::new().in_browser().hosted().saving_suggested().with_file("draft.docx", b"original".to_vec()));
     let mut a = app_over(&files, wordcraft_doc::Document::new());
     typed(&mut a);
-    for ext in ["docx", "odt", "rtf"] {
-        let revision = a.session.doc.core.revision;
-        let name = format!("copy.{ext}");
-        let result = a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(name.clone())).unwrap();
-        assert_eq!(result["downloaded"], name, "{ext}");
-        let request = files.requests().pop().unwrap();
-        assert_eq!(request.file_name.as_deref(), Some(name.as_str()), "{ext}");
+    a.session.path = Some("draft.docx".into());
+    let core = a.session.doc.core.clone();
+    for ext in ["docx", "odt", "rtf", "xml", crate::print_page::EXPORT_WORD_2003, "pdf", "png"] {
+        a.export_dialog(ext);
+        let request = files.requests().pop().expect("the browser received an export");
+        let name = request.file_name.as_deref().unwrap();
+        assert!(name.ends_with(&format!(".{}", crate::print_page::export_file_ext(ext))), "{name}");
+        assert_ne!(name, "draft.docx");
         assert!(!request.save_as, "{ext}: a copy is never Save As");
-        let bytes = files.file(std::path::Path::new(&name)).unwrap();
-        let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
-        assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), UNSAVED, "{ext}: the copy has the text");
+        let bytes = files.file(std::path::Path::new(name)).expect("the save service received the bytes");
+        match ext {
+            "pdf" => assert!(bytes.starts_with(b"%PDF-")),
+            "png" => assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
+            _ => {
+                let back = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
+                assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), UNSAVED, "{ext}: the copy has the text");
+            }
+        }
         a.settle_saves();
         assert!(a.session.dirty, "{ext}: the document keeps its unsaved changes");
-        assert!(a.session.path.is_none(), "{ext}: the document keeps no file of its own");
-        assert_eq!(a.session.doc.core.revision, revision, "{ext}: the document's save stamps are untouched");
+        assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("draft.docx")), "{ext}: the original path is kept");
+        assert_eq!(a.session.doc.core, core, "{ext}: the document's save stamps are untouched");
     }
+    assert_eq!(files.file(std::path::Path::new("draft.docx")).as_deref(), Some(b"original".as_slice()));
 }
