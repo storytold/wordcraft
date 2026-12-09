@@ -467,7 +467,7 @@ fn open_private_file_rw(path: &Path, exclusive: bool) -> io::Result<File> {
     options.open(path)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileFingerprint {
     len: u64,
     modified: Option<std::time::SystemTime>,
@@ -493,7 +493,10 @@ impl FileFingerprint {
             (secs_s, Some(nanos_s)) => {
                 let secs: u64 = secs_s.parse().ok()?;
                 let nanos: u32 = nanos_s.parse().ok()?;
-                Some(std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos))
+                if nanos >= 1_000_000_000 {
+                    return None;
+                }
+                Some(std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))?)
             }
             _ => return None,
         };
@@ -545,8 +548,13 @@ fn fingerprint_file(path: &Path) -> io::Result<FileFingerprint> {
     fingerprint_open_file(&mut file)
 }
 
+#[cfg(test)]
 pub(crate) fn backup_file_fingerprint(path: &Path) -> io::Result<String> {
     fingerprint_file(path).map(|fp| fp.encode())
+}
+
+pub(crate) fn backup_open_file_fingerprint(file: &mut File) -> io::Result<String> {
+    fingerprint_open_file(file).map(|fp| fp.encode())
 }
 
 trait SaveOps {
@@ -3735,11 +3743,8 @@ mod tests {
         assert!(!expired_dir.exists(), "expired backup dir and backup.orig must be cleaned up");
         assert!(uncommitted_file.exists(), "uncommitted failed-rollback backup.orig must not be pruned");
         assert!(changed_file.exists(), "backup.orig modified after verification must not be pruned");
-        let backup_dirs: Vec<PathBuf> = fs::read_dir(&d.0)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.is_dir() && p != &uncommitted_dir && p != &changed_dir)
-            .collect();
+        let backup_dirs: Vec<PathBuf> =
+            fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir() && p != &uncommitted_dir && p != &changed_dir).collect();
         assert_eq!(backup_dirs.len(), MAX_RETAINED_BACKUP_DIRS_PER_FOLDER);
         let retained_contents: Vec<Vec<u8>> = backup_dirs.iter().map(|dir| fs::read(dir.join("backup.orig")).unwrap()).collect();
         assert!(retained_contents.iter().any(|b| b == b"Version 4."), "latest overwritten version should remain protected");
@@ -3751,5 +3756,31 @@ mod tests {
         fs::write(probe_and_orig.join("probe-2"), b"2").unwrap();
         assert!(cleanup_backup_dir(&probe_and_orig, &RealOps));
         assert!(!probe_and_orig.exists());
+    }
+
+    #[test]
+    fn file_fingerprint_decode_rejects_malformed_timestamps_without_panicking() {
+        let valid_time = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
+        let valid_fp = FileFingerprint { len: 42, modified: Some(valid_time), h1: 0xdead_beef, h2: 0xcafe_babe };
+        assert_eq!(FileFingerprint::decode(&valid_fp.encode()), Some(valid_fp));
+
+        let none_fp = FileFingerprint { len: 7, modified: None, h1: 1, h2: 2 };
+        assert_eq!(FileFingerprint::decode(&none_fp.encode()), Some(none_fp));
+
+        assert!(FileFingerprint::decode("10:0000000000000001:0000000000000002:100:1000000000").is_none());
+        assert!(FileFingerprint::decode("10:0000000000000001:0000000000000002:18446744073709551615:1000000000").is_none());
+        assert!(FileFingerprint::decode("10:0000000000000001:0000000000000002:18446744073709551615:0").is_none());
+
+        let d = Scratch::new();
+        let target = d.target();
+        fs::write(&target, b"Current.").unwrap();
+        let malformed_dir = d.0.join(".wordcraft-save-backup-dir-badts-0.tmp");
+        fs::create_dir(&malformed_dir).unwrap();
+        let malformed_orig = malformed_dir.join("backup.orig");
+        fs::write(&malformed_orig, b"Malformed timestamp backup.").unwrap();
+        fs::write(malformed_dir.join("committed"), "10:0000000000000001:0000000000000002:18446744073709551615:1000000000").unwrap();
+
+        prune_retained_backup_dirs(&target, None, &RealOps);
+        assert!(malformed_orig.exists(), "malformed committed record must be skipped without panicking or deleting backup.orig");
     }
 }

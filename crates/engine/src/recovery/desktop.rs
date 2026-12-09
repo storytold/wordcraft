@@ -85,6 +85,10 @@ enum LockKind {
     Snapshot,
     InPlace,
 }
+enum ScanStatus {
+    Complete,
+    Partial(String),
+}
 struct Store {
     root: PathBuf,
     entries: BTreeMap<String, Entry>,
@@ -138,31 +142,95 @@ fn is_valid_external_backup_path(path: &Path) -> bool {
     }
     true
 }
-fn cleanup_external_backup(path: &Path, check_lock: bool) -> io::Result<()> {
+enum ExternalBackupCleanup {
+    Removed,
+    PreservedModified,
+}
+
+fn open_external_backup_for_check(path: &Path, check_lock: bool) -> io::Result<Option<File>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+            Ok(file) => {
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "retained backup is not a regular file"));
+                }
+                if check_lock && let Err(fs::TryLockError::WouldBlock) = file.try_lock() {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                Ok(Some(file))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let sym_meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "retained backup is not a regular file"));
+        }
+        match OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path) {
+            Ok(file) => {
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "retained backup is not a regular file"));
+                }
+                Ok(Some(file))
+            }
+            Err(e) if check_lock && matches!(e.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)) => {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = check_lock;
+        let sym_meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "retained backup is not a regular file"));
+        }
+        match File::open(path) {
+            Ok(file) => {
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "retained backup is not a regular file"));
+                }
+                Ok(Some(file))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn cleanup_external_backup(path: &Path, check_lock: bool, expected_fingerprint: Option<&str>) -> io::Result<ExternalBackupCleanup> {
     if !is_valid_external_backup_path(path) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid retained backup path"));
     }
     let Some(dir) = path.parent() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "retained backup missing parent folder"));
     };
-    #[cfg(unix)]
-    let lock_guard = if check_lock {
-        use std::os::unix::fs::OpenOptionsExt;
-        match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
-            Ok(file) => {
-                if let Err(fs::TryLockError::WouldBlock) = file.try_lock() {
-                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
-                }
-                Some(file)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        }
-    } else {
-        None
-    };
+    let mut lock_guard = if check_lock || expected_fingerprint.is_some() { open_external_backup_for_check(path, check_lock)? } else { None };
+    if let (Some(expected), Some(file)) = (expected_fingerprint, lock_guard.as_mut())
+        && crate::io::backup_open_file_fingerprint(file)? != expected
+    {
+        return Ok(ExternalBackupCleanup::PreservedModified);
+    }
     #[cfg(not(unix))]
-    let _ = check_lock;
+    drop(lock_guard);
     for file_path in [path.to_path_buf(), dir.join("probe-1"), dir.join("probe-2"), dir.join("committed")] {
         if let Err(e) = fs::remove_file(&file_path)
             && e.kind() != io::ErrorKind::NotFound
@@ -173,10 +241,55 @@ fn cleanup_external_backup(path: &Path, check_lock: bool) -> io::Result<()> {
     #[cfg(unix)]
     drop(lock_guard);
     match fs::remove_dir(dir) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(ExternalBackupCleanup::Removed),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ExternalBackupCleanup::Removed),
         Err(e) => Err(e),
     }
+}
+
+fn is_pending_in_place_manifest(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.strip_prefix("manifest-").and_then(|n| n.strip_suffix(".tmp")).is_some_and(id_ok))
+}
+
+fn write_in_place_manifest_with(
+    dir: &Path,
+    manifest: &InPlaceBackupManifest,
+    write_and_sync: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let encoded = serde_json::to_vec(manifest).map_err(io::Error::other)?;
+    let tmp_path = dir.join(format!("manifest-{}.tmp", new_id().map_err(io::Error::other)?));
+    let result = (|| -> io::Result<()> {
+        let mut file = private_file(&tmp_path, true)?;
+        write_and_sync(&mut file, &encoded)?;
+        drop(file);
+        fs::rename(&tmp_path, dir.join("manifest.json"))?;
+        sync_dir(dir)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+fn write_in_place_manifest(dir: &Path, manifest: &InPlaceBackupManifest) -> io::Result<()> {
+    write_in_place_manifest_with(dir, manifest, |file, encoded| {
+        file.write_all(encoded)?;
+        file.flush()?;
+        file.sync_all()
+    })
+}
+
+fn demote_modified_retained_backup(dir: &Path, manifest: &mut InPlaceBackupManifest, ext_path: &Path) -> io::Result<()> {
+    let mut updated = manifest.clone();
+    updated.routine_retention = false;
+    updated.expires_at_unix_secs = None;
+    write_in_place_manifest(dir, &updated)?;
+    *manifest = updated;
+    if let Some(ext_dir) = ext_path.parent() {
+        let _ = fs::remove_file(ext_dir.join("committed"));
+    }
+    Ok(())
 }
 fn private_dir(path: &Path) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
@@ -353,6 +466,12 @@ impl Store {
         Ok(())
     }
     fn scan(&mut self) -> Result<(), String> {
+        match self.scan_status()? {
+            ScanStatus::Complete => Ok(()),
+            ScanStatus::Partial(warning) => Err(warning),
+        }
+    }
+    fn scan_status(&mut self) -> Result<ScanStatus, String> {
         let mut entries = BTreeMap::new();
         let mut unreadable = false;
         for dir in self.directories()? {
@@ -406,9 +525,9 @@ impl Store {
         self.entries = entries;
         let ip_unreadable = self.scan_in_place()?;
         if unreadable || ip_unreadable {
-            Err("Some recovery files could not be read. Earlier valid copies are listed when available.".into())
+            Ok(ScanStatus::Partial("Some recovery files could not be read. Earlier valid copies are listed when available.".into()))
         } else {
-            Ok(())
+            Ok(ScanStatus::Complete)
         }
     }
     fn scan_in_place(&mut self) -> Result<bool, String> {
@@ -468,6 +587,15 @@ impl Store {
                 }
             }
         };
+        for entry in fs::read_dir(dir).map_err(|err| log::warn!("recovery: cannot read {}: {err}", dir.display()))? {
+            let entry = entry.map_err(|err| log::warn!("recovery: cannot read {}: {err}", dir.display()))?;
+            if entry.file_type().map_err(|err| log::warn!("recovery: cannot stat {}: {err}", entry.path().display()))?.is_file()
+                && is_pending_in_place_manifest(&entry.file_name())
+                && let Err(err) = fs::remove_file(entry.path())
+            {
+                log::warn!("recovery: cannot remove stale temp manifest {}: {err}", entry.path().display());
+            }
+        }
         let manifest_path = dir.join("manifest.json");
         if !manifest_path.exists() {
             drop(guard);
@@ -479,13 +607,13 @@ impl Store {
         let mut manifest = read_in_place_manifest(&manifest_path, id).map_err(|err| {
             log::warn!("recovery: unreadable {}: {err}", manifest_path.display());
         })?;
-        if let Some(ext_path) = &manifest.external_backup {
-            if !is_valid_external_backup_path(ext_path) {
+        if let Some(ext_path) = manifest.external_backup.clone() {
+            if !is_valid_external_backup_path(&ext_path) {
                 log::warn!("recovery: invalid retained backup path {}", ext_path.display());
                 drop(guard);
                 return Err(());
             }
-            match fs::symlink_metadata(ext_path) {
+            match fs::symlink_metadata(&ext_path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     let parent_folder_exists = ext_path.parent().and_then(Path::parent).is_some_and(Path::exists);
                     let expired = manifest.expires_at_unix_secs.is_some_and(|exp| unix_secs_now() >= exp);
@@ -510,40 +638,70 @@ impl Store {
                     }
                 }
             }
-            if manifest.routine_retention
-                && let Some(expected_fp) = &manifest.backup_fingerprint
-                && crate::io::backup_file_fingerprint(ext_path).ok().as_deref() != Some(expected_fp.as_str())
-            {
-                manifest.routine_retention = false;
-                manifest.expires_at_unix_secs = None;
-                if let Ok(encoded) = serde_json::to_vec(&manifest)
-                    && let Ok(mut f) = OpenOptions::new().write(true).truncate(true).open(&manifest_path)
-                {
-                    let _ = f.write_all(&encoded);
-                    let _ = f.flush();
-                    let _ = f.sync_all();
-                }
-                if let Some(ext_dir) = ext_path.parent() {
-                    let _ = fs::remove_file(ext_dir.join("committed"));
-                }
-            }
-            if manifest.routine_retention && manifest.expires_at_unix_secs.is_some_and(|exp| unix_secs_now() >= exp) {
-                match cleanup_external_backup(ext_path, true) {
-                    Ok(()) => {
+            let is_expired = manifest.expires_at_unix_secs.is_some_and(|exp| unix_secs_now() >= exp);
+            if manifest.routine_retention && is_expired {
+                match cleanup_external_backup(&ext_path, true, manifest.backup_fingerprint.as_deref()) {
+                    Ok(ExternalBackupCleanup::Removed) => {
+                        let expected_fp = manifest.backup_fingerprint.clone();
                         drop(guard);
-                        if let Err(err) = self.discard_in_place_dir(id, dir) {
+                        if let Err(err) = self.discard_in_place_dir_checked(id, dir, true, expected_fp.as_deref()) {
                             log::warn!("recovery: cannot clean expired retained backup registration: {err}");
                         }
                         return Ok(None);
+                    }
+                    Ok(ExternalBackupCleanup::PreservedModified) => {
+                        if let Err(err) = demote_modified_retained_backup(dir, &mut manifest, &ext_path) {
+                            drop(guard);
+                            log::warn!("recovery: cannot update {}: {err}", manifest_path.display());
+                            return Err(());
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(e) => {
                         log::warn!("recovery: cannot clean expired retained backup {}: {e}", ext_path.display());
                     }
                 }
+            } else if manifest.routine_retention
+                && let Some(expected_fp) = manifest.backup_fingerprint.clone()
+            {
+                match open_external_backup_for_check(&ext_path, true) {
+                    Ok(Some(mut file)) => match crate::io::backup_open_file_fingerprint(&mut file) {
+                        Ok(actual_fp) if actual_fp == expected_fp => {}
+                        Ok(_) => {
+                            drop(file);
+                            if let Err(err) = demote_modified_retained_backup(dir, &mut manifest, &ext_path) {
+                                drop(guard);
+                                log::warn!("recovery: cannot update {}: {err}", manifest_path.display());
+                                return Err(());
+                            }
+                        }
+                        Err(e) => {
+                            drop(file);
+                            drop(guard);
+                            log::warn!("recovery: unreadable retained backup {}: {e}", ext_path.display());
+                            return Err(());
+                        }
+                    },
+                    Ok(None) => {
+                        let parent_folder_exists = ext_path.parent().and_then(Path::parent).is_some_and(Path::exists);
+                        drop(guard);
+                        if (parent_folder_exists || is_expired)
+                            && let Err(err) = self.discard_in_place_dir_checked(id, dir, true, Some(&expected_fp))
+                        {
+                            log::warn!("recovery: cannot clean stale retained backup registration: {err}");
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        drop(guard);
+                        log::warn!("recovery: unreadable retained backup {}: {e}", ext_path.display());
+                        return Err(());
+                    }
+                }
             }
             drop(guard);
-            let backup_path = ext_path.clone();
+            let backup_path = ext_path;
             let info = RecoveryInfo { id: id.to_owned(), name: manifest.name.clone(), saved_at: manifest.saved_at.clone() };
             return Ok(Some(InPlaceEntry { info, manifest, dir: dir.to_path_buf(), backup_path }));
         }
@@ -770,12 +928,22 @@ impl Store {
         promoted
     }
     fn discard_in_place_files(&self, dir: &Path) -> Result<(), String> {
+        let mut pending_manifests = Vec::new();
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name();
-            let known = name == "owner.lock" || name == "backup.bin" || name == "staged.bin" || name == "manifest.json";
+            let pending = is_pending_in_place_manifest(&name);
+            let known = name == "owner.lock" || name == "backup.bin" || name == "staged.bin" || name == "manifest.json" || pending;
             if !known || !entry.file_type().map_err(|e| e.to_string())?.is_file() {
                 return Err("in-place recovery folder contains an unexpected entry".into());
+            }
+            if pending {
+                pending_manifests.push(entry.path());
+            }
+        }
+        for p in pending_manifests {
+            if p.exists() {
+                fs::remove_file(p).map_err(|e| e.to_string())?;
             }
         }
         for name in ["manifest.json", "backup.bin", "staged.bin"] {
@@ -788,20 +956,69 @@ impl Store {
         Ok(())
     }
     fn discard_in_place_dir(&mut self, id: &str, dir: &Path) -> Result<(), String> {
+        self.discard_in_place_dir_checked(id, dir, false, None)
+    }
+    fn prepare_discard_in_place_dir(&mut self, id: &str, dir: &Path, check_lock: bool, expected_fingerprint: Option<&str>) -> Result<bool, String> {
+        let manifest_path = dir.join("manifest.json");
+        if manifest_path.exists() {
+            let manifest = match read_in_place_manifest(&manifest_path, id) {
+                Ok(m) => Some(m),
+                Err(err) if check_lock || expected_fingerprint.is_some() => return Err(err),
+                Err(_) => None,
+            };
+            if let Some(mut manifest) = manifest {
+                if let Some(expected_fp) = expected_fingerprint
+                    && (!manifest.routine_retention
+                        || manifest.backup_fingerprint.as_deref() != Some(expected_fp)
+                        || manifest.external_backup.is_none())
+                {
+                    if let Some(entry) = self.in_place_entries.get_mut(id) {
+                        entry.manifest = manifest;
+                    }
+                    return Ok(false);
+                }
+                if let Some(ext_path) = manifest.external_backup.clone() {
+                    match cleanup_external_backup(&ext_path, check_lock, expected_fingerprint).map_err(|e| e.to_string())? {
+                        ExternalBackupCleanup::Removed => {}
+                        ExternalBackupCleanup::PreservedModified => {
+                            demote_modified_retained_backup(dir, &mut manifest, &ext_path).map_err(|e| e.to_string())?;
+                            if let Some(entry) = self.in_place_entries.get_mut(id) {
+                                entry.manifest = manifest;
+                            }
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+        self.discard_in_place_files(dir)?;
+        Ok(true)
+    }
+    fn discard_in_place_dir_checked(&mut self, id: &str, dir: &Path, check_lock: bool, expected_fingerprint: Option<&str>) -> Result<(), String> {
         if !dir.exists() {
             self.in_place_entries.remove(id);
             self.locks.remove(&(LockKind::InPlace, id.to_string()));
             return Ok(());
         }
-        self.acquire_in_place(id, dir)?;
-        let manifest_path = dir.join("manifest.json");
-        if manifest_path.exists()
-            && let Ok(manifest) = read_in_place_manifest(&manifest_path, id)
-            && let Some(ext_path) = &manifest.external_backup
-        {
-            cleanup_external_backup(ext_path, false).map_err(|e| e.to_string())?;
+        let already_locked = self.locks.contains_key(&(LockKind::InPlace, id.to_string()));
+        if !already_locked {
+            self.acquire_in_place(id, dir)?;
         }
-        self.discard_in_place_files(dir)?;
+        match self.prepare_discard_in_place_dir(id, dir, check_lock, expected_fingerprint) {
+            Ok(true) => {}
+            Ok(false) => {
+                if !already_locked {
+                    self.locks.remove(&(LockKind::InPlace, id.to_string()));
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                if !already_locked {
+                    self.locks.remove(&(LockKind::InPlace, id.to_string()));
+                }
+                return Err(err);
+            }
+        }
         self.in_place_entries.remove(id);
         self.locks.remove(&(LockKind::InPlace, id.to_string()));
         let lock_path = dir.join("owner.lock");
@@ -827,20 +1044,28 @@ impl Store {
         Ok(())
     }
     fn reclaim_retained_backups(&mut self) -> Result<(), String> {
-        self.scan()?;
-        let targets: Vec<(String, PathBuf)> =
-            self.in_place_entries.iter().filter(|(_, e)| e.manifest.routine_retention).map(|(id, e)| (id.clone(), e.dir.clone())).collect();
+        let partial_warning = match self.scan_status()? {
+            ScanStatus::Complete => None,
+            ScanStatus::Partial(warning) => Some(warning),
+        };
+        let targets: Vec<(String, PathBuf, Option<String>)> = self
+            .in_place_entries
+            .iter()
+            .filter(|(_, e)| e.manifest.routine_retention)
+            .map(|(id, e)| (id.clone(), e.dir.clone(), e.manifest.backup_fingerprint.clone()))
+            .collect();
         let mut first_err = None;
-        for (id, dir) in targets {
-            if let Err(e) = self.discard_in_place_dir(&id, &dir)
+        for (id, dir, expected_fp) in targets {
+            if let Err(e) = self.discard_in_place_dir_checked(&id, &dir, true, expected_fp.as_deref())
                 && first_err.is_none()
             {
                 first_err = Some(e);
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+        match (first_err, partial_warning) {
+            (Some(e), Some(w)) => Err(format!("{e} ({w})")),
+            (Some(e), None) | (None, Some(e)) => Err(e),
+            (None, None) => Ok(()),
         }
     }
     fn discard_snapshot_dir(&mut self, id: &str, dir: &Path) -> Result<(), String> {
@@ -1232,8 +1457,9 @@ impl Recovery {
             return Ok(());
         }
         if self.refresh_pending {
+            self.queue(Job::Scan)?;
             self.refresh_pending = false;
-            return self.queue(Job::Scan);
+            return Ok(());
         }
         if let Some(at) = self.closed.iter().position(|(_, queued)| !queued) {
             let id = self.closed.get(at).map(|(id, _)| id.clone()).ok_or("recovery record list changed")?;
@@ -1304,8 +1530,9 @@ impl Recovery {
         self.queue(Job::Discard(id.into(), None))
     }
     pub fn refresh(&mut self) -> Result<(), String> {
+        self.queue(Job::Scan)?;
         self.refresh_pending = false;
-        self.queue(Job::Scan)
+        Ok(())
     }
     pub fn request_refresh(&mut self) {
         if !self.alive {
