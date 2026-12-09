@@ -613,9 +613,9 @@ pub(super) fn set_priority(s: &mut Session, v: &Value) -> CmdResult {
     match (value, mv) {
         (Some(x), None) => {
             let n = x.as_u64().filter(|n| *n <= 99).ok_or_else(|| CmdError::Params("`priority` is a whole number from 0 to 99".into()))?;
-            if s.doc.styles.get(&id).and_then(|st| st.priority) != Some(n as u32) {
-                changed.push((id.clone(), n as u32));
-            }
+            // Always planned: the write below skips a style that has the value already, and still brings a linked
+            // half that differs into step.
+            changed.push((id.clone(), n as u32));
         }
         (None, Some(dir)) => {
             let sheet = &s.doc.styles;
@@ -813,6 +813,11 @@ mod tests {
         // The same value again writes nothing.
         let r = s.run("styles.setPriority", &json!({"style": "Heading 1", "priority": 3})).unwrap();
         assert_eq!(r["changed"], json!([]));
+        // A pair read with two values: the same value again brings the other half into step.
+        Arc::make_mut(&mut s.doc.styles).get_mut("Heading1Char").unwrap().priority = Some(7);
+        let r = s.run("styles.setPriority", &json!({"style": "Heading 1", "priority": 3})).unwrap();
+        assert_eq!(r["changed"], json!(["Heading1Char"]));
+        assert_eq!(s.doc.styles.get("Heading1Char").unwrap().priority, Some(3));
 
         // The list compares names without case and the gallery with it: after a move both show
         // the moved style on the same side of its neighbour.
