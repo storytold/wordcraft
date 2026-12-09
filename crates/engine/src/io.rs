@@ -18,8 +18,12 @@ pub const OPEN_EXTS: &[&str] = &[
     "markdown",
     "html",
     "htm",
+    "mht",
+    "mhtml",
     "rtf",
     "odt",
+    "ott",
+    "fodt",
     "tex",
     "latex",
     "ltx",
@@ -28,7 +32,13 @@ pub const OPEN_EXTS: &[&str] = &[
     "json",
 ];
 /// Formats WordCraft saves (Save As).
-pub const SAVE_EXTS: &[&str] = &["docx", "docm", "dotx", "dotm", "pdf", "txt", "md", "html", "rtf", "odt", "tex", "png", "json", "xml"];
+pub const SAVE_EXTS: &[&str] =
+    &["docx", "docm", "dotx", "dotm", "pdf", "txt", "md", "html", "rtf", "odt", "ott", "fodt", "tex", "png", "json", "xml"];
+
+/// Magic number for ZIP package signatures (used by .docx/.docm/.dotx/.dotm).
+const ZIP_SIG: &[u8] = b"PK\x03\x04";
+/// Magic number for OLE compound document signatures (used by .doc/.dot).
+const OLE_SIG: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
 /// The extension of a file name or path, lower-case; empty when the file name has none (a dot
 /// in a folder name doesn't count).
@@ -43,7 +53,7 @@ pub fn is_word_package(ext: &str) -> bool {
 }
 
 /// How a copy in another format is written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportOptions {
     /// Print Markup: PDFs show tracked changes marked up and, with `comments`, each page scaled
     /// down beside a markup area with the comments in balloons (page images get the area too);
@@ -51,6 +61,18 @@ pub struct ExportOptions {
     pub markup: bool,
     /// With `markup`, show the comments (Track Changes Options › Comments).
     pub comments: bool,
+    /// An `.xml` copy is a Word 2003 XML Document (WordprocessingML 2003) instead of a Word XML
+    /// Document (Flat OPC): `format: "wordml2003"` on the save commands.
+    pub word2003: bool,
+    /// How digits look in PDFs and page images (the Numeral setting, `System` resolved).
+    pub numeral: wordcraft_layout::NumeralMode,
+    /// How tracked changes are marked in PDFs and page images (Track Changes Options): the
+    /// insertion and deletion marks and colours the screen shows (#5232).
+    pub revisions: wordcraft_layout::display::MarkupOptions,
+    /// A PDF or page image is written only if nothing in it is silently missing (a character no
+    /// face can draw, a picture that is missing or can't be decoded); else the save fails with
+    /// `strict: …` (#6005). Ignored for other formats.
+    pub strict: bool,
 }
 
 /// A document password: wiped from memory when dropped, never printed (`Debug` shows `***`).
@@ -89,9 +111,61 @@ pub fn wrong_password(err: &str) -> bool {
     err.contains(wordcraft_docx::WRONG_PASSWORD)
 }
 
-/// Can files with this extension be saved with a password (Word's packages)?
+/// Is the file at `path` empty, zero bytes long? File Explorer's New › Microsoft Word Document
+/// makes one, and `file.open` opens it as a new blank document (#1384). False for a file that
+/// can't be read: opening it says why.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_empty_file(path: &std::path::Path) -> bool {
+    crate::file_access::check_read(&path.to_string_lossy()).is_ok() && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
+}
+
+/// [`is_empty_file`]: on the web files come through the browser, never by path.
+#[cfg(target_arch = "wasm32")]
+pub fn is_empty_file(_path: &std::path::Path) -> bool {
+    false
+}
+
+/// The canonical form of `path` (symbolic links and `.`/`..` resolved), for telling whether two
+/// spellings name one file; `None` when it can't be resolved or is outside the readable roots.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn canonical(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    crate::file_access::check_read(&path.to_string_lossy()).ok()?;
+    std::fs::canonicalize(path).ok()
+}
+
+/// [`canonical`]: on the web files come through the browser, never by path.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn canonical(_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Can files with this extension be saved with a password (Word's packages, ODT)?
 pub fn can_encrypt(name: &str) -> bool {
-    is_word_package(&ext_of(name))
+    let ext = ext_of(name);
+    is_word_package(&ext) || ext == "odt" || ext == "ott"
+}
+
+/// Open a password-protected ODT package (ODF 1.3 Part 2 §3.4). The errors for a missing or
+/// wrong password are the `.docx` reader's texts, so [`needs_password`] and [`wrong_password`]
+/// recognise them.
+fn open_encrypted_odt(bytes: &[u8], password: Option<&str>, page: &wordcraft_doc::SectionProps) -> Result<Document, String> {
+    let pw = password.ok_or_else(|| format!("ODT: {}", wordcraft_docx::PASSWORD_REQUIRED))?;
+    let plain = wordcraft_formats::odt::decrypt(bytes, pw).map_err(|e| match e {
+        wordcraft_formats::odt::CryptError::WrongPassword => format!("ODT: {}", wordcraft_docx::WRONG_PASSWORD),
+        other => other.to_string(),
+    })?;
+    match crate::io_ext::open("odt", &plain, page) {
+        Some(r) => r,
+        None => Err("ODT: no reader".into()),
+    }
+}
+
+/// Finish a document just read from a file: never leave it empty, and bring its unlocked
+/// `DATE`/`TIME` fields up to now the way Word does on open (see
+/// [`crate::cmd::references::refresh_date_fields`]).
+fn opened(doc: &mut Document) {
+    doc.ensure_nonempty();
+    crate::cmd::references::refresh_date_fields(doc);
 }
 
 /// Parse a document from bytes; `name` gives the format by extension.
@@ -99,56 +173,277 @@ pub fn open_bytes(name: &str, bytes: &[u8]) -> Result<Document, String> {
     open_bytes_with(name, bytes, None).map(|(doc, _)| doc)
 }
 
+/// Open a Word 97-2003 binary file, decrypting it with `password` when it is password-protected
+/// (XOR, RC4, RC4 CryptoAPI). The errors for a missing or wrong password are the same texts the
+/// `.docx` reader gives, so [`needs_password`] and [`wrong_password`] recognise them.
+fn open_binary_doc(bytes: &[u8], password: Option<&str>) -> Result<(Document, bool), String> {
+    use wordcraft_docbin::DocbinError;
+    let encrypted = wordcraft_docbin::is_encrypted(bytes);
+    match wordcraft_docbin::read_with_password(bytes, password) {
+        Ok(doc) => Ok((doc, encrypted)),
+        Err(DocbinError::PasswordRequired) => Err(wordcraft_docx::PASSWORD_REQUIRED.to_string()),
+        Err(DocbinError::WrongPassword) => Err(wordcraft_docx::WRONG_PASSWORD.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// [`open_bytes`] for a file that may be password-protected: a Word document encrypted with a
-/// password ([MS-OFFCRYPTO] agile encryption) is decrypted with `password` first. Also says
+/// password ([MS-OFFCRYPTO] agile or Standard encryption, under any Word extension, or the
+/// Word 97-2003 schemes) is decrypted with
+/// `password` first. Also says
 /// whether the file was encrypted. Without the password needed the error satisfies
 /// [`needs_password`]; with a wrong one, [`wrong_password`].
 pub fn open_bytes_with(name: &str, bytes: &[u8], password: Option<&str>) -> Result<(Document, bool), String> {
+    open_bytes_in(name, bytes, password, &wordcraft_geom::Region::default())
+}
+
+/// The page a file that gives no page size (plain text, Markdown, HTML) opens on: `region`'s
+/// paper, as a new blank document (#838, #1381), with the default margins.
+pub fn region_page(region: &wordcraft_geom::Region) -> wordcraft_doc::SectionProps {
+    let (_, w, h) = region.paper();
+    wordcraft_doc::SectionProps { page_w: w, page_h: h, ..Default::default() }
+}
+
+/// [`open_bytes_with`] in `region`: a file that gives no page size opens on the region's paper
+/// (see [`region_page`]); a document with its own page size keeps it.
+pub fn open_bytes_in(name: &str, bytes: &[u8], password: Option<&str>, region: &wordcraft_geom::Region) -> Result<(Document, bool), String> {
+    let page = region_page(region);
+    let (doc, encrypted) = read_bytes(name, bytes, password, &page)?;
+    load_embedded_fonts(&doc);
+    Ok((doc, encrypted))
+}
+
+/// Load the fonts `doc` embeds (#1171) for this run, in memory only: text set in a font that isn't
+/// installed then lays out and exports with it instead of a fallback. Faces already available
+/// stay as they are.
+fn load_embedded_fonts(doc: &Document) {
+    let files: Vec<(Vec<u8>, String)> = wordcraft_docx::embedded_fonts(doc)
+        .into_iter()
+        .filter_map(|f| wordcraft_fonts::decode_font_file(&f.data).ok().map(|data| (data, f.name)))
+        .collect();
+    if !files.is_empty() {
+        wordcraft_fonts::FontDb::global().add_document_fonts(files);
+    }
+}
+
+fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft_doc::SectionProps) -> Result<(Document, bool), String> {
     let ext = ext_of(name);
     if matches!(ext.as_str(), "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot") && wordcraft_docx::is_encrypted(bytes) {
-        let mut doc = wordcraft_docx::read_with_password(bytes, password).map_err(|e| e.to_string())?;
-        doc.ensure_nonempty();
+        let mut doc = read_docx(bytes, password).map_err(|e| e.to_string())?;
+        opened(&mut doc);
         return Ok((doc, true));
     }
-    if ext.is_empty() {
-        return open_by_content(name, &ext, bytes, password);
+    if (ext == "odt" || ext == "ott") && wordcraft_formats::odt::is_encrypted(bytes) {
+        let mut doc = open_encrypted_odt(bytes, password, page)?;
+        opened(&mut doc);
+        return Ok((doc, true));
+    }
+    if ext.is_empty() || signature_contradicts(&ext, bytes) {
+        return open_by_content(name, &ext, bytes, password, page);
     }
     let mut doc = match ext.as_str() {
+        "doc" | "dot" => {
+            let (mut doc, encrypted) = open_binary_doc(bytes, password)?;
+            opened(&mut doc);
+            return Ok((doc, encrypted));
+        }
         // Plain text goes through the formats importer: BOMs, unmarked UTF-16, Windows-1252.
-        "txt" | "text" | "" => wordcraft_formats::txt::import(bytes),
-        "json" => serde_json::from_slice::<Document>(bytes).map_err(|e| format!("{name}: {e}"))?,
-        other => match crate::io_ext::open(other, bytes) {
+        "txt" | "text" => wordcraft_formats::txt::import_on(bytes, page),
+        "json" => {
+            let mut d = serde_json::from_slice::<Document>(bytes).map_err(|e| format!("{name}: {e}"))?;
+            d.normalize_runs();
+            d
+        }
+        other => match crate::io_ext::open(other, bytes, page) {
             Some(r) => r?,
-            None => return open_by_content(name, other, bytes, password),
+            None => return open_by_content(name, other, bytes, password, page),
         },
     };
-    doc.ensure_nonempty();
+    opened(&mut doc);
     Ok((doc, false))
 }
 
+/// Read a Word package (decrypted with `password` if it is encrypted), bringing in its
+/// alternative format chunks (`w:altChunk`) as Word does when it opens one: see [`import_chunk`].
+pub(crate) fn read_docx(bytes: &[u8], password: Option<&str>) -> Result<Document, wordcraft_docx::DocxError> {
+    wordcraft_docx::read_with(bytes, &wordcraft_docx::ReadOptions { password, chunks: Some(&import_chunk) })
+}
+
+/// An alternative format chunk in a format the docx reader leaves to the format importers, as a
+/// document: an MHT web archive, HTML, RTF or plain text, told by its content type, its part's
+/// extension or what it holds. Its pictures fit the text width, as when the file is opened.
+fn import_chunk(c: &wordcraft_docx::AltChunk) -> Option<Document> {
+    use wordcraft_formats::{html, mht, rtf, txt};
+    let full = c.content_type.to_ascii_lowercase();
+    let ct = full.split(';').next().unwrap_or("").trim();
+    let charset = full.split(';').skip(1).find_map(|p| p.trim().strip_prefix("charset=")).map(|v| v.trim_matches('"'));
+    let ext = ext_of(c.part);
+    let b = c.bytes;
+    let mut doc = if matches!(ct, "message/rfc822" | "application/x-mimearchive")
+        || ct.starts_with("multipart/")
+        || matches!(ext.as_str(), "mht" | "mhtml")
+        || mht::is_mht(b)
+    {
+        mht::import(b).map_err(|e| log::warn!("altChunk {}: the MHT cannot be read: {e}", c.part)).ok()?
+    } else if ct.contains("rtf") || ext == "rtf" || b.starts_with(b"{\\rtf") {
+        rtf::import(b).map_err(|e| log::warn!("altChunk {}: the RTF cannot be read: {e}", c.part)).ok()?
+    } else if ct.contains("html") || matches!(ext.as_str(), "html" | "htm" | "xhtml") {
+        html::import_page(&html::decode_as(b, charset), &|_| None)
+            .map_err(|e| log::warn!("altChunk {}: the HTML cannot be read: {e}", c.part))
+            .ok()?
+    } else if ct == "text/plain" || ext == "txt" {
+        txt::import(b)
+    } else {
+        log::warn!("altChunk {}: its type ({ct}) is not one WordCraft reads", c.part);
+        return None;
+    };
+    // shortcut: pictures fit the chunk's default page, not the section it lands in; fit them there if wide pictures in chunks overflow narrow sections.
+    fit_pictures(&mut doc);
+    Some(doc)
+}
+
+/// The narrowest text width of the document's sections, points: what a picture must fit.
+pub(crate) fn text_width(doc: &Document) -> f32 {
+    doc.sections().iter().map(|(_, sp)| sp.text_width()).fold(f32::INFINITY, f32::min).clamp(36.0, 4000.0)
+}
+
+/// Shrink inline pictures wider than `max_w` to it, keeping their proportions. Layout keeps a
+/// picture's size (as Word does), so formats whose pictures come at their pixel size (HTML,
+/// Markdown, ODT, RTF) are fitted when they are read, as Insert › Pictures does.
+pub(crate) fn fit_block_pictures(b: &mut wordcraft_doc::Block, max_w: f32) {
+    crate::cmd::paste::each_para(b, 0, &mut |p| {
+        let mut changed = false;
+        for o in &mut p.objects {
+            if let wordcraft_doc::InlineObject::Image { w, h, float, .. } = o
+                && float.wrap == wordcraft_doc::para::Wrap::Inline
+                && w.is_finite()
+                && *w > max_w
+            {
+                let k = max_w / *w;
+                *w = max_w;
+                *h = (*h * k).max(1.0);
+                changed = true;
+            }
+        }
+        if changed {
+            p.touch();
+        }
+    });
+}
+
+/// [`fit_block_pictures`] for a whole document read from a file, against its own text width.
+pub(crate) fn fit_pictures(doc: &mut Document) {
+    let max_w = text_width(doc);
+    for b in &mut doc.body {
+        fit_block_pictures(std::sync::Arc::make_mut(b), max_w);
+    }
+}
+
+/// Does the file hold a different document format than its Word or RTF extension says? An RTF
+/// file saved as `.doc` (as accounting systems and report generators often save their
+/// documents), a `.docx` package renamed `.doc`, a Word 97-2003 file renamed `.docx`, a Word XML
+/// Document (2003 or Flat OPC) or a web page (HTML or MHT) saved as `.doc` (#2853): Word opens
+/// each by what it holds, so they go through [`open_by_content`] instead of failing.
+fn signature_contradicts(ext: &str, bytes: &[u8]) -> bool {
+    let expected = match ext {
+        "docx" | "docm" | "dotx" | "dotm" => "zip",
+        "doc" | "dot" => "ole",
+        "rtf" => "rtf",
+        _ => return false,
+    };
+    let held = if bytes.starts_with(ZIP_SIG) {
+        "zip"
+    } else if bytes.starts_with(OLE_SIG) {
+        "ole"
+    } else if bytes.starts_with(b"{\\rtf") {
+        "rtf"
+    } else if is_word_xml(bytes) {
+        "xml"
+    } else if looks_like_web_page(bytes) {
+        "html"
+    } else if wordcraft_formats::mht::is_mht(bytes) {
+        "mht"
+    } else {
+        return false;
+    };
+    held != expected
+}
+
+/// The bytes after a UTF-8 byte-order mark and leading white space.
+fn after_bom(bytes: &[u8]) -> &[u8] {
+    let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
+    let start = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(b.len());
+    b.get(start..).unwrap_or_default()
+}
+
+/// Is this a Word XML Document: Word 2003 XML (`w:wordDocument`) or Flat OPC (`pkg:package`)?
+/// Only text that starts with markup is parsed (UTF-16 has its byte-order mark).
+fn is_word_xml(bytes: &[u8]) -> bool {
+    let utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+    (utf16 || after_bom(bytes).starts_with(b"<")) && !matches!(wordcraft_docx::sniff_xml(bytes), wordcraft_docx::XmlKind::Other)
+}
+
+/// Does the file start like a web page (`<!DOCTYPE html …>` or `<html …>`, after an XML
+/// declaration and comments)? Word's Save as Web Page and many report generators write HTML
+/// under a `.doc` name, and Word opens it as a web page.
+fn looks_like_web_page(bytes: &[u8]) -> bool {
+    let head = wordcraft_formats::txt::decode(bytes.get(..bytes.len().min(4096)).unwrap_or(bytes)).to_ascii_lowercase();
+    let mut t = head.trim_start_matches(['\u{FEFF}', ' ', '\t', '\r', '\n']);
+    for _ in 0..64 {
+        let skip = if t.starts_with("<!--") {
+            t.find("-->").map(|i| i + 3)
+        } else if t.starts_with("<?") {
+            t.find("?>").map(|i| i + 2)
+        } else {
+            break;
+        };
+        let Some(rest) = skip.and_then(|i| t.get(i..)) else { return false };
+        t = rest.trim_start();
+    }
+    // The tag name ends there: `<htmlish>` is some other XML, not a web page.
+    let tag = |name: &str| {
+        t.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/'))
+    };
+    tag("<!doctype html") || tag("<html")
+}
+
 /// A file whose extension names no format WordCraft knows (`.m3u`, `.log`, `.ini`, none…),
-/// opened by what it holds, as Word does: a Word document or RTF file by its signature, any
-/// other text through the plain-text import with encoding detection (#569). Anything else is
-/// refused with a clear error rather than shown as garbage.
-fn open_by_content(name: &str, ext: &str, bytes: &[u8], password: Option<&str>) -> Result<(Document, bool), String> {
-    const ZIP: &[u8] = b"PK\x03\x04";
-    const OLE: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
-    let (mut doc, encrypted) = if bytes.starts_with(OLE) && wordcraft_docx::is_encrypted(bytes) {
-        (wordcraft_docx::read_with_password(bytes, password).map_err(|e| e.to_string())?, true)
-    } else if bytes.starts_with(ZIP) {
-        (wordcraft_docx::read(bytes).map_err(|e| format!("{name}: not a document WordCraft can open ({e})"))?, false)
-    } else if bytes.starts_with(OLE) {
-        (wordcraft_docbin::read(bytes).map_err(|e| format!("{name}: not a document WordCraft can open ({e})"))?, false)
+/// opened by what it holds, as Word does: a Word document or RTF file by its signature, a Word
+/// XML Document by its root element, a web page under a Word or RTF name as one
+/// (#2853), any other text through the plain-text import with encoding detection (#569).
+/// Anything else is refused with a clear error rather than shown as garbage.
+fn open_by_content(
+    name: &str,
+    ext: &str,
+    bytes: &[u8],
+    password: Option<&str>,
+    page: &wordcraft_doc::SectionProps,
+) -> Result<(Document, bool), String> {
+    let (mut doc, encrypted) = if bytes.starts_with(OLE_SIG) && wordcraft_docx::is_encrypted(bytes) {
+        (read_docx(bytes, password).map_err(|e| e.to_string())?, true)
+    } else if bytes.starts_with(ZIP_SIG) {
+        (read_docx(bytes, None).map_err(|e| format!("{name}: not a document WordCraft can open ({e})"))?, false)
+    } else if bytes.starts_with(OLE_SIG) {
+        open_binary_doc(bytes, password)
+            .map_err(|e| if needs_password(&e) || wrong_password(&e) { e } else { format!("{name}: not a document WordCraft can open ({e})") })?
     } else if bytes.starts_with(b"{\\rtf") {
         (wordcraft_formats::rtf::import(bytes)?, false)
+    } else if is_word_xml(bytes) {
+        (wordcraft_docx::read_xml(bytes).map_err(|e| format!("{name}: {e}"))?, false)
+    } else if matches!(ext, "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "rtf") && looks_like_web_page(bytes) {
+        let opened = crate::io_ext::open("html", bytes, page).unwrap_or_else(|| Err(format!("{name}: can't open web pages")));
+        (opened?, false)
+    } else if matches!(ext, "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "rtf") && wordcraft_formats::mht::is_mht(bytes) {
+        let opened = crate::io_ext::open("mht", bytes, page).unwrap_or_else(|| Err(format!("{name}: can't open web archives")));
+        (opened?, false)
     } else if wordcraft_formats::txt::is_text(bytes) {
-        (wordcraft_formats::txt::import(bytes), false)
+        (wordcraft_formats::txt::import_on(bytes, page), false)
     } else if ext.is_empty() {
         return Err(format!("{name}: not a document or text file WordCraft can open"));
     } else {
         return Err(format!("{name}: unsupported format `.{ext}` (not a document or text file)"));
     };
-    doc.ensure_nonempty();
+    opened(&mut doc);
     Ok((doc, encrypted))
 }
 
@@ -175,10 +470,11 @@ pub fn save_bytes_opts(name: &str, doc: &Document, opts: &ExportOptions) -> Resu
 }
 
 /// [`save_bytes`], encrypted with `password` when there is one and the format is a Word package
-/// (other formats are copies and are written as they are).
+/// or OpenDocument text file (.odt, .ott); other formats are copies and are written as they are.
 pub fn save_bytes_with(name: &str, doc: &Document, password: Option<&str>, opts: &ExportOptions) -> Result<Vec<u8>, String> {
     let bytes = save_bytes_opts(name, doc, opts)?;
     match password {
+        Some(pw) if matches!(ext_of(name).as_str(), "odt" | "ott") => wordcraft_formats::odt::encrypt(&bytes, pw).map_err(|e| e.to_string()),
         Some(pw) if can_encrypt(name) => wordcraft_docx::encrypt(&bytes, pw).map_err(|e| e.to_string()),
         _ => Ok(bytes),
     }
@@ -191,25 +487,56 @@ pub fn open_path(path: &std::path::Path) -> Result<Document, String> {
 /// [`open_path`] for a file that may be password-protected (see [`open_bytes_with`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_path_with(path: &std::path::Path, password: Option<&str>) -> Result<(Document, bool), String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.len() > 2 << 30 {
-        return Err(format!("{}: file is larger than 2 GB", path.display()));
-    }
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    open_path_in(path, password, &wordcraft_geom::Region::default())
+}
+
+/// [`open_path_with`] in `region` (see [`open_bytes_in`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wordcraft_geom::Region) -> Result<(Document, bool), String> {
+    let bytes = read_document(path)?;
     let name = path.to_string_lossy();
     if matches!(ext_of(&name).as_str(), "html" | "htm" | "xhtml") {
         // Pictures referenced by a relative path load from beside the HTML file.
         let images = LocalImages::new(path.parent().unwrap_or(std::path::Path::new("")));
-        let mut doc = wordcraft_formats::html::import_with(&wordcraft_formats::html::decode(&bytes), &|src| images.load(src));
-        doc.ensure_nonempty();
+        let html = wordcraft_formats::html::decode(&bytes);
+        let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region))?;
+        fit_pictures(&mut doc);
+        opened(&mut doc);
         return Ok((doc, false));
     }
-    open_bytes_with(&name, &bytes, password)
+    open_bytes_in(&name, &bytes, password, region)
+}
+
+/// Largest document file opened by path.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_DOCUMENT: u64 = 2u64 << 30;
+
+/// The bytes of the document at `path`, read as `file.open` reads a path: inside the automation
+/// read root, and only a regular file of at most 2 GB. A named pipe would block the open and a
+/// device such as `/dev/zero` would never end ([`read_regular_file`]). Public for the app, which
+/// opens a file whose name isn't valid Unicode through `file.open`'s `data` (#1440).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_document(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    crate::file_access::check_read(&path.to_string_lossy())?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
+    if meta.len() > MAX_DOCUMENT {
+        return Err(format!("{}: file is larger than 2 GB", path.display()));
+    }
+    // Checked again on the opened file, which may not be the one just looked at.
+    match read_regular_file(path, MAX_DOCUMENT) {
+        Some(bytes) if bytes.len() as u64 <= MAX_DOCUMENT => Ok(bytes),
+        Some(_) => Err(format!("{}: file is larger than 2 GB", path.display())),
+        None => Err(format!("{}: could not be read as a file", path.display())),
+    }
 }
 
 /// The pictures an HTML file names by a path relative to its folder.
 ///
-/// Only regular files inside the folder (after resolving `..` and symlinks) are read. URLs
+/// Only regular files inside the folder (after resolving `..` and symlinks) are read. The folder is
+/// the HTML file's own, which `open_path_with` has already checked against the automation read root. URLs
 /// (`http:`, `file:`…) and absolute paths are not followed. Each file is read at most once and
 /// at most `max_file` bytes of it; every reference, cached or not, counts against a budget for
 /// the whole document, so one large picture can't be multiplied by referencing it many times.
@@ -272,7 +599,7 @@ impl LocalImages {
         left.map(|_| ())
     }
 
-    /// The canonical path `src` names, if it's inside the folder.
+    /// The canonical path `src` names, if it's inside the folder and may be read.
     fn resolve(&self, src: &str) -> Option<std::path::PathBuf> {
         let src = src.split(['#', '?']).next().unwrap_or("");
         if src.is_empty() || src.starts_with("//") || src.split_once(':').is_some_and(|(scheme, _)| !scheme.contains('/')) {
@@ -286,6 +613,9 @@ impl LocalImages {
         let dir = self.dir.as_ref()?;
         // Canonical paths have `..` and symlinks resolved, so this keeps both inside the folder.
         let path = std::fs::canonicalize(dir.join(rel)).ok()?;
+        // The folder is the one the HTML path names, which may be a link from outside the
+        // automation read root; the picture itself must be inside it (#3736).
+        crate::file_access::check_read(&path.to_string_lossy()).ok()?;
         path.starts_with(dir).then_some(path)
     }
 }
@@ -293,26 +623,407 @@ impl LocalImages {
 /// Up to `limit + 1` bytes of the regular file at `path` (more than `limit` means too large), or
 /// `None` for anything else. A named pipe blocks when opened and a device reports a length of 0
 /// and may never end, so the path is checked before opening, the opened handle is checked again,
-/// and the read is bounded whatever length the file reports.
+/// and the read is bounded whatever length the file reports. Public for the app (a copied picture
+/// file, Paste Special).
 #[cfg(not(target_arch = "wasm32"))]
-fn read_regular_file(path: &std::path::Path, limit: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-    if !std::fs::metadata(path).ok()?.is_file() {
+pub fn read_regular_file(path: &std::path::Path, limit: u64) -> Option<Vec<u8>> {
+    let (file, meta) = open_regular_file(path).ok()?;
+    read_bounded(file, &meta, limit).ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn read_regular_file(_path: &std::path::Path, _limit: u64) -> Option<Vec<u8>> {
+    None
+}
+
+/// The bytes of the regular file at `path` when it holds at most `limit` of them; `None` for
+/// anything else. A file whose opened handle reports more than `limit` bytes is refused before
+/// anything is read; the read stays bounded for a file that grows after the check. Public for the
+/// app (a copied picture file, Paste Special).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_regular_file_within(path: &std::path::Path, limit: u64) -> Option<Vec<u8>> {
+    let (file, meta) = open_regular_file(path).ok()?;
+    if meta.len() > limit {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
+    read_bounded(file, &meta, limit).ok().filter(|b| b.len() as u64 <= limit)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn read_regular_file_within(_path: &std::path::Path, _limit: u64) -> Option<Vec<u8>> {
+    None
+}
+
+/// The regular file at `path`, opened once, with the opened handle's metadata. The path is
+/// checked before opening (a named pipe blocks in `open` until a writer appears) and the handle
+/// after (the path may have been swapped in between); anything but a regular file is "not a file".
+#[cfg(not(target_arch = "wasm32"))]
+fn open_regular_file(path: &std::path::Path) -> Result<(std::fs::File, std::fs::Metadata), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // A path swapped for a named pipe since the check above would block `open`; non-blocking
+    // opens it at once (no effect on a regular file) and the handle check below refuses it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let file = open.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
+    Ok((file, meta))
+}
+
+/// Up to `limit + 1` bytes of `file` (more than `limit` means too large), however long it says it is.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bounded(file: std::fs::File, meta: &std::fs::Metadata, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::with_capacity(usize::try_from(meta.len().min(limit)).unwrap_or(0));
+    file.take(limit.saturating_add(1)).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Largest file [`read_file`] reads whole — the same 2 GB ceiling [`open_path_with`] gives a
+/// document.
+pub const MAX_READ_FILE: u64 = 2 << 30;
+
+/// The bytes of the file at `path`, for commands that take a path (pictures, mail-merge data).
+/// Every such read goes through here so the automation read root applies ([`crate::file_access`]).
+/// Only a regular file is read, and at most [`MAX_READ_FILE`] bytes of it: a named pipe blocks
+/// when opened and a device like `/dev/zero` never reaches end of file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    read_file_capped(path, MAX_READ_FILE, "file")
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    Err(format!("{path}: files are opened through the browser on the web"))
+}
+
+/// [`read_file`] for a file that must be a regular file of at most `max` bytes, checked before
+/// anything is read (a font named by the user, which could be any size). The file is opened once
+/// and the read stops past `max`, so a file swapped or grown after the check is refused too (#3666).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_file_capped(path: &str, max: u64, what: &str) -> Result<Vec<u8>, String> {
+    crate::file_access::check_read(path)?;
+    let too_large = || format!("{path}: the {what} is larger than {} MB", max >> 20);
+    let (file, meta) = open_regular_file(std::path::Path::new(path))?;
+    if meta.len() > max {
+        return Err(too_large());
+    }
+    let bytes = read_bounded(file, &meta, max).map_err(|e| format!("{path}: {e}"))?;
+    if bytes.len() as u64 > max {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// The first `max` bytes of the file at `path` (fewer when it is shorter), inside the automation
+/// read root when there is one: enough to tell a file's format by its start. Only a regular file
+/// is opened: a named pipe would block the open until a writer appeared (#3666).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_file_head(path: &str, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    crate::file_access::check_read(path)?;
+    let (file, _) = open_regular_file(std::path::Path::new(path))?;
+    let mut head = Vec::new();
+    file.take(max).read_to_end(&mut head).map_err(|e| format!("{path}: {e}"))?;
+    Ok(head)
+}
+
+/// Web fallback for [`read_file_capped`] and [`read_file_head`], returning an error explaining
+/// that files are opened through the browser on the web.
+pub fn wasm_read_file_fallback(path: &str) -> Result<Vec<u8>, String> {
+    Err(format!("{path}: files are opened through the browser on the web"))
+}
+
+/// Web fallback for [`read_file_capped`].
+#[cfg(target_arch = "wasm32")]
+pub fn read_file_capped(path: &str, _max: u64, _what: &str) -> Result<Vec<u8>, String> {
+    wasm_read_file_fallback(path)
+}
+
+/// Web fallback for [`read_file_head`].
+#[cfg(target_arch = "wasm32")]
+pub fn read_file_head(path: &str, _max: u64) -> Result<Vec<u8>, String> {
+    wasm_read_file_fallback(path)
+}
+
+/// Classification of file validation errors for configuration settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileCheckError {
+    /// Automation access violation or I/O error.
+    Access(String),
+    /// The target path is a directory instead of a regular file.
+    IsDirectory(String),
+    /// The target path is a symbolic link instead of a regular file.
+    IsSymlink(String),
+    /// The path does not exist or is not a regular file.
+    NotFound(String),
+    /// The file exceeds the permitted size limit.
+    TooLarge(String),
+}
+
+impl std::fmt::Display for FileCheckError {
+    /// Format the file check error message.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Access(s) | Self::IsDirectory(s) | Self::IsSymlink(s) | Self::NotFound(s) | Self::TooLarge(s) => f.write_str(s),
+        }
+    }
+}
+
+/// Check that `path` is an accessible regular file within `max` bytes.
+///
+/// Ensures the path is within automation read and write roots, exists, is not a symbolic link,
+/// is not a directory, is a regular writable file, and does not exceed `max` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_regular_file_setting(path: &std::path::Path, max: u64, key: &str) -> Result<(), FileCheckError> {
+    crate::file_access::check_read(&path.to_string_lossy()).map_err(FileCheckError::Access)?;
+    crate::file_access::check_write(&path.to_string_lossy()).map_err(FileCheckError::Access)?;
+    let sym_meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => return Err(FileCheckError::Access(format!("{}: {e}", path.display()))),
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(FileCheckError::IsSymlink(format!("`{key}`: {} is a symbolic link, not a regular file", path.display())));
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => return Err(FileCheckError::Access(format!("{}: {e}", path.display()))),
+    };
+    if meta.is_dir() {
+        return Err(FileCheckError::IsDirectory(format!("`{key}`: {} is a folder, not a file", path.display())));
+    }
+    if !meta.is_file() {
+        return Err(FileCheckError::NotFound(format!("no file at {}", path.display())));
+    }
+    if meta.len() > max {
+        return Err(FileCheckError::TooLarge(format!("{} is larger than the custom dictionary limit", path.display())));
+    }
+    if meta.permissions().readonly() {
+        return Err(FileCheckError::Access(format!("{}: file is read-only", path.display())));
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true);
+    // A named pipe swapped in after the metadata check would block `open`; non-blocking fails it at once.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    open.open(path).map_err(|e| FileCheckError::Access(format!("{}: {e}", path.display())))?;
+    Ok(())
+}
+
+/// Web fallback for [`check_regular_file_setting`].
+#[cfg(target_arch = "wasm32")]
+pub fn check_regular_file_setting(path: &std::path::Path, _max: u64, _key: &str) -> Result<(), FileCheckError> {
+    Err(FileCheckError::Access(format!("{}: files are opened through the browser on the web", path.display())))
+}
+
+/// An entry of [`list_dir`]: a file or folder (links followed).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub struct DirEntry {
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub dir: bool,
+    /// The file's size in bytes (0 for a folder).
+    pub len: u64,
+    /// When it last changed, in seconds since the Unix epoch, if the system says.
+    pub modified: Option<u64>,
+}
+
+/// The files and folders in the folder at `path`, inside the automation read root (entries
+/// leading outside it, and ones that can't be read, are left out); at most `max` entries are
+/// looked at, and `true` says the listing was cut short there.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn list_dir(path: &std::path::Path, max: usize) -> Result<(Vec<DirEntry>, bool), String> {
+    crate::file_access::check_read(&path.to_string_lossy())?;
+    let read = std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (seen, entry) in read.enumerate() {
+        if seen >= max {
+            return Ok((out, true));
+        }
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if crate::file_access::check_read(&path.to_string_lossy()).is_err() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_dir() && !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+        let name = entry.file_name().to_string_lossy().into_owned();
+        out.push(DirEntry { name, path, dir: meta.is_dir(), len: if meta.is_file() { meta.len() } else { 0 }, modified });
+    }
+    Ok((out, false))
+}
+
+/// The title in the core properties of the Word package at `path` (a file of at most `max_file`
+/// bytes; at most `max_part` bytes of the part are read), inside the automation read root.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn package_title(path: &std::path::Path, max_file: u64, max_part: u64) -> Option<String> {
+    crate::file_access::check_read(&path.to_string_lossy()).ok()?;
+    let (file, meta) = open_regular_file(path).ok()?;
+    if meta.len() > max_file {
         return None;
     }
-    let mut out = Vec::with_capacity(usize::try_from(meta.len().min(limit)).unwrap_or(0));
-    file.take(limit.saturating_add(1)).read_to_end(&mut out).ok()?;
-    Some(out)
+    wordcraft_docx::package_title(std::io::BufReader::new(file), max_part)
+}
+
+/// How a file looks on disk without reading it: its size and last-modified time. Another
+/// program's write changes one or both, so a document compares the stamp it took when it read or
+/// saved the file with the file's stamp now before AutoSave writes over it (#7069). A writer
+/// that keeps both (same size, and the modified time set back) goes unseen: the check reads no
+/// content, so AutoSave costs no read of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// The [`FileStamp`] of the file at `path`, `None` when there is none (or it can't be looked at).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|meta| FileStamp::of(&meta))
+}
+
+impl FileStamp {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn of(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp { len: meta.len(), modified: meta.modified().ok() }
+    }
+}
+
+/// Why a save that may write only over an unchanged file ([`save_path_checked`]) wrote nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct ChangedOnDisk(String);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for ChangedOnDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} was changed or removed by another program after it was opened or saved here", self.0)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for ChangedOnDisk {}
+
+/// Write `bytes` to `path` as [`save_path_with`] does, and return the written file's stamp. With
+/// `unchanged`, only while the file at `path` still has that stamp, checked once the new bytes
+/// are ready, just before they replace it (AutoSave, #7069): otherwise nothing is written.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
+    let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
+    let check = || match unchanged {
+        Some(stamp) if file_stamp(path) != Some(stamp) => Err(std::io::Error::other(ChangedOnDisk(name()))),
+        _ => Ok(()),
+    };
+    match safe_save::write_checked(path, bytes, check) {
+        Ok(meta) => Ok(FileStamp::of(&meta)),
+        Err(e) if e.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>()) => Err(e.to_string()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn file_stamp(_path: &std::path::Path) -> Option<FileStamp> {
+    None
+}
+
+/// Rename without replacing another file, respecting both automation access roots.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn rename_file(source: &std::path::Path, destination: &std::path::Path) -> Result<(), String> {
+    crate::file_access::check_read(&source.to_string_lossy())?;
+    crate::file_access::check_write(&source.to_string_lossy())?;
+    crate::file_access::check_write(&destination.to_string_lossy())?;
+    // Creating a sibling hard link refuses collisions atomically and keeps the original bytes.
+    if let Err(e) = std::fs::hard_link(source, destination) {
+        if e.kind() == std::io::ErrorKind::AlreadyExists && only_case_differs(source, destination) {
+            return std::fs::rename(source, destination).map_err(|e| format!("Could not rename document: {e}"));
+        }
+        return Err(format!("Could not rename document: {e}"));
+    }
+    if let Err(e) = std::fs::remove_file(source) {
+        let _ = std::fs::remove_file(destination);
+        return Err(format!("Could not rename document: {e}"));
+    }
+    Ok(())
+}
+
+/// Whether `destination` names `source` in the same directory spelled with different case, and
+/// the directory holds no entry spelled exactly as `destination`.
+#[cfg(not(target_arch = "wasm32"))]
+fn only_case_differs(source: &std::path::Path, destination: &std::path::Path) -> bool {
+    let (Some(dir), Some(from), Some(to)) = (source.parent(), source.file_name(), destination.file_name()) else {
+        return false;
+    };
+    if destination.parent() != Some(dir) || from == to || from.to_string_lossy().to_lowercase() != to.to_string_lossy().to_lowercase() {
+        return false;
+    }
+    let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
+    std::fs::read_dir(dir).is_ok_and(|entries| entries.filter_map(Result::ok).all(|entry| entry.file_name() != to))
+}
+
+/// The app's own file at `path` (the Normal template): `Ok(None)` when there is none, an error
+/// for anything but a regular file of at most `limit` bytes. Not for paths a command was given:
+/// those go through [`read_file`] and the automation read root.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_app_file(path: &std::path::Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    read_regular_file_within(path, limit).map(Some).ok_or_else(|| format!("{}: not a readable file of at most {limit} bytes", path.display()))
+}
+
+/// Replace the app's own file at `path` with `bytes`, making its folder first; the old file is
+/// replaced only once the new bytes are fully written.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_app_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    safe_save::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Delete the app's own file at `path`; a missing one is not an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remove_app_file(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
+        _ => Ok(()),
+    }
+}
+
+/// Write `bytes` to the file at `path`, inside the automation write root when there is one.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+    crate::file_access::check_write(path)?;
+    // Like a document save: the old file is replaced only once the new bytes are fully written.
+    safe_save::write(std::path::Path::new(path), bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn write_file(path: &str, _bytes: &[u8]) -> Result<(), String> {
+    Err(format!("{path}: files are saved through the browser on the web"))
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn open_path_with(path: &std::path::Path, _password: Option<&str>) -> Result<(Document, bool), String> {
     Err(format!("{}: files are opened through the browser on the web", path.display()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn open_path_in(path: &std::path::Path, password: Option<&str>, _region: &wordcraft_geom::Region) -> Result<(Document, bool), String> {
+    open_path_with(path, password)
 }
 
 pub fn save_path(path: &std::path::Path, doc: &Document) -> Result<(), String> {
@@ -322,17 +1033,101 @@ pub fn save_path(path: &std::path::Path, doc: &Document) -> Result<(), String> {
 /// [`save_path`], encrypted with `password` as [`save_bytes_with`] does.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_path_with(path: &std::path::Path, doc: &Document, password: Option<&str>, opts: &ExportOptions) -> Result<(), String> {
-    let bytes = save_bytes_with(&path.to_string_lossy(), doc, password, opts)?;
-    safe_save::write(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
+    save_path_checked(path, doc, password, opts, None).map(|_| ())
 }
 
+/// [`save_path_with`], returning the written file's stamp; with `unchanged`, writing only over a
+/// file that still has that stamp (see [`write_checked`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_path_checked(
+    path: &std::path::Path,
+    doc: &Document,
+    password: Option<&str>,
+    opts: &ExportOptions,
+    unchanged: Option<FileStamp>,
+) -> Result<FileStamp, String> {
+    save_generated_path(path, unchanged, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
+}
+
+/// Write a PDF and report the non-metric substitutions used in that output.
+pub(crate) fn save_pdf_with_font_notices(
+    path: &std::path::Path,
+    doc: &Document,
+    opts: &ExportOptions,
+    unchanged: Option<FileStamp>,
+) -> Result<(FileStamp, Vec<(&'static str, String)>), String> {
+    let mut notices = Vec::new();
+    let stamp = save_generated_path(path, unchanged, || {
+        crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
+    })?;
+    Ok((stamp, notices))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_generated_path(
+    path: &std::path::Path,
+    unchanged: Option<FileStamp>,
+    generate: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<FileStamp, String> {
+    crate::file_access::check_write(&path.to_string_lossy())?;
+    let bytes = generate()?;
+    write_checked(path, &bytes, unchanged)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn save_generated_path(
+    path: &std::path::Path,
+    _unchanged: Option<FileStamp>,
+    _generate: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<FileStamp, String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
+}
+
+/// Saves a document to `path` with optional password and export options on web targets.
 #[cfg(target_arch = "wasm32")]
 pub fn save_path_with(path: &std::path::Path, _doc: &Document, _password: Option<&str>, _opts: &ExportOptions) -> Result<(), String> {
     Err(format!("{}: files are saved through the browser on the web", path.display()))
 }
 
-/// Decode text bytes: UTF-8 (with or without BOM), UTF-16 LE/BE (BOM or sniffed), else
-/// Windows-1252 (see [`wordcraft_formats::txt::decode`]).
+/// Write `text` to `path` as it is (a Markdown file's own text), as safely as [`save_path_with`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_text_path(path: &std::path::Path, text: &str) -> Result<(), String> {
+    save_text_path_checked(path, text, None).map(|_| ())
+}
+
+/// [`save_text_path`], returning the written file's stamp; with `unchanged`, writing only over a
+/// file that still has that stamp (see [`write_checked`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_text_path_checked(path: &std::path::Path, text: &str, unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
+    crate::file_access::check_write(&path.to_string_lossy())?;
+    write_checked(path, text.as_bytes(), unchanged)
+}
+
+/// Write `text` to `path` as it is (a Markdown file's own text), as safely as [`save_path_with`].
+#[cfg(target_arch = "wasm32")]
+pub fn save_text_path(path: &std::path::Path, _text: &str) -> Result<(), String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_text_path_checked(path: &std::path::Path, _text: &str, _unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_path_checked(
+    path: &std::path::Path,
+    _doc: &Document,
+    _password: Option<&str>,
+    _opts: &ExportOptions,
+    _unchanged: Option<FileStamp>,
+) -> Result<FileStamp, String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
+}
+
+/// Decode text bytes: UTF-8 (with or without BOM), UTF-16 LE/BE (BOM or sniffed), else the
+/// legacy encoding they look like — GBK, Big5, Shift_JIS, Windows-1252… (see
+/// [`wordcraft_formats::txt::decode`]).
 pub fn decode_text(b: &[u8]) -> String {
     wordcraft_formats::txt::decode(b)
 }

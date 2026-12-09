@@ -1,415 +1,641 @@
-//! Title bar (Quick Access Toolbar, title, search, account) and status bar.
+//! Title bar (Quick Access Toolbar, title, search, account) and status bar, on the framework's parts.
+//!
+//! The framework draws the bars; this module keeps the rules the app owns: which commands the Quick Access
+//! Toolbar holds, when AutoSave can switch on and what the status bar says.
 
-use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use serde_json::json;
-use wordcraft_doc::StoryRef;
+use crate::{StatusCount, StatusCounts, WordApp};
 
-use crate::theme::{Tokens, TypeRung, medium, paint_text, regular, semibold, text_width};
-use crate::{WordApp, icons};
+pub(crate) mod screen_bar;
+pub(crate) mod search;
+pub(crate) mod status_bar;
+pub(crate) mod title_bar;
 
-fn qat_button(ui: &mut Ui, app: &mut WordApp, icon: &str, tip: &str, id: &str, enabled: bool) -> egui::Response {
-    let t = Tokens::get(ui.ctx());
-    let (r, resp) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
-    if resp.hovered() && enabled {
-        ui.painter().rect_filled(r, 4.0, t.hover);
+/// The open state of every popup the title bar and status bar own, and how their controls fit the window. Kept on
+/// the window state so a popup stays open across passes.
+#[derive(Default)]
+pub(crate) struct ChromeOpen {
+    /// The Undo drop-down.
+    pub(crate) undo: bool,
+    /// The actions marked in the open Undo drop-down; back to none whenever the drop-down is closed.
+    pub(crate) undo_mark: craft::ui::list::UndoMark,
+    /// The rows and mark the Undo drop-down had when it closed, drawn through its exit fade: a pick has already
+    /// undone those steps, so the live history would empty the list as it fades (#8141).
+    pub(crate) undo_closing: Option<(Vec<String>, craft::ui::list::UndoMark)>,
+    /// The command search.
+    pub(crate) search: bool,
+    /// How the title bar's controls at the end fit the room the leading controls leave them.
+    pub(crate) title_fit: Fit,
+    /// How the status bar's controls fit the room the page leaves them.
+    pub(crate) status_fit: Fit,
+    /// Cached word count `(document_id, count_key, words)` for [`StatusCount::Words`] so typing
+    /// avoids full-document text extraction and character scans.
+    pub(crate) status_words: Option<(u64, u64, usize)>,
+    /// Cached ribbon output for `keytips::show` when the ribbon slot replays via `MemoView`.
+    pub(crate) last_ribbon: Option<craft::menu::RibbonOutput<String>>,
+    /// True while a ribbon context menu is held open so `ribbon_slot_version` advances each frame
+    /// (keeping `MemoView` mounted with the same `Id` while bypassing replay so `HeldMenu.frame` stays fresh).
+    pub(crate) ribbon_context_menu: bool,
+    /// Per-frame counter bumped in `paint_window` while [`ChromeOpen::ribbon_context_menu`] is true.
+    pub(crate) ribbon_context_menu_tick: u64,
+    /// Per-frame counter bumped in `paint_window` while keyboard focus sits outside the document canvas,
+    /// keeping `MemoView` mounted with the same `Id` while preventing stale focus/tooltip replay.
+    pub(crate) focus_tick: u64,
+    /// The laid-out page count, read in `paint_window` before the slots are versioned. Every layout input
+    /// that does not bump `rev` (markup display, Read Mode sizing, hidden text) changes it, so the status
+    /// bar's "Page x of y" replays only while it is current.
+    pub(crate) page_total: usize,
+}
+
+/// The steps a bar's group of controls takes in a narrow window, from the fullest to the most compact.
+pub(crate) const FIT_STEPS: usize = 3;
+
+/// How a bar's group of controls fits a narrow window (#5886): the width each of its [`FIT_STEPS`] steps measured
+/// when last shown, and the room the rest of the bar left it in the last pass. A framework bar gives its end region the
+/// width it measures and narrows nothing in it, so the group gives way itself: it shows the fullest step that fits.
+/// A step not measured yet is tried, so a new window settles within a few passes; the widths don't depend on the
+/// room, so a resize picks the step at once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Fit {
+    widths: [Option<f32>; FIT_STEPS],
+    room: Option<f32>,
+}
+
+impl Fit {
+    /// The step to show: the fullest one whose width fits the room, or one not measured yet before it; the most compact
+    /// when none fits. The fullest while the room isn't known.
+    pub(crate) fn step(&self) -> usize {
+        let Some(room) = self.room else { return 0 };
+        for (step, width) in self.widths.iter().enumerate() {
+            match width {
+                None => return step,
+                Some(w) if *w <= room + 0.5 => return step,
+                Some(_) => {}
+            }
+        }
+        FIT_STEPS - 1
     }
-    let c = if enabled { t.icon } else { t.text_disabled };
-    icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(16.0, 16.0)), icon, c, if enabled { t.accent } else { c });
-    let sc = crate::widgets::shortcut_text(app, id);
-    let resp = resp.on_hover_text(if sc.is_empty() { tip.to_string() } else { format!("{tip} ({sc})") });
-    if resp.clicked() && enabled {
-        let _ = app.run(id, json!({}));
+
+    /// Notes the width `step` took and the room the group had in this pass; true when either changed, so the next pass
+    /// may pick another step. A step whose width changed (the language, the interface size) forgets the others' widths,
+    /// which are measured again.
+    pub(crate) fn note(&mut self, step: usize, width: f32, room: f32) -> bool {
+        let (width, room) = (width.max(0.0), room.max(0.0));
+        if !width.is_finite() || !room.is_finite() {
+            return false;
+        }
+        let mut changed = self.room.is_none_or(|r| (r - room).abs() > 0.5);
+        self.room = Some(room);
+        let Some(slot) = self.widths.get_mut(step) else { return changed };
+        if slot.is_none_or(|w| (w - width).abs() > 0.5) {
+            if slot.is_some() {
+                self.widths = [None; FIT_STEPS];
+            }
+            if let Some(slot) = self.widths.get_mut(step) {
+                *slot = Some(width);
+            }
+            changed = true;
+        }
+        changed
     }
-    resp
+}
+
+/// The smallest rect holding every rect of `rects` that has an area; `None` when none has.
+pub(crate) fn union(rects: impl IntoIterator<Item = egui::Rect>) -> Option<egui::Rect> {
+    rects.into_iter().filter(|r| r.is_positive()).reduce(|a, b| a.union(b))
+}
+
+/// The direction the interface flows in, for the text that carries a file name or path.
+pub(crate) fn interface_direction() -> craft::i18n::Direction {
+    if crate::i18n::current().rtl() { craft::i18n::Direction::Rtl } else { craft::i18n::Direction::Ltr }
+}
+
+/// Why the caret's language isn't spell-checked (dictionary unreadable or missing), if it isn't.
+pub(crate) fn dictionary_problem(lang: &str, unreadable: &Option<(std::path::PathBuf, String)>, missing: Option<&str>) -> Option<String> {
+    match (unreadable, missing) {
+        (Some((file, reason)), _) => Some(crate::i18n::fmt(
+            tl!("The spelling dictionary for {language} couldn't be read, so it isn't checked. File: {file}. Reason: {reason}"),
+            &[("language", lang), ("file", &craft::i18n::path(&file.to_string_lossy(), interface_direction())), ("reason", reason)],
+        )),
+        (None, Some(name)) => Some(crate::i18n::fmt(
+            tl!(
+                "No spelling dictionary for {language} is installed, so it isn't checked. WordCraft looks for the Hunspell dictionary {name} in the WORDCRAFT_DICTIONARIES folder and in the usual system locations."
+            ),
+            &[("language", lang), ("name", name)],
+        )),
+        (None, None) => None,
+    }
 }
 
 /// Commands the Quick Access Toolbar's menu offers to show or hide with one click (#376).
-const QAT_MENU: [&str; 10] =
+pub(super) const QAT_MENU: [&str; 10] =
     ["file.new", "file.open", "file.save", "file.print", "edit.undo", "edit.redo", "edit.repeat", "review.spelling", "view.readMode", "insert.table"];
 
-/// The Quick Access Toolbar (#379): the user's commands (Save, Undo, Redo until customized), each
-/// with a right-click menu, then the menu button that customizes it (#376).
-fn quick_access(ui: &mut Ui, app: &mut WordApp) {
-    let ids: Vec<String> = app.session.ribbon.qat().into_iter().map(str::to_string).collect();
-    for id in &ids {
-        let id = id.as_str();
-        let (tip, enabled) = match id {
-            "edit.undo" => (crate::i18n::prefixed("Undo", app.session.undo_label().unwrap_or("")), app.session.can_undo()),
-            "edit.redo" => (tl!("Redo").to_string(), app.session.can_redo()),
-            "file.save" => (tl!("Save").to_string(), true),
-            _ => (app.session.registry.get(id).map(|s| tl!(s.label).to_string()).unwrap_or_default(), crate::widgets::enabled(app, id)),
-        };
-        let resp = qat_button(ui, app, crate::widgets::command_icon(id), &tip, id, enabled);
-        crate::widgets::command_menu(&resp, app, id);
+/// Match the toolbar's enabled state for keyboard activation too.
+pub(crate) fn qat_enabled(ctx: &egui::Context, app: &WordApp, id: &str) -> bool {
+    match id {
+        // In the Markdown Source pane Undo and Redo are the field's own typing history (S-L187), which the
+        // runtime resolves; the session's steps are not what they act on.
+        "edit.undo" | "edit.redo" if app.session.md_source.is_some() => {
+            craft::ui::runtime::commands::resolve(ctx, craft::keymap::CommandRef::new(id)).enabled
+        }
+        "edit.undo" => app.session.can_undo(),
+        "edit.redo" => app.session.can_redo(),
+        "file.save" => app.has_document(),
+        _ => craft::ui::runtime::commands::resolve(ctx, craft::keymap::CommandRef::new(id)).enabled,
     }
-    let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::hover());
-    let resp = ui.interact(r, qat_menu_button_id(), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 4.0, t.hover);
-    }
-    icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(16.0, 16.0)), "more", t.icon, t.accent);
-    let resp = resp.on_hover_text(tl!("Customize Quick Access Toolbar"));
-    egui::Popup::menu(&resp).show(|ui| {
-        ui.set_min_width(220.0);
-        qat_menu(ui, app);
-    });
 }
 
-/// The Quick Access Toolbar's menu button (…), which opens [`qat_menu`].
-pub(crate) fn qat_menu_button_id() -> egui::Id {
-    egui::Id::new("qat_menu_button")
+/// The Undo list's rows, newest first: each step named as the Undo button's tooltip names it.
+pub(crate) fn undo_list_rows(app: &WordApp) -> Vec<String> {
+    app.session.undo_history().into_iter().map(|l| tl!(l).to_string()).collect()
 }
 
-/// The Quick Access Toolbar's menu: common commands to show or hide, and More Commands…
-pub(crate) fn qat_menu(ui: &mut Ui, app: &mut WordApp) {
-    ui.label(egui::RichText::new(tl!("Customize Quick Access Toolbar")).font(semibold(12.0)));
-    ui.separator();
-    for id in QAT_MENU {
-        let Some(label) = app.session.registry.get(id).map(|s| tl!(s.label).to_string()) else { continue };
-        let on = app.session.ribbon.qat().contains(&id);
-        let mark = egui::RichText::new("✓");
-        let mark = if on { mark } else { mark.color(egui::Color32::TRANSPARENT) };
-        if ui.add(egui::Button::new((mark, label)).selected(on)).clicked() {
-            let key = if on { "qatRemove" } else { "qatAdd" };
-            let _ = app.run("tools.customizeRibbon", json!({ key: id }));
+/// What fills the screen (#1678): the usual window, Focus (the document on black, a slim bar to
+/// drop the ribbon down) or Full Screen (the pages alone, a slim bar with Search). Both of the
+/// latter take the whole screen and hide the title bar, ribbon, status bar, panes and rulers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Normal,
+    Focus,
+    FullScreen,
+}
+
+impl Screen {
+    pub fn of(v: &wordcraft_engine::ViewState) -> Self {
+        if v.focus_mode {
+            Screen::Focus
+        } else if v.full_screen_view {
+            Screen::FullScreen
+        } else {
+            Screen::Normal
         }
     }
-    ui.separator();
-    if ui.button(tl!("More Commands…")).clicked() {
-        crate::dialogs_ribbon::open(app, crate::dialogs_ribbon::Page::QuickAccess);
-        ui.close();
+
+    /// The command that leaves this screen, if it isn't the usual window.
+    pub fn exit_command(self) -> Option<&'static str> {
+        match self {
+            Screen::Normal => None,
+            Screen::Focus => Some("view.focus"),
+            Screen::FullScreen => Some("view.fullScreenView"),
+        }
+    }
+
+    /// The shell's screen mode for the view: Focus, Immersive (Full Screen View), Full Screen With Menu
+    /// Bar, else Standard.
+    pub fn mode(v: &wordcraft_engine::ViewState) -> craft::ui::shell::ScreenMode {
+        use craft::ui::shell::ScreenMode;
+        if v.focus_mode {
+            ScreenMode::Focus
+        } else if v.full_screen_view {
+            ScreenMode::Immersive
+        } else if v.full_screen {
+            ScreenMode::FullScreenWithMenuBar
+        } else {
+            ScreenMode::Standard
+        }
     }
 }
 
-/// Height of the macOS integrated title bar (#225). AppKit draws the traffic lights itself, centred
-/// in the standard 28 pt title-bar band at the top of the window; moving them would take AppKit
-/// calls (`unsafe`, which the workspace forbids). So the title bar is that band: the lights sit
-/// vertically centred in it, with the controls beside them.
-pub const MAC_TITLE_BAR: f32 = 28.0;
-/// The traffic lights as AppKit lays them out: button diameter, centre-to-centre pitch and the
-/// first button's left edge (8–10 pt depending on the macOS version; the larger value keeps the
-/// gap after them from shrinking).
-const MAC_LIGHT: f32 = 12.0;
-const MAC_LIGHT_PITCH: f32 = 20.0;
-const MAC_LIGHTS_LEFT: f32 = 10.0;
-/// Where title-bar content starts to the right of the traffic lights (the title bar here, the
-/// Backstage back button, #222): the end of the three lights plus the same gap the lights keep
-/// from the top of the window.
-pub const MAC_CONTENT_LEFT: f32 = MAC_LIGHTS_LEFT + 2.0 * MAC_LIGHT_PITCH + MAC_LIGHT + (MAC_TITLE_BAR - MAC_LIGHT) / 2.0;
+/// [`WordApp::cached_missing_fonts`]: the list, and the warnings by font key.
+pub type MissingFontsCache =
+    (std::sync::Arc<Vec<wordcraft_engine::cmd::font::MissingFont>>, std::sync::Arc<std::collections::HashMap<String, String>>);
 
-pub fn title_bar(app: &mut WordApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    // macOS: shorter, so the system's traffic lights are centred in it; the tallest controls
-    // shrink to keep a margin above and below them.
-    let mac = app.integrated_titlebar;
-    let left = if mac { MAC_CONTENT_LEFT as i8 } else { 8 };
-    let control_h = if mac { 22.0 } else { 26.0 };
-    egui::Panel::top("title_bar")
-        .exact_size(if mac { MAC_TITLE_BAR } else { 38.0 })
-        .frame(egui::Frame::NONE.fill(t.title_bar).inner_margin(egui::Margin { left, right: 10, top: 0, bottom: 0 }))
-        .show(ui, |ui| {
-            let full = ui.max_rect();
-            // Drag the window by the title bar (integrated title bar on macOS).
-            let drag = ui.interact(full, ui.id().with("title_drag"), Sense::click_and_drag());
-            if drag.drag_started() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            if drag.double_clicked() {
-                let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
-            }
-            let mut qat_end = full.min.x;
-            let mut right_start = full.max.x;
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-                // AutoSave switch: greyed out, with the reason as its tooltip, when AutoSave can't
-                // cover the document (#196, #176); clicking it then offers Save As where that helps.
-                let block = app.autosave_block();
-                let on = app.autosaves();
-                let label = if block.is_some() { t.text_dim.gamma_multiply(0.6) } else { t.text_dim };
-                ui.label(egui::RichText::new(tl!("AutoSave")).font(regular(11.5)).color(label));
-                let (r, resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
-                let (fill, stroke, knob_fill) = match (&block, on) {
-                    (Some(_), _) => (t.input.gamma_multiply(0.5), t.border.gamma_multiply(0.7), t.text_dim.gamma_multiply(0.45)),
-                    (None, true) => (t.accent, t.accent, t.on_accent),
-                    (None, false) => (t.input, t.border_strong, t.text_dim),
-                };
-                ui.painter().rect(r, 8.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-                let knob = if on { r.max.x - 8.0 } else { r.min.x + 8.0 };
-                ui.painter().circle_filled(pos2(knob, r.center().y), 5.0, knob_fill);
-                let tip = block
-                    .as_ref()
-                    .map_or_else(|| tl!("AutoSave saves every change to the file (needs a saved document)").to_string(), |b| b.reason());
-                if resp.on_hover_text(tip).clicked() {
-                    match block {
-                        None => {
-                            let _ = app.run("file.autosave", json!({}));
-                        }
-                        // AutoSave comes on once Save As has saved (maybe on a later frame, #94).
-                        Some(b) if b.save_as_helps() => {
-                            let _ = app.save_as(crate::file_dialogs::AfterSave::AutoSave);
-                        }
-                        Some(b) => app.status(b.reason()),
-                    }
-                }
-                ui.add_space(8.0);
-                quick_access(ui, app);
-                qat_end = ui.min_rect().max.x;
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Account / community.
-                    let (r, resp) = ui.allocate_exact_size(vec2(control_h, control_h), Sense::click());
-                    ui.painter().circle_filled(r.center(), control_h / 2.0 - 1.0, t.accent);
-                    let initials: String = app.session.user_initials().chars().take(2).collect();
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, initials, semibold(10.5), t.on_accent);
-                    resp.on_hover_text(format!("{} — set your name in File › Options", app.session.author));
-                    ui.add_space(8.0);
-                    if app.ui.show_discord {
-                        let (r, resp) = ui.allocate_exact_size(vec2(84.0, 22.0), Sense::click());
-                        ui.painter().rect_filled(
-                            r,
-                            11.0,
-                            if resp.hovered() { egui::Color32::from_rgb(0x47, 0x52, 0xC4) } else { egui::Color32::from_rgb(0x58, 0x65, 0xF2) },
-                        );
-                        icons::paint(
-                            ui.painter(),
-                            Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(14.0, 14.0)),
-                            "discord",
-                            egui::Color32::WHITE,
-                            egui::Color32::WHITE,
-                        );
-                        ui.painter().text(
-                            pos2(r.min.x + 24.0, r.center().y),
-                            Align2::LEFT_CENTER,
-                            tl!("Discord"),
-                            medium(11.5),
-                            egui::Color32::WHITE,
-                        );
-                        if resp.on_hover_text(tl!("Join the ArtCraft community on Discord")).clicked() {
-                            let _ = app.run("ui.discord", json!({}));
-                        }
-                        ui.add_space(8.0);
-                    }
-                    // Search ("Tell me").
-                    let (r, resp) = ui.allocate_exact_size(vec2(260.0, control_h), Sense::click());
-                    ui.painter().rect(r, 6.0, if resp.hovered() { t.input } else { t.ribbon }, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-                    icons::paint(
-                        ui.painter(),
-                        Rect::from_center_size(pos2(r.min.x + 16.0, r.center().y), vec2(16.0, 16.0)),
-                        "search",
-                        t.text_dim,
-                        t.accent,
-                    );
-                    let ph = tl!("Search commands and help");
-                    let pfont = TypeRung::Control.regular();
-                    let ptrack = TypeRung::Control.tracking();
-                    paint_text(
-                        ui.painter(),
-                        pos2(r.min.x + 30.0, r.center().y - TypeRung::Control.line_height() / 2.0),
-                        Align2::LEFT_TOP,
-                        ph,
-                        &pfont,
-                        ptrack,
-                        t.text_dim,
-                    );
-                    if resp.clicked() {
-                        let _ = app.run("ui.dialog", json!({"name": "commands"}));
-                    }
-                    right_start = ui.min_rect().min.x;
-                });
-            });
-            // Centred title.
-            let title = format!(
-                "{} — {}",
-                app.title_stem(),
-                if app.session.dirty {
-                    tl!("Edited")
-                } else if app.session.path.is_some() {
-                    tl!("Saved")
-                } else {
-                    tl!("Not saved")
-                }
-            );
-            let font = TypeRung::Chrome.semibold();
-            let track = TypeRung::Chrome.tracking();
-            let w = text_width(ui.painter(), &title, &font, track, t.text);
-            let cx = full.center().x;
-            if cx - w / 2.0 > qat_end + 10.0 && cx + w / 2.0 < right_start - 10.0 {
-                paint_text(
-                    ui.painter(),
-                    pos2(cx - w / 2.0, full.center().y - TypeRung::Chrome.line_height() / 2.0),
-                    Align2::LEFT_TOP,
-                    &title,
-                    &font,
-                    track,
-                    t.text,
-                );
-            }
-        });
-}
-
-pub fn status_bar(app: &mut WordApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    egui::Panel::bottom("status")
-        .exact_size(26.0)
-        .frame(
-            egui::Frame::NONE
-                .fill(t.status_bar)
-                .inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 })
-                .stroke(Stroke::new(1.0, t.border)),
-        )
-        .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing = vec2(14.0, 0.0);
-                let l = app.session.layout();
-                let page = l.caret_on(&app.session.sel.focus, app.session.page_hint).map(|c| c.page + 1).unwrap_or(1);
-                let st = |ui: &mut Ui, s: &str| {
-                    let font = TypeRung::Caption.regular();
-                    let track = TypeRung::Caption.tracking();
-                    let w = text_width(ui.painter(), s, &font, track, t.text_dim);
-                    let (r, resp) = ui.allocate_exact_size(vec2(w + 1.0, TypeRung::Caption.line_height()), Sense::click());
-                    paint_text(ui.painter(), pos2(r.min.x, r.min.y), Align2::LEFT_TOP, s, &font, track, t.text_dim);
-                    resp
-                };
-                if st(ui, &crate::i18n::fmt(tl!("Page {page} of {pages}"), &[("page", &page.to_string()), ("pages", &l.pages.len().to_string())]))
-                    .on_hover_text(tl!("Go To (⌘⌥G)"))
-                    .clicked()
-                {
-                    let _ = app.run("ui.dialog", json!({"name": "goto"}));
-                }
-                let words = app.cached_word_count();
-                // A selected picture/shape/text box isn't a text selection: show the total.
-                let wtxt = if app.session.sel.is_collapsed() || crate::objects::selected(app).is_some() {
-                    crate::i18n::fmt(tl!("{words} words"), &[("words", &words.to_string())])
-                } else {
-                    let sw = wordcraft_doc::count_words(&app.session.selected_text());
-                    crate::i18n::fmt(tl!("{selected} of {words} words"), &[("selected", &sw.to_string()), ("words", &words.to_string())])
-                };
-                if st(ui, &wtxt).clicked() {
-                    let _ = app.run("ui.dialog", json!({"name": "wordCount"}));
-                }
-                if app.session.sel.focus.story != StoryRef::Body && !crate::canvas::in_text_box(app) {
-                    st(ui, tl!("Editing header/footer"));
-                }
-                st(ui, tl!("English (United States)"));
-                if app.session.doc.settings.track_changes {
-                    st(ui, tl!("Track Changes: On"));
-                }
-                if app.session.prefs.overtype && st(ui, tl!("Overtype")).on_hover_text(tl!("Click to switch back to inserting")).clicked() {
-                    let _ = app.run("text.overtype", json!({"value": false}));
-                }
-                if let Some((msg, at)) = &app.status_msg
-                    && crate::now_ms() - at < 6000.0
-                {
-                    let font = TypeRung::Caption.regular();
-                    let track = TypeRung::Caption.tracking();
-                    paint_text(ui.painter(), pos2(ui.cursor().min.x, ui.cursor().min.y), Align2::LEFT_TOP, msg, &font, track, t.accent_text);
-                    ui.allocate_space(vec2(text_width(ui.painter(), msg, &font, track, t.accent_text) + 1.0, TypeRung::Caption.line_height()));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                    let z = (app.canvas.scale / crate::canvas::PX_PER_PT * 100.0).round();
-                    let ztxt = format!("{z}%");
-                    let zfont = TypeRung::Caption.regular();
-                    let ztrack = TypeRung::Caption.tracking();
-                    let zw = text_width(ui.painter(), &ztxt, &zfont, ztrack, t.text_dim);
-                    let (zr, zresp) = ui.allocate_exact_size(vec2(zw + 1.0, TypeRung::Caption.line_height()), Sense::click());
-                    paint_text(ui.painter(), pos2(zr.min.x, zr.min.y), Align2::LEFT_TOP, &ztxt, &zfont, ztrack, t.text_dim);
-                    if zresp.clicked() {
-                        let _ = app.run("ui.dialog", json!({ "name": "zoom" }));
-                    }
-                    if small_icon(ui, "plus", tl!("Zoom In")) {
-                        let _ = app.run("view.zoomIn", json!({}));
-                    }
-                    // Zoom slider (10%–500%, 100% in the middle).
-                    let mut v = app.canvas.scale / crate::canvas::PX_PER_PT;
-                    let slider = egui::Slider::new(&mut v, 0.1..=5.0).logarithmic(true).show_value(false);
-                    ui.spacing_mut().slider_width = 110.0;
-                    if ui.add(slider).changed() {
-                        let _ = app.run("view.zoom", json!({"value": (v * 100.0).round()}));
-                    }
-                    if small_icon(ui, "minus", tl!("Zoom Out")) {
-                        let _ = app.run("view.zoomOut", json!({}));
-                    }
-                    ui.add_space(10.0);
-                    let mode = app.session.view.mode;
-                    let read = app.session.view.read_mode;
-                    for (icon, id, on) in [
-                        ("webLayout", "view.webLayout", mode == wordcraft_layout::ViewMode::Web),
-                        ("printLayout", "view.printLayout", mode == wordcraft_layout::ViewMode::Print && !read),
-                        ("readMode", "view.readMode", read),
-                    ] {
-                        let (r, resp) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
-                        if on {
-                            ui.painter().rect_filled(r, 3.0, t.checked);
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(r, 3.0, t.hover);
-                        }
-                        icons::paint(ui.painter(), r.shrink(3.0), icon, t.icon, t.accent);
-                        if resp.on_hover_text(id.trim_start_matches("view.")).clicked() {
-                            let _ = app.run(id, json!({}));
-                        }
-                    }
-                    ui.add_space(8.0);
-                    let focus = tl!("Focus");
-                    let focus_w = ui.ctx().fonts_mut(|f| f.layout_no_wrap(focus.to_string(), regular(11.5), t.text_dim).size().x);
-                    let (r, resp) = ui.allocate_exact_size(vec2((focus_w + 26.0).max(56.0), 20.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(r, 3.0, t.hover);
-                    }
-                    icons::paint(ui.painter(), Rect::from_min_size(r.min + vec2(2.0, 2.0), vec2(16.0, 16.0)), "focus", t.icon, t.accent);
-                    let ffont = TypeRung::Caption.regular();
-                    let ftrack = TypeRung::Caption.tracking();
-                    paint_text(
-                        ui.painter(),
-                        pos2(r.min.x + 22.0, r.center().y - TypeRung::Caption.line_height() / 2.0),
-                        Align2::LEFT_TOP,
-                        focus,
-                        &ffont,
-                        ftrack,
-                        t.text_dim,
-                    );
-                    if resp.clicked() {
-                        let _ = app.run("view.focus", json!({}));
-                    }
-                });
-            });
-        });
-}
-
-fn small_icon(ui: &mut Ui, icon: &str, tip: &str) -> bool {
-    let t = Tokens::get(ui.ctx());
-    let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 3.0, t.hover);
-    }
-    icons::paint(ui.painter(), r.shrink(3.0), icon, t.icon, t.accent);
-    resp.on_hover_text(tip).clicked()
-}
+/// [`WordApp::missing_fonts`]: the layout the list was read from, and the list.
+pub type MissingFontsMemo = (std::sync::Weak<wordcraft_layout::DocLayout>, MissingFontsCache);
 
 impl WordApp {
-    /// Word count, recomputed only when the document changes.
-    pub fn cached_word_count(&mut self) -> usize {
-        // The count option changes the count without a document change.
-        let key = self.session.rev().wrapping_mul(2) | u64::from(self.session.prefs.count_notes);
-        if self.word_count.0 != key {
-            self.word_count = (key, self.session.word_count());
+    /// [`wordcraft_engine::cmd::font::missing_fonts`] for `layout`, and the font box's warnings
+    /// by [`font_key`](wordcraft_engine::cmd::font::font_key) (the layout-changing ones, with the
+    /// faces drawn instead), read again only when the document is laid out again (adding or
+    /// removing a font lays it out again).
+    pub fn cached_missing_fonts(&mut self, layout: &std::sync::Arc<wordcraft_layout::DocLayout>) -> MissingFontsCache {
+        if !self.missing_fonts.0.upgrade().is_some_and(|seen| std::sync::Arc::ptr_eq(&seen, layout)) {
+            let found = wordcraft_engine::cmd::font::missing_fonts(&self.session.doc, layout);
+            let warnings = found
+                .iter()
+                .filter(|f| !f.metric_compatible)
+                .map(|f| (wordcraft_engine::cmd::font::font_key(&f.font), f.shown_as.join(", ")))
+                .collect();
+            self.missing_fonts = (std::sync::Arc::downgrade(layout), (std::sync::Arc::new(found), std::sync::Arc::new(warnings)));
         }
-        self.word_count.1
+        self.missing_fonts.1.clone()
+    }
+
+    /// The font box's warning for `font` (a stored name): the faces its text is drawn in
+    /// instead, when the status bar lists it as missing and changing the layout. Read from the
+    /// same list as the status bar, so the two never disagree. At a collapsed caret, where the
+    /// box shows the font typing will use (an empty paragraph's, or one just picked at the end
+    /// of a line), the substitute layout will draw it in is named instead.
+    pub fn font_box_warning(&mut self, font: &str) -> Option<String> {
+        let ahead = self.session.sel.is_collapsed();
+        self.font_box_warning_or(font, ahead, |doc| wordcraft_engine::cmd::font::shown_as(doc, font))
+    }
+
+    /// The Font dialog's font box's warning for `font`, the font OK applies: from the status
+    /// bar's list, else the substitute layout will draw it in, whatever is selected, as no text
+    /// may show the font yet.
+    pub fn font_dialog_warning(&mut self, font: &str) -> Option<String> {
+        self.font_box_warning_or(font, true, |doc| wordcraft_engine::cmd::font::shown_as(doc, font))
+    }
+
+    /// The Font dialog's Asian text font box's warning for `font_ea` (the Latin text font being
+    /// `font`): the face layout draws Chinese, Japanese and Korean text in when `font_ea` is
+    /// missing (the run's font or a fallback face). Not from the status bar's list, which is by
+    /// font name: a font also used for Latin text is listed with the faces that text is drawn
+    /// in. Whatever is selected: selected Latin text shows no East Asian font, but text typed or
+    /// pasted into it would be in it.
+    pub fn east_asian_font_box_warning(&mut self, font_ea: &str, font: &str) -> Option<String> {
+        let shown = wordcraft_engine::cmd::font::east_asian_shown_as(&self.session.doc, font_ea, font)?;
+        wordcraft_engine::cmd::font::warns(font_ea, &shown).then_some(shown)
+    }
+
+    /// The font box's warning for `font`: from the status bar's list, else, when the box shows
+    /// a font to come (`ahead`), the family `unshown` says its text will be drawn in.
+    fn font_box_warning_or(&mut self, font: &str, ahead: bool, unshown: impl FnOnce(&wordcraft_doc::Document) -> Option<String>) -> Option<String> {
+        let layout = self.session.layout();
+        let key = wordcraft_engine::cmd::font::font_key(font);
+        if let Some(w) = self.cached_missing_fonts(&layout).1.get(&key) {
+            return Some(w.clone());
+        }
+        // A font to come (typing at a collapsed caret, or what the Font dialog applies) may be in
+        // no shown text yet, so the list can't have it: name the family it will be drawn in. A
+        // ribbon box over a selection shows the selected text's font, which the list covers.
+        let shown = ahead.then(|| unshown(&self.session.doc)).flatten()?;
+        wordcraft_engine::cmd::font::warns(font, &shown).then_some(shown)
+    }
+
+    /// The count in `unit` for the status bar, computing only word count when `unit` is
+    /// [`StatusCount::Words`] and the full [`StatusCounts`] has not already been cached.
+    pub fn cached_status_count(&mut self, unit: StatusCount) -> usize {
+        let key = self.session.rev().wrapping_mul(2) | u64::from(self.session.prefs.count_notes);
+        if self.status_counts.0 == key {
+            return self.status_counts.1.in_unit(unit);
+        }
+        if unit == StatusCount::Words {
+            let doc_id = self.session.document_id();
+            if let Some((cached_doc, cached_key, words)) = self.chrome.status_words
+                && cached_doc == doc_id
+                && cached_key == key
+            {
+                return words;
+            }
+            let words = self.session.word_count();
+            self.chrome.status_words = Some((doc_id, key, words));
+            return words;
+        }
+        self.cached_status_counts().in_unit(unit)
+    }
+
+    /// The document's counts, recomputed only when the document (or the count option) changes:
+    /// words as the status bar and the Word Count dialog count them, and characters with and
+    /// without spaces as the dialog does (#2797).
+    pub fn cached_status_counts(&mut self) -> StatusCounts {
+        // The count option changes the counts without a document change.
+        let key = self.session.rev().wrapping_mul(2) | u64::from(self.session.prefs.count_notes);
+        if self.status_counts.0 != key {
+            let text = self.session.counted_text();
+            let words = self.session.word_count();
+            self.chrome.status_words = Some((self.session.document_id(), key, words));
+            self.status_counts =
+                (key, StatusCounts { words, chars: wordcraft_doc::count_chars(&text), chars_no_spaces: wordcraft_doc::count_chars_no_spaces(&text) });
+        }
+        self.status_counts.1
+    }
+
+    /// Version stamp for `AppShell`'s `title_bar` slot (`None` while popups/keytips are active so they run live).
+    pub(crate) fn title_bar_slot_version(&self) -> Option<u64> {
+        use std::hash::{Hash as _, Hasher as _};
+        if self.chrome.undo || self.chrome.undo_closing.is_some() || self.chrome.search || self.keytips_active {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.has_document().hash(&mut h);
+        self.windows.shown().hash(&mut h);
+        self.session.document_id().hash(&mut h);
+        self.session.doc.core.title.hash(&mut h);
+        self.session.dirty.hash(&mut h);
+        self.session.path.hash(&mut h);
+        self.session.file_name.hash(&mut h);
+        self.session.md_source.is_some().hash(&mut h);
+        self.autosaves().hash(&mut h);
+        self.autosave_block().map(|b| std::mem::discriminant(&b)).hash(&mut h);
+        self.session.undo_label().hash(&mut h);
+        self.session.author.hash(&mut h);
+        self.session.user_initials().hash(&mut h);
+        self.session.ribbon.qat().hash(&mut h);
+        std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
+        self.ui.language.hash(&mut h);
+        self.ui.quick_access_toolbar.hash(&mut h);
+        self.ui.show_discord.hash(&mut h);
+        self.ui.backstage.hash(&mut h);
+        self.chrome.title_fit.step().hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
+        self.command_states.revision().hash(&mut h);
+        Some(h.finish())
+    }
+
+    /// Version stamp for `AppShell`'s `screenBar` slot.
+    pub(crate) fn screen_bar_slot_version(&self) -> Option<u64> {
+        use std::hash::{Hash as _, Hasher as _};
+        if self.chrome.search || self.keytips_active {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(&Screen::of(&self.session.view)).hash(&mut h);
+        self.windows.shown().hash(&mut h);
+        self.ui.language.hash(&mut h);
+        std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
+        self.command_states.revision().hash(&mut h);
+        Some(h.finish())
+    }
+
+    /// Version stamp for `AppShell`'s `ribbon` / `ribbonDrop` slots (`None` when dropped down, Backstage, or Keytips are active).
+    pub(crate) fn ribbon_slot_version(&self) -> Option<u64> {
+        use std::hash::{Hash as _, Hasher as _};
+        if self.ribbon_dropped || self.ui.backstage || self.keytips_active || !self.dialog_host.is_empty() {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.has_document().hash(&mut h);
+        self.windows.shown().hash(&mut h);
+        self.session.document_id().hash(&mut h);
+        let home_collapsed = self.ui.tab == "Home"
+            && self.session.sel.is_collapsed()
+            && self.session.painter.is_none()
+            && self.session.column.is_none()
+            && !self.session.selects_whole_story();
+        home_collapsed.hash(&mut h);
+        if home_collapsed {
+            self.session.sel.focus.story.hash(&mut h);
+            self.session.sel.focus.path.hash(&mut h);
+            self.session.can_undo().hash(&mut h);
+            self.session.can_redo().hash(&mut h);
+            crate::ribbon::contextual_tabs(&self.session).hash(&mut h);
+            std::sync::Arc::as_ptr(&self.session.doc.styles).hash(&mut h);
+            self.session.doc.styles.gallery().len().hash(&mut h);
+            std::sync::Arc::as_ptr(&self.session.doc.numbering).hash(&mut h);
+            for c in &self.session.doc.settings.theme_colors {
+                (c.0, c.1, c.2).hash(&mut h);
+            }
+            let st = wordcraft_engine::cmd::format::cached_state(&self.session);
+            hash_json_value(&st, &mut h);
+            if let Some(p) = self.session.doc.para_at(&self.session.sel.focus) {
+                p.props.align.hash(&mut h);
+                p.props.bidi.hash(&mut h);
+                p.props.numbering.is_some().hash(&mut h);
+                if let Some(n) = &p.props.numbering {
+                    (n.num, n.level).hash(&mut h);
+                }
+            }
+        } else {
+            self.session.rev().hash(&mut h);
+            self.session.sel.anchor.hash(&mut h);
+            self.session.sel.focus.hash(&mut h);
+        }
+        self.session.pending.is_some().hash(&mut h);
+        if let Some(p) = &self.session.pending {
+            p.style.hash(&mut h);
+            p.font.hash(&mut h);
+            p.size.map(f32::to_bits).hash(&mut h);
+            p.bold.hash(&mut h);
+            p.italic.hash(&mut h);
+            p.strike.hash(&mut h);
+            p.double_strike.hash(&mut h);
+            p.underline.is_some().hash(&mut h);
+            p.color.is_some().hash(&mut h);
+            p.highlight.is_some().hash(&mut h);
+        }
+        self.session.copied_format.is_some().hash(&mut h);
+        self.session.painter.as_ref().map(|(_, _, sticky)| *sticky).hash(&mut h);
+        self.session.math.is_some().hash(&mut h);
+        self.session.md_source.is_some().hash(&mut h);
+        self.session.member.is_some().hash(&mut h);
+        self.session.also_selected.len().hash(&mut h);
+        self.session.column_mode.hash(&mut h);
+        self.session.column.is_some().hash(&mut h);
+        self.canvas.last_font_color.hash(&mut h);
+        self.canvas.last_shading.hash(&mut h);
+        self.canvas.last_highlight.hash(&mut h);
+        self.session.doc.settings.track_changes.hash(&mut h);
+        let v = &self.session.view;
+        std::mem::discriminant(&v.mode).hash(&mut h);
+        v.read_mode.hash(&mut h);
+        v.focus_mode.hash(&mut h);
+        v.full_screen_view.hash(&mut h);
+        v.marks.hash(&mut h);
+        v.field_codes.hash(&mut h);
+        self.session.prefs.marks.hidden.hash(&mut h);
+        v.ruler.hash(&mut h);
+        v.gridlines.hash(&mut h);
+        v.table_gridlines.hash(&mut h);
+        v.nav_pane.hash(&mut h);
+        v.styles_pane.hash(&mut h);
+        v.style_inspector.hash(&mut h);
+        v.comments_pane.hash(&mut h);
+        v.clipboard_pane.hash(&mut h);
+        v.smart_art_pane.hash(&mut h);
+        v.accessibility_pane.hash(&mut h);
+        v.alt_text_pane.hash(&mut h);
+        v.format_shape_pane.hash(&mut h);
+        v.multi_page.hash(&mut h);
+        v.single_column.hash(&mut h);
+        v.fit.hash(&mut h);
+        v.zoom.to_bits().hash(&mut h);
+        v.dark_mode.hash(&mut h);
+        v.show_markup.hash(&mut h);
+        v.track_changes_pane.hash(&mut h);
+        v.proofing.hash(&mut h);
+        v.hide_white_space.hash(&mut h);
+        v.full_screen.hash(&mut h);
+        v.hide_ink.hash(&mut h);
+        v.design_mode.hash(&mut h);
+        v.outline.show_level.hash(&mut h);
+        v.outline.first_line_only.hash(&mut h);
+        v.outline.hide_formatting.hash(&mut h);
+        v.read_column_width.map(f32::to_bits).hash(&mut h);
+        v.read_zoom.to_bits().hash(&mut h);
+        v.read_line_spacing.map(f32::to_bits).hash(&mut h);
+        std::mem::discriminant(&v.read_page_color).hash(&mut h);
+        std::mem::discriminant(&v.draw.mode).hash(&mut h);
+        for pen in [v.draw.pen, v.draw.pencil, v.draw.highlighter] {
+            pen.color.hash(&mut h);
+            pen.width.to_bits().hash(&mut h);
+        }
+        v.draw.ink_to_shape.hash(&mut h);
+        v.draw.replay.hash(&mut h);
+        v.draw.pens.len().hash(&mut h);
+        for p in &v.draw.pens {
+            p.kind.hash(&mut h);
+            p.color.hash(&mut h);
+            p.width.to_bits().hash(&mut h);
+        }
+        self.session.ribbon.tabs.len().hash(&mut h);
+        for t in &self.session.ribbon.tabs {
+            t.name.hash(&mut h);
+            t.hidden.hash(&mut h);
+            t.custom.hash(&mut h);
+            t.groups.len().hash(&mut h);
+            for g in &t.groups {
+                g.commands.hash(&mut h);
+            }
+        }
+        self.session.ribbon.qat().hash(&mut h);
+        std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
+        std::mem::discriminant(&self.session.units()).hash(&mut h);
+        self.session.prefs.region.hash(&mut h);
+        self.session.merge.kind.hash(&mut h);
+        self.session.merge.headers.hash(&mut h);
+        self.session.merge.rows.len().hash(&mut h);
+        self.session.merge.preview.hash(&mut h);
+        self.session.merge.record.hash(&mut h);
+        self.session.merge.highlight.hash(&mut h);
+        self.session.bib_style.hash(&mut h);
+        self.session.doc.sources.len().hash(&mut h);
+        for s in &self.session.doc.sources {
+            s.tag.hash(&mut h);
+            s.author.hash(&mut h);
+            s.title.hash(&mut h);
+        }
+        self.session.windows.available.hash(&mut h);
+        self.session.windows.current.hash(&mut h);
+        self.session.windows.side_by_side.hash(&mut h);
+        self.session.windows.sync_scroll.hash(&mut h);
+        self.session.windows.others.len().hash(&mut h);
+        for o in &self.session.windows.others {
+            o.id.hash(&mut h);
+            o.title.hash(&mut h);
+        }
+        self.ui.tab.hash(&mut h);
+        self.ui.nav_tab.hash(&mut h);
+        std::mem::discriminant(&self.ui.theme).hash(&mut h);
+        self.ui.ribbon_collapsed.hash(&mut h);
+        self.ui.quick_access_toolbar.hash(&mut h);
+        self.ui.language.hash(&mut h);
+        self.ui.recent_colors.hash(&mut h);
+        self.ui.recent_symbols.len().hash(&mut h);
+        for sym in &self.ui.recent_symbols {
+            sym.ch.hash(&mut h);
+            sym.font.hash(&mut h);
+        }
+        self.ui.font_picker.recent.hash(&mut h);
+        self.ui.font_picker.favorites.hash(&mut h);
+        self.ui.dark_page.hash(&mut h);
+        self.font_generation.hash(&mut h);
+        if self.ui.tab == "Review" {
+            wordcraft_engine::proof::dictionary_generation().hash(&mut h);
+        }
+        self.equation_symbol_set.hash(&mut h);
+        self.smart_art_item.hash(&mut h);
+        self.canvas.object_gesture().is_some().hash(&mut h);
+        self.canvas.table_tool.hash(&mut h);
+        self.canvas.link_from.is_some().hash(&mut h);
+        self.command_states.revision().hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
+        if self.chrome.ribbon_context_menu {
+            (true, self.chrome.ribbon_context_menu_tick).hash(&mut h);
+        }
+        Some(h.finish())
+    }
+
+    /// Version stamp for `AppShell`'s `status` slot (`None` while a transient status message,
+    /// kept comment-draft notice, or key tips are active, so those frames run live).
+    pub(crate) fn status_bar_slot_version(&self) -> Option<u64> {
+        use std::hash::{Hash as _, Hasher as _};
+        if status_bar::status_bar_message(self).is_some() || self.keytips_active {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.has_document().hash(&mut h);
+        self.windows.shown().hash(&mut h);
+        self.session.document_id().hash(&mut h);
+        self.session.rev().hash(&mut h);
+        self.session.sel.anchor.hash(&mut h);
+        self.session.sel.focus.hash(&mut h);
+        self.canvas.viewed_page.hash(&mut h);
+        self.session.page_hint.hash(&mut h);
+        self.status_counts.0.hash(&mut h);
+        std::mem::discriminant(&self.ui.status_count).hash(&mut h);
+        self.ui.language.hash(&mut h);
+        self.session.prefs.default_language.hash(&mut h);
+        self.session.prefs.overtype.hash(&mut h);
+        self.session.prefs.count_notes.hash(&mut h);
+        self.session.prefs.marks.hidden.hash(&mut h);
+        std::mem::discriminant(&self.session.view.mode).hash(&mut h);
+        self.session.view.read_mode.hash(&mut h);
+        self.session.view.read_zoom.to_bits().hash(&mut h);
+        self.session.view.zoom.to_bits().hash(&mut h);
+        self.session.view.dark_mode.hash(&mut h);
+        self.session.view.marks.hash(&mut h);
+        self.session.view.field_codes.hash(&mut h);
+        self.session.view.show_markup.hash(&mut h);
+        self.session.view.read_width.to_bits().hash(&mut h);
+        self.session.view.read_height.to_bits().hash(&mut h);
+        self.session.view.read_line_spacing.map(f32::to_bits).hash(&mut h);
+        self.session.view.read_column_width.map(f32::to_bits).hash(&mut h);
+        self.chrome.page_total.hash(&mut h);
+        self.session.doc.settings.track_changes.hash(&mut h);
+        self.session.read_aloud.open.hash(&mut h);
+        self.chrome.status_fit.step().hash(&mut h);
+        self.font_generation.hash(&mut h);
+        wordcraft_engine::proof::dictionary_generation().hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
+        self.command_states.revision().hash(&mut h);
+        Some(h.finish())
+    }
+}
+
+/// Hashes a cached `format::state` JSON value without allocating.
+fn hash_json_value(v: &serde_json::Value, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    std::mem::discriminant(v).hash(h);
+    match v {
+        serde_json::Value::Null => {}
+        serde_json::Value::Bool(b) => b.hash(h),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                (0u8, u).hash(h);
+            } else if let Some(i) = n.as_i64() {
+                (1u8, i).hash(h);
+            } else if let Some(f) = n.as_f64() {
+                (2u8, f.to_bits()).hash(h);
+            }
+        }
+        serde_json::Value::String(s) => s.hash(h),
+        serde_json::Value::Array(arr) => {
+            arr.len().hash(h);
+            for item in arr {
+                hash_json_value(item, h);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            map.len().hash(h);
+            for (k, val) in map {
+                k.hash(h);
+                hash_json_value(val, h);
+            }
+        }
+    }
+}
+
+/// The status bar's count line (#2797): the whole document's `total`, or "selected of total" when
+/// part of it is selected, worded as the Word Count dialog words the same counts.
+pub(crate) fn status_count_text(unit: StatusCount, total: usize, selected: Option<usize>) -> String {
+    match (unit, selected) {
+        (StatusCount::Words, None) => crate::i18n::fmt(tl!("{words} words"), &[("words", &total.to_string())]),
+        (StatusCount::Words, Some(n)) => {
+            crate::i18n::fmt(tl!("{selected} of {words} words"), &[("selected", &n.to_string()), ("words", &total.to_string())])
+        }
+        (StatusCount::Characters, None) => crate::i18n::fmt(tl!("{chars} characters"), &[("chars", &total.to_string())]),
+        (StatusCount::Characters, Some(n)) => {
+            crate::i18n::fmt(tl!("{selected} of {chars} characters"), &[("selected", &n.to_string()), ("chars", &total.to_string())])
+        }
+        (StatusCount::CharactersNoSpaces, None) => crate::i18n::fmt(tl!("{chars} characters (no spaces)"), &[("chars", &total.to_string())]),
+        (StatusCount::CharactersNoSpaces, Some(n)) => {
+            crate::i18n::fmt(tl!("{selected} of {chars} characters (no spaces)"), &[("selected", &n.to_string()), ("chars", &total.to_string())])
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mac_title_bar_centres_and_clears_the_traffic_lights() {
-        // The lights are centred in the bar, and content keeps the same gap after them.
-        let margin = (MAC_TITLE_BAR - MAC_LIGHT) / 2.0;
-        let lights_end = MAC_LIGHTS_LEFT + 2.0 * MAC_LIGHT_PITCH + MAC_LIGHT;
-        assert_eq!(MAC_CONTENT_LEFT - lights_end, margin);
-        // `egui::Margin` is in `i8`.
-        assert!(MAC_CONTENT_LEFT <= f32::from(i8::MAX));
-    }
-}
+mod tests;

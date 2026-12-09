@@ -53,12 +53,12 @@ fn in_use(s: &Session, rev: u32) -> bool {
 /// done) when it isn't such a cut.
 pub fn cut_tracked(s: &mut Session) -> Result<bool, CmdError> {
     let (a, b) = s.sel.ordered();
-    if !s.doc.settings.track_changes || a == b || a.story != b.story || !move_sized(&s.clipboard_text) {
+    if !s.doc.settings.track_changes || !s.doc.settings.track_moves || a == b || a.story != b.story || !move_sized(&s.clipboard_text) {
         return Ok(false);
     }
-    s.doc.revisions.push(Revision::new(RevisionKind::Delete, s.author.clone(), now_iso()));
+    s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, s.author.clone(), now_iso()));
     let rid = (s.doc.revisions.len() - 1) as u32;
-    let at = track_delete_as(s, &a, &b, rid)?;
+    let at = track_delete_as(s, &a, &b, rid)?.at;
     s.sel = Selection::caret(at);
     // Only the author's own insertions were cut: they are gone, not moved.
     if in_use(s, rid) {
@@ -71,17 +71,17 @@ pub fn cut_tracked(s: &mut Session) -> Result<bool, CmdError> {
 /// returns the revision for the pasted text (the destination). `None` = an ordinary insertion.
 pub fn take_paste(s: &mut Session, frag: &Fragment) -> Option<u32> {
     let m = s.pending_move.take()?;
-    if m.author != s.author || frag.plain_text() != m.text || !in_use(s, m.rev) {
+    if !s.doc.settings.track_moves || m.author != s.author || frag.plain_text() != m.text || !in_use(s, m.rev) {
         return None;
     }
     let src = s.doc.revisions.get(m.rev as usize).filter(|r| r.kind == RevisionKind::Delete && r.move_name.is_none())?;
-    let date = src.date.clone();
+    let (date, date_utc) = (src.date.clone(), src.date_utc.clone());
     let taken: BTreeSet<&str> = s.doc.revisions.iter().filter_map(|r| r.move_name.as_deref()).collect();
     let name = (1..).map(|n: u64| format!("move{n}")).find(|n| !taken.contains(n.as_str()))?;
     if let Some(r) = s.doc.revisions.get_mut(m.rev as usize) {
         r.move_name = Some(name.clone());
     }
-    s.doc.revisions.push(Revision { kind: RevisionKind::Insert, author: s.author.clone(), date, move_name: Some(name) });
+    s.doc.revisions.push(Revision { kind: RevisionKind::Insert, author: s.author.clone(), date, move_name: Some(name), date_utc });
     Some((s.doc.revisions.len() - 1) as u32)
 }
 
@@ -240,6 +240,25 @@ mod tests {
         assert_eq!(k, ["delete", "insert"]);
     }
 
+    /// Gap #5: with Track moves off (`w:doNotTrackMoves`), a tracked cut and paste of a
+    /// paragraph is an ordinary deletion and insertion, with no move names.
+    #[test]
+    fn with_track_moves_off_a_cut_and_paste_is_a_deletion_and_an_insertion() {
+        let mut s = Session::new(Document::new());
+        s.run("document.setText", &json!({"text": "First one.\nSecond one.\nThird one."})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("review.trackingOptions", &json!({"trackMoves": false})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 2, "off": 0}})).unwrap();
+        s.run("edit.cut", &json!({})).unwrap();
+        s.run("caret.set", &json!({"pos": {"block": 0, "off": 0}})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        assert_eq!(texts(&s), ["Second one.", "First one.", "Second one.", "Third one."]);
+        assert!(s.doc.revisions.iter().all(|r| r.move_name.is_none()), "{:?}", s.doc.revisions);
+        let k = kinds(&mut s);
+        assert!(k.iter().all(|(k, m)| (k == "insert" || k == "delete") && m.is_null()), "{k:?}");
+        assert!(k.iter().any(|(k, _)| k == "insert") && k.iter().any(|(k, _)| k == "delete"), "{k:?}");
+    }
+
     #[test]
     fn accepting_one_end_of_a_move_accepts_both() {
         let mut s = moved();
@@ -258,5 +277,26 @@ mod tests {
         s.run("review.reject", &json!({})).unwrap();
         assert_eq!(texts(&s), ["First one.", "Second one.", "Third one."]);
         assert!(kinds(&mut s).is_empty());
+    }
+
+    /// A command that fails between a tracked cut and its paste changed nothing, so the move
+    /// the cut recorded is still there: the paste is a move, as it was before the command.
+    #[test]
+    fn a_failed_command_between_a_tracked_cut_and_its_paste_leaves_the_move() {
+        let mut s = Session::new(Document::new());
+        s.run("document.setText", &json!({"text": "First one.\nSecond one.\nThird one."})).unwrap();
+        s.run("file.setAuthor", &json!({"name": "Ana"})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 2, "off": 0}})).unwrap();
+        s.run("edit.cut", &json!({})).unwrap();
+        // A command that fails: there is no such character style.
+        assert!(s.run("format.charStyle", &json!({"style": "NoSuchStyle"})).is_err());
+        s.run("caret.set", &json!({"pos": {"block": 0, "off": 0}})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        let k = kinds(&mut s);
+        assert!(k.iter().any(|(k, m)| k == "moveTo" && m == "move1"), "{k:?}");
+        assert!(k.iter().any(|(k, m)| k == "moveFrom" && m == "move1"), "{k:?}");
+        // And nothing else: no insertion or deletion recorded beside the move.
+        assert!(k.iter().all(|(k, m)| matches!(k.as_str(), "moveTo" | "moveFrom") && m == "move1"), "{k:?}");
     }
 }

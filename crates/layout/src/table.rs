@@ -4,17 +4,74 @@
 
 use wordcraft_doc::numbering::Counters;
 use wordcraft_doc::props::{Align, Border, Borders, HeightRule, Rgb, TextDirection, VAlign, VMerge};
-use wordcraft_doc::styles::{TableStyleParts, TableStyleProps};
-use wordcraft_doc::{Block, Blocks, Paragraph, StoryRef, Table};
+use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
+use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
 
+use crate::boxes::BoxContext;
 use crate::para::{CellText, ClKind, ParaLayout};
-use crate::{BoxLayout, Ctx, Placed, layout_box};
+use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
+
+/// Largest preferred table width, as a share of the text column, that a file can ask for.
+const MAX_WIDTH_SHARE: f32 = 10.0;
 
 pub struct RowLayout {
     pub height: f32,
     /// Items relative to the table's top-left (x) and the row's top (y).
     pub items: Vec<Placed>,
+    /// The room the row keeps below its text: the bottom cell margin and border band. Part of a
+    /// row split across pages keeps it too.
+    pub bottom: f32,
+    /// The width of the border below a row that another row follows (it belongs to the next
+    /// row's top band). Word wants it on the page too: the row fits only where its height and
+    /// this border do.
+    pub edge: f32,
+    /// The row's cells: the items each one owns and where its content ends.
+    pub cells: Vec<CellPart>,
+    /// What a vertical merge running over a page break adds to this row.
+    pub merge: MergeEdges,
+}
+
+/// Items of a row for vertical merges crossing a page break (#8872). Rows are laid out before
+/// they meet a page, so these are placed only when the row starts or ends one.
+#[derive(Default)]
+pub struct MergeEdges {
+    /// When the row is the first on a page: the continuing merge's fill and top border.
+    pub top: Vec<Placed>,
+    /// When the row is the last on a page: the closing bottom border of a merge running on.
+    pub end: Vec<Placed>,
+    /// `(x, w)` of each vertical merge in this row that continues onto the following row.
+    pub spans: Vec<(f32, f32)>,
+    /// `(x, w)` of each vertical merge that ends in this row: it too continues past the first part
+    /// of the row when the row is split.
+    pub ends: Vec<(f32, f32)>,
+}
+
+/// A cell of a [`RowLayout`].
+pub struct CellPart {
+    /// Top cell margin and visible border band retained on a continuation.
+    pub(crate) top: f32,
+    /// Its items in the row's `items` (its fill, text, borders and cell area).
+    pub items: std::ops::Range<usize>,
+    /// Where its content ends below the row's top, its last paragraph's space after included
+    /// (what the part of the row left on a page must hold); `None` for turned text and a cell
+    /// covered by a vertical merge.
+    pub end: Option<f32>,
+    /// How far a cell aligned to the middle or bottom of its row moved its content down, for
+    /// splitting the row; `None` for a cell at the top.
+    pub(crate) align: Option<CellAlign>,
+}
+
+/// The vertical alignment applied to a cell's content (see [`CellPart::align`]).
+#[derive(Clone)]
+pub(crate) struct CellAlign {
+    /// The cell's content in the row's `items`.
+    pub content: std::ops::Range<usize>,
+    pub valign: VAlign,
+    /// How far the content moved down.
+    pub dy: f32,
+    /// The height it was aligned by: the content and the cell's margins.
+    pub height: f32,
 }
 
 pub struct TableLayout {
@@ -40,12 +97,38 @@ struct Turned {
     across: f32,
     /// List counters and equation count before the cell, to lay it out again the same way.
     snap: (Counters, u32),
-    /// Its formatting region (header row, total row, first column, last column, row band, column
-    /// band) and cell index in the row.
+    /// Its table style parts and cell index in the row.
     region: Region,
     ci: usize,
     /// Top margin plus top border band.
     top: f32,
+}
+
+/// The minimum height of the rows a vertically merged cell starting at row `ri`, grid column
+/// `g`, spans, when it spans more than one and each has a minimum (`w:hRule="atLeast"`): Word
+/// wraps the cell's turned text to it when the lines fit across the column.
+fn merged_min_height(t: &Table, ri: usize, g: usize) -> Option<f32> {
+    let starts = t.cell_at_grid(ri, g).and_then(|ci| t.rows.get(ri)?.cells.get(ci)).is_some_and(|c| c.props.vmerge == VMerge::Restart);
+    if !starts {
+        return None;
+    }
+    let min = |r: &Row| r.props.height.filter(|h| h.is_finite() && *h > 0.0 && r.props.height_rule == HeightRule::AtLeast);
+    let mut total = min(t.rows.get(ri)?)?;
+    let mut k = ri + 1;
+    while let Some(r) = t.rows.get(k)
+        && t.cell_at_grid(k, g).is_some_and(|ci| t.grid_col(k, ci) == g && r.cells.get(ci).is_some_and(|c| c.props.vmerge == VMerge::Continue))
+    {
+        total += min(r)?;
+        k += 1;
+    }
+    (k > ri + 1).then_some(total)
+}
+
+/// The number of grid columns of `t` ([`Table::cols`]), which walks every row (each row counted
+/// as a step of [`crate::work`]).
+fn grid_cols(t: &Table) -> usize {
+    crate::work::steps(t.rows.len());
+    t.cols()
 }
 
 /// How long the lines laid out in `items` are without the room they didn't use: the length
@@ -86,11 +169,21 @@ fn default_margins(t: &Table, style: Option<&TableStyleProps>) -> [f32; 4] {
     t.props.cell_margins.or(style.and_then(|s| s.parts.cell_margins)).unwrap_or(DEFAULT_MARGINS)
 }
 
+/// The margins (top, left, bottom, right; points) of cell `cell` of row `row`: its own, else the
+/// table's defaults. The layout uses the left and right ones as they are (the app's ruler
+/// measures a cell's indents from them) but gives every cell in a row the row's largest top and
+/// bottom margins.
+pub fn cell_margins(doc: &wordcraft_doc::Document, t: &Table, row: usize, cell: usize) -> [f32; 4] {
+    let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
+    let defaults = default_margins(t, style.as_ref());
+    t.rows.get(row).and_then(|r| r.cells.get(cell)).map_or(defaults, |cell| cell.props.resolved_margins(defaults))
+}
+
 /// The most paragraphs [`measure_table_columns`] lays out: a huge table is measured by its first
 /// rows only, so AutoFit stays quick.
 const MEASURE_BUDGET: usize = 4000;
 /// The line length paragraphs are measured at: wide enough that nothing real wraps.
-const MEASURE_WIDE: f32 = 15_840.0;
+pub(crate) const MEASURE_WIDE: f32 = 15_840.0;
 /// What an empty cell's text needs (about a paragraph mark), points.
 const EMPTY_TEXT: f32 = 12.0;
 
@@ -145,17 +238,17 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
     use wordcraft_doc::Block;
     let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
     let margins_def = default_margins(t, style.as_ref());
-    let ncols = t.cols().clamp(1, wordcraft_doc::table::MAX_COLS);
+    let ncols = grid_cols(t).clamp(1, wordcraft_doc::table::MAX_COLS);
     let fields = crate::FieldCtx::default();
     let mut cols = vec![(0.0f32, 0.0f32); ncols];
     // Cells spanning several columns: (first column, span, min, max), applied after the others.
     let mut spanned: Vec<(usize, usize, f32, f32)> = Vec::new();
     let mut budget = MEASURE_BUDGET;
     'rows: for (ri, row) in t.rows.iter().enumerate() {
-        let mut g = 0usize;
+        let mut g = row.first_grid();
         for cell in &row.cells {
             let span = cell.span();
-            let margins = cell.props.margins.unwrap_or(margins_def);
+            let margins = cell.props.resolved_margins(margins_def);
             let side = margins[1].max(0.0) + margins[3].max(0.0);
             let text = style.as_ref().map(|st| region_text(st, region_of(t, style.as_ref(), ri, g, span, ncols)));
             let env = crate::para::ParaEnv {
@@ -165,12 +258,20 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
                 fields: &fields,
                 show_hidden: false,
                 field_codes: false,
-                hide_deleted: false,
+                hide_deleted: Default::default(),
                 table: text.as_ref(),
                 proofing: None,
+                typing_word: None,
+                // Measurement uses a fixed environment (like show_hidden/proofing above).
+                numeral: crate::NumeralMode::default(),
                 exclusions: &[],
+                space_before: 0.0,
                 eq_number: 0,
+                read_line_spacing: None,
                 grid: crate::para::Grid::default(),
+                fit_objects: false,
+                fitted: &[],
+                joined: false,
             };
             let (mut min, mut max) = (EMPTY_TEXT, EMPTY_TEXT);
             if cell.props.vmerge != VMerge::Continue && !cell.props.text_direction.is_turned() {
@@ -205,6 +306,7 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
             }
             g += span;
         }
+        spanned.extend(row_gaps(row, g).map(|(g, span, w)| (g, span, w, w)));
     }
     for (g, span, min, max) in spanned {
         let Some(cs) = cols.get_mut(g..(g + span).min(ncols)) else { continue };
@@ -248,89 +350,261 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
     cols.iter().map(|c| c.0 + (c.1 - c.0) * k).collect()
 }
 
-/// The first cell's left margin: how far its text sits inside the table's edge.
-pub(crate) fn first_cell_left_margin(ctx: &Ctx, t: &Table) -> f32 {
-    first_cell_left_margin_in(t, default_margins(t, table_style(ctx, t).as_ref()))
+/// How far left of its offset (`w:tblpX`) a floating table placed by one has its edge. Before
+/// Word 2013 layout the first cell's text is at the offset, moved by the table's indent; from it
+/// the edge is, moved in by half its left border, the indent ignored (measured in Word for
+/// Windows). A right-to-left table (`w:bidiVisual`) has its left edge at the offset before Word
+/// 2013 layout: Word moves it by neither a cell margin nor the indent nor a border (#8517). From
+/// it Word moves it by the `w:left` borders of its first row's first and last cells, as XML names
+/// them (the first cell's is drawn on the table's right). It moves it out by half the last cell's,
+/// and in by 0.72 pt when the first cell has none (#8949).
+pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
+    let style = table_style(ctx, t);
+    if t.props.bidi_visual {
+        if ctx.doc.settings.compat_mode < 15 {
+            return 0.0;
+        }
+        let borders = table_borders(t, style.as_ref());
+        let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
+        let start = if first_row_left_border(t, &borders, 0) > 0.0 { 0.0 } else { RTL_FLOAT_BARE_START };
+        return first_row_left_border(t, &borders, last) / 2.0 - start;
+    }
+    if ctx.doc.settings.compat_mode < 15 {
+        first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - t.props.indent.unwrap_or(0.0)
+    } else {
+        -first_row_left_border(t, &table_borders(t, style.as_ref()), 0) / 2.0
+    }
+}
+
+/// How far in Word (from mode 15) moves a floating right-to-left table whose first cell has no
+/// `w:left` border, in points (measured in Word for Windows, #8949).
+const RTL_FLOAT_BARE_START: f32 = 0.72;
+
+/// The width of the `w:left` border of cell `cell` in a table's first row: the cell's own border,
+/// else its row's `w:tblPrEx`, else the table's (`borders`, with its style's). The table's is its
+/// left border for the first cell and its inside vertical one for the others. Word (from mode 15)
+/// moves a floating table in by half the first cell's.
+fn first_row_left_border(t: &Table, borders: &Borders, cell: usize) -> f32 {
+    let row = t.rows.first();
+    let table_side = |b: Borders| if cell == 0 { b.left } else { b.inside_v };
+    let own = row.and_then(|r| r.cells.get(cell)).and_then(|c| c.props.borders.and_then(|b| b.left));
+    let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(table_side);
+    own.or(exception).or(table_side(*borders)).filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
 }
 
 fn first_cell_left_margin_in(t: &Table, def: [f32; 4]) -> f32 {
-    t.rows.first().and_then(|r| r.cells.first()).and_then(|c| c.props.margins).unwrap_or(def)[1]
+    t.rows.first().and_then(|r| r.cells.first()).map_or(def, |cell| cell.props.resolved_margins(def))[1]
 }
 
-/// A cell's borders from the table style's conditional regions it is in (`regions`: header row,
-/// total row, first column, last column, row band, column band), later regions winning. Row
-/// regions give their left/right edges at the table's sides and `inside_v` between cells; column
-/// regions their top/bottom edges at the table's top and bottom and `between` between rows.
-fn region_borders(p: &TableStyleParts, (ri, nrows): (usize, usize), (first_g, last_g): (bool, bool), regions: [bool; 6]) -> Borders {
-    let [header, total, first_col, last_col, band, col_band] = regions;
-    let row = |b: Option<Borders>| {
-        b.map(|b| Borders {
-            top: b.top,
-            bottom: b.bottom,
-            left: if first_g { b.left } else { b.inside_v },
-            right: if last_g { b.right } else { b.inside_v },
-            between: None,
-            inside_v: None,
-        })
-    };
-    let col = |b: Option<Borders>| {
-        b.map(|b| Borders {
-            top: if ri == 0 { b.top } else { b.between },
-            bottom: if ri + 1 >= nrows { b.bottom } else { b.between },
-            left: b.left,
-            right: b.right,
-            between: None,
-            inside_v: None,
-        })
-    };
-    let mut out = Borders::default();
-    for (on, b) in [
-        (col_band, col(p.col_band_borders)),
-        (band, row(p.band_borders)),
-        (first_col, col(p.first_col_borders)),
-        (last_col, col(p.last_col_borders)),
-        (header, row(p.header_borders)),
-        (total, row(p.total_borders)),
-    ] {
-        if on && let Some(b) = b {
-            out.overlay(&b);
+/// What a table style gives the cells in one set of parts: shading, vertical alignment and each
+/// part's cell borders, lowest precedence first.
+struct RegionLook {
+    fill: Option<Rgb>,
+    v_align: Option<VAlign>,
+    borders: Vec<(TablePart, Borders)>,
+}
+
+fn region_look(st: &TableStyleProps, region: Region) -> RegionLook {
+    let mut out = RegionLook { fill: None, v_align: None, borders: Vec::new() };
+    for part in region.iter() {
+        let f = st.part(part);
+        out.fill = f.fill.or(out.fill);
+        out.v_align = f.v_align.or(out.v_align);
+        // The whole table's borders are the table borders, applied on their own.
+        if part != TablePart::WholeTable
+            && let Some(b) = f.borders
+        {
+            out.borders.push((part, b));
         }
     }
     out
 }
 
-pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize) -> TableLayout {
-    let style = table_style(ctx, t);
-    let parts = style.as_ref().map(|s| &s.parts);
-    // Cell text formatting per region, built once per table.
-    let mut cell_text: Vec<(Region, CellText)> = Vec::new();
-    let ncols = t.cols().max(1);
-    // Column widths.
+/// A cell's borders from the table style's parts it is in ([`wordcraft_doc::styles::part_borders`]).
+fn region_borders(parts: &[(TablePart, Borders)], rows: (usize, usize), edges: (bool, bool)) -> Borders {
+    wordcraft_doc::styles::part_borders(parts, rows, edges)
+}
+
+/// The table's outer and inside borders: the style's, overlaid by the table's own side by side.
+fn table_borders(t: &Table, style: Option<&TableStyleProps>) -> Borders {
+    let mut tborders = style.and_then(|s| s.parts.borders).unwrap_or_default();
+    if let Some(own) = t.props.borders {
+        tborders.overlay(&own);
+    }
+    tborders
+}
+
+/// The borders the layout draws for cell `ci` of row `ri`, before a right-to-left table mirrors
+/// them: the cell's own, then its row's table property exceptions, then the table style's
+/// conditional parts it is in, then the table's outer or inside borders. Home › Borders toggles
+/// on these, so a line the table style shows counts as shown (#7874). For many cells of one
+/// table, [`CellBorders`] resolves the table's part once.
+pub fn cell_borders(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usize) -> Borders {
+    CellBorders::new(doc, t).of(ri, ci)
+}
+
+/// [`cell_borders`] for the cells of one table: its style, borders and grid width resolved once.
+pub struct CellBorders<'a> {
+    t: &'a Table,
+    style: Option<TableStyleProps>,
+    tborders: Borders,
+    ncols: usize,
+}
+
+impl<'a> CellBorders<'a> {
+    pub fn new(doc: &wordcraft_doc::Document, t: &'a Table) -> Self {
+        let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
+        let tborders = table_borders(t, style.as_ref());
+        CellBorders { t, style, tborders, ncols: grid_cols(t).max(1) }
+    }
+
+    /// The borders cell `ci` of row `ri` draws, as [`cell_borders`] gives them.
+    pub fn of(&self, ri: usize, ci: usize) -> Borders {
+        let t = self.t;
+        let Some(cell) = t.rows.get(ri).and_then(|row| row.cells.get(ci)) else { return Borders::default() };
+        let (g, span) = (t.grid_col(ri, ci), cell.span());
+        let look = self.style.as_ref().map(|st| region_look(st, region_of(t, Some(st), ri, g, span, self.ncols)));
+        resolved_cell_borders(t, ri, ci, (g, span, self.ncols), look.as_ref().map(|l| l.borders.as_slice()), self.tborders)
+    }
+}
+
+/// [`cell_borders`] for cell `ci` of row `ri`, which starts at grid column `g` and is `span`
+/// columns wide in a table of `ncols`, given its style `parts` and the table borders `tb`.
+fn resolved_cell_borders(
+    t: &Table,
+    ri: usize,
+    ci: usize,
+    (g, span, ncols): (usize, usize, usize),
+    parts: Option<&[(TablePart, Borders)]>,
+    tb: Borders,
+) -> Borders {
+    let nrows = t.rows.len();
+    let Some(row) = t.rows.get(ri) else { return Borders::default() };
+    // Effective borders: cell > table (outer vs inside).
+    let edge = |own: Option<Border>, outer: bool, outer_b: Option<Border>, inner_b: Option<Border>| own.or(if outer { outer_b } else { inner_b });
+    let cb = row.cells.get(ci).and_then(|c| c.props.borders).unwrap_or_default();
+    // A row's table property exceptions (`w:tblPrEx`) override the table's borders for its cells.
+    let row_borders = row.props.exceptions.as_ref().and_then(|e| e.borders).unwrap_or_default();
+    // A row that skips grid columns (`w:gridBefore`/`w:gridAfter`) has its edge at its own
+    // first and last cell.
+    let (first_g, last_g) = (g == row.first_grid(), g + span >= ncols.saturating_sub(row.grid_after()));
+    let rb = parts.map(|p| region_borders(p, (ri, nrows), (first_g, last_g))).unwrap_or_default();
+    Borders {
+        top: edge(cb.top.or(if ri == 0 { row_borders.top } else { row_borders.between }).or(rb.top), ri == 0, tb.top, tb.between),
+        bottom: edge(
+            cb.bottom.or(if ri + 1 == nrows { row_borders.bottom } else { row_borders.between }).or(rb.bottom),
+            ri + 1 == nrows,
+            tb.bottom,
+            tb.between,
+        ),
+        left: edge(
+            cb.left.or(if first_g { row_borders.left } else { row_borders.inside_v }).or(if first_g { rb.left } else { rb.inside_v }),
+            first_g,
+            tb.left,
+            tb.inside_v,
+        ),
+        right: edge(
+            cb.right.or(if last_g { row_borders.right } else { row_borders.inside_v }).or(if last_g { rb.right } else { rb.inside_v }),
+            last_g,
+            tb.right,
+            tb.inside_v,
+        ),
+        between: None,
+        inside_v: None,
+    }
+}
+
+struct CellBox {
+    items: Vec<Placed>,
+    h: f32,
+    x: f32,
+    w: f32,
+    valign: VAlign,
+    fill: Option<Rgb>,
+    borders: Borders,
+    vmerge: VMerge,
+    margins: [f32; 4],
+    g: usize,
+    span: usize,
+    /// Turned text: `items` are still in the turned frame (placed in the second pass).
+    turned: Option<Turned>,
+    /// Where the content ends below the cell's top (before vertical alignment).
+    end: f32,
+}
+
+struct TableFrame {
+    ncols: usize,
+    colx: Vec<f32>,
+    acc: f32,
+    total: f32,
+    margins_def: [f32; 4],
+    tborders: Borders,
+    rtl: bool,
+    x: f32,
+}
+
+/// The table's column widths before autofit: its grid, or equal shares of `avail` without one,
+/// then the cells' absolute and percentage widths. Nested measurement needs the same preferred
+/// weights as layout before sharing span minima.
+fn preferred_grid(t: &Table, avail: f32) -> Vec<f32> {
+    let ncols = grid_cols(t).max(1);
     let mut grid: Vec<f32> = if t.grid.len() == ncols {
-        t.grid.iter().map(|w| if w.is_finite() { w.max(4.0) } else { 72.0 }).collect()
+        // Grid units can be narrower than a text box, including omitted row-end columns.
+        t.grid
+            .iter()
+            .map(|&w| match w {
+                w if !w.is_finite() => 72.0,
+                w if w <= 0.0 => 4.0,
+                w => w,
+            })
+            .collect()
     } else {
         vec![avail / ncols as f32; ncols]
     };
+    apply_cell_widths(t, &mut grid);
+    apply_pct_widths(t, &mut grid, avail);
+    grid
+}
+
+fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option<&TableStyleProps>) -> TableFrame {
+    let ncols = grid_cols(t).max(1);
+    let mut grid = preferred_grid(t, avail);
     let mut total: f32 = grid.iter().sum();
+    // A top-level table in an inherited header or footer takes its share of the defining
+    // section's width (`Ctx::pct_base`).
+    let pct_base = if depth <= 1 { ctx.pct_base.unwrap_or(avail) } else { avail };
     let target = match (t.props.width_pct, t.props.width) {
-        (Some(p), _) if p > 0.0 => Some(avail * (p / 100.0).min(1.0)),
+        // Word keeps a percentage past 100%; the cap only bounds hostile input.
+        (Some(p), _) if p > 0.0 => Some(pct_base * (p / 100.0).min(MAX_WIDTH_SHARE)),
         (_, Some(w)) if w > 0.0 => Some(w),
         _ => None,
     };
     if let Some(tw) = target {
-        let k = tw / total.max(1.0);
-        grid.iter_mut().for_each(|w| *w *= k);
+        if total > 0.0 && total < 1.0 {
+            // Divide first: a tiny positive total can overflow the scale factor.
+            grid.iter_mut().for_each(|w| *w = (*w / total) * tw);
+        } else {
+            let k = tw / total.max(1.0);
+            grid.iter_mut().for_each(|w| *w *= k);
+        }
         total = tw;
     }
-    if total > avail * 1.5 && !t.props.fixed {
+    // A table with its own width keeps it, however far it runs past the margins (as in Word).
+    if target.is_none() && total > avail * 1.5 && !t.props.fixed {
         let k = avail / total.max(1.0);
+        grid.iter_mut().for_each(|w| *w *= k);
+        total = avail;
+    }
+    // The reading view reflows to its column, so even a table with its own width fits it (#7988).
+    if ctx.opts.view == ViewMode::Read && total > avail && avail > 0.0 {
+        let k = avail / total;
         grid.iter_mut().for_each(|w| *w *= k);
         total = avail;
     }
     if !t.props.fixed {
         // Measuring lays paragraphs out once more; it mustn't count their equations twice.
         let eq_count = ctx.eq_count;
-        let content = column_content(ctx, t, style.as_ref(), depth);
+        let content = column_content(ctx, t, style, depth, &grid);
         ctx.eq_count = eq_count;
         if let Some(content) = content {
             autofit(&mut grid, &content, t, avail);
@@ -352,27 +626,38 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
     colx.push(acc);
     // Word 2013 and later (compatibility mode 15) put the table's border at the margin (plus its
     // indent); earlier modes line the first cell's text up with it instead.
-    let margins_def = default_margins(t, style.as_ref());
+    let margins_def = default_margins(t, style);
     let indent = t.props.indent.unwrap_or(0.0);
-    // The style's borders, overlaid by the table's own side by side.
-    let mut tborders = parts.and_then(|p| p.borders).unwrap_or_default();
-    if let Some(own) = t.props.borders {
-        tborders.overlay(&own);
-    }
-    let first_cell = t.rows.first().and_then(|r| r.cells.first());
+    let tborders = table_borders(t, style);
     // A right-to-left table (`w:bidiVisual`) mirrors: its first column stands at the right, its
     // start alignment and indent are measured from the right margin, and each cell's start
-    // (left) margin and border are on its right.
+    // (left) border is drawn on its right (cell margins stay on the sides they name).
     let rtl = t.props.bidi_visual;
     // How far in from the start margin the table's edge sits when it is start-aligned.
     let start_offset = if ctx.doc.settings.compat_mode >= 15 {
         // The border is centred on the edge, so half of it sits outside: Word moves the table in
-        // by that half.
-        let border = first_cell.and_then(|c| c.props.borders.and_then(|b| b.left)).or(tborders.left);
-        indent + border.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0) / 2.0)
+        // by that half. Word moves a right-to-left table in by half its first row's last cell's
+        // `w:left` border too, drawn between that cell and the one before it (#8949, measured in
+        // Word for Windows).
+        let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
+        let last_half = if rtl { first_row_left_border(t, &tborders, last) / 2.0 } else { 0.0 };
+        indent + first_row_left_border(t, &tborders, 0) / 2.0 + last_half
     } else {
+        // A right-to-left table too, though its first cell's left margin is on the cell's far
+        // side: with a left margin of 10 pt and a right one of 2 pt its text ends 8 pt past the
+        // right margin, as in Word (#8517, measured in Word for Windows). A floating one isn't
+        // moved ([`float_offset_shift`]).
         indent - first_cell_left_margin_in(t, margins_def)
     };
+    // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).
+    // Keep at least half the fitted width so the position clamp can reduce an excessive indent (#8063).
+    let room = (avail - start_offset.max(0.0)).max(acc.min(avail) / 2.0).max(1.0);
+    if ctx.opts.view == ViewMode::Read && acc > room && !matches!(t.props.align, Some(Align::Center | Align::Right)) {
+        let k = room / acc;
+        colx.iter_mut().for_each(|c| *c *= k);
+        acc = room;
+        total = room;
+    }
     let x = match (t.props.align, rtl) {
         (Some(Align::Center), _) => (avail - total) / 2.0,
         // End alignment: the right margin, or the left one in a right-to-left table.
@@ -381,104 +666,140 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
         (_, true) => avail - total - start_offset,
         (_, false) => start_offset,
     };
-    let nrows = t.rows.len();
-    let header_rows = t.props.look.header_row;
-    // First pass: lay out every cell's content.
-    struct CellBox {
-        items: Vec<Placed>,
-        h: f32,
-        x: f32,
-        w: f32,
-        valign: VAlign,
-        fill: Option<Rgb>,
-        borders: Borders,
-        vmerge: VMerge,
-        margins: [f32; 4],
-        g: usize,
-        span: usize,
-        /// Turned text: `items` are still in the turned frame (placed in the second pass).
-        turned: Option<Turned>,
+    // The reading view has no margin to hang a negative indent into: keep the table inside the column (#8020).
+    // The clamp also pulls in an over-large positive indent. A table wider than the column keeps its start edge.
+    let x = if ctx.opts.view == crate::ViewMode::Read {
+        if total > avail { if rtl { avail - total } else { 0.0 } } else { x.clamp(0.0, avail - total) }
+    } else {
+        x
+    };
+    TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x }
+}
+
+pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize) -> TableLayout {
+    layout_table_rows(ctx, story, t, path, avail, depth, RowScope::All)
+}
+
+/// Lay out only the first `count` rows of `t`, keeping column widths, borders, and vertical-merge
+/// boundaries true to the whole table (for look-ahead checks like `table_start_need`).
+pub(crate) fn layout_table_prefix(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, count: usize) -> TableLayout {
+    layout_table_rows(ctx, story, t, path, avail, depth, RowScope::Prefix(count))
+}
+
+/// Row `ri` of the body table laid out again for where it lands on a page, `room` points above the
+/// bottom of the page body: a merged cell starting in it that runs on past the page end is
+/// aligned (and its turned text laid out) within that room, as its text is drawn with this row.
+/// The row's height is the one [`layout_table`] gave it.
+pub fn layout_table_row_in(ctx: &mut Ctx, t: &Table, path: &[u32], avail: f32, ri: usize, room: f32) -> Option<RowLayout> {
+    // A look ahead: list and equation numbers in the cells don't count again.
+    let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
+    let mut tl = layout_table_rows(ctx, StoryRef::Body, t, path, avail, 1, RowScope::Only(ri, room));
+    (ctx.counters, ctx.eq_count) = (counters, eq_count);
+    tl.rows.pop()
+}
+
+#[derive(Clone, Copy)]
+enum RowScope {
+    All,
+    Prefix(usize),
+    Only(usize, f32),
+}
+
+fn row_continues_vmerge(row: &Row, g: usize) -> bool {
+    let mut gx = row.first_grid();
+    row.cells.iter().any(|x| {
+        let at = gx;
+        gx += x.span();
+        at == g && x.props.vmerge == VMerge::Continue
+    })
+}
+
+/// How many rows after row `ri` the merged cells starting in it run on (0 without any).
+pub(crate) fn merge_rows_after(t: &Table, ri: usize) -> usize {
+    let Some(row) = t.rows.get(ri) else { return 0 };
+    let mut gx = row.first_grid();
+    let mut most = 0;
+    for c in &row.cells {
+        let g = gx;
+        gx += c.span();
+        if c.props.vmerge != VMerge::Restart {
+            continue;
+        }
+        let mut k = ri + 1;
+        while t.rows.get(k).is_some_and(|r| row_continues_vmerge(r, g)) {
+            k += 1;
+        }
+        most = most.max(k - ri - 1);
     }
-    let mut rows: Vec<Vec<CellBox>> = Vec::with_capacity(nrows);
-    let mut heights: Vec<f32> = Vec::with_capacity(nrows);
-    for (ri, row) in t.rows.iter().enumerate() {
-        let mut g = 0usize;
+    most
+}
+
+/// [`layout_table`], or with `RowScope::Prefix(n)` only the first `n` rows, or with
+/// `RowScope::Only(row, room)` just that row, its merged cells aligned within `room` (see
+/// [`layout_table_row_in`]).
+fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, scope: RowScope) -> TableLayout {
+    let style = table_style(ctx, t);
+    // Cell text formatting and looks per set of style parts, built once per table.
+    let mut cell_text: Vec<(Region, CellText)> = Vec::new();
+    let mut looks: Vec<(Region, RegionLook)> = Vec::new();
+    let TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x } = table_frame(ctx, t, avail, depth, style.as_ref());
+    let nrows = t.rows.len();
+    let layout_count = match scope {
+        RowScope::Prefix(n) => n.min(nrows),
+        RowScope::All | RowScope::Only(..) => nrows,
+    };
+    // First pass: lay out every cell's content.
+
+    let mut rows: Vec<Vec<CellBox>> = Vec::with_capacity(layout_count);
+    let mut heights: Vec<f32> = Vec::with_capacity(layout_count);
+    let mut bottoms: Vec<f32> = Vec::with_capacity(layout_count);
+    let mut edges: Vec<f32> = Vec::with_capacity(layout_count);
+    for (ri, row) in t.rows.iter().take(layout_count).enumerate() {
+        let mut g = row.first_grid();
         let mut cells = Vec::with_capacity(row.cells.len());
         let mut rh = 0.0f32;
         // The tallest cell margins plus border bands in the row.
         let mut row_insets = 0.0f32;
-        let is_header = header_rows && ri == 0;
-        let is_total = t.props.look.total_row && ri + 1 == nrows && nrows > 1;
-        let band = banded(t, style.as_ref(), ri);
+        let mut row_below = 0.0f32;
+        let mut row_edge = 0.0f32;
+        // Every cell an empty one with a hidden end-of-cell mark: the row is only its borders.
+        let mut collapsed = true;
+        // Word gives every cell in a row the row's largest top and bottom margins: a cell without
+        // its own lines up with a neighbour that has 5.65pt ones.
+        let (row_top, row_bottom) = row
+            .cells
+            .iter()
+            .map(|c| c.props.resolved_margins(margins_def))
+            .fold((0.0f32, 0.0f32), |(top, bottom), m| (top.max(m[0]), bottom.max(m[2])));
         for (ci, cell) in row.cells.iter().enumerate() {
             let span = cell.span();
             let x0 = colx.get(g).copied().unwrap_or(acc);
             let x1 = colx.get((g + span).min(ncols)).copied().unwrap_or(acc);
-            // Right to left: grid columns run from the right edge, and the start (left) margin
-            // is on the cell's right.
+            // Right to left: grid columns run from the right edge. The margins stay on the sides
+            // they name: Word for Windows keeps a cell's `w:left` (or `w:start`) margin on its
+            // left in a right-to-left table, the cell's and the table's alike, though it draws the
+            // cell's `w:left` border on its right.
             let (x0, x1) = if rtl { ((acc - x1).max(0.0), (acc - x0).max(0.0)) } else { (x0, x1) };
-            let margins = cell.props.margins.unwrap_or(margins_def);
-            let margins = if rtl { [margins[0], margins[3], margins[2], margins[1]] } else { margins };
+            let m = cell.props.resolved_margins(margins_def);
+            let margins = [row_top, m[1], row_bottom, m[3]];
             let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
-            let mut fill = cell.props.shading;
             let region = region_of(t, style.as_ref(), ri, g, span, ncols);
-            let (_, _, first_col, last_col, _, col_band) = region;
-            // Conditional formatting, later regions winning (ECMA-376 §17.7.6): whole table,
-            // column bands, row bands, first/last column, header/total row.
-            if let Some(p) = parts {
-                let row_fill = if is_header {
-                    p.header_fill
-                } else if is_total {
-                    p.total_fill
-                } else {
-                    None
-                };
-                let col_fill = if first_col {
-                    p.first_col_fill
-                } else if last_col {
-                    p.last_col_fill
-                } else {
-                    None
-                };
-                fill = fill
-                    .or(row_fill)
-                    .or(col_fill)
-                    .or(if band { p.band_fill } else { None })
-                    .or(if col_band { p.col_band_fill } else { None })
-                    .or(p.fill);
-            }
+            // Conditional formatting, later parts winning (ECMA-376 §17.7.6): whole table, column
+            // bands, row bands, first/last column, header/total row, corner cells.
             if let Some(st) = &style
                 && !cell_text.iter().any(|(r, _)| *r == region)
             {
                 cell_text.push((region, region_text(st, region)));
+                looks.push((region, region_look(st, region)));
             }
+            let look = looks.iter().find(|(r, _)| *r == region).map(|(_, l)| l);
+            let fill = cell.props.shading.or(look.and_then(|l| l.fill));
             let text = cell_text.iter().find(|(r, _)| *r == region).map(|(_, c)| c);
             let mut cpath = path.to_vec();
             cpath.push(ri as u32);
             cpath.push(ci as u32);
-            // Effective borders: cell > table (outer vs inside).
-            let tb = tborders;
-            let edge =
-                |own: Option<Border>, outer: bool, outer_b: Option<Border>, inner_b: Option<Border>| own.or(if outer { outer_b } else { inner_b });
-            let cb = cell.props.borders.unwrap_or_default();
-            let (first_g, last_g) = (g == 0, g + span >= ncols);
-            let rb = parts
-                .map(|p| region_borders(p, (ri, nrows), (first_g, last_g), [is_header, is_total, first_col, last_col, band, col_band]))
-                .unwrap_or_default();
-            let mut borders = Borders {
-                top: edge(cb.top.or(rb.top), ri == 0, tb.top, tb.between),
-                bottom: edge(cb.bottom.or(rb.bottom), ri + 1 == nrows, tb.bottom, tb.between),
-                left: edge(cb.left.or(if first_g { rb.left } else { rb.inside_v }), first_g, tb.left, tb.inside_v),
-                right: edge(cb.right.or(if last_g { rb.right } else { rb.inside_v }), last_g, tb.right, tb.inside_v),
-                between: None,
-                inside_v: None,
-            };
-            if is_total
-                && parts.is_none_or(|p| p.total_borders.is_none_or(|b| b.top.is_none()))
-                && let Some(b) = parts.and_then(|p| p.total_border_top)
-            {
-                borders.top = Some(b);
-            }
+            let parts = look.map(|l| l.borders.as_slice());
+            let mut borders = resolved_cell_borders(t, ri, ci, (g, span, ncols), parts, tborders);
             // The logical start (left) and end (right) borders, drawn mirrored in an RTL table.
             if rtl {
                 std::mem::swap(&mut borders.left, &mut borders.right);
@@ -487,30 +808,75 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
             // border): the border's width sits on top of the cell margin.
             let band = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
             let (band_t, band_b) = (band(borders.top), if ri + 1 == nrows { band(borders.bottom) } else { 0.0 });
+            // A shared edge painted by the row above still clears this cell's text and minimum.
+            let band_t = if band_t > 0.0 || cell.props.vmerge == VMerge::Continue {
+                band_t
+            } else {
+                rows.last()
+                    .into_iter()
+                    .flatten()
+                    .filter(|above| above.g < g + span && g < above.g + above.span)
+                    .filter(|above| {
+                        above.vmerge == VMerge::None
+                            || !t.cell_at_grid(ri, above.g).is_some_and(|ci| {
+                                t.grid_col(ri, ci) == above.g && row.cells.get(ci).is_some_and(|c| c.props.vmerge == VMerge::Continue)
+                            })
+                    })
+                    .map(|above| band(above.borders.bottom))
+                    .fold(0.0, f32::max)
+            };
             let insets = margins[0] + margins[2] + band_t + band_b;
             let turn = cell.props.text_direction;
             let mut turned = None;
             let (items, h) = if cell.props.vmerge == VMerge::Continue {
                 (Vec::new(), 0.0)
             } else if turn.is_turned() {
+                collapsed = false;
                 // Turned text: its lines run along the cell's height. An exact row height sets
-                // their length; otherwise they get the length the text needs unwrapped and the row
-                // grows to fit (the second pass lays them out again if the row ends up taller).
+                // their length, and a minimum height (`AtLeast`, or the combined minimum of a
+                // vertical merge) does when the lines fit across the column; otherwise they get
+                // the length the text needs unwrapped and the row grows to fit (the second pass
+                // lays them out again if the row ends up taller). Checked in Word (#6528): in an
+                // "At least" row, turned text wraps to the minimum height instead of growing the
+                // row, and a word longer than that minimum runs past the row (tested at 0.3 cm)
+                // without growing it.
                 let snap = (ctx.counters.clone(), ctx.eq_count);
-                let len = match (row.props.height, row.props.height_rule) {
-                    (Some(h), HeightRule::Exact) if h > 0.0 => (h - insets).clamp(4.0, TURNED_LIMIT),
+                let merged = merged_min_height(t, ri, g);
+                let preferred = merged.or(row.props.height.filter(|h| h.is_finite() && *h > 0.0)).map(|h| h.clamp(4.0, TURNED_LIMIT));
+                let at_least = merged.is_some() || row.props.height_rule == HeightRule::AtLeast;
+                let wrapped = preferred.filter(|_| !ctx.boxes.inside() && at_least).filter(|h| {
+                    let probe = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, *h, text, depth));
+                    (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
+                    probe.height.max(probe.floats_bottom) <= cw + 0.01
+                });
+                let len = match (row.props.height, row.props.height_rule, wrapped) {
+                    (Some(h), HeightRule::Exact, _) if h > 0.0 => (h + row_bottom - insets).clamp(4.0, TURNED_LIMIT),
+                    (_, _, Some(h)) => h,
                     _ => {
-                        let probe = layout_box(ctx, story, &cell.blocks, &cpath, TURNED_MAX, text, depth, None).items;
+                        let probe = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, TURNED_MAX, text, depth)).items;
                         (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
                         natural_length(&probe).clamp(4.0, TURNED_MAX)
                     }
                 };
-                let BoxLayout { items, height, floats_bottom } = layout_box(ctx, story, &cell.blocks, &cpath, len, text, depth, None);
+                let BoxLayout { items, height, floats_bottom, .. } = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
                 let across = height.max(floats_bottom);
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
                 (items, len)
             } else {
-                let BoxLayout { mut items, height, floats_bottom } = layout_box(ctx, story, &cell.blocks, &cpath, cw, text, depth, None);
+                let BoxLayout { mut items, mut height, floats_bottom, last_top, .. } = layout_box(
+                    ctx,
+                    BoxInput {
+                        context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], clamp: true },
+                        ..BoxInput::cell(story, &cell.blocks, &cpath, cw, text, depth)
+                    },
+                );
+                // A hidden end-of-cell mark: an empty last paragraph takes no room (Word for
+                // Windows: a row of empty such cells is only its borders).
+                if cell.props.hide_mark && cell.blocks.last().and_then(|b| b.as_para()).is_some_and(|p| p.text.is_empty()) {
+                    height = last_top;
+                } else {
+                    collapsed = false;
+                }
                 for it in &mut items {
                     it.translate(x0 + margins[1], margins[0] + band_t);
                 }
@@ -518,16 +884,23 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
                 (items, height.max(floats_bottom))
             };
             let h = h + insets;
+            let end = h - margins[2] - band_b;
             if cell.props.vmerge != VMerge::Restart {
                 rh = rh.max(h);
             }
             row_insets = row_insets.max(insets);
+            row_below = row_below.max(margins[2] + band_b);
+            if ri + 1 < nrows {
+                row_edge = row_edge.max(band(borders.bottom));
+            }
             cells.push(CellBox {
                 items,
                 h,
                 x: x0,
                 w: x1 - x0,
-                valign: cell.props.valign,
+                // The style's vertical alignment unless the cell has its own.
+                // The cell's own alignment, even Top, beats the table style's.
+                valign: cell.props.valign.or_else(|| look.and_then(|l| l.v_align)).unwrap_or_default(),
                 fill,
                 borders,
                 vmerge: cell.props.vmerge,
@@ -535,19 +908,39 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
                 g,
                 span,
                 turned,
+                end,
             });
             g += span;
         }
         // Word adds the cells' top and bottom margins and border bands to an at-least row height:
         // a 30pt row with 5pt margins and 0.5pt borders is 40.5pt tall even when its text needs less.
+        // An exact height gains only the bottom margin: it runs from the top border to the bottom
+        // of the text area (a 35pt row with 4pt margins steps 39pt).
         let rh = match (row.props.height, row.props.height_rule) {
-            (Some(h), HeightRule::Exact) if h > 0.0 => h,
+            (Some(h), HeightRule::Exact) if h > 0.0 => h + row_bottom,
             (Some(h), _) if h > 0.0 => rh.max(h + row_insets),
             _ => rh,
         };
-        heights.push(rh.max(4.0));
+        bottoms.push(row_below);
+        edges.push(row_edge);
+        heights.push(
+            if (collapsed && !cells.is_empty()) || matches!((row.props.height, row.props.height_rule), (Some(h), HeightRule::Exact) if h > 0.0) {
+                rh.max(0.0)
+            } else {
+                rh.max(4.0)
+            },
+        );
         rows.push(cells);
     }
+    let only = match scope {
+        RowScope::Only(row, room) => Some((row, room)),
+        RowScope::All | RowScope::Prefix(..) => None,
+    };
+    grow_vertical_merges(t, &rows, &mut heights);
+    finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only })
+}
+
+fn grow_vertical_merges(t: &Table, rows: &[Vec<CellBox>], heights: &mut [f32]) {
     // Vertically merged cells: grow the last row of the merge if the content is taller.
     for ri in 0..rows.len() {
         let restarts: Vec<(usize, f32, usize)> =
@@ -557,6 +950,11 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
             while rows.get(end + 1).is_some_and(|r| r.iter().any(|c| c.g == g && c.vmerge == VMerge::Continue)) {
                 end += 1;
             }
+            // When laying out only a prefix of the table, a merge that continues past it ends in
+            // a later row, not on the prefix's last row.
+            if end + 1 == rows.len() && t.rows.get(end + 1).is_some_and(|r| row_continues_vmerge(r, g)) {
+                continue;
+            }
             let have: f32 = heights.get(ri..=end).map(|s| s.iter().sum()).unwrap_or(0.0);
             if h > have
                 && let Some(last) = heights.get_mut(end)
@@ -565,12 +963,77 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
             }
         }
     }
+}
+
+/// Remember the fill and background picture (or none) each restart cell gives its merge's continuation.
+fn note_restarts<'a>(
+    merge_fill: &mut std::collections::HashMap<usize, Rgb>,
+    merge_picture: &mut std::collections::HashMap<usize, &'a wordcraft_doc::props::CellPicture>,
+    table: &'a Table,
+    ri: usize,
+    cells: &[CellBox],
+) {
+    for (ci, c) in cells.iter().enumerate().filter(|(_, c)| c.vmerge == VMerge::Restart) {
+        match c.fill {
+            Some(f) => merge_fill.insert(c.g, f),
+            None => merge_fill.remove(&c.g),
+        };
+        match table.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()) {
+            Some(pic) => merge_picture.insert(c.g, pic),
+            None => merge_picture.remove(&c.g),
+        };
+    }
+}
+
+/// Append a cell's clipped background picture to `items` if it produces any placed images.
+fn push_cell_picture(items: &mut Vec<Placed>, pic: Option<&wordcraft_doc::props::CellPicture>, rect: Rect, story: StoryRef, path: &[u32]) {
+    if let Some(pic) = pic {
+        let images = cell_picture(pic, rect, story, path);
+        if !images.is_empty() {
+            items.push(Placed::Clip { rect, spin: wordcraft_geom::Spin::default(), items: images });
+        }
+    }
+}
+
+struct TableRows<'a> {
+    story: StoryRef,
+    table: &'a Table,
+    path: &'a [u32],
+    depth: usize,
+    cell_text: Vec<(Region, CellText)>,
+    rows: Vec<Vec<CellBox>>,
+    heights: Vec<f32>,
+    bottoms: Vec<f32>,
+    edges: Vec<f32>,
+    x: f32,
+    total: f32,
+    /// Only this row (and the room under its top for its merged cells), when set.
+    only: Option<(usize, f32)>,
+}
+
+/// Total height of a vertical merge from row `ri` (starting at `rh`) through its continuing rows.
+fn cont_height(cont: &[Vec<usize>], heights: &[f32], ri: usize, g: usize, rh: f32) -> f32 {
+    let mut total = rh;
+    let mut k = ri + 1;
+    while cont.get(k).is_some_and(|v| v.contains(&g)) {
+        total += heights.get(k).copied().unwrap_or(0.0);
+        k += 1;
+    }
+    total
+}
+
+/// Place the laid-out cells of every row: vertical alignment, turned text, borders and the cell
+/// rectangles, clipped where the row's exact height or a fixed table's column is too small for
+/// the cell's text.
+fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
+    let TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only } = input;
     // Grid columns holding a vertical-merge continuation, per row.
     let cont: Vec<Vec<usize>> = t
         .rows
         .iter()
+        .take((rows.len() + 1).min(t.rows.len()))
         .map(|r| {
-            let mut gx = 0;
+            let mut gx = r.first_grid();
             r.cells
                 .iter()
                 .filter_map(|x| {
@@ -583,36 +1046,67 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
         .collect();
     // Second pass: place cells with their row height, fills and borders.
     let mut out = Vec::with_capacity(rows.len());
+    let mut merge_fill: std::collections::HashMap<usize, Rgb> = std::collections::HashMap::new();
+    let mut merge_picture: std::collections::HashMap<usize, &wordcraft_doc::props::CellPicture> = std::collections::HashMap::new();
     for (ri, cells) in rows.into_iter().enumerate() {
+        if only.is_some_and(|(row, _)| row != ri) {
+            // The restart fills and background pictures of earlier rows still apply to the continuation of a merge.
+            note_restarts(&mut merge_fill, &mut merge_picture, t, ri, &cells);
+            continue;
+        }
         let rh = heights.get(ri).copied().unwrap_or(0.0);
+        let exact = t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0));
         let mut items = Vec::new();
+        let mut merge = MergeEdges::default();
+        let mut parts = Vec::with_capacity(cells.len());
         for (ci, c) in cells.into_iter().enumerate() {
+            let first = items.len();
             // A restart cell spans several rows: its height is their sum.
-            let mut span_h = rh;
-            if c.vmerge == VMerge::Restart {
-                let mut k = ri + 1;
-                while cont.get(k).is_some_and(|v| v.contains(&c.g)) {
-                    span_h += heights.get(k).copied().unwrap_or(0.0);
-                    k += 1;
-                }
-            }
+            let span_h = if c.vmerge == VMerge::Restart { cont_height(&cont, &heights, ri, c.g, rh) } else { rh };
             let rect = Rect::new(c.x, 0.0, c.w, span_h);
             if c.vmerge != VMerge::Continue
                 && let Some(f) = c.fill
             {
                 items.push(Placed::Fill { rect, color: f });
             }
+            // Its background picture, over the shading and under the text, cut off at its edges.
+            if c.vmerge != VMerge::Continue {
+                push_cell_picture(
+                    &mut items,
+                    t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()),
+                    rect,
+                    story,
+                    path,
+                );
+            }
+            // Behind-text frames count towards vertical alignment even without inline content.
+            // They do not increase the row's flow height.
+            let align_h = c
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Placed::Object { rect, wrap: wordcraft_doc::para::Wrap::BehindText, .. } => Some(rect.bottom()),
+                    _ => None,
+                })
+                .fold(c.h, f32::max);
+            // A merged cell's text is drawn with its restart row, even when the merge runs on
+            // over later pages: only the room left on the page it starts on can align it.
+            let align_span = match only {
+                Some((_, room)) if c.vmerge == VMerge::Restart => span_h.min(room.max(0.0)),
+                _ => span_h,
+            };
             let mut dy = match c.valign {
                 VAlign::Top => 0.0,
-                VAlign::Center => ((span_h - c.h) / 2.0).max(0.0),
-                VAlign::Bottom => (span_h - c.h).max(0.0),
+                VAlign::Center => ((align_span - align_h) / 2.0).max(0.0),
+                VAlign::Bottom => (align_span - align_h).max(0.0),
             };
+            let end = (c.vmerge != VMerge::Continue && c.turned.is_none()).then_some(c.end + dy);
             let mut cell_items = c.items;
             if let Some(tn) = c.turned {
                 dy = 0.0;
                 let m = c.margins;
                 // The lines run the cell's whole height (laid out again if the row grew).
-                let len = (span_h - (c.h - tn.len)).clamp(4.0, TURNED_LIMIT);
+                let len = (align_span - (c.h - tn.len)).clamp(4.0, TURNED_LIMIT);
                 let mut across = tn.across;
                 if (len - tn.len).abs() > 0.01
                     && let Some(cell) = t.rows.get(ri).and_then(|r| r.cells.get(tn.ci))
@@ -622,7 +1116,7 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
                     let text = cell_text.iter().find(|(r, _)| *r == tn.region).map(|(_, c)| c);
                     // Same list numbers as the first layout: lay it out from the same counters.
                     let now = (std::mem::replace(&mut ctx.counters, tn.snap.0), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
-                    let b = layout_box(ctx, story, &cell.blocks, &cpath, len, text, depth, None);
+                    let b = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
                     (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
                     (ctx.counters, ctx.eq_count) = now;
                 }
@@ -642,19 +1136,56 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
                     it.turn(tn.turn, ox, oy);
                 }
             }
+            let content = items.len();
             for mut it in cell_items {
                 it.translate(0.0, dy);
                 items.push(it);
             }
+            let align = (dy > 0.0).then_some(CellAlign { content: content..items.len(), valign: c.valign, dy, height: align_h });
             let b = c.borders;
             let (x0, x1, y0, y1) = (c.x, c.x + c.w, 0.0, rh);
+            // Horizontal edges run on over half of each visible vertical edge, so the corners
+            // close the way Word draws them instead of leaving a notch at thick borders.
+            let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |e| crate::display::rule_width(&e) / 2.0);
+            let (hx0, hx1) = (x0 - half(b.left), x1 + half(b.right));
             let top_vis = c.vmerge != VMerge::Continue;
             if top_vis && let Some(e) = b.top.filter(Border::is_visible) {
-                items.push(Placed::Rule { x0, y0, x1, y1: y0, border: e });
+                items.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
             }
             let last_of_merge = c.vmerge == VMerge::None || !cont.get(ri + 1).is_some_and(|v| v.contains(&c.g));
-            if last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
-                items.push(Placed::Rule { x0, y0: y1, x1, y1, border: e });
+            if c.vmerge == VMerge::Restart {
+                match c.fill {
+                    Some(f) => merge_fill.insert(c.g, f),
+                    None => merge_fill.remove(&c.g),
+                };
+                match t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()) {
+                    Some(pic) => merge_picture.insert(c.g, pic),
+                    None => merge_picture.remove(&c.g),
+                };
+            }
+            if !last_of_merge {
+                merge.spans.push((c.x, c.w));
+                if let Some(e) = b.bottom.filter(Border::is_visible) {
+                    merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+                }
+            } else {
+                if c.vmerge == VMerge::Continue {
+                    merge.ends.push((c.x, c.w));
+                }
+                if let Some(e) = b.bottom.filter(Border::is_visible) {
+                    items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+                }
+            }
+            if c.vmerge == VMerge::Continue {
+                let left = cont_height(&cont, &heights, ri, c.g, rh);
+                let cont_rect = Rect::new(c.x, 0.0, c.w, left);
+                if let Some(color) = merge_fill.get(&c.g) {
+                    merge.top.push(Placed::Fill { rect: cont_rect, color: *color });
+                }
+                push_cell_picture(&mut merge.top, merge_picture.get(&c.g).copied(), cont_rect, story, path);
+                if let Some(e) = b.top.filter(Border::is_visible) {
+                    merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
+                }
             }
             if let Some(e) = b.left.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0, y0, x1: x0, y1, border: e });
@@ -669,9 +1200,21 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
                 row: ri,
                 cell: ci,
                 story,
+                // A fixed table's cell too narrow for any text (its lines are laid out 4 pt wide)
+                // clips them, as Word does, rather than letting them run past its edges.
+                clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
             });
+            let top = c.margins[0] + c.borders.top.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
+            parts.push(CellPart { top, items: first..items.len(), end, align });
         }
-        out.push(RowLayout { height: rh, items });
+        out.push(RowLayout {
+            height: rh,
+            items,
+            bottom: bottoms.get(ri).copied().unwrap_or(0.0),
+            edge: edges.get(ri).copied().unwrap_or(0.0),
+            cells: parts,
+            merge,
+        });
     }
     TableLayout { x, width: total, rows: out }
 }
@@ -679,157 +1222,558 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
 /// Split a row at `cut` (points below the row's top) so the part above fits on this page.
 /// Paragraph lines break between lines; fills, vertical rules and cell areas are cut; the
 /// rest moves up to the top of the continuation. `None` when no line fits above the cut.
+///
+/// Like Word, the part left on the page keeps the cells' bottom margin and border below its
+/// text and a cell's last paragraph its space after (a row only that much taller than the room
+/// left splits rather than moving on whole), and widow control keeps two lines of a paragraph on
+/// either side of the break. A cell aligned to the middle or bottom of the row is aligned within
+/// the part left on the page when all its text fits there, and starts at the top of the cell
+/// otherwise. Each cell's text goes on at the top of the continuation, and the
+/// continuation is as tall as the cell needing the most room, and at least the rest of the row
+/// (a minimum height holds over the pages).
 pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
-    if cut <= 0.0 || cut >= row.height {
+    split_row_with(row, cut, false)
+}
+
+/// [`split_row`] for the first part of a row on a page that already holds something: `None`
+/// also when a cell would be left empty on this page because its first line, starting above the
+/// cut, runs below it (#4272). A line is never split, and an inline picture is one line, so a
+/// cell holding only a picture taller than the room keeps nothing there; rather than leave the
+/// other cells' text beside an empty cell, the row moves on whole (see `docs/layout-parity.md`,
+/// Tables). Content of a cell aligned below the cut doesn't count.
+pub fn split_row_keeping_cells(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
+    split_row_with(row, cut, true)
+}
+
+fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
+    // Also rejects a NaN cut.
+    if !(cut > 0.0 && cut < row.height) {
         return None;
     }
-    // Where each paragraph splits, and how far up the continuation moves.
-    let mut first_moved = f32::MAX;
-    let mut kept_any = false;
-    for it in &row.items {
-        // Turned text moves as a whole, like a picture.
-        if let Some(r) = it.turned_bounds() {
-            if r.bottom() <= cut + 0.01 {
-                kept_any = true;
-            } else {
-                first_moved = first_moved.min(r.y);
-            }
-            continue;
-        }
-        match it {
-            Placed::Lines { para, l0, l1, y, .. } => {
-                let base = para.lines.get(*l0).map(|l| l.top).unwrap_or(0.0);
-                for k in *l0..*l1 {
-                    let Some(l) = para.lines.get(k) else { continue };
-                    let (top, bottom) = (y + l.top - base, y + l.top - base + l.height);
-                    if bottom <= cut + 0.01 {
-                        kept_any = true;
-                    } else {
-                        first_moved = first_moved.min(top);
-                        break;
-                    }
-                }
-            }
-            Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } | Placed::Clip { rect, .. } => {
-                if rect.bottom() <= cut + 0.01 {
-                    kept_any = true;
-                } else {
-                    first_moved = first_moved.min(rect.y);
-                }
-            }
-            _ => {}
-        }
-    }
-    if !kept_any {
-        return None;
-    }
-    // Every line fits and only a nested table's cell runs past the cut (a floating table's
-    // fixed-height row, say): split there rather than move the whole row on. A row that is just
-    // taller than its text moves on whole, as in Word.
+    let limit = cut - row.bottom.clamp(0.0, cut);
+    let fits = |bottom: f32| bottom <= limit + 0.01;
+    // A cell's background picture (a clip as big as the cell's area): split with the area like
+    // shading, not moved on like a picture in the text.
+    let areas: Vec<Rect> =
+        row.items.iter().filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { Some(*rect) } else { None }).collect();
+    let background = |it: &Placed| matches!(it, Placed::Clip { rect, .. } if areas.contains(rect));
+    // Each cell's items: every item of a row is in one of its cells.
+    let (mut cells, mut ends, realign) = cells_from_top(row, limit);
+    // A nested table's cell is deeper than the row's own.
     let own_depth = row.items.iter().filter_map(|it| if let Placed::Cell { table, .. } = it { Some(table.0.len()) } else { None }).min();
-    let nested_past_cut =
-        row.items.iter().any(|it| matches!(it, Placed::Cell { rect, table, .. } if Some(table.0.len()) > own_depth && rect.bottom() > cut + 0.01));
-    if first_moved == f32::MAX && nested_past_cut {
-        first_moved = cut;
+    // The first line of each paragraph that moves on (`l1` when all of them stay), by cell and
+    // item.
+    // The top of a cell's text on this page decides which paragraph starts the cell's part of the
+    // page. Only text in the flow counts: a floating picture or shape anchored in the cell can sit
+    // above it without the text being any less the first.
+    let content_top = |it: &Placed| -> Option<f32> {
+        if background(it) {
+            return None;
+        }
+        if let Some((_, _, _, y)) = text_lines(it) {
+            return Some(y);
+        }
+        it.turned_bounds().map(|r| r.y)
+    };
+    let splits: Vec<Vec<usize>> = cells
+        .iter()
+        .zip(&ends)
+        .map(|(items, end)| {
+            // Where the cell's text ends: the paragraph ending lowest is the cell's last.
+            let lowest =
+                items.iter().filter_map(|it| text_lines(it).and_then(|(p, l0, l1, y)| crate::item_bottom(y, p, l0, l1))).fold(f32::MIN, f32::max);
+            // The top of what the cell holds on this page: a paragraph there starts the cell's
+            // part of the page, so a row that doesn't start below other content has nowhere to
+            // move it to (see `line_split`).
+            let cell_top = items.iter().filter_map(&content_top).fold(f32::MAX, f32::min);
+            items
+                .iter()
+                .map(|it| {
+                    let Some((para, l0, l1, y)) = text_lines(it) else { return 0 };
+                    // The cell's last paragraph ends with the cell's content (its space after).
+                    let last = l1 == para.lines.len() && crate::item_bottom(y, para, l0, l1).is_some_and(|b| b >= lowest - 0.01);
+                    let first = !whole_cells && y <= cell_top + 0.01;
+                    line_split(para, (l0, l1), y, limit, end.filter(|_| last), first)
+                })
+                .collect()
+        })
+        .collect();
+    // A cell that widow/orphan control leaves with nothing on this page, though its first line
+    // would fit there, takes the whole row on with it: Word doesn't leave the other cells behind
+    // beside an empty one (observed with synthetic documents). Trailing space alone can move
+    // the last paragraph without deferring the whole row.
+    for (items, splits) in cells.iter().zip(&splits) {
+        let first = items.iter().zip(splits).find_map(|(it, &split)| text_lines(it).map(|t| (t, split)));
+        if let Some(((para, l0, l1, y), split)) = first
+            && split == l0
+            && para.rp.widow_control
+            && l1.saturating_sub(l0) > 1
+            && crate::item_bottom(y, para, l0, l1).is_some_and(|bottom| !fits(bottom))
+            && para.lines.get(l0).is_some_and(|l| fits(y + l.top - para.lines.get(l0).map_or(0.0, |f| f.top) + l.height))
+        {
+            return None;
+        }
     }
-    if first_moved == f32::MAX {
+    align_in_part(row, &mut cells, &splits, &realign, &mut ends, cut);
+    // The top of the first thing that moves on in each cell.
+    let mut moved = vec![f32::MAX; cells.len()];
+    // Whether each cell keeps anything on this page, and whether a line or picture of it that
+    // moves on starts above the cut but runs below it (its space after aside).
+    let mut kept_cells = vec![false; cells.len()];
+    let mut cut_through = vec![false; cells.len()];
+    for ((((items, splits), m), kept), through) in cells.iter().zip(&splits).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through) {
+        for (it, &split) in items.iter().zip(splits) {
+            if background(it) {
+                continue;
+            }
+            let mut runs_over = |top: f32, bottom: f32| *through |= top < limit - 0.01 && bottom > limit + 0.01;
+            let top = if let Some(r) = it.turned_bounds() {
+                // Turned text moves as a whole, like a picture.
+                if fits(r.bottom()) {
+                    *kept = true;
+                    None
+                } else {
+                    runs_over(r.y, r.bottom());
+                    Some(r.y)
+                }
+            } else {
+                match it {
+                    Placed::Lines { para, l0, l1, y, .. } => {
+                        *kept |= split > *l0;
+                        let base = para.lines.get(*l0).map(|l| l.top).unwrap_or(0.0);
+                        (split < *l1).then(|| {
+                            let Some(l) = para.lines.get(split) else { return *y };
+                            runs_over(y + l.top - base, y + l.top - base + l.height);
+                            y + l.top - base
+                        })
+                    }
+                    Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } | Placed::Clip { rect, .. } => {
+                        if fits(rect.bottom()) {
+                            *kept = true;
+                            None
+                        } else {
+                            runs_over(rect.y, rect.bottom());
+                            Some(rect.y)
+                        }
+                    }
+                    // A nested table's cell the cut runs through goes on from the cut, so what is
+                    // below the cut keeps its size and the text after it stays below it (a
+                    // floating table's fixed-height row in an otherwise fitting cell splits the
+                    // row there). A row that is just taller than its text (a minimum height)
+                    // moves on whole, as in Word.
+                    Placed::Cell { rect, table, .. } if Some(table.0.len()) > own_depth && rect.y < cut && rect.bottom() > cut + 0.01 => Some(cut),
+                    _ => None,
+                }
+            };
+            if let Some(top) = top {
+                *m = m.min(top);
+            }
+        }
+    }
+    let kept_any = kept_cells.iter().any(|&k| k);
+    let first_moved = moved.iter().copied().fold(f32::MAX, f32::min);
+    if !kept_any || first_moved == f32::MAX {
         return None;
     }
-    // Keep a little of the cell's top margin on the continuation.
-    let shift = (first_moved - 2.0).max(0.0);
-    let (mut a, mut b) = (Vec::new(), Vec::new());
-    for it in &row.items {
-        if let Some(r) = it.turned_bounds() {
-            let mut it = it.clone();
-            if r.bottom() <= cut + 0.01 {
-                a.push(it);
-            } else {
-                it.translate(0.0, -shift);
-                b.push(it);
-            }
-            continue;
+    // A cell left with nothing here because its first line or picture runs below the cut.
+    if whole_cells && kept_cells.iter().zip(&cut_through).any(|(&kept, &through)| !kept && through) {
+        return None;
+    }
+    // Each cell resumes below its own top margin and border band.
+    let shifts: Vec<f32> = moved.iter().zip(&row.cells).map(|(&m, c)| ((if m < f32::MAX { m } else { first_moved }) - c.top).max(0.0)).collect();
+    // The continuation is as tall as the cell needing the most room (what it moves on and the
+    // bottom margin, the rest of the row for turned text), and at least the rest of the row.
+    let full = (row.height - shifts.iter().copied().fold(f32::MAX, f32::min)).max(4.0);
+    let mut need = row.height - cut;
+    for ((end, &m), &s) in ends.iter().zip(&moved).zip(&shifts) {
+        if m < f32::MAX {
+            need = need.max(end.map_or(row.height, |e| e + row.bottom) - s);
         }
-        match it {
-            Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
-                let base = para.lines.get(*l0).map(|l| l.top).unwrap_or(0.0);
-                let mut split = *l1;
-                for k in *l0..*l1 {
-                    let Some(l) = para.lines.get(k) else { continue };
-                    if y + l.top - base + l.height > cut + 0.01 {
-                        split = k;
-                        break;
+    }
+    let height = need.clamp(4.0, full);
+    // What runs to the row's bottom (cell areas, shading, side borders) ends at the
+    // continuation's.
+    let rest = (row.height - height).max(0.0);
+    let geo_shift = |bottom: f32, shift: f32| if bottom >= row.height - 0.01 { rest } else { shift };
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let mut parts = Vec::with_capacity(cells.len());
+    for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
+        let start = b.len();
+        for (it, &split) in items.iter().zip(splits) {
+            // A background picture: the part above the cut stays, and the continuation's area
+            // shows the rest of it, from the cut down.
+            if let Placed::Clip { rect, spin, items: pictures } = it
+                && background(it)
+            {
+                let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
+                a.extend(above.map(|rect| Placed::Clip { rect, spin: *spin, items: pictures.clone() }));
+                b.extend(below.map(|r| {
+                    let mut pictures = pictures.clone();
+                    for p in &mut pictures {
+                        p.translate(0.0, r.y - rect.y.max(cut));
                     }
-                }
-                if split > *l0 {
-                    a.push(Placed::Lines { story: *story, path: path.clone(), para: para.clone(), l0: *l0, l1: split, x: *x, y: *y, turn: *turn });
-                }
-                if split < *l1 {
-                    let top = para.lines.get(split).map(|l| y + l.top - base).unwrap_or(*y);
-                    b.push(Placed::Lines {
-                        story: *story,
-                        path: path.clone(),
-                        para: para.clone(),
-                        l0: split,
-                        l1: *l1,
-                        x: *x,
-                        y: top - shift,
-                        turn: *turn,
-                    });
-                }
+                    Placed::Clip { rect: r, spin: *spin, items: pictures }
+                }));
+                continue;
             }
-            Placed::Image { rect, .. }
-            | Placed::Shape { rect, .. }
-            | Placed::Graphic { rect, .. }
-            | Placed::Clip { rect, .. }
-            | Placed::Object { rect, .. } => {
-                if rect.bottom() <= cut + 0.01 {
-                    a.push(it.clone());
+            if let Some(r) = it.turned_bounds() {
+                let mut it = it.clone();
+                if fits(r.bottom()) {
+                    a.push(it);
                 } else {
-                    let mut it = it.clone();
                     it.translate(0.0, -shift);
                     b.push(it);
                 }
+                continue;
             }
-            // Shading and cell areas: the part above the cut stays, the rest moves up with the
-            // continuation (a nested table's cell below the cut moves whole).
-            Placed::Fill { rect, color } => {
-                let (above, below) = split_rect(*rect, cut, shift);
-                a.extend(above.map(|rect| Placed::Fill { rect, color: *color }));
-                b.extend(below.map(|rect| Placed::Fill { rect, color: *color }));
-            }
-            Placed::Cell { rect, covered, table, row: r, cell, story } => {
-                let (above, below) = split_rect(*rect, cut, shift);
-                let cell_at = |rect| Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story };
-                a.extend(above.map(cell_at));
-                b.extend(below.map(cell_at));
-            }
-            Placed::Rule { x0, y0, x1, y1, border } => {
-                if (y0 - y1).abs() < 0.01 {
-                    // Horizontal: the top edge stays, the bottom edge moves; both fragments close.
-                    if *y0 <= 0.01 {
-                        a.push(it.clone());
-                        b.push(Placed::Rule { x0: *x0, y0: 0.0, x1: *x1, y1: 0.0, border: *border });
-                    } else if *y0 >= row.height - 0.01 {
-                        a.push(Placed::Rule { x0: *x0, y0: cut, x1: *x1, y1: cut, border: *border });
-                        b.push(Placed::Rule { x0: *x0, y0: y0 - shift, x1: *x1, y1: y1 - shift, border: *border });
-                    } else if *y0 <= cut {
+            match it {
+                Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
+                    let base = para.lines.get(*l0).map(|l| l.top).unwrap_or(0.0);
+                    if split > *l0 {
+                        a.push(Placed::Lines {
+                            story: *story,
+                            path: path.clone(),
+                            para: para.clone(),
+                            l0: *l0,
+                            l1: split,
+                            x: *x,
+                            y: *y,
+                            turn: *turn,
+                        });
+                    }
+                    if split < *l1 {
+                        let top = para.lines.get(split).map(|l| y + l.top - base).unwrap_or(*y);
+                        b.push(Placed::Lines {
+                            story: *story,
+                            path: path.clone(),
+                            para: para.clone(),
+                            l0: split,
+                            l1: *l1,
+                            x: *x,
+                            y: top - shift,
+                            turn: *turn,
+                        });
+                    }
+                }
+                Placed::Image { rect, .. }
+                | Placed::Shape { rect, .. }
+                | Placed::Graphic { rect, .. }
+                | Placed::Clip { rect, .. }
+                | Placed::Object { rect, .. } => {
+                    if fits(rect.bottom()) {
                         a.push(it.clone());
                     } else {
-                        b.push(Placed::Rule { x0: *x0, y0: y0 - shift, x1: *x1, y1: y1 - shift, border: *border });
+                        let mut it = it.clone();
+                        it.translate(0.0, -shift);
+                        b.push(it);
                     }
-                } else {
-                    let (t, bt) = (y0.min(*y1), y0.max(*y1));
-                    if t < cut {
-                        a.push(Placed::Rule { x0: *x0, y0: t, x1: *x1, y1: bt.min(cut), border: *border });
-                    }
-                    if bt > cut {
-                        b.push(Placed::Rule { x0: *x0, y0: (t - shift).max(0.0), x1: *x1, y1: bt - shift, border: *border });
+                }
+                // Shading and cell areas: the part above the cut stays, the rest moves up with the
+                // continuation (a nested table's cell below the cut moves whole).
+                Placed::Fill { rect, color } => {
+                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
+                    a.extend(above.map(|rect| Placed::Fill { rect, color: *color }));
+                    b.extend(below.map(|rect| Placed::Fill { rect, color: *color }));
+                }
+                Placed::Cell { rect, covered, table, row: r, cell, story, clip } => {
+                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
+                    let cell_at =
+                        |rect| Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story, clip: *clip };
+                    a.extend(above.map(cell_at));
+                    b.extend(below.map(cell_at));
+                }
+                Placed::Rule { x0, y0, x1, y1, border } => {
+                    if (y0 - y1).abs() < 0.01 {
+                        // Horizontal: the top edge stays, the bottom edge moves; both fragments close.
+                        if *y0 <= 0.01 {
+                            a.push(it.clone());
+                            b.push(Placed::Rule { x0: *x0, y0: 0.0, x1: *x1, y1: 0.0, border: *border });
+                        } else if *y0 >= row.height - 0.01 {
+                            a.push(Placed::Rule { x0: *x0, y0: cut, x1: *x1, y1: cut, border: *border });
+                            b.push(Placed::Rule { x0: *x0, y0: y0 - rest, x1: *x1, y1: y1 - rest, border: *border });
+                        } else if *y0 <= cut {
+                            a.push(it.clone());
+                        } else {
+                            b.push(Placed::Rule { x0: *x0, y0: y0 - shift, x1: *x1, y1: y1 - shift, border: *border });
+                        }
+                    } else {
+                        let (t, bt) = (y0.min(*y1), y0.max(*y1));
+                        if t < cut {
+                            a.push(Placed::Rule { x0: *x0, y0: t, x1: *x1, y1: bt.min(cut), border: *border });
+                        }
+                        if bt > cut {
+                            let shift = geo_shift(bt, shift);
+                            b.push(Placed::Rule { x0: *x0, y0: (t - shift).max(0.0), x1: *x1, y1: bt - shift, border: *border });
+                        }
                     }
                 }
             }
         }
+        parts.push(CellPart { top: c.top, items: start..b.len(), end: end.map(|e| e - shift), align: None });
     }
-    Some((RowLayout { height: cut, items: a }, RowLayout { height: (row.height - shift).max(4.0), items: b }))
+    // The part left on the page is placed and never split again.
+    Some((
+        RowLayout {
+            height: cut,
+            items: a,
+            bottom: row.bottom,
+            edge: 0.0,
+            cells: Vec::new(),
+            // Every merge in the row runs on from this part, those ending in the row too.
+            merge: MergeEdges {
+                top: row.merge.top.clone(),
+                end: at_y(&row.merge.end, cut),
+                spans: [row.merge.spans.as_slice(), &row.merge.ends].concat(),
+                ends: Vec::new(),
+            },
+        },
+        RowLayout {
+            height,
+            items: b,
+            bottom: row.bottom,
+            edge: row.edge,
+            cells: parts,
+            merge: MergeEdges {
+                top: shorter(&row.merge.top, row.height - height),
+                end: at_y(&row.merge.end, height),
+                spans: row.merge.spans.clone(),
+                ends: row.merge.ends.clone(),
+            },
+        },
+    ))
+}
+
+/// Horizontal rules of a merge's edge moved to `y`.
+fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
+    items
+        .iter()
+        .map(
+            |it| {
+                if let Placed::Rule { x0, x1, border, .. } = it {
+                    Placed::Rule { x0: *x0, y0: y, x1: *x1, y1: y, border: *border }
+                } else {
+                    it.clone()
+                }
+            },
+        )
+        .collect()
+}
+
+/// Shorten a merge's continuation backgrounds by the height removed from its first row.
+fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
+    let shorten = |rect: &Rect| Rect::new(rect.x, rect.y, rect.w, rect.h - by);
+    items
+        .iter()
+        .map(|it| match it {
+            Placed::Fill { rect, color } => Placed::Fill { rect: shorten(rect), color: *color },
+            Placed::Clip { rect, spin, items } => {
+                let orig = *rect;
+                let rect = shorten(rect);
+                // A single image covering the original clip is a stretched picture (or the
+                // too-many-tiles fallback), so refit it to the shortened clip; tiles keep their
+                // original geometry and only drop any that no longer intersect.
+                let items = match items.as_slice() {
+                    [Placed::Image { rect: image, media, crop, story, path, off, spin: img_spin, fx }] if *image == orig => {
+                        vec![Placed::Image {
+                            rect,
+                            media: media.clone(),
+                            crop: *crop,
+                            story: *story,
+                            path: path.clone(),
+                            off: *off,
+                            spin: *img_spin,
+                            fx: *fx,
+                        }]
+                    }
+                    _ => items.iter().filter(|it| !matches!(it, Placed::Image { rect: image, .. } if !rect.intersects(image))).cloned().collect(),
+                };
+                Placed::Clip { rect, spin: *spin, items }
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
+type CellItems<'a> = Vec<std::borrow::Cow<'a, [Placed]>>;
+
+/// The items of each cell of a row being split, with each cell's content end, and the cells
+/// aligned to the middle or bottom that fit above `limit`. Those cells go back to the top first:
+/// Word runs such a cell from its top when its text doesn't all fit above the cut, and lines it
+/// up within the part left on the page (in [`align_in_part`]) when it does.
+fn cells_from_top(row: &RowLayout, limit: f32) -> (CellItems<'_>, Vec<Option<f32>>, Vec<Option<&CellAlign>>) {
+    let mut ends = Vec::with_capacity(row.cells.len());
+    let mut realign = Vec::with_capacity(row.cells.len());
+    let cells = row
+        .cells
+        .iter()
+        .map(|c| {
+            let items = row.items.get(c.items.clone()).unwrap_or(&[]);
+            let Some(al) = c.align.as_ref() else {
+                ends.push(c.end);
+                realign.push(None);
+                return std::borrow::Cow::Borrowed(items);
+            };
+            let mut items = std::borrow::Cow::Borrowed(items);
+            shift_content(&mut items, c, al, -al.dy);
+            let end = c.end.map(|e| e - al.dy);
+            ends.push(end);
+            realign.push(end.is_some_and(|e| e <= limit + 0.01).then_some(al));
+            items
+        })
+        .collect();
+    (cells, ends, realign)
+}
+
+/// Line up the middle and bottom cells marked in `realign` within the part of the row left on the
+/// page: as tall as the other cells' text kept there (by `splits`) and the bottom margin.
+fn align_in_part(
+    row: &RowLayout,
+    cells: &mut [std::borrow::Cow<[Placed]>],
+    splits: &[Vec<usize>],
+    realign: &[Option<&CellAlign>],
+    ends: &mut [Option<f32>],
+    cut: f32,
+) {
+    if realign.iter().all(Option::is_none) {
+        return;
+    }
+    let limit = cut - row.bottom.clamp(0.0, cut);
+    let mut kept = f32::MIN;
+    for (((items, splits), _), end) in cells.iter().zip(splits).zip(realign).zip(ends.iter()).filter(|((_, al), _)| al.is_none()) {
+        // No further than the cell's content: its last paragraph may have dropped its space after.
+        let end = end.unwrap_or(f32::MAX);
+        for (it, &split) in items.iter().zip(splits) {
+            let bottom = match (it.turned_bounds(), it) {
+                (Some(r), _) => Some(r.bottom()),
+                // A paragraph kept whole ends with its space after.
+                (None, Placed::Lines { para, l0, y, .. }) if split > *l0 => crate::item_bottom(*y, para, *l0, split)
+                    .filter(|&b| b <= limit + 0.01)
+                    .map(|b| if split == para.lines.len() { (b + para.rp.space_after).min(end.max(b)).min(limit) } else { b }),
+                (None, Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } | Placed::Clip { rect, .. }) => {
+                    Some(rect.bottom())
+                }
+                _ => None,
+            };
+            if let Some(b) = bottom.filter(|&b| b <= limit + 0.01) {
+                kept = kept.max(b);
+            }
+        }
+    }
+    let part = if kept > f32::MIN { kept + row.bottom } else { cut };
+    for (((items, al), c), end) in cells.iter_mut().zip(realign).zip(&row.cells).zip(ends) {
+        let (Some(al), Some(e)) = (al, *end) else { continue };
+        let room = (part - al.height).max(0.0);
+        let dy = if al.valign == VAlign::Center { room / 2.0 } else { room };
+        let dy = dy.min((limit - e).max(0.0));
+        shift_content(items, c, al, dy);
+        *end = Some(e + dy);
+    }
+}
+
+/// Move the content of cell `c` (its items `items`) down by `dy`.
+fn shift_content(items: &mut std::borrow::Cow<[Placed]>, c: &CellPart, al: &CellAlign, dy: f32) {
+    for k in al.content.clone() {
+        if let Some(it) = k.checked_sub(c.items.start).and_then(|k| items.to_mut().get_mut(k)) {
+            it.translate(0.0, dy);
+        }
+    }
+}
+
+/// A cell paragraph's placed lines (not turned text): the paragraph, its lines `l0..l1` and the
+/// top of line `l0`.
+fn text_lines(it: &Placed) -> Option<(&ParaLayout, usize, usize, f32)> {
+    match it {
+        Placed::Lines { para, l0, l1, y, .. } if it.turned_bounds().is_none() => Some((para, *l0, *l1, *y)),
+        _ => None,
+    }
+}
+
+/// The first of lines `l0..l1` of `para` (placed with line `l0`'s top at `y`) that does not fit
+/// above `limit`: the last line of a cell's last paragraph needs room down to the cell's content
+/// `end`, its space after. Widow control keeps two lines on either side of the break, or moves
+/// the paragraph on whole.
+///
+/// `first`: the paragraph is the topmost content of its cell on a page the row doesn't start
+/// below other content on (the row continues from the page before, or starts the page). Moving
+/// it whole would gain nothing, and Word then splits it where the lines fall (measured with
+/// synthetic documents, Word for Windows 16.0, compatibility mode 15): a lone first line stays,
+/// and a three-line paragraph with room for two splits two and one, not leaving the first line
+/// alone (a continuation's lone line stays too). A paragraph of four lines or more still takes
+/// one more line along with its widow.
+/// Without this, nothing was kept and the row ran off the bottom of the page (#6823).
+fn line_split(para: &ParaLayout, (l0, l1): (usize, usize), y: f32, limit: f32, end: Option<f32>, first: bool) -> usize {
+    let n = para.lines.len();
+    let mut k = l0;
+    while k < l1 {
+        let Some(bottom) = crate::item_bottom(y, para, l0, k + 1) else { break };
+        let bottom = if k + 1 == n { end.map_or(bottom, |e| e.max(bottom)) } else { bottom };
+        if bottom > limit + 0.01 {
+            break;
+        }
+        k += 1;
+    }
+    // The body's rule differs: there a widow takes a line along only when three or more lines are
+    // on the page (`place_para_in_flow`).
+    if para.rp.widow_control && k > l0 && k < l1 {
+        // A widow: take one more line along, unless that leaves nothing of a paragraph that
+        // starts the page on it, or its first line alone.
+        if n - k == 1 {
+            let taken = k - 1;
+            if !(first && (taken <= l0 || (l0 == 0 && taken == 1))) {
+                k = taken;
+            }
+        }
+        // An orphan (the first line alone): the paragraph moves on whole.
+        if l0 == 0 && k == 1 && !first {
+            k = 0;
+        }
+    }
+    k
+}
+
+/// Most copies of a tiled cell picture drawn.
+const MAX_TILES: usize = 400;
+
+/// A cell's background picture in `rect` (the cell's area): once at its own size where its
+/// alignment puts it, tiled from the cell's top left, or stretched over the cell.
+fn cell_picture(pic: &wordcraft_doc::props::CellPicture, rect: Rect, story: StoryRef, path: &[u32]) -> Vec<Placed> {
+    use wordcraft_doc::props::PictureRepeat;
+    let [w, h] = pic.size;
+    let image = |r: Rect| Placed::Image {
+        rect: r,
+        media: pic.media.clone(),
+        crop: [0.0; 4],
+        story,
+        path: wordcraft_doc::Path(path.to_vec()),
+        off: usize::MAX,
+        spin: wordcraft_geom::Spin::default(),
+        fx: Default::default(),
+    };
+    let sized = w.is_finite() && h.is_finite() && w > 0.1 && h > 0.1;
+    match pic.repeat {
+        PictureRepeat::Stretch => vec![image(rect)],
+        PictureRepeat::Tile if sized => {
+            let (cols, rows) = ((rect.w / w).ceil().max(1.0), (rect.h / h).ceil().max(1.0));
+            // Too many tiles to draw (or a cell of no finite size): one picture stretched over
+            // the cell, as a page's picture is, so the cell is always covered.
+            let tiles = cols * rows;
+            if !tiles.is_finite() || tiles > MAX_TILES as f32 {
+                return vec![image(rect)];
+            }
+            let (cols, rows) = (cols as usize, rows as usize);
+            (0..rows)
+                .flat_map(|r| (0..cols).map(move |c| (r, c)))
+                .map(|(r, c)| image(Rect::new(rect.x + c as f32 * w, rect.y + r as f32 * h, w, h)))
+                .collect()
+        }
+        _ if sized => {
+            let at = |a: f32| if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
+            let x = rect.x + (rect.w - w) * at(pic.align[0]);
+            let y = rect.y + (rect.h - h) * at(pic.align[1]);
+            vec![image(Rect::new(x, y, w, h))]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The parts of `r` above `cut` and below it, the latter moved up by `shift` (onto the
@@ -841,69 +1785,50 @@ fn split_rect(r: Rect, cut: f32, shift: f32) -> (Option<Rect>, Option<Rect>) {
     (above, below)
 }
 
-/// A cell's region for table-style conditional formatting: (header row, total row, first column,
-/// last column, banded row, banded column).
-type Region = (bool, bool, bool, bool, bool, bool);
+/// A cell's table style parts.
+type Region = PartSet;
 
-/// The region of the cell at grid column `g` spanning `span` of `ncols` columns in row `ri`.
+/// The parts of the cell at grid column `g` spanning `span` of `ncols` columns in row `ri`.
 fn region_of(t: &Table, style: Option<&TableStyleProps>, ri: usize, g: usize, span: usize, ncols: usize) -> Region {
-    let (look, nrows) = (&t.props.look, t.rows.len());
-    let first_col = look.first_column && g == 0;
-    let last_col = look.last_column && g.saturating_add(span) >= ncols && ncols > 1;
-    let col_band = look.banded_columns && !first_col && g.saturating_sub(usize::from(look.first_column)).is_multiple_of(2);
-    (look.header_row && ri == 0, look.total_row && ri + 1 == nrows && nrows > 1, first_col, last_col, banded(t, style, ri), col_band)
+    let rows = style.and_then(|s| s.parts.band_size).unwrap_or(0);
+    let cols = style.and_then(|s| s.parts.col_band_size).unwrap_or(0);
+    PartSet::of_cell(&t.props.look, (rows, cols), (ri, t.rows.len()), (g, span, ncols))
 }
 
-/// Whether row `ri` is in an odd band of the table style's banded rows (bands of the style's
-/// band size, counted below the header row).
-fn banded(t: &Table, style: Option<&TableStyleProps>, ri: usize) -> bool {
-    let look = &t.props.look;
-    let size = style.and_then(|s| s.parts.band_size).unwrap_or(1).clamp(1, 1000) as usize;
-    look.banded_rows && !(look.header_row && ri == 0) && (ri.saturating_sub(usize::from(look.header_row)) / size).is_multiple_of(2)
-}
-
-/// The table style's text formatting in `region`: the whole table's, then the column band's, the
-/// row band's, the first/last column's and the header/total row's (later regions win,
-/// ECMA-376 §17.7.6).
-fn region_text(st: &TableStyleProps, (header, total, first_col, last_col, band, col_band): Region) -> CellText {
-    let mut chr = st.chr.clone();
-    if col_band {
-        chr.overlay(&st.parts.col_band_chr);
+/// The table style's text formatting in `region`: each part's character formatting and paragraph
+/// alignment over the last, lowest precedence first (ECMA-376 §17.7.6).
+fn region_text(st: &TableStyleProps, region: Region) -> CellText {
+    let mut chr = wordcraft_doc::CharProps::default();
+    let mut para = st.para.clone();
+    for part in region.iter() {
+        let f = st.part(part);
+        chr.overlay(&f.chr);
+        if f.align.is_some() {
+            para.align = f.align;
+        }
     }
-    if band {
-        chr.overlay(&st.parts.band_chr);
-    }
-    if first_col {
-        chr.overlay(&st.parts.first_col_chr);
-    }
-    if last_col {
-        chr.overlay(&st.parts.last_col_chr);
-    }
-    if header {
-        chr.overlay(&st.parts.header_chr);
-    } else if total {
-        chr.overlay(&st.parts.total_chr);
-    }
-    CellText { para: st.para.clone(), chr }
+    CellText { para, chr }
 }
 
 /// Each column's narrowest and widest content, cell margins included: its longest word and its
 /// longest line. A cell spanning columns shares what they lack between them; nested tables count
 /// with their own. `None` when every cell is empty.
-fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, depth: usize) -> Option<Vec<(f32, f32)>> {
+fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, depth: usize, grid: &[f32]) -> Option<Vec<(f32, f32)>> {
     let margins_def = default_margins(t, style);
-    let mut cols = vec![(0.0f32, 0.0f32); t.cols().max(1)];
+    // The grid's width once: counting it walks every row.
+    let ncols = grid_cols(t);
+    let mut cols = vec![(0.0f32, 0.0f32); ncols.max(1)];
     let mut spanning = Vec::new();
     let mut any = false;
     for (ri, row) in t.rows.iter().enumerate() {
-        let mut g = 0usize;
+        let mut g = row.first_grid();
         for cell in &row.cells {
             let span = cell.span();
             if cell.props.vmerge != VMerge::Continue {
                 let text = style.map(|st| region_text(st, region_of(t, style, ri, g, cell.span(), cols.len())));
                 let (lo, hi) = blocks_content(ctx, &cell.blocks, text.as_ref(), depth);
                 any |= hi > 0.0;
-                let m = cell.props.margins.unwrap_or(margins_def);
+                let m = cell.props.resolved_margins(margins_def);
                 let need = (lo + m[1] + m[3], hi + m[1] + m[3]);
                 match cols.get_mut(g) {
                     Some(col) if span == 1 => *col = (col.0.max(need.0), col.1.max(need.1)),
@@ -912,17 +1837,50 @@ fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, dep
             }
             g += span;
         }
+        spanning.extend(row_gaps(row, g).map(|(g, span, w)| (g, span, (w, w))));
     }
     for (g, span, need) in spanning {
-        let Some(cs) = cols.get_mut(g..(g + span).min(t.cols())) else { continue };
+        let Some(cs) = cols.get_mut(g..g.saturating_add(span).min(ncols)) else { continue };
         let n = cs.len().max(1) as f32;
-        let (have_lo, have_hi) = cs.iter().fold((0.0, 0.0), |(l, h), c| (l + c.0, h + c.1));
+        let have_hi: f32 = cs.iter().map(|c| c.1).sum();
+        let preferred = (!is_automatic(t)).then(|| grid.get(g..g + cs.len())).flatten();
+        share_span_min(cs, preferred, need.0);
         for c in cs {
-            c.0 += (need.0 - have_lo).max(0.0) / n;
             c.1 += (need.1 - have_hi).max(0.0) / n;
         }
     }
     any.then_some(cols)
+}
+
+// Share a span's extra minimum in preferred-column proportions. Each column keeps
+// its own text minimum; automatic tables share the extra equally.
+fn share_span_min(cols: &mut [(f32, f32)], grid: Option<&[f32]>, need: f32) {
+    let extra = (need - cols.iter().map(|c| c.0).sum::<f32>()).max(0.0);
+    let weight = |w: &f32| if w.is_finite() { w.clamp(0.0, UNBOUNDED) } else { 0.0 };
+    let total = grid.map_or(0.0, |grid| grid.iter().take(cols.len()).map(weight).sum::<f32>());
+    if total > 0.0 {
+        if let Some(grid) = grid {
+            for (c, w) in cols.iter_mut().zip(grid) {
+                c.0 += extra * weight(w) / total;
+            }
+        }
+        return;
+    }
+    let share = extra / cols.len().max(1) as f32;
+    for c in cols {
+        c.0 += share;
+    }
+}
+
+/// The grid columns row `row` leaves empty before its first cell and after its last one (which
+/// ends at grid column `end`) when it gives their width (`w:wBefore`, `w:wAfter`): (first column,
+/// columns, width in points). Column widths make room for them like for an empty cell.
+fn row_gaps(row: &Row, end: usize) -> impl Iterator<Item = (usize, usize, f32)> {
+    let p = &row.props;
+    [(0, row.first_grid(), p.w_before), (end, row.grid_after(), p.w_after)]
+        .into_iter()
+        .filter(|&(_, n, _)| n > 0)
+        .filter_map(|(g, n, w)| w.filter(|w| w.is_finite() && *w > 0.0).map(|w| (g, n, w.min(1584.0))))
 }
 
 /// The narrowest and widest a block list can be laid out.
@@ -932,7 +1890,7 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
         let (l, h) = match &**b {
             Block::Para(p) => {
                 let label = list_level(ctx, p).map(|l| (String::new(), l));
-                para_content(&ctx.para_labelled(p, UNBOUNDED, text, &[], label))
+                ctx.para_measured(p, UNBOUNDED, text, label, para_content)
             }
             // A nested table: its fixed width, else its columns' but at least its preferred width
             // (its own, else its grid's when it has preferred widths at all).
@@ -943,7 +1901,8 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
                     (width, width)
                 } else {
                     let style = table_style(ctx, nt);
-                    let cols = column_content(ctx, nt, style.as_ref(), depth + 1).unwrap_or_default();
+                    let weights = preferred_grid(nt, width);
+                    let cols = column_content(ctx, nt, style.as_ref(), depth + 1, &weights).unwrap_or_default();
                     let (l, h) = cols.iter().fold((0.0, 0.0), |(l, h), c| (l + c.0, h + c.1));
                     (width.max(l), width.max(h))
                 }
@@ -959,7 +1918,7 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
 /// The list level `p` is in, for its indents (without counting it: measuring isn't laying out).
 fn list_level(ctx: &Ctx, p: &Paragraph) -> Option<wordcraft_doc::numbering::Level> {
     let n = p.props.numbering.or_else(|| ctx.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
-    ctx.doc.numbering.level(n.num, n.level).cloned()
+    ctx.numbering.level(n.num, n.level).cloned()
 }
 
 /// A width to lay a paragraph out in so that only its own line breaks end lines.
@@ -1005,6 +1964,185 @@ fn is_automatic(t: &Table) -> bool {
         && t.rows.iter().all(|r| r.cells.iter().all(|c| c.props.width.is_none() && c.props.width_pct.is_none()))
 }
 
+/// Consistent cell widths replace a stale grid without changing the table's total width.
+/// Conflicting widths, spans and percentages need the full shared-grid algorithm.
+fn apply_cell_widths(t: &Table, grid: &mut [f32]) {
+    if let Some(widths) = stale_grid_widths(t, grid) {
+        grid.copy_from_slice(&widths);
+        return;
+    }
+    let Some(first) = t.rows.first() else { return };
+    if first.cells.len() != grid.len() {
+        return;
+    }
+    let widths: Option<Vec<f32>> = first.cells.iter().map(|c| c.props.width.filter(|w| w.is_finite() && *w > 0.0)).collect();
+    let Some(widths) = widths else { return };
+    let total: f32 = widths.iter().sum();
+    if !total.is_finite() || (total - grid.iter().sum::<f32>()).abs() > 0.01 {
+        return;
+    }
+    if t.rows.iter().any(|r| {
+        r.cells.len() != grid.len()
+            || r.cells.iter().zip(&widths).any(|(c, w)| c.span() != 1 || c.props.width_pct.is_some() || c.props.width != Some(*w))
+    }) {
+        return;
+    }
+    grid.copy_from_slice(&widths);
+}
+
+/// An autofit table whose width matches its complete point-width rows but not its grid takes the
+/// rows. Because `preferred_grid` fills in equal shares of `avail` when `tblGrid` is missing or
+/// has the wrong column count, this also covers tables with no usable grid whose width differs
+/// from `avail`: they take their column widths from the cells instead of equal shares.
+fn stale_grid_widths(t: &Table, grid: &[f32]) -> Option<Vec<f32>> {
+    const WIDTH_EPSILON: f32 = 0.5;
+    const EDGE_EPSILON: f32 = 0.01;
+    let width = t.props.width.filter(|w| w.is_finite() && (w - grid.iter().sum::<f32>()).abs() > WIDTH_EPSILON)?;
+    if t.props.fixed || t.props.width_pct.is_some() || t.rows.is_empty() {
+        return None;
+    }
+    let mut edges = vec![None; grid.len() + 1];
+    edges[0] = Some(0.0);
+    for row in &t.rows {
+        if row.first_grid() != 0 || row.grid_after() != 0 {
+            return None;
+        }
+        let (mut g, mut x) = (0usize, 0.0f32);
+        for cell in &row.cells {
+            x += cell.props.width.filter(|w| w.is_finite() && *w > 0.0 && cell.props.width_pct.is_none())?;
+            g = g.saturating_add(cell.span());
+            let edge = edges.get_mut(g)?;
+            if edge.is_some_and(|previous: f32| (previous - x).abs() > EDGE_EPSILON) {
+                return None;
+            }
+            edge.get_or_insert(x);
+        }
+        if g != grid.len() {
+            return None;
+        }
+    }
+    if (edges[grid.len()]? - width).abs() > WIDTH_EPSILON {
+        return None;
+    }
+    let widths: Option<Vec<f32>> = edges.windows(2).map(|pair| Some(pair[1]? - pair[0]?)).collect();
+    widths.filter(|widths| widths.iter().all(|w| *w > 0.0))
+}
+
+/// Word sizes each column by the percentage its cells ask for, whichever rows ask: cells without a
+/// preferred width take no part, so a header row of percentages sizes the automatic rows below it.
+/// The percentages are shares of the table's width, scaled up when they come short of 100%; past
+/// 100% the columns take their shares left to right until the width runs out
+/// (`overfull_shares`). A table without a
+/// width of its own takes `avail` when autofit and its grid's width when fixed. Where rows ask
+/// different percentages of a column it takes the largest. A merged cell's percentage is shared
+/// by the columns under it that ask none of their own, in their grid proportions (Word shares it
+/// by their content), and makes no column narrower than it asks. Measured in Word. Columns no cell
+/// sizes and absolute widths keep the grid.
+fn apply_pct_widths(t: &Table, grid: &mut [f32], avail: f32) {
+    let mut pcts: Vec<Option<f32>> = vec![None; grid.len()];
+    let mut merged: Vec<(usize, usize, f32)> = Vec::new();
+    for row in &t.rows {
+        let mut g = row.first_grid();
+        for cell in &row.cells {
+            if cell.props.width.is_some() {
+                return;
+            }
+            if let Some(p) = cell.props.width_pct {
+                if !p.is_finite() || p <= 0.0 {
+                    return;
+                }
+                if cell.span() == 1 {
+                    let Some(slot) = pcts.get_mut(g) else { return };
+                    *slot = Some(slot.map_or(p, |q| q.max(p)));
+                } else {
+                    merged.push((g, cell.span(), p));
+                }
+            }
+            g = g.saturating_add(cell.span());
+        }
+    }
+    for (g, span, p) in merged {
+        let Some(cols) = pcts.get_mut(g..g.saturating_add(span)) else { return };
+        let Some(weights) = grid.get(g..g.saturating_add(span)) else { return };
+        let own: f32 = cols.iter().flatten().sum();
+        let free: f32 = cols.iter().zip(weights).filter(|(c, _)| c.is_none()).map(|(_, w)| *w).sum();
+        let rest = (p - own).max(0.0);
+        if free > 0.0 {
+            for (c, w) in cols.iter_mut().zip(weights) {
+                if c.is_none() {
+                    *c = Some(rest * w / free);
+                }
+            }
+        } else if own > 0.0 && rest > 0.0 {
+            // Every column asks its own, short of the merged cell's: they grow to it together.
+            cols.iter_mut().flatten().for_each(|c| *c *= p / own);
+        }
+    }
+    let Some(pcts) = pcts.into_iter().collect::<Option<Vec<f32>>>() else { return };
+    if pcts.iter().any(|p| *p <= 0.0) {
+        return;
+    }
+    let sum: f32 = pcts.iter().sum();
+    let own_width = t.props.width_pct.is_some_and(|p| p > 0.0) || t.props.width.is_some_and(|w| w > 0.0);
+    // A table with its own width is scaled to it afterwards; any positive total will do. A fixed
+    // table without one keeps its grid's width.
+    let total = if own_width || t.props.fixed { grid.iter().sum() } else { avail };
+    if !sum.is_finite() || sum <= 0.0 || !total.is_finite() || total <= 0.0 {
+        return;
+    }
+    if sum <= 100.0 {
+        let shares: Vec<f32> = pcts.iter().map(|p| total * (p / sum)).collect();
+        // A grid Word wrote from these same percentages is within its rounding of them (whole
+        // twips, and percentages in fiftieths): it is kept exactly. Rebuilt, a column could come
+        // out a few hundredths of a point narrower and wrap its text differently (#6575).
+        let rounding = 0.05 + total * 0.0002;
+        if grid.iter().zip(&shares).all(|(g, s)| (g - s).abs() <= rounding) {
+            return;
+        }
+        grid.copy_from_slice(&shares);
+        return;
+    }
+    // A grid too narrow for the floor in every column shares its width out instead, so the table
+    // keeps it.
+    let floor = if t.props.fixed { FIXED_PCT_MIN_COLUMN.min(total / pcts.len() as f32) } else { 0.0 };
+    grid.copy_from_slice(&overfull_shares(&pcts, total, floor));
+}
+
+/// Over 100%, as Word lays it out: the columns take their shares left to right until the table's
+/// width runs out; the column it runs out in takes what is left, and those after it nothing. In an
+/// autofit table autofit then widens them to their longest words at the others' expense. In a
+/// fixed table they keep `floor` each, their text clipped, and the shares are of what is left
+/// once those are set aside.
+fn overfull_shares(pcts: &[f32], total: f32, floor: f32) -> Vec<f32> {
+    let mut starved = 0;
+    loop {
+        let room = (total - floor * starved as f32).max(0.0);
+        let mut used = 0.0;
+        let mut short = 0;
+        let widths: Vec<f32> = pcts
+            .iter()
+            .map(|p| {
+                let w = (room * p / 100.0).min(room - used);
+                if w < floor || w <= 0.0 {
+                    short += 1;
+                    return floor;
+                }
+                used += w;
+                w
+            })
+            .collect();
+        // More columns starved than were set aside for: set aside for them and share again.
+        if short <= starved || starved >= pcts.len() {
+            return widths;
+        }
+        starved = short;
+    }
+}
+
+/// The narrowest a fixed table's columns get when the percentages before them fill the table
+/// (measured in Word: 2 pt, with or without a table width).
+const FIXED_PCT_MIN_COLUMN: f32 = 2.0;
+
 /// Word's autofit for a table whose widths may follow its content (`tblLayout` not fixed).
 /// - With no preferred width anywhere (the table's and every cell's automatic) the columns come
 ///   from their content alone: each its widest line if they all fit in `avail`, else shared out
@@ -1033,9 +2171,203 @@ fn autofit(grid: &mut [f32], content: &[(f32, f32)], t: &Table, avail: f32) {
     if short < 0.01 {
         return;
     }
-    let spare: f32 = grid.iter().zip(content).map(|(w, c)| (*w - c.0).max(0.0)).sum();
-    let give = (short / spare.max(0.01)).min(1.0);
+    // Donors give equal widths until they reach their own content minimum.
+    let mut rooms: Vec<_> = grid.iter().zip(content).map(|(w, c)| *w - c.0).filter(|room| *room > 0.0).collect();
+    rooms.sort_by(f32::total_cmp);
+    let mut remaining = short;
+    let mut share = 0.0;
+    for (i, room) in rooms.iter().enumerate() {
+        share = remaining / (rooms.len() - i) as f32;
+        if share <= *room {
+            break;
+        }
+        remaining -= room;
+    }
     for (w, c) in grid.iter_mut().zip(content) {
-        *w = if *w < c.0 { c.0 } else { *w - (*w - c.0) * give };
+        *w = if *w < c.0 { c.0 } else { *w - (*w - c.0).min(share) };
+    }
+}
+
+#[cfg(test)]
+mod merged_min_height_tests {
+    use super::*;
+
+    // The vertical merge used by turned-text layout in #6529, with three rows
+    // in the right-hand column and a fourth row outside the merge.
+    fn three_row_merge() -> Table {
+        let mut table = Table::new(4, 2, 100.0);
+        for (row, (merge, height)) in
+            table.rows.iter_mut().zip([(VMerge::Restart, 24.0), (VMerge::Continue, 32.0), (VMerge::Continue, 40.0), (VMerge::None, 64.0)])
+        {
+            row.cells[1].props.vmerge = merge;
+            row.props.height_rule = HeightRule::AtLeast;
+            row.props.height = Some(height);
+        }
+        table
+    }
+
+    #[test]
+    fn merged_min_height_sums_all_three_rows() {
+        assert_eq!(merged_min_height(&three_row_merge(), 0, 1), Some(96.0));
+    }
+
+    #[test]
+    fn merged_min_height_requires_a_restart_followed_by_a_continuation() {
+        let mut table = three_row_merge();
+        assert_eq!(merged_min_height(&table, 1, 1), None, "a continuation is not a restart");
+        table.rows[1].cells[1].props.vmerge = VMerge::None;
+        assert_eq!(merged_min_height(&table, 0, 1), None, "a continuation below a gap does not count");
+    }
+
+    #[test]
+    fn merged_min_height_requires_valid_at_least_heights_throughout() {
+        let mut table = three_row_merge();
+        for i in 0..3 {
+            let original = table.rows[i].props.clone();
+            for (rule, height) in [
+                (HeightRule::Auto, Some(32.0)),
+                (HeightRule::Exact, Some(32.0)),
+                (HeightRule::AtLeast, None),
+                (HeightRule::AtLeast, Some(0.0)),
+                (HeightRule::AtLeast, Some(-1.0)),
+                (HeightRule::AtLeast, Some(f32::INFINITY)),
+                (HeightRule::AtLeast, Some(f32::NAN)),
+            ] {
+                table.rows[i].props.height_rule = rule;
+                table.rows[i].props.height = height;
+                assert_eq!(merged_min_height(&table, 0, 1), None, "row {i}: {rule:?}, {height:?}");
+            }
+            table.rows[i].props = original;
+        }
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+
+    #[test]
+    fn autofit_shares_donor_loss() {
+        crate::test_fonts();
+        let table = Table::new(1, 4, 260.0);
+        let mut grid = [30.0, 120.0, 20.0, 90.0];
+        let content = [(28.0, 28.0), (40.0, 120.0), (40.0, 40.0), (30.0, 90.0)];
+        autofit(&mut grid, &content, &table, 260.0);
+        assert_eq!(grid, [28.0, 111.0, 40.0, 81.0]);
+    }
+
+    /// #5074 review (and #6575): a grid Word wrote from the cells' percentages is kept exactly,
+    /// while one that is off by more than Word's rounding is rebuilt from them.
+    #[test]
+    fn a_grid_matching_its_percentages_is_kept() {
+        let mut t = Table::new(1, 3, 300.0);
+        t.props.width = Some(300.0);
+        for (cell, p) in t.rows[0].cells.iter_mut().zip([33.32, 33.34, 33.34]) {
+            cell.props.width = None;
+            cell.props.width_pct = Some(p);
+        }
+        let mut grid = [99.95, 100.05, 100.0];
+        apply_pct_widths(&t, &mut grid, 468.0);
+        assert_eq!(grid, [99.95, 100.05, 100.0], "kept");
+        let mut stale = [90.0, 110.0, 100.0];
+        apply_pct_widths(&t, &mut stale, 468.0);
+        assert!(stale.iter().zip([99.96, 100.02, 100.02]).all(|(g, w)| (g - w).abs() < 0.01), "rebuilt: {stale:?}");
+    }
+
+    #[test]
+    fn autofit_exhausts_donors() {
+        crate::test_fonts();
+        let table = Table::new(1, 2, 50.0);
+        let mut grid = [30.0, 20.0];
+        autofit(&mut grid, &[(25.0, 25.0), (40.0, 40.0)], &table, 50.0);
+        assert_eq!(grid, [25.0, 40.0]);
+    }
+
+    #[test]
+    fn rows_outrank_grid_total() {
+        let mut table = Table::new(3, 4, 400.0);
+        let rows = [vec![(4, 400.0)], vec![(2, 150.0), (1, 200.0), (1, 50.0)], vec![(1, 60.0), (1, 90.0), (2, 250.0)]];
+        for (row, widths) in table.rows.iter_mut().zip(rows) {
+            row.cells.truncate(widths.len());
+            for (cell, (span, width)) in row.cells.iter_mut().zip(widths) {
+                cell.props.span = span;
+                cell.props.width = Some(width);
+            }
+        }
+        table.grid = vec![100.0, 200.0, 250.0, 100.0];
+        table.props.width = Some(400.0);
+        let mut grid = table.grid.clone();
+
+        apply_cell_widths(&table, &mut grid);
+        assert_eq!(grid, [60.0, 90.0, 200.0, 50.0]);
+
+        table.props.fixed = true;
+        grid.copy_from_slice(&table.grid);
+        apply_cell_widths(&table, &mut grid);
+        assert_eq!(grid, [100.0, 200.0, 250.0, 100.0], "a fixed table keeps its grid");
+    }
+
+    #[test]
+    fn grid_before_row_keeps_grid() {
+        let mut table = Table::new(2, 3, 300.0);
+        let cell_widths = [80.0, 100.0, 120.0];
+        for row in &mut table.rows {
+            for (cell, width) in row.cells.iter_mut().zip(cell_widths) {
+                cell.props.width = Some(width);
+            }
+        }
+        table.grid = vec![150.0, 150.0, 150.0];
+        table.props.width = Some(300.0);
+        assert_eq!(stale_grid_widths(&table, &table.grid).as_deref(), Some(cell_widths.as_slice()));
+
+        // Omit the first grid column. The cells still end at the same two edges as row one.
+        let row = &mut table.rows[1];
+        row.cells.remove(0);
+        row.props.grid_before = 1;
+        row.props.w_before = Some(cell_widths[0]);
+        assert_eq!(stale_grid_widths(&table, &table.grid), None);
+    }
+
+    #[test]
+    fn grid_after_row_keeps_grid() {
+        let mut table = Table::new(2, 3, 300.0);
+        for row in &mut table.rows {
+            for cell in &mut row.cells {
+                cell.props.width = Some(100.0);
+            }
+        }
+        table.rows[1].props.grid_after = 1;
+        table.grid = vec![150.0, 150.0, 150.0];
+        table.props.width = Some(300.0);
+        let mut grid = table.grid.clone();
+
+        apply_cell_widths(&table, &mut grid);
+        assert_eq!(grid, [150.0, 150.0, 150.0]);
+    }
+
+    #[test]
+    fn disagreeing_row_edges_keep_grid() {
+        let mut table = Table::new(2, 3, 300.0);
+        for (cell, width) in table.rows[0].cells.iter_mut().zip([100.0, 100.0, 100.0]) {
+            cell.props.width = Some(width);
+        }
+        for (cell, width) in table.rows[1].cells.iter_mut().zip([120.0, 80.0, 100.0]) {
+            cell.props.width = Some(width);
+        }
+        table.grid = vec![150.0, 150.0, 150.0];
+        table.props.width = Some(300.0);
+        let mut grid = table.grid.clone();
+
+        apply_cell_widths(&table, &mut grid);
+        assert_eq!(grid, [150.0, 150.0, 150.0]);
+    }
+
+    #[test]
+    fn autofit_keeps_fitting_widths() {
+        crate::test_fonts();
+        let table = Table::new(1, 3, 120.0);
+        let mut grid = [30.0, 40.0, 50.0];
+        autofit(&mut grid, &[(10.0, 10.0), (20.0, 20.0), (30.0, 30.0)], &table, 120.0);
+        assert_eq!(grid, [30.0, 40.0, 50.0]);
     }
 }
