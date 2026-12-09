@@ -511,14 +511,16 @@ fn projector_leading_or_non_final_fallback_is_withheld_as_unresolved() {
         );
     }
 
-    // Unclosed AlternateContent after leading Fallback -> FallbackOrder, never emitted as selected.
+    // Unclosed AlternateContent after leading Fallback -> FallbackOrder first (never emitted as
+    // selected), then a read error once replayed EOF is reached with elements still open.
     let unclosed = format!(
         r#"<w:sectPr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><w:headerReference r:id="rId1"/></mc:Fallback>"#
     );
     let mut unclosed_proj = MceProjector::new(&unclosed);
-    let unclosed_steps = project_with_ref(&mut unclosed_proj).expect("unclosed fallback");
+    assert!(matches!(unclosed_proj.next_event().expect("unclosed sectPr"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(unclosed_proj.next_event().expect("unclosed fallback order"), ProjectedEvent::Unresolved(UnresolvedReason::FallbackOrder)));
     assert!(unclosed_proj.saw_unresolved());
-    assert_eq!(unclosed_steps, vec![Step::Start(NS_W.to_string(), "sectPr".to_string()), Step::Unresolved("FallbackOrder")]);
+    assert!(unclosed_proj.next_event().is_err(), "replayed EOF with unclosed elements must return Err");
 
     // Fallback-only AlternateContent (closed, sole branch) still emits cleanly.
     let fb_only_sectpr = format!(
@@ -1625,4 +1627,39 @@ fn projector_from_reader_depth_budget_counts_pre_adoption_ancestors() {
         r#"<w:body xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><inner></inner></mc:Fallback></mc:AlternateContent></w:body>"#
     );
     assert_adopted_depth_budget(&fb_xml, 3);
+}
+
+#[test]
+fn projector_eof_with_unclosed_elements_returns_read_error() {
+    // Plain unclosed root element: <root><child/> must return Err at EOF, never clean Event::Eof.
+    let mut p = MceProjector::new("<root><child/>");
+    assert!(matches!(p.next_event().expect("root"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(p.next_event().expect("child"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(p.next_event().is_err(), "EOF with open <root> must return a read error");
+    assert!(p.budget_exceeded().is_none());
+    assert!(matches!(p.next_event().expect("fused eof after err"), ProjectedEvent::Event(Event::Eof)));
+
+    // Unclosed element inside a skipped Choice branch still returns a read error at EOF.
+    let skipped_unclosed =
+        format!(r#"<w:p xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:mac="{NS_MAC11}"><mc:AlternateContent><mc:Choice Requires="mac"><w:unclosed>"#);
+    assert!(project(&skipped_unclosed).is_err(), "EOF inside unclosed skipped branch must return Err");
+
+    // Pre-adoption ancestor left unclosed at EOF via from_reader also returns a read error.
+    let mut reader = XmlReader::new("<root><child/>");
+    assert!(matches!(reader.read_event().expect("root"), Event::Start(_)));
+    let mut adopted = MceProjector::from_reader(reader, 64, 64);
+    assert!(matches!(adopted.next_event().expect("child"), ProjectedEvent::Event(Event::Empty(_))));
+    assert!(adopted.next_event().is_err(), "EOF with unclosed pre-adoption <root> must return Err");
+
+    // EOF during a Fallback probe preserves Unresolved(FallbackOrder) first, then returns a read
+    // error when replayed EOF is reached with elements still open.
+    let unclosed_fb = format!(
+        r#"<w:sectPr xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><mc:AlternateContent><mc:Fallback><w:headerReference r:id="rId1"/></mc:Fallback>"#
+    );
+    let mut fb_proj = MceProjector::new(&unclosed_fb);
+    assert!(matches!(fb_proj.next_event().expect("sectPr"), ProjectedEvent::Event(Event::Start(_))));
+    assert!(matches!(fb_proj.next_event().expect("fallback order"), ProjectedEvent::Unresolved(UnresolvedReason::FallbackOrder)));
+    assert!(fb_proj.saw_unresolved());
+    assert!(fb_proj.next_event().is_err(), "replayed EOF with unclosed AlternateContent/sectPr must return Err");
+    assert!(matches!(fb_proj.next_event().expect("fused eof"), ProjectedEvent::Event(Event::Eof)));
 }
