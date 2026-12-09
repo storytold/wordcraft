@@ -22628,6 +22628,32 @@ fn a_body_text_frame_respects_its_anchors() {
     assert!(at.top > 180.0, "margin-anchored frame should remain in body flow: {}", at.top);
 }
 
+/// A page-anchored body frame with no vertical offset or alignment (`<w:framePr w:wrap="around"/>`,
+/// which reads as page anchors at 0) stays where its paragraph is: consecutive ones one below the
+/// other, not all at the page's top edge (#10287).
+#[test]
+fn a_body_frame_with_no_vertical_position_stays_in_the_flow() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let mut d = Document::new();
+    let texts = ["Body 1", "Body 2", "Body 3", "Framed 1", "Framed 2", "Framed 3", "After 1"];
+    for (i, text) in texts.iter().enumerate() {
+        let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        if text.starts_with("Framed") {
+            p.props.frame = Some(TextFrame { h_anchor: "page".into(), v_anchor: "page".into(), wrap: "around".into(), ..Default::default() });
+        }
+        d.insert_block(StoryRef::Body, &Path::top(i), (*wordcraft_doc::para_block(p)).clone()).unwrap();
+    }
+    let l = lay(&d);
+    let at = |i: usize| l.caret(&Pos { story: StoryRef::Body, path: Path::top(i), off: 0 }).unwrap();
+    for i in 3..texts.len() {
+        assert!(at(i).top > at(i - 1).top, "{:?} at {} is not below {:?} at {}", texts[i], at(i).top, texts[i - 1], at(i - 1).top);
+    }
+    for (i, text) in texts.iter().enumerate().filter(|(_, t)| t.starts_with("Framed")) {
+        assert!((at(i).x - at(0).x).abs() < 0.5, "{text:?} starts at {}, the body at {}", at(i).x, at(0).x);
+    }
+}
+
 /// Body text after a page-anchored text frame wraps around the frame as its wrap mode says:
 /// below it for `notBeside`, beside it for `around`.
 #[test]

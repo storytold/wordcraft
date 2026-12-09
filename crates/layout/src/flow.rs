@@ -99,6 +99,9 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
     }
 }
 
+/// A body frame anchored to the page, placed at its page position. One with no vertical offset or
+/// alignment (`<w:framePr w:wrap="around"/>` reads as page anchors at 0) stays where its
+/// paragraph is, in the text flow, as Word lays it out (#10287).
 fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize) -> bool {
     if pb.web {
         return false;
@@ -107,9 +110,12 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     if fr.h_anchor != "page" || fr.v_anchor != "page" {
         return false;
     }
+    let float = frame_float(&fr);
+    if fr.y.abs() < 0.01 && float.v_align.is_none() {
+        return false;
+    }
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
-    let float = frame_float(&fr);
     let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let height = |text: f32| fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
     // Each layout after the first counts its automatic equation numbers from where the first did.
