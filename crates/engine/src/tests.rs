@@ -6922,9 +6922,12 @@ fn toc_number_tab_follows_the_number() {
     }
     let mut s = numbered_toc(|_| {});
     check(&mut s, "built", |_| true);
-    // An update reuses the level's first stop, which a wider number ("10.") still fits.
+    // An update reuses the level's first stop, which a wider number ("2." in a font with
+    // proportional digits, "10.") still fits: only that first entry, and the level-2 entries with
+    // stops of their own, get the full 11 pt.
+    let own_stop = |t: &str| t.starts_with("1.\t") || t.starts_with("a.\t");
     run(&mut s, "references.updateToc", json!({}));
-    check(&mut s, "updated", |t| !t.starts_with("10."));
+    check(&mut s, "updated", own_stop);
     // A hanging indent the number ends past, and a style stop before the number's end, don't
     // serve the number's tab.
     let mut s = numbered_toc(|st| {
@@ -6953,7 +6956,7 @@ fn toc_number_tab_follows_the_number() {
         }
     }
     run(&mut s, "references.updateToc", json!({}));
-    check(&mut s, "style stop cleared", |t| !t.starts_with("10."));
+    check(&mut s, "style stop cleared", own_stop);
     // A hanging indent past the number, and a style stop of its own, do: no stop is added.
     let own = TabStop { pos: 60.0, align: TabAlign::Left, leader: TabLeader::None };
     let s = numbered_toc(|st| {
