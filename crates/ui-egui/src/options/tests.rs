@@ -700,6 +700,150 @@ fn agents_page_has_one_heading() {
     assert_eq!(titles, 2, "the page's group and its title, no second heading");
 }
 
+/// Without the suite's AI-MCP flag the Agents page carries the person's own consent: a checkbox named
+/// by its label, off until the person turns it on, here by keyboard.
+#[test]
+fn agents_page_lets_the_person_turn_on_agents_without_the_flag() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    const LABEL: &str = "Let AI agents use this window";
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    let toggled = |h: &egui_kittest::Harness<'static, WordApp>| h.get_by_role_and_label(Role::CheckBox, LABEL).accesskit_node().toggled();
+    assert_eq!(toggled(&h), Some(Toggled::False), "off until the person turns it on");
+    assert!(!h.state().ui.integrations.connect_agents);
+    h.get_by_role_and_label(Role::CheckBox, LABEL).focus();
+    options_frames(&mut h, 1);
+    h.key_press(egui::Key::Space);
+    options_frames(&mut h, 3);
+    assert!(h.state().ui.integrations.connect_agents, "Space turns it on");
+    assert_eq!(toggled(&h), Some(Toggled::True));
+}
+
+/// An automation client never lets agents in by itself: a click it sends on Let AI agents use this
+/// window (an agent's `click` over the agent link, a `--control` script's `ui.click`) changes
+/// nothing, and the page says why.
+#[test]
+fn an_injected_click_never_lets_agents_in() {
+    use craft::ui::runtime::windows::WindowHost;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT as _, Queryable};
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    let at = h.get_by_role_and_label(Role::CheckBox, "Let AI agents use this window").rect().center();
+    let ctx = h.ctx.clone();
+    let (req, _reply) = craft::automation::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
+    let _ = crate::control::handle(h.state_mut(), &ctx, &req);
+    let host = WindowHost::of(&ctx);
+    for _ in 0..200 {
+        options_frames(&mut h, 1);
+        if host.injected_idle() {
+            break;
+        }
+    }
+    host.end_injection();
+    options_frames(&mut h, 3);
+    assert!(!h.state().ui.integrations.connect_agents, "the injected click left agents out");
+    let notice = h.query_by_label_contains("Only you can change these settings").expect("and the page says why");
+    assert_ne!(notice.accesskit_node().live(), egui::accesskit::Live::Off, "announced through a live region");
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    options_frames(&mut h, 3);
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    options_frames(&mut h, 3);
+    assert!(h.query_by_label_contains("Only you can change these settings").is_none(), "gone once the person left the page");
+}
+
+/// The Agents page on Let AI agents use this window, with agents let in.
+fn agents_page_let_in() -> egui_kittest::Harness<'static, WordApp> {
+    let mut a = app();
+    a.ui.integrations.connect_agents = true;
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    h
+}
+
+/// An agent can't keep the person from turning agents off: the person's own Space on Let AI agents
+/// use this window while an automation client floods the window with typing (so the person's key
+/// shares a pass with the client's input) still turns it off.
+#[test]
+fn the_person_turns_agents_off_while_an_agent_floods_the_window() {
+    use craft::ui::runtime::windows::WindowHost;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    const LABEL: &str = "Let AI agents use this window";
+    let mut h = agents_page_let_in();
+    h.get_by_role_and_label(Role::CheckBox, LABEL).focus();
+    options_frames(&mut h, 1);
+    let ctx = h.ctx.clone();
+    // One step a frame, so the client's typing outlasts the frames below.
+    let replies: Vec<_> = (0..50)
+        .map(|_| {
+            let (req, reply) = craft::automation::control::ControlRequest::new("ui.type", json!({"text": "x"}));
+            let _ = crate::control::handle(h.state_mut(), &ctx, &req);
+            reply
+        })
+        .collect();
+    options_frames(&mut h, 3);
+    let host = WindowHost::of(&ctx);
+    assert!(!host.injected_idle(), "the client is still typing");
+    h.key_press(egui::Key::Space);
+    options_frames(&mut h, 3);
+    assert!(!h.state().ui.integrations.connect_agents, "the person's Space turned agents off");
+    host.end_injection();
+    drop(replies);
+}
+
+/// Turning agents off applies even from a client's own click (it only gives up its access); what
+/// lets agents in is what an injected click can't change ([`an_injected_click_never_lets_agents_in`]).
+#[test]
+fn an_injected_click_may_turn_agents_off() {
+    use craft::ui::runtime::windows::WindowHost;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = agents_page_let_in();
+    let at = h.get_by_role_and_label(Role::CheckBox, "Let AI agents use this window").rect().center();
+    let ctx = h.ctx.clone();
+    let (req, _reply) = craft::automation::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
+    let _ = crate::control::handle(h.state_mut(), &ctx, &req);
+    let host = WindowHost::of(&ctx);
+    for _ in 0..200 {
+        options_frames(&mut h, 1);
+        if host.injected_idle() {
+            break;
+        }
+    }
+    host.end_injection();
+    options_frames(&mut h, 3);
+    assert!(!h.state().ui.integrations.connect_agents, "turned off");
+    assert!(h.query_by_label_contains("Only you can change these settings").is_none(), "and nothing was refused");
+}
+
 /// #7987: a hint sits under the setting it explains, not in a page footnote at the bottom.
 #[test]
 fn display_and_save_hints_sit_under_their_rows() {
@@ -787,4 +931,78 @@ fn empty_initials_box_paints_the_default_initials() {
         texts
     };
     assert!(shown().iter().any(|t| t == "ZQ"), "empty box paints the default initials");
+}
+
+#[test]
+fn interface_size_accepts_free_number_between_presets() {
+    use egui_kittest::kittest::Queryable;
+    fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out
+    }
+
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    assert!(h.state().ui.interface_size.is_auto());
+
+    let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:");
+    let auto_val = field.value().expect("Auto interface size should expose a value");
+    assert_eq!(auto_val.matches('%').count(), 1, "Auto face should contain one percent sign: {auto_val:?}");
+    let auto_texts = painted_texts(&h.output().shapes);
+    assert!(auto_texts.iter().any(|t| t == &auto_val), "Auto face should paint its value: {auto_texts:?}");
+    assert!(!auto_texts.iter().any(|t| t == "%"), "Auto face should not paint an extra % unit: {auto_texts:?}");
+
+    field.click();
+    options_frames(&mut h, 2);
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:").type_text("110");
+    h.key_press(egui::Key::Enter);
+    options_frames(&mut h, 3);
+
+    assert_eq!(h.state().ui.interface_size.percent(), Some(110), "free interface size 110% between 100% and 125%");
+    let manual_texts = painted_texts(&h.output().shapes);
+    assert!(manual_texts.iter().any(|t| t == "110%"), "manual 110% should paint with inline %: {manual_texts:?}");
+}
+
+#[test]
+fn interface_size_steps_from_auto_percent() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    assert!(h.state().ui.interface_size.is_auto());
+
+    let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:");
+    field.focus();
+    options_frames(&mut h, 1);
+    h.key_press(egui::Key::ArrowUp);
+    options_frames(&mut h, 3);
+
+    let stepped = h.state().ui.interface_size.percent().expect("stepping from Auto should set a manual percent");
+    assert!(stepped > 51, "stepping up from Auto should start from Auto size, got {stepped}%");
 }
