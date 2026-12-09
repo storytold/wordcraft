@@ -14071,6 +14071,28 @@ fn columns_before_a_continuous_break_are_balanced() {
     }
 }
 
+/// A continuous section on different paper (size, orientation or the landscape flag) starts
+/// a new page, as in Word; on the same paper it continues the page.
+#[test]
+fn continuous_section_on_different_paper_starts_a_new_page() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let doc_with_last = |start: SectionStart, page_w: f32, page_h: f32, landscape: bool| {
+        let mut d = Document::from_text("First section\nSecond section");
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::default());
+        d.last_section = SectionProps { start, page_w, page_h, landscape, ..Default::default() };
+        d
+    };
+    // Same paper: the second section continues on the page.
+    let l = lay(&doc_with_last(SectionStart::Continuous, 612.0, 792.0, false));
+    assert_eq!(l.pages.len(), 1, "same paper shares the page");
+    // Different paper: Word starts a new page.
+    for (w, h, landscape) in [(792.0, 612.0, true), (595.0, 842.0, false)] {
+        let l = lay(&doc_with_last(SectionStart::Continuous, w, h, landscape));
+        assert_eq!(l.pages.len(), 2, "new paper starts a page: {w}x{h}");
+        assert_eq!(para_boxes(&l)[1].0, 1, "the second section is on page 2: {w}x{h}");
+    }
+}
+
 /// #6829's case: Letter page, three columns, exact 14 pt lines. 135 one-line filler paragraphs,
 /// then P (5 lines, kept with the next) with `space_after` after it, then Q, then a section after
 /// Q starting continuously, so the columns of the section ending at Q are balanced.
