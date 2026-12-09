@@ -364,7 +364,7 @@ impl TableForm {
                 _ => "left",
             }
             .into(),
-            indent: fin(t.props.indent.unwrap_or(0.0)),
+            indent: fin(s.doc.styles.table_indent(&t.props)),
             wrapping: if t.props.float.is_some() { "around" } else { "none" }.into(),
             can_wrap: s.sel.focus.story == wordcraft_doc::StoryRef::Body && tp.0.len() == 1,
             rtl: t.props.bidi_visual,
