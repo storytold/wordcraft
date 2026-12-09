@@ -187,6 +187,8 @@ impl WordApp {
             quit_recheck: _,
             autosave: _,
             zotero: _,
+            // One Google account for the app; Drive origins are keyed by document id.
+            drive: _,
             ctx: _,
             read_aloud_error: _,
             saves_in_flight: _,
@@ -263,6 +265,7 @@ impl WordApp {
             status_count: _,
             scroll_speed: _,
             touchpad_scroll_speed: _,
+            google_drive: _,
             integrations: _,
             nav_pane: _,
             show_discord: _,
