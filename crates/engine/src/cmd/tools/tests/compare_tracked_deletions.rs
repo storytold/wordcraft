@@ -178,12 +178,17 @@ fn combine_preserves_preexisting_deletion_author_in_deleted_footnote() {
     assert_eq!(out_p.mark.del, Some(new_del), "unmarked paragraph mark in deleted footnote must get Combine Study's deletion index");
 }
 
-fn combine_docs(orig: &Document, rev: &Document, tag: &str) -> (Session, Value) {
+fn combine_docs_at_level(orig: &Document, rev: &Document, level: &str, tag: &str) -> (Session, Value) {
     let rev_path = save_temp_docx(rev, tag);
     let mut s = Session::new(orig.clone());
-    let res = s.run("review.combine", &json!({"path": rev_path.to_string_lossy(), "author": "Combine Study", "showIn": "new"})).unwrap();
+    let res =
+        s.run("review.combine", &json!({"path": rev_path.to_string_lossy(), "author": "Combine Study", "showIn": "new", "level": level})).unwrap();
     let _ = std::fs::remove_file(&rev_path);
     (s, res)
+}
+
+fn combine_docs(orig: &Document, rev: &Document, tag: &str) -> (Session, Value) {
+    combine_docs_at_level(orig, rev, "word", tag)
 }
 
 #[test]
@@ -521,6 +526,74 @@ fn combine_matched_paragraph_pending_deletion_does_not_acquire_insertion_index()
     combined_ins.run("review.nextChange", &json!({})).unwrap();
     combined_ins.run("review.accept", &json!({})).unwrap();
     assert_eq!(combined_ins.doc.plain_text(StoryRef::Body), "North\n\nSouth");
+}
+
+#[test]
+fn combine_replacement_with_pending_deleted_shared_text_preserves_both_endpoints() {
+    // 1. Plain-text replacement with isolated shared pending-deleted character ("b"):
+    //    at character level, collapse_noise_matches folds "b" into the replacement hunk;
+    //    at word level, the whole word is a replacement hunk. In both levels, Accept All
+    //    must match direct Accept All on the revised DOCX ("The xy audit.") and Reject All
+    //    must restore the original ("The abc audit.") without duplicating "b".
+    let orig_plain = Document::from_text("The abc audit.");
+    let rev_plain = doc_with_deleted_text("The xby audit.", "b");
+    assert_eq!(accept_all_text(&rev_plain, StoryRef::Body), "The xy audit.");
+
+    for level in ["character", "word"] {
+        let (combined, _) = combine_docs_at_level(&orig_plain, &rev_plain, level, &format!("combine-repl-plain-{level}"));
+        assert_all_revision_indices_valid(&combined.doc);
+        assert_eq!(accept_all_text(&combined.doc, StoryRef::Body), "The xy audit.", "Accept All mismatch for plain replacement at level={level}");
+        assert_eq!(
+            reject_all_text(&combined.doc, StoryRef::Body),
+            "The abc audit.",
+            "Reject All must not duplicate shared pending-deleted text at level={level}"
+        );
+    }
+
+    // 2. Expanded-field replacement: original "The preold audit.", revised "The pre<QUOTE new> audit."
+    //    with "pre" track-deleted. At both word and character levels, Accept All gives "The new audit."
+    //    (matching direct resolution of the revised DOCX) and Reject All gives "The preold audit.".
+    //    At word level, the Reviewing Pane must keep "preold " as its own deletion entry rather than
+    //    merging it with the revised deleted prefix into "preold pre".
+    let orig_field = Document::from_text("The preold audit.");
+    let mut rev_field = Session::new(Document::from_text("The pre audit."));
+    rev_field.author = "Prior Author".into();
+    rev_field
+        .doc
+        .para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .insert_object(
+            7,
+            InlineObject::Field { instr: "QUOTE new".into(), result: "new".into(), locked: true, dirty: false, code: false, form: String::new() },
+            &wordcraft_doc::CharProps::default(),
+        )
+        .unwrap();
+    rev_field.run("review.trackChanges", &json!({"value": true})).unwrap();
+    rev_field.run("select.text", &json!({"text": "pre"})).unwrap();
+    rev_field.run("text.delete", &json!({})).unwrap();
+    assert_eq!(accept_all_text(&rev_field.doc, StoryRef::Body), "The new audit.");
+
+    for level in ["word", "character"] {
+        let (mut combined, _) = combine_docs_at_level(&orig_field, &rev_field.doc, level, &format!("combine-repl-field-{level}"));
+        assert_all_revision_indices_valid(&combined.doc);
+        assert_eq!(
+            accept_all_text(&combined.doc, StoryRef::Body),
+            "The new audit.",
+            "Accept All mismatch for expanded-field replacement at level={level}"
+        );
+        assert_eq!(
+            reject_all_text(&combined.doc, StoryRef::Body),
+            "The preold audit.",
+            "Reject All must not duplicate deleted prefix before expanded field at level={level}"
+        );
+        if level == "word" {
+            let listed = combined.run("review.changes", &json!({})).unwrap();
+            let entries = listed.as_array().unwrap();
+            let del_entries: Vec<&Value> = entries.iter().filter(|e| e["kind"] == "delete").collect();
+            assert_eq!(del_entries.len(), 1, "expected one deletion entry for preold, got {listed}");
+            assert_eq!(del_entries[0]["text"], "preold ", "original deletion must not merge with revised deleted prefix: {listed}");
+        }
+    }
 }
 
 #[test]

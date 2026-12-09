@@ -2950,16 +2950,32 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
     }
 }
 
+/// How [`put_revised`] maps revised-side pending deletions under `review.combine`.
+#[derive(Clone, Copy)]
+struct RevisedDel {
+    /// Destination revision index for remapped pending deletions.
+    del: u32,
+    /// Whether pending-deleted revised segments retain `props.ins`: `false` for pure insertions
+    /// (keeping matched-paragraph pending deletions as pure deletes), and `true` inside a
+    /// replacement hunk paired with `Op::Del` (so Reject All drops the revised copy instead of
+    /// restoring both the deleted original span and the pending-deleted revised segment).
+    keep_ins: bool,
+}
+
 /// Segment properties for a revised run under `review.combine`: a pending-deleted revised run keeps
-/// its deletion index and does not also acquire `word_diff`'s insertion index, so matched-paragraph
-/// pending deletions stay pure deletions rather than dual-indexed insert+delete runs.
-fn revised_seg_props(props: &CharProps, src: &CharProps, del: u32) -> CharProps {
-    if src.del.is_some() { CharProps { ins: None, del: Some(del), ..props.clone() } } else { CharProps { del: None, ..props.clone() } }
+/// its deletion index and either clears `word_diff`'s insertion index (pure insertion) or retains
+/// it (replacement hunk paired with `Op::Del`).
+fn revised_seg_props(props: &CharProps, src: &CharProps, mode: RevisedDel) -> CharProps {
+    if src.del.is_some() {
+        CharProps { ins: if mode.keep_ins { props.ins } else { None }, del: Some(mode.del), ..props.clone() }
+    } else {
+        CharProps { del: None, ..props.clone() }
+    }
 }
 
 /// Emit a literal slice `range` of `b.text` at the end of `p`, splitting across `b`'s run
 /// boundaries so each sub-segment keeps its own pending deletion mark.
-fn put_literal_slice(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, range: std::ops::Range<usize>, props: &CharProps, del: u32) {
+fn put_literal_slice(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, range: std::ops::Range<usize>, props: &CharProps, mode: RevisedDel) {
     let idx = b_props.ranges.partition_point(|(r, _)| r.end <= range.start);
     let mut cursor = range.start;
     for (r, c) in b_props.ranges.get(idx..).unwrap_or_default() {
@@ -2971,7 +2987,7 @@ fn put_literal_slice(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, 
         if seg_start < seg_end
             && let Some(slice) = b.text.get(seg_start..seg_end)
         {
-            let seg_props = revised_seg_props(props, c, del);
+            let seg_props = revised_seg_props(props, c, mode);
             let at = p.len();
             let _ = p.insert_text(at, slice, &seg_props);
             cursor = seg_end;
@@ -2980,42 +2996,42 @@ fn put_literal_slice(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, 
     if cursor < range.end
         && let Some(slice) = b.text.get(cursor..range.end)
     {
-        let seg_props = revised_seg_props(props, b_props.mark, del);
+        let seg_props = revised_seg_props(props, b_props.mark, mode);
         let at = p.len();
         let _ = p.insert_text(at, slice, &seg_props);
     }
 }
 
 /// Add a revised token at the end of `p` with `props`, preserving per-run pending deletion
-/// boundaries when `preserve_del` is `Some(del)` (both for sub-token literal runs such as a
+/// boundaries when `preserve_del` is `Some(mode)` (both for sub-token literal runs such as a
 /// deleted word followed by a live space, and for tokens containing expanded inline objects such
 /// as fields or positional tabs).
-fn put_revised(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, t: Option<&Tok<'_>>, props: &CharProps, preserve_del: Option<u32>) {
-    let Some(del) = preserve_del else {
+fn put_revised(p: &mut Paragraph, b: &Paragraph, b_props: &SideProps<'_>, t: Option<&Tok<'_>>, props: &CharProps, preserve_del: Option<RevisedDel>) {
+    let Some(mode) = preserve_del else {
         put(p, t, props);
         return;
     };
     match t {
         Some(Tok::Text { text, range, spans }) if spans.is_empty() && b.text.get(range.clone()) == Some(text.as_str()) => {
-            put_literal_slice(p, b, b_props, range.clone(), props, del);
+            put_literal_slice(p, b, b_props, range.clone(), props, mode);
         }
         Some(Tok::Text { text, spans, .. }) if !spans.is_empty() => {
             for span in spans {
                 if span.is_marker {
                     let c = b_props.run_props_at(span.src.start);
-                    let seg_props = revised_seg_props(props, c, del);
+                    let seg_props = revised_seg_props(props, c, mode);
                     if let Some(slice) = text.get(span.text.clone()) {
                         let at = p.len();
                         let _ = p.insert_text(at, slice, &seg_props);
                     }
                 } else {
-                    put_literal_slice(p, b, b_props, span.src.clone(), props, del);
+                    put_literal_slice(p, b, b_props, span.src.clone(), props, mode);
                 }
             }
         }
         Some(Tok::Obj(o, range)) => {
             let c = b_props.run_props_at(range.start);
-            let seg_props = revised_seg_props(props, c, del);
+            let seg_props = revised_seg_props(props, c, mode);
             let at = p.len();
             let _ = p.insert_object(at, (*o).clone(), &seg_props);
         }
@@ -3087,41 +3103,51 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
-    let (mut i, mut j) = (0, 0);
-    for op in ops {
-        match op {
-            Op::Same => {
-                // Equal as compared (perhaps up to case or spacing): the revised text, but the
-                // formatting of the run it stands for. For a document revised side that is the
-                // revised run, as issue #3749 prescribes ("Copy unchanged tokens from the revised
-                // paragraph with their own properties"), recording a formatting revision when
-                // `ctx.opts.formatting` is enabled so Reject All restores the original formatting;
-                // a plain-text revised side has no runs to speak of, so the original run's
-                // formatting is kept instead.
-                let old_props = output_props(&mut a_props, ta.get(i), &fallback);
-                let props = if plain_revised {
-                    old_props
-                } else {
-                    let mut p_b = output_props(&mut b_props, tb.get(j), &fallback_b);
-                    p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
-                    p_b
-                };
-                put_revised(&mut p, b, &b_props, tb.get(j), &props, revised_preserve_del);
-                i += 1;
-                j += 1;
-            }
-            Op::Del => {
-                let props = output_props(&mut a_props, ta.get(i), &fallback);
-                put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
-                i += 1;
-            }
-            Op::Ins => {
-                let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback_b.clone());
-                let ins_props = CharProps { ins: Some(ctx.ins), ..props };
-                put_revised(&mut p, b, &b_props, tb.get(j), &ins_props, revised_preserve_del);
-                j += 1;
+    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+    while k < ops.len() {
+        if ops[k] == Op::Same {
+            // Equal as compared (perhaps up to case or spacing): the revised text, but the
+            // formatting of the run it stands for. For a document revised side that is the
+            // revised run, as issue #3749 prescribes ("Copy unchanged tokens from the revised
+            // paragraph with their own properties"), recording a formatting revision when
+            // `ctx.opts.formatting` is enabled so Reject All restores the original formatting;
+            // a plain-text revised side has no runs to speak of, so the original run's
+            // formatting is kept instead.
+            let old_props = output_props(&mut a_props, ta.get(i), &fallback);
+            let props = if plain_revised {
+                old_props
+            } else {
+                let mut p_b = output_props(&mut b_props, tb.get(j), &fallback_b);
+                p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
+                p_b
+            };
+            let mode = revised_preserve_del.map(|del| RevisedDel { del, keep_ins: false });
+            put_revised(&mut p, b, &b_props, tb.get(j), &props, mode);
+            i += 1;
+            j += 1;
+            k += 1;
+            continue;
+        }
+        let end = k + ops[k..].iter().take_while(|o| **o != Op::Same).count();
+        let hunk_has_del = ops[k..end].contains(&Op::Del);
+        let ins_mode = revised_preserve_del.map(|del| RevisedDel { del, keep_ins: hunk_has_del });
+        for &op in &ops[k..end] {
+            match op {
+                Op::Del => {
+                    let props = output_props(&mut a_props, ta.get(i), &fallback);
+                    put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
+                    i += 1;
+                }
+                Op::Ins => {
+                    let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback_b.clone());
+                    let ins_props = CharProps { ins: Some(ctx.ins), ..props };
+                    put_revised(&mut p, b, &b_props, tb.get(j), &ins_props, ins_mode);
+                    j += 1;
+                }
+                Op::Same => {}
             }
         }
+        k = end;
     }
     p
 }
