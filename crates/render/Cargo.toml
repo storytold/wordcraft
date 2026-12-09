@@ -20,3 +20,6 @@ log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 vello_cpu = { workspace = true, features = ["multithreading"] }
+
+[features]
+wingman = ["wordcraft-doc/wingman", "wordcraft-layout/wingman"]

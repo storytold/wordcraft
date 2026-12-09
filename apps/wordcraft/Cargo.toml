@@ -87,4 +87,4 @@ winsafe = { version = "=0.0.29", default-features = false, features = ["user", "
 
 [features]
 default = ["wingman"]
-wingman = []
+wingman = ["wordcraft-doc/wingman", "wordcraft-engine/wingman", "wordcraft-ui-egui/wingman"]

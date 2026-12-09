@@ -31,4 +31,4 @@ craft-zip = { workspace = true }
 
 [features]
 default = ["wingman"]
-wingman = []
+wingman = ["wordcraft-doc/wingman", "wordcraft-engine/wingman", "wordcraft-mcp/wingman", "wordcraft-render/wingman", "wordcraft-zotero/wingman"]

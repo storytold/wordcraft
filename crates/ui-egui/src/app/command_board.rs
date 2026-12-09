@@ -402,6 +402,7 @@ impl WordApp {
             let id = fired.command.id.as_str();
             let params = if fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
             let from_key = fired.source == FireSource::Key;
+            let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
 
             let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
             if from_key && id != "edit.pasteFormat" {
@@ -430,10 +431,11 @@ impl WordApp {
             if from_key && result.is_ok() {
                 crate::announce::after_shortcut(self, id, ctx);
             }
+            let took_comment_focus = empty_comment && result.is_ok();
             if let Err(error) = result {
                 log::debug!("command {id}: {error}");
             }
-            if !from_key && !id.starts_with("ui.") {
+            if !from_key && !id.starts_with("ui.") && !took_comment_focus {
                 self.canvas.focus_page(ctx);
             }
             if painter_release.is_some()

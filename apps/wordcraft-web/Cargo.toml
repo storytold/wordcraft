@@ -40,4 +40,4 @@ craft = { workspace = true, features = ["settings-testing"] }
 
 [features]
 default = ["wingman"]
-wingman = []
+wingman = ["wordcraft-doc/wingman", "wordcraft-engine/wingman", "wordcraft-ui-egui/wingman"]

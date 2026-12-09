@@ -28,5 +28,5 @@ image = { workspace = true }
 craft-zip = { workspace = true }
 
 [features]
-default = ["wingman"]
-wingman = []
+default = []
+wingman = ["wordcraft-doc/wingman"]
