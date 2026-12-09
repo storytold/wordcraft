@@ -3547,9 +3547,10 @@ fn web_save_keeps_the_opened_word_format() {
     let last_save = || saved(&files).pop().map(|(request, bytes)| (request.file_name.unwrap_or_default(), bytes)).unwrap();
     // A browser save goes back under the opened file's own name (S-L159: the host's files service,
     // not the app, says whether the page holds it); a Word 97-2003 file is the one that can't be
-    // written back (`host_save_of_a_legacy_word_file_writes_a_docx`).
+    // written back (`host_save_of_a_legacy_word_file_writes_a_docx`), and a format that doesn't
+    // keep everything goes to a new .docx (`host_save_of_a_lossy_format_is_save_as_to_docx`).
     for (opened, expect) in
-        [("m.docm", "m.docm"), ("t.DOTM", "t.DOTM"), ("t.dotx", "t.dotx"), ("notes.odt", "notes.odt"), ("readme.txt", "readme.txt")]
+        [("m.docm", "m.docm"), ("t.DOTM", "t.DOTM"), ("t.dotx", "t.dotx"), ("notes.odt", "notes.odt"), ("readme.txt", "readme.docx")]
     {
         a.session.path = Some(opened.into());
         a.run("file.save", json!({})).unwrap();
