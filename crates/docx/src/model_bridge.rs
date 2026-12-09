@@ -245,8 +245,8 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
     document.numbering = Arc::new(convert((*numbering).clone())?);
     document.comments = convert(comments)?;
     document.revisions = convert(revisions)?;
-    // The shared model keeps an omitted `compatibilityMode` as `None` (Word 2007 rules); the app model has no `None`.
-    let compat_mode = settings.effective_compat_mode();
+    // Shared settings omit the field when unset; app snapshots missing it default to the current mode.
+    let compat_mode = settings.compat_mode;
     document.settings = convert(settings)?;
     document.settings.compat_mode = compat_mode;
     document.core = convert(core)?;

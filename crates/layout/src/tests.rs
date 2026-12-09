@@ -250,7 +250,7 @@ enum SpacingLocation {
 
 fn legacy_table_gap(mode: u32, allow: bool, location: SpacingLocation) -> f32 {
     let mut d = Document::new();
-    d.settings.compat_mode = mode;
+    d.settings.compat_mode = Some(mode);
     d.settings.allow_space_of_same_style_in_table = allow;
     let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
     let mut a = wordcraft_doc::Paragraph::with_text("Alpha probe", chr.clone());
@@ -299,7 +299,7 @@ fn legacy_table_gap(mode: u32, allow: bool, location: SpacingLocation) -> f32 {
 fn legacy_table_outdent_ignores_the_first_cells_own_margin() {
     let text_x = |mode: u32| {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut table = Table::new(1, 2, 400.0);
         table.props.style = None;
         table.props.cell_margins = Some([0.0, 1.0, 0.0, 0.0]);
@@ -329,7 +329,7 @@ fn legacy_table_outdent_ignores_the_first_cells_own_margin() {
 fn legacy_table_outdent_depends_on_an_explicit_indent() {
     let text_x = |mode: u32, indent: Option<f32>, table_margin: f32, first_cell_margin: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut table = Table::new(1, 2, 400.0);
         table.props.style = None;
         table.props.indent = indent;
@@ -377,7 +377,7 @@ fn legacy_table_outdent_depends_on_an_explicit_indent() {
 fn legacy_table_outdent_stays_for_a_table_with_a_style() {
     let text_x = |mode: u32, style: Option<&str>| {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut table = Table::new(1, 2, 400.0);
         table.props.style = style.map(Into::into);
         table.props.indent = None;
@@ -498,7 +498,7 @@ fn contextual_spacing_drops_the_space_after_a_cells_last_normal_paragraph() {
     // Where `allowSpaceOfSameStyleInTable` keeps same-style space in cells (modes 11/12/14), the
     // 12 pt stays.
     let mut legacy = Document::new();
-    legacy.settings.compat_mode = 14;
+    legacy.settings.compat_mode = Some(14);
     legacy.settings.allow_space_of_same_style_in_table = true;
     let gap = cell_end_gap_in(legacy, "Normal", true, None, None, "Beta probe");
     assert!((gap - kept).abs() < 0.01, "legacy {gap}, kept {kept}");
@@ -813,7 +813,7 @@ fn reading_layout_preserves_table_width_with_an_excessive_indent() {
     for rtl in [false, true] {
         let frame = |indent, view| {
             let mut doc = Document::from_text("Before.");
-            doc.settings.compat_mode = 15;
+            doc.settings.compat_mode = Some(15);
             let mut table = Table::new(2, 4, 468.0);
             table.props.fixed = true;
             table.props.indent = Some(indent);
@@ -2098,7 +2098,7 @@ fn a_right_or_centre_tab_past_the_margin_ends_at_the_indent_from_word_2013() {
     use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
     let end_at = |mode: u32, align: TabAlign, indent_right: f32, pos: f32| {
         let mut d = Document::from_text("Entry\t12");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
             p.tabs = Some(vec![TabStop { pos, align, leader: TabLeader::Dot }]);
             p.indent_right = Some(indent_right);
@@ -2292,7 +2292,7 @@ fn a_left_tab_behind_a_float_keeps_its_text_on_the_row() {
     // spaces after the tabs.
     let spaced = |lead: &str, tabs: usize, gap: usize, x: f32, compat: u32| {
         let mut d = Document::from_text(&format!("{lead}{}{}Right", "\t".repeat(tabs), " ".repeat(gap)));
-        d.settings.compat_mode = compat;
+        d.settings.compat_mode = Some(compat);
         let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x, ..Default::default() };
         d.insert_object(&Pos::body(0, 0), picture(150.0, 60.0, float), &Default::default()).unwrap();
         let l = lay(&d);
@@ -2337,7 +2337,7 @@ fn a_left_tab_behind_a_float_keeps_its_text_on_the_row() {
 fn text_after_tabs_behind_floats_skips_a_span_that_ends_before_it() {
     use wordcraft_doc::para::{Anchor, Float, Wrap};
     let mut d = Document::from_text(&format!("Left{}Right", "\t".repeat(10)));
-    d.settings.compat_mode = 14;
+    d.settings.compat_mode = Some(14);
     // Floats at 150..250 and 290..330 leave spans 0..150, 250..290 and 330..468.
     for (x, w) in [(290.0, 40.0), (150.0, 100.0)] {
         let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x, ..Default::default() };
@@ -2365,7 +2365,7 @@ fn a_left_tab_past_the_row_beside_a_float_wraps_with_its_text() {
     use wordcraft_doc::para::{Anchor, Float, Wrap};
     use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
     let mut d = Document::from_text("Name\tPage");
-    d.settings.compat_mode = 14;
+    d.settings.compat_mode = Some(14);
     d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
         p.tabs = Some(vec![TabStop { pos: 500.0, align: TabAlign::Left, leader: TabLeader::None }])
     })
@@ -6013,7 +6013,7 @@ fn word_2003_indent_lefts(
     para: &dyn Fn(&mut ParaProps),
 ) -> (Vec<f32>, Option<f32>) {
     let mut d = Document::from_text(&"Words beside the picture here. ".repeat(20));
-    d.settings.compat_mode = mode;
+    d.settings.compat_mode = Some(mode);
     d.settings.do_not_suppress_indentation = rules;
     let num = numbered.then(|| Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered));
     d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
@@ -8910,7 +8910,7 @@ fn an_inline_picture_moves_with_its_runs_position() {
 fn bare_turned_inline_picture_keeps_its_frame() {
     let room = |rot: f32, bare_turn: bool, compat: u32| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = compat;
+        d.settings.compat_mode = Some(compat);
         let float = wordcraft_doc::para::Float { rot, bare_turn, ..Default::default() };
         if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(0).map(std::sync::Arc::make_mut) {
             p.insert_object(0, picture(120.0, 60.0, float), &Default::default()).unwrap();
@@ -9095,7 +9095,7 @@ fn cell_margins_are_where_cell_text_starts() {
 fn justified_lines(text: &str, compat_mode: u32, align: Align) -> (usize, Vec<f32>) {
     let mut d = Document::from_text(text);
     in_wrap_test_font(&mut d);
-    d.settings.compat_mode = compat_mode;
+    d.settings.compat_mode = Some(compat_mode);
     d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.align = Some(align)).unwrap();
     let l = lay(&d);
     let mut ends = Vec::new();
@@ -9191,7 +9191,7 @@ fn justified_spaces_shrink_a_quarter_at_most_and_by_the_word() {
     let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
     let para = |text: &str, align: Align, right: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps { align: Some(align), indent_right: Some(right), ..Default::default() };
         d.body = vec![wordcraft_doc::para_block(p)];
@@ -9246,7 +9246,7 @@ fn overruns_with_the_whole_run(word: &str, run: usize) {
     let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
     let para = |text: &str, align: Align, right: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps { align: Some(align), indent_right: Some(right), ..Default::default() };
         d.body = vec![wordcraft_doc::para_block(p)];
@@ -9302,7 +9302,7 @@ fn justified_line_with_a_tab_shrinks_only_the_spaces_after_it() {
     let tab_at = 200.0;
     let para = |text: &str, right: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps {
             align: Some(Align::Justify),
@@ -9377,7 +9377,7 @@ fn justified_line_with_multiple_tabs_shrinks_only_spaces_after_last_tab() {
     let tab2_at = 240.0;
     let para = |text: &str, right: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps {
             align: Some(Align::Justify),
@@ -9454,7 +9454,7 @@ fn justified_line_with_tab_and_no_spaces_after_it_does_not_shrink() {
     let tab_at = 200.0;
     let para = |text: &str, right: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps {
             align: Some(Align::Justify),
@@ -9510,7 +9510,7 @@ fn justified_lines_with_tab_shrink_spaces_in_word_2013_mode() {
     let tab_at = 36.0; // default 0.5" tab stop
     let para = |text: &str, right: f32, mode: u32| {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps { align: Some(Align::Justify), indent_right: Some(right), ..Default::default() };
         d.body = vec![wordcraft_doc::para_block(p)];
@@ -9562,7 +9562,7 @@ fn justified_line_with_leading_tab_shrinks_spaces() {
     let tab_at = 36.0; // default 0.5" tab stop
     let para = |text: &str, right: f32| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps { align: Some(Align::Justify), indent_right: Some(right), ..Default::default() };
         d.body = vec![wordcraft_doc::para_block(p)];
@@ -9598,7 +9598,7 @@ fn justified_line_with_non_left_tab_preserves_anchor_and_does_not_shrink() {
     let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
     let para = |text: &str, right: f32, tabs: Vec<TabStop>| {
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
         p.props = ParaProps { align: Some(Align::Justify), indent_right: Some(right), tabs: Some(tabs), ..Default::default() };
         d.body = vec![wordcraft_doc::para_block(p)];
@@ -11131,7 +11131,7 @@ fn compatibility_mode_decides_where_a_table_s_edge_sits() {
     use wordcraft_doc::props::{Border, BorderStyle, Borders};
     let cell_text_x = |mode: u32| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let line = Some(Border { style: BorderStyle::Single, width: 0.5, color: None, space: 0.0 });
         let mut t = Table::new(1, 1, 200.0);
         t.props.indent = Some(0.0);
@@ -11192,7 +11192,7 @@ fn a_floating_table_moved_below_another_keeps_its_edge_before_word_2013_layout()
     use wordcraft_doc::props::TableFloat;
     let narrow_x = |mode: u32, in_cell: bool| {
         let mut d = Document::from_text("Body.");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let table = |w: f32, text: &str, dist: [f32; 4]| {
             let mut t = Table::new(1, 1, w);
             t.props.cell_margins = Some([0.0; 4]);
@@ -13835,7 +13835,7 @@ fn empty_lines_beside(wrap: wordcraft_doc::para::Wrap, free: f32, mode: u32) -> 
     use wordcraft_doc::para::{Anchor, Float, ShapeKind};
     let w = 468.0 - 9.0 - free;
     let mut d = Document::from_text("");
-    d.settings.compat_mode = mode;
+    d.settings.compat_mode = Some(mode);
     let float = Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: 9.0, ..Default::default() };
     let shape = InlineObject::Shape {
         kind: ShapeKind::Rectangle,
@@ -16037,7 +16037,7 @@ fn space_before_at_the_top_of_a_page_like_word() {
     };
     let probe_top = |blocks: Vec<std::sync::Arc<wordcraft_doc::Block>>, mode: u32| {
         let mut d = Document::new();
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let n = blocks.len();
         d.body = blocks;
         let l = lay(&d);
@@ -18804,7 +18804,7 @@ fn header_table_collision() {
 
     for (overlap, expected) in [(false, 140.0), (true, 100.0)] {
         let mut doc = Document::new();
-        doc.settings.compat_mode = 15;
+        doc.settings.compat_mode = Some(15);
         let table = |y, height| {
             let mut t = Table::new(1, 2, 300.0);
             t.props.cell_margins = Some([0.0; 4]);
@@ -20432,7 +20432,7 @@ fn continuous_section_second_page_ignores_first_page_header_table() {
             p.props =
                 ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(20.0)), ..Default::default() };
         }
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let make_table = |y, height| {
             let mut t = Table::new(1, 2, 300.0);
             t.props.cell_margins = Some([0.0; 4]);
@@ -21983,7 +21983,7 @@ fn before_word_2013_layout_a_kept_caption_goes_with_the_header_row_only() {
     let fill = 44;
     for push in 0..120 {
         let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
-        d.settings.compat_mode = wordcraft_doc::LEGACY_COMPAT_MODE;
+        d.settings.compat_mode = Some(wordcraft_doc::LEGACY_COMPAT_MODE);
         d.format_paragraphs(&Pos::body(0, 0), &Pos::body(fill - 1, 0), &|p| {
             p.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(12.0));
             p.space_before = Some(0.0);
@@ -22033,7 +22033,7 @@ fn before_word_2013_layout_cells_of_a_table_without_a_style_drop_widow_control()
         [(wordcraft_doc::LEGACY_COMPAT_MODE, true), (wordcraft_doc::LEGACY_COMPAT_MODE, false), (wordcraft_doc::COMPAT_MODE_CURRENT, false)]
     {
         let mut d = Document::from_text("before");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut t = Table::new(1, 1, 468.0);
         if !styled {
             t.props.style = None;
@@ -22054,9 +22054,9 @@ fn a_reused_layout_cache_follows_a_change_of_compatibility_mode() {
     t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("cell", Default::default()))];
     d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
     let mut cache = LayoutCache::new();
-    d.settings.compat_mode = wordcraft_doc::LEGACY_COMPAT_MODE;
+    d.settings.compat_mode = Some(wordcraft_doc::LEGACY_COMPAT_MODE);
     assert!(!cell_para(&layout(&d, &mut cache, &LayoutOptions::default()), 0, 0).rp.widow_control);
-    d.settings.compat_mode = wordcraft_doc::COMPAT_MODE_CURRENT;
+    d.settings.compat_mode = Some(wordcraft_doc::COMPAT_MODE_CURRENT);
     assert!(cell_para(&layout(&d, &mut cache, &LayoutOptions::default()), 0, 0).rp.widow_control);
 }
 
@@ -22164,7 +22164,7 @@ fn a_floating_table_placed_by_an_offset_takes_its_indent_before_word_2013_only()
             c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
         }
         let mut d = Document::from_text("Below");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         lay(&d).pages[0]
             .items
@@ -22208,7 +22208,7 @@ fn a_floating_right_to_left_table_has_its_edge_at_its_offset() {
             c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
         }
         let mut d = Document::from_text("Below");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         lay(&d).pages[0]
             .items
@@ -22269,7 +22269,7 @@ fn a_floating_right_to_left_table_moves_by_its_first_rows_left_borders_from_word
             }
         }
         let mut d = Document::from_text("Below");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         lay(&d).pages[0]
             .items
@@ -22326,7 +22326,7 @@ fn an_inline_right_to_left_table_moves_in_by_half_its_last_cells_left_border_fro
             c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
         }
         let mut d = Document::from_text("Below");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         lay(&d).pages[0]
             .items
@@ -22386,7 +22386,7 @@ fn a_first_rows_exception_border_is_the_half_border_a_table_moves_in_by() {
             }
         }
         let mut d = Document::from_text("Below");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         let l = lay(&d);
         let at = |row: u32| {
