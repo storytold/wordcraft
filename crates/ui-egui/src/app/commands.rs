@@ -386,7 +386,7 @@ impl WordApp {
         r
     }
 
-    fn refresh_user_fonts(&self, id: &str, result: &Value) {
+    pub(crate) fn refresh_user_fonts(&self, id: &str, result: &Value) {
         let Some(refresh) = &self.services.refresh_user_fonts else { return };
         let has_file = |font: &Value| font["path"].is_string();
         let changed = match id {
