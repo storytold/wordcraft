@@ -406,8 +406,9 @@ impl<'a> Flow<'a> {
                 break;
             }
             // Kept without room and not a break: the empty mark closing the section (#3974). A
-            // mark showing a list label draws something, so it keeps the room it takes.
-            fit.mark_over |= kept_over && self.label.is_none() && !matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak);
+            // mark that draws something (a list label, shading or borders) keeps the room it takes.
+            let draws = self.label.is_some() || pl.rp.shading.is_some() || pl.rp.borders.is_some();
+            fit.mark_over |= kept_over && !draws && !matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak);
             fit.notes.extend(line_notes);
             fit.l1 += 1;
             if self.ends_page(pb, l, &mut fit) || split {
