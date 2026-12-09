@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use super::host::{Asks, DialogHooks, Filed, Settle, WordForm, open_form, open_with};
 use super::styles::{action, label};
 use crate::WordApp;
+use crate::i18n::builtin_style_name;
 
 const ORGANIZER_KEY: &str = "organizer";
 /// The Organizer's columns: each takes what it holds, and a list holds at least `LIST_WIDTH` (a fill column takes no more
@@ -154,6 +155,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
 enum Request {
     Load(String),
     Copy,
+    Export,
     Delete(String),
     Rename { style: String, name: String },
 }
@@ -163,8 +165,8 @@ pub(crate) struct OrganizerDialog {
     id: DialogId,
     /// The other file (empty: none open).
     file: String,
-    /// Its styles: (name, type).
-    other: Vec<(String, String)>,
+    /// Its styles: (name, type, built-in).
+    other: Vec<(String, String, bool)>,
     /// This document's styles, refreshed by `prepare`.
     mine: Vec<Value>,
     /// Selected style id in this document.
@@ -187,6 +189,18 @@ fn glyph(ty: &str) -> &'static str {
 
 fn text_of(x: &Value, k: &str) -> String {
     x.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// The Organizer used to show the document's raw English style names even in a translated UI.
+/// Built-in names go through the same display translation as the styles pane; author styles keep
+/// exactly the name they were given, in both lists.
+fn display_style_name(name: &str, builtin: bool) -> Label {
+    label(if builtin { builtin_style_name(name) } else { name.to_string() })
+}
+
+fn style_name_of(x: &Value) -> Label {
+    let builtin = x.get("builtIn").and_then(Value::as_bool).unwrap_or(false);
+    display_style_name(&text_of(x, "name"), builtin)
 }
 
 /// Opens the Organizer with `file` (the typed or attached template) on the right, over `parent` when it has one.
@@ -213,14 +227,17 @@ impl OrganizerDialog {
         }
     }
 
-    /// The styles of the file at `path`: (name, type).
-    fn read_other(app: &mut WordApp, path: &str) -> Result<Vec<(String, String)>, String> {
+    /// The styles of the file at `path`: (name, type, built-in).
+    fn read_other(app: &mut WordApp, path: &str) -> Result<Vec<(String, String, bool)>, String> {
         let v = app.session.run("styles.organizer", &json!({"path": path})).map_err(|e| e.to_string())?;
         let list = v.get("file").and_then(|f| f.get("styles")).and_then(Value::as_array).cloned().unwrap_or_default();
-        Ok(list.iter().map(|x| (text_of(x, "name"), text_of(x, "type"))).collect())
+        Ok(list
+            .iter()
+            .map(|x| (text_of(x, "name"), text_of(x, "type"), x.get("builtIn").and_then(Value::as_bool).unwrap_or(false)))
+            .collect())
     }
 
-    fn apply_loaded(&mut self, path: &str, loaded: Result<Vec<(String, String)>, String>) {
+    fn apply_loaded(&mut self, path: &str, loaded: Result<Vec<(String, String, bool)>, String>) {
         match loaded {
             Ok(other) => {
                 self.other = other;
@@ -240,6 +257,11 @@ impl OrganizerDialog {
     /// The command Copy runs: the selected style of the other file into this document.
     fn copy_command(&self) -> (&'static str, Value) {
         ("styles.copyFrom", json!({"path": self.file, "styles": [self.right]}))
+    }
+
+    /// The command Export runs: the selected style of this document into the other file.
+    fn export_command(&self) -> (&'static str, Value) {
+        ("styles.copyTo", json!({"path": self.file, "styles": [self.left]}))
     }
 
     fn left_builtin(&self) -> bool {
@@ -269,7 +291,7 @@ impl OrganizerDialog {
                     .max_rows(LIST_ROWS)
                     .show_items(ui, &source, &mut |_, icx| {
                         let Some(st) = mine.get(icx.at) else { return ListRow::spacer() };
-                        ListRow::new(label(text_of(st, "name"))).lead_text(label(glyph(&text_of(st, "type"))), label("¶"))
+                        ListRow::new(style_name_of(st)).lead_text(label(glyph(&text_of(st, "type"))), label("¶"))
                     });
                 for event in out.events {
                     match event {
@@ -289,6 +311,9 @@ impl OrganizerDialog {
                 if action(ui, "copy", label(tl!("Copy")), !self.right.is_empty(), None) {
                     self.requests.push(Request::Copy);
                 }
+                if action(ui, "export", label(tl!("Export")), !self.left.is_empty() && !self.file.is_empty(), None) {
+                    self.requests.push(Request::Export);
+                }
                 if action(ui, "delete", label(tl!("Delete")), !self.left_builtin(), None) {
                     self.requests.push(Request::Delete(self.left.clone()));
                 }
@@ -306,7 +331,7 @@ impl OrganizerDialog {
                 Text::new(heading).show(ui);
                 let mut selection = Selection::single(self.right.clone());
                 let other = &self.other;
-                let source = keyed(other, |(n, _)| n.clone());
+                let source = keyed(other, |(n, _, _)| n.clone());
                 let out = List::new(label(tl!("Template")))
                     .surface(SurfaceKind::Frame)
                     .select(SelectMode::Single)
@@ -315,8 +340,8 @@ impl OrganizerDialog {
                     .min_rows(OTHER_ROWS)
                     .max_rows(OTHER_ROWS)
                     .show_items(ui, &source, &mut |_, icx| {
-                        let Some((n, ty)) = other.get(icx.at) else { return ListRow::spacer() };
-                        ListRow::new(label(n)).lead_text(label(glyph(ty)), label("¶"))
+                        let Some((n, ty, builtin)) = other.get(icx.at) else { return ListRow::spacer() };
+                        ListRow::new(display_style_name(n, *builtin)).lead_text(label(glyph(ty)), label("¶"))
                     });
                 for event in out.events {
                     if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
@@ -325,12 +350,10 @@ impl OrganizerDialog {
                         self.right = key.clone();
                     }
                 }
-                let picked = ui
-                    .scope(|ui| {
-                        ui.set_width(LIST_WIDTH);
-                        template_row(label(tl!("Template")), Bind::bound(&mut self.file), reason.clone()).show(ui).picked
-                    })
-                    .inner;
+                // Keep the row at the column's own fill width. Clamping `ui.set_width` here makes
+                // Browse paint past the ui's max rect: it stays visible but egui never hits it, so
+                // a click cannot open the file picker (#V1.2.8 follow-up).
+                let picked = template_row(label(tl!("Template")), Bind::bound(&mut self.file), reason.clone()).show(ui).picked;
                 if let Some(path) = picked {
                     self.requests.push(Request::Load(path));
                 }
@@ -398,6 +421,29 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
                 let r = app.run(command, params);
                 set_message(app, id, r);
             }
+            Request::Export => {
+                let (command, params) = d.export_command();
+                let path = d.file.clone();
+                let selected = d.right.clone();
+                let r = app.run(command, params);
+                // `apply_loaded` owns the reload message: it clears it on success and records a
+                // read error on failure. Only an export error may replace what it recorded.
+                let export_failed = r.is_err();
+                let export_skipped = skipped_message(&r);
+                // Read the file before taking the dialog's mutable borrow: `load` needs `app` too.
+                let loaded = OrganizerDialog::read_other(app, &path);
+                let reload_failed = loaded.is_err();
+                if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
+                    d.apply_loaded(&path, loaded);
+                    d.right = selected;
+                    if !export_failed && !reload_failed && let Some(message) = export_skipped {
+                        d.message = message;
+                    }
+                }
+                if export_failed {
+                    set_message(app, id, r);
+                }
+            }
             Request::Delete(style) => {
                 let r = app.run("styles.delete", json!({"style": style}));
                 if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
@@ -414,6 +460,14 @@ fn organizer_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     Settle::Keep
 }
 
+/// A successful copy/export can still skip a style whose name is taken by a different kind.
+/// Reload clears the command message, so turn the report into a visible notice here.
+fn skipped_message(result: &Result<Value, String>) -> Option<String> {
+    let names = result.as_ref().ok()?.get("skipped")?.as_array()?
+        .iter().filter_map(Value::as_str).collect::<Vec<_>>();
+    (!names.is_empty()).then(|| format!("Not exported: {}", names.join(", ")))
+}
+
 fn set_message(app: &mut WordApp, id: DialogId, result: Result<Value, String>) {
     if let Some(d) = app.dialog_host.get_mut_by_id::<OrganizerDialog>(id) {
         d.message = result.err().unwrap_or_default();
@@ -424,7 +478,17 @@ fn set_message(app: &mut WordApp, id: DialogId, result: Result<Value, String>) {
 mod tests {
     use super::*;
     use crate::Services;
+    use craft::host::{Picked, ScriptedFiles};
+    use egui_kittest::kittest::Queryable;
     use wordcraft_engine::Session;
+
+    #[test]
+    fn a_successful_export_with_skipped_styles_still_shows_a_notice() {
+        let report = Ok(json!({"added": [], "replaced": [], "skipped": ["Memo"]}));
+        assert_eq!(skipped_message(&report).as_deref(), Some("Not exported: Memo"));
+        assert_eq!(skipped_message(&Ok(json!({"skipped": []}))), None, "no notice for a clean export");
+        assert_eq!(skipped_message(&Err("disk full".into())), None, "the error message stays authoritative");
+    }
 
     /// OK attaches the typed template; the Organizer copies a style from it into the document through
     /// the command its Copy button runs.
@@ -459,7 +523,7 @@ mod tests {
         let id = open_organizer(&mut a, &p, None);
         {
             let org = a.dialog_host.get_mut_by_id::<OrganizerDialog>(id).unwrap();
-            assert!(org.other.iter().any(|(n, _)| n == "Memo"), "{:?}", org.other);
+            assert!(org.other.iter().any(|(n, _, _)| n == "Memo"), "{:?}", org.other);
             org.right = "Memo".into();
             org.requests.push(Request::Copy);
         }
@@ -468,5 +532,69 @@ mod tests {
         assert_eq!(settled, Settle::Keep, "the organizer stays open after a copy");
         assert!(a.session.doc.styles.get("Memo").is_some(), "the settler runs styles.copyFrom");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn organizer_list_folds_a_linked_character_twin() {
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        let mut para = wordcraft_doc::Style {
+            id: "MyHead".into(),
+            name: "My Head".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            ..Default::default()
+        };
+        para.linked = Some("MyHeadChar".into());
+        let mut twin = wordcraft_doc::Style {
+            id: "MyHeadChar".into(),
+            name: "My Head 字符".into(),
+            kind: wordcraft_doc::StyleKind::Character,
+            ..Default::default()
+        };
+        twin.linked = Some("MyHead".into());
+        std::sync::Arc::make_mut(&mut a.session.doc.styles).styles.extend([para, twin]);
+        let listed = a.session.run("styles.organizer", &json!({})).unwrap();
+        let names: Vec<&str> = listed["document"].as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
+        assert!(names.contains(&"My Head"), "the paragraph half is listed: {names:?}");
+        assert!(!names.contains(&"My Head 字符"), "the linked character twin is folded, as in Word: {names:?}");
+    }
+
+    /// The Organizer's Browse must load the chosen file's styles into the right-hand list. The
+    /// old app passed the pick through `dialog_pick`; the declarative `PathRow` goes through the
+    /// host's file service. Drive that real path: press Browse, answer the pick, and see the list.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn organizer_browse_loads_the_picked_file_styles() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-ui-organizer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Other.dotx");
+        let mut t = wordcraft_doc::Document::new();
+        std::sync::Arc::make_mut(&mut t.styles).upsert(wordcraft_doc::styles::Style {
+            id: "FromOther".into(),
+            name: "FromOther".into(),
+            kind: wordcraft_doc::styles::StyleKind::Paragraph,
+            ..Default::default()
+        });
+        wordcraft_engine::io::save_path(&path, &t).unwrap();
+
+        let files = std::sync::Arc::new(ScriptedFiles::answering([Picked::Paths(vec![path.clone()])]));
+        let host = std::sync::Arc::new(craft::host::Host::builder(crate::APP).files(files.clone()).build());
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(host);
+        let id = open_organizer(&mut a, "", None);
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        crate::test_harness::frames(&mut h, 4);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Browse…").click();
+        crate::test_harness::frames(&mut h, 6);
+        let org = h.state().dialog_host.get_by_id::<OrganizerDialog>(id).expect("the organizer stays open");
+        assert_eq!(org.file, path.to_string_lossy(), "the picked path reaches the organizer");
+        assert!(org.other.iter().any(|(name, _, _)| name == "FromOther"), "the right list loads the picked file's styles: {:?}", org.other);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

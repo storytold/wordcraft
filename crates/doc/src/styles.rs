@@ -785,6 +785,15 @@ impl StyleSheet {
     pub fn get(&self, id: &str) -> Option<&Style> {
         self.styles.iter().find(|s| s.id == id)
     }
+    /// Whether `st` is the character half of a linked paragraph/character style pair. Word shows
+    /// such a pair once, as its paragraph half, so style lists that mirror Word fold the twin.
+    /// A one-way `w:link` is not a pair: only a paragraph style that links back makes it a twin.
+    pub fn is_linked_character_twin(&self, st: &Style) -> bool {
+        st.kind == StyleKind::Character
+            && st.linked.as_deref().is_some_and(|l| {
+                self.get(l).is_some_and(|p| p.kind == StyleKind::Paragraph && p.linked.as_deref() == Some(st.id.as_str()))
+            })
+    }
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Style> {
         self.styles.iter_mut().find(|s| s.id == id)
     }
