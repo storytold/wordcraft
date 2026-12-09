@@ -2728,6 +2728,22 @@ fn host_save_of_a_lossy_format_is_save_as_to_docx() {
     assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("report.docx", false)));
 }
 
+/// Text typed in Markdown Source and not yet in the document is in the .docx a Save writes, as
+/// the document that save marks saved says it is (#8349 review).
+#[test]
+fn host_save_from_markdown_source_writes_the_typed_text() {
+    let (mut a, got) = host_app(false);
+    host_open(&mut a, "notes.md");
+    a.run("view.markdownSource", json!({})).unwrap();
+    a.run("view.markdownSourceText", json!({"text": "Typed in the source pane"})).unwrap();
+    a.execute("file.save", json!({})).unwrap();
+    a.settle_saves();
+    assert!(!a.session.dirty);
+    let (name, bytes) = saved(&got.0).pop().map(|(request, bytes)| (request.file_name.unwrap_or_default(), bytes)).unwrap();
+    let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
+    assert!(back.plain_text(wordcraft_doc::StoryRef::Body).contains("Typed in the source pane"), "{name}");
+}
+
 /// An import-only Word 97–2003 file is saved as a .docx, never back over itself (#2445). The
 /// host page never had that name, so it's a new file: Save As.
 #[test]
@@ -2990,6 +3006,39 @@ fn web_overlapping_saves_hold_the_replacement() {
     a.settle_saves();
     assert!(body_text(&a).contains("Later edit") && body_text(&a).contains(UNSAVED), "nothing was replaced");
     assert_eq!(prompt(&a), Some("saveChanges"), "the prompt asks again");
+}
+
+/// Two Saves of the same text, the second before the first is answered: when both fail the
+/// document is still unsaved, whichever answer comes first. When one of them writes the file,
+/// it is saved (#8349 review).
+#[test]
+fn web_two_saves_in_the_picker_that_fail_leave_the_document_unsaved() {
+    for first_answered in [true, false] {
+        let (mut a, saves) = web_picker_app();
+        a.execute("file.save", json!({})).unwrap();
+        let first = saves.last();
+        a.execute("file.save", json!({})).unwrap();
+        let second = saves.last();
+        let order = if first_answered { [first, second] } else { [second, first] };
+        for ticket in order {
+            saves.finish(ticket, Ended::Failed("the disk is full".into()));
+            a.settle_saves();
+        }
+        assert!(a.session.dirty, "first answered first: {first_answered}");
+        assert!(a.document_unsaved());
+    }
+    for written in [0, 1] {
+        let (mut a, saves) = web_picker_app();
+        a.execute("file.save", json!({})).unwrap();
+        let first = saves.last();
+        a.execute("file.save", json!({})).unwrap();
+        let tickets = [first, saves.last()];
+        saves.finish(tickets[written], Ended::Saved);
+        a.settle_saves();
+        saves.finish(tickets[1 - written], Ended::Failed("the disk is full".into()));
+        a.settle_saves();
+        assert!(!a.session.dirty, "save {written} wrote the file");
+    }
 }
 
 /// #1315 review: edited while the picker was open, then the save ends: those edits aren't

@@ -139,7 +139,10 @@ struct SaveInFlight {
     marked_saved: bool,
     /// The session revision when the save started: a later edit isn't in that save.
     rev: u64,
-    /// Puts back what a Save stamped (zoom, author, dates, revision) and the dirty flag, when the
+    /// Whether the document had unsaved changes before this save, or before an earlier save of
+    /// the same text still unanswered when this one began: what a failed save puts back.
+    dirty_before: bool,
+    /// Puts back what a Save stamped (zoom, author, dates, revision), with `dirty_before`, when the
     /// save doesn't reach its destination and nothing was edited since. `None` for an export.
     undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>>,
 }
