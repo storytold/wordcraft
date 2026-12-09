@@ -99,6 +99,23 @@ pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Valu
     Some(r)
 }
 
+/// Insert picture files named in fallback paste-event text when the system clipboard cannot be opened.
+pub(crate) fn paste_named_files(app: &mut WordApp, text: &str) -> Option<Result<Value, String>> {
+    if !names_picture_files(text) {
+        return None;
+    }
+    let files: Vec<PathBuf> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .take(MAX_FILES)
+        .map(|l| PathBuf::from(l.strip_prefix("file://").unwrap_or(l)))
+        .collect();
+    let r = paste_files(app, files)?;
+    app.select_inserted_picture(&r);
+    Some(r)
+}
+
 /// Encode the bounded native bitmap through the same path for ordinary and mixed clipboard pastes.
 pub(crate) fn bitmap_png(clip: &ClipboardHandle) -> Result<Option<Vec<u8>>, String> {
     let image = clip.read_image().map_err(|e| match e {

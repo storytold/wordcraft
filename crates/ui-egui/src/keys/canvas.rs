@@ -599,7 +599,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             }
         }
         EditorInput::Cancel => cancel(app, ctx),
-        EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd),
+        EditorInput::Edit(cmd) => edit_command(app, ctx, pass.pasted.as_deref(), *cmd),
         _ => {}
     }
 }
@@ -616,7 +616,7 @@ fn move_input(app: &mut WordApp, mv: NavMove, m: MoveMods) {
     }
 }
 
-fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
+fn edit_command(app: &mut WordApp, ctx: &egui::Context, pasted: Option<&str>, cmd: EditCommand) {
     match cmd {
         // The chord runs only what the greyed button would (`command_enabled`): with nothing selected, and for Cut
         // also where protection or Markdown Source greys the button, it does nothing, silently, rather than put
@@ -634,7 +634,24 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
             }
         }
         EditCommand::Paste => {
-            let _ = app.run("edit.paste", json!({}));
+            if let Some(text) = pasted {
+                if text.is_empty() {
+                    if crate::system_clipboard::is_unavailable(ctx) {
+                        app.status(crate::system_clipboard::nothing_to_paste(app));
+                    } else {
+                        let _ = app.run("edit.paste", json!({}));
+                    }
+                } else if app.session.math.is_none()
+                    && crate::system_clipboard::is_unavailable(ctx)
+                    && let Some(r) = crate::paste_picture::paste_named_files(app, text)
+                {
+                    let _ = r;
+                } else {
+                    let _ = app.run("edit.paste", json!({"text": text}));
+                }
+            } else {
+                let _ = app.run("edit.paste", json!({}));
+            }
         }
         EditCommand::SelectAll => {
             let _ = app.run("select.all", json!({}));
@@ -828,9 +845,30 @@ mod tests {
         assert!(app.session.sel.is_collapsed());
         let ctx = egui::Context::default();
         for cmd in [EditCommand::Copy, EditCommand::Cut] {
-            edit_command(&mut app, &ctx, cmd);
+            edit_command(&mut app, &ctx, None, cmd);
             assert!(app.status.is_none(), "{cmd:?}: nothing selected, nothing said");
             assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire clay", "{cmd:?}: the text is untouched");
         }
+    }
+
+    #[test]
+    fn paste_uses_fallback_text_and_rejects_stale_internal_copy_when_clipboard_unavailable() {
+        let ctx = crate::test_harness::context_with(|| {
+            crate::test_harness::install_spec().clipboard(crate::system_clipboard::testing::unavailable_clipboard())
+        });
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Internal")), Default::default());
+        app.ctx = Some(ctx.clone());
+        app.run("select.all", json!({})).unwrap();
+        app.run("format.bold", json!({"value": true})).unwrap();
+        app.run("edit.copy", json!({})).unwrap();
+        app.run("document.setText", json!({"text": ""})).unwrap();
+        app.run("format.bold", json!({"value": false})).unwrap();
+
+        edit_command(&mut app, &ctx, Some("from event"), EditCommand::Paste);
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "from event");
+
+        edit_command(&mut app, &ctx, Some(""), EditCommand::Paste);
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "from event");
+        assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some("the clipboard is empty"));
     }
 }

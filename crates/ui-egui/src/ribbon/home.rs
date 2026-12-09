@@ -291,7 +291,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         SplitButton::<u8>::command(
             CommandRef::new("edit.paste"),
             SplitMenu::Body(Box::new(|ui, _| {
-                crate::canvas::context_menu::paste_menu_item(app, ui);
+                MenuItem::command(CommandRef::new("edit.paste")).label(tl!("Paste").to_string()).show(ui);
                 for (label, id) in [
                     ("Keep Text Only", "edit.pasteText"),
                     ("Merge Formatting", "edit.pasteMerge"),
