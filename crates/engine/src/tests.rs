@@ -14,6 +14,7 @@ use crate::{Session, cmd};
 mod bidi;
 mod documents;
 mod find_apostrophes;
+mod find_refresh;
 mod fit_one_page;
 mod font_sizes;
 mod fonts;
