@@ -119,8 +119,10 @@ struct Scan {
     pending_tab: Option<(usize, TabStop, f32)>,
     /// The text after a pending decimal tab looked at so far for its '.'.
     decimal: Option<DecimalScan>,
-    /// The width of the spaces so far on this line, after its last tab.
+    /// The width of the spaces so far on this line, after its last tab ...
     space_w: f32,
+    /// ... and how many there are.
+    space_n: u32,
     /// Whether spaces after the last tab so far may shrink (true initially and after left/default
     /// tabs; false after right, center, or decimal tabs whose anchors use unshrunk widths).
     shrink_tab: bool,
@@ -378,6 +380,7 @@ impl<'e> Breaker<'e> {
             pending_tab: None,
             decimal: None,
             space_w: 0.0,
+            space_n: 0,
             shrink_tab: true,
             non_left_tabs: Vec::new(),
             skip: false,
@@ -960,6 +963,7 @@ impl Scan {
         let j = self.j;
         // Only the spaces after a line's last tab shrink (measured in Word for Mac).
         self.space_w = 0.0;
+        self.space_n = 0;
         resolve_tab(pl, &mut self.pending_tab, &mut self.xs, self.c0, self.x, &mut self.x);
         let rp = &bk.rp;
         let ptab = pl.ptabs.iter().find(|t| t.0 == j).map(|&(_, a, b, l)| ptab_stop(a, b, l, bk.width, (rp.indent_left, rp.indent_right)));
@@ -1092,7 +1096,7 @@ impl Scan {
         let advance = pl.atomic_advance(j);
         let absorbs = self.absorbs(pl, advance);
         let shrink = if bk.shrink_spaces && self.shrink_tab {
-            space_room(self.space_w, self.x + advance - pl.auto_space_after(j) - self.word_from)
+            space_room(self.space_w, self.space_n, self.x + advance - pl.auto_space_after(j) - self.word_from)
         } else {
             0.0
         };
@@ -1112,6 +1116,7 @@ impl Scan {
         self.x += c.adv;
         if c.kind == ClKind::Space {
             self.space_w += c.adv;
+            self.space_n = self.space_n.saturating_add(1);
         }
         self.shift_pending_tab(pl);
         if is_display {
