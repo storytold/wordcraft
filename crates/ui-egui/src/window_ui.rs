@@ -29,6 +29,8 @@ pub(crate) struct WindowUi {
     pub(crate) recipient_list_pending: bool,
     pub(crate) ribbon_dropped: bool,
     pub(crate) nav_search_focus: bool,
+    pub(crate) nav_query: String,
+    pub(crate) nav_results_gen: Option<u64>,
     pub(crate) escape_free: bool,
     pub(crate) status_counts: (u64, crate::StatusCounts),
     /// Per window, as each window shows its own layout: one shared list would be read again
@@ -83,6 +85,8 @@ impl WindowUi {
             recipient_list_pending: false,
             ribbon_dropped: false,
             nav_search_focus: false,
+            nav_query: String::new(),
+            nav_results_gen: None,
             escape_free: false,
             status_counts: NOT_COUNTED,
             missing_fonts: Default::default(),
@@ -150,28 +154,37 @@ impl WordApp {
             command_states: _,
             command_states_cache: _,
             keytip_cache: _,
+            search_cache: _,
             fonts_frames: _,
             printing: _,
             print_feedback_seen: _,
             print_gen: _,
             font_generation: _,
+            #[cfg(test)]
+                font_catalog: _,
             updates_rt: _,
             font_notice_seen: _,
             font_notices: _,
             packs_rt: _,
             // The control channel's screenshots and input go to the active window, whichever it is.
             control: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                agents: _,
+            pass_roots: _,
             capture_token: _,
+            file_panel_queue: _,
             fallback_chooser: _,
             // The current command's origin, set and cleared around it.
             ime_origin: _,
             user_origin: _,
             native_scale: _,
+            software_drawing: _,
             auto_scale_limit: _,
             legacy_interface_size: _,
             applied_editing: _,
             frame_ms: _,
             quit_requested: _,
+            quit_recheck: _,
             autosave: _,
             zotero: _,
             ctx: _,
@@ -184,6 +197,8 @@ impl WordApp {
             clipboard_published: _,
             // Per document: the shown document's, swapped with `parked` on a document switch.
             autosave_path: _,
+            autosave_choice: _,
+            read_from: _,
             parked: _,
             // Per window.
             ui,
@@ -197,6 +212,8 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
+            nav_results_gen,
             escape_free,
             status_counts,
             missing_fonts,
@@ -246,6 +263,7 @@ impl WordApp {
             status_count: _,
             scroll_speed: _,
             touchpad_scroll_speed: _,
+            integrations: _,
             nav_pane: _,
             show_discord: _,
             author: _,
@@ -255,6 +273,7 @@ impl WordApp {
             read_aloud_skip_citations: _,
             keytips_enabled: _,
             dark_page: _,
+            numerals: _,
             check_spelling: _,
             caret_animation: _,
             keyboard: _,
@@ -296,6 +315,8 @@ impl WordApp {
             recipient_list_pending,
             ribbon_dropped,
             nav_search_focus,
+            nav_query,
+            nav_results_gen,
             escape_free,
             status_counts,
             missing_fonts,
@@ -332,6 +353,7 @@ impl WordApp {
         // arriving one's, as production did with its app-wide drafts. Swapped with the canvas, the switch would park the
         // arriving window's state under the document that left.
         std::mem::swap(&mut canvas.comments, &mut w.canvas.comments);
+        std::mem::swap(&mut canvas.comment_draft_id, &mut w.canvas.comment_draft_id);
     }
 }
 

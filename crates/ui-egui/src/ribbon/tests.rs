@@ -10,9 +10,14 @@ use wordcraft_engine::Session;
 type Harness = egui_kittest::Harness<'static, WordApp>;
 
 /// An English app window of `size`, settled and ready for clicks through the real frame.
-fn app_harness(mut app: WordApp, size: egui::Vec2) -> Harness {
+fn app_harness(app: WordApp, size: egui::Vec2) -> Harness {
+    app_harness_with(app, size, crate::test_harness::install_spec)
+}
+
+/// [`app_harness`] on the runtime that `spec` installs (a memory clipboard).
+fn app_harness_with(mut app: WordApp, size: egui::Vec2, spec: impl FnOnce() -> craft::ui::InstallSpec + 'static) -> Harness {
     app.ui.language = "en".into();
-    let mut h = crate::test_harness::builder().with_size(size).build_ui_state(
+    let mut h = crate::test_harness::builder_with(spec).with_size(size).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -27,7 +32,7 @@ fn app_harness(mut app: WordApp, size: egui::Vec2) -> Harness {
 }
 
 /// A document window on `tab`, wide enough that no tab hides groups behind its scroll arrows.
-fn tab_harness(app: WordApp, tab: &str) -> Harness {
+pub(super) fn tab_harness(app: WordApp, tab: &str) -> Harness {
     let mut app = app;
     app.run("ui.tab", json!({"tab": tab})).unwrap();
     app_harness(app, vec2(2560.0, 900.0))
@@ -90,16 +95,93 @@ fn drop_cap_menu_keeps_the_options() {
     assert_eq!((state.position, state.lines, state.distance, state.font.as_deref()), ("margin", 5, 7.0, Some("Liberation Mono")));
 }
 
-/// Two clicks arm and disarm the painter; the double-click handling then leaves it sticky (#2785).
+/// #10140: drive both releases through the ribbon and command queue before painting in the canvas.
 #[test]
 fn double_click_on_format_painter_makes_it_sticky() {
-    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
-    app.run("edit.formatPainter", json!({})).unwrap();
-    assert!(matches!(app.session.painter, Some((_, _, false))), "one click arms it for one use");
-    app.run("edit.formatPainter", json!({})).unwrap();
-    assert!(app.session.painter.is_none(), "the second click of a double-click turns it off");
-    super::home::painter_double_click(&mut app);
-    assert!(matches!(app.session.painter, Some((_, _, true))), "the double-click leaves it sticky");
+    use crate::test_harness::frames;
+    use wordcraft_doc::Pos;
+
+    let text = "Source once skip first second";
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), crate::Services::default());
+    app.run("select.text", json!({"text": "Source"})).unwrap();
+    app.run("format.bold", json!({})).unwrap();
+    app.ui.language = "en".into();
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    frames(&mut h, 4);
+    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Format").rect().center();
+    let offset = |word| text.find(word).unwrap() + 1;
+    let paint = |h: &mut Harness, word| {
+        let caret = h.state_mut().session.layout().caret(&Pos::body(0, offset(word))).expect("target caret");
+        let at = crate::canvas::page_to_screen(h.state_mut(), caret.page, caret.x, caret.top + caret.height / 2.0).expect("target on screen");
+        pointer_click(h, at);
+    };
+    let bold = |h: &Harness, word| h.state().session.doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char(offset(word)).bold == Some(true);
+
+    pointer_click(&mut h, button);
+    assert!(matches!(h.state().session.painter, Some((_, _, false))), "one release arms one use");
+    paint(&mut h, "once");
+    paint(&mut h, "skip");
+    assert!(bold(&h, "once"), "one-use painter applies to the first target");
+    assert!(!bold(&h, "skip"), "one-use painter leaves the second target plain");
+    assert!(h.state().session.painter.is_none());
+
+    // Let the previous pointer click expire before starting a new two-click run.
+    frames(&mut h, 20);
+    h.state_mut().run("select.text", json!({"text": "Source"})).unwrap();
+    pointer_click(&mut h, button);
+    pointer_click(&mut h, button);
+    assert!(matches!(h.state().session.painter, Some((_, _, true))), "sticky survives the queue drain");
+    paint(&mut h, "first");
+    assert!(matches!(h.state().session.painter, Some((_, _, true))));
+    paint(&mut h, "second");
+    assert!(bold(&h, "first") && bold(&h, "second"), "both sticky applications paint");
+    assert!(matches!(h.state().session.painter, Some((_, _, true))));
+    h.key_press(egui::Key::Escape);
+    frames(&mut h, 3);
+    assert!(h.state().session.painter.is_none(), "Escape disarms sticky mode");
+
+    frames(&mut h, 20);
+    pointer_click(&mut h, button);
+    pointer_click(&mut h, button);
+    assert!(matches!(h.state().session.painter, Some((_, _, true))));
+    frames(&mut h, 20);
+    pointer_click(&mut h, button);
+    assert!(h.state().session.painter.is_none(), "a separate click disarms sticky mode");
+}
+
+fn pointer_click(h: &mut Harness, at: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE });
+        crate::test_harness::frame(h);
+    }
+    crate::test_harness::frames(h, 2);
+}
+
+#[test]
+fn change_case_still_opens_and_dismisses_its_menu() {
+    use crate::test_harness::frames;
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("hELLO world")), crate::Services::default());
+    let mut h = tab_harness(app, "Home");
+    h.state_mut().run("select.text", json!({"text": "hELLO world"})).unwrap();
+    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Change Case").rect().center();
+    pointer_click(&mut h, button);
+    assert!(h.query_all(menu_row("Sentence case")).next().is_some());
+    h.key_press(egui::Key::Escape);
+    frames(&mut h, 3);
+    assert!(h.query_all(menu_row("Sentence case")).next().is_none());
+    pointer_click(&mut h, button);
+    click_row(&mut h, "Sentence case.");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello world");
 }
 
 /// A 1440 pt window shows the Home tab's Paragraph group whole, not collapsed into one button: its font box and
@@ -113,7 +195,7 @@ fn home_shows_the_paragraph_group_whole_in_a_1440_point_window() {
     assert!(shown("Borders"), "and its Borders button");
 }
 
-fn png_data() -> String {
+pub(super) fn png_data() -> String {
     let img = image::RgbaImage::from_fn(20, 10, |x, y| {
         if x > 2 && x < 17 && y > 2 && y < 7 { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([255, 255, 255, 255]) }
     });
@@ -392,6 +474,22 @@ fn contextual_tabs_follow_the_selection() {
     }
 }
 
+/// #7974: SmartArt Design keeps its Layouts gallery to one strip, as tall as the other groups, and the Size
+/// fields show their H: and W: labels.
+#[test]
+fn smart_art_design_layouts_are_one_strip_and_size_is_labelled() {
+    use egui::accesskit::Role;
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("insert.smartArt", json!({"layout": "cycle"})).unwrap();
+    let h = tab_harness(a, "SmartArt Design");
+    let height = |name: &str| h.get_by_role_and_label(Role::Group, name).rect().height();
+    assert!(height("Layouts") <= height("Create Graphic") * 1.2, "Layouts: {} vs {}", height("Layouts"), height("Create Graphic"));
+    for side in ["H:", "W:"] {
+        let roles: Vec<Role> = h.query_all(By::new().label(side)).map(|n| n.accesskit_node().role()).collect();
+        assert_eq!(roles, [Role::SpinButton], "{side} names its field once");
+    }
+}
+
 /// No group's content runs into its label: View › Show stacked four check boxes in a column
 /// made for three, so "Hide White Space" was drawn under "Show". Every tab, every language: each
 /// control lies inside its group's access node.
@@ -423,6 +521,14 @@ fn ribbon_groups_fit_above_their_labels() {
     // app's groups; they are never drawn, so they cannot run into a label. Only what lies on screen is checked.
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(2560.0, 900.0));
     for lang in crate::i18n::Lang::all() {
+        let missing_script = match lang.code() {
+            "ar" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (ar)", "Arab"),
+            "hi" => crate::test_harness::skip_without_embedded_script("ribbon::tests::ribbon_groups_fit_above_their_labels (hi)", "Deva"),
+            _ => false,
+        };
+        if missing_script {
+            continue;
+        }
         h.state_mut().run("ui.language", json!({"value": lang.code()})).unwrap();
         for tab in super::TABS.iter().filter(|t| **t != "File") {
             h.state_mut().run("ui.tab", json!({"tab": tab})).unwrap();
@@ -455,6 +561,11 @@ fn ribbon_groups_fit_above_their_labels() {
 /// Language Preferences… opens Options › Language, and French text shows by name, checked.
 #[test]
 fn language_menu_reaches_every_language() {
+    if crate::i18n::Lang::all().any(|l| l.code() == "ar")
+        && crate::test_harness::skip_without_embedded_script("ribbon::tests::language_menu_reaches_every_language", "Arab")
+    {
+        return;
+    }
     let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Bonjour")), crate::Services::default());
     let mut h = tab_harness(app, "Review");
     click_button(&mut h, "Language");
@@ -504,6 +615,57 @@ fn every_proofing_language_is_picked_from_the_language_menu() {
         h.key_press(egui::Key::Escape);
         crate::test_harness::frames(&mut h, 3);
     }
+}
+
+#[test]
+fn picture_format_offers_multi_picture_commands_for_a_shape_first_selection() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("insert.picture", json!({"data": png_data()})).unwrap();
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+    app.run("caret.docStart", json!({})).unwrap();
+    app.run("select.addObject", json!({"index": 1})).unwrap();
+    assert!(!contextual_tabs(&app.session).contains(&"Picture Format"));
+    app.run("select.addObject", json!({"index": 0})).unwrap();
+    let tabs = contextual_tabs(&app.session);
+    assert!(tabs.contains(&"Picture Format") && tabs.contains(&"Shape Format"));
+    let mut h = tab_harness(app, "Picture Format");
+    let border = h.get_by_role_and_label(Role::Button, "Border");
+    assert!(!border.accesskit_node().is_disabled());
+    assert!(h.query_by_role_and_label(Role::Button, "Change").is_none());
+    assert!(h.query_by_label("Crop").is_none());
+    h.get_by_role_and_label(Role::Button, "Border").click();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.query_by_label("Thin").is_some(), "the Picture Border menu can be opened");
+}
+
+#[test]
+fn picture_format_offers_border_for_a_shape_first_text_range() {
+    use egui::accesskit::Role;
+    use wordcraft_doc::Pos;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Lead ")), crate::Services::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("insert.picture", json!({"data": png_data()})).unwrap();
+    app.run("caret.docEnd", json!({})).unwrap();
+    app.run("text.insert", json!({"text": " tail"})).unwrap();
+    let focus = app.session.doc.end_of(wordcraft_doc::StoryRef::Body);
+    app.run("select.range", json!({"anchor": Pos::body(0, 0), "focus": focus})).unwrap();
+
+    assert!(app.session.also_selected.is_empty());
+    let tabs = contextual_tabs(&app.session);
+    assert!(tabs.contains(&"Picture Format") && tabs.contains(&"Shape Format"));
+    let mut h = tab_harness(app, "Picture Format");
+    assert!(!h.get_by_role_and_label(Role::Button, "Border").accesskit_node().is_disabled());
+    assert!(h.query_by_role_and_label(Role::Button, "Change").is_none());
+    assert!(h.query_by_label("Crop").is_none());
+    h.get_by_role_and_label(Role::Button, "Border").click();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.query_by_label("Thin").is_some(), "the Picture Border menu can be opened");
 }
 
 /// #2573, #1901: Picture Format › Size's width shows the interface unit and takes a size typed
@@ -807,6 +969,94 @@ fn table_shading_split_keeps_palette_and_apply_separate() {
     assert_eq!(first_cell_shading(h.state()), Some(red), "No Color is undone in one step");
 }
 
+/// A document with two tracked insertions, "new " at the start and " end" at the end, and the
+/// caret on the first one.
+fn two_tracked_insertions() -> WordApp {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.view.proofing = false;
+    s.author = "Ana".into();
+    s.run("document.setText", &json!({"text": "one two three"})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "new "})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " end"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    WordApp::new(s, crate::Services::default())
+}
+
+fn tracked_changes(app: &mut WordApp) -> usize {
+    app.session.run("review.changes", &json!({})).unwrap().as_array().map_or(0, Vec::len)
+}
+
+/// Review › Accept and Reject are split buttons: the face runs Accept and Move to Next (Reject and
+/// Move to Next), and the arrow opens the menu without resolving anything.
+#[test]
+fn accept_and_reject_buttons_move_to_the_next_change() {
+    for (verb, text) in [("Accept", "new one two three end"), ("Reject", "one two three end")] {
+        let mut h = tab_harness(two_tracked_insertions(), "Review");
+        click_button(&mut h, verb);
+        assert_eq!(tracked_changes(h.state_mut()), 1, "{verb}: the first insertion is resolved");
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), text, "{verb}");
+        let (a, b) = h.state().session.sel.ordered();
+        let end = text.len();
+        assert_eq!((a.off, b.off), (end - 4, end), "{verb}: the insertion at the end is selected");
+
+        let options = crate::i18n::fmt(tl!("{name} options"), &[("name", tl!(verb))]);
+        click_button(&mut h, &options);
+        assert!(h.query_by_label_contains(&format!("{verb} All Changes and Stop Tracking")).is_some(), "{verb}: the menu opens");
+        assert_eq!(tracked_changes(h.state_mut()), 1, "{verb}: opening the menu resolves nothing");
+    }
+}
+
+/// Click the button named `name` and step as the app's driver does, answering a paste request the
+/// way eframe does: Paste is an edit command, so with the page focused the runtime sends
+/// `ViewportCommand::RequestPaste`, and the platform replies with the clipboard's text as a paste
+/// event. A kittest harness does not reply. Returns whether the click asked to paste.
+fn click_answering_paste(h: &mut Harness, name: &str) -> bool {
+    h.query_all(By::new().role(egui::accesskit::Role::Button).label(name)).next().unwrap_or_else(|| panic!("a button named {name}")).click();
+    let mut asked = false;
+    for _ in 0..3 {
+        crate::test_harness::frame(h);
+        if h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))) {
+            asked = true;
+            let text = craft::ui::runtime::commands::ClipboardHandle::of(&h.ctx).read_text().ok().flatten().unwrap_or_default();
+            h.event(egui::Event::Paste(text));
+        }
+    }
+    crate::test_harness::frames(h, 2);
+    asked
+}
+
+/// Home › Paste is a split button: the face is one button and the arrow another, named "Paste
+/// options". The face pastes the clipboard without opening the menu; the arrow opens the paste
+/// options, and opening them pastes nothing.
+#[test]
+fn paste_button_face_and_arrow_are_separate_buttons() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Copy me")), crate::Services::default());
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut h = app_harness_with(app, vec2(2560.0, 900.0), spec);
+    let options = crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Paste"))]);
+    for name in [tl!("Paste"), options.as_str()] {
+        assert_eq!(h.query_all(By::new().role(egui::accesskit::Role::Button).label(name)).count(), 1, "one button named {name}");
+    }
+    let body = |h: &Harness| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text(std::sync::Arc::from(" pasted"))]).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(click_answering_paste(&mut h, tl!("Paste")), "the face asks to paste");
+    assert_eq!(body(&h), "Copy me pasted", "the face pastes the clipboard");
+    assert!(h.query_by_label_contains("Keep Text Only").is_none(), "the face does not open the menu");
+    assert!(!click_answering_paste(&mut h, &options), "the arrow does not ask to paste");
+    assert!(h.query_by_label_contains("Keep Text Only").is_some(), "the arrow opens the menu");
+    assert_eq!(body(&h), "Copy me pasted", "opening the menu pastes nothing");
+}
+
 #[test]
 fn table_styles_gallery_uses_large_landscape_thumbnails() {
     use egui::accesskit::Role;
@@ -901,6 +1151,301 @@ fn home_font_and_paragraph_buttons_stay_icon_only_and_styles_shows_six_tiles() {
     }
 }
 
+/// #4017: Home › Font and Home › Paragraph spread their two rows over the height Clipboard's three small rows take, with
+/// as much room above the first row, between the rows and under the second, instead of packing both rows at the top
+/// and leaving an empty band over their titles.
+#[test]
+fn home_two_row_groups_spread_their_rows_over_the_three_row_height() {
+    use egui::accesskit::Role;
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let h = tab_harness(app, "Home");
+    let rect = |name: &str| h.get_by_role_and_label(Role::Button, name).rect();
+    // Clipboard's column of Cut, Copy and Format Painter is the three rows' height.
+    let (top, foot) = (rect("Cut").top(), rect("Format").bottom());
+    for (group, first, second) in [("Font", "Increase Font Size", "Bold"), ("Paragraph", "Decrease Indent", "Align Left")] {
+        let (first, second) = (rect(first), rect(second));
+        let (above, between, under) = (first.top() - top, second.top() - first.bottom(), foot - second.bottom());
+        assert!(above > 1.0, "{group}'s first row should stand clear of the rows' top: {above} pt");
+        assert!(
+            (above - under).abs() <= 1.0 && (between - above).abs() <= 1.0,
+            "{group}'s rows should be spread evenly: {above} pt above, {between} pt between, {under} pt under"
+        );
+    }
+}
+
+/// #4017: a large button is as tall as the three small rows beside it, so a one-line label has no more room under it
+/// than the old ribbon gave: Paste reaches the foot of Clipboard's Cut, Copy and Format Painter.
+#[test]
+fn home_large_buttons_reach_the_foot_of_the_three_small_rows() {
+    use egui::accesskit::Role;
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let h = tab_harness(app, "Home");
+    let rect = |name: &str| h.get_by_role_and_label(Role::Button, name).rect();
+    let (paste, cut, format) = (rect("Paste"), rect("Cut"), rect("Format"));
+    assert!(
+        (paste.top() - cut.top()).abs() <= 1.0 && (paste.bottom() - format.bottom()).abs() <= 1.0,
+        "Paste {paste:?} should span the three small rows, Cut {cut:?} to Format Painter {format:?}"
+    );
+}
+
+/// The rectangle of every node named exactly `label`, together: a button and the parts inside it.
+fn named_rect(h: &Harness, label: &str) -> egui::Rect {
+    let rect = h.query_all(By::new().label(label)).map(|node| node.rect()).fold(egui::Rect::NOTHING, |all, rect| all.union(rect));
+    assert!(rect.is_positive(), "a node named {label}");
+    rect
+}
+
+/// #4017: Layout › Paragraph's headings take the first of the ribbon's three small rows and its fields the other two,
+/// so the fields line up with Page Setup's Line Numbers and Hyphenation beside them instead of leaving a band under them.
+#[test]
+fn layout_paragraph_fields_line_up_with_the_small_rows() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let h = tab_harness(app, "Layout");
+    let (second, third) = (named_rect(&h, "Line Numbers"), named_rect(&h, "Hyphenation"));
+    for (upper, lower) in [("Left", "Right"), ("Before", "After")] {
+        let (upper, lower) = (named_rect(&h, upper), named_rect(&h, lower));
+        assert!(
+            (upper.top() - second.top()).abs() < 0.5 && (lower.bottom() - third.bottom()).abs() < 0.5,
+            "fields {upper:?} and {lower:?} should line up with Line Numbers {second:?} and Hyphenation {third:?}"
+        );
+    }
+}
+
+/// #4017: Layout's ribbon is as tall as Home's. Paragraph's headings and fields take the three small rows and nothing
+/// under them, so the group titles sit where every other tab's do.
+#[test]
+fn layout_ribbon_is_as_tall_as_home() {
+    use egui::accesskit::Role;
+    let title = |tab: &str, group: &str| {
+        let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+        let h = tab_harness(app, tab);
+        h.get_by_role_and_label(Role::Label, group).rect()
+    };
+    let (home, layout) = (title("Home", "Clipboard"), title("Layout", "Paragraph"));
+    assert!((layout.top() - home.top()).abs() < 0.5, "Layout's group titles ({layout:?}) should sit where Home's do ({home:?})");
+}
+
+/// #4017: a gallery shorter than the ribbon's body (Table Design › Table Styles, whose tiles would stretch out of shape
+/// if it were taller) sits in the middle of the body, as much room above it as under it, against the Borders button.
+#[test]
+fn short_galleries_sit_in_the_middle_of_the_body() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+    let h = tab_harness(app, "Table Design");
+    let style = h
+        .state()
+        .session
+        .doc
+        .styles
+        .styles
+        .iter()
+        .find(|s| s.kind == wordcraft_doc::StyleKind::Table && !s.hidden)
+        .map(crate::i18n::style_name)
+        .expect("a table style");
+    // The Borders button, not its group of the same name, which also takes the title line.
+    let body = h.get_by_role_and_label(egui::accesskit::Role::Button, "Borders").rect();
+    let tile = named_rect(&h, &style);
+    let (above, under) = (tile.top() - body.top(), body.bottom() - tile.bottom());
+    assert!(
+        above > 1.0 && (above - under).abs() <= 1.0,
+        "the {style} tile {tile:?} should sit in the middle of the body {body:?}: {above} above, {under} under"
+    );
+}
+
+/// #4017: Shape Format › Size, two rows of fields and nothing else, spreads them over the ribbon's height as Home's Font
+/// and Paragraph do, as much room above the first row as between the rows and under the second (against a Shape
+/// Styles' three rows beside it), instead of leaving the third row empty over the title.
+#[test]
+fn shape_size_rows_spread_over_the_three_row_height() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+    let h = tab_harness(app, "Shape Format");
+    let field = |name: &str| h.get_by_role_and_label(Role::SpinButton, name).rect();
+    let (width, rotation) = (field("W:"), field("Rotation"));
+    // Shape Styles' first and last rows: the body's top and foot.
+    let (top, foot) = (named_rect(&h, "Shape Fill").top(), named_rect(&h, "Shape Effects").bottom());
+    let (above, between, under) = (width.top() - top, rotation.top() - width.bottom(), foot - rotation.bottom());
+    assert!(
+        above > 1.0 && (above - under).abs() <= 1.0 && (between - above).abs() <= 1.0,
+        "Size's rows should be spread evenly: {above} pt above, {between} between, {under} under"
+    );
+}
+
+/// #4017: Table Layout › Cell Size's Height and Width fields are as tall as the small buttons beside them, so their rows
+/// line up with Distribute Rows and Distribute Columns.
+#[test]
+fn table_cell_size_fields_line_up_with_the_distribute_buttons() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+    let h = tab_harness(app, "Table Layout");
+    let field = |name: &str| h.get_by_role_and_label(Role::SpinButton, name).rect();
+    let (height, width) = (field("Height:"), field("Width:"));
+    let (rows, columns) = (named_rect(&h, "Distribute Rows"), named_rect(&h, "Distribute Columns"));
+    assert!(
+        (height.center().y - rows.center().y).abs() <= 1.0 && (width.center().y - columns.center().y).abs() <= 1.0,
+        "Height {height:?} and Width {width:?} should line up with Distribute Rows {rows:?} and Columns {columns:?}"
+    );
+}
+
+#[test]
+fn the_width_box_for_a_merged_cell_commits_its_starting_column() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("file.options", json!({"units": "points"})).unwrap();
+    app.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    let table = |app: &WordApp| app.session.doc.body.iter().position(|block| block.as_table().is_some()).expect("inserted table");
+    let index = table(&app);
+    let grid = |app: &WordApp| app.session.doc.body[index].as_table().expect("inserted table").grid.clone();
+    let cell = |col| json!({"story": "body", "path": [index, 0, col, 0], "off": 0});
+    app.run("select.range", json!({"anchor": cell(0), "focus": cell(1)})).unwrap();
+    app.run("table.merge", json!({})).unwrap();
+
+    let mut h = tab_harness(app, "Table Layout");
+    let before = grid(h.state());
+    let undo = h.state().session.undo_depth();
+    let displayed = h.get_by_role_and_label(Role::SpinButton, "Width:").accesskit_node().numeric_value().expect("Width value");
+    assert!((displayed - f64::from(before[0])).abs() < 0.01, "the field shows the column it will edit");
+    h.get_by_role_and_label(Role::SpinButton, "Width:").click();
+    crate::test_harness::frames(&mut h, 2);
+    let focused = h.ctx.memory(|m| m.focused()).expect("Width took keyboard focus");
+    h.key_press(egui::Key::End);
+    h.key_press(egui::Key::Delete);
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!((grid(h.state()), h.state().session.undo_depth()), (before.clone(), undo), "Delete at the end changes nothing");
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    for digit in ["5", "0"] {
+        h.event(egui::Event::Text(digit.into()));
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!((grid(h.state()), h.state().session.undo_depth()), (before.clone(), undo), "typing changes only the draft");
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(focused), "Width keeps the keyboard while typing");
+    }
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let mut expected = before.clone();
+    expected[0] = 50.0;
+    assert_eq!((grid(h.state()), h.state().session.undo_depth()), (expected, undo + 1), "commit changes the starting column in one step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(grid(h.state()), before, "undo restores the width");
+}
+
+/// #9377: Height preserves automatic rows until the user commits a change, and scrubs live as one step.
+#[test]
+fn the_height_box_commits_typing_and_scrubs_live() {
+    use egui::accesskit::Role;
+    use wordcraft_doc::props::HeightRule;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("file.options", json!({"units": "points"})).unwrap();
+    app.run("insert.table", json!({"rows": 3, "cols": 2})).unwrap();
+    let index = app.session.doc.body.iter().position(|block| block.as_table().is_some()).expect("inserted table");
+    let cell = |row| json!({"story": "body", "path": [index, row, 0, 0], "off": 0});
+    let select = |app: &mut WordApp, row| {
+        app.run("select.range", json!({"anchor": cell(row), "focus": cell(row)})).unwrap();
+    };
+    select(&mut app, 2);
+    app.run("table.rowHeight", json!({"height": 40, "rule": "exact"})).unwrap();
+    select(&mut app, 1);
+    app.run("table.rowHeight", json!({"height": 30, "rule": "atLeast"})).unwrap();
+
+    let mut h = tab_harness(app, "Table Layout");
+    let rows = |app: &WordApp| {
+        app.session.doc.body[index].as_table().unwrap().rows.iter().map(|r| (r.props.height, r.props.height_rule)).collect::<Vec<_>>()
+    };
+    let before = rows(h.state());
+    let undo = h.state().session.undo_depth();
+    assert_eq!(before, [(None, HeightRule::Auto), (Some(30.0), HeightRule::AtLeast), (Some(40.0), HeightRule::Exact)]);
+
+    let at = h.get_by_role_and_label(Role::SpinButton, "Height:").rect().center();
+    let pointer = |pos, pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(at));
+    h.event(pointer(at, true));
+    crate::test_harness::frames(&mut h, 2);
+    let mut last = 30.0;
+    for distance in [12.0, 24.0] {
+        h.event(egui::Event::PointerMoved(at + vec2(distance, 0.0)));
+        crate::test_harness::frames(&mut h, 2);
+        let after = rows(h.state());
+        let height = after[1].0.expect("scrubbed height");
+        assert!(height > last, "each move changes the height before release");
+        assert_eq!(after[1].1, HeightRule::AtLeast);
+        assert_eq!([after[0], after[2]], [before[0], before[2]]);
+        last = height;
+    }
+    h.event(pointer(at + vec2(24.0, 0.0), false));
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(rows(h.state())[1], (Some(last), HeightRule::AtLeast));
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one scrub, one undo step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(rows(h.state()), before);
+
+    for (row, rule) in [(0, HeightRule::AtLeast), (1, HeightRule::AtLeast), (2, HeightRule::Exact)] {
+        select(h.state_mut(), row);
+        h.state_mut().run("table.selectRow", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        h.get_by_role_and_label(Role::SpinButton, "Height:").click();
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press(egui::Key::End);
+        h.key_press(egui::Key::Delete);
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!((rows(h.state()), h.state().session.undo_depth()), (before.clone(), undo), "Delete at the end changes nothing");
+        h.key_press(egui::Key::Enter);
+        crate::test_harness::frames(&mut h, 3);
+        assert_eq!((rows(h.state()), h.state().session.undo_depth()), (before.clone(), undo), "committing unchanged text keeps Auto and undo depth");
+        h.get_by_role_and_label(Role::SpinButton, "Height:").click();
+        crate::test_harness::frames(&mut h, 2);
+
+        let type_height = |h: &mut Harness| {
+            let focused = h.ctx.memory(|m| m.focused()).expect("Height took keyboard focus");
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            crate::test_harness::frames(h, 2);
+            for digit in ["5", "6"] {
+                h.event(egui::Event::Text(digit.into()));
+                crate::test_harness::frames(h, 2);
+                assert_eq!((rows(h.state()), h.state().session.undo_depth()), (before.clone(), undo), "typing stays in the draft");
+                assert_eq!(h.ctx.memory(|m| m.focused()), Some(focused), "Height keeps the keyboard while typing");
+            }
+        };
+        type_height(&mut h);
+        h.key_press(egui::Key::Escape);
+        crate::test_harness::frames(&mut h, 3);
+        assert_eq!((rows(h.state()), h.state().session.undo_depth()), (before.clone(), undo), "Escape discards the draft");
+
+        h.get_by_role_and_label(Role::SpinButton, "Height:").click();
+        crate::test_harness::frames(&mut h, 2);
+        type_height(&mut h);
+        h.key_press(egui::Key::Enter);
+        crate::test_harness::frames(&mut h, 3);
+        let mut expected = before.clone();
+        expected[row] = (Some(56.0), rule);
+        assert_eq!((rows(h.state()), h.state().session.undo_depth()), (expected, undo + 1), "only the selected row changes");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(rows(h.state()), before, "one Undo restores the original row height and rule");
+    }
+}
+
+/// #4017: Home's small buttons, icon-only or labelled, are at least 24 points square: the least target size the
+/// accessibility standard asks for (WCAG 2.5.8).
+#[test]
+fn home_small_buttons_are_at_least_24_points_square() {
+    use egui::accesskit::Role;
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let h = tab_harness(app, "Home");
+    for name in ["Cut", "Copy", "Format", "Increase Font Size", "Bold", "Italic", "Decrease Indent", "Align Left", "Justify", "Find", "Replace"] {
+        let size = h.get_by_role_and_label(Role::Button, name).rect().size();
+        assert!(size.x >= 23.5 && size.y >= 23.5, "{name} is {size:?}, under the 24-point least target");
+    }
+}
+
 /// #7323: the Home › Bullets dropdown renders the Bullet Library grid as compact
 /// square preview tiles (~22×22 pt), rather than expanding to full card dimensions (~132 pt).
 #[test]
@@ -912,7 +1457,7 @@ fn bullets_dropdown_renders_compact_bullet_tiles() {
     h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
 
     // The SplitButton has two button nodes: the command part and the arrow part.
-    let arrow = h.query_all(By::new().role(Role::Button).label("Bullets")).nth(1).expect("Bullets split-button menu arrow");
+    let arrow = h.query_all(By::new().role(Role::Button).label("Bullets options")).next().expect("Bullets split-button menu arrow");
     arrow.click();
     crate::test_harness::frames(&mut h, 3);
 
@@ -929,6 +1474,28 @@ fn bullets_dropdown_renders_compact_bullet_tiles() {
         rect.height()
     );
     assert!((rect.width() - rect.height()).abs() <= 2.0, "bullet tile should be square: {}x{}", rect.width(), rect.height());
+}
+
+/// The Bullet Library and the Symbol drop-down draw their symbols with the interface's own faces, under kittest's
+/// strict missing-glyph policy: neither the optional craft-fonts faces nor installed fonts may supply them.
+#[test]
+fn the_bullet_and_symbol_menus_draw_their_symbols_without_optional_or_installed_fonts() {
+    use egui::accesskit::Role;
+
+    for (tab, menu, symbols) in [("Home", "Bullets options", ["○", "▪", "◆", "✓"]), ("Insert", "Symbol", ["✓", "★", "♥", "©"])] {
+        let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), crate::Services::default());
+        let mut h = tab_harness(app, tab);
+        crate::app::fonts::ui_fonts_with_optional_faces(crate::i18n::Lang::EN, &[])
+            .system_fonts(craft::ui::fonts::SystemFonts::Off)
+            .stack()
+            .install(&h.ctx);
+        // Bullets is a split button whose arrow node ("Bullets options") opens the menu; Symbol has one node.
+        h.query_all(By::new().role(Role::Button).label(menu)).last().expect("the menu's button").click();
+        crate::test_harness::frames(&mut h, 3);
+        for symbol in symbols {
+            assert!(h.query_all_by_label(symbol).next().is_some(), "{menu} shows {symbol}");
+        }
+    }
 }
 
 /// #7310: unimplemented stub ribbon buttons (Dictate, Ink to Math, Translate, Block Authors)
@@ -1131,16 +1698,17 @@ fn table_style_options_align_in_two_columns() {
         "rows should remain Gap::Tight ({tight_gap} pt) apart, got {row_gap_1} and {row_gap_2}"
     );
     // A horizontal gap at least `space.gap.stack` separates the widest left-column label from the second column.
-    let text_rect = |label: &str| {
-        h.output()
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == label => Some(egui::Rect::from_min_size(t.pos, t.galley.size())),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("painted text for {label:?}"))
-    };
+    // A replayed ribbon paints through `Shape::PaintChunk`, so look inside nested groups too.
+    fn find_text(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(egui::Rect::from_min_size(t.pos, t.galley.size())),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find_text(s, label)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().find_map(|c| find_text(&c.shape, label)),
+            _ => None,
+        }
+    }
+    let text_rect =
+        |label: &str| h.output().shapes.iter().find_map(|s| find_text(&s.shape, label)).unwrap_or_else(|| panic!("painted text for {label:?}"));
     let left_label_max_right =
         ["Header Row", "Total Row", "Banded Rows"].into_iter().map(|label| text_rect(label).right()).fold(f32::NEG_INFINITY, f32::max);
     let col_gap = first_col.left() - left_label_max_right;
@@ -1346,6 +1914,9 @@ fn a_combo_field_reached_with_tab_shows_its_hint_after_a_delay() {
 fn symbol_menu_cells_are_compact_and_the_tooltip_names_the_character() {
     let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
     let mut h = tab_harness(app, "Insert");
+    // Without the optional font pack the menu's check mark (✓) is a tofu glyph; this test is
+    // about the tooltip, not glyph coverage.
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
     click_button(&mut h, "Symbol");
     let cell_y = |h: &Harness| h.get_by_label("\u{A9}").rect().min.y;
     let cell = h.get_by_label("\u{A9}").rect();
@@ -1360,6 +1931,37 @@ fn symbol_menu_cells_are_compact_and_the_tooltip_names_the_character() {
     assert!(desc.contains("COPYRIGHT SIGN"), "the tile's accessible description names the character, got {desc:?}");
 }
 
+/// #7999: the ➢ tile paints a shape, so its explicit tip must name the character in words, not
+/// ask an interface font for a glyph it may not have.
+#[test]
+fn bullet_tiles_name_the_character_in_the_tip() {
+    use egui::accesskit::Role;
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let mut h = tab_harness(app, "Home");
+    // #7997 still paints the other bullets as text; Tofu keeps this test on the ➢ tip.
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+
+    // The split button has two button nodes: the command part and the arrow part.
+    h.query_all(By::new().role(Role::Button).label("Bullets options")).next().expect("Bullets split-button menu arrow").click();
+    crate::test_harness::frames(&mut h, 3);
+    h.get_by_role_and_label(Role::ListBox, "Bullet Library");
+
+    let at = h.query_all(By::new().role(Role::ListItem).label("➢")).next().expect("the ➢ bullet tile").rect().center();
+    h.hover_at(at);
+    crate::test_harness::frames(&mut h, 40);
+
+    assert!(h.query_by_label_contains("U+27A2").is_some(), "the arrowhead's tip names its code point, not the bare character");
+    let desc = {
+        let tile = h.query_all(By::new().role(Role::ListItem).label("➢")).next().expect("the ➢ bullet tile");
+        tile.accesskit_node().description().map(|d| d.to_string()).unwrap_or_default()
+    };
+    assert!(desc.contains("U+27A2") && desc.contains("Dingbats"), "the tile's accessible description names the character: {desc:?}");
+
+    let tip = super::insert::symbol_tip("➢", "");
+    assert!(tip.contains("U+27A2") && tip.contains("Dingbats"), "{tip}");
+}
+
 /// Characters outside the common list still say what they are: code point and block.
 #[test]
 fn symbol_tip_names_known_characters_and_falls_back_to_the_code_point() {
@@ -1372,4 +1974,399 @@ fn symbol_tip_names_known_characters_and_falls_back_to_the_code_point() {
     let unnamed = symbol_tip("\u{2602}", "");
     assert!(unnamed.contains("2602") && unnamed.contains("Miscellaneous Symbols"), "unnamed character: {unnamed}");
     assert_eq!(symbol_tip("", ""), "");
+}
+
+const RIBBON_HALF_PAGE: wordcraft_doc::para::RelSize = wordcraft_doc::para::RelSize { from: wordcraft_doc::para::SizeFrom::Page, pct: 50_000 };
+
+fn ribbon_sized_object(picture: bool, relative: bool) -> Harness {
+    let mut doc = wordcraft_doc::Document::from_text("Anchor");
+    doc.last_section.page_w = 600.0;
+    doc.last_section.page_h = 800.0;
+    let mut a = WordApp::new(Session::new(doc), crate::Services::default());
+    a.run("file.options", json!({"units": "points"})).unwrap();
+    if picture {
+        a.run("insert.picture", json!({"data": png_data()})).unwrap();
+    } else {
+        a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+    }
+    a.run("picture.size", json!({"width": 100.0, "height": 50.0, "lockAspect": false})).unwrap();
+    a.run("arrange.bounds", json!({"page": 0, "x": 72.0, "y": 100.0})).unwrap();
+    if relative {
+        let (at, _) = wordcraft_engine::cmd::objects::selected(&a.session).unwrap();
+        let para = a.session.doc.para_mut(at.story, &at.path).unwrap();
+        let float = para.objects.first_mut().unwrap().float_mut().unwrap();
+        float.wrap = wordcraft_doc::para::Wrap::InFrontOfText;
+        float.rel_w = Some(RIBBON_HALF_PAGE);
+        float.rel_h = Some(RIBBON_HALF_PAGE);
+        para.touch();
+        a.session.touch();
+    }
+    tab_harness(a, if picture { "Picture Format" } else { "Shape Format" })
+}
+
+fn ribbon_drawing_state(h: &mut Harness) -> ((f32, f32), [Option<wordcraft_doc::para::RelSize>; 2]) {
+    let session = &mut h.state_mut().session;
+    let (at, object) = wordcraft_engine::cmd::objects::selected(session).unwrap();
+    let (_, _, float) = object.frame().unwrap();
+    let rect = session.layout().object(&at, session.page_hint).unwrap().rect;
+    ((rect.w, rect.h), [float.rel_w, float.rel_h])
+}
+
+fn assert_ribbon_drawing_size(h: &Harness, (width, height): (f32, f32)) {
+    use egui::accesskit::Role;
+    for (field, points) in [("W:", width), ("H:", height)] {
+        let node = h.get_by_role_and_label(Role::SpinButton, field);
+        assert_eq!(node.accesskit_node().numeric_value(), Some(f64::from(points)), "{field}");
+    }
+}
+
+fn type_ribbon_width(h: &mut Harness) {
+    use egui::accesskit::Role;
+    h.get_by_role_and_label(Role::SpinButton, "W:").click();
+    crate::test_harness::frames(h, 2);
+    h.get_by_role_and_label(Role::SpinButton, "W:").type_text("150 pt");
+    crate::test_harness::frames(h, 2);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(h, 3);
+}
+
+#[test]
+fn shape_ribbon_shows_drawn_size_and_commits_one_side() {
+    let mut h = ribbon_sized_object(false, true);
+    let before = ((300.0, 400.0), [Some(RIBBON_HALF_PAGE); 2]);
+    assert_eq!(object_size(h.state()), Some((100.0, 50.0)));
+    assert_eq!(ribbon_drawing_state(&mut h), before);
+    assert_ribbon_drawing_size(&h, before.0);
+
+    let undo = h.state().session.undo_depth();
+    type_ribbon_width(&mut h);
+    assert_eq!(ribbon_drawing_state(&mut h), ((150.0, 400.0), [None, Some(RIBBON_HALF_PAGE)]));
+    assert_ribbon_drawing_size(&h, (150.0, 400.0));
+    assert_eq!(h.state().session.undo_depth(), undo + 1);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(ribbon_drawing_state(&mut h), before);
+    assert_ribbon_drawing_size(&h, before.0);
+
+    let fixed = ribbon_sized_object(false, false);
+    assert_ribbon_drawing_size(&fixed, (100.0, 50.0));
+}
+
+#[test]
+fn picture_ribbon_shows_drawn_size_and_locks_its_proportions() {
+    let mut h = ribbon_sized_object(true, true);
+    let before = ((300.0, 400.0), [Some(RIBBON_HALF_PAGE); 2]);
+    assert_eq!(object_size(h.state()), Some((100.0, 50.0)));
+    assert_eq!(ribbon_drawing_state(&mut h), before);
+    assert_ribbon_drawing_size(&h, before.0);
+
+    let undo = h.state().session.undo_depth();
+    type_ribbon_width(&mut h);
+    assert_eq!(ribbon_drawing_state(&mut h), ((150.0, 200.0), [None, None]));
+    assert_ribbon_drawing_size(&h, (150.0, 200.0));
+    assert_eq!(h.state().session.undo_depth(), undo + 1);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(ribbon_drawing_state(&mut h), before);
+    assert_ribbon_drawing_size(&h, before.0);
+}
+
+#[test]
+fn chart_and_smart_art_ribbons_show_drawn_size_and_commit_one_side() {
+    use wordcraft_doc::para::Wrap;
+
+    for (command, tab, kind) in
+        [("insert.chart", "Chart Design", json!({"type": "column"})), ("insert.smartArt", "SmartArt Design", json!({"layout": "cycle"}))]
+    {
+        let mut doc = wordcraft_doc::Document::from_text("Anchor");
+        doc.last_section.page_w = 600.0;
+        doc.last_section.page_h = 800.0;
+        let mut app = WordApp::new(Session::new(doc), crate::Services::default());
+        app.run("file.options", json!({"units": "points"})).unwrap();
+        let mut params = kind;
+        params["width"] = json!(100.0);
+        params["height"] = json!(50.0);
+        app.run(command, params).unwrap();
+
+        let mut h = tab_harness(app, tab);
+        let fixed = ((100.0, 50.0), [None; 2]);
+        assert_eq!(ribbon_drawing_state(&mut h), fixed, "{tab} fixed drawing");
+        assert_ribbon_drawing_size(&h, fixed.0);
+
+        // Set the shares directly on the selected graphic; the Design ribbon has no control for assigning shares.
+        let session = &mut h.state_mut().session;
+        let (at, _) = wordcraft_engine::cmd::objects::selected(session).unwrap();
+        let para = session.doc.para_mut(at.story, &at.path).unwrap();
+        let float = para.objects.first_mut().unwrap().float_mut().unwrap();
+        float.wrap = Wrap::InFrontOfText;
+        float.rel_w = Some(RIBBON_HALF_PAGE);
+        float.rel_h = Some(RIBBON_HALF_PAGE);
+        para.touch();
+        session.touch();
+        crate::test_harness::frames(&mut h, 2);
+        let before = ((300.0, 400.0), [Some(RIBBON_HALF_PAGE); 2]);
+        assert_eq!(object_size(h.state()), Some(fixed.0), "{tab} saved frame");
+        assert_eq!(ribbon_drawing_state(&mut h), before, "{tab} share-sized drawing");
+        assert_ribbon_drawing_size(&h, before.0);
+
+        let undo = h.state().session.undo_depth();
+        type_ribbon_width(&mut h);
+        let after = ((150.0, 400.0), [None, Some(RIBBON_HALF_PAGE)]);
+        assert_eq!(ribbon_drawing_state(&mut h), after, "{tab} edited drawing");
+        assert_ribbon_drawing_size(&h, after.0);
+        assert_eq!(h.state().session.undo_depth(), undo + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(ribbon_drawing_state(&mut h), before, "{tab} Undo");
+        assert_ribbon_drawing_size(&h, before.0);
+    }
+}
+
+#[test]
+fn picture_and_shape_size_fields_show_unit_hints() {
+    use egui::accesskit::Role;
+
+    let cases = [
+        (false, "Shape Format", "Type a size in any unit, such as 3 cm or 300 px."),
+        (true, "Picture Format", "Type a size in any unit, such as 5 cm or 300 px. The other side follows, so the picture keeps its proportions."),
+    ];
+    for (picture, tab, expected) in cases {
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        if picture {
+            a.run("insert.picture", json!({"data": png_data()})).unwrap();
+        } else {
+            a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+        }
+        let mut h = tab_harness(a, tab);
+        for side in ["W:", "H:"] {
+            let desc = h.get_by_role_and_label(Role::SpinButton, side).accesskit_node().description().unwrap_or_default();
+            assert_eq!(desc, expected, "{tab} {side} description");
+        }
+        h.get_by_role_and_label(Role::SpinButton, "W:").hover();
+        crate::test_harness::frames(&mut h, 40);
+        assert!(h.query_by_label_contains(expected).is_some(), "{tab} W: hover tooltip shows unit hint");
+    }
+}
+
+/// #4281: the Numbering drop-down lists "a. b. c." and applies it, then switching to another
+/// preset changes the list instead of turning it off.
+#[test]
+fn the_numbering_menu_offers_a_dot_b_dot_c_dot() {
+    use egui_kittest::kittest::{By, Queryable};
+    let item = |label: &'static str| By::new().label_contains(label);
+    let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("text.insert", json!({"text": "One"})).unwrap();
+    let mut h = app_harness(a, vec2(2560.0, 900.0));
+    let label = |h: &mut egui_kittest::Harness<'_, crate::WordApp>| {
+        let l = h.state_mut().session.layout();
+        l.pages.iter().flat_map(|p| &p.items).find_map(|i| match i {
+            wordcraft_layout::Placed::Lines { para, l0: 0, .. } => para.label.as_ref().map(|lb| lb.text.clone()),
+            _ => None,
+        })
+    };
+    h.query_all(By::new().role(egui::accesskit::Role::Button).label("Numbering options")).last().expect("the Numbering arrow").click();
+    crate::test_harness::frames(&mut h, 3);
+    for want in ["1. 2. 3.", "a) b) c)", "a. b. c.", "i. ii. iii."] {
+        assert!(h.query(item(want)).is_some(), "the menu lists {want}");
+    }
+    h.get(item("a. b. c.")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(label(&mut h).as_deref(), Some("a."));
+    h.query_all(By::new().role(egui::accesskit::Role::Button).label("Numbering options")).last().expect("the Numbering arrow").click();
+    crate::test_harness::frames(&mut h, 3);
+    h.get(item("A. B. C.")).click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(label(&mut h).as_deref(), Some("A."), "another preset changes the list");
+}
+
+/// #8921: a size typed in the Font Size box and committed with Enter formats the selection.
+#[test]
+fn a_size_typed_in_the_font_size_box_formats_the_selection() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("15".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(st.get("size").and_then(Value::as_f64), Some(15.0));
+    // #9233: Enter hands the keyboard to the document, so the wheel over the box no longer steps the size.
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter");
+}
+
+/// #9233: Up and Down in the focused Font Size box step the size and leave the box focused, so a second press steps again.
+#[test]
+fn down_in_the_font_size_box_steps_the_size_again_and_keeps_focus() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    app.run("format.size", json!({"size": 12.0})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    let size =
+        |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::format::cached_state(&h.state().session).get("size").and_then(Value::as_f64);
+    assert_eq!(size(&h), Some(12.0));
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 3);
+    let first = size(&h).expect("a size");
+    assert_ne!(first, 12.0, "one Down steps the size");
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 3);
+    let second = size(&h).expect("a size");
+    assert_ne!(second, first, "a second Down steps again");
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
+}
+
+/// #9247: Up and Down in the focused Font box step the font and leave the box focused, so a second press steps again.
+#[test]
+fn down_in_the_font_box_steps_the_font_again_and_keeps_focus() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.font_catalog = Some(crate::test_harness::fixed_catalog());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all(By::new().role(Role::ComboBox).label("Font"))
+        .min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .expect("the ribbon font box")
+        .focus();
+    crate::test_harness::frames(&mut h, 2);
+    let font = |h: &egui_kittest::Harness<'_, WordApp>| {
+        wordcraft_engine::cmd::format::cached_state(&h.state().session).get("font").and_then(Value::as_str).map(str::to_owned)
+    };
+    let initial = font(&h);
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 3);
+    let first = font(&h);
+    assert_ne!(first, initial, "one Down steps the font");
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 3);
+    let second = font(&h);
+    assert_ne!(second, first, "a second Down steps again");
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
+}
+
+/// #9247: the wheel over the focused Font box steps the font once the wheel stops and leaves the box focused.
+#[test]
+fn the_wheel_in_the_font_box_steps_the_font_and_keeps_focus() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.font_catalog = Some(crate::test_harness::fixed_catalog());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    let node = h
+        .get_all(By::new().role(Role::ComboBox).label("Font"))
+        .min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .expect("the ribbon font box");
+    node.focus();
+    let at = node.rect().center();
+    crate::test_harness::frames(&mut h, 2);
+    let font = |h: &egui_kittest::Harness<'_, WordApp>| {
+        wordcraft_engine::cmd::format::cached_state(&h.state().session).get("font").and_then(Value::as_str).map(str::to_owned)
+    };
+    let notch = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+        h.event(egui::Event::PointerMoved(at));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        // Long enough for the wheel gesture to end, which commits the step.
+        crate::test_harness::frames(h, 8);
+    };
+    let initial = font(&h);
+    notch(&mut h);
+    let first = font(&h);
+    assert_ne!(first, initial, "one notch steps the font");
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
+    notch(&mut h);
+    assert_ne!(font(&h), first, "a second notch steps again");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard after the second notch");
+}
+
+/// #9248: a stray MouseWheel event in the same frame as Enter must not keep focus in the Font Size box.
+#[test]
+fn enter_in_the_font_size_box_returns_focus_even_with_a_stray_wheel_event() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("15".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Trackpad,
+    });
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(st.get("size").and_then(Value::as_f64), Some(15.0));
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter even with a stray wheel event");
+}
+
+/// #9351: wheel steps in the focused Font Size box apply each step and keep focus in the box.
+#[test]
+fn the_wheel_in_the_font_size_box_steps_the_size_and_keeps_focus() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    let node = h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box");
+    node.focus();
+    let at = node.rect().center();
+    crate::test_harness::frames(&mut h, 2);
+    let size =
+        |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::format::cached_state(&h.state().session).get("size").and_then(Value::as_f64);
+    let notch = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+        h.event(egui::Event::PointerMoved(at));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        crate::test_harness::frames(h, 8);
+    };
+    let initial = size(&h);
+    notch(&mut h);
+    let first = size(&h);
+    assert_ne!(first, initial, "one notch steps the font size");
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
+    notch(&mut h);
+    assert_ne!(size(&h), first, "a second notch steps again");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard after the second notch");
 }
