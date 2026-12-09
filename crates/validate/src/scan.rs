@@ -427,6 +427,10 @@ pub(crate) struct PartScan {
     pub special_notes: Vec<(DecimalId, bool, String)>,
     /// Ids listed by `w:footnotePr` / `w:endnotePr` elements in this part.
     pub note_listings: (Vec<DecimalId>, Vec<DecimalId>),
+    /// Whether settings has a footnote or endnote listing element, even without an ID.
+    /// For each family, `None` means a branch was skipped and no reference for that family was seen.
+    /// XML and namespace completeness are tracked separately.
+    pub note_references: [Option<bool>; 2],
     /// A note definition or listing was dropped at the fact budget.
     pub note_capped: bool,
     /// Which note collections an element or attribute of unresolved namespace left unestablished (`NOTE_*`): per
@@ -735,6 +739,8 @@ struct State {
     note_listings_f: Vec<DecimalId>,
     /// Ids listed by `w:endnotePr` elements in this part.
     note_listings_e: Vec<DecimalId>,
+    /// Settings listing elements were seen, indexed by note family (footnotes, endnotes).
+    note_references: [bool; 2],
     /// A note definition or listing was dropped at the fact budget.
     note_capped: bool,
     /// A `footnote` / `endnote` element of unresolved namespace was met (folded by role into `note_loss`).
@@ -1108,6 +1114,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         compat_97_2003: false,
         special_notes: Vec::new(),
         note_listings: (Vec::new(), Vec::new()),
+        note_references: [None; 2],
         note_capped: false,
         note_loss: 0,
         fact_capped: false,
@@ -1352,6 +1359,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     out.compat_97_2003 = state.compat_97;
     out.special_notes = std::mem::take(&mut state.special_notes);
     out.note_listings = (std::mem::take(&mut state.note_listings_f), std::mem::take(&mut state.note_listings_e));
+    out.note_references = state.note_references.map(|present| (present || !skipped_content).then_some(present));
     out.note_capped = state.note_capped;
     out.content_part_unresolved = state.content_part_unresolved;
     out.fact_capped = state.fact_capped;
@@ -1955,9 +1963,10 @@ fn record_note_pr(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
     }
     if role.is_settings()
         && let Some(parent) = state.frames.last()
+        && if is_end { parent.is_endnote_pr } else { parent.is_footnote_pr }
     {
-        let listed = if is_end { parent.is_endnote_pr } else { parent.is_footnote_pr };
-        if listed && let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
+        state.note_references[usize::from(is_end)] = true;
+        if let Some(x) = attr_ns(attrs, res, NS_W, b"id").map(DecimalId::parse) {
             let list = if is_end { &mut state.note_listings_e } else { &mut state.note_listings_f };
             if list.len() >= state.fact_cap {
                 state.note_capped = true;
