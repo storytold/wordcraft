@@ -13100,7 +13100,7 @@ fn a_percentage_table_before_word_2013_adds_its_outer_cell_margins() {
             }
         }
         let mut d = Document::from_text("After");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         let text_width = d.sections().first().map_or(0.0, |(_, s)| s.text_width());
         let l = lay(&d);
@@ -13145,7 +13145,7 @@ fn a_percentage_table_before_word_2013_adds_its_outer_cell_margins() {
             t.rows[r].cells[1].props.margins = right.map(|m| [0.0, 3.75, 0.0, m]);
         }
         let mut d = Document::from_text("After");
-        d.settings.compat_mode = 14;
+        d.settings.compat_mode = Some(14);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         let tw = d.sections().first().map_or(0.0, |(_, s)| s.text_width());
         let l = lay(&d);
@@ -13175,7 +13175,7 @@ fn a_percentage_table_before_word_2013_adds_its_outer_cell_margins() {
         outer.rows[0].cells[0].blocks =
             vec![Arc::new(wordcraft_doc::Block::Table(inner)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
         let mut d = Document::from_text("After");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(outer)).unwrap();
         let l = lay(&d);
         let [(x0, _, _)] = para_at(&l, &[0, 0, 0, 0, 0, 0, 0])[..] else { panic!("the nested first cell is missing") };

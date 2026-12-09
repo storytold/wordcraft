@@ -597,7 +597,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // margins added: 100% with 3.75pt margins is the text width plus 7.5pt (measured in Word for
     // Windows). From mode 15 it is a share of the text width alone, as it is in a cell in every
     // mode, where the table's edges don't stand out.
-    let pct_base = if ctx.doc.settings.compat_mode >= 15 || in_cell {
+    let pct_base = if ctx.doc.settings.effective_compat_mode() >= 15 || in_cell {
         pct_base
     } else {
         pct_base + (first_cell_left_margin_in(t, margins_def) + last_cell_right_margin_in(t, margins_def)).max(0.0)
