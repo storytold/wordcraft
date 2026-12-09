@@ -600,7 +600,13 @@ impl<'a> MceProjector<'a> {
             };
             let fallback_check = buffered.fallback_check;
             match buffered.event {
-                Event::Eof => return Ok(ProjectedEvent::Event(Event::Eof)),
+                Event::Eof => {
+                    if self.open_depth > 0 {
+                        self.abort_stream(self.reader.resolver_level());
+                        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unclosed XML element at end of input").into());
+                    }
+                    return Ok(ProjectedEvent::Event(Event::Eof));
+                }
                 Event::Start(e) => {
                     if let Some(step) = self.handle_open(e, false, fallback_check)? {
                         return Ok(step);
